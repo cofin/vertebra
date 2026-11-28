@@ -1062,7 +1062,10 @@ async def test_list_entries_preserves_nested_ids(use_async: bool) -> None:
             {},
             encode_json_bytes(
                 {
-                    "entries": [{"name": f"{_ENTRY_NAME_PREFIX}/a"}, {"name": f"{_ENTRY_NAME_PREFIX}/docs/a"}],
+                    "entries": [
+                        {"name": f"{_ENTRY_NAME_PREFIX}/a"},
+                        {"name": f"{_ENTRY_NAME_PREFIX.replace('projects/p/', 'projects/123/')}/docs/a"},
+                    ],
                 }
             ),
         )
@@ -1092,6 +1095,12 @@ async def test_list_entries_preserves_nested_ids(use_async: bool) -> None:
         "bad-digest",
         "malformed-entry",
         "malformed-page",
+        "empty-response",
+        "malformed-token",
+        "repeated-token",
+        "foreign-group",
+        "foreign-location",
+        "foreign-project",
         "duplicate-remote",
         "local-id-collision",
     ],
@@ -1101,9 +1110,12 @@ async def test_sync_bundle_preflights_all_entries_before_writing(use_async: bool
     desired = _make_okf_doc("knowledge/unchanged.md", "Unchanged")
     desired_id = "knowledge-unchanged-md-ff13e3e1"
     source = _owned_entry_source(desired)
-    remote = {"name": f"{_ENTRY_NAME_PREFIX}/{desired_id}", "entrySource": source}
+    entry_name = f"{_ENTRY_NAME_PREFIX}/{desired_id}"
+    remote: dict[str, object] = {"name": entry_name, "entrySource": source}
     entries: list[object] = [remote]
     docs: tuple[OkfDocument, ...] = (_make_okf_doc("knowledge/new.md", "New"), desired)
+    pagination: dict[str, object] = {}
+    expected_reads = 1
     match = desired_id
     match problem:
         case "missing-source":
@@ -1122,6 +1134,21 @@ async def test_sync_bundle_preflights_all_entries_before_writing(use_async: bool
         case "malformed-page":
             entries = [42]
             match = "malformed"
+        case "empty-response":
+            match = "empty entries response"
+        case "malformed-token":
+            pagination["nextPageToken"] = 42
+            match = "pagination token"
+        case "repeated-token":
+            pagination["nextPageToken"] = "next"
+            expected_reads = 2
+            match = "repeated pagination token"
+        case "foreign-group":
+            remote["name"] = entry_name.replace("entryGroups/okf-context", "entryGroups/other")
+        case "foreign-location":
+            remote["name"] = entry_name.replace("locations/us-central1", "locations/us-east1")
+        case "foreign-project":
+            remote["name"] = entry_name.replace("projects/p/", "projects/other/")
         case "duplicate-remote":
             entries.append(remote)
         case "local-id-collision":
@@ -1132,8 +1159,10 @@ async def test_sync_bundle_preflights_all_entries_before_writing(use_async: bool
 
     def transport(method: str, *_args: Any) -> tuple[int, dict[str, str], bytes]:
         methods.append(method)
-        if method == "GET":
-            return (200, {}, encode_json_bytes({"entries": entries}))
+        if method == "GET" and len(methods) <= expected_reads:
+            if problem == "empty-response":
+                return (200, {}, b"")
+            return (200, {}, encode_json_bytes({"entries": entries, **pagination}))
         pytest.fail(f"Preflight did not reject {problem}: {method}")
 
     async def async_transport(method: str, *args: Any) -> tuple[int, dict[str, str], bytes]:
@@ -1148,7 +1177,7 @@ async def test_sync_bundle_preflights_all_entries_before_writing(use_async: bool
             ).sync_bundle(bundle)
         else:
             SyncKnowledgeCatalogClient(cfg, token_cache=_SyncFakeTokenCache(), transport=transport).sync_bundle(bundle)
-    assert methods == ["GET"]
+    assert methods == ["GET"] * expected_reads
 
 
 @pytest.mark.anyio

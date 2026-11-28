@@ -391,9 +391,11 @@ def _error_from_http_response(status: int, body: bytes) -> GoogleCloudError:
     )
 
 
-def _decode_json_dict(body: bytes) -> dict[str, Any]:
-    """Decode a JSON response body into a dictionary, returning `{}` for empty bodies."""
+def _decode_json_dict(body: bytes, *, require_body: bool = False) -> dict[str, Any]:
+    """Decode a JSON response body into a dictionary."""
     if not body:
+        if require_body:
+            raise ImproperConfigurationError("Dataplex returned an empty entries response")
         return {}
     decoded = decode_json(body)
     if not isinstance(decoded, dict):
@@ -845,7 +847,7 @@ class _BaseKnowledgeCatalogClient:
         filter_expr: str | None,
         page_size: int | None,
         page_token: str | None,
-    ) -> str:
+    ) -> tuple[str, str]:
         eg_path = self._entry_group_path(entry_group_id, location=location, for_create=False)
         query: list[tuple[str, str]] = []
         if filter_expr:
@@ -854,13 +856,19 @@ class _BaseKnowledgeCatalogClient:
             query.append(("pageSize", str(page_size)))
         if page_token is not None:
             query.append(("pageToken", page_token))
-        return self._url(f"{eg_path}/entries", query)
+        return self._url(f"{eg_path}/entries", query), eg_path
 
     @staticmethod
-    def _parse_entries_page(data: Mapping[str, Any]) -> tuple[list[CatalogEntryRecord], str | None]:
+    def _parse_entries_page(
+        data: Mapping[str, Any], entry_group_path: str
+    ) -> tuple[list[CatalogEntryRecord], str | None]:
         raw_entries = data.get("entries", [])
         if not isinstance(raw_entries, list):
             raise ImproperConfigurationError("Dataplex returned a malformed entries list")
+        next_token = data.get("nextPageToken")
+        if next_token is not None and not isinstance(next_token, str):
+            raise ImproperConfigurationError("Dataplex returned a malformed entries pagination token")
+        _, expected_project, expected_parent = entry_group_path.split("/", 2)
         records: list[CatalogEntryRecord] = []
         for item in raw_entries:
             if not isinstance(item, Mapping):
@@ -868,8 +876,15 @@ class _BaseKnowledgeCatalogClient:
             record = CatalogEntryRecord.from_dataplex_dict(item)
             if not record.entry_id:
                 raise ImproperConfigurationError(f"Dataplex returned a malformed entry name {record.name!r}")
+            parent_path = record.name.removesuffix(f"/entries/{record.entry_id}")
+            _, project, parent = parent_path.split("/", 2)
+            comparable_projects = project.isdecimal() == expected_project.isdecimal()
+            if parent != expected_parent or (comparable_projects and project != expected_project):
+                raise ImproperConfigurationError(
+                    f"Dataplex returned entry {record.name!r} outside the requested group {entry_group_path!r}"
+                )
             records.append(record)
-        return records, _parse_next_page_token(data)
+        return records, next_token or None
 
     @staticmethod
     def _required_context_labels(entry_group_id: str | None, labels: Mapping[str, str] | None) -> dict[str, str]:
@@ -948,6 +963,7 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
         *,
         body: Mapping[str, Any] | None = None,
         timeout_ms: int | None = None,
+        require_body: bool = False,
     ) -> dict[str, Any]:
         payload_bytes = encode_json_bytes(body) if body is not None else None
         effective_timeout = timeout_ms if timeout_ms is not None else self._config.timeout_ms
@@ -962,7 +978,7 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
             status, _, resp_body = self._transport(method, url, retry_headers, payload_bytes, effective_timeout)
         if not (200 <= status < 300):
             raise _error_from_http_response(status, resp_body)
-        return _decode_json_dict(resp_body)
+        return _decode_json_dict(resp_body, require_body=require_body)
 
     def get_entry_group(
         self,
@@ -1115,10 +1131,10 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
         page_token: str | None = None,
     ) -> tuple[list[CatalogEntryRecord], str | None]:
         """Fetch one page of Dataplex entries, omitting `view` as required on list endpoints."""
-        url = self._prepare_list_entries_url(
+        url, entry_group_path = self._prepare_list_entries_url(
             entry_group_id, location=location, filter_expr=filter_expr, page_size=page_size, page_token=page_token
         )
-        return self._parse_entries_page(self._request_json("GET", url))
+        return self._parse_entries_page(self._request_json("GET", url, require_body=True), entry_group_path)
 
     def list_entries(
         self,
@@ -1131,6 +1147,7 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
     ) -> list[CatalogEntryRecord]:
         """List all entries in an entry group across `nextPageToken` pages."""
         all_records: list[CatalogEntryRecord] = []
+        seen_tokens = {page_token} if page_token else set()
         cursor = page_token
         while True:
             page_records, next_token = self.list_entries_page(
@@ -1143,6 +1160,9 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
             all_records.extend(page_records)
             if not next_token:
                 break
+            if next_token in seen_tokens:
+                raise ImproperConfigurationError("Dataplex returned a repeated pagination token")
+            seen_tokens.add(next_token)
             cursor = next_token
         return all_records
 
@@ -1401,6 +1421,7 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
         *,
         body: Mapping[str, Any] | None = None,
         timeout_ms: int | None = None,
+        require_body: bool = False,
     ) -> dict[str, Any]:
         payload_bytes = encode_json_bytes(body) if body is not None else None
         effective_timeout = timeout_ms if timeout_ms is not None else self._config.timeout_ms
@@ -1415,7 +1436,7 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
             status, _, resp_body = await self._transport(method, url, retry_headers, payload_bytes, effective_timeout)
         if not (200 <= status < 300):
             raise _error_from_http_response(status, resp_body)
-        return _decode_json_dict(resp_body)
+        return _decode_json_dict(resp_body, require_body=require_body)
 
     async def get_entry_group(
         self,
@@ -1568,10 +1589,10 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
         page_token: str | None = None,
     ) -> tuple[list[CatalogEntryRecord], str | None]:
         """Fetch one page of Dataplex entries, omitting `view` as required on list endpoints."""
-        url = self._prepare_list_entries_url(
+        url, entry_group_path = self._prepare_list_entries_url(
             entry_group_id, location=location, filter_expr=filter_expr, page_size=page_size, page_token=page_token
         )
-        return self._parse_entries_page(await self._request_json("GET", url))
+        return self._parse_entries_page(await self._request_json("GET", url, require_body=True), entry_group_path)
 
     async def list_entries(
         self,
@@ -1584,6 +1605,7 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
     ) -> list[CatalogEntryRecord]:
         """List all entries in an entry group across `nextPageToken` pages."""
         all_records: list[CatalogEntryRecord] = []
+        seen_tokens = {page_token} if page_token else set()
         cursor = page_token
         while True:
             page_records, next_token = await self.list_entries_page(
@@ -1596,6 +1618,9 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
             all_records.extend(page_records)
             if not next_token:
                 break
+            if next_token in seen_tokens:
+                raise ImproperConfigurationError("Dataplex returned a repeated pagination token")
+            seen_tokens.add(next_token)
             cursor = next_token
         return all_records
 
