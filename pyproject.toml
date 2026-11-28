@@ -470,6 +470,8 @@ module = [
     "google.cloud.sqlalchemy_spanner",
     "google.cloud.sqlalchemy_spanner.*",
     "google.protobuf.*",
+    "grpc",
+    "grpc.*",
     "django_spanner",
     "django_spanner.*",
     "spikard",

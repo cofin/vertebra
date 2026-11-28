@@ -262,14 +262,153 @@ export class McpClient {
 
 export interface A2aClientOptions {
   baseUrl?: string;
+  endpoint?: string;
+  dialect?: "1.0" | "legacy";
+  tenant?: string;
   transport?: (req: Request) => Promise<Response>;
   traceContext?: TraceContext;
+}
+
+export interface A2aMessageInput {
+  role: string;
+  content?: string;
+  parts?: unknown[];
+  messageId?: string;
+  contextId?: string;
+  taskId?: string;
+  metadata?: Record<string, unknown>;
+  extensions?: string[];
+  referenceTaskIds?: string[];
+}
+
+const A2A_LEGACY_METHODS = {
+  SendMessage: "message/send",
+  SendStreamingMessage: "message/stream",
+  GetTask: "tasks/get",
+  CancelTask: "tasks/cancel",
+  SubscribeToTask: "tasks/resubscribe",
+} as const;
+
+type A2aMethod = keyof typeof A2A_LEGACY_METHODS;
+
+function a2aObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function a2aIdentifier(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function a2aHttpEndpoint(value: string, base: string | undefined): string {
+  const url = new URL(value, base);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new TypeError("A2A endpoint must use HTTP or HTTPS");
+  }
+  return url.href;
+}
+
+function a2aOfficialPart(part: unknown): Record<string, unknown> {
+  if (!a2aObject(part)) throw new TypeError("A2A message parts must be objects");
+  const { kind, file, ...fields } = part;
+  if (kind === "file" && a2aObject(file)) {
+    return {
+      raw: file.data ?? file.bytes,
+      url: file.uri,
+      mediaType: file.mimeType,
+      filename: file.filename ?? file.name,
+      ...fields,
+    };
+  }
+  return fields;
+}
+
+function a2aOfficialMessage(input: A2aMessageInput): Record<string, unknown> {
+  const { role, content, parts, messageId, ...fields } = input;
+  const value = role.toUpperCase();
+  const wireRole =
+    value === "USER" || value === "ROLE_USER"
+      ? "ROLE_USER"
+      : value === "AGENT" || value === "ASSISTANT" || value === "ROLE_AGENT"
+        ? "ROLE_AGENT"
+        : undefined;
+  if (!wireRole) throw new TypeError("A2A message role must be user or agent");
+  const wireParts = parts?.map(a2aOfficialPart) ?? (content === undefined ? [] : [{ text: content }]);
+  if (!wireParts.length) throw new TypeError("A2A messages require at least one part");
+  return { ...fields, role: wireRole, messageId: messageId ?? a2aIdentifier(), parts: wireParts };
+}
+
+function a2aRpcResult(envelope: unknown, id: string, legacy: boolean): unknown {
+  if (!a2aObject(envelope) || (!legacy && (envelope.jsonrpc !== "2.0" || envelope.id !== id))) {
+    throw new Error("Invalid A2A JSON-RPC response");
+  }
+  if (a2aObject(envelope.error) && typeof envelope.error.message === "string") {
+    throw new Error(envelope.error.message);
+  }
+  if ("error" in envelope || !("result" in envelope)) throw new Error("Invalid A2A JSON-RPC response");
+  return envelope.result;
+}
+
+function a2aVariant(value: unknown, fields: readonly string[]): Record<string, unknown> {
+  if (!a2aObject(value)) throw new Error("Invalid A2A response result");
+  const variants = fields.filter((field) => field in value);
+  const variant = variants.length === 1 && variants[0] !== undefined ? value[variants[0]] : undefined;
+  if (!a2aObject(variant)) throw new Error("Invalid A2A response result");
+  return variant;
+}
+
+async function consumeA2aSse(response: Response, onFrame: (event: unknown, eventName: string) => void): Promise<void> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("A2A stream has no response body");
+  const decoder = new TextDecoder();
+  let lineParts: string[] = [];
+  let heldCr = false;
+  let eventName = "";
+  let data: string[] = [];
+  let received = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      const chunk: string = (heldCr ? "\r" : "") + (done ? decoder.decode() : decoder.decode(value, { stream: true }));
+      heldCr = !done && chunk.endsWith("\r");
+      const text = heldCr ? chunk.slice(0, -1) : chunk;
+      let start = 0;
+      for (const delimiter of text.matchAll(/\r\n|\r|\n/g)) {
+        lineParts.push(text.slice(start, delimiter.index));
+        start = delimiter.index + delimiter[0].length;
+        const line = lineParts.join("");
+        lineParts = [];
+        if (line === "") {
+          if (data.length) {
+            onFrame(JSON.parse(data.join("\n")) as unknown, eventName);
+            received = true;
+          }
+          data = [];
+          eventName = "";
+        } else if (line.startsWith("data:")) {
+          data.push(line.slice(5).replace(/^ /, ""));
+        } else if (line.startsWith("event:")) {
+          eventName = line.slice(6).replace(/^ /, "");
+        }
+      }
+      if (done) break;
+      if (start < text.length) lineParts.push(text.slice(start));
+    }
+    if (!received) throw new Error("A2A stream contains no complete response events");
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
 }
 
 export class A2aClient {
   readonly baseUrl: string;
   private readonly transport: (req: Request) => Promise<Response>;
-  private traceContext?: TraceContext;
+  private readonly traceContext?: TraceContext;
+  private readonly endpoint?: string;
+  private readonly legacy: boolean;
+  private readonly tenant?: string;
+  private discoveredEndpoint?: string;
+  private discoveredTenant?: string;
   private cachedCard?: unknown;
   private cachedEtag?: string;
 
@@ -277,10 +416,15 @@ export class A2aClient {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this.transport = options.transport ?? ((req: Request) => fetch(req));
     this.traceContext = options.traceContext;
+    this.legacy = options.dialect === "legacy";
+    this.tenant = options.tenant;
+    this.endpoint = options.endpoint
+      ? a2aHttpEndpoint(options.endpoint, this.baseUrl ? `${this.baseUrl}/` : globalThis.location?.href)
+      : undefined;
   }
 
   async getAgentCard(): Promise<unknown> {
-    const url = `${this.baseUrl}/.well-known/agent-card.json`;
+    const url = `${this.baseUrl || (this.endpoint ? new URL(this.endpoint).origin : "")}/.well-known/agent-card.json`;
     const headers: Record<string, string> = {
       accept: "application/json",
     };
@@ -299,79 +443,119 @@ export class A2aClient {
       throw new Error(`Failed to fetch AgentCard: ${resp.status}`);
     }
 
-    const etag = resp.headers.get("etag");
-    if (etag) {
-      this.cachedEtag = etag;
+    const card: unknown = await resp.json();
+    this.discoveredEndpoint = undefined;
+    this.discoveredTenant = undefined;
+    if (!this.endpoint && a2aObject(card)) {
+      if (this.legacy && typeof card.url === "string") {
+        this.discoveredEndpoint = a2aHttpEndpoint(card.url, req.url);
+      } else if (Array.isArray(card.supportedInterfaces)) {
+        const version = this.legacy ? /^0\.3(?:\.\d+)?$/ : /^1\.0(?:\.\d+)?$/;
+        const binding = card.supportedInterfaces.find(
+          (iface: unknown): iface is Record<string, unknown> =>
+            a2aObject(iface) &&
+            iface.protocolBinding === "JSONRPC" &&
+            typeof iface.protocolVersion === "string" &&
+            version.test(iface.protocolVersion) &&
+            (!this.tenant || !iface.tenant || iface.tenant === this.tenant) &&
+            typeof iface.url === "string" &&
+            iface.url !== "",
+        );
+        if (typeof binding?.url === "string") {
+          this.discoveredEndpoint = a2aHttpEndpoint(binding.url, req.url);
+          if (typeof binding.tenant === "string") this.discoveredTenant = binding.tenant;
+        }
+      }
     }
-
-    const card = await resp.json();
+    this.cachedEtag = resp.headers.get("etag") ?? undefined;
     this.cachedCard = card;
     return card;
   }
 
   private async postJsonRpc(
-    method: string,
+    method: A2aMethod,
     params: Record<string, unknown>,
-    options: { headers?: Record<string, string>; id?: number; injectTrace?: boolean } = {},
-  ): Promise<Response> {
-    const baseHeaders: Record<string, string> = {
-      "content-type": "application/json",
-      ...options.headers,
-    };
-    const headers = options.injectTrace ? TraceContext.injectHeader(baseHeaders, this.traceContext) : baseHeaders;
-    const req = new Request(`${this.baseUrl}/a2a`, {
+    requestHeaders: Record<string, string> = {},
+  ): Promise<{ response: Response; id: string }> {
+    const headers = TraceContext.injectHeader(
+      {
+        "content-type": "application/json",
+        accept: "application/json",
+        ...requestHeaders,
+      },
+      this.traceContext,
+    );
+    if (!this.legacy) headers["A2A-Version"] = "1.0";
+    const id = a2aIdentifier();
+    const tenant = this.tenant ?? this.discoveredTenant;
+    const req = new Request(this.endpoint ?? this.discoveredEndpoint ?? `${this.baseUrl}/a2a`, {
       method: "POST",
       headers,
       body: JSON.stringify({
         jsonrpc: "2.0",
-        id: options.id ?? Math.floor(Math.random() * 1_000_000),
-        method,
-        params,
+        id,
+        method: this.legacy ? A2A_LEGACY_METHODS[method] : method,
+        params: !this.legacy && tenant ? { ...params, tenant } : params,
       }),
     });
-    return this.transport(req);
+    return { response: await this.transport(req), id };
   }
 
-  async sendMessage(
-    message: { role: string; content?: string; parts?: unknown[] },
-    configuration: Record<string, unknown> = {},
-  ): Promise<unknown> {
-    const resp = await this.postJsonRpc("message/send", { message, configuration }, { injectTrace: true });
-    if (!resp.ok) {
-      throw new Error(`A2A error ${resp.status}: ${await resp.text()}`);
+  private async responseResult(response: Response, id: string): Promise<unknown> {
+    if (!response.ok && !response.headers.get("content-type")?.includes("application/json")) {
+      throw new Error(`A2A HTTP error ${response.status}`);
     }
-    const data = (await resp.json()) as { result?: unknown; error?: { message: string } };
-    if (data.error) {
-      throw new Error(data.error.message);
-    }
-    return data.result;
+    const result = a2aRpcResult(await response.json(), id, this.legacy);
+    if (!response.ok) throw new Error(`A2A HTTP error ${response.status}`);
+    return result;
   }
 
-  async streamMessage(
-    message: { role: string; content?: string; parts?: unknown[] },
+  private async stream(
+    method: "SendStreamingMessage" | "SubscribeToTask",
+    params: Record<string, unknown>,
     onEvent: (event: unknown) => void,
+    lastEventId?: string,
   ): Promise<void> {
-    const resp = await this.postJsonRpc(
-      "message/stream",
-      { message },
-      { headers: { accept: "text/event-stream" }, injectTrace: true },
-    );
-    if (!resp.ok) {
-      throw new Error(`A2A stream error ${resp.status}`);
+    const headers: Record<string, string> = { accept: "text/event-stream" };
+    if (lastEventId) headers["last-event-id"] = lastEventId;
+    const { response, id } = await this.postJsonRpc(method, params, headers);
+    if (!response.ok || !response.headers.get("content-type")?.includes("text/event-stream")) {
+      await this.responseResult(response, id);
+      throw new Error("A2A streaming response requires text/event-stream");
     }
-    await consumeSseStream(resp, onEvent);
+    await consumeA2aSse(response, (envelope, eventName) => {
+      const result = a2aRpcResult(envelope, id, this.legacy);
+      if (eventName === "error") throw new Error("A2A stream reported an error");
+      if (!this.legacy) a2aVariant(result, ["task", "message", "statusUpdate", "artifactUpdate"]);
+      onEvent(this.legacy ? envelope : result);
+    });
+  }
+
+  async sendMessage(message: A2aMessageInput, configuration: Record<string, unknown> = {}): Promise<unknown> {
+    const { response, id } = await this.postJsonRpc("SendMessage", {
+      message: this.legacy ? message : a2aOfficialMessage(message),
+      configuration,
+    });
+    const result = await this.responseResult(response, id);
+    return this.legacy ? result : a2aVariant(result, ["task", "message"]);
+  }
+
+  async streamMessage(message: A2aMessageInput, onEvent: (event: unknown) => void): Promise<void> {
+    await this.stream(
+      "SendStreamingMessage",
+      { message: this.legacy ? message : a2aOfficialMessage(message) },
+      onEvent,
+    );
   }
 
   async getTask(taskId: string): Promise<unknown> {
-    const resp = await this.postJsonRpc("tasks/get", { taskId, id: taskId }, { id: 1 });
-    const data = (await resp.json()) as { result?: unknown };
-    return data.result;
+    const { response, id } = await this.postJsonRpc("GetTask", this.taskParams(taskId));
+    return this.responseResult(response, id);
   }
 
   async cancelTask(taskId: string): Promise<unknown> {
-    const resp = await this.postJsonRpc("tasks/cancel", { taskId, id: taskId }, { id: 1 });
-    const data = (await resp.json()) as { result?: unknown };
-    return data.result;
+    const { response, id } = await this.postJsonRpc("CancelTask", this.taskParams(taskId));
+    return this.responseResult(response, id);
   }
 
   async resubscribeTask(
@@ -379,15 +563,11 @@ export class A2aClient {
     lastEventId: string | undefined,
     onEvent: (event: unknown) => void,
   ): Promise<void> {
-    const headers: Record<string, string> = { accept: "text/event-stream" };
-    if (lastEventId) {
-      headers["last-event-id"] = lastEventId;
-    }
-    const resp = await this.postJsonRpc("tasks/resubscribe", { taskId, id: taskId }, { id: 1, headers });
-    if (!resp.ok) {
-      throw new Error(`A2A stream error ${resp.status}`);
-    }
-    await consumeSseStream(resp, onEvent);
+    await this.stream("SubscribeToTask", this.taskParams(taskId), onEvent, lastEventId);
+  }
+
+  private taskParams(taskId: string): Record<string, unknown> {
+    return this.legacy ? { taskId, id: taskId } : { id: taskId };
   }
 }
 

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
+from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AConfig, A2AService
 from vertebra.agent.controller import AgentChatController
 from vertebra.agent.core.context import AgentContext
@@ -24,13 +25,14 @@ from vertebra.agent.mcp.webmcp import build_webmcp_manifest
 from vertebra.agent.runtime import AgentRuntime
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework._app import App
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from litestar import Request as LitestarRequest
     from litestar import Response as LitestarResponse
 
+    from vertebra.agent.a2a.sdk import A2ABindingsConfig
     from vertebra.agent.core.identity import IdentitySource
 
 __all__ = [
@@ -46,6 +48,10 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Model Context Protocol server configuration, or `None` to disable MCP endpoints."""
     a2a: A2AConfig | None = None
     """Agent-to-Agent 1.0 protocol configuration, or `None` to disable A2A endpoints."""
+    a2a_bindings: "A2ABindingsConfig | None" = None
+    """Configure native A2A 1.0 bindings. Unspecified options enable the default JSON-RPC binding."""
+    a2a_legacy_only: bool = False
+    """Mount the older slash-method protocol without the optional A2A SDK."""
     runtime: AgentRuntime | None = None
     """Pre-configured `AgentRuntime` instance executing multi-turn agent requests."""
     agent_base_path: str = "/agent"
@@ -92,6 +98,7 @@ class AgentPlugin:
             if self.config.a2a is not None
             else None
         )
+        self.a2a_http_handler: A2AHttpHandler | None = None
         self.chat_controller = AgentChatController(
             runtime=self.runtime,
             session_store=self.config.session_store,
@@ -148,19 +155,23 @@ class AgentPlugin:
                 app._route(http_method, srv.config.path)(_make_native_mcp_handler(http_method))
 
         if self.a2a_service is not None:
-            a2a_srv = self.a2a_service
-
-            @app.get("/.well-known/agent-card.json")
-            async def _a2a_agent_card(headers: dict[str, str] | None = None) -> dict[str, Any]:
-                card = a2a_srv.resolve_agent_card(headers=headers, registry=self.mcp_registry)
-                if card is None:
-                    return {}
-                return cast(dict[str, Any], decode_json(card.to_json_bytes()))
-
-            @app.post("/a2a")
-            async def _a2a_endpoint(body: bytes) -> tuple[int, dict[str, str], bytes]:
-                resp = await a2a_srv.handle_payload(body)
-                return 200, {"content-type": "application/json"}, resp
+            bindings = self.config.a2a_bindings
+            if self.config.a2a_legacy_only:
+                if bindings is not None:
+                    raise ValueError("Legacy-only A2A cannot also configure official A2A bindings")
+            elif bindings is None:
+                sdk = ensure_module(
+                    "vertebra.agent.a2a.sdk",
+                    package="a2a-sdk",
+                    extra="a2a",
+                )
+                bindings = sdk.A2ABindingsConfig()
+            self.a2a_http_handler = A2AHttpHandler(
+                self.a2a_service,
+                registry=self.mcp_registry,
+                bindings=bindings,
+            )
+            self.a2a_http_handler.mount(app, identity_source=self.config.identity_source)
 
         ctrl = self.chat_controller
 

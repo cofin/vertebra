@@ -1,8 +1,4 @@
-"""Agent-to-Agent (A2A) 1.0 protocol frozen data models.
-
-This module provides 100% spec-conformant A2A 1.0 data models as msgspec.Struct
-instances with camelCase wire serialization and zero GC overhead.
-"""
+"""Frozen A2A service values with legacy camel-case serialization."""
 
 import re
 import urllib.parse
@@ -39,6 +35,9 @@ class TextPart(FrozenCamelizedStruct, tag_field="kind", tag="text", frozen=True,
     """Plain text content item in an A2A message or artifact."""
 
     text: str = ""
+    metadata: dict[str, Any] | None = None
+    filename: str | None = None
+    media_type: str | None = None
 
     @property
     def kind(self) -> Literal["text"]:
@@ -52,12 +51,16 @@ class FileContent(FrozenCamelizedStruct, frozen=True, kw_only=True):
     data: str | None = None
     uri: str | None = None
     mime_type: str | None = None
+    filename: str | None = None
 
 
 class FilePart(FrozenCamelizedStruct, tag_field="kind", tag="file", frozen=True, kw_only=True):
     """Binary or document file item in an A2A message or artifact."""
 
     file: FileContent
+    metadata: dict[str, Any] | None = None
+    filename: str | None = None
+    media_type: str | None = None
 
     @property
     def kind(self) -> Literal["file"]:
@@ -68,7 +71,10 @@ class FilePart(FrozenCamelizedStruct, tag_field="kind", tag="file", frozen=True,
 class DataPart(FrozenCamelizedStruct, tag_field="kind", tag="data", frozen=True, kw_only=True):
     """Structured data dictionary item in an A2A message or artifact."""
 
-    data: dict[str, Any] = msgspec.field(default_factory=dict)
+    data: Any = msgspec.field(default_factory=dict)
+    metadata: dict[str, Any] | None = None
+    filename: str | None = None
+    media_type: str | None = None
 
     @property
     def kind(self) -> Literal["data"]:
@@ -88,6 +94,8 @@ class Message(FrozenCamelizedStruct, frozen=True, kw_only=True):
     task_id: str | None = None
     context_id: str | None = None
     metadata: dict[str, Any] | None = None
+    extensions: tuple[str, ...] = ()
+    reference_task_ids: tuple[str, ...] = ()
 
 
 class Artifact(FrozenCamelizedStruct, frozen=True, kw_only=True):
@@ -98,6 +106,7 @@ class Artifact(FrozenCamelizedStruct, frozen=True, kw_only=True):
     name: str | None = None
     description: str | None = None
     metadata: dict[str, Any] | None = None
+    extensions: tuple[str, ...] = ()
 
 
 class TaskStatus(FrozenCamelizedStruct, frozen=True, kw_only=True):
@@ -117,6 +126,7 @@ class Task(FrozenCamelizedStruct, frozen=True, kw_only=True):
     artifacts: tuple[Artifact, ...] = ()
     metadata: dict[str, Any] | None = None
     owner_id: str | None = None
+    history: tuple[Message, ...] = ()
 
 
 class TaskStatusUpdateEvent(FrozenCamelizedStruct, tag_field="kind", tag="status", frozen=True, kw_only=True):
@@ -125,6 +135,8 @@ class TaskStatusUpdateEvent(FrozenCamelizedStruct, tag_field="kind", tag="status
     task_id: str
     status: TaskStatus
     final: bool = False
+    context_id: str | None = None
+    metadata: dict[str, Any] | None = None
 
     @property
     def kind(self) -> Literal["status"]:
@@ -137,6 +149,10 @@ class TaskArtifactUpdateEvent(FrozenCamelizedStruct, tag_field="kind", tag="arti
 
     task_id: str
     artifact: Artifact
+    context_id: str | None = None
+    metadata: dict[str, Any] | None = None
+    append: bool = False
+    last_chunk: bool = False
 
     @property
     def kind(self) -> Literal["artifact"]:
@@ -148,6 +164,7 @@ class PushNotificationAuthenticationInfo(FrozenCamelizedStruct, frozen=True, kw_
     """Authentication schemes supported by the push notification webhook endpoint."""
 
     schemes: tuple[str, ...] = ("bearer",)
+    credentials: str | None = None
 
 
 class PushNotificationConfig(FrozenCamelizedStruct, frozen=True, kw_only=True):
@@ -156,6 +173,7 @@ class PushNotificationConfig(FrozenCamelizedStruct, frozen=True, kw_only=True):
     url: str
     token: str | None = None
     authentication: PushNotificationAuthenticationInfo | None = None
+    id: str | None = None
 
 
 class TaskPushNotificationConfig(FrozenCamelizedStruct, frozen=True, kw_only=True):
@@ -163,6 +181,36 @@ class TaskPushNotificationConfig(FrozenCamelizedStruct, frozen=True, kw_only=Tru
 
     task_id: str
     config: PushNotificationConfig
+
+
+class A2ASendOptions(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Configuration shared by both A2A message operations."""
+
+    return_immediately: bool = False
+    history_length: int | None = None
+    accepted_output_modes: tuple[str, ...] = ()
+    push_notification_config: PushNotificationConfig | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class A2ATaskPage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """A page of visible tasks and its cursor metadata."""
+
+    tasks: tuple[Task, ...]
+    total_size: int
+    page_size: int
+    next_page_token: str | None = None
+
+
+class A2APushConfigPage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """A page of push configurations for one task."""
+
+    configs: tuple[TaskPushNotificationConfig, ...]
+    next_page_token: str | None = None
+
+
+type A2ATaskUpdate = TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+type A2ATaskEvent = Task | A2ATaskUpdate
 
 
 class AgentInterface(FrozenCamelizedStruct, frozen=True, kw_only=True, omit_defaults=False):
@@ -174,6 +222,8 @@ class AgentInterface(FrozenCamelizedStruct, frozen=True, kw_only=True, omit_defa
     """Wire protocol binding (`"JSONRPC"`, `"GRPC"`, or `"HTTP+JSON"`)."""
     protocol_version: str = "1.0"
     """A2A specification version supported by this interface."""
+    tenant: str | None = None
+    """Optional tenant selector advertised with this binding."""
 
 
 class AgentCapabilities(FrozenCamelizedStruct, frozen=True, kw_only=True):
@@ -313,11 +363,15 @@ class AgentCard(FrozenCamelizedStruct, frozen=True, kw_only=True):
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize AgentCard to a camelCase Python dictionary."""
-        return cast(dict[str, Any], decode_json(encode_json_bytes(self)))
+        card = cast(dict[str, Any], decode_json(encode_json_bytes(self)))
+        for interface in card.get("supportedInterfaces", ()):
+            if interface.get("tenant") is None:
+                interface.pop("tenant", None)
+        return card
 
     def to_json_bytes(self) -> bytes:
         """Serialize AgentCard to canonical JSON bytes."""
-        return encode_json_bytes(self)
+        return encode_json_bytes(self.to_dict())
 
     @staticmethod
     def _resolve_origin(

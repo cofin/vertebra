@@ -41,7 +41,7 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCRequest,
     JSONRPCRouter,
 )
-from vertebra.agent.core.schema import ToolArgumentError, is_app_only_tool
+from vertebra.agent.core.schema import ToolArgumentError, ToolExposure, is_app_only_tool
 from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame, SseStreamBroker, StreamLimitExceededError
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS, decode_mcp_header_value
 from vertebra.agent.mcp.models import (
@@ -242,9 +242,11 @@ class MCPCore:
         finally:
             reset_agent_context(token)
 
-    async def handle_tool_call(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def handle_tool_call(
+        self, params: Any = None, context: Any = None, *, exposure: ToolExposure = "mcp"
+    ) -> dict[str, Any]:
         """Execute a tool invocation with parameter validation and structured outputs."""
-        return await self._handle_tools_call(params, context=context)
+        return await self._handle_tools_call(params, context=context, exposure=exposure)
 
     async def log(self, level: MCPLogLevel, data: Any, *, logger: str | None = None) -> int:
         """Broadcast a level-gated notifications/message SSE frame to active legacy streams."""
@@ -1736,7 +1738,9 @@ class MCPCore:
             res["nextCursor"] = page.next_cursor
         return self._with_meta("tools/list", res, cacheable=True, context=resolved_ctx)
 
-    async def _handle_tools_call(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def _handle_tools_call(
+        self, params: Any = None, context: Any = None, *, exposure: ToolExposure = "mcp"
+    ) -> dict[str, Any]:
         """Execute a tool invocation with parameter validation and structured outputs."""
         if not isinstance(params, Mapping) or "name" not in params:
             msg = "Missing required 'name' in tools/call parameters"
@@ -1749,7 +1753,7 @@ class MCPCore:
 
         target_tool = self.registry.get_tool(tool_name)
         spec = self.registry.get_spec(tool_name)
-        if target_tool is None or (spec is not None and "mcp" not in spec.exposure):
+        if target_tool is None or (spec is not None and exposure not in spec.exposure):
             msg = f"Unknown tool: {tool_name}"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 

@@ -4,18 +4,21 @@ Vertebra supports peer-to-peer Agent-to-Agent (A2A 1.0) discovery and streaming 
 
 ## Agent-to-Agent Protocol
 
-Serve an A2A 1.0 discovery card at `/.well-known/agent-card.json` (with optional JWS signing) alongside JSON-RPC and SSE task endpoints.
+Install `vertebra-core[a2a]` to serve A2A 1.0.1. Requests use `A2A-Version: 1.0`. The native handler publishes the Agent Card and serves JSON-RPC and HTTP+JSON with Vertebra's streaming response path.
 
-When `supported_interfaces` is omitted, Vertebra adds a default JSON-RPC interface and resolves its public URL from incoming Forwarded, X-Forwarded-*, or Host headers and the configured path, or from an explicit `base_url`:
+Configure the public origin used for discovery and mount the two HTTP bindings on the same task service.
 
 ```python
 from vertebra.agent.a2a import (
+    A2ABindingsConfig,
     A2AConfig,
+    A2AHttpHandler,
     A2AService,
     AgentCapabilities,
     AgentCard,
     AgentSkill,
 )
+from vertebra.framework import App
 
 skill = AgentSkill(
     id="order-lookup",
@@ -28,8 +31,24 @@ card = AgentCard(
     capabilities=AgentCapabilities(streaming=True),
     skills=(skill,),
 )
-a2a = A2AService(A2AConfig(path="/a2a", agent_card=card))
+service = A2AService(
+    A2AConfig(path="/a2a", base_url="https://orders.example.com", agent_card=card)
+)
+handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/a2a/http"))
+app = App()
+handler.mount(app)
 ```
+
+To expose gRPC, set `grpc_target` to the public `host:port` and register the same `handler.request_handler` with
+`register_a2a_grpc` on a caller-managed `grpc.aio.Server`. Pass the same trusted identity policy to HTTP and gRPC so callers can retrieve
+their tasks across bindings. A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant.
+
+The service reserves message IDs before starting task execution and returns the existing state or outcome for an identical retry.
+An application can inject an atomic task store for a shared deployment. The built-in memory store is scoped to one process.
+Set `legacy_path` to publish the older slash-method JSON-RPC dialect on a separate endpoint.
+
+Set `card_signer=create_a2a_card_signer(...)` on the bindings configuration to attach a detached JWS to the published card. The
+signing key and its key ID come from the application. Supply an explicit public origin for a signed card.
 
 ## Browser WebMCP & Protocol Bridges
 

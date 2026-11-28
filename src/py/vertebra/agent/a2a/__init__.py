@@ -4,6 +4,8 @@ This package provides a spec-conformant implementation of the A2A 1.0 protocol
 for inter-agent communication, discovery, streaming, and task coordination.
 """
 
+from typing import TYPE_CHECKING
+
 from vertebra.agent.a2a.models import (
     TERMINAL_A2A_STATES,
     AgentCapabilities,
@@ -37,14 +39,20 @@ from vertebra.agent.a2a.service import (
     TASK_NOT_FOUND,
     UNSUPPORTED_OPERATION,
     A2AConfig,
+    A2AMessageResponder,
     A2AService,
     A2ATaskStore,
     PushNotificationDispatcher,
     get_owner_key,
 )
-from vertebra.agent.a2a.signing import AgentCardSigner
+from vertebra.agent.a2a.signing import AgentCardSigner, create_a2a_card_signer
+from vertebra.utils.module_loader import lazy_exports
 
-__all__ = [
+if TYPE_CHECKING:
+    from vertebra.agent.a2a.grpc import register_a2a_grpc
+    from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ARequestHandler
+
+__all__ = (
     "CONTENT_TYPE_NOT_SUPPORTED",
     "EXTENDED_CARD_NOT_CONFIGURED",
     "PUSH_NOTIFICATION_NOT_SUPPORTED",
@@ -52,8 +60,11 @@ __all__ = [
     "TASK_NOT_FOUND",
     "TERMINAL_A2A_STATES",
     "UNSUPPORTED_OPERATION",
+    "A2ABindingsConfig",
     "A2AConfig",
     "A2AHttpHandler",
+    "A2AMessageResponder",
+    "A2ARequestHandler",
     "A2AService",
     "A2ATaskStore",
     "AgentCapabilities",
@@ -79,5 +90,18 @@ __all__ = [
     "TaskStatus",
     "TaskStatusUpdateEvent",
     "TextPart",
+    "create_a2a_card_signer",
     "get_owner_key",
-]
+    "register_a2a_grpc",
+)
+
+
+__getattr__, __dir__ = lazy_exports(
+    __name__,
+    __all__,
+    {
+        "A2ABindingsConfig": ("vertebra.agent.a2a.sdk", "A2ABindingsConfig"),
+        "A2ARequestHandler": ("vertebra.agent.a2a.sdk", "A2ARequestHandler"),
+        "register_a2a_grpc": ("vertebra.agent.a2a.grpc", "register_a2a_grpc"),
+    },
+)

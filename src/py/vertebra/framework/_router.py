@@ -58,13 +58,15 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     guards: tuple[Callable[..., Any], ...] = ()
     tags: tuple[str, ...] = ()
     status_code: int = 200
+    preserve_trailing_slash: bool = False
+    """Register the supplied trailing slash as part of the exact path."""
 
     def __post_init__(self) -> None:
         """Normalize method and path and compile path segments if not pre-supplied."""
         norm_method = self.method.upper()
         if norm_method != self.method:
             msgspec.structs.force_setattr(self, "method", norm_method)
-        norm_path = _normalize_path(self.path)
+        norm_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if norm_path != self.path:
             msgspec.structs.force_setattr(self, "path", norm_path)
         if not self.segments and norm_path != "/":
@@ -86,7 +88,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     ) -> "Route":
         """Return a copy of this Route merging parent prefix, dependencies, guards, and tags."""
         normalized_prefix = _normalize_prefix(prefix)
-        normalized_path = _normalize_path(self.path)
+        normalized_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if normalized_prefix:
             new_path = normalized_prefix if normalized_path == "/" else f"{normalized_prefix}{normalized_path}"
         else:
@@ -108,6 +110,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             guards=merged_guards,
             tags=merged_tags,
             status_code=self.status_code,
+            preserve_trailing_slash=self.preserve_trailing_slash,
         )
 
 
@@ -509,13 +512,13 @@ def normalize_prefix(prefix: str) -> str:
 _normalize_prefix = normalize_prefix
 
 
-def normalize_path(path: str) -> str:
+def normalize_path(path: str, *, preserve_trailing_slash: bool = False) -> str:
     """Normalize a route path to start with '/'."""
     if not path:
         return "/"
     if not path.startswith("/"):
         return f"/{path}"
-    if len(path) > 1 and path.endswith("/"):
+    if len(path) > 1 and path.endswith("/") and not preserve_trailing_slash:
         return path.rstrip("/")
     return path
 

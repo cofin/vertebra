@@ -126,6 +126,14 @@ Spanner's adapter exports `SpannerToolProvider` with optional read-only snapshot
 
 ## Agent-to-Agent Protocol & Bridges
 
+The optional `vertebra-core[a2a]` extra publishes the A2A 1.0.1 wire contract. Native HTTP streaming, the gRPC binding,
+and the internal task service share caller identity and task outcomes. Use `A2ABindingsConfig` to configure interfaces
+and discovery signing.
+
+::: vertebra.agent.a2a.routes.A2AHttpHandler
+    options:
+      heading_level: 4
+
 ::: vertebra.agent.a2a.models.AgentCard
     options:
       heading_level: 4

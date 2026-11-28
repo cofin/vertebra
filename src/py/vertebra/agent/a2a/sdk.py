@@ -32,6 +32,7 @@ from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.utils.serializers import encode_json_bytes
 
 AGENT_CONTEXT = "vertebra.agent_context"
+AGENT_CONTEXT_LOADER = "vertebra.agent_context_loader"
 TRANSPORT = "vertebra.a2a_transport"
 _VERSION = re.compile(r"1\.0(?:\.[0-9]+)?")
 _STATES: dict[models.TaskState, proto.TaskState] = {
@@ -45,6 +46,7 @@ _STATES: dict[models.TaskState, proto.TaskState] = {
     "rejected": proto.TASK_STATE_REJECTED,
 }
 _STATE_NAMES = {value: key for key, value in _STATES.items()}
+_LEGACY_MEDIA_TYPES = {"text": "text/plain", "data": "application/json"}
 _ERRORS: dict[int, type[errors.A2AError]] = {
     INVALID_PARAMS: errors.InvalidParamsError,
     TASK_NOT_FOUND: errors.TaskNotFoundError,
@@ -56,7 +58,7 @@ _ERRORS: dict[int, type[errors.A2AError]] = {
 }
 
 type TaskEvent = models.Task | models.TaskStatusUpdateEvent | models.TaskArtifactUpdateEvent
-type WireEvent = proto.Task | proto.TaskStatusUpdateEvent | proto.TaskArtifactUpdateEvent
+type WireEvent = proto.Message | proto.Task | proto.TaskStatusUpdateEvent | proto.TaskArtifactUpdateEvent
 type InterfaceResolver = Callable[[Mapping[str, str]], Sequence[proto.AgentInterface]]
 type TenantAuthorizer = Callable[[AgentContext, str], bool | Awaitable[bool]]
 
@@ -260,6 +262,34 @@ def _service_errors() -> Iterator[None]:
         raise error_type(message) from None
 
 
+def _media_types(modes: Sequence[str]) -> tuple[str, ...]:
+    return tuple(_LEGACY_MEDIA_TYPES.get(mode, mode) for mode in modes)
+
+
+def _effective_capabilities(service: A2AService, options: A2ABindingsConfig) -> proto.AgentCapabilities:
+    capabilities = proto.AgentCapabilities()
+    if options.card_template is not None:
+        capabilities.CopyFrom(options.card_template.capabilities)
+    local_card = service.config.agent_card
+    defaults = local_card.capabilities if local_card is not None else models.AgentCapabilities()
+    capabilities.streaming = (
+        service.config.enable_streaming
+        and defaults.streaming
+        and (not capabilities.HasField("streaming") or capabilities.streaming)
+    )
+    capabilities.push_notifications = (
+        service.config.enable_push_notifications
+        and defaults.push_notifications
+        and (not capabilities.HasField("push_notifications") or capabilities.push_notifications)
+    )
+    capabilities.extended_agent_card = (
+        service.config.extended_card is not None
+        and defaults.extended_card
+        and (not capabilities.HasField("extended_agent_card") or capabilities.extended_agent_card)
+    )
+    return capabilities
+
+
 def build_agent_card(
     service: A2AService,
     options: A2ABindingsConfig,
@@ -280,27 +310,27 @@ def build_agent_card(
         for field in ("supportedInterfaces", "capabilities", "signatures"):
             data.pop(field, None)
         ParseDict(data, result)
+        result.version = local_card.version
+        result.default_input_modes[:] = _media_types(local_card.default_input_modes)
+        result.default_output_modes[:] = _media_types(local_card.default_output_modes)
     if template is not None:
         settings = proto.AgentCard()
         settings.CopyFrom(template)
         for field in ("supported_interfaces", "signatures", "skills"):
             settings.ClearField(field)
+        if settings.default_input_modes:
+            result.ClearField("default_input_modes")
+        if settings.default_output_modes:
+            result.ClearField("default_output_modes")
         result.MergeFrom(settings)
         known = {skill.id for skill in template.skills}
         projected = [skill for skill in result.skills if skill.id not in known]
         result.ClearField("skills")
         result.skills.extend((*template.skills, *projected))
     result.supported_interfaces.extend(interfaces)
-    local_capabilities = local_card.capabilities if local_card is not None else None
-    result.capabilities.streaming = service.config.enable_streaming and (
-        local_capabilities.streaming if local_capabilities is not None else True
-    )
-    result.capabilities.push_notifications = service.config.enable_push_notifications and (
-        local_capabilities.push_notifications if local_capabilities is not None else True
-    )
-    result.capabilities.extended_agent_card = service.config.extended_card is not None and (
-        local_capabilities.extended_card if local_capabilities is not None else True
-    )
+    if not result.version:
+        result.version = "1.0"
+    result.capabilities.CopyFrom(_effective_capabilities(service, options))
     if options.card_signer is not None:
         result = options.card_signer(result)
     return result
@@ -325,6 +355,13 @@ class A2ARequestHandler(RequestHandler):
         self.service = service
         self.options = options or A2ABindingsConfig()
         self._resolve_interfaces = resolve_interfaces
+        self._capabilities = _effective_capabilities(service, self.options)
+        template = self.options.card_template
+        local_card = service.config.agent_card
+        input_modes: Sequence[str] = tuple(template.default_input_modes) if template is not None else ()
+        if not input_modes and local_card is not None:
+            input_modes = local_card.default_input_modes
+        self._input_modes = frozenset(self._media_type(mode) for mode in _media_types(input_modes))
         service.push_dispatcher.event_serializer = serialize_push_event
 
     def card(self, headers: Mapping[str, str], *, extended: models.AgentCard | None = None) -> proto.AgentCard | None:
@@ -337,15 +374,14 @@ class A2ARequestHandler(RequestHandler):
         version = headers.get("a2a-version") or headers.get("A2A-Version") or "0.3"
         if not isinstance(version, str) or _VERSION.fullmatch(version.strip()) is None:
             raise errors.VersionNotSupportedError("This interface supports A2A version 1.0")
-        template = self.options.card_template
-        if template is not None:
-            missing = {
-                ext.uri for ext in template.capabilities.extensions if ext.required
-            } - context.requested_extensions
-            if missing:
-                raise errors.ExtensionSupportRequiredError(data={"requiredExtensions": sorted(missing)})
+        missing = {ext.uri for ext in self._capabilities.extensions if ext.required} - context.requested_extensions
+        if missing:
+            raise errors.ExtensionSupportRequiredError(data={"requiredExtensions": sorted(missing)})
         validate_proto_required_fields(request)
         identity = context.state.get(AGENT_CONTEXT)
+        if identity is None and (load_context := context.state.get(AGENT_CONTEXT_LOADER)) is not None:
+            identity = await load_context()
+            context.state[AGENT_CONTEXT] = identity
         caller = identity if isinstance(identity, AgentContext) else AgentContext()
         field_tenant = str(getattr(request, "tenant", ""))
         if context.tenant and field_tenant and context.tenant != field_tenant:
@@ -360,13 +396,37 @@ class A2ARequestHandler(RequestHandler):
                 raise errors.InvalidParamsError("Tenant is unavailable to this caller")
         return caller, tenant
 
-    async def on_message_send(self, params: proto.SendMessageRequest, context: ServerCallContext) -> proto.Task:
+    @staticmethod
+    def _media_type(value: str) -> str:
+        return value.partition(";")[0].strip().lower()
+
+    def _require_push(self) -> None:
+        if not self._capabilities.push_notifications:
+            raise errors.PushNotificationNotSupportedError
+
+    def _incoming(self, params: proto.SendMessageRequest) -> tuple[models.Message, models.A2ASendOptions]:
+        if self._input_modes:
+            for part in params.message.parts:
+                kind = self._media_type(part.media_type)
+                general = kind.partition("/")[0] + "/*"
+                if kind and not self._input_modes.intersection((kind, general, "*/*")):
+                    raise errors.ContentTypeNotSupportedError
+        options = _send_options(params)
+        if options.push_notification_config is not None:
+            self._require_push()
+        return _message_from_wire(params.message), options
+
+    async def on_message_send(
+        self, params: proto.SendMessageRequest, context: ServerCallContext
+    ) -> proto.Task | proto.Message:
         """Start or continue a task using the caller's authorization."""
         caller, tenant = await self._context(params, context)
+        message, options = self._incoming(params)
         with _service_errors():
-            result = await self.service.send_message(
-                _message_from_wire(params.message), caller, tenant=tenant, options=_send_options(params)
-            )
+            reply = await self.service.respond_direct(message, caller, tenant=tenant, options=options)
+            if reply is not None:
+                return _message_to_wire(reply)
+            result = await self.service.send_message(message, caller, tenant=tenant, options=options)
         wire = _event_to_wire(result)
         assert isinstance(wire, proto.Task)
         return wire
@@ -378,12 +438,15 @@ class A2ARequestHandler(RequestHandler):
     ) -> AsyncGenerator[WireEvent]:
         """Send a message and stream official snapshots and updates."""
         caller, tenant = await self._context(params, context)
-        if not self.service.config.enable_streaming:
+        if not self._capabilities.streaming:
             raise errors.UnsupportedOperationError("A2A streaming is disabled")
+        message, options = self._incoming(params)
         with _service_errors():
-            stream = self.service.send_streaming_message(
-                _message_from_wire(params.message), caller, tenant=tenant, options=_send_options(params)
-            )
+            reply = await self.service.respond_direct(message, caller, tenant=tenant, options=options)
+            if reply is not None:
+                yield _message_to_wire(reply)
+                return
+            stream = self.service.send_streaming_message(message, caller, tenant=tenant, options=options)
             async with aclosing(stream):
                 async for event in stream:
                     yield _event_to_wire(event)
@@ -407,12 +470,15 @@ class A2ARequestHandler(RequestHandler):
     ) -> proto.ListTasksResponse:
         """Filter tasks within the caller's scope and return a server-issued page."""
         caller, tenant = await self._context(params, context)
+        status = _STATE_NAMES.get(params.status)
+        if status is None and params.status != proto.TASK_STATE_UNSPECIFIED:
+            raise errors.InvalidParamsError("Unknown A2A task status")
         with _service_errors():
             page = self.service.list_tasks(
                 caller,
                 tenant=tenant,
                 context_id=params.context_id or None,
-                status=_STATE_NAMES.get(params.status),
+                status=status,
                 page_size=params.page_size if params.HasField("page_size") else 50,
                 page_token=params.page_token or None,
                 history_length=params.history_length if params.HasField("history_length") else None,
@@ -444,7 +510,7 @@ class A2ARequestHandler(RequestHandler):
     ) -> AsyncGenerator[WireEvent]:
         """Subscribe to a caller-owned task's remaining events."""
         caller, tenant = await self._context(params, context)
-        if not self.service.config.enable_streaming:
+        if not self._capabilities.streaming:
             raise errors.UnsupportedOperationError("A2A streaming is disabled")
         with _service_errors():
             async with aclosing(self.service.subscribe_to_task(params.id, caller, tenant=tenant)) as stream:
@@ -458,6 +524,7 @@ class A2ARequestHandler(RequestHandler):
     ) -> proto.TaskPushNotificationConfig:
         """Set up webhook delivery for a caller-owned task."""
         caller, tenant = await self._context(params, context)
+        self._require_push()
         with _service_errors():
             config = await self.service.create_push_notification_config(
                 params.task_id,
@@ -475,6 +542,7 @@ class A2ARequestHandler(RequestHandler):
     ) -> proto.TaskPushNotificationConfig:
         """Get a caller-owned task's webhook configuration."""
         caller, tenant = await self._context(params, context)
+        self._require_push()
         with _service_errors():
             return _push_to_wire(
                 self.service.get_push_notification_config(params.task_id, params.id, caller, tenant=tenant), tenant
@@ -487,6 +555,7 @@ class A2ARequestHandler(RequestHandler):
     ) -> proto.ListTaskPushNotificationConfigsResponse:
         """List the available webhook configurations for the task."""
         caller, tenant = await self._context(params, context)
+        self._require_push()
         with _service_errors():
             page = self.service.list_push_notification_configs(
                 params.task_id,
@@ -507,6 +576,7 @@ class A2ARequestHandler(RequestHandler):
     ) -> None:
         """Remove an existing webhook configuration."""
         caller, tenant = await self._context(params, context)
+        self._require_push()
         with _service_errors():
             self.service.delete_push_notification_config(params.task_id, params.id, caller, tenant=tenant)
 
@@ -517,6 +587,8 @@ class A2ARequestHandler(RequestHandler):
     ) -> proto.AgentCard:
         """Return a signed extended card only after the service authorizes the caller."""
         caller, _ = await self._context(params, context)
+        if not self._capabilities.extended_agent_card:
+            raise errors.UnsupportedOperationError("An extended A2A Agent Card is unavailable")
         headers = context.state.get("headers", {})
         with _service_errors():
             local = self.service.get_extended_agent_card(caller, headers=headers)

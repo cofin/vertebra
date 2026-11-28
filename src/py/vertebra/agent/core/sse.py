@@ -55,27 +55,28 @@ class SseReplayBuffer:
     def __init__(self, capacity: int = 1024) -> None:
         self.capacity = capacity
         self._buffer: deque[SseFrame] = deque(maxlen=capacity)
+        self._evicted = False
 
     def append(self, frame: SseFrame) -> None:
         """Append a frame to the replay ring buffer."""
+        if len(self._buffer) == self.capacity:
+            self._evicted = True
         self._buffer.append(frame)
 
     def replay_since(self, last_event_id: str) -> list[SseFrame]:
-        """Return frames recorded strictly after the given last_event_id."""
+        """Return frames after a cursor or all retained frames if the cursor is unavailable."""
+        frames = self.replay_since_checked(last_event_id)
+        return list(self._buffer) if frames is None else frames
+
+    def replay_since_checked(self, last_event_id: str) -> list[SseFrame] | None:
+        """Return retained events or signal that the reader's position was evicted."""
         frames = list(self._buffer)
         if not last_event_id:
-            return frames
-
-        found_index = -1
+            return None if self._evicted else frames
         for idx, frame in enumerate(frames):
             if frame.id == last_event_id:
-                found_index = idx
-                break
-
-        if found_index == -1:
-            return frames
-
-        return frames[found_index + 1 :]
+                return frames[idx + 1 :]
+        return None
 
     def all_frames(self) -> tuple[SseFrame, ...]:
         """Return all currently buffered frames in chronological order."""
@@ -125,6 +126,11 @@ class SseStreamBroker:
         """Return frames retained after a subscriber's last delivered event."""
         buffer = self._buffers.get(session_id)
         return buffer.replay_since(last_event_id) if buffer is not None else []
+
+    def replay_after_checked(self, session_id: str, last_event_id: str) -> list[SseFrame] | None:
+        """Return events after a cursor and report when history no longer contains it."""
+        buffer = self._buffers.get(session_id)
+        return buffer.replay_since_checked(last_event_id) if buffer is not None else ([] if not last_event_id else None)
 
     def open_stream(
         self,
@@ -373,6 +379,18 @@ class CacheSseStreamBroker(SseStreamBroker):
         self._save_frames(session_id, frames)
         self._register_session(session_id)
         return super().publish(session_id, frame)
+
+    def replay_after_checked(self, session_id: str, last_event_id: str) -> list[SseFrame] | None:
+        """Read the shared replay cursor, including frames published by another worker."""
+        frames = self._load_frames(session_id)
+        if not frames:
+            return super().replay_after_checked(session_id, last_event_id)
+        if not last_event_id:
+            return frames
+        for index, frame in enumerate(frames):
+            if frame.id == last_event_id:
+                return frames[index + 1 :]
+        return None
 
     def broadcast(self, frame: SseFrame, session_ids: Sequence[str] | None = None) -> int:
         """Broadcast a frame to specified sessions or all locally and remotely known sessions."""
