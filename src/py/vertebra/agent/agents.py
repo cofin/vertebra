@@ -5,16 +5,25 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra.agent.core.schema import Tool, ToolCall
+from vertebra.agent.core.schema import Tool, ToolCall, ToolResult
 
 __all__ = (
     "TRANSFER_TOOL_NAME",
     "Agent",
     "AgentGroup",
     "AgentMessage",
+    "ProviderReplay",
 )
 
 TRANSFER_TOOL_NAME: str = "transfer_to_agent"
+
+
+class ProviderReplay(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Opaque response state for the originating provider endpoint and model."""
+
+    provider_key: str
+    model: str
+    state: dict[str, Any]
 
 
 class AgentMessage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -32,6 +41,16 @@ class AgentMessage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Tool invocations requested by an `"assistant"` turn."""
     metadata: dict[str, Any] = msgspec.field(default_factory=dict)
     """Arbitrary structured metadata attached to the message."""
+    tool_result: ToolResult | None = None
+    """Structured output or error for a tool result message."""
+    provider_replay: ProviderReplay | None = None
+    """Application-owned state for replay to the originating model endpoint."""
+    pending_agent: str | None = None
+    """Agent owning this tool batch while the turn waits for approval."""
+    pending_confirmation: str | None = None
+    """Internal reference to the outstanding approval decision."""
+    pending_approvals: tuple[str, ...] = ()
+    """Internal references to approvals retained until the full tool batch can run."""
 
 
 class Agent(msgspec.Struct, frozen=True, gc=False, kw_only=True):

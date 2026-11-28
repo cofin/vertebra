@@ -7,7 +7,7 @@ and multi-subscriber stream brokers for streaming agentic responses.
 
 import contextlib
 from collections import deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 
 import anyio
 import msgspec
@@ -108,6 +108,24 @@ class SseStreamBroker:
         _, recv_stream, replay_buf = self._subscribe_raw(session_id, last_event_id=last_event_id)
         return recv_stream, replay_buf
 
+    @contextlib.contextmanager
+    def replay_subscription(
+        self,
+        session_id: str,
+        last_event_id: str = "",
+    ) -> Iterator[tuple[MemoryObjectReceiveStream[SseFrame], list[SseFrame]]]:
+        """Take a replay snapshot and subscribe to subsequent frames until the caller leaves."""
+        send_stream, recv_stream, replay_buf = self._subscribe_raw(session_id)
+        try:
+            yield recv_stream, replay_buf.replay_since(last_event_id)
+        finally:
+            self._unsubscribe(session_id, send_stream, recv_stream)
+
+    def replay_after(self, session_id: str, last_event_id: str) -> list[SseFrame]:
+        """Return frames retained after a subscriber's last delivered event."""
+        buffer = self._buffers.get(session_id)
+        return buffer.replay_since(last_event_id) if buffer is not None else []
+
     def open_stream(
         self,
         session_id: str,
@@ -154,7 +172,7 @@ class SseStreamBroker:
                 send_stream.send_nowait(frame)
                 alive_streams.append(send_stream)
                 sent = True
-            except anyio.ClosedResourceError:
+            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
                 pass
             except anyio.WouldBlock:
                 alive_streams.append(send_stream)
@@ -229,6 +247,14 @@ class SseStreamBroker:
         else:
             self._owner_stream_counts[owner_id] = current - 1
 
+        self._unsubscribe(session_id, send_stream, recv_stream)
+
+    def _unsubscribe(
+        self,
+        session_id: str,
+        send_stream: MemoryObjectSendStream[SseFrame],
+        recv_stream: MemoryObjectReceiveStream[SseFrame],
+    ) -> None:
         subscribers = self._subscribers.get(session_id)
         if subscribers is not None:
             remaining = [stream for stream in subscribers if stream is not send_stream]

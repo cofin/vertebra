@@ -6,8 +6,11 @@ human-in-the-loop confirmation gates, and owner-isolated session histories.
 """
 
 import asyncio
+import logging
+import time
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from contextlib import aclosing
 from typing import Any, Literal
 
 import msgspec
@@ -15,8 +18,8 @@ import msgspec
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall
-from vertebra.agent.core.sse import SseFrame, SseStreamBroker
-from vertebra.agent.runtime import AgentRuntime, TurnRequest, TurnResponse
+from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame, SseStreamBroker
+from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.agent.sessions import ANONYMOUS_OWNER, AgentSessionStore, MemorySessionStore
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -30,6 +33,10 @@ __all__ = [
     "SessionNotFoundError",
     "TurnResult",
 ]
+
+_TERMINAL_EVENTS = frozenset({"done", "error", "confirmation_required"})
+_PRIVATE_MESSAGE_FIELDS = ("provider_replay", "pending_agent", "pending_confirmation", "pending_approvals")
+_LOGGER = logging.getLogger(__name__)
 
 
 class SessionNotFoundError(Exception):
@@ -56,6 +63,7 @@ class TurnResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     tool_calls: tuple[ToolCall, ...] = ()
     usage: GenAiUsage | None = None
     confirmation_token: str | None = None
+    status: Literal["completed", "confirmation_required", "budget_exceeded", "cancelled", "error"] = "completed"
 
 
 class QueuedTurnTicket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -82,6 +90,14 @@ class SessionHistory(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     messages: tuple[AgentMessage, ...] = ()
 
 
+class _QueuedTurn(msgspec.Struct, gc=False, kw_only=True):
+    """Owner and lifecycle state for a process-local turn stream."""
+
+    owner: str
+    terminal: SseFrame | None = None
+    expires_at: float | None = None
+
+
 class AgentChatController:
     """Controller providing unified HTTP, SSE, and session operations for AgentRuntime."""
 
@@ -99,6 +115,11 @@ class AgentChatController:
         self.base_path = base_path.rstrip("/")
         self.queue_service = queue_service
         self.stream_broker = stream_broker if stream_broker is not None else SseStreamBroker()
+        self._replay_ttl_seconds = (
+            self.stream_broker.ttl_seconds if isinstance(self.stream_broker, CacheSseStreamBroker) else 3600.0
+        )
+        self._queued_turns: dict[str, _QueuedTurn] = {}
+        self._background_tasks: set[asyncio.Task[None]] = set()
 
     async def chat(
         self,
@@ -107,52 +128,14 @@ class AgentChatController:
         context: AgentContext | None = None,
     ) -> AsyncIterable[bytes]:
         """Stream conversational agent responses as Server-Sent Events."""
+        context = context or AgentContext.current()
         owner = self._resolve_owner(context)
         session_id = request.session_id or f"sess_{uuid.uuid4().hex[:12]}"
 
         async def _generator() -> AsyncIterator[bytes]:
-            async with self.session_store.lock(owner, session_id):
-                history = await self.session_store.load(owner, session_id) or []
-                turn_req = TurnRequest(
-                    session_id=session_id,
-                    message=request.message,
-                    agent_name=request.agent_name,
-                    confirmation_token=request.confirmation_token,
-                    history=tuple(history),
-                    metadata=request.metadata,
-                )
-
-                collected_text: list[str] = []
-                tool_calls: list[ToolCall] = []
-                frame_idx = 0
-
-                async for frame in self.runtime.stream_turn(turn_req, context=context):
-                    frame_idx += 1
-                    if frame.event_type == "delta" and frame.text:
-                        collected_text.append(frame.text)
-                    elif frame.event_type == "tool_call":
-                        tool_calls.append(
-                            ToolCall(
-                                id=frame.call_id or "",
-                                name=frame.tool_name or "",
-                                arguments=frame.payload or {},
-                            )
-                        )
-
-                    sse_frame = frame.to_sse_frame(str(frame_idx))
-                    yield sse_frame.encode()
-
-                full_text = "".join(collected_text)
-                updated_history = list(history)
-                updated_history.append(AgentMessage(role="user", content=request.message))
-                updated_history.append(
-                    AgentMessage(
-                        role="assistant",
-                        content=full_text,
-                        tool_calls=tuple(tool_calls),
-                    )
-                )
-                await self.session_store.save(owner, session_id, updated_history)
+            async with aclosing(self._stream_turn(request, owner, session_id, context=context)) as frames:
+                async for frame in frames:
+                    yield frame.encode()
 
         return _generator()
 
@@ -163,42 +146,25 @@ class AgentChatController:
         context: AgentContext | None = None,
     ) -> TurnResult:
         """Execute a complete conversational turn synchronously."""
+        context = context or AgentContext.current()
         owner = self._resolve_owner(context)
         session_id = request.session_id or f"sess_{uuid.uuid4().hex[:12]}"
 
         async with self.session_store.lock(owner, session_id):
-            history = await self.session_store.load(owner, session_id) or []
-            turn_req = TurnRequest(
-                session_id=session_id,
-                message=request.message,
-                agent_name=request.agent_name,
-                confirmation_token=request.confirmation_token,
-                history=tuple(history),
-                metadata=request.metadata,
-            )
+            turn_req = await self._load_turn(request, owner, session_id)
+            response = await self.runtime.run_turn(turn_req, context=context)
+            await self.session_store.save(owner, session_id, response.messages)
 
-            turn_resp: TurnResponse = await self.runtime.run_turn(turn_req, context=context)
-
-            updated_history = list(history)
-            updated_history.append(AgentMessage(role="user", content=request.message))
-            updated_history.append(
-                AgentMessage(
-                    role="assistant",
-                    content=turn_resp.response,
-                    tool_calls=turn_resp.tool_calls,
-                )
-            )
-            await self.session_store.save(owner, session_id, updated_history)
-
-            return TurnResult(
-                session_id=session_id,
-                turn_id=turn_resp.turn_id,
-                agent_name=turn_resp.agent_name,
-                response=turn_resp.response,
-                tool_calls=turn_resp.tool_calls,
-                usage=turn_resp.usage,
-                confirmation_token=turn_resp.confirmation_token,
-            )
+        return TurnResult(
+            session_id=session_id,
+            turn_id=response.turn_id,
+            agent_name=response.agent_name,
+            response=response.response,
+            tool_calls=response.tool_calls,
+            usage=response.usage,
+            confirmation_token=response.confirmation_token,
+            status=response.status,
+        )
 
     async def turns_async(
         self,
@@ -206,88 +172,100 @@ class AgentChatController:
         *,
         context: AgentContext | None = None,
     ) -> QueuedTurnTicket:
-        """Enqueue a conversational turn for asynchronous execution and return a stream ticket."""
+        """Start a process-local background turn and return its stream ticket."""
+        context = context or AgentContext.current()
         owner = self._resolve_owner(context)
         session_id = request.session_id or f"sess_{uuid.uuid4().hex[:12]}"
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
-        stream_url = f"{self.base_path}/turns/{turn_id}/stream"
+        self._prune_streams()
+        queued = _QueuedTurn(owner=owner)
+        self._queued_turns[turn_id] = queued
 
         async def _background_task() -> None:
-            async with self.session_store.lock(owner, session_id):
-                history = await self.session_store.load(owner, session_id) or []
-                turn_req = TurnRequest(
-                    session_id=session_id,
-                    turn_id=turn_id,
-                    message=request.message,
-                    agent_name=request.agent_name,
-                    confirmation_token=request.confirmation_token,
-                    history=tuple(history),
-                    metadata=request.metadata,
-                )
+            frame_idx = 0
+            try:
+                async with aclosing(
+                    self._stream_turn(request, owner, session_id, turn_id=turn_id, context=context)
+                ) as frames:
+                    async for frame in frames:
+                        frame_idx += 1
+                        self.stream_broker.publish(turn_id, frame)
+                        if frame.event in _TERMINAL_EVENTS:
+                            queued.terminal = frame
+            except (Exception, asyncio.CancelledError) as exc:
+                if queued.terminal is None:
+                    queued.terminal = AgentStreamFrame(
+                        turn_id=turn_id,
+                        event_type="error",
+                        agent_name=request.agent_name or "",
+                        text="Agent turn was cancelled"
+                        if isinstance(exc, asyncio.CancelledError)
+                        else "Agent turn failed",
+                    ).to_sse_frame(str(frame_idx + 1))
+                    self.stream_broker.publish(turn_id, queued.terminal)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                _LOGGER.warning("Agent turn %s failed (%s)", turn_id, type(exc).__name__)
+            finally:
+                if self._replay_ttl_seconds is not None:
+                    queued.expires_at = time.monotonic() + self._replay_ttl_seconds
+                self.stream_broker.disconnect(turn_id)
 
-                frame_idx = 0
-                collected_text: list[str] = []
-                tool_calls: list[ToolCall] = []
-
-                async for frame in self.runtime.stream_turn(turn_req, context=context):
-                    frame_idx += 1
-                    if frame.event_type == "delta" and frame.text:
-                        collected_text.append(frame.text)
-                    elif frame.event_type == "tool_call":
-                        tool_calls.append(
-                            ToolCall(
-                                id=frame.call_id or "",
-                                name=frame.tool_name or "",
-                                arguments=frame.payload or {},
-                            )
-                        )
-
-                    sse_frame = frame.to_sse_frame(str(frame_idx))
-                    self.stream_broker.publish(turn_id, sse_frame)
-
-                done_frame = SseFrame(id=str(frame_idx + 1), event="done", data="{}")
-                self.stream_broker.publish(turn_id, done_frame)
-
-                full_text = "".join(collected_text)
-                updated_history = list(history)
-                updated_history.append(AgentMessage(role="user", content=request.message))
-                updated_history.append(
-                    AgentMessage(
-                        role="assistant",
-                        content=full_text,
-                        tool_calls=tuple(tool_calls),
-                    )
-                )
-                await self.session_store.save(owner, session_id, updated_history)
-
-        asyncio.create_task(_background_task())
+        task = asyncio.create_task(_background_task())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
         return QueuedTurnTicket(
             turn_id=turn_id,
             session_id=session_id,
-            stream_url=stream_url,
-            status="queued",
+            stream_url=f"{self.base_path}/turns/{turn_id}/stream",
         )
 
     async def get_turn_stream(
         self,
         turn_id: str,
         last_event_id: str | None = None,
+        *,
+        context: AgentContext | None = None,
     ) -> AsyncIterable[bytes]:
-        """Subscribe to an ongoing or finished turn's SSE event stream with Last-Event-ID replay."""
-        recv_stream, replay_buffer = self.stream_broker.subscribe(turn_id, last_event_id=last_event_id)
+        """Subscribe to an owner-scoped turn stream with Last-Event-ID replay."""
+        self._prune_streams()
+        queued = self._queued_turns.get(turn_id)
+        if queued is None or queued.owner != self._resolve_owner(context):
+            raise SessionNotFoundError(f"Turn '{turn_id}' not found")
 
         async def _generator() -> AsyncIterator[bytes]:
-            for replay_frame in replay_buffer.replay_since(last_event_id or ""):
-                yield replay_frame.encode()
-                if replay_frame.event == "done":
-                    return
+            terminal = queued.terminal
+            if terminal is not None and terminal.id == last_event_id:
+                return
 
-            async with recv_stream:
-                async for live_frame in recv_stream:
-                    yield live_frame.encode()
-                    if live_frame.event == "done":
-                        break
+            latest_id = 0
+
+            async def _frames() -> AsyncGenerator[SseFrame]:
+                with self.stream_broker.replay_subscription(turn_id, last_event_id or "") as (recv_stream, replay):
+                    for frame in replay:
+                        yield frame
+                    if terminal is None:
+                        async for frame in recv_stream:
+                            if latest_id and int(frame.id) > latest_id + 1:
+                                for retained in self.stream_broker.replay_after(turn_id, str(latest_id)):
+                                    yield retained
+                            yield frame
+
+                for frame in self.stream_broker.replay_after(turn_id, str(latest_id)):
+                    yield frame
+                if queued.terminal is not None:
+                    yield queued.terminal
+
+            async with aclosing(_frames()) as frames:
+                async for frame in frames:
+                    frame_id = int(frame.id)
+                    if frame_id <= latest_id:
+                        continue
+                    latest_id = frame_id
+                    yield frame.encode()
+                    if frame.event in _TERMINAL_EVENTS:
+                        return
 
         return _generator()
 
@@ -299,7 +277,8 @@ class AgentChatController:
         context: AgentContext | None = None,
     ) -> dict[str, Any]:
         """Approve or reject a human-in-the-loop tool execution ticket."""
-        owner = self._resolve_owner(context)
+        context = context or AgentContext.current()
+        owner = context.identity.owner_key() if context is not None else None
         if decision.decision == "approve":
             success = self.runtime.confirmation_gate.approve(token, owner_id=owner)
         else:
@@ -321,7 +300,15 @@ class AgentChatController:
         messages = await self.session_store.load(owner, session_id)
         if messages is None:
             raise SessionNotFoundError(f"Session '{session_id}' not found for owner '{owner}'")
-        return SessionHistory(session_id=session_id, owner=owner, messages=tuple(messages))
+        public_messages = tuple(
+            msgspec.structs.replace(
+                message, provider_replay=None, pending_agent=None, pending_confirmation=None, pending_approvals=()
+            )
+            if any(getattr(message, field) for field in _PRIVATE_MESSAGE_FIELDS)
+            else message
+            for message in messages
+        )
+        return SessionHistory(session_id=session_id, owner=owner, messages=public_messages)
 
     async def delete_session(
         self,
@@ -331,7 +318,8 @@ class AgentChatController:
     ) -> None:
         """Delete conversation history for an owner-scoped session."""
         owner = self._resolve_owner(context)
-        await self.session_store.delete(owner, session_id)
+        async with self.session_store.lock(owner, session_id):
+            await self.session_store.delete(owner, session_id)
 
     async def handle_request(
         self,
@@ -375,7 +363,11 @@ class AgentChatController:
             if len(parts) == 2 and parts[1] == "stream":
                 turn_id = parts[0]
                 last_event_id = headers.get("last-event-id") or headers.get("Last-Event-ID")
-                stream_iter = await self.get_turn_stream(turn_id, last_event_id=last_event_id)
+                try:
+                    stream_iter = await self.get_turn_stream(turn_id, last_event_id=last_event_id, context=context)
+                except SessionNotFoundError as err:
+                    err_payload = {"error": "not_found", "message": str(err)}
+                    return 404, {"content-type": "application/json"}, encode_json_bytes(err_payload)
                 resp_headers = {
                     "content-type": "text/event-stream",
                     "cache-control": "no-cache",
@@ -399,7 +391,11 @@ class AgentChatController:
             if method == "GET":
                 try:
                     history = await self.get_session(session_id, context=context)
-                    return 200, {"content-type": "application/json"}, encode_json_bytes(history)
+                    payload = msgspec.to_builtins(history)
+                    for message in payload["messages"]:
+                        for field in _PRIVATE_MESSAGE_FIELDS:
+                            message.pop(field, None)
+                    return 200, {"content-type": "application/json"}, encode_json_bytes(payload)
                 except SessionNotFoundError as err:
                     err_payload = {"error": "not_found", "message": str(err)}
                     return 404, {"content-type": "application/json"}, encode_json_bytes(err_payload)
@@ -408,6 +404,64 @@ class AgentChatController:
                 return 204, {}, b""
 
         return 404, {"content-type": "application/json"}, b'{"error": "not_found"}'
+
+    async def _load_turn(
+        self,
+        request: ChatRequest,
+        owner: str,
+        session_id: str,
+        turn_id: str | None = None,
+    ) -> TurnRequest:
+        history = await self.session_store.load(owner, session_id) or []
+        return TurnRequest(
+            session_id=session_id,
+            turn_id=turn_id,
+            message=request.message,
+            agent_name=request.agent_name,
+            confirmation_token=request.confirmation_token,
+            history=tuple(history),
+            metadata=request.metadata,
+        )
+
+    async def _stream_turn(
+        self,
+        request: ChatRequest,
+        owner: str,
+        session_id: str,
+        *,
+        turn_id: str | None = None,
+        context: AgentContext | None = None,
+    ) -> AsyncGenerator[SseFrame]:
+        terminal: SseFrame | None = None
+        async with self.session_store.lock(owner, session_id):
+            turn_req = await self._load_turn(request, owner, session_id, turn_id)
+
+            async def _persist(response: TurnResponse) -> None:
+                await self.session_store.save(owner, session_id, response.messages)
+
+            frame_idx = 0
+            async with aclosing(self.runtime.stream_turn(turn_req, context=context, on_complete=_persist)) as frames:
+                async for frame in frames:
+                    frame_idx += 1
+                    sse_frame = frame.to_sse_frame(str(frame_idx))
+                    if sse_frame.event in _TERMINAL_EVENTS:
+                        terminal = sse_frame
+                        break
+                    yield sse_frame
+
+        if terminal is not None:
+            yield terminal
+
+    def _prune_streams(self) -> None:
+        now = time.monotonic()
+        expired = [
+            turn_id
+            for turn_id, turn in self._queued_turns.items()
+            if turn.expires_at is not None and turn.expires_at <= now
+        ]
+        for turn_id in expired:
+            self._queued_turns.pop(turn_id, None)
+            self.stream_broker.close_session(turn_id)
 
     def _resolve_owner(self, context: AgentContext | None) -> str:
         ctx = context or AgentContext.current()

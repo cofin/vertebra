@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from litestar import Request as LitestarRequest
     from litestar import Response as LitestarResponse
 
+    from vertebra.agent.core.identity import IdentitySource
+
 __all__ = [
     "AgentPlugin",
     "AgentPluginConfig",
@@ -48,10 +50,12 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Pre-configured `AgentRuntime` instance executing multi-turn agent requests."""
     agent_base_path: str = "/agent"
     """HTTP route prefix for chat, turn streaming, confirmation, and session endpoints."""
+    identity_source: "IdentitySource | None" = None
+    """Optional trusted caller identity policy for the agent chat routes."""
     observability: AgentTelemetryRecorder | None = None
     """OpenTelemetry `gen_ai.*` span and audit recorder attached to protocol services."""
     queue_service: Any = None
-    """Optional background `QueueService` for durable async turn execution."""
+    """Optional queue service reference for integrations that schedule agent work."""
     session_store: Any = None
     """Optional `AgentSessionStore` backend persisting multi-turn conversation history."""
     skills: MCPSkillsConfig | SkillCatalog | None = None
@@ -160,34 +164,23 @@ class AgentPlugin:
 
         ctrl = self.chat_controller
 
-        @app.post(f"{prefix}/chat")
-        async def _chat_endpoint(body: bytes) -> Any:
-            return await ctrl.handle_request("POST", f"{prefix}/chat", {}, body)
+        async def _chat_endpoint(request: Any) -> tuple[int, dict[str, str], bytes | AsyncIterable[bytes]]:
+            headers = self._header_dict(request.headers)
+            context = AgentContext.current() or AgentContext.from_scope(
+                request.asgi_scope().copy(), identity_source=self.config.identity_source
+            )
+            return await ctrl.handle_request(request.method, request.path, headers, request.body or b"", context)
 
-        @app.post(f"{prefix}/turns")
-        async def _turns_endpoint(body: bytes) -> Any:
-            return await ctrl.handle_request("POST", f"{prefix}/turns", {}, body)
-
-        @app.post(f"{prefix}/turns/async")
-        async def _turns_async_endpoint(body: bytes) -> Any:
-            return await ctrl.handle_request("POST", f"{prefix}/turns/async", {}, body)
-
-        @app.get(f"{prefix}/turns/{{turn_id}}/stream")
-        async def _turns_stream_endpoint(turn_id: str, headers: dict[str, str] | None = None) -> Any:
-            req_headers = headers or {}
-            return await ctrl.handle_request("GET", f"{prefix}/turns/{turn_id}/stream", req_headers, b"")
-
-        @app.post(f"{prefix}/confirmations/{{token}}")
-        async def _confirmations_endpoint(token: str, body: bytes) -> Any:
-            return await ctrl.handle_request("POST", f"{prefix}/confirmations/{token}", {}, body)
-
-        @app.get(f"{prefix}/sessions/{{session_id}}")
-        async def _sessions_get_endpoint(session_id: str) -> Any:
-            return await ctrl.handle_request("GET", f"{prefix}/sessions/{session_id}", {}, b"")
-
-        @app.delete(f"{prefix}/sessions/{{session_id}}")
-        async def _sessions_delete_endpoint(session_id: str) -> Any:
-            return await ctrl.handle_request("DELETE", f"{prefix}/sessions/{session_id}", {}, b"")
+        for method, path in (
+            ("POST", "/chat"),
+            ("POST", "/turns"),
+            ("POST", "/turns/async"),
+            ("GET", "/turns/{turn_id}/stream"),
+            ("POST", "/confirmations/{token}"),
+            ("GET", "/sessions/{session_id}"),
+            ("DELETE", "/sessions/{session_id}"),
+        ):
+            app._route(method, f"{prefix}{path}")(_chat_endpoint)
 
     def on_app_init(self, app_config: Any) -> Any:
         """Litestar InitPluginProtocol callback auto-discovering handlers and mounting routes."""

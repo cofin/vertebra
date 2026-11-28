@@ -47,6 +47,7 @@ from vertebra.agent import (
     SessionNotFoundError,
     SQLSpecSessionStore,
     Tool,
+    TurnBudget,
     TurnRequest,
     Workflow,
     WorkflowContext,
@@ -57,7 +58,7 @@ from vertebra.agent import (
 )
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.mcp.controllers import SkillController
-from vertebra.agent.runtime import ConfirmationCapacityError, ModelProvider
+from vertebra.agent.runtime import ConfirmationCapacityError, ModelProvider, RetryPolicy
 from vertebra.db.driver import DatabaseError
 from vertebra.framework._app import App
 from vertebra.framework.live import LiveStateRoom
@@ -717,6 +718,410 @@ async def test_agent_chat_controller_endpoints() -> None:
         msgspec.convert({"message": "hi", "unexpected_field": 1}, ChatRequest)
     with pytest.raises(msgspec.ValidationError):
         msgspec.convert({"decision": "approve", "unexpected_field": 1}, ConfirmationDecisionRequest)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["buffered", "sse", "queued"])
+async def test_chat_persists_complete_tool_round_in_all_modes(mode: str) -> None:
+    """A tool-only assistant message and its structured result survive the controller boundary."""
+    observed: list[tuple[AgentMessage, ...]] = []
+
+    class TranscriptProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            observed.append(tuple(messages))
+            if len(observed) == 1:
+                yield ModelDelta(event_type="tool_call", tool_name="lookup", call_id="lookup-1", arguments={})
+            else:
+                yield ModelDelta(event_type="delta", text="Available")
+
+    async def lookup() -> dict[str, int]:
+        return {"stock": 7}
+
+    owner = AgentContext(identity=CallerIdentity(user_id="owner", tenant_id="shop"))
+    outsider = AgentContext(identity=CallerIdentity(user_id="other", tenant_id="shop"))
+    agent = Agent(name="Inventory", tools=(Tool(name="lookup", description="Read stock", fn=lookup),))
+    controller = AgentChatController(AgentRuntime(agent=agent, model_provider=TranscriptProvider()))
+    request = ChatRequest(message="Is it in stock?", session_id="inventory")
+
+    if mode == "buffered":
+        result = await controller.turns(request, context=owner)
+        assert result.response == "Available"
+    else:
+        if mode == "queued":
+            ticket = await controller.turns_async(request, context=owner)
+            status, _, denied = await controller.handle_request("GET", ticket.stream_url, {}, b"", context=outsider)
+            assert status == 404
+            assert isinstance(denied, bytes)
+            status, _, stream = await controller.handle_request("GET", ticket.stream_url, {}, b"", context=owner)
+            assert status == 200
+        else:
+            stream = await controller.chat(request, context=owner)
+        assert not isinstance(stream, bytes)
+        with anyio.fail_after(2):
+            frames = [frame async for frame in stream]
+        assert sum(b"event: done\n" in frame for frame in frames) == 1
+
+    history = (await controller.get_session("inventory", context=owner)).messages
+    assert [message.role for message in history] == ["user", "assistant", "tool", "assistant"]
+    assert observed[1] == history[:3]
+    assert history[1].tool_calls[0].id == history[2].tool_call_id == "lookup-1"
+    assert history[2].tool_result is not None
+    assert history[2].tool_result.output == {"stock": 7}
+
+
+@pytest.mark.anyio
+async def test_live_queued_stream_recovers_burst_from_replay() -> None:
+    """Frames retained in replay are delivered even when the live subscriber queue fills."""
+    ready = anyio.Event()
+
+    class BurstProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="Opening")
+            await ready.wait()
+            for index in range(300):
+                yield ModelDelta(event_type="delta", text=f"Chunk {index}")
+
+    controller = AgentChatController(AgentRuntime(model_provider=BurstProvider()))
+    ticket = await controller.turns_async(ChatRequest(message="Hello"))
+    stream = aiter(await controller.get_turn_stream(ticket.turn_id))
+    with anyio.fail_after(2):
+        opening = await anext(stream)
+        assert opening.startswith(b"id: 1\n")
+        ready.set()
+        await anyio.wait_all_tasks_blocked()
+        frames = [frame async for frame in stream]
+
+    assert [int(frame.splitlines()[0].removeprefix(b"id: ")) for frame in frames] == list(range(2, 303))
+    assert b"event: done\n" in frames[-1]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("emit_before_failure", [False, True])
+async def test_stream_turn_retries_only_before_visible_output(emit_before_failure: bool) -> None:
+    """A transient provider failure retries only before the client sees any output."""
+    attempts = 0
+
+    class InterruptedProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                if emit_before_failure:
+                    yield ModelDelta(event_type="delta", text="Partial")
+                raise ConnectionError("Connection lost")
+            yield ModelDelta(event_type="delta", text="Recovered")
+
+    runtime = AgentRuntime(
+        model_provider=InterruptedProvider(),
+        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0),
+    )
+    frames = [frame async for frame in runtime.stream_turn(TurnRequest(prompt="Hello"))]
+    assert [frame.event_type for frame in frames] == ["delta", "error" if emit_before_failure else "done"]
+    assert frames[0].text == ("Partial" if emit_before_failure else "Recovered")
+    assert attempts == (1 if emit_before_failure else 2)
+
+
+@pytest.mark.anyio
+async def test_runtime_preserves_provider_stream_scopes_and_incremental_usage() -> None:
+    """Providers can wrap a stream in a deadline and emit multiple usage increments."""
+
+    class ScopedProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            with anyio.fail_after(2):
+                yield ModelDelta(event_type="delta", text="One", usage=GenAiUsage(input_tokens=3))
+                yield ModelDelta(event_type="delta", text=" two", usage=GenAiUsage(input_tokens=4))
+
+    runtime = AgentRuntime(model_provider=ScopedProvider())
+    request = TurnRequest(prompt="Hello", budget=TurnBudget(max_input_tokens=6))
+    response = await runtime.run_turn(request, context=AgentContext())
+
+    assert response.status == "budget_exceeded"
+    assert response.text == "One two"
+    assert response.usage is not None and response.usage.input_tokens == 7
+
+
+@pytest.mark.anyio
+async def test_runtime_resolves_configured_provider_after_handoff() -> None:
+    """The receiving specialist uses its configured provider for the next model step."""
+    triage = Agent(name="Triage")
+    billing = Agent(name="Billing")
+    triage_model = DummyMockModel(
+        [
+            ModelDelta(
+                event_type="tool_call",
+                tool_name="transfer_to_agent",
+                call_id="route-1",
+                arguments={"target_agent": "Billing"},
+            )
+        ]
+    )
+    billing_model = DummyMockModel([ModelDelta(event_type="delta", text="Billing can help.")])
+    runtime = AgentRuntime(
+        agent=AgentGroup("Support", [triage, billing]),
+        model_provider=triage_model,
+        model_providers={"Billing": billing_model},
+    )
+
+    response = await runtime.run_turn(TurnRequest(prompt="I need help with an invoice"))
+
+    assert response.status == "completed"
+    assert response.agent_name == "Billing"
+    assert response.text == "Billing can help."
+    assert triage_model.call_count == billing_model.call_count == 1
+    assert [message.role for message in response.messages] == ["user", "assistant", "tool", "assistant"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("authenticated", [False, True])
+async def test_chat_resumes_approved_tool_round_without_replanning(authenticated: bool) -> None:
+    """An approval resumes the stored call and keeps one transcript across entry points."""
+    writes: list[str] = []
+
+    async def save_note(text: str) -> str:
+        writes.append(text)
+        return "saved"
+
+    model = DummyMockModel(
+        [
+            ModelDelta(event_type="tool_call", tool_name="save_note", call_id="note-1", arguments={"text": "Draft"}),
+            ModelDelta(event_type="delta", text="Saved the note."),
+        ]
+    )
+    note_tool = Tool(name="save_note", description="Save a note", fn=save_note, requires_confirmation=True)
+    owner = AgentContext(identity=CallerIdentity(user_id="author")) if authenticated else None
+    controller = AgentChatController(AgentRuntime(agent=Agent(name="Notes", tools=(note_tool,)), model_provider=model))
+    paused = await controller.turns(ChatRequest(message="Save Draft as a note"), context=owner)
+    assert paused.confirmation_token is not None
+    assert writes == []
+    await controller.decide_confirmation(paused.confirmation_token, ConfirmationDecisionRequest(), context=owner)
+
+    stream = await controller.chat(
+        ChatRequest(message="", session_id=paused.session_id, confirmation_token=paused.confirmation_token),
+        context=owner,
+    )
+    frames = [frame async for frame in stream]
+
+    assert writes == ["Draft"]
+    assert any(b"Saved the note." in frame for frame in frames)
+    history = (await controller.get_session(paused.session_id, context=owner)).messages
+    assert [message.role for message in history] == ["user", "assistant", "tool", "assistant"]
+    assert history[2].tool_call_id == "note-1"
+
+
+@pytest.mark.anyio
+async def test_chat_persists_successful_tool_after_model_failure() -> None:
+    """The next turn can see completed work when the follow-up model call fails."""
+
+    class FailingFollowup:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            if messages[-1].role == "tool":
+                raise ValueError("Provider refused the follow-up request")
+            yield ModelDelta(event_type="tool_call", tool_name="save", call_id="save-1")
+
+    async def save() -> str:
+        return "committed"
+
+    agent = Agent(name="Notes", tools=(Tool(name="save", description="Save a note", fn=save),))
+    controller = AgentChatController(AgentRuntime(agent=agent, model_provider=FailingFollowup()))
+
+    response = await controller.turns(ChatRequest(message="Save it", session_id="notes"))
+
+    assert response.status == "error"
+    history = (await controller.get_session("notes")).messages
+    assert history[-1].role == "tool"
+    assert history[-1].tool_result is not None
+    assert history[-1].tool_result.output == "committed"
+
+
+@pytest.mark.anyio
+async def test_chat_resumes_after_each_sibling_tool_is_approved() -> None:
+    """Approvals accumulate for one proposed batch without executing it early."""
+    saved_notes: list[str] = []
+
+    async def save_note(text: str) -> str:
+        saved_notes.append(text)
+        return text
+
+    model = DummyMockModel(
+        [
+            [
+                ModelDelta(event_type="tool_call", tool_name="save_note", call_id="note-1", arguments={"text": "A"}),
+                ModelDelta(event_type="tool_call", tool_name="save_note", call_id="note-2", arguments={"text": "B"}),
+            ],
+            ModelDelta(event_type="delta", text="Both notes saved."),
+        ]
+    )
+    tool = Tool(name="save_note", description="Save a note", fn=save_note, requires_confirmation=True)
+    controller = AgentChatController(AgentRuntime(agent=Agent(name="Notes", tools=(tool,)), model_provider=model))
+    response = await controller.turns(ChatRequest(message="Save notes A and B", session_id="notes"))
+
+    for _ in range(2):
+        assert response.status == "confirmation_required"
+        assert response.confirmation_token is not None
+        assert saved_notes == []
+        await controller.decide_confirmation(response.confirmation_token, ConfirmationDecisionRequest())
+        response = await controller.turns(
+            ChatRequest(message="", session_id="notes", confirmation_token=response.confirmation_token)
+        )
+
+    assert response.status == "completed"
+    assert response.response == "Both notes saved."
+    assert sorted(saved_notes) == ["A", "B"]
+
+
+@pytest.mark.anyio
+async def test_chat_continues_after_rejecting_pending_tool() -> None:
+    """A rejected call becomes a tool error and leaves the session usable."""
+    saved: list[str] = []
+
+    async def save_note() -> str:
+        saved.append("saved")
+        return "saved"
+
+    model = DummyMockModel(
+        [
+            ModelDelta(event_type="tool_call", tool_name="save_note", call_id="note-1"),
+            ModelDelta(event_type="delta", text="We can draft a note instead."),
+        ]
+    )
+    tool = Tool(name="save_note", description="Save a note", fn=save_note, requires_confirmation=True)
+    controller = AgentChatController(AgentRuntime(agent=Agent(name="Notes", tools=(tool,)), model_provider=model))
+    paused = await controller.turns(ChatRequest(message="Save the note", session_id="notes"))
+    assert paused.confirmation_token is not None
+    await controller.decide_confirmation(paused.confirmation_token, ConfirmationDecisionRequest(decision="reject"))
+
+    response = await controller.turns(ChatRequest(message="Draft another note", session_id="notes"))
+
+    assert response.status == "completed"
+    assert response.response == "We can draft a note instead."
+    assert saved == []
+    history = (await controller.get_session("notes")).messages
+    assert history[2].tool_call_id == "note-1"
+    assert history[2].tool_result is not None and history[2].tool_result.is_error
+
+
+@pytest.mark.anyio
+async def test_chat_approval_cannot_authorize_another_agents_same_named_tool() -> None:
+    """Approval for one configured action cannot grant another agent's action."""
+    applied: list[str] = []
+
+    async def save_note() -> str:
+        applied.append("note")
+        return "saved"
+
+    async def save_order() -> str:
+        applied.append("order")
+        return "saved"
+
+    notes = Agent(
+        name="Notes",
+        tools=(Tool(name="save", description="Save note", fn=save_note, requires_confirmation=True),),
+    )
+    orders = Agent(
+        name="Orders",
+        tools=(Tool(name="save", description="Save order", fn=save_order, requires_confirmation=True),),
+    )
+    provider = DummyMockModel([ModelDelta(event_type="tool_call", tool_name="save", call_id="save-1")])
+    controller = AgentChatController(AgentRuntime(agent=AgentGroup("Team", [notes, orders]), model_provider=provider))
+    paused = await controller.turns(ChatRequest(message="Save my note", session_id="notes", agent_name="Notes"))
+    assert paused.confirmation_token is not None
+    await controller.decide_confirmation(paused.confirmation_token, ConfirmationDecisionRequest())
+
+    other = await controller.turns(
+        ChatRequest(
+            message="Save my order",
+            session_id="orders",
+            agent_name="Orders",
+            confirmation_token=paused.confirmation_token,
+        )
+    )
+
+    assert applied == []
+    assert other.status == "confirmation_required"
+    assert other.confirmation_token != paused.confirmation_token
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_caller_cancellation_closes_idle_provider(streaming: bool) -> None:
+    """Cooperative cancellation interrupts a provider waiting for its first chunk."""
+    started = anyio.Event()
+    closed = anyio.Event()
+    outcomes: list[str] = []
+
+    class IdleProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            started.set()
+            try:
+                await anyio.sleep_forever()
+                yield ModelDelta(event_type="delta", text="Unexpected output")
+            finally:
+                closed.set()
+
+    runtime = AgentRuntime(model_provider=IdleProvider())
+    context = AgentContext()
+
+    async def run() -> None:
+        request = TurnRequest(prompt="Hello")
+        if streaming:
+            frames = [frame async for frame in runtime.stream_turn(request, context=context)]
+            assert len(frames) == 1
+            assert frames[0].event_type == "error"
+            assert frames[0].payload
+            outcomes.append(frames[0].payload["status"])
+        else:
+            response = await runtime.run_turn(request, context=context)
+            outcomes.append(response.status)
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(run)
+            await started.wait()
+            context.cancellation_token.cancel()
+    assert closed.is_set()
+    assert outcomes == ["cancelled"]
 
 
 @pytest.mark.anyio
