@@ -7,14 +7,33 @@ manifests using HMAC-SHA256 (HS256) JWS detached or compact envelopes.
 import base64
 import hashlib
 import hmac
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from vertebra.agent.a2a.models import AgentCard, AgentCardSignature
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    from a2a.types import AgentCard as ProtobufAgentCard
 
 __all__ = [
     "AgentCardSigner",
+    "create_a2a_card_signer",
 ]
+
+
+def create_a2a_card_signer(
+    key: str | bytes, *, algorithm: str, key_id: str, jwks_url: str | None = None
+) -> "Callable[[ProtobufAgentCard], ProtobufAgentCard]":
+    """Create a detached JWS signer using the official A2A card canonicalizer."""
+    if not key or not key_id or not algorithm or algorithm.lower() == "none":
+        raise ValueError("A2A card signing requires a key, key identifier, and signing algorithm")
+    signing = ensure_module("a2a.utils.signing", package="a2a-sdk", extra="a2a")
+    signer: Callable[[ProtobufAgentCard], ProtobufAgentCard] = signing.create_agent_card_signer(
+        key, {"alg": algorithm, "kid": key_id, "typ": "JOSE", **({"jku": jwks_url} if jwks_url else {})}
+    )
+    return signer
 
 
 class AgentCardSigner:
