@@ -15,7 +15,7 @@ import inspect
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 from urllib.parse import quote, urlencode
 
 import msgspec
@@ -61,6 +61,9 @@ OKF_ENTRY_SOURCE_SYSTEM: Final[str] = "okf"
 OKF_FORMAT_LABEL: Final[str] = "okf-format"
 OKF_SHA256_LABEL: Final[str] = "okf-sha256"
 
+_OKF_FORMAT: Final[str] = "v0-2"
+_OKF_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
+_ENTRY_NAME_RE: Final[re.Pattern[str]] = re.compile(r"projects/[^/]+/locations/[^/]+/entryGroups/[^/]+/entries/(.+)")
 _RFC1035_ENTRY_GROUP_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")
 _SYSTEM_ENTRY_GROUP_ID_RE: Final[re.Pattern[str]] = re.compile(r"^@[a-z0-9_-]+$")
 _NON_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
@@ -109,6 +112,9 @@ AsyncHttpTransport = Callable[
     Awaitable[tuple[int, dict[str, str], bytes]],
 ]
 
+type _MutationKind = Literal["create", "update"]
+type _SyncMutation = tuple[_MutationKind, str, OkfDocument]
+
 
 class KnowledgeCatalogConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Configuration for synchronous and asynchronous Dataplex Knowledge Catalog clients."""
@@ -152,27 +158,28 @@ class CatalogEntryRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     @property
     def is_okf_managed(self) -> bool:
-        """Return whether `sync_bundle` wrote this entry.
-
-        An entry is OKF-managed when `entrySource.system` is `okf` and its `entrySource.labels`
-        carry both `okf-format` and `okf-sha256`. Only OKF-managed entries are eligible for
-        `sync_bundle(delete_stale=True)` deletion.
-        """
+        """Return whether this entry carries valid legacy OKF ownership markers."""
         return (
             self.source_system == OKF_ENTRY_SOURCE_SYSTEM
-            and OKF_FORMAT_LABEL in self.labels
-            and OKF_SHA256_LABEL in self.labels
+            and self.labels.get(OKF_FORMAT_LABEL) == _OKF_FORMAT
+            and _OKF_SHA256_RE.fullmatch(self.labels.get(OKF_SHA256_LABEL, "")) is not None
         )
 
     @classmethod
     def from_dataplex_dict(cls, payload: Mapping[str, Any]) -> CatalogEntryRecord:
         """Construct a normalized `CatalogEntryRecord` from a Dataplex v1 entry dictionary."""
-        name = str(payload.get("name", ""))
-        entry_id = name.rsplit("/", 1)[-1] if name else ""
+        raw_name = payload.get("name")
+        name = raw_name if isinstance(raw_name, str) else ""
+        entry_name = _ENTRY_NAME_RE.fullmatch(name)
+        entry_id = entry_name[1] if entry_name else ""
         raw_source = payload.get("entrySource")
         entry_source = dict(raw_source) if isinstance(raw_source, Mapping) else {}
         raw_labels = entry_source.get("labels")
-        labels = {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, Mapping) else {}
+        labels = (
+            {k: v for k, v in raw_labels.items() if isinstance(k, str) and isinstance(v, str)}
+            if isinstance(raw_labels, Mapping)
+            else {}
+        )
         raw_aspects = payload.get("aspects")
         aspects = dict(raw_aspects) if isinstance(raw_aspects, Mapping) else {}
 
@@ -665,7 +672,7 @@ class _BaseKnowledgeCatalogClient:
             "description": description,
             "labels": {
                 OKF_SHA256_LABEL: doc.sha256,
-                OKF_FORMAT_LABEL: "v0-2",
+                OKF_FORMAT_LABEL: _OKF_FORMAT,
             },
             "entry_source": {
                 "resource": doc.rel_path,
@@ -678,38 +685,34 @@ class _BaseKnowledgeCatalogClient:
         self,
         bundle: OkfBundle,
         existing_entries: Sequence[CatalogEntryRecord],
-        *,
-        delete_stale: bool,
-    ) -> tuple[
-        list[tuple[str, str, OkfDocument | None]],
-        list[str],
-    ]:
-        """Diff an `OkfBundle` against remote catalog entries by SHA-256 digest.
+    ) -> tuple[list[_SyncMutation], list[str]]:
+        """Build a mutation plan after validating all remote entries and desired IDs."""
+        remote_by_id: dict[str, CatalogEntryRecord] = {}
+        for entry in existing_entries:
+            if entry.entry_id in remote_by_id:
+                raise ImproperConfigurationError(f"Duplicate Dataplex entry ID {entry.entry_id!r} in sync results")
+            remote_by_id[entry.entry_id] = entry
 
-        With `delete_stale`, only remote entries whose `CatalogEntryRecord.is_okf_managed` is true and
-        whose ID is absent from the bundle are planned for deletion. Entries written by other tools
-        are neither deleted nor reported as skipped.
-        """
-        remote_by_id = {entry.entry_id: entry for entry in existing_entries if entry.entry_id}
-        mutations: list[tuple[str, str, OkfDocument | None]] = []
+        mutations: list[_SyncMutation] = []
         skipped_ids: list[str] = []
         desired_ids: set[str] = set()
 
         for doc in bundle.documents:
             entry_id = self._okf_rel_path_to_entry_id(doc.rel_path)
+            if entry_id in desired_ids:
+                raise ImproperConfigurationError(f"Duplicate desired Dataplex entry ID {entry_id!r} in OKF bundle")
             desired_ids.add(entry_id)
             remote = remote_by_id.get(entry_id)
             if remote is None:
                 mutations.append(("create", entry_id, doc))
+            elif not remote.is_okf_managed or remote.entry_source.get("resource") != doc.rel_path:
+                raise ImproperConfigurationError(
+                    f"Dataplex entry {entry_id!r} does not belong to OKF path {doc.rel_path!r}"
+                )
             elif remote.sha256 == doc.sha256:
                 skipped_ids.append(entry_id)
             else:
                 mutations.append(("update", entry_id, doc))
-
-        if delete_stale:
-            for remote_id in sorted(remote_by_id):
-                if remote_id not in desired_ids and remote_by_id[remote_id].is_okf_managed:
-                    mutations.append(("delete", remote_id, None))
 
         return (mutations, skipped_ids)
 
@@ -718,11 +721,10 @@ class _BaseKnowledgeCatalogClient:
         bundle: OkfBundle,
         *,
         entry_group_id: str,
-        batches: Sequence[Sequence[tuple[str, str, OkfDocument | None]]],
+        batches: Sequence[Sequence[_SyncMutation]],
         created_ids: Sequence[str],
         updated_ids: Sequence[str],
         skipped_ids: Sequence[str],
-        deleted_ids: Sequence[str],
     ) -> CatalogSyncSummary:
         """Build a `CatalogSyncSummary` from the planned batches and the mutations that completed."""
         return CatalogSyncSummary(
@@ -732,13 +734,11 @@ class _BaseKnowledgeCatalogClient:
             created=len(created_ids),
             updated=len(updated_ids),
             skipped=len(skipped_ids),
-            deleted=len(deleted_ids),
             batch_count=len(batches),
             batch_sizes=tuple(len(batch) for batch in batches),
             created_entry_ids=tuple(created_ids),
             updated_entry_ids=tuple(updated_ids),
             skipped_entry_ids=tuple(skipped_ids),
-            deleted_entry_ids=tuple(deleted_ids),
         )
 
     @staticmethod
@@ -762,8 +762,8 @@ class _BaseKnowledgeCatalogClient:
 
     @staticmethod
     def _partition_mutation_batches(
-        mutations: Sequence[tuple[str, str, OkfDocument | None]],
-    ) -> list[tuple[tuple[str, str, OkfDocument | None], ...]]:
+        mutations: Sequence[_SyncMutation],
+    ) -> list[tuple[_SyncMutation, ...]]:
         """Chunk planned catalog mutations into batches of at most `MAX_BATCH_SYNC_ENTRIES`."""
         return [
             tuple(mutations[idx : idx + MAX_BATCH_SYNC_ENTRIES])
@@ -858,12 +858,17 @@ class _BaseKnowledgeCatalogClient:
 
     @staticmethod
     def _parse_entries_page(data: Mapping[str, Any]) -> tuple[list[CatalogEntryRecord], str | None]:
-        raw_entries = data.get("entries")
-        records = [
-            CatalogEntryRecord.from_dataplex_dict(item)
-            for item in (raw_entries if isinstance(raw_entries, list) else ())
-            if isinstance(item, Mapping)
-        ]
+        raw_entries = data.get("entries", [])
+        if not isinstance(raw_entries, list):
+            raise ImproperConfigurationError("Dataplex returned a malformed entries list")
+        records: list[CatalogEntryRecord] = []
+        for item in raw_entries:
+            if not isinstance(item, Mapping):
+                raise ImproperConfigurationError("Dataplex returned a malformed entry in the entries list")
+            record = CatalogEntryRecord.from_dataplex_dict(item)
+            if not record.entry_id:
+                raise ImproperConfigurationError(f"Dataplex returned a malformed entry name {record.name!r}")
+            records.append(record)
         return records, _parse_next_page_token(data)
 
     @staticmethod
@@ -1241,34 +1246,27 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
     ) -> CatalogSyncSummary:
         """Progressively sync an `OkfBundle` by SHA-256 digest in `<= 250`-entry batches.
 
-        With `delete_stale=True`, only stale entries that `sync_bundle` itself wrote
-        (`CatalogEntryRecord.is_okf_managed`) are deleted; entries created by other tools in the
-        same entry group are left untouched.
+        Use one writer per target entry group. Existing entries must carry legacy OKF ownership
+        markers and match the desired document path.
 
         Raises:
+            ImproperConfigurationError: If pruning is requested or entry validation fails.
             CatalogSyncError: When a mutation fails. The original error is chained as `__cause__`
                 and `CatalogSyncError.summary` lists the entry IDs that completed before the failure.
         """
+        if delete_stale:
+            raise ImproperConfigurationError("OKF catalog sync no longer supports delete_stale=True")
         resolved_eg = entry_group_id if entry_group_id is not None else self._config.entry_group_id
         _validate_lookup_entry_group_id(resolved_eg)
         existing = self.list_entries(entry_group_id=resolved_eg, location=location)
-        mutations, skipped_ids = self._plan_sync_operations(
-            bundle,
-            existing,
-            delete_stale=delete_stale,
-        )
+        mutations, skipped_ids = self._plan_sync_operations(bundle, existing)
         batches = self._partition_mutation_batches(mutations)
         created_ids: list[str] = []
         updated_ids: list[str] = []
-        deleted_ids: list[str] = []
 
         try:
             for batch in batches:
                 for op, entry_id, doc in batch:
-                    if op == "delete" or doc is None:
-                        self.delete_entry(entry_id, entry_group_id=resolved_eg, location=location)
-                        deleted_ids.append(entry_id)
-                        continue
                     fields = self._build_okf_entry_fields(doc, entry_type=entry_type, aspect_type=aspect_type)
                     if op == "create":
                         self.create_entry(entry_id, entry_group_id=resolved_eg, location=location, **fields)
@@ -1284,7 +1282,6 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
                 created_ids=created_ids,
                 updated_ids=updated_ids,
                 skipped_ids=skipped_ids,
-                deleted_ids=deleted_ids,
             )
             raise CatalogSyncError(partial, (exc,)) from exc
 
@@ -1295,7 +1292,6 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
             created_ids=created_ids,
             updated_ids=updated_ids,
             skipped_ids=skipped_ids,
-            deleted_ids=deleted_ids,
         )
 
     def search_entries_page(
@@ -1693,18 +1689,15 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
 
     async def _execute_mutation(
         self,
-        op: str,
+        op: _MutationKind,
         entry_id: str,
-        doc: OkfDocument | None,
+        doc: OkfDocument,
         *,
         entry_group_id: str,
         location: str | None,
         entry_type: str | None,
         aspect_type: str | None,
-    ) -> tuple[str, str]:
-        if op == "delete" or doc is None:
-            await self.delete_entry(entry_id, entry_group_id=entry_group_id, location=location)
-            return ("delete", entry_id)
+    ) -> tuple[_MutationKind, str]:
         fields = self._build_okf_entry_fields(doc, entry_type=entry_type, aspect_type=aspect_type)
         if op == "create":
             await self.create_entry(
@@ -1734,32 +1727,29 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
     ) -> CatalogSyncSummary:
         """Progressively sync an `OkfBundle` by SHA-256 digest in `<= 250`-entry batches.
 
-        With `delete_stale=True`, only stale entries that `sync_bundle` itself wrote
-        (`CatalogEntryRecord.is_okf_managed`) are deleted; entries created by other tools in the
-        same entry group are left untouched.
+        Use one writer per target entry group. Existing entries must carry legacy OKF ownership
+        markers and match the desired document path.
 
         Mutations of one batch run concurrently. On the first failure the remaining in-flight
         mutations of that batch are cancelled and awaited before the error is raised.
 
         Raises:
+            ImproperConfigurationError: If pruning is requested or entry validation fails.
             CatalogSyncError: When a mutation fails. The original error is chained as `__cause__`
                 and `CatalogSyncError.summary` lists the entry IDs that completed before the failure.
         """
+        if delete_stale:
+            raise ImproperConfigurationError("OKF catalog sync no longer supports delete_stale=True")
         resolved_eg = entry_group_id if entry_group_id is not None else self._config.entry_group_id
         _validate_lookup_entry_group_id(resolved_eg)
         existing = await self.list_entries(entry_group_id=resolved_eg, location=location)
-        mutations, skipped_ids = self._plan_sync_operations(
-            bundle,
-            existing,
-            delete_stale=delete_stale,
-        )
+        mutations, skipped_ids = self._plan_sync_operations(bundle, existing)
         batches = self._partition_mutation_batches(mutations)
         created_ids: list[str] = []
         updated_ids: list[str] = []
-        deleted_ids: list[str] = []
 
         for batch in batches:
-            tasks: list[asyncio.Task[tuple[str, str]]] = []
+            tasks: list[asyncio.Task[tuple[_MutationKind, str]]] = []
             try:
                 async with asyncio.TaskGroup() as group:
                     tasks.extend(
@@ -1777,7 +1767,7 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
                         for op, entry_id, doc in batch
                     )
             except ExceptionGroup as failures:
-                self._collect_mutation_outcomes(tasks, created_ids, updated_ids, deleted_ids)
+                self._collect_mutation_outcomes(tasks, created_ids, updated_ids)
                 partial = self._build_sync_summary(
                     bundle,
                     entry_group_id=resolved_eg,
@@ -1785,11 +1775,10 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
                     created_ids=created_ids,
                     updated_ids=updated_ids,
                     skipped_ids=skipped_ids,
-                    deleted_ids=deleted_ids,
                 )
                 errors = self._flatten_exception_group(failures)
                 raise CatalogSyncError(partial, errors) from errors[0]
-            self._collect_mutation_outcomes(tasks, created_ids, updated_ids, deleted_ids)
+            self._collect_mutation_outcomes(tasks, created_ids, updated_ids)
 
         return self._build_sync_summary(
             bundle,
@@ -1798,7 +1787,6 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
             created_ids=created_ids,
             updated_ids=updated_ids,
             skipped_ids=skipped_ids,
-            deleted_ids=deleted_ids,
         )
 
     async def search_entries_page(
@@ -1854,10 +1842,9 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
 
     @staticmethod
     def _collect_mutation_outcomes(
-        tasks: Sequence[asyncio.Task[tuple[str, str]]],
+        tasks: Sequence[asyncio.Task[tuple[_MutationKind, str]]],
         created_ids: list[str],
         updated_ids: list[str],
-        deleted_ids: list[str],
     ) -> None:
         """Append the entry IDs of successfully finished mutation tasks to their per-operation lists."""
         for task in tasks:
@@ -1866,10 +1853,8 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
             op, entry_id = task.result()
             if op == "create":
                 created_ids.append(entry_id)
-            elif op == "update":
-                updated_ids.append(entry_id)
             else:
-                deleted_ids.append(entry_id)
+                updated_ids.append(entry_id)
 
     @classmethod
     def _flatten_exception_group(cls, group: ExceptionGroup[Exception]) -> list[Exception]:

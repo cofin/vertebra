@@ -815,28 +815,23 @@ async def test_entry_crud_view_all_and_aspect_keys_patch_encoding(use_async: boo
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True])
-async def test_sync_bundle_progressive_digest_chunking_and_delete_stale(use_async: bool) -> None:
-    """Verify sync_bundle skips unchanged digests, chunks >250 entries (260 -> 250 + 10), and deletes stale."""
+async def test_sync_bundle_progressive_digest_chunking(use_async: bool) -> None:
+    """Verify digest-based creates, updates, skips, and bounded batches."""
     unchanged_doc = _make_okf_doc("knowledge/unchanged.md", "Unchanged")
     changed_doc = _make_okf_doc("knowledge/changed.md", "Changed v2", "Updated truth.")
     new_doc = _make_okf_doc("knowledge/new.md", "New Doc")
 
     unchanged_id = "knowledge-unchanged-md-ff13e3e1"
     changed_id = "knowledge-changed-md-fa295c26"
-    stale_id = "stale-removed-00001111"
 
     remote_entries: dict[str, dict[str, Any]] = {
         unchanged_id: {
             "name": f"projects/p/locations/us-central1/entryGroups/okf-context/entries/{unchanged_id}",
-            "entrySource": {"labels": {"okf-sha256": unchanged_doc.sha256}},
+            "entrySource": _owned_entry_source(unchanged_doc),
         },
         changed_id: {
             "name": f"projects/p/locations/us-central1/entryGroups/okf-context/entries/{changed_id}",
-            "entrySource": {"labels": {"okf-sha256": "0" * 64}},
-        },
-        stale_id: {
-            "name": f"projects/p/locations/us-central1/entryGroups/okf-context/entries/{stale_id}",
-            "entrySource": {"system": "okf", "labels": {"okf-sha256": "f" * 64, "okf-format": "v0-2"}},
+            "entrySource": _owned_entry_source(changed_doc, digest="0" * 64),
         },
     }
     mutations: list[tuple[str, str, dict[str, Any] | None]] = []
@@ -873,11 +868,6 @@ async def test_sync_bundle_progressive_digest_chunking_and_delete_stale(use_asyn
                 }
                 remote_entries[eid] = updated
                 return (200, {}, encode_json_bytes(updated))
-            if method == "DELETE":
-                eid = parsed.path.rsplit("/", 1)[-1]
-                mutations.append(("DELETE", eid, None))
-                remote_entries.pop(eid, None)
-                return (200, {}, b"{}")
             raise AssertionError(f"Unexpected request: {method} {url}")
 
         return handler
@@ -898,20 +888,19 @@ async def test_sync_bundle_progressive_digest_chunking_and_delete_stale(use_asyn
     client_a = AsyncKnowledgeCatalogClient(cfg, token_cache=_AsyncFakeTokenCache(), transport=async_transport)
     client_s = SyncKnowledgeCatalogClient(cfg, token_cache=_SyncFakeTokenCache(), transport=handler)
     if use_async:
-        summary_small = await client_a.sync_bundle(bundle_small, delete_stale=True)
+        summary_small = await client_a.sync_bundle(bundle_small)
     else:
-        summary_small = client_s.sync_bundle(bundle_small, delete_stale=True)
+        summary_small = client_s.sync_bundle(bundle_small)
 
     assert isinstance(summary_small, CatalogSyncSummary)
     assert summary_small.skipped == 1
     assert summary_small.skipped_entry_ids == (unchanged_id,)
     assert summary_small.created == 1
     assert summary_small.updated == 1
-    assert summary_small.deleted == 1
-    assert summary_small.deleted_entry_ids == (stale_id,)
+    assert summary_small.deleted == 0
+    assert summary_small.deleted_entry_ids == ()
     assert summary_small.batch_count == 1
-    assert summary_small.batch_sizes == (3,)
-    assert stale_id not in remote_entries
+    assert summary_small.batch_sizes == (2,)
 
     patch_calls = [item for item in mutations if item[0] == "PATCH"]
     assert len(patch_calls) == 1
@@ -920,8 +909,12 @@ async def test_sync_bundle_progressive_digest_chunking_and_delete_stale(use_asyn
     assert patch_payload["entrySource"]["labels"]["okf-sha256"] == changed_doc.sha256
     assert patch_payload["aspects"]["p.global.okf-document"]["data"]["sha256"] == changed_doc.sha256
 
-    remote_entries.clear()
     mutations.clear()
+    repeated = await client_a.sync_bundle(bundle_small) if use_async else client_s.sync_bundle(bundle_small)
+    assert repeated.skipped == 3
+    assert mutations == []
+
+    remote_entries.clear()
     bulk_docs = tuple(_make_okf_doc(f"knowledge/doc-{idx:03d}.md", f"Doc {idx}") for idx in range(260))
     bulk_bundle = OkfBundle(documents=bulk_docs)
     if use_async:
@@ -1021,75 +1014,141 @@ async def test_search_entries_routes_to_global_endpoint_with_context_set_scope(u
 
 
 _ENTRY_NAME_PREFIX = "projects/p/locations/us-central1/entryGroups/okf-context/entries"
-_OKF_LABELS = {"okf-sha256": "f" * 64, "okf-format": "v0-2"}
+
+
+def _owned_entry_source(doc: OkfDocument, *, digest: str | None = None) -> dict[str, Any]:
+    """Mirror the persisted ownership metadata from legacy OKF uploads."""
+    return {
+        "system": "okf",
+        "resource": doc.rel_path,
+        "labels": {"okf-sha256": digest if digest is not None else doc.sha256, "okf-format": "v0-2"},
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("empty", [False, True], ids=["with-documents", "empty"])
+async def test_sync_bundle_rejects_pruning_before_transport(use_async: bool, empty: bool) -> None:
+    """The compatibility API refuses stale pruning even for an empty bundle."""
+
+    def transport(*args: Any) -> tuple[int, dict[str, str], bytes]:
+        pytest.fail(f"Pruning invoked the transport: {args[0]}")
+
+    async def async_transport(*args: Any) -> tuple[int, dict[str, str], bytes]:
+        return transport(*args)
+
+    cfg = KnowledgeCatalogConfig(project_id="p")
+    docs = () if empty else (_make_okf_doc("knowledge/kept.md", "Kept"),)
+    bundle = OkfBundle(documents=docs)
+    with pytest.raises(ImproperConfigurationError, match="delete_stale=True"):
+        if use_async:
+            await AsyncKnowledgeCatalogClient(
+                cfg, token_cache=_AsyncFakeTokenCache(), transport=async_transport
+            ).sync_bundle(bundle, delete_stale=True)
+        else:
+            SyncKnowledgeCatalogClient(cfg, token_cache=_SyncFakeTokenCache(), transport=transport).sync_bundle(
+                bundle, delete_stale=True
+            )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_list_entries_preserves_nested_ids(use_async: bool) -> None:
+    """Listing preserves distinct flat and nested entry IDs."""
+
+    def transport(*args: Any) -> tuple[int, dict[str, str], bytes]:
+        return (
+            200,
+            {},
+            encode_json_bytes(
+                {
+                    "entries": [{"name": f"{_ENTRY_NAME_PREFIX}/a"}, {"name": f"{_ENTRY_NAME_PREFIX}/docs/a"}],
+                }
+            ),
+        )
+
+    async def async_transport(*args: Any) -> tuple[int, dict[str, str], bytes]:
+        return transport(*args)
+
+    cfg = KnowledgeCatalogConfig(project_id="p")
+    if use_async:
+        entries = await AsyncKnowledgeCatalogClient(
+            cfg, token_cache=_AsyncFakeTokenCache(), transport=async_transport
+        ).list_entries()
+    else:
+        entries = SyncKnowledgeCatalogClient(cfg, token_cache=_SyncFakeTokenCache(), transport=transport).list_entries()
+    assert [entry.entry_id for entry in entries] == ["a", "docs/a"]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    ("entry_source", "expect_deleted"),
+    "problem",
     [
-        ({"system": "okf", "labels": _OKF_LABELS}, True),
-        (None, False),
-        ({"system": "bigquery", "labels": _OKF_LABELS}, False),
-        ({"system": "okf"}, False),
-        ({"system": "okf", "labels": {"okf-sha256": "f" * 64}}, False),
-        ({"system": "okf", "labels": {"okf-format": "v0-2"}}, False),
-        ({"labels": _OKF_LABELS}, False),
+        "missing-source",
+        "foreign-system",
+        "different-path",
+        "wrong-format",
+        "bad-digest",
+        "malformed-entry",
+        "malformed-page",
+        "duplicate-remote",
+        "local-id-collision",
     ],
-    ids=["okf-managed", "no-source", "other-system", "no-labels", "no-format", "no-digest", "no-system"],
 )
-async def test_sync_bundle_delete_stale_only_deletes_entries_it_wrote(
-    use_async: bool,
-    entry_source: dict[str, Any] | None,
-    expect_deleted: bool,
-) -> None:
-    """Verify delete_stale removes only OKF-managed entries and never counts foreign entries as skipped."""
-    remote_id = "third-party-table-0001"
-    remote: dict[str, Any] = {"name": f"{_ENTRY_NAME_PREFIX}/{remote_id}"}
-    if entry_source is not None:
-        remote["entrySource"] = entry_source
-    deleted: list[str] = []
+async def test_sync_bundle_preflights_all_entries_before_writing(use_async: bool, problem: str) -> None:
+    """Invalid ownership, malformed results, and colliding IDs fail before any mutation."""
+    desired = _make_okf_doc("knowledge/unchanged.md", "Unchanged")
+    desired_id = "knowledge-unchanged-md-ff13e3e1"
+    source = _owned_entry_source(desired)
+    remote = {"name": f"{_ENTRY_NAME_PREFIX}/{desired_id}", "entrySource": source}
+    entries: list[object] = [remote]
+    docs: tuple[OkfDocument, ...] = (_make_okf_doc("knowledge/new.md", "New"), desired)
+    match = desired_id
+    match problem:
+        case "missing-source":
+            remote.pop("entrySource")
+        case "foreign-system":
+            source["system"] = "bigquery"
+        case "different-path":
+            source["resource"] = "knowledge/other.md"
+        case "wrong-format":
+            source["labels"]["okf-format"] = "v0-3"
+        case "bad-digest":
+            source["labels"]["okf-sha256"] = "bad"
+        case "malformed-entry":
+            entries = [{"name": "not-an-entry"}]
+            match = "not-an-entry"
+        case "malformed-page":
+            entries = [42]
+            match = "malformed"
+        case "duplicate-remote":
+            entries.append(remote)
+        case "local-id-collision":
+            docs = tuple(_make_okf_doc(f"knowledge/{'a' * 64}{suffix}.md", str(suffix)) for suffix in (1406, 105895))
+            entries = []
+            match = "31e9546f"
+    methods: list[str] = []
 
-    def handler(
-        method: str,
-        url: str,
-        headers: dict[str, str],
-        body: bytes | None,
-        timeout_ms: int,
-    ) -> tuple[int, dict[str, str], bytes]:
-        _ = (headers, body, timeout_ms)
-        path = urlparse(url).path
+    def transport(method: str, *_args: Any) -> tuple[int, dict[str, str], bytes]:
+        methods.append(method)
         if method == "GET":
-            return (200, {}, encode_json_bytes({"entries": [remote]}))
-        if method == "DELETE":
-            deleted.append(path.rsplit("/", 1)[-1])
-            return (200, {}, b"{}")
-        return (200, {}, encode_json_bytes({"name": f"{_ENTRY_NAME_PREFIX}/created"}))
+            return (200, {}, encode_json_bytes({"entries": entries}))
+        pytest.fail(f"Preflight did not reject {problem}: {method}")
 
-    async def async_transport(
-        method: str,
-        url: str,
-        headers: dict[str, str],
-        body: bytes | None,
-        timeout_ms: int,
-    ) -> tuple[int, dict[str, str], bytes]:
-        return handler(method, url, headers, body, timeout_ms)
+    async def async_transport(method: str, *args: Any) -> tuple[int, dict[str, str], bytes]:
+        return transport(method, *args)
 
     cfg = KnowledgeCatalogConfig(project_id="p")
-    bundle = OkfBundle(documents=(_make_okf_doc("knowledge/kept.md", "Kept"),))
-    if use_async:
-        client_a = AsyncKnowledgeCatalogClient(cfg, token_cache=_AsyncFakeTokenCache(), transport=async_transport)
-        summary = await client_a.sync_bundle(bundle, delete_stale=True)
-    else:
-        client_s = SyncKnowledgeCatalogClient(cfg, token_cache=_SyncFakeTokenCache(), transport=handler)
-        summary = client_s.sync_bundle(bundle, delete_stale=True)
-
-    assert CatalogEntryRecord.from_dataplex_dict(remote).is_okf_managed is expect_deleted
-    assert deleted == ([remote_id] if expect_deleted else [])
-    assert summary.deleted_entry_ids == ((remote_id,) if expect_deleted else ())
-    assert summary.skipped_entry_ids == ()
-    assert summary.created == 1
+    bundle = OkfBundle(documents=docs)
+    with pytest.raises(ImproperConfigurationError, match=match):
+        if use_async:
+            await AsyncKnowledgeCatalogClient(
+                cfg, token_cache=_AsyncFakeTokenCache(), transport=async_transport
+            ).sync_bundle(bundle)
+        else:
+            SyncKnowledgeCatalogClient(cfg, token_cache=_SyncFakeTokenCache(), transport=transport).sync_bundle(bundle)
+    assert methods == ["GET"]
 
 
 @pytest.mark.anyio
