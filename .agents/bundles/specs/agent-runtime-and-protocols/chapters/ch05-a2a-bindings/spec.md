@@ -4,7 +4,7 @@ flow_id: agent-runtime-and-protocols
 title: Implement A2A 1.0.1 across all bindings
 description: Implement A2A 1.0.1 across all bindings for Vertebra.
 status: stable
-state: planned
+state: active
 planning_quality: standard
 plan_revision: 1
 plan_commit: 627c6942

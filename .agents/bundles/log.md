@@ -1,5 +1,6 @@
 # Bundle Activity Log
 
+- 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch04-provider-adapters`) — Streaming provider adapters, cancellation, scoped replay, and usage accounting are verified at `4c730da7`.
 - 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch03-durable-workflows`) — Typed planning, owner-scoped checkpoints, and durable action reservations are verified at `7ab011a7`.
 - 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch02-gemini-and-telemetry`) — Gemini 4 Hydrogen and Neon presets, SDK streaming, signed tool replay, and provider-aware telemetry are verified at `fb76b2b6`.
 - 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch01-unify-turns`) — Shared turn execution, transcript persistence, approvals, and owner-scoped streaming are verified at `1c16948b`.

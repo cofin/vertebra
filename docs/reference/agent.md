@@ -48,6 +48,18 @@
       members:
         - invoke
 
+## Model Providers
+
+The runtime accepts any `ModelProvider` and selects a provider per agent when configured with `model_providers`. The
+built-in adapters keep streaming and replay state scoped to the configured provider, model, and endpoint. Use
+`replay_scope` to distinguish separate accounts or deployments that share an endpoint.
+
+::: vertebra.agent.runtime.ModelProvider
+    options:
+      heading_level: 4
+
+See the [provider table](../usage/a2a-and-workflows.md#other-model-providers) for the available classes and optional extras.
+
 ## Provider Tools
 
 `build_tools` adapts a `vertebra.typing.ToolProvider` into validated `Tool` objects. Adapters own their operations and policies, and constructing tools opens no database connection. Operations use named parameters; positional-only and variadic signatures are rejected.

@@ -2,56 +2,58 @@
 type: Task
 id: agent-runtime-and-protocols:ch04-provider-adapters:t01
 chapter_id: ch04-provider-adapters
-title: Add native and compatible model providers
-description: Add native and compatible model providers with public-interface regression coverage.
+title: OpenAI, Azure and Anthropic native wire adapters
+description: OpenAI, Azure and Anthropic native wire adapters with public-interface regression coverage.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
 depends_on: []
-read_set: [src/py/vertebra/agent/runtime.py, src/py/tests/unit/agent/test_runtime_and_workflows.py]
-files: [src/py/vertebra/agent/runtime.py]
-tests: [src/py/tests/unit/agent/test_runtime_and_workflows.py]
-estimated_loc: 230
-plan_revision: 1
-plan_commit: 627c6942
+read_set: [src/py/vertebra/agent/runtime.py]
+files: [src/py/vertebra/agent/providers/responses.py, src/py/vertebra/agent/providers/anthropic.py]
+tests: [src/py/tests/unit/agent/test_provider_responses.py]
+estimated_loc: 240
+plan_revision: 2
+plan_commit: 905f7f54
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 4c730da7
+last_verified_commit: 4c730da7
+last_verified_at: "2026-11-28T22:42:42.598631+00:00"
+verification_evidence: "396 agent tests passed, 13 live cases skipped, Ruff, mypy, correctness and quality reviews"
 sources:
-  - id: implementation
+  - id: model-contract
     resource: src/py/vertebra/agent/runtime.py
-    title: Existing implementation
-tags: [agent, tests]
+    title: Agent runtime model provider contract
+tags: [agent, provider, tests]
 ---
-# Add native and compatible model providers
+# OpenAI, Azure and Anthropic native wire adapters
 
 ## Objective & Scope Boundary
 
-Implement OpenAI and Azure Responses, Anthropic Messages, OpenRouter, Ollama, and Bedrock ConverseStream. Share the OpenAI-compatible Chat Completions codec for Groq, DeepSeek, Mistral, xAI and vLLM profiles. Keep provider dependencies optional and verify tool replay, stop reasons, capabilities, accounting and cancellation using real wire fixtures and opt-in live smoke tests.
+Use Responses with application-owned signed replay, Azure deployment and Entra support, and Anthropic Messages with ordered signed thinking and tool results.
 
 ## Bounded Read Manifest
 
-Read the implementation and tests listed in frontmatter and the chapter specification. [^implementation]
+Read the model contract and provider-specific public wire documentation. [^model-contract]
 
 ## Contracts & Edge Cases
 
-Preserve the existing public entry points and stored data compatibility. Use the typed interfaces described by the chapter and retain optional dependencies.
+Adapters use ModelProvider, preserve native replay scoped to provider and endpoint, and emit complete tool calls only after a successful provider completion. Report actual usage and keep missing usage unknown.
 
 ## Test Matrix
 
-Exercise the chapter's positive and failure-path contracts through the listed public-interface tests. Verify buffered, streamed, cancellation, retry or resume behavior where the chapter exposes those modes.
+Exercise actual adapters against transport fixtures with streamed arguments, signed replay, failure, and measured usage.
 
 ## Verification
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider src/py/tests/unit/agent/test_runtime_and_workflows.py
-.venv/bin/ruff check src/py/vertebra/agent/runtime.py src/py/tests/unit/agent/test_runtime_and_workflows.py
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider src/py/tests/unit/agent/test_provider_responses.py
 ```
 
 ## Acceptance Criteria
 
-Regression fixtures exercise the behavior described in the objective. The targeted gate passes and the chapter documents its supported behavior.
+Public behavior is verified through async adapter transport fixtures and documented.
 
-[^implementation]: `src/py/vertebra/agent/runtime.py` — existing implementation.
+[^model-contract]: `src/py/vertebra/agent/runtime.py` — public provider integration.

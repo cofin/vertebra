@@ -138,3 +138,28 @@ runtime = AgentRuntime(model_provider=provider)
 For the Gemini Developer API, supply an API key or use the SDK's environment configuration. Vertex AI uses Application Default Credentials when configured with a project and location. Set `api_mode="interactions"` for the stateless Interactions API. On Vertex AI, that mode requires `global`, `us`, or `eu`. With `generate_content`, choose a location that serves your configured model. [Google Cloud model locations](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations)
 
 Reuse the provider across turns and close its client at application shutdown with `await provider.aclose()`. Applications that inject an SDK client own its lifecycle.
+
+### Other model providers
+
+Pass any of these adapters as the default `model_provider` or in the `model_providers` mapping for individual agents. Install `vertebra-core[httpx]` for the HTTP adapters and `vertebra-core[bedrock]` for Bedrock.
+
+| Adapter | Transport and configuration |
+| --- | --- |
+| `OpenAIProvider` | OpenAI Responses with an API key and application-owned conversation state. |
+| `AzureOpenAIProvider` | Azure Responses v1 with a deployment name, endpoint, and API key or Entra token provider. |
+| `AnthropicProvider` | Anthropic Messages with an API key and configurable output-token limit. |
+| `OpenRouterProvider` | OpenRouter Chat Completions with gateway-reported cost and optional provider routing policy. |
+| `OpenAICompatibleProvider` | OpenAI Chat Completions or the `groq`, `deepseek`, `mistral`, `xai`, and `vllm` profiles. Set `base_url` for a self-hosted endpoint. |
+| `OllamaProvider` | Native Ollama NDJSON chat with a configurable server endpoint and thinking setting. |
+| `BedrockProvider` | ConverseStream with an AWS model or inference profile ID and the AWS credential chain. |
+
+Run the live smoke test with a model identifier and the endpoint's usual credentials. For example, set
+`VERTEBRA_LIVE_OPENAI_MODEL`, then run:
+
+```bash
+uv run --no-sync pytest src/py/tests/unit/agent/test_provider_live.py -k openai
+```
+
+Each case makes one model turn when its `VERTEBRA_LIVE_<ENDPOINT>_MODEL` variable is present.
+
+The adapters preserve native tool and reasoning replay within the configured provider and endpoint. For xAI, the Chat Completions profile supports the endpoint's text and tool contract. Encrypted reasoning across turns requires xAI Responses. Close owned provider clients with `await provider.aclose()` when the application shuts down. [xAI reasoning behavior](https://docs.x.ai/developers/advanced-api-usage/troubleshooting-reasoning#using-chat-completions-for-multi-turn-conversations)

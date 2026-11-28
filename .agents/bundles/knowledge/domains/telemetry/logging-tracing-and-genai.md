@@ -14,6 +14,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-28T22:42:42.598631+00:00"
+    commit: 4c730da7
+  - by: agent:flow-executor
     at: "2026-11-28T21:51:20.416256+00:00"
     commit: fb76b2b6
   - by: agent:flow-executor
@@ -23,6 +26,9 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: agent-provider-adapters
+    resource: src/py/vertebra/agent/providers/__init__.py
+    title: Native and compatible provider adapter exports
   - id: agent-genai-telemetry
     resource: src/py/vertebra/agent/telemetry.py
     title: Agent telemetry and optional OpenTelemetry integration
@@ -104,6 +110,8 @@ Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Pytho
 
 Agent model inference emits one logical sample per model operation with provider, resolved model, first-chunk timing, retry count and terminal status. Known usage retains cache and reasoning detail and unknown costs remain unset. The optional OpenTelemetry recorder uses the application's trace and meter providers and activates the exported span for downstream instrumentation. [^agent-genai-telemetry]
 
+Adapters publish only measured token information. OpenRouter can return the actual billed cost, Anthropic maps cache writes separately, and Ollama reports cached input when present. Opaque reasoning state is scoped to the provider endpoint and model. [^agent-provider-adapters]
+
 ## 4. SQL Trace Propagation (`db_propagation.py`)
 
 [`SqlTracePropagator`](../../../../../src/py/vertebra/telemetry/db_propagation.py)[^src-telemetry-db-propagation-py] has only static methods:
@@ -131,3 +139,5 @@ Provenance sources: [^src-vertebra-http-src-access-log-rs].
 [^src-tests-unit-telemetry-test-telemetry-and-platform-py]: `src/py/tests/unit/telemetry/test_telemetry_and_platform.py` — Python implementation module (src/py/tests/unit/telemetry/test_telemetry_and_platform.py).
 
 [^agent-genai-telemetry]: `src/py/vertebra/agent/telemetry.py` — agent model and tool observability with optional SDK export.
+
+[^agent-provider-adapters]: `src/py/vertebra/agent/providers/__init__.py` — native provider adapter exports.
