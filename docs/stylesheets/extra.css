@@ -776,7 +776,7 @@ body:has(.vertebra-hero) .md-header__topic + .md-header__topic {
   white-space: nowrap;
 }
 
-.md-typeset img[src*="assets/diagrams/"] {
+:where(.md-typeset) img[src*="assets/diagrams/"] {
   display: block;
   max-width: 100%;
   height: auto;

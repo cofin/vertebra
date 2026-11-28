@@ -1,6 +1,6 @@
 # Agent Runtime, MCP, A2A & Workflows
 
-`vertebra.agent` provides the agent execution runtime, Model Context Protocol (MCP) and Agent-to-Agent (A2A) services, identity verification, protocol bridges, task planning trees, and DAG workflows. See the [Agent Protocols Usage Guide](../usage/agent-protocols.md) for walkthroughs. The deprecated OKF bundle and Dataplex clients have an [OKF and Knowledge Catalog migration guide](okf-and-catalog.md).
+`vertebra.agent` provides the agent execution runtime, Model Context Protocol (MCP) and Agent-to-Agent (A2A) services, identity verification, protocol bridges, task planning trees, and DAG workflows. See the [Agent Protocols Usage Guide](../usage/agent-protocols.md) for walkthroughs.
 
 | Section | Responsibility |
 | --- | --- |
