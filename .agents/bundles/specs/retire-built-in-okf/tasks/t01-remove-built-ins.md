@@ -4,7 +4,7 @@ id: t01-remove-built-ins
 title: Remove the OKF and Catalog Modules
 description: Delete retired Python code, keep native transport tests, and remove obsolete reference material.
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: compact
@@ -23,6 +23,7 @@ files:
   - docs/reference/okf-and-catalog.md
   - docs/reference/agent.md
   - docs/reference/index.md
+  - docs/stylesheets/extra.css
   - docs/changelog/index.md
   - CHANGELOG.md
   - zensical.toml
@@ -35,7 +36,10 @@ tests:
 estimated_loc: 120
 plan_revision: 1
 plan_commit: 0a74de73
-commit: null
+commit: 130cc93fd2d831911dd90b3d1aaeddccb226c1f2
+last_verified_commit: 130cc93fd2d831911dd90b3d1aaeddccb226c1f2
+last_verified_at: "2026-11-28T20:32:09Z"
+verification_evidence: "455 affected Python tests, docs build, native stubs, and both independent reviews passed."
 sources: []
 tags: [agent, okf, dataplex]
 ---
