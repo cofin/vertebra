@@ -2,6 +2,16 @@
 
 All notable changes to Vertebra are documented on this page.
 
+## Unreleased
+
+### Changed
+
+- OKF catalog sync preserves complete Dataplex entry IDs and verifies ownership before updating or skipping an entry. Both clients reject `delete_stale=True` before making a request.
+
+### Deprecated
+
+- The built-in OKF bundle serializer and Google Cloud Knowledge Catalog clients are deprecated. See the [migration guide](../reference/okf-and-catalog.md).
+
 ## 0.5.0
 
 ### Added
