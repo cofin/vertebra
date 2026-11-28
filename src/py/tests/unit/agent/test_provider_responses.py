@@ -1,0 +1,392 @@
+"""Wire-level Responses and Anthropic Messages adapter coverage."""
+
+from collections.abc import AsyncIterator
+from typing import TYPE_CHECKING, Any
+
+import anyio
+import pytest
+
+from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnRequest
+from vertebra.telemetry.genai import GenAiUsage
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    import httpx
+else:
+    httpx = pytest.importorskip("httpx")
+
+
+def _sse(events: list[dict[str, Any]]) -> httpx.Response:
+    class WireStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for offset in range(0, len(wire), 13):
+                yield wire[offset : offset + 13]
+
+    wire = b"".join(
+        b"event: " + item["type"].encode() + b"\r\ndata: " + encode_json_bytes(item) + b"\r\n\r\n" for item in events
+    )
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=WireStream())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("auth", ["openai", "azure_key", "azure_token"])
+async def test_responses_replays_reasoning_and_native_tool_output(auth: str) -> None:
+    """Both Responses endpoints replay encrypted reasoning and correlate tool outputs."""
+    from vertebra.agent.providers.responses import AzureOpenAIProvider, OpenAIProvider
+
+    azure = auth != "openai"
+    model = "deployment" if azure else "model"
+    resolved = "resolved-model"
+    reasoning = {"type": "reasoning", "id": "rs_one", "encrypted_content": "opaque", "summary": []}
+    call = {
+        "type": "function_call",
+        "id": "fc_one",
+        "call_id": "call_one",
+        "name": "lookup",
+        "arguments": '{"key":"x"}',
+    }
+    output = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Found."}]}
+    requests: list[dict[str, Any]] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == ("/openai/v1/responses" if azure else "/v1/responses")
+        if auth == "azure_key":
+            assert request.headers["api-key"] == "fixture-token"
+            assert "authorization" not in request.headers
+        else:
+            assert request.headers["authorization"] == "Bearer fixture-token"
+        payload = decode_json(request.content)
+        requests.append(payload)
+        assert payload["model"] == model
+        first = len(requests) == 1
+        text_events = (
+            [{"type": "response.output_item.done", "output_index": 0, "item": reasoning}]
+            if first
+            else [{"type": "response.output_text.delta", "delta": "Found"}]
+        )
+        return _sse(
+            [
+                *text_events,
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "model": resolved,
+                        "output": [{key: value for key, value in reasoning.items() if key != "encrypted_content"}, call]
+                        if first
+                        else [output],
+                        "usage": {
+                            "input_tokens": 20,
+                            "output_tokens": 11,
+                            "input_tokens_details": {"cached_tokens": 4},
+                            "output_tokens_details": {"reasoning_tokens": 3},
+                        },
+                    },
+                },
+            ],
+        )
+
+    def lookup(key: str) -> dict[str, str]:
+        return {"id": key}
+
+    async def access_token() -> str:
+        return "fixture-token"
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider: OpenAIProvider
+        if azure:
+            provider = AzureOpenAIProvider(
+                model,
+                endpoint="https://fixture.openai.azure.com",
+                api_key="fixture-token" if auth == "azure_key" else None,
+                token_provider=access_token if auth == "azure_token" else None,
+                reasoning={"effort": "high"},
+                client=client,
+            )
+        else:
+            provider = OpenAIProvider(model, api_key="fixture-token", reasoning={"effort": "high"}, client=client)
+        agent = Agent(name="lookup", system_instruction="Use the catalog.", tools=(Tool(lookup),))
+        runtime = AgentRuntime(agent=agent, model_provider=provider)
+        result = await runtime.run_turn(TurnRequest(message="Lookup x"))
+        await provider.aclose()
+        assert not client.is_closed
+
+    assert result.status == "completed"
+    assert result.text == "Found."
+    assert result.usage == GenAiUsage(input_tokens=40, output_tokens=16, thought_tokens=6, cached_input_tokens=8)
+    assert [item.output for item in result.tool_results] == [{"id": "x"}]
+    first, second = requests
+    assert first["store"] is False
+    assert first["stream"] is True
+    assert first["include"] == ["reasoning.encrypted_content"]
+    assert first["reasoning"] == {"effort": "high"}
+    assert first["instructions"] == "Use the catalog."
+    assert first["tools"][0]["type"] == "function"
+    assert first["tools"][0]["name"] == "lookup"
+    assert second["input"][1:3] == [reasoning, call]
+    assert second["input"][3] == {
+        "type": "function_call_output",
+        "call_id": "call_one",
+        "output": encode_json({"id": "x"}),
+    }
+    assert [sample.response_model for sample in runtime.telemetry.genai_recorder.samples] == [resolved, resolved]
+
+
+@pytest.mark.anyio
+async def test_responses_failure_does_not_dispatch_completed_wire_item() -> None:
+    """A completed function item cannot execute if the overall response is incomplete."""
+    from vertebra.agent.providers.responses import OpenAIProvider
+
+    executed = False
+
+    def lookup() -> str:
+        nonlocal executed
+        executed = True
+        return "unexpected"
+
+    async def handle(_request: httpx.Request) -> httpx.Response:
+        call = {"type": "function_call", "call_id": "call_one", "name": "lookup", "arguments": "{}"}
+        return _sse(
+            [
+                {"type": "response.output_item.done", "output_index": 0, "item": call},
+                {"type": "response.incomplete", "response": {"status": "incomplete", "output": [call]}},
+            ],
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAIProvider("model", api_key="fixture-token", client=client)
+        result = await AgentRuntime(
+            agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=provider
+        ).run_turn(TurnRequest(message="Lookup x"))
+
+    assert result.status == "error"
+    assert result.usage is None
+    assert not executed
+
+
+@pytest.mark.anyio
+async def test_anthropic_keeps_signed_blocks_and_replays_tool_errors() -> None:
+    """Messages groups tool outputs and retains provider-signed reasoning blocks verbatim."""
+    from vertebra.agent.providers.anthropic import AnthropicProvider
+
+    requests: list[dict[str, Any]] = []
+    content: list[dict[str, Any]] = [
+        {"type": "thinking", "thinking": "Check catalog", "signature": "opaque"},
+        {"type": "redacted_thinking", "data": "redacted"},
+        {"type": "tool_use", "id": "tool_one", "name": "lookup", "input": {"key": "x"}},
+        {"type": "tool_use", "id": "tool_two", "name": "lookup", "input": {"key": "y"}},
+    ]
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/messages"
+        assert request.headers["x-api-key"] == "fixture-token"
+        assert request.headers["anthropic-version"] == "2023-06-01"
+        requests.append(decode_json(request.content))
+        usage = {"input_tokens": 6, "cache_read_input_tokens": 4, "cache_creation_input_tokens": 2}
+        events: list[dict[str, Any]] = [{"type": "message_start", "message": {"model": "resolved", "usage": usage}}]
+        if len(requests) == 1:
+            events.extend(
+                [
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "thinking_delta", "thinking": "Check catalog"},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "signature_delta", "signature": "opaque"},
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "content_block_start", "index": 1, "content_block": content[1]},
+                    {"type": "content_block_stop", "index": 1},
+                ]
+            )
+            for index, block in enumerate(content[2:], start=2):
+                events.extend(
+                    [
+                        {"type": "content_block_start", "index": index, "content_block": {**block, "input": {}}},
+                        {
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": {"type": "input_json_delta", "partial_json": '{"key":'},
+                        },
+                        {
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": encode_json(block["input"]["key"]) + "}",
+                            },
+                        },
+                        {"type": "content_block_stop", "index": index},
+                    ]
+                )
+            stop_reason = "tool_use"
+        else:
+            events.extend(
+                [
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "Only x found."},
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                ]
+            )
+            stop_reason = "end_turn"
+        events.extend(
+            [
+                {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 4}},
+                {"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 8}},
+                {"type": "message_stop"},
+            ]
+        )
+        return _sse(events)
+
+    def lookup(key: str) -> dict[str, str]:
+        if key == "y":
+            raise ValueError("Missing")
+        return {"id": key}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = AnthropicProvider(
+            "model",
+            api_key="fixture-token",
+            max_tokens=100,
+            thinking={"type": "adaptive"},
+            output_config={"effort": "high"},
+            client=client,
+        )
+        runtime = AgentRuntime(agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=provider)
+        result = await runtime.run_turn(TurnRequest(message="Lookup x and y"))
+
+    assert result.status == "completed"
+    assert result.text == "Only x found."
+    assert result.usage == GenAiUsage(
+        input_tokens=24, output_tokens=16, cached_input_tokens=8, cache_write_input_tokens=4
+    )
+    assert requests[0]["max_tokens"] == 100
+    assert requests[0]["thinking"] == {"type": "adaptive"}
+    assert requests[0]["output_config"] == {"effort": "high"}
+    assert requests[0]["tools"][0]["name"] == "lookup"
+    assert requests[1]["messages"][1] == {"role": "assistant", "content": content}
+    assert requests[1]["messages"][2] == {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "tool_one", "content": encode_json({"id": "x"})},
+            {"type": "tool_result", "tool_use_id": "tool_two", "content": "Missing", "is_error": True},
+        ],
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_name", ["openai", "azure", "anthropic"])
+async def test_custom_endpoint_uses_injected_auth_instead_of_environment_keys(
+    provider_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The configured credential for a public service stays off a proxy request."""
+    from vertebra.agent.providers.anthropic import AnthropicProvider
+    from vertebra.agent.providers.responses import AzureOpenAIProvider, OpenAIProvider
+    from vertebra.agent.runtime import ModelProvider
+
+    monkeypatch.setenv("OPENAI_API_KEY", "main-openai-key")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "main-azure-key")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://main.openai.azure.com")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "main-anthropic-key")
+    requests: list[str] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        assert request.headers["authorization"] == "Bearer proxy-token"
+        assert "api-key" not in request.headers and "x-api-key" not in request.headers
+        if provider_name == "anthropic":
+            return _sse([{"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"}])
+        return _sse([{"type": "response.completed", "response": {"status": "completed", "output": []}}])
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle),
+        headers={"Authorization": "Bearer proxy-token"},
+    ) as client:
+        provider: ModelProvider
+        match provider_name:
+            case "openai":
+                provider = OpenAIProvider("model", base_url="https://proxy.example/v1", client=client)
+            case "azure":
+                provider = AzureOpenAIProvider("model", endpoint="https://proxy.example", client=client)
+            case _:
+                provider = AnthropicProvider("model", base_url="https://proxy.example/v1", client=client)
+        result = await AgentRuntime(model_provider=provider).run_turn(TurnRequest(message="Hello"))
+
+    assert result.status == "completed"
+    assert len(requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("has_visible_output", [False, True])
+async def test_anthropic_overload_retries_only_before_visible_output(has_visible_output: bool) -> None:
+    """A provider-sent overload gets the same bounded retry as HTTP 529."""
+    from vertebra.agent.providers.anthropic import AnthropicProvider
+
+    attempts = 0
+
+    async def handle(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        events: list[dict[str, Any]] = [{"type": "message_start", "message": {"model": "resolved"}}]
+        if attempts > 1 or has_visible_output:
+            events.extend(
+                [
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Ready"}},
+                    {"type": "content_block_stop", "index": 0},
+                ]
+            )
+        if attempts == 1:
+            events.append({"type": "error", "error": {"type": "overloaded_error", "message": "internal detail"}})
+        else:
+            events.extend([{"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"}])
+        return _sse(events)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        runtime = AgentRuntime(
+            model_provider=AnthropicProvider("model", api_key="fixture-token", client=client),
+            retry_policy=RetryPolicy(base_delay_seconds=0),
+        )
+        result = await runtime.run_turn(TurnRequest(message="Lookup x"))
+
+    assert result.status == ("error" if has_visible_output else "completed")
+    assert attempts == (1 if has_visible_output else 2)
+    assert result.text == "Ready"
+
+
+@pytest.mark.anyio
+async def test_responses_turn_close_closes_http_stream() -> None:
+    """The wire is closed when a caller abandons a partial turn."""
+    from vertebra.agent.providers.responses import OpenAIProvider
+
+    closed = anyio.Event()
+
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"type":"response.output_text.delta","delta":"start"}\n\n'
+            await anyio.sleep_forever()
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    async def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=SlowStream())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        runtime = AgentRuntime(model_provider=OpenAIProvider("model", api_key="fixture-token", client=client))
+        stream = runtime.stream_turn(TurnRequest(message="Lookup x"))
+        assert (await anext(stream)).text == "start"
+        await stream.aclose()
+        assert closed.is_set()

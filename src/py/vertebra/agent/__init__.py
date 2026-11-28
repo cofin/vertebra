@@ -102,6 +102,15 @@ if TYPE_CHECKING:
         AgentPlugin,
         AgentPluginConfig,
     )
+    from vertebra.agent.providers import (
+        AnthropicProvider,
+        AzureOpenAIProvider,
+        BedrockProvider,
+        OllamaProvider,
+        OpenAICompatibleProvider,
+        OpenAIProvider,
+        OpenRouterProvider,
+    )
     from vertebra.agent.runtime import (
         AgentRuntime,
         AgentStreamFrame,
@@ -172,6 +181,9 @@ __all__ = (
     "AgentStreamFrame",
     "AgentTelemetryRecorder",
     "AlchemySessionStore",
+    "AnthropicProvider",
+    "AzureOpenAIProvider",
+    "BedrockProvider",
     "BudgetExceededError",
     "CacheSessionStore",
     "CallerIdentity",
@@ -200,6 +212,10 @@ __all__ = (
     "ModelDelta",
     "ModelProvider",
     "ObjectStoreSessionStore",
+    "OllamaProvider",
+    "OpenAICompatibleProvider",
+    "OpenAIProvider",
+    "OpenRouterProvider",
     "PermissionDeniedError",
     "PlanNode",
     "PlanNodeStatus",
@@ -435,6 +451,19 @@ _PLUGIN_EXPORTS = frozenset(
 )
 
 
+_PROVIDER_EXPORTS = frozenset(
+    {
+        "AnthropicProvider",
+        "AzureOpenAIProvider",
+        "BedrockProvider",
+        "OllamaProvider",
+        "OpenAICompatibleProvider",
+        "OpenAIProvider",
+        "OpenRouterProvider",
+    }
+)
+
+
 def __getattr__(name: str) -> Any:
     """Lazy-load agent package exports on first attribute access."""
     if name == "tools":
@@ -537,6 +566,12 @@ def __getattr__(name: str) -> Any:
 
     if name in _PLUGIN_EXPORTS:
         mod = ensure_module("vertebra.agent.plugin")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+
+    if name in _PROVIDER_EXPORTS:
+        mod = ensure_module("vertebra.agent.providers")
         val = getattr(mod, name)
         globals()[name] = val
         return val

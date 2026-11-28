@@ -5417,6 +5417,10 @@ attrs = [
 autowire = [
     { name = "litestar-autowire" },
 ]
+bedrock = [
+    { name = "boto3", version = "1.43.117", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "boto3", version = "1.44.13", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+]
 bigquery = [
     { name = "vertebra-bigquery" },
 ]
@@ -5694,6 +5698,7 @@ requires-dist = [
     { name = "alembic", marker = "extra == 'alchemy'", specifier = ">=1.18.0" },
     { name = "anyio", specifier = ">=4.0" },
     { name = "attrs", marker = "extra == 'attrs'", specifier = ">=24.0.0" },
+    { name = "boto3", marker = "extra == 'bedrock'", specifier = ">=1.35" },
     { name = "cryptography", marker = "extra == 'cryptography'", specifier = ">=42.0" },
     { name = "datafusion", marker = "extra == 'datafusion'", specifier = ">=40.0" },
     { name = "django", marker = "extra == 'django'", specifier = ">=6.0" },
@@ -5751,7 +5756,7 @@ requires-dist = [
     { name = "zstandard", marker = "extra == 'zstandard'", specifier = ">=0.23" },
     { name = "zuvloop", marker = "python_full_version >= '3.14' and extra == 'zuvloop'", specifier = ">=0.0.17" },
 ]
-provides-extras = ["sqlspec", "adk", "alchemy", "arrow", "pydantic", "attrs", "polars", "litestar", "starlette", "fastapi", "flask", "django", "django-spanner", "sqlalchemy-duckdb", "sqlalchemy-gcp", "queues", "security", "autowire", "email", "mcp", "vite", "asyncapi", "htmx", "embeddings", "iap", "cryptography", "datafusion", "google-genai", "httpx", "numpy", "opentelemetry", "pandas", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
+provides-extras = ["sqlspec", "adk", "alchemy", "arrow", "pydantic", "attrs", "polars", "litestar", "starlette", "fastapi", "flask", "django", "django-spanner", "sqlalchemy-duckdb", "sqlalchemy-gcp", "queues", "security", "autowire", "email", "mcp", "vite", "asyncapi", "htmx", "embeddings", "iap", "cryptography", "datafusion", "google-genai", "bedrock", "httpx", "numpy", "opentelemetry", "pandas", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
 
 [package.metadata.requires-dev]
 bench = [
