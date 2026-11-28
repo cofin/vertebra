@@ -1,5 +1,9 @@
 # Bundle Activity Log
 
+- 2026-11-28 **archive**: `retire-built-in-okf` — Retire Built-in OKF and Knowledge Catalog (verified at `74272d8`)
+- 2026-11-28 **archive**: `extract-okf-catalog` — Prepare Retirement of the Built-in OKF Catalog (verified at `0a74de7`)
+- 2026-11-28 `chapter-complete` (`extract-okf-catalog`) — Catalog sync preserves complete Dataplex entry IDs, validates ownership, and refuses stale pruning. The migration guide covers ZIP and aspect recovery and Data Agent Kit publication.
+
 - **2026-11-28 `archive` (`detached-routing`)**: Archived the reviewed, completed implementation (`d48d6c86..1b934b31`, six tasks, closeout `192f34f2`). Routing, live state, and Wasm knowledge preserve the core contracts. Dispatch patterns, runtime gotchas, frontend architecture, and the test matrix record the runtime and example evidence.
 
 - **2026-11-28 `chapter-complete` (`detached-routing`)**: Completed and reviewed six tasks through `1b934b31`. Isolated native bindings, made standalone decorators the starter default, published runnable app examples, and verified real browser LiveState and WebAssembly.

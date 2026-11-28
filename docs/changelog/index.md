@@ -2,6 +2,16 @@
 
 All notable changes to Vertebra are documented on this page.
 
+## Unreleased
+
+### Fixed
+
+- Documentation diagrams display the image for the selected light or dark palette.
+
+### Removed
+
+- Removed the built-in `vertebra.agent.okf` and `vertebra.agent.knowledge_catalog` modules and their agent package exports. Use the [Open Knowledge Format tooling](https://github.com/open-knowledge-format/open-knowledge-format) for bundles and [Google Cloud Data Agent Kit](https://docs.cloud.google.com/knowledge-catalog/docs/curate-context-sets-data-agent-kit) for publishing context sets.
+
 ## 0.5.0
 
 ### Added

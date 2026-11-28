@@ -15,6 +15,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-11-28T20:17:00Z"
+    commit: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -109,12 +112,6 @@ sources:
   - id: src-ts-webmcp-ts
     resource: src/ts/vertebra-client/src/webmcp.ts
     title: TypeScript registerWebMCPTools browser ModelContext bridge
-  - id: src-agent-okf-py
-    resource: src/py/vertebra/agent/okf.py
-    title: Pure-Python OKF v0.2 bundle parser, validator, digester, and ZIP serializer
-  - id: src-agent-knowledge-catalog-py
-    resource: src/py/vertebra/agent/knowledge_catalog.py
-    title: Dataplex v1 SyncKnowledgeCatalogClient and AsyncKnowledgeCatalogClient with OKF sync
 ---
 
 # Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols
@@ -126,9 +123,6 @@ sources:
 - `SKILLS_EXTENSION` (`io.modelcontextprotocol/skills`), SEP-1865 `UI_EXTENSION` (`io.modelcontextprotocol/ui`, `MCPIcon`, app-only filtering, `MCPCore.validate()`), and canonical `/.well-known/mcp.json` wire identically across `AgentPlugin`, Starlette, FastAPI, Flask, Django, and `litestar-mcp>=0.20.0` [^agent-plugin] [^src-agent-mcp-skills-py] [^src-agent-mcp-routes-py].
 - `run_stdio_server` dispatches incrementally with `notifications/cancelled` cancellation and `vtb ai mcp serve --app` discovery; `run_stdio_http_bridge` supports dual-mode SSE + `OidcTokenSource` (`AsyncGcpIdTokenCache`, `401` retry); `IapIdentitySource` verifies ES256 `x-goog-iap-jwt-assertion` JWTs and `BearerJWTGuard` delegates to `JWKSVerifier` [^src-agent-mcp-stdio-py] [^src-agent-mcp-bridge-py] [^agent-identity].
 - `A2AService.stream_message` cleans up broker subscriptions in `finally`, `PushNotificationDispatcher.validate_webhook_url` pins DNS-resolved public IPs against SSRF, and `MCPTaskStore` dispatches via `QueueService` and prunes TTL-expired records [^src-agent-a2a-service-py] [^mcp-tasks].
-- `vertebra.agent.okf` provides `OkfSource`, `OkfDocument`, `OkfBundle`, and `OkfValidationError` without `PyYAML`, enforcing OKF v0.2 reserved files, fence-aware truth/footnote scanning, `120,832`-byte ceilings, SHA-256 digests, and reproducible ZIP archives [^src-agent-okf-py].
-- `vertebra.agent.knowledge_catalog` provides `KnowledgeCatalogConfig`, `CatalogEntryRecord`, `CatalogSyncSummary`, `SyncKnowledgeCatalogClient`, and `AsyncKnowledgeCatalogClient` over `dataplex.googleapis.com/v1` with LRO `entryGroups` polling, `view="ALL"` reads, `<= 250`-entry digest sync, and `locations/global:searchEntries` [^src-agent-knowledge-catalog-py].
-- `sync_bundle(delete_stale=True)` deletes only entries marked `entrySource.system == "okf"` with `okf-format` and `okf-sha256` labels, and a failed sync raises `CatalogSyncError` with the completed `CatalogSyncSummary`. The marker check and the `parent=` search predicate are verified against in-memory transports, not a live Dataplex project. The client does not create the `okf-document` aspect type [^src-agent-knowledge-catalog-py].
 <!-- truth: end -->
 
 ## 1. Dual-Mode MCP (`MCPCore`, Sessions, SSE, Skills & UI)
@@ -154,10 +148,9 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 - **A2A 1.0 & TS Client ([`a2a/service.py`](../../../../../src/py/vertebra/agent/a2a/service.py)[^src-agent-a2a-service-py], [`agent/index.ts`](../../../../../src/ts/vertebra-client/src/agent/index.ts)[^src-src-agent-index-ts], [`webmcp.ts`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^src-ts-webmcp-ts])**: Dynamic request-origin `/.well-known/agent-card.json` discovery, RFC 7515 JWS (`HS256`) card signing, and owner-isolated A2A tasks (`A2ATaskStore` or `CacheA2ATaskStore` + `CacheSseStreamBroker` via `A2AConfig.cache_url`). Includes `stream_message` `finally` disconnect cleanup, DNS-pinned SSRF validation (`PushNotificationDispatcher.validate_webhook_url`), stateless TS `McpClient`, `A2aClient`, `AgentStreamClient`, and `WorkflowLiveSubscriber` in `agent/index.ts`, and `registerWebMCPTools` in `webmcp.ts`.
 - **Workflows, Planning, Agents & Native Caches ([`workflow.py`](../../../../../src/py/vertebra/agent/workflow.py)[^src-agent-workflow-py], [`planning.py`](../../../../../src/py/vertebra/agent/planning.py)[^src-agent-planning-py], [`agents.py`](../../../../../src/py/vertebra/agent/agents.py)[^src-agent-agents-py], [`agent.rs`](../../../../../src/rs/vertebra-py/src/agent.rs)[^src-vertebra-py-src-agent-rs], [`discovery.rs`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs])**: `Workflow`, `WorkflowStep`, `WorkflowStepResult`, `WorkflowEngine`, and `WorkflowLiveState` (`workflow.py`), hierarchical `PlanTree`/`PlanNode` (`planning.py`), multi-agent `Agent`/`AgentGroup`/`AgentMessage` (`agents.py`), and `AgentRuntime` (`runtime.py`) pair with PyO3 `classify_jsonrpc_frame`, `SchemaDigestCache`, and lock-free `WellKnownDiscoveryCache` `304` handling.
 
-## 4. OKF v0.2 Bundles & Knowledge Catalog
+## 4. Knowledge Bundles & Publishing
 
-- **OKF v0.2 Serializer ([`okf.py`](../../../../../src/py/vertebra/agent/okf.py)[^src-agent-okf-py])**: `OkfDocument` and `OkfBundle` parse canonical YAML frontmatter without `PyYAML` (delegating YAML parsing/emission to `agent/_yaml.py`) and scan fenced blocks safely. They enforce reserved-file rules (`index.md`, `log.md`), `120,832`-byte ceilings, symlink/traversal guards, canonical SHA-256 digests, and sorted POSIX ZIP export (`1980-01-01`).
-- **Dataplex v1 Clients ([`knowledge_catalog.py`](../../../../../src/py/vertebra/agent/knowledge_catalog.py)[^src-agent-knowledge-catalog-py])**: `SyncKnowledgeCatalogClient` and `AsyncKnowledgeCatalogClient` wrap native `GcpTokenCache` and HTTP/2 transport (`gcp_http2_request_*`) with single `401` retry and `x-goog-user-project` forwarding. They support LRO `entryGroups` creation, `resolve_context_set` label matching, `view="ALL"` entry reads, `aspectKeys` updates, `<= 250`-entry `sync_bundle`, and `global:searchEntries`.
+The repository keeps engineering knowledge in OKF Markdown bundles. Validate standalone bundles with [upstream OKF tooling](https://github.com/open-knowledge-format/open-knowledge-format). Publish or export Google Cloud context sets with [Data Agent Kit](https://docs.cloud.google.com/knowledge-catalog/docs/curate-context-sets-data-agent-kit).
 
 [^agent-context]: `src/py/vertebra/agent/core/context.py::AgentContext` — Trusted constructors, independent forks, and binding restoration.
 [^agent-identity]: `src/py/vertebra/agent/core/identity.py::IapIdentitySource` — ES256 IAP JWT, mTLS CIDR, and callable identity policies.
@@ -185,5 +178,3 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 [^src-vertebra-http-src-discovery-rs]: `src/rs/vertebra-http/src/discovery.rs` — Rust `WellKnownDiscoveryCache` `ArcSwap` handler.
 [^src-src-agent-index-ts]: `src/ts/vertebra-client/src/agent/index.ts` — TypeScript `McpClient`, `A2aClient`, `AgentStreamClient`, and `WorkflowLiveSubscriber`.
 [^src-ts-webmcp-ts]: `src/ts/vertebra-client/src/webmcp.ts` — TypeScript `registerWebMCPTools` browser ModelContext bridge.
-[^src-agent-okf-py]: `src/py/vertebra/agent/okf.py` — Pure-Python OKF v0.2 parser, validator, digester, and ZIP archive serializer.
-[^src-agent-knowledge-catalog-py]: `src/py/vertebra/agent/knowledge_catalog.py` — `SyncKnowledgeCatalogClient` and `AsyncKnowledgeCatalogClient` over Dataplex v1.

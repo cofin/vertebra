@@ -86,25 +86,11 @@ if TYPE_CHECKING:
         paginate_sequence,
         tool,
     )
-    from vertebra.agent.knowledge_catalog import (
-        AsyncKnowledgeCatalogClient,
-        CatalogEntryRecord,
-        CatalogSyncError,
-        CatalogSyncSummary,
-        KnowledgeCatalogConfig,
-        SyncKnowledgeCatalogClient,
-    )
     from vertebra.agent.mcp import (
         MCPCore,
         MCPHttpRequest,
         MCPHttpResponse,
         ToolRegistry,
-    )
-    from vertebra.agent.okf import (
-        OkfBundle,
-        OkfDocument,
-        OkfSource,
-        OkfValidationError,
     )
     from vertebra.agent.planning import (
         PlanNode,
@@ -174,14 +160,10 @@ __all__ = (
     "AgentStreamFrame",
     "AgentTelemetryRecorder",
     "AlchemySessionStore",
-    "AsyncKnowledgeCatalogClient",
     "BudgetExceededError",
     "CacheSessionStore",
     "CallerIdentity",
     "CancellationToken",
-    "CatalogEntryRecord",
-    "CatalogSyncError",
-    "CatalogSyncSummary",
     "ChatRequest",
     "ConfirmationCapacityError",
     "ConfirmationDecisionRequest",
@@ -197,7 +179,6 @@ __all__ = (
     "JSONRPCRequest",
     "JSONRPCResponse",
     "JSONRPCRouter",
-    "KnowledgeCatalogConfig",
     "MCPCore",
     "MCPHttpRequest",
     "MCPHttpResponse",
@@ -206,10 +187,6 @@ __all__ = (
     "ModelDelta",
     "ModelProvider",
     "ObjectStoreSessionStore",
-    "OkfBundle",
-    "OkfDocument",
-    "OkfSource",
-    "OkfValidationError",
     "PermissionDeniedError",
     "PlanNode",
     "PlanNodeStatus",
@@ -231,7 +208,6 @@ __all__ = (
     "SseFrame",
     "SseReplayBuffer",
     "SseStreamBroker",
-    "SyncKnowledgeCatalogClient",
     "TRANSFER_TOOL_NAME",
     "TenantIsolationGuard",
     "TokenBucketGuard",
@@ -425,26 +401,6 @@ _PLUGIN_EXPORTS = frozenset(
     }
 )
 
-_OKF_EXPORTS = frozenset(
-    {
-        "OkfBundle",
-        "OkfDocument",
-        "OkfSource",
-        "OkfValidationError",
-    }
-)
-
-_KNOWLEDGE_CATALOG_EXPORTS = frozenset(
-    {
-        "AsyncKnowledgeCatalogClient",
-        "CatalogEntryRecord",
-        "CatalogSyncError",
-        "CatalogSyncSummary",
-        "KnowledgeCatalogConfig",
-        "SyncKnowledgeCatalogClient",
-    }
-)
-
 
 def __getattr__(name: str) -> Any:
     """Lazy-load agent package exports on first attribute access."""
@@ -542,18 +498,6 @@ def __getattr__(name: str) -> Any:
 
     if name in _PLUGIN_EXPORTS:
         mod = ensure_module("vertebra.agent.plugin")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _OKF_EXPORTS:
-        mod = ensure_module("vertebra.agent.okf")
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-
-    if name in _KNOWLEDGE_CATALOG_EXPORTS:
-        mod = ensure_module("vertebra.agent.knowledge_catalog")
         val = getattr(mod, name)
         globals()[name] = val
         return val

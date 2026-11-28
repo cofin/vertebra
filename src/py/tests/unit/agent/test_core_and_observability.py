@@ -9,6 +9,7 @@ import sys
 import time
 import urllib.error
 from collections.abc import Mapping
+from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, TypedDict, cast
 
@@ -1263,6 +1264,33 @@ class NestedTeam(msgspec.Struct, frozen=True, gc=False):
 class NestedEnvelope(msgspec.Struct, frozen=True, gc=False):
     team: NestedTeam
     label: str = "primary"
+
+
+@pytest.mark.parametrize(
+    ("module", "names"),
+    [
+        ("okf", ("OkfBundle", "OkfDocument", "OkfSource", "OkfValidationError")),
+        (
+            "knowledge_catalog",
+            (
+                "AsyncKnowledgeCatalogClient",
+                "CatalogEntryRecord",
+                "CatalogSyncError",
+                "CatalogSyncSummary",
+                "KnowledgeCatalogConfig",
+                "SyncKnowledgeCatalogClient",
+            ),
+        ),
+        ("_yaml", ()),
+    ],
+)
+def test_agent_retired_modules_and_exports_are_absent(module: str, names: tuple[str, ...]) -> None:
+    """Verify the retired modules and lazy exports are absent."""
+    assert find_spec(f"vertebra.agent.{module}") is None
+    assert set(names).isdisjoint(agent_pkg.__all__)
+    for name in names:
+        with pytest.raises(AttributeError, match=name):
+            getattr(agent_pkg, name)
 
 
 @pytest.mark.parametrize(
