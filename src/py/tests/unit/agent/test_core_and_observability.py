@@ -91,9 +91,9 @@ from vertebra.agent.telemetry import (
 )
 from vertebra.agent.tools import build_tools
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
-from vertebra.telemetry.genai import GenAiUsage
+from vertebra.telemetry.genai import CostTable, GenAiUsage, ModelPricing
 from vertebra.telemetry.logger import LogSink
-from vertebra.telemetry.otel import SpanExporter
+from vertebra.telemetry.otel import GenAiRecorder, SpanExporter
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -452,7 +452,7 @@ def test_observability_harness_emits_genai_spans_metrics_and_audit_logs() -> Non
     assert sample.output_tokens == 400
     assert sample.thought_tokens == 200
     assert sample.cached_input_tokens == 300
-    assert sample.usd_cost > 0.0
+    assert sample.usd_cost is not None and sample.usd_cost > 0.0
 
     duration_hist = recorder.genai_recorder.duration_histogram("chat")
     assert duration_hist.count >= 1
@@ -464,6 +464,176 @@ def test_observability_harness_emits_genai_spans_metrics_and_audit_logs() -> Non
         assert event["trace_id"] == root_trace_id
         assert "event_type" in event
         assert "span_id" in event
+
+
+def test_model_telemetry_distinguishes_unknown_estimated_and_reported_costs() -> None:
+    """Use exact resolved model pricing, preserve reported zero, and omit unknown usage."""
+    rates = CostTable()
+    rates.register(
+        "vertex-resolved",
+        ModelPricing(
+            input_per_million_usd=2,
+            output_per_million_usd=4,
+            cached_input_per_million_usd=1,
+            cache_write_input_per_million_usd=3,
+        ),
+        provider="gcp.vertex_ai",
+    )
+    recorder = AgentTelemetryRecorder(cost_table=rates)
+    with recorder.span_model("vertex-alias", system="gcp.vertex_ai") as observation:
+        observation["usage"] = GenAiUsage(
+            input_tokens=1000,
+            output_tokens=100,
+            thought_tokens=50,
+            cached_input_tokens=500,
+            cache_write_input_tokens=100,
+        )
+        observation["response_model"] = "vertex-resolved"
+        observation["attempt"] = 2
+    with recorder.span_model("gemini-2.5-flash-other", system="gcp.vertex_ai") as observation:
+        observation["usage"] = GenAiUsage(input_tokens=100, output_tokens=25)
+    with recorder.span_model("ollama", system="ollama") as observation:
+        observation["cost_usd"] = 0.0
+    with recorder.span_model("gemini-2.5-flash"):
+        pass
+
+    estimated, unpriced, reported, unreported = recorder.genai_recorder.samples
+    assert estimated.provider == "gcp.vertex_ai" and estimated.response_model == "vertex-resolved"
+    assert estimated.usd_cost == pytest.approx(0.0022) and estimated.cost_source == "estimated"
+    assert estimated.attempts == 2
+    assert unpriced.input_tokens == 100 and unpriced.usd_cost is None
+    assert reported.usd_cost == 0.0 and reported.cost_source == "reported"
+    assert unreported.input_tokens is None and unreported.output_tokens is None and unreported.usd_cost is None
+    assert recorder.genai_recorder.total_cost() is None
+
+
+def test_agent_telemetry_accepts_a_two_argument_cost_calculator() -> None:
+    """Retain the pricing call shape supported by injected legacy recorders."""
+
+    class LegacyPricing:
+        def compute_cost(self, model: str, usage: GenAiUsage) -> float:
+            assert model == "request-model"
+            return usage.total_tokens / 8
+
+    recorder = AgentTelemetryRecorder(genai_recorder=GenAiRecorder(cost_table=LegacyPricing()))
+    with recorder.span_model("request-model", system="custom") as observation:
+        observation["usage"] = GenAiUsage(input_tokens=3, output_tokens=1)
+        observation["response_model"] = "resolved-model"
+
+    (sample,) = recorder.genai_recorder.samples
+    assert sample.usd_cost == 0.5
+    assert sample.cost_source == "estimated"
+
+
+@pytest.mark.parametrize(
+    ("status", "status_code"),
+    [("completed", 200), ("confirmation_required", 200), ("budget_exceeded", 500), ("error", 500), ("cancelled", 499)],
+)
+def test_turn_telemetry_preserves_terminal_status(status: str, status_code: int) -> None:
+    """Record typed terminal outcomes even when the runtime handles their underlying exceptions."""
+    recorder = AgentTelemetryRecorder()
+    outcome: dict[str, str] = {}
+    with recorder.span_turn("agent", "session", "turn", outcome=outcome):
+        outcome["status"] = status
+    (span,) = recorder.span_exporter.get_spans()
+    assert span.attributes["vertebra.agent.turn.status"] == status
+    assert span.status_code == status_code
+
+
+def test_agent_telemetry_export_links_w3c_and_omits_unknown_metrics() -> None:
+    """Export coherent SDK spans and bounded metadata for available inference measurements."""
+    trace_api = pytest.importorskip("opentelemetry.trace")
+    trace_propagation = pytest.importorskip("opentelemetry.trace.propagation.tracecontext")
+    sdk_trace = pytest.importorskip("opentelemetry.sdk.trace")
+    sdk_export = pytest.importorskip("opentelemetry.sdk.trace.export")
+    sdk_memory = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+    sdk_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
+    sdk_metric_export = pytest.importorskip("opentelemetry.sdk.metrics.export")
+
+    span_sink = sdk_memory.InMemorySpanExporter()
+    tracer = sdk_trace.TracerProvider(shutdown_on_exit=False)
+    tracer.add_span_processor(sdk_export.SimpleSpanProcessor(span_sink))
+    metric_sink = sdk_metric_export.InMemoryMetricReader()
+    meter = sdk_metrics.MeterProvider(metric_readers=(metric_sink,), shutdown_on_exit=False)
+    recorder = AgentTelemetryRecorder(emit_otel=True, tracer_provider=tracer, meter_provider=meter)
+    initial_span = trace_api.get_current_span()
+    try:
+        with (
+            recorder.span_rpc(
+                "mcp", "tools/call", headers={"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}
+            ) as rpc,
+            recorder.span_turn("agent", "private-session", "private-turn") as turn,
+        ):
+            with recorder.span_model("requested", system="gcp.gemini", operation="generate_content") as observation:
+                active_model = trace_api.get_current_span().get_span_context()
+                assert active_model.trace_id == int(rpc.trace_id, 16)
+                trace_headers: dict[str, str] = {}
+                trace_propagation.TraceContextTextMapPropagator().inject(trace_headers)
+                assert trace_headers["traceparent"].split("-")[2] == f"{active_model.span_id:016x}"
+                observation["usage"] = GenAiUsage(
+                    input_tokens=17,
+                    output_tokens=6,
+                    thought_tokens=4,
+                    cached_input_tokens=2,
+                    cache_write_input_tokens=3,
+                )
+                observation["response_model"] = "resolved"
+                observation["time_to_first_chunk_seconds"] = 0.002
+                observation["finish_reason"] = "STOP"
+                observation["attempt"] = 2
+            with (
+                pytest.raises(ValueError, match="private prompt payload"),
+                recorder.span_model("requested", system="gcp.gemini", operation="generate_content"),
+            ):
+                raise ValueError("private prompt payload")
+        assert trace_api.get_current_span() is initial_span
+    finally:
+        metrics_data = metric_sink.get_metrics_data()
+        spans = span_sink.get_finished_spans()
+        tracer.shutdown()
+        meter.shutdown()
+
+    assert len(spans) == 4
+    model, failed, sdk_turn, sdk_rpc = spans
+    assert sdk_rpc.parent.span_id == int("00f067aa0ba902b7", 16)
+    assert sdk_rpc.context.trace_id == model.context.trace_id == int(rpc.trace_id, 16)
+    assert sdk_rpc.context.span_id == int(rpc.span_id, 16)
+    assert sdk_turn.context.span_id == model.parent.span_id == int(turn.span_id, 16)
+    assert model.attributes["gen_ai.request.model"] == "requested"
+    assert model.attributes["gen_ai.response.model"] == "resolved"
+    assert model.attributes["gen_ai.provider.name"] == "gcp.gemini"
+    assert model.attributes["gen_ai.usage.output_tokens"] == 10
+    assert model.attributes["gen_ai.usage.reasoning.output_tokens"] == 4
+    assert model.attributes["gen_ai.response.finish_reasons"] == ("STOP",)
+    assert failed.attributes["error.type"] == "ValueError"
+    assert "gen_ai.usage.input_tokens" not in failed.attributes
+    assert "private prompt payload" not in str(failed.attributes)
+    assert not failed.events
+    assert metrics_data is not None
+    metrics = {
+        metric.name: metric.data.data_points
+        for resource in metrics_data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+    durations = metrics["gen_ai.client.inference.duration"]
+    assert sum(point.count for point in durations) == 2
+    complete_duration = next(
+        point for point in durations if point.attributes.get("gen_ai.response.model") == "resolved"
+    )
+    assert complete_duration.sum == pytest.approx((model.end_time - model.start_time) / 1_000_000_000)
+    assert any(point.attributes.get("error.type") == "ValueError" for point in durations)
+    assert sum(point.count for point in metrics["gen_ai.client.inference.time_to_first_chunk"]) == 1
+    assert [point.value for point in metrics["gen_ai.client.inference.usage.input_tokens"]] == [17]
+    assert [point.value for point in metrics["gen_ai.client.inference.usage.output_tokens"]] == [10]
+    assert [point.value for point in metrics["gen_ai.client.inference.usage.cache_read.input_tokens"]] == [2]
+    assert [point.value for point in metrics["gen_ai.client.inference.usage.cache_write.input_tokens"]] == [3]
+    assert [point.value for point in metrics["vertebra.gen_ai.client.retries"]] == [1]
+    assert all(
+        "private-session" not in str(point.attributes) and "private-turn" not in str(point.attributes)
+        for data_points in metrics.values()
+        for point in data_points
+    )
 
 
 def test_rust_agent_ffi_classifier_schema_cache_and_async_logger() -> None:

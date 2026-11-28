@@ -11,6 +11,7 @@ import copy
 import inspect
 import types
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
 
 import anyio
@@ -792,6 +793,7 @@ async def execute_tool_calls(
     *,
     context: Any = None,
     max_concurrency: int = 16,
+    span_for_call: Callable[[str, str], AbstractContextManager[Any]] | None = None,
 ) -> list[ToolResult]:
     """Execute multiple tool calls concurrently and return structured ToolResult items."""
     results: list[ToolResult | None] = [None] * len(calls)
@@ -810,7 +812,8 @@ async def execute_tool_calls(
 
         async with limiter:
             try:
-                output = await target_tool.invoke(call.arguments, context=context)
+                with span_for_call(call.name, call.id) if span_for_call is not None else nullcontext():
+                    output = await target_tool.invoke(call.arguments, context=context)
                 results[index] = ToolResult(
                     call_id=call.id,
                     name=call.name,

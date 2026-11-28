@@ -169,7 +169,7 @@ datafusion = [
     "datafusion>=40.0",
 ]
 google-genai = [
-    "google-genai>=1.0",
+    "google-genai>=2.34.0",
 ]
 httpx = [
     "httpx>=0.27",

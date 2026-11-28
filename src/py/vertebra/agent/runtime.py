@@ -6,6 +6,7 @@ managing model generation, parallel tool execution, retry backoff, and human-in-
 
 import asyncio
 import dataclasses
+import os
 import random
 import secrets
 import time
@@ -19,7 +20,14 @@ from typing import Any, Literal, Protocol, cast, runtime_checkable
 import anyio
 import msgspec
 
-from vertebra.agent.agents import TRANSFER_TOOL_NAME, Agent, AgentGroup, AgentMessage, ProviderReplay
+from vertebra.agent.agents import (
+    DEFAULT_AGENT_MODEL,
+    TRANSFER_TOOL_NAME,
+    Agent,
+    AgentGroup,
+    AgentMessage,
+    ProviderReplay,
+)
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.guards import TurnBudget
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult, execute_tool_calls
@@ -61,7 +69,15 @@ class ModelDelta(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defau
     usage: GenAiUsage | None = None
     """Token consumption metrics attached to `usage` events."""
     provider_metadata: dict[str, Any] | None = None
-    """Provider-specific response metadata."""
+    """Opaque state for replay to the originating provider."""
+    response_model: str | None = None
+    """Model identifier resolved by the provider."""
+    finish_reason: str | None = None
+    """Provider terminal reason or status."""
+    cost_usd: float | None = None
+    """Cost reported by the provider in USD."""
+    raw_started: bool = False
+    """The provider stream received its first upstream chunk."""
 
 
 @runtime_checkable
@@ -81,17 +97,67 @@ class ModelProvider(Protocol):
 
 
 class GoogleGenAIProvider:
-    """Google Gemini GenAI SDK provider with lazy SDK importing."""
+    """Stream Gemini responses through the Developer or Vertex AI API."""
 
     def __init__(
         self,
-        model: str = "gemini-2.5-pro",
+        model: str | None = None,
         api_key: str | None = None,
         client: Any | None = None,
+        *,
+        vertexai: bool | None = None,
+        project: str | None = None,
+        location: str | None = None,
+        api_mode: Literal["generate_content", "interactions"] = "generate_content",
+        thinking: bool = False,
+        replay_scope: str | None = None,
     ) -> None:
-        self.model = model
+        if api_mode not in ("generate_content", "interactions"):
+            raise ValueError("Unknown Gemini API mode")
+        self.model = model if model is not None else ("gemini-4-neon" if thinking else DEFAULT_AGENT_MODEL)
+        self._thinking_level = ("HIGH" if thinking else "LOW") if model is None else None
+        sdk_config = getattr(client, "_api_client", None)
+        sdk_vertex = getattr(client, "vertexai", getattr(sdk_config, "vertexai", None))
+        sdk_project = getattr(sdk_config, "project", None)
+        sdk_location = getattr(sdk_config, "location", None)
+        if (
+            (vertexai is not None and sdk_vertex is not None and vertexai != sdk_vertex)
+            or (project and sdk_project and project != sdk_project)
+            or (location and sdk_location and location != sdk_location)
+        ):
+            raise ValueError("Google provider configuration does not match the injected SDK client")
+        unknown_backend = (
+            client is not None and sdk_vertex is None and not (vertexai is not None or project or location)
+        )
+        if vertexai is None:
+            env_vertex = os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", os.getenv("GOOGLE_GENAI_USE_VERTEXAI", ""))
+            vertexai = (
+                bool(sdk_vertex)
+                if sdk_vertex is not None
+                else bool(project or location or env_vertex.lower() in ("true", "1"))
+            )
+        if vertexai:
+            project = project or sdk_project or os.getenv("GOOGLE_CLOUD_PROJECT")
+            location = location or sdk_location or os.getenv("GOOGLE_CLOUD_LOCATION")
+            if (
+                api_mode == "interactions" or self.model in (DEFAULT_AGENT_MODEL, "gemini-4-neon")
+            ) and location not in ("global", "us", "eu"):
+                raise ValueError("Vertex AI requires a location of global, us, or eu for the selected API or model")
+            if api_key is not None and (project is not None or location is not None):
+                raise ValueError("Use Google Cloud credentials with a Vertex AI project or location")
+        elif project is not None or location is not None:
+            raise ValueError("A Google Cloud project or location requires Vertex AI")
         self.api_key = api_key
+        self.vertexai = vertexai
+        self.project = project
+        self.location = location
+        self.api_mode = api_mode
+        self.provider_name = "gcp.vertex_ai" if vertexai else "gcp.gen_ai" if unknown_backend else "gcp.gemini"
+        self.operation = "generate_content"
+        scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
+        self.replay_key = f"{self.provider_name}:{api_mode}:{project or ''}:{location or ''}:{scope}"
         self._client = client
+        self._owns_client = client is None
 
     async def stream_chat(
         self,
@@ -101,22 +167,359 @@ class GoogleGenAIProvider:
         *,
         context: AgentContext | None = None,
     ) -> AsyncIterator[ModelDelta]:
-        """Stream model responses via google-genai client."""
+        """Stream text, complete tool calls, and measured usage with opaque replay."""
         client = self._get_client()
-        prompt_text = "\n".join(m.content for m in messages if m.role == "user")
-        response = await client.aio.models.generate_content(
-            model=self.model,
-            contents=prompt_text,
+        aio = getattr(client, "aio", client)
+        instruction = "\n\n".join(
+            part for part in (system_instruction, *(msg.content for msg in messages if msg.role == "system")) if part
         )
-        yield ModelDelta(event_type="delta", text=response.text or "")
-        yield ModelDelta(event_type="usage", usage=GenAiUsage(input_tokens=10, output_tokens=10))
+        stream = (
+            self._stream_interactions(aio, messages, tools, instruction)
+            if self.api_mode == "interactions"
+            else self._stream_generate_content(aio, messages, tools, instruction)
+        )
+        async with aclosing(stream):
+            async for delta in stream:
+                yield delta
+
+    async def aclose(self) -> None:
+        """Close an internally constructed SDK client."""
+        if self._owns_client and self._client is not None:
+            client, self._client = self._client, None
+            try:
+                await client.aio.aclose()
+            finally:
+                client.close()
 
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
         genai_module = ensure_module("google.genai", package="google-genai", extra="google-genai")
-        self._client = genai_module.Client(api_key=self.api_key)
+        self._client = genai_module.Client(
+            api_key=self.api_key,
+            enterprise=self.vertexai,
+            project=self.project,
+            location=self.location,
+            http_options={"retry_options": {"attempts": 1}},
+        )
         return self._client
+
+    async def _stream_generate_content(
+        self, aio: Any, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
+    ) -> AsyncGenerator[ModelDelta]:
+        declarations = [
+            {"name": tool.name, "description": tool.description, "parameters_json_schema": tool.input_schema}
+            for tool in tools
+        ]
+        config: dict[str, Any] = {"automatic_function_calling": {"disable": True}}
+        if self._thinking_level is not None:
+            config["thinking_config"] = {"thinking_level": self._thinking_level}
+        if declarations:
+            config["tools"] = [{"function_declarations": declarations}]
+        if instruction:
+            config["system_instruction"] = instruction
+        stream = await aio.models.generate_content_stream(
+            model=self.model, contents=self._generate_content_history(messages), config=config
+        )
+        usage = None
+        finish_reason = None
+        response_model = None
+        first_chunk = True
+        parts: list[dict[str, Any]] = []
+        calls: list[ModelDelta] = []
+        call_ids: dict[str, str | None] = {}
+        async with aclosing(stream):
+            async for chunk in stream:
+                if first_chunk:
+                    first_chunk = False
+                    yield ModelDelta(event_type="usage", raw_started=True)
+                usage = chunk.usage_metadata if chunk.usage_metadata is not None else usage
+                response_model = chunk.model_version or response_model
+                if chunk.prompt_feedback is not None and chunk.prompt_feedback.block_reason is not None:
+                    finish_reason = chunk.prompt_feedback.block_reason.value
+                for candidate in (chunk.candidates or ())[:1]:
+                    if candidate.finish_reason is not None:
+                        finish_reason = candidate.finish_reason.value
+                    for part in (candidate.content.parts or ()) if candidate.content is not None else ():
+                        parts.append(part.model_dump(mode="json", exclude_none=True))
+                        if part.text:
+                            yield ModelDelta(event_type="thought" if part.thought else "delta", text=part.text)
+                        call = part.function_call
+                        if call is not None:
+                            if not call.name or call.partial_args or call.will_continue:
+                                raise ValueError("Gemini returned an incomplete function call")
+                            call_id = call.id or f"google-{secrets.token_hex(8)}"
+                            call_ids[call_id] = call.id
+                            calls.append(
+                                ModelDelta(
+                                    event_type="tool_call",
+                                    tool_name=call.name,
+                                    call_id=call_id,
+                                    arguments=call.args or {},
+                                )
+                            )
+
+        measured = None
+        if usage is not None:
+            input_tokens = usage.prompt_token_count
+            if input_tokens is not None:
+                input_tokens += usage.tool_use_prompt_token_count or 0
+            measured = self._usage(
+                input_tokens, usage.candidates_token_count, usage.thoughts_token_count, usage.cached_content_token_count
+            )
+        yield ModelDelta(
+            event_type="usage",
+            usage=measured,
+            response_model=response_model,
+            finish_reason=finish_reason,
+            provider_metadata={"parts": parts, "call_ids": call_ids} if finish_reason == "STOP" and parts else None,
+        )
+        if finish_reason != "STOP":
+            raise ValueError("Gemini GenerateContent did not complete successfully")
+        for call in calls:
+            yield call
+
+    def _generate_content_history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
+        contents: list[dict[str, Any]] = []
+        call_ids: dict[str, str | None] = {}
+        previous_role = None
+        for message in messages:
+            if message.role == "system":
+                continue
+            replay = self._replay(message)
+            if replay is not None and message.role == "assistant":
+                contents.append({"role": "model", "parts": replay["parts"]})
+                call_ids.update(replay["call_ids"])
+            elif message.role == "tool":
+                name, call_id, value, is_error = self._tool_result(message)
+                response = {"name": name, "response": {"error" if is_error else "output": value}}
+                native_id = call_ids.get(call_id, call_id)
+                if native_id:
+                    response["id"] = native_id
+                part = {"function_response": response}
+                if previous_role == "tool":
+                    contents[-1]["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
+            else:
+                parts: list[dict[str, Any]] = [{"text": message.content}] if message.content else []
+                parts.extend(
+                    {"function_call": {"id": call.id, "name": call.name, "args": call.arguments}}
+                    for call in message.tool_calls
+                )
+                if parts:
+                    contents.append({"role": "model" if message.role == "assistant" else "user", "parts": parts})
+            previous_role = message.role
+        return contents
+
+    async def _stream_interactions(
+        self, aio: Any, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
+    ) -> AsyncGenerator[ModelDelta]:
+        config = {"generation_config": {"thinking_level": self._thinking_level.lower()}} if self._thinking_level else {}
+        stream = await aio.interactions.create(
+            model=self.model,
+            input=self._interaction_history(messages),
+            tools=[
+                {
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                }
+                for tool in tools
+            ],
+            system_instruction=instruction,
+            store=False,
+            stream=True,
+            **config,
+        )
+        steps: dict[int, dict[str, Any]] = {}
+        arguments: dict[int, list[str]] = {}
+        open_steps: set[int] = set()
+        ordered_steps: list[dict[str, Any]] = []
+        usage_snapshots: list[GenAiUsage | None] = []
+        streamed_text: list[str] = []
+        terminal = None
+        response_model = None
+        first_chunk = True
+        async with stream:
+            async for event in stream:
+                if first_chunk:
+                    first_chunk = False
+                    yield ModelDelta(event_type="usage", raw_started=True)
+                match event.event_type:
+                    case "step.start":
+                        step = event.step.model_dump(mode="json", exclude_none=True)
+                        steps[event.index] = step
+                        open_steps.add(event.index)
+                        if initial_text := self._interaction_text([step]):
+                            streamed_text.append(initial_text)
+                            yield ModelDelta(event_type="delta", text=initial_text)
+                    case "step.delta":
+                        part = event.delta
+                        step = steps[event.index]
+                        match part.type:
+                            case "text":
+                                if part.text:
+                                    content = step.setdefault("content", [])
+                                    if content and content[-1]["type"] == "text":
+                                        content[-1]["text"] += part.text
+                                    else:
+                                        content.append({"type": "text", "text": part.text})
+                                    streamed_text.append(part.text)
+                                    yield ModelDelta(event_type="delta", text=part.text)
+                            case "thought_signature":
+                                step["signature"] = part.signature
+                            case "thought_summary":
+                                if part.content is not None:
+                                    step.setdefault("summary", []).append(
+                                        part.content.model_dump(mode="json", exclude_none=True)
+                                    )
+                                    if part.content.type == "text" and part.content.text:
+                                        yield ModelDelta(event_type="thought", text=part.content.text)
+                            case "arguments_delta":
+                                arguments.setdefault(event.index, []).append(part.arguments or "")
+                    case "step.stop":
+                        open_steps.remove(event.index)
+                        if event.index in arguments:
+                            decoded = decode_json("".join(arguments.pop(event.index)) or "{}")
+                            if not isinstance(decoded, dict):
+                                raise ValueError("Gemini Interactions function arguments must be a JSON object")
+                            steps[event.index]["arguments"] = decoded
+                    case "interaction.created":
+                        response_model = event.interaction.model
+                    case "interaction.completed":
+                        terminal = event.interaction
+                        if open_steps and terminal.steps is None:
+                            raise ValueError("Gemini Interactions completed with unfinished steps")
+                        hop_steps = (
+                            [
+                                item.model_dump(mode="json", exclude_none=True)
+                                for item in terminal.steps
+                                if item.type != "user_input"
+                            ]
+                            if terminal.steps is not None
+                            else [steps[index] for index in sorted(steps)]
+                        )
+                        if terminal.steps is not None:
+                            complete_text = self._interaction_text(hop_steps)
+                            published_text = "".join(streamed_text)
+                            if not complete_text.startswith(published_text):
+                                raise ValueError("Gemini Interactions terminal text differs from streamed text")
+                            if missing_text := complete_text[len(published_text) :]:
+                                yield ModelDelta(event_type="delta", text=missing_text)
+                        ordered_steps.extend(hop_steps)
+                        usage = terminal.usage
+                        usage_snapshots.append(
+                            self._usage(
+                                usage.total_input_tokens,
+                                usage.total_output_tokens,
+                                usage.total_thought_tokens,
+                                usage.total_cached_tokens,
+                            )
+                            if usage is not None
+                            else None
+                        )
+                        steps.clear()
+                        arguments.clear()
+                        open_steps.clear()
+                        streamed_text.clear()
+                    case "error":
+                        raise ValueError("Gemini Interactions returned a stream error")
+        if terminal is None:
+            raise ValueError("Gemini Interactions stream ended before completion")
+        calls = [step for step in ordered_steps if step["type"] == "function_call"]
+        success = not open_steps and terminal.status == ("requires_action" if calls else "completed")
+        reports = [usage for usage in usage_snapshots if usage is not None]
+        measured = (
+            GenAiUsage(
+                input_tokens=sum(usage.input_tokens for usage in reports),
+                output_tokens=sum(usage.output_tokens for usage in reports),
+                thought_tokens=sum(usage.thought_tokens for usage in reports),
+                cached_input_tokens=sum(usage.cached_input_tokens for usage in reports),
+            )
+            if len(reports) == len(usage_snapshots)
+            else None
+        )
+        yield ModelDelta(
+            event_type="usage",
+            response_model=terminal.model or response_model,
+            finish_reason=terminal.status,
+            usage=measured,
+            provider_metadata={"steps": ordered_steps} if success and ordered_steps else None,
+        )
+        if not success:
+            raise ValueError("Gemini Interactions did not complete successfully")
+        for call in calls:
+            yield ModelDelta(
+                event_type="tool_call",
+                tool_name=call["name"],
+                call_id=call["id"],
+                arguments=call["arguments"],
+            )
+
+    @staticmethod
+    def _interaction_text(steps: Sequence[dict[str, Any]]) -> str:
+        return "".join(
+            part["text"]
+            for step in steps
+            if step["type"] == "model_output"
+            for part in step.get("content", ())
+            if part["type"] == "text"
+        )
+
+    def _interaction_history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
+        steps: list[dict[str, Any]] = []
+        for message in messages:
+            replay = self._replay(message)
+            if replay is not None and message.role == "assistant":
+                steps.extend(replay["steps"])
+            elif message.role == "tool":
+                name, call_id, value, is_error = self._tool_result(message)
+                steps.append(
+                    {
+                        "type": "function_result",
+                        "call_id": call_id,
+                        "name": name,
+                        "is_error": is_error,
+                        "result": msgspec.to_builtins(value) if isinstance(value, (str, dict)) else encode_json(value),
+                    }
+                )
+            elif message.role in ("user", "assistant"):
+                if message.content:
+                    kind = "user_input" if message.role == "user" else "model_output"
+                    steps.append({"type": kind, "content": [{"type": "text", "text": message.content}]})
+                steps.extend(
+                    {"type": "function_call", "name": call.name, "id": call.id, "arguments": call.arguments}
+                    for call in message.tool_calls
+                )
+        return steps
+
+    def _replay(self, message: AgentMessage) -> dict[str, Any] | None:
+        replay = message.provider_replay
+        if replay is not None and replay.provider_key == self.replay_key and replay.model == self.model:
+            return replay.state
+        return None
+
+    @staticmethod
+    def _tool_result(message: AgentMessage) -> tuple[str, str, Any, bool]:
+        result = message.tool_result
+        if result is not None:
+            return result.name, result.call_id, result.error if result.is_error else result.output, result.is_error
+        return message.name or "", message.tool_call_id or "", message.content, False
+
+    @staticmethod
+    def _usage(
+        input_tokens: int | None, output_tokens: int | None, thought_tokens: int | None, cached_tokens: int | None
+    ) -> GenAiUsage | None:
+        if input_tokens is None or output_tokens is None:
+            return None
+        return GenAiUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            thought_tokens=thought_tokens or 0,
+            cached_input_tokens=cached_tokens or 0,
+        )
 
 
 class AgentStreamFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
@@ -552,8 +955,8 @@ class TurnResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Terminal or paused outcome status of the turn."""
     usage: GenAiUsage | None = None
     """Aggregated input, output, thought, and cached token usage across all steps."""
-    cost_usd: float = 0.0
-    """Estimated monetary cost of the turn in USD."""
+    cost_usd: float | None = None
+    """Total reported or estimated cost of the turn, when every model step is priced."""
 
     @property
     def response(self) -> str:
@@ -620,7 +1023,7 @@ class AgentRuntime:
         on_complete: Callable[[TurnResponse], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[AgentStreamFrame]:
         """Stream a turn and await persistence before emitting its terminal frame."""
-        async with aclosing(self._run_turn(request, context)) as events:
+        async with aclosing(self._owned_stream(partial(self._run_turn, request, context))) as events:
             async for event in events:
                 if isinstance(event, TurnResponse):
                     if on_complete is not None:
@@ -656,10 +1059,12 @@ class AgentRuntime:
         results: list[ToolResult] = []
         seen_call_ids: set[str] = set()
         usage: GenAiUsage | None = None
+        model_costs: list[float | None] = []
         ticket: ConfirmationTicket | None = None
         status: Literal["completed", "confirmation_required", "budget_exceeded", "cancelled", "error"] = "completed"
 
-        with self.telemetry.span_turn(active_agent.name, session_id, turn_id):
+        turn_outcome: dict[str, str] = {}
+        with self.telemetry.span_turn(active_agent.name, session_id, turn_id, outcome=turn_outcome):
             for _ in range(budget.max_steps):
                 if cancellation is not None and cancellation.is_cancelled:
                     status = "cancelled"
@@ -683,47 +1088,55 @@ class AgentRuntime:
                     provider = self.model_providers.get(active_agent.name, self.model_provider)
                     step_text: list[str] = []
                     replay: ProviderReplay | None = None
-                    step_usage: GenAiUsage | None = None
                     if provider is not None:
                         model = getattr(provider, "model", active_agent.model)
                         provider_key = getattr(provider, "replay_key", None)
                         provider_messages = self._filter_provider_replay(messages, provider_key, model)
+                        observation: dict[str, Any] = {}
                         try:
-                            async with aclosing(
-                                self._model_deltas(
-                                    provider, provider_messages, tools, active_agent, model, context, deadline
-                                )
-                            ) as deltas:
-                                async for delta in deltas:
-                                    if delta.usage is not None:
-                                        step_usage = self._add_usage(step_usage, delta.usage)
-                                    if delta.provider_metadata is not None and isinstance(provider_key, str):
-                                        replay = ProviderReplay(
-                                            provider_key=provider_key, model=model, state=delta.provider_metadata
-                                        )
-                                    if delta.event_type in ("delta", "thought") and delta.text:
-                                        if delta.event_type == "delta":
-                                            step_text.append(delta.text)
-                                        yield AgentStreamFrame(
-                                            turn_id=turn_id,
-                                            event_type=delta.event_type,
-                                            agent_name=active_agent.name,
-                                            text=delta.text,
-                                        )
-                                    elif delta.event_type == "tool_call":
-                                        assert delta.call_id is not None and delta.tool_name is not None
-                                        step_calls.append(
-                                            ToolCall(
-                                                id=delta.call_id, name=delta.tool_name, arguments=delta.arguments or {}
+                            with self.telemetry.span_model(
+                                model,
+                                agent_name=active_agent.name,
+                                system=getattr(provider, "provider_name", type(provider).__name__),
+                                operation=getattr(provider, "operation", "chat"),
+                                streaming=True,
+                            ) as observation:
+                                async with aclosing(
+                                    self._model_deltas(
+                                        provider, provider_messages, tools, active_agent, context, deadline, observation
+                                    )
+                                ) as deltas:
+                                    async for delta in deltas:
+                                        if delta.provider_metadata is not None and isinstance(provider_key, str):
+                                            replay = ProviderReplay(
+                                                provider_key=provider_key, model=model, state=delta.provider_metadata
                                             )
-                                        )
+                                        if delta.event_type in ("delta", "thought") and delta.text:
+                                            if delta.event_type == "delta":
+                                                step_text.append(delta.text)
+                                            yield AgentStreamFrame(
+                                                turn_id=turn_id,
+                                                event_type=delta.event_type,
+                                                agent_name=active_agent.name,
+                                                text=delta.text,
+                                            )
+                                        elif delta.event_type == "tool_call":
+                                            assert delta.call_id is not None and delta.tool_name is not None
+                                            step_calls.append(
+                                                ToolCall(
+                                                    id=delta.call_id,
+                                                    name=delta.tool_name,
+                                                    arguments=delta.arguments or {},
+                                                )
+                                            )
                         except _TurnCancelled:
                             replay = None
                             status = "cancelled"
                         except Exception:
                             replay = None
                             status = "budget_exceeded" if anyio.current_time() >= deadline else "error"
-                        usage = self._add_usage(usage, step_usage)
+                        usage = self._add_usage(usage, observation.get("usage"))
+                        model_costs.append(observation.get("resolved_cost_usd"))
                     if step_text or step_calls or replay is not None:
                         text.extend(step_text)
                         messages.append(
@@ -818,7 +1231,11 @@ class AgentRuntime:
                         step_results = [self._unexecuted_call(call, reason=stop_reason) for call in step_calls]
                     else:
                         dispatch = partial(
-                            execute_tool_calls, {tool.name: tool for tool in tools}, step_calls, context=context
+                            execute_tool_calls,
+                            {tool.name: tool for tool in tools},
+                            step_calls,
+                            context=context,
+                            span_for_call=partial(self.telemetry.span_tool, agent_name=active_agent.name),
                         )
                         step_results = await self._await_operation(dispatch, deadline, context)
                 except (TimeoutError, _TurnCancelled) as exc:
@@ -860,6 +1277,7 @@ class AgentRuntime:
                     resume_prompt = ""
             else:
                 status = "budget_exceeded"
+            turn_outcome["status"] = status
 
         if self.sessions is not None and owner_id is not None:
             await self.sessions.save(owner_id, session_id, messages)
@@ -874,6 +1292,9 @@ class AgentRuntime:
             confirmation_ticket=ticket,
             status=status,
             usage=usage,
+            cost_usd=sum(cost for cost in model_costs if cost is not None)
+            if model_costs and None not in model_costs
+            else None,
         )
 
     async def _model_deltas(
@@ -882,44 +1303,52 @@ class AgentRuntime:
         messages: Sequence[AgentMessage],
         tools: list[Tool],
         agent: Agent,
-        model: str,
         context: AgentContext | None,
         deadline: float,
+        observation: dict[str, Any],
     ) -> AsyncGenerator[ModelDelta]:
         start_stream = partial(provider.stream_chat, messages, tools, agent.system_instruction, context=context)
+        start = time.perf_counter()
         for attempt in range(max(1, self.retry_policy.max_attempts)):
+            observation["attempt"] = attempt + 1
             progress = False
             calls: dict[str, ModelDelta] = {}
             try:
-                with self.telemetry.span_model(
-                    model, agent_name=agent.name, system=getattr(provider, "provider_name", type(provider).__name__)
-                ) as usage_box:
-                    async with aclosing(self._provider_stream(start_stream, deadline, context)) as stream:
-                        async for delta in stream:
-                            if delta.usage is not None:
-                                usage_box["usage"] = self._add_usage(usage_box["usage"], delta.usage)
-                            progress |= bool(
-                                delta.text or delta.usage is not None or delta.provider_metadata is not None
-                            )
-                            if delta.event_type == "tool_call":
-                                if (
-                                    not isinstance(delta.call_id, str)
-                                    or not delta.call_id
-                                    or not isinstance(delta.tool_name, str)
-                                    or not delta.tool_name
-                                    or (delta.arguments is not None and not isinstance(delta.arguments, dict))
-                                    or delta.call_id in calls
-                                ):
-                                    raise ValueError("Model produced an invalid or duplicate tool call")
-                                calls[delta.call_id] = msgspec.structs.replace(
-                                    delta, usage=None, provider_metadata=None
-                                )
-                                if delta.usage is not None or delta.provider_metadata is not None:
-                                    yield ModelDelta(
-                                        event_type="usage", usage=delta.usage, provider_metadata=delta.provider_metadata
-                                    )
-                            else:
-                                yield delta
+                async with aclosing(self._owned_stream(start_stream, deadline=deadline, context=context)) as stream:
+                    async for delta in stream:
+                        if "time_to_first_chunk_seconds" not in observation:
+                            observation["time_to_first_chunk_seconds"] = time.perf_counter() - start
+                        if delta.raw_started:
+                            continue
+                        if delta.usage is not None:
+                            observation["usage"] = self._add_usage(observation["usage"], delta.usage)
+                        if delta.response_model is not None:
+                            observation["response_model"] = delta.response_model
+                        if delta.finish_reason is not None:
+                            observation["finish_reason"] = delta.finish_reason
+                        if delta.cost_usd is not None:
+                            observation["cost_usd"] = delta.cost_usd
+                        progress |= bool(
+                            delta.text
+                            or delta.usage is not None
+                            or delta.provider_metadata is not None
+                            or delta.cost_usd is not None
+                        )
+                        if delta.event_type != "tool_call":
+                            yield delta
+                            continue
+                        if (
+                            not isinstance(delta.call_id, str)
+                            or not delta.call_id
+                            or not isinstance(delta.tool_name, str)
+                            or not delta.tool_name
+                            or (delta.arguments is not None and not isinstance(delta.arguments, dict))
+                            or delta.call_id in calls
+                        ):
+                            raise ValueError("Model produced an invalid or duplicate tool call")
+                        calls[delta.call_id] = msgspec.structs.replace(delta, provider_metadata=None)
+                        if delta.provider_metadata is not None:
+                            yield ModelDelta(event_type="usage", provider_metadata=delta.provider_metadata)
             except Exception as exc:
                 delay = self.retry_policy.compute_delay(attempt)
                 if (
@@ -935,14 +1364,15 @@ class AgentRuntime:
                     yield call
                 return
 
-    async def _provider_stream(
+    async def _owned_stream[T](
         self,
-        start_stream: Callable[[], AsyncIterator[ModelDelta]],
-        deadline: float,
-        context: AgentContext | None,
-    ) -> AsyncGenerator[ModelDelta]:
-        """Keep provider cancel scopes inside one task and bound buffered deltas."""
-        sender, receiver = anyio.create_memory_object_stream[ModelDelta](16)
+        start_stream: Callable[[], AsyncIterator[T]],
+        *,
+        deadline: float | None = None,
+        context: AgentContext | None = None,
+    ) -> AsyncGenerator[T]:
+        """Own stream iteration and context cleanup in one task with bounded buffering."""
+        sender, receiver = anyio.create_memory_object_stream[T](16)
 
         async def pump() -> None:
             stream = start_stream()
@@ -957,7 +1387,10 @@ class AgentRuntime:
         async def produce() -> Exception | None:
             async with sender:
                 try:
-                    await self._await_operation(pump, deadline, context)
+                    if deadline is None:
+                        await pump()
+                    else:
+                        await self._await_operation(pump, deadline, context)
                 except Exception as exc:
                     return exc
             return None
@@ -1041,6 +1474,9 @@ class AgentRuntime:
             output_tokens=total.output_tokens + step.output_tokens,
             thought_tokens=total.thought_tokens + step.thought_tokens,
             cached_input_tokens=total.cached_input_tokens + step.cached_input_tokens,
+            cache_write_input_tokens=(total.cache_write_input_tokens or 0) + (step.cache_write_input_tokens or 0)
+            if total.cache_write_input_tokens is not None or step.cache_write_input_tokens is not None
+            else None,
         )
 
     @staticmethod

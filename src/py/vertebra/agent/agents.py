@@ -16,6 +16,7 @@ __all__ = (
 )
 
 TRANSFER_TOOL_NAME: str = "transfer_to_agent"
+DEFAULT_AGENT_MODEL: str = "gemini-4-hydrogen"
 
 
 class ProviderReplay(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -62,7 +63,7 @@ class Agent(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Summary of the agent's responsibilities used for routing and transfers."""
     system_instruction: str = ""
     """System prompt guiding model behavior during turns."""
-    model: str = "gemini-2.5-pro"
+    model: str = DEFAULT_AGENT_MODEL
     """Default model identifier used by the `ModelProvider`."""
     tools: tuple[Tool, ...] = ()
     """Callable `Tool` descriptors registered on this agent."""

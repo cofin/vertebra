@@ -152,6 +152,7 @@ class GenAiUsage(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash
     output_tokens: int = 0
     thought_tokens: int = 0
     cached_input_tokens: int = 0
+    cache_write_input_tokens: int | None = None
 
     @property
     def total_tokens(self) -> int:
@@ -164,18 +165,29 @@ class ModelPricing(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     input_per_million_usd: float
     output_per_million_usd: float
-    cached_input_per_million_usd: float = 0.0
-    thinking_per_million_usd: float = 0.0
+    cached_input_per_million_usd: float | None = None
+    thinking_per_million_usd: float | None = None
+    cache_write_input_per_million_usd: float | None = None
 
-    def calculate_cost(self, usage: GenAiUsage) -> float:
-        """Compute the total estimated USD cost for a given token usage breakdown."""
-        cost = 0.0
-        active_input = max(0, usage.input_tokens - usage.cached_input_tokens)
-        cost += (active_input / 1_000_000.0) * self.input_per_million_usd
-        cost += (usage.cached_input_tokens / 1_000_000.0) * self.cached_input_per_million_usd
-        cost += (usage.output_tokens / 1_000_000.0) * self.output_per_million_usd
-        cost += (usage.thought_tokens / 1_000_000.0) * (self.thinking_per_million_usd or self.output_per_million_usd)
-        return round(cost, 6)
+    def calculate_cost(self, usage: GenAiUsage) -> float | None:
+        """Estimate USD cost when rates cover all reported token categories."""
+        cache_read = usage.cached_input_tokens
+        cache_write = usage.cache_write_input_tokens or 0
+        if (cache_read and self.cached_input_per_million_usd is None) or (
+            cache_write and self.cache_write_input_per_million_usd is None
+        ):
+            return None
+        active_input = max(0, usage.input_tokens - cache_read - cache_write)
+        thinking_rate = (
+            self.output_per_million_usd if self.thinking_per_million_usd is None else self.thinking_per_million_usd
+        )
+        return (
+            active_input * self.input_per_million_usd
+            + cache_read * (self.cached_input_per_million_usd or 0.0)
+            + cache_write * (self.cache_write_input_per_million_usd or 0.0)
+            + usage.output_tokens * self.output_per_million_usd
+            + usage.thought_tokens * thinking_rate
+        ) / 1_000_000.0
 
 
 class CostTable:
@@ -209,27 +221,25 @@ class CostTable:
     }
 
     def __init__(self, custom_rates: Mapping[str, ModelPricing] | None = None) -> None:
-        self._rates: dict[str, ModelPricing] = dict(self.DEFAULT_PRICING)
-        if custom_rates:
-            self._rates.update(custom_rates)
+        self._rates: dict[tuple[str | None, str], ModelPricing] = {
+            (None, model): pricing for model, pricing in (custom_rates or {}).items()
+        }
 
-    def register(self, model: str, pricing: ModelPricing) -> None:
-        """Register or override pricing for a specific model name."""
-        self._rates[model] = pricing
+    def register(self, model: str, pricing: ModelPricing, *, provider: str | None = None) -> None:
+        """Register pricing for an exact model name, optionally scoped to a provider."""
+        self._rates[provider, model] = pricing
 
-    def get_pricing(self, model: str) -> ModelPricing:
-        """Retrieve pricing for a model, falling back to flash rates when unknown."""
-        if model in self._rates:
-            return self._rates[model]
-        for key, pricing in self._rates.items():
-            if key in model:
-                return pricing
-        return self._rates["gemini-2.5-flash"]
+    def get_pricing(self, model: str, *, provider: str | None = None) -> ModelPricing | None:
+        """Return a rate for an exact model and provider when configured."""
+        pricing = self._rates.get((provider, model)) or self._rates.get((None, model))
+        if pricing is None and provider in (None, "google_genai", "gcp.gemini", "gcp.gen_ai", "gcp.vertex_ai"):
+            pricing = self.DEFAULT_PRICING.get(model)
+        return pricing
 
-    def compute_cost(self, model: str, usage: GenAiUsage) -> float:
-        """Compute the total estimated cost for token usage on a model."""
-        pricing = self.get_pricing(model)
-        return pricing.calculate_cost(usage)
+    def compute_cost(self, model: str, usage: GenAiUsage, *, provider: str | None = None) -> float | None:
+        """Return estimated USD cost when matching rates are available."""
+        pricing = self.get_pricing(model, provider=provider)
+        return pricing.calculate_cost(usage) if pricing is not None else None
 
 
 class HistogramBucket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -296,26 +306,34 @@ class GenAiMetricSample(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     model: str
     operation: str
-    input_tokens: int
-    output_tokens: int
+    input_tokens: int | None
+    output_tokens: int | None
     duration_seconds: float
-    thought_tokens: int = 0
-    cached_input_tokens: int = 0
-    usd_cost: float = 0.0
+    thought_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
+    usd_cost: float | None = None
+    cost_source: Literal["reported", "estimated"] | None = None
+    provider: str | None = None
+    response_model: str | None = None
+    time_to_first_chunk_seconds: float | None = None
+    finish_reason: str | None = None
+    attempts: int = 1
     agent_name: str | None = None
-    status: Literal["ok", "error"] = "ok"
+    status: Literal["ok", "error", "cancelled"] = "ok"
+    error_type: str | None = None
     timestamp: float = msgspec.field(default_factory=time.time)
 
 
 class GenAiRecorder:
-    """Records gen_ai.client.token.usage and gen_ai.client.operation.duration metrics."""
+    """Records bounded local GenAI inference observations."""
 
     __slots__ = ("_cost_table", "_lock", "_samples", "max_samples")
 
     def __init__(self, cost_table: Any | None = None, *, max_samples: int = 1024) -> None:
         self.max_samples = max_samples
         self._samples: deque[GenAiMetricSample] = deque(maxlen=max_samples)
-        self._cost_table = cost_table
+        self._cost_table = cost_table if cost_table is not None else CostTable()
         self._lock = threading.Lock()
 
     @property
@@ -329,27 +347,39 @@ class GenAiRecorder:
         *,
         model: str,
         operation: str = "chat",
-        input_tokens: int,
-        output_tokens: int,
+        input_tokens: int | None,
+        output_tokens: int | None,
         duration_seconds: float,
-        thought_tokens: int = 0,
-        cached_input_tokens: int = 0,
+        thought_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         usd_cost: float | None = None,
+        provider: str | None = None,
+        response_model: str | None = None,
+        time_to_first_chunk_seconds: float | None = None,
+        finish_reason: str | None = None,
+        attempts: int = 1,
         agent_name: str | None = None,
-        status: Literal["ok", "error"] = "ok",
+        status: Literal["ok", "error", "cancelled"] = "ok",
+        error_type: str | None = None,
     ) -> GenAiMetricSample:
         """Record a model generation operation with token counts, latency, and cost."""
-        if usd_cost is None:
+        cost_source: Literal["reported", "estimated"] | None = "reported" if usd_cost is not None else None
+        if usd_cost is None and input_tokens is not None and output_tokens is not None:
             usage = GenAiUsage(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                thought_tokens=thought_tokens,
-                cached_input_tokens=cached_input_tokens,
+                thought_tokens=thought_tokens or 0,
+                cached_input_tokens=cached_input_tokens or 0,
+                cache_write_input_tokens=cache_write_input_tokens,
             )
-            table = self._cost_table if self._cost_table is not None else CostTable()
-            computed_cost = float(table.compute_cost(model, usage))
-        else:
-            computed_cost = usd_cost
+            if isinstance(self._cost_table, CostTable):
+                usd_cost = self._cost_table.compute_cost(response_model or model, usage, provider=provider)
+            else:
+                legacy_cost = self._cost_table.compute_cost(model, usage)
+                usd_cost = float(legacy_cost) if legacy_cost is not None else None
+            if usd_cost is not None:
+                cost_source = "estimated"
 
         sample = GenAiMetricSample(
             model=model,
@@ -359,9 +389,17 @@ class GenAiRecorder:
             duration_seconds=duration_seconds,
             thought_tokens=thought_tokens,
             cached_input_tokens=cached_input_tokens,
-            usd_cost=computed_cost,
+            cache_write_input_tokens=cache_write_input_tokens,
+            usd_cost=usd_cost,
+            cost_source=cost_source,
+            provider=provider,
+            response_model=response_model,
+            time_to_first_chunk_seconds=time_to_first_chunk_seconds,
+            finish_reason=finish_reason,
+            attempts=attempts,
             agent_name=agent_name,
             status=status,
+            error_type=error_type,
         )
         with self._lock:
             self._samples.append(sample)
@@ -373,16 +411,23 @@ class GenAiRecorder:
             matching = [s.duration_seconds for s in self._samples if s.operation == operation]
         return _compute_histogram(matching)
 
-    def total_cost(self, agent_name: str | None = None) -> float:
-        """Return the sum of all recorded USD costs, optionally filtered by agent name."""
+    def total_cost(self, agent_name: str | None = None) -> float | None:
+        """Return total USD cost if every selected sample has a known cost."""
         with self._lock:
-            return sum(s.usd_cost for s in self._samples if agent_name is None or s.agent_name == agent_name)
+            total = 0.0
+            for sample in self._samples:
+                if agent_name is not None and sample.agent_name != agent_name:
+                    continue
+                if sample.usd_cost is None:
+                    return None
+                total += sample.usd_cost
+            return total
 
     def total_tokens(self, agent_name: str | None = None) -> int:
-        """Return the sum of all recorded tokens, optionally filtered by agent name."""
+        """Return the reported token count, optionally filtered by agent name."""
         with self._lock:
             return sum(
-                s.input_tokens + s.output_tokens + s.thought_tokens
+                (s.input_tokens or 0) + (s.output_tokens or 0) + (s.thought_tokens or 0)
                 for s in self._samples
                 if agent_name is None or s.agent_name == agent_name
             )
