@@ -5,17 +5,23 @@ description: Protect existing Dataplex entries and migrate catalog publishing an
 flow_id: extract-okf-catalog
 has_chapters: false
 status: stable
-state: active
+state: completed
 planning_quality: degraded
 planning_degraded_reason: No eligible tool-calling models found in the Flow harness inventory.
 planned_with_model: session-model
 plan_revision: 3
 plan_commit: cdf651cb88e2152c79292708b2528403f369dcab
 current_task: null
-last_verified_checkpoint: 11d73ea8d589c373ec46ba1f50b78fe62d748a9e
-last_reviewed_commit: null
+last_verified_checkpoint: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
+last_reviewed_commit: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
 generated: null
-verified: null
+verified:
+  - by: agent:code-reviewer
+    at: "2026-11-28T20:17:00Z"
+    commit: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
+  - by: agent:quality-reviewer
+    at: "2026-11-28T20:17:00Z"
+    commit: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
 sources:
   - id: client
     resource: src/py/vertebra/agent/knowledge_catalog.py
@@ -101,14 +107,14 @@ A runtime adapter and a separate Python distribution both require ongoing owners
 
 ## 5. Implementation Plan
 
-- [x] [077b98fb8f341edf13bf6ce313eadc4b19fd538d] [t01-protect-catalog-entries](tasks/t01-protect-catalog-entries.md)
+- [x] [11f8d8dfe9981ea14112bfa8120f96843bdc28a1] [t01-protect-catalog-entries](tasks/t01-protect-catalog-entries.md)
 - [x] [11d73ea8d589c373ec46ba1f50b78fe62d748a9e] [t02-publish-migration](tasks/t02-publish-migration.md)
 
 Fast gate runs Ruff and the focused OKF tests on the client task and docs-link checks on the migration task. Full suites and the clean documentation build run at release verification.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The compatibility release safeguards catalog writes and documents migration. Local fixtures verify nested IDs, ownership conflicts, and recovery of Markdown and ZIP bundles. API removal belongs to a follow-up spec after the compatibility release.
+The compatibility release safeguards catalog writes and documents migration. Local fixtures verify nested IDs, ownership conflicts, malformed or out-of-group listing responses, and recovery of Markdown and ZIP bundles. API removal belongs to a follow-up spec after the compatibility release.
 
 [^client]: `src/py/vertebra/agent/knowledge_catalog.py` — resource normalization, payload construction, and sync planning.
 [^format]: `src/py/vertebra/agent/okf.py` — parsing, digesting, and directory and ZIP export.

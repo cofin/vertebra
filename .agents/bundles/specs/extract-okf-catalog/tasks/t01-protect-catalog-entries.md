@@ -20,14 +20,14 @@ tests:
 estimated_loc: 100
 plan_revision: 3
 plan_commit: cdf651cb88e2152c79292708b2528403f369dcab
-commit: 077b98fb8f341edf13bf6ce313eadc4b19fd538d
+commit: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
 sources: []
 tags: [okf, dataplex]
 claimed_by: null
 claimed_at: null
-last_verified_at: 2026-11-28T19:59:53Z
-last_verified_commit: 077b98fb8f341edf13bf6ce313eadc4b19fd538d
-verification_evidence: "197 OKF tests passed. Ruff and mypy passed."
+last_verified_at: 2026-11-28T20:17:00Z
+last_verified_commit: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
+verification_evidence: "213 OKF tests passed. Ruff and mypy passed."
 ---
 
 ## Objective & Scope Boundary

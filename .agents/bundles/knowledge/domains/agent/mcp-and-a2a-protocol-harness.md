@@ -15,6 +15,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-11-28T20:17:00Z"
+    commit: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -128,7 +131,7 @@ sources:
 - `A2AService.stream_message` cleans up broker subscriptions in `finally`, `PushNotificationDispatcher.validate_webhook_url` pins DNS-resolved public IPs against SSRF, and `MCPTaskStore` dispatches via `QueueService` and prunes TTL-expired records [^src-agent-a2a-service-py] [^mcp-tasks].
 - `vertebra.agent.okf` provides `OkfSource`, `OkfDocument`, `OkfBundle`, and `OkfValidationError` without `PyYAML`, enforcing OKF v0.2 reserved files, fence-aware truth/footnote scanning, `120,832`-byte ceilings, SHA-256 digests, and reproducible ZIP archives [^src-agent-okf-py].
 - `vertebra.agent.knowledge_catalog` provides `KnowledgeCatalogConfig`, `CatalogEntryRecord`, `CatalogSyncSummary`, `SyncKnowledgeCatalogClient`, and `AsyncKnowledgeCatalogClient` over `dataplex.googleapis.com/v1` with LRO `entryGroups` polling, `view="ALL"` reads, `<= 250`-entry digest sync, and `locations/global:searchEntries` [^src-agent-knowledge-catalog-py].
-- Both `sync_bundle` clients reject `delete_stale=True` before making a request. Sync preserves complete entry IDs and requires the OKF system, format, digest and matching source path before updating or skipping an existing record [^src-agent-knowledge-catalog-py].
+- Both `sync_bundle` clients reject `delete_stale=True` before making a request. Sync preserves complete entry IDs, rejects malformed listings and conflicting project aliases, and verifies the parent, system, format, digest and source path before updating or skipping an existing record [^src-agent-knowledge-catalog-py].
 <!-- truth: end -->
 
 ## 1. Dual-Mode MCP (`MCPCore`, Sessions, SSE, Skills & UI)
