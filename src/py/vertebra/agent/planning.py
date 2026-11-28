@@ -5,19 +5,30 @@ complex objectives into parent-child dependency trees, persisting checkpoints,
 and compiling leaf steps into an executable ``Workflow`` DAG.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 import msgspec
 
 from vertebra.agent.agents import Agent
-from vertebra.agent.workflow import Workflow, WorkflowStep
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.agent.core.context import AgentContext
+from vertebra.agent.runtime import AgentRuntime, TurnRequest
+from vertebra.agent.workflow import (
+    Workflow,
+    WorkflowAction,
+    WorkflowContext,
+    WorkflowPlan,
+    WorkflowPlanCheckpoint,
+    WorkflowPlanStep,
+    WorkflowStep,
+)
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 __all__ = (
     "PlanNode",
     "PlanNodeStatus",
     "PlanTree",
+    "WorkflowPlanner",
 )
 
 PlanNodeStatus = Literal[
@@ -207,8 +218,13 @@ class PlanTree:
             tree._nodes[node.id] = node
         return tree
 
-    def to_workflow(self, agents: Mapping[str, Agent] | None = None) -> Workflow:
-        """Compile this PlanTree into an executable Workflow DAG."""
+    def to_workflow(
+        self,
+        agents: Mapping[str, Agent] | None = None,
+        *,
+        executors: Mapping[str, Callable[[WorkflowContext], Any]] | None = None,
+    ) -> Workflow:
+        """Compile a tree into a DAG, using explicit application executors when supplied."""
         workflow = Workflow(name=f"workflow_{self.root_id}")
         agent_map = dict(agents or {})
 
@@ -219,14 +235,17 @@ class PlanTree:
             node_id = node.id
             assigned_agent = agent_map.get(node.assigned_agent) if node.assigned_agent else None
 
-            async def _executor(ctx: Any, tid: str = node_id, ag: Agent | None = assigned_agent) -> Any:
+            async def _executor(ctx: WorkflowContext, tid: str = node_id, ag: Agent | None = assigned_agent) -> Any:
                 if ag is not None:
                     return f"Executed {tid} with {ag.name}"
                 return f"Executed {tid}"
 
+            fn = _executor if executors is None else executors.get(node_id)
+            if fn is None:
+                raise ValueError(f"No workflow executor registered for node '{node_id}'")
             wf_step = WorkflowStep(
                 name=node.id,
-                fn=_executor,
+                fn=fn,
                 depends_on=node.depends_on,
                 description=node.description or node.title,
             )
@@ -263,3 +282,68 @@ class PlanTree:
                 )
             ):
                 self._update_status(parent.id, "completed")
+
+
+class WorkflowPlanner:
+    """Produce typed workflow plans with a dedicated tool-free AgentRuntime."""
+
+    def __init__(self, runtime: AgentRuntime, actions: Mapping[str, WorkflowAction]) -> None:
+        self.runtime = runtime
+        self.actions = dict(actions)
+
+    async def create_plan(self, objective: str, *, name: str, context: AgentContext) -> WorkflowPlan:
+        """Request and validate an authored plan using the caller's visible catalog."""
+        return await self._generate(objective, name, context)
+
+    async def revise_plan(
+        self, objective: str, checkpoint: WorkflowPlanCheckpoint, *, context: AgentContext
+    ) -> WorkflowPlan:
+        """Request a revised plan without sharing results or confirmation tickets with the model."""
+        return await self._generate(objective, checkpoint.plan.name, context, checkpoint)
+
+    async def _generate(
+        self,
+        objective: str,
+        name: str,
+        context: AgentContext,
+        checkpoint: WorkflowPlanCheckpoint | None = None,
+    ) -> WorkflowPlan:
+        if not isinstance(self.runtime.agent, Agent) or self.runtime.agent.tools:
+            raise ValueError("Workflow planning requires a dedicated agent without executable tools")
+        visible = {key: action for key, action in self.actions.items() if action.is_visible(context)}
+        catalog = [
+            {
+                "action": key,
+                "kind": action.kind,
+                "description": action.tool.description,
+                "input_schema": action.tool.input_schema,
+            }
+            for key, action in visible.items()
+        ]
+        data: dict[str, Any] = {"objective": objective, "available_actions": catalog}
+        if checkpoint is not None:
+            hidden = {step.id for step in checkpoint.plan.steps if step.action not in visible}
+            if hidden:
+                raise ValueError("A workflow revision cannot expose a previously registered action")
+            data["current_steps"] = checkpoint.plan.steps
+            data["protected_steps"] = sorted(
+                set(checkpoint.completed_nodes) | set(checkpoint.failed_nodes) | checkpoint.reservations.keys()
+            )
+        request = TurnRequest(
+            prompt=(
+                'Return a single JSON object with a "steps" array. Each step has "id", "action", optional '
+                '"depends_on" with step IDs, optional "arguments" with literal JSON values, and optional '
+                '"bindings" mapping argument names to {"step_id": "dependency", "path": ["field", 0]}. '
+                "Use only available actions, bind outputs only from direct dependencies, and retain protected "
+                "steps unchanged. Do not execute actions.\n" + encode_json(data)
+            )
+        )
+        response = await self.runtime.run_turn(request, context=context)
+        if response.status != "completed":
+            raise RuntimeError(f"Workflow planning did not complete ({response.status})")
+        payload = decode_json(response.text)
+        if not isinstance(payload, dict) or payload.keys() != {"steps"}:
+            raise ValueError("Workflow planner response must contain only a steps array")
+        plan = WorkflowPlan(name=name, steps=msgspec.convert(payload["steps"], tuple[WorkflowPlanStep, ...]))
+        plan.validate(visible, context)
+        return plan

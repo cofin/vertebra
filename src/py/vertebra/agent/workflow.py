@@ -6,27 +6,53 @@ resumable checkpoints, OpenTelemetry span instrumentation, and real-time
 Hybrid Logical Clock (HLC) StateDeltaFrame broadcasting over vertebra.framework.live.
 """
 
+import hashlib
 import inspect
+import logging
+import math
+import threading
+import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from graphlib import CycleError, TopologicalSorter
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 import msgspec
 
+from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.schema import Tool
+from vertebra.agent.runtime import ConfirmationGate
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
+if TYPE_CHECKING:
+    from vertebra.agent.workflow_store import WorkflowCheckpointStore
+
 __all__ = (
     "Workflow",
+    "WorkflowAction",
     "WorkflowCheckpoint",
     "WorkflowContext",
     "WorkflowEngine",
     "WorkflowLiveState",
+    "WorkflowOutputBinding",
+    "WorkflowPlan",
+    "WorkflowPlanCheckpoint",
+    "WorkflowPlanStep",
+    "WorkflowReservation",
     "WorkflowStep",
     "WorkflowStepResult",
 )
+
+_DEFAULT_ACTION_TIMEOUT = 60.0
+_RECONCILIATION_GRACE_SECONDS = 30.0
+_LIVE_NOTIFICATION_TIMEOUT = 2.0
+_ACTIVE_DISPATCHES: set[str] = set()
+_ACTIVE_DISPATCH_LOCK = threading.Lock()
+_LOGGER = logging.getLogger(__name__)
 
 
 class WorkflowStepResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -73,6 +99,119 @@ class WorkflowCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Deserialize checkpoint from JSON bytes."""
         raw = decode_json(data)
         return msgspec.convert(raw, cls)
+
+
+class WorkflowAction(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Application-owned tool, revision, and visibility policy for workflow plans."""
+
+    tool: Tool
+    version: str
+    kind: Literal["local", "mcp", "skill", "a2a"] = "local"
+    side_effecting: bool = True
+    visible_to: Callable[[AgentContext], bool] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.version.strip():
+            raise ValueError("Workflow action version must not be empty")
+
+    def is_visible(self, context: AgentContext) -> bool:
+        """Evaluate the publication policy before exposing an action to a planner."""
+        return self.visible_to is None or self.visible_to(context)
+
+
+class WorkflowOutputBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_unknown_fields=True):
+    """Reference a JSON value produced by a direct dependency."""
+
+    step_id: str
+    path: tuple[str | int, ...] = ()
+
+    def resolve(self, outputs: Mapping[str, Any]) -> Any:
+        """Read dictionary fields and array indices with no attribute access."""
+        try:
+            value = outputs[self.step_id]
+            for segment in self.path:
+                match value, segment:
+                    case dict() as fields, str() as field:
+                        value = fields[field]
+                    case list() as items, int() as index if type(index) is int and index >= 0:
+                        value = items[index]
+                    case _:
+                        raise KeyError(segment)
+        except (KeyError, IndexError) as exc:
+            raise ValueError(f"Workflow output binding from '{self.step_id}' does not resolve") from exc
+        return value
+
+
+class WorkflowPlanStep(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_unknown_fields=True):
+    """Model-authored reference to a registered action and its prerequisites."""
+
+    id: str
+    action: str
+    depends_on: tuple[str, ...] = ()
+    arguments: dict[str, Any] = msgspec.field(default_factory=dict)
+    bindings: dict[str, WorkflowOutputBinding] = msgspec.field(default_factory=dict)
+
+
+class WorkflowPlan(msgspec.Struct, frozen=True, gc=False, kw_only=True, forbid_unknown_fields=True):
+    """Serializable workflow definition supplied by an application or model."""
+
+    name: str
+    steps: tuple[WorkflowPlanStep, ...]
+
+    def validate(self, actions: Mapping[str, WorkflowAction], context: AgentContext) -> None:
+        """Reject invalid dependencies, unregistered actions, and unsafe input bindings."""
+        if not self.name.strip():
+            raise ValueError("Workflow plan name must not be empty")
+        steps = {step.id: step for step in self.steps}
+        if len(steps) != len(self.steps) or any(not step_id.strip() for step_id in steps):
+            raise ValueError("Workflow step IDs must be nonempty and unique")
+        for step in self.steps:
+            action = actions.get(step.action)
+            if action is None or not action.is_visible(context):
+                raise ValueError(f"Workflow step '{step.id}' references an unavailable action")
+            dependencies = set(step.depends_on)
+            if dependencies - steps.keys():
+                raise ValueError(f"Workflow step '{step.id}' has an unknown dependency")
+            if any(binding.step_id not in dependencies for binding in step.bindings.values()):
+                raise ValueError(f"Workflow step '{step.id}' must bind outputs from a direct dependency")
+            if step.arguments.keys() & step.bindings.keys():
+                raise ValueError(f"Workflow step '{step.id}' cannot bind an argument twice")
+            schema = action.tool.input_schema
+            provided = step.arguments.keys() | step.bindings.keys()
+            if set(schema.get("required", ())) - provided:
+                raise ValueError(f"Workflow step '{step.id}' is missing a required action argument")
+            if schema.get("additionalProperties") is False and provided - schema.get("properties", {}).keys():
+                raise ValueError(f"Workflow step '{step.id}' contains an unknown action argument")
+        try:
+            TopologicalSorter({name: node.depends_on for name, node in steps.items()}).prepare()
+        except CycleError as exc:
+            raise ValueError("Workflow plan contains a dependency cycle") from exc
+
+
+class WorkflowReservation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Persisted ownership of a dispatch, including any scoped approval ticket."""
+
+    idempotency_key: str
+    status: Literal["approval_required", "running", "uncertain"]
+    attempt_id: str = ""
+    confirmation_token: str | None = None
+    approval_expires_at_unix_ms: int | None = None
+    lease_expires_at: float | None = None
+
+
+class WorkflowPlanCheckpoint(WorkflowCheckpoint, frozen=True, gc=False, kw_only=True):
+    """Owner-scoped snapshot for an executable workflow revision."""
+
+    plan: WorkflowPlan
+    revision: int = 1
+    action_versions: dict[str, str] = msgspec.field(default_factory=dict)
+    reservations: dict[str, WorkflowReservation] = msgspec.field(default_factory=dict)
+    errors: dict[str, str] = msgspec.field(default_factory=dict)
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "WorkflowPlanCheckpoint":
+        """Decode the typed checkpoint, including the authored plan and reservations."""
+        return msgspec.convert(decode_json(data), cls)
 
 
 class WorkflowContext:
@@ -136,6 +275,7 @@ class WorkflowLiveState(LiveState):
     active_nodes: list[str] = []
     completed_nodes: list[str] = []
     node_outputs: dict[str, Any] = {}
+    revision: int = 0
 
     def __init__(
         self,
@@ -244,9 +384,12 @@ class WorkflowEngine:
         *,
         telemetry: AgentTelemetryRecorder | None = None,
         live_room: LiveStateRoom | None = None,
+        plan_live_room: Callable[[str, str], LiveStateRoom | None] | None = None,
     ) -> None:
         self.telemetry = telemetry
         self.live_room = live_room
+        self.plan_live_room = plan_live_room
+        self._plan_notification_lock = anyio.Lock()
 
     def to_checkpoint(self, ctx: WorkflowContext, status: str = "running") -> WorkflowCheckpoint:
         """Create a resumable checkpoint from the current context state."""
@@ -293,6 +436,118 @@ class WorkflowEngine:
             skipped_nodes=set(checkpoint.skipped_nodes),
         )
         return await self._execute_waves(workflow, waves, ctx)
+
+    async def run_plan(
+        self,
+        plan: WorkflowPlan,
+        *,
+        actions: Mapping[str, WorkflowAction],
+        store: "WorkflowCheckpointStore",
+        context: AgentContext,
+        confirmation_gate: ConfirmationGate | None = None,
+        run_id: str | None = None,
+    ) -> WorkflowPlanCheckpoint:
+        """Start or continue an owner-scoped executable plan using durable dispatch reservations."""
+        run = _PlanRun(self, store, context, actions, confirmation_gate)
+        plan.validate(run.actions, context)
+        checkpoint = WorkflowPlanCheckpoint(
+            run_id=run_id or f"run_{uuid.uuid4().hex}",
+            workflow_name=plan.name,
+            plan=plan,
+            action_versions={step.id: actions[step.action].version for step in plan.steps},
+        )
+        if not await run.compare_and_swap(None, checkpoint):
+            _, existing = await run.load(checkpoint.run_id)
+            if not ConfirmationGate.arguments_equal(existing.plan, plan):
+                raise ValueError("Workflow run ID already belongs to a different plan")
+        return await run.advance(checkpoint.run_id)
+
+    async def resume_plan(
+        self,
+        run_id: str,
+        *,
+        actions: Mapping[str, WorkflowAction],
+        store: "WorkflowCheckpointStore",
+        context: AgentContext,
+        confirmation_gate: ConfirmationGate | None = None,
+    ) -> WorkflowPlanCheckpoint:
+        """Continue ready nodes and return unresolved reservations for reconciliation."""
+        return await _PlanRun(self, store, context, actions, confirmation_gate).advance(run_id)
+
+    async def revise_plan(
+        self,
+        run_id: str,
+        plan: WorkflowPlan,
+        *,
+        actions: Mapping[str, WorkflowAction],
+        store: "WorkflowCheckpointStore",
+        context: AgentContext,
+        expected_revision: int | None = None,
+    ) -> WorkflowPlanCheckpoint:
+        """Publish a plan revision while preserving reserved and finalized nodes."""
+        run = _PlanRun(self, store, context, actions)
+        plan.validate(run.actions, context)
+        proposed = {step.id: step for step in plan.steps}
+        while True:
+            raw, current = await run.load(run_id)
+            if expected_revision is not None and current.revision != expected_revision:
+                raise ValueError("Workflow plan revision changed")
+            if plan.name != current.plan.name:
+                raise ValueError("A workflow revision must retain the original name")
+            protected = set(current.completed_nodes) | set(current.failed_nodes) | current.reservations.keys()
+            versions = {step.id: run.actions[step.action].version for step in plan.steps}
+            for step in current.plan.steps:
+                if step.id in protected and (
+                    not ConfirmationGate.arguments_equal(step, proposed.get(step.id))
+                    or current.action_versions[step.id] != versions.get(step.id)
+                ):
+                    raise ValueError(f"A workflow revision cannot change started step '{step.id}'")
+            revised = msgspec.structs.replace(
+                current, plan=plan, revision=current.revision + 1, action_versions=versions, skipped_nodes=()
+            )
+            revised = run.settle(revised)
+            if await run.compare_and_swap(raw, revised):
+                return revised
+
+    async def reconcile_plan(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        idempotency_key: str,
+        outcome: Literal["completed", "not_applied", "failed"],
+        output: Any = None,
+        worker_stopped: bool = False,
+        store: "WorkflowCheckpointStore",
+        context: AgentContext,
+    ) -> WorkflowPlanCheckpoint:
+        """Resolve a blocked reservation after confirming the dispatch is no longer running."""
+        if outcome not in ("completed", "not_applied", "failed"):
+            raise ValueError("Unknown workflow reconciliation outcome")
+        run = _PlanRun(self, store, context, {})
+        while True:
+            raw, current = await run.load(run_id)
+            reservation = current.reservations.get(step_id)
+            if (
+                reservation is None
+                or reservation.status == "approval_required"
+                or reservation.idempotency_key != idempotency_key
+            ):
+                raise ValueError("The workflow step has no matching unresolved dispatch")
+            if reservation.status == "running":
+                with _ACTIVE_DISPATCH_LOCK:
+                    active = reservation.attempt_id in _ACTIVE_DISPATCHES
+                if active or not worker_stopped or not _dispatch_lease_expired(reservation):
+                    raise ValueError("The workflow dispatch must stop and its lease must expire before recovery")
+            revised = run.finalize(
+                current,
+                step_id,
+                outcome=outcome,
+                output=decode_json(encode_json_bytes(output)) if outcome == "completed" else None,
+                error="Workflow action failed during dispatch" if outcome == "failed" else None,
+            )
+            if await run.compare_and_swap(raw, revised):
+                return revised
 
     async def _execute_waves(
         self,
@@ -418,3 +673,358 @@ class WorkflowEngine:
             live_state.active_nodes = []
             await _sync_and_broadcast()
             raise exc
+
+
+class _PlanRun:
+    """Owner-scoped compare-and-swap runner for authored plans."""
+
+    def __init__(
+        self,
+        engine: WorkflowEngine,
+        store: "WorkflowCheckpointStore",
+        context: AgentContext,
+        actions: Mapping[str, WorkflowAction],
+        confirmation_gate: ConfirmationGate | None = None,
+    ) -> None:
+        owner_id = context.identity.owner_key()
+        if owner_id is None:
+            raise PermissionError("An authenticated owner is required for durable workflows")
+        self.engine = engine
+        self.store = store
+        self.context = context
+        self.actions = dict(actions)
+        self.owner_id = owner_id
+        self.gate = confirmation_gate
+
+    async def load(self, run_id: str) -> tuple[bytes, WorkflowPlanCheckpoint]:
+        raw = await self.store.load(self.owner_id, run_id)
+        if raw is None:
+            raise KeyError(run_id)
+        checkpoint = WorkflowPlanCheckpoint.from_bytes(raw)
+        if checkpoint.run_id != run_id:
+            raise ValueError("Workflow checkpoint run ID does not match its storage key")
+        return raw, checkpoint
+
+    async def compare_and_swap(self, raw: bytes | None, checkpoint: WorkflowPlanCheckpoint) -> bool:
+        if not await self.store.compare_and_swap(self.owner_id, checkpoint.run_id, raw, checkpoint.to_bytes()):
+            return False
+        await self._notify(checkpoint.run_id)
+        return True
+
+    async def advance(self, run_id: str) -> WorkflowPlanCheckpoint:
+        while True:
+            raw, current = await self.load(run_id)
+            self.context.cancellation_token.raise_if_cancelled()
+            completed = set(current.completed_nodes)
+            finished = completed | set(current.failed_nodes) | set(current.skipped_nodes)
+            ready = [
+                step
+                for step in current.plan.steps
+                if step.id not in finished
+                and set(step.depends_on) <= completed
+                and self._can_advance(current.reservations.get(step.id))
+            ]
+            if not ready:
+                settled = self.settle(current)
+                if current != settled and not await self.compare_and_swap(raw, settled):
+                    continue
+                return settled
+            await self._execute(raw, current, ready[0])
+
+    def finalize(
+        self,
+        current: WorkflowPlanCheckpoint,
+        step_id: str,
+        *,
+        outcome: Literal["completed", "not_applied", "failed", "uncertain"],
+        output: Any = None,
+        error: str | None = None,
+    ) -> WorkflowPlanCheckpoint:
+        completed, failed = set(current.completed_nodes), set(current.failed_nodes)
+        reservations, outputs, errors = dict(current.reservations), dict(current.node_outputs), dict(current.errors)
+        if outcome == "uncertain":
+            reservations[step_id] = msgspec.structs.replace(reservations[step_id], status="uncertain")
+        else:
+            reservations.pop(step_id, None)
+        if outcome == "completed":
+            completed.add(step_id)
+            outputs[step_id] = output
+        elif outcome == "failed":
+            failed.add(step_id)
+        errors.pop(step_id, None)
+        if error is not None:
+            errors[step_id] = error
+        return self.settle(
+            msgspec.structs.replace(
+                current,
+                reservations=reservations,
+                completed_nodes=tuple(sorted(completed)),
+                failed_nodes=tuple(sorted(failed)),
+                node_outputs=outputs,
+                errors=errors,
+            )
+        )
+
+    @staticmethod
+    def settle(checkpoint: WorkflowPlanCheckpoint) -> WorkflowPlanCheckpoint:
+        blocked = set(checkpoint.failed_nodes)
+        while True:
+            previous = len(blocked)
+            blocked.update(step.id for step in checkpoint.plan.steps if blocked.intersection(step.depends_on))
+            if len(blocked) == previous:
+                break
+        reservations = {record.status for record in checkpoint.reservations.values()}
+        remaining = {step.id for step in checkpoint.plan.steps} - blocked - set(checkpoint.completed_nodes)
+        status = "running"
+        if "uncertain" in reservations or any(
+            record.status == "running" and _dispatch_lease_expired(record)
+            for record in checkpoint.reservations.values()
+        ):
+            status = "reconciliation_required"
+        elif "approval_required" in reservations:
+            status = "approval_required"
+        elif not remaining:
+            status = "failed" if blocked else "completed"
+        return msgspec.structs.replace(
+            checkpoint, status=status, skipped_nodes=tuple(sorted(blocked - set(checkpoint.failed_nodes)))
+        )
+
+    def _can_advance(self, reservation: WorkflowReservation | None) -> bool:
+        if reservation is None:
+            return True
+        if reservation.status != "approval_required" or self.gate is None:
+            return False
+        ticket = self.gate.get_ticket(reservation.confirmation_token or "")
+        if ticket is not None:
+            return ticket.status != "pending"
+        expires = reservation.approval_expires_at_unix_ms
+        return expires is None or expires <= int(time.time() * 1000)
+
+    async def _execute(self, raw: bytes, current: WorkflowPlanCheckpoint, step: WorkflowPlanStep) -> None:
+        action = self.actions.get(step.action)
+        if action is None or not action.is_visible(self.context):
+            raise PermissionError(f"Workflow step '{step.id}' references an unavailable action")
+        if action.version != current.action_versions[step.id]:
+            raise ValueError(f"Workflow action '{step.action}' changed version")
+        arguments = dict(step.arguments)
+        arguments.update((key, binding.resolve(current.node_outputs)) for key, binding in step.bindings.items())
+        key = hashlib.sha256(
+            encode_json_bytes(
+                [self.owner_id, current.run_id, step.id, step.action, action.version, _ordered(arguments)]
+            )
+        ).hexdigest()
+        call_context = AgentContext(
+            identity=self.context.identity,
+            session_id=current.run_id,
+            turn_id=step.id,
+            cancellation_token=self.context.cancellation_token,
+            progress_reporter=self.context.progress_reporter,
+            trace_context=self.context.trace_context,
+            metadata={**self.context.metadata, "idempotency_key": key},
+        )
+        await action.tool.authorize(call_context)
+
+        ambiguous_on_failure = action.side_effecting or action.tool.requires_confirmation
+        confirmation_token = None
+        if ambiguous_on_failure:
+            confirmation_token = await self._get_approval(raw, current, step, key, arguments)
+            if confirmation_token is None:
+                return
+
+        timeout = action.tool.timeout_seconds if action.tool.timeout_seconds is not None else _DEFAULT_ACTION_TIMEOUT
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Workflow action timeout must be positive and finite")
+        reservation = WorkflowReservation(
+            idempotency_key=key,
+            status="running",
+            attempt_id=uuid.uuid4().hex,
+            lease_expires_at=time.time() + timeout + _RECONCILIATION_GRACE_SECONDS,
+        )
+        with _active_dispatch(reservation.attempt_id):
+            if not await self.compare_and_swap(raw, self._reserve(current, step.id, reservation)):
+                return
+            if confirmation_token is not None:
+                assert self.gate is not None
+                if not self.gate.consume_call_approval(
+                    confirmation_token,
+                    tool_name=step.action,
+                    arguments=arguments,
+                    owner_id=self.owner_id,
+                    scope=("workflow", current.run_id, key),
+                ):
+                    await self._commit_outcome(current.run_id, step.id, reservation, "not_applied")
+                    return
+            await self._dispatch(
+                current.run_id, step, action.tool, arguments, call_context, reservation, ambiguous_on_failure, timeout
+            )
+
+    async def _dispatch(
+        self,
+        run_id: str,
+        step: WorkflowPlanStep,
+        tool: Tool,
+        arguments: dict[str, Any],
+        context: AgentContext,
+        reservation: WorkflowReservation,
+        ambiguous_on_failure: bool,
+        timeout: float,
+    ) -> None:
+        output: Any = None
+        error = None
+        outcome: Literal["completed", "failed", "uncertain"] = "completed"
+        try:
+            context.cancellation_token.raise_if_cancelled()
+            telemetry = self.engine.telemetry
+            span = telemetry.span_plan_node(run_id, step.id, step.action) if telemetry is not None else nullcontext()
+            with span, anyio.fail_after(timeout):
+                output = await self._invoke_tool(tool, arguments, context)
+                output = decode_json(encode_json_bytes(output))
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await self._commit_outcome(
+                    run_id,
+                    step.id,
+                    reservation,
+                    "uncertain" if ambiguous_on_failure else "not_applied",
+                )
+            raise
+        except Exception as exc:
+            outcome = "uncertain" if ambiguous_on_failure else "failed"
+            error = type(exc).__name__
+        with anyio.CancelScope(shield=True):
+            await self._commit_outcome(run_id, step.id, reservation, outcome, output, error)
+
+    @staticmethod
+    async def _invoke_tool(tool: Tool, arguments: dict[str, Any], context: AgentContext) -> Any:
+        output = None
+        failure = None
+        token = context.cancellation_token
+        async with anyio.create_task_group() as group:
+
+            async def cancel_dispatch() -> None:
+                await token.wait_cancelled()
+                group.cancel_scope.cancel()
+
+            group.start_soon(cancel_dispatch)
+            try:
+                output = await tool.call(arguments, context=context)
+            except Exception as exc:
+                failure = exc
+            finally:
+                group.cancel_scope.cancel()
+        token.raise_if_cancelled()
+        if failure is not None:
+            raise failure
+        return output
+
+    async def _get_approval(
+        self,
+        raw: bytes,
+        current: WorkflowPlanCheckpoint,
+        step: WorkflowPlanStep,
+        key: str,
+        arguments: dict[str, Any],
+    ) -> str | None:
+        gate = self.gate
+        if gate is None:
+            raise ValueError("Workflow side effects require a ConfirmationGate")
+        existing = current.reservations.get(step.id)
+        ticket = gate.get_ticket(existing.confirmation_token or "") if existing is not None else None
+        if ticket is not None and ticket.status == "rejected":
+            await self.compare_and_swap(
+                raw, self.finalize(current, step.id, outcome="failed", error="Approval rejected")
+            )
+            return None
+        if ticket is not None and gate.can_consume_call_approval(
+            ticket.token,
+            tool_name=step.action,
+            arguments=arguments,
+            owner_id=self.owner_id,
+            scope=("workflow", current.run_id, key),
+        ):
+            return ticket.token
+        proposed = gate.request_confirmation(
+            step.action, key, arguments, owner_id=self.owner_id, agent_name="workflow", session_id=current.run_id
+        )
+        waiting = WorkflowReservation(
+            idempotency_key=key,
+            status="approval_required",
+            confirmation_token=proposed.token,
+            approval_expires_at_unix_ms=proposed.expires_at_unix_ms,
+        )
+        if not await self.compare_and_swap(raw, self._reserve(current, step.id, waiting)):
+            gate.reject(proposed.token, owner_id=self.owner_id)
+        return None
+
+    async def _commit_outcome(
+        self,
+        run_id: str,
+        step_id: str,
+        reservation: WorkflowReservation,
+        outcome: Literal["completed", "not_applied", "failed", "uncertain"],
+        output: Any = None,
+        error: str | None = None,
+    ) -> None:
+        while True:
+            raw, current = await self.load(run_id)
+            if current.reservations.get(step_id) != reservation:
+                return
+            updated = self.finalize(current, step_id, outcome=outcome, output=output, error=error)
+            if await self.compare_and_swap(raw, updated):
+                return
+
+    def _reserve(
+        self, current: WorkflowPlanCheckpoint, step_id: str, reservation: WorkflowReservation
+    ) -> WorkflowPlanCheckpoint:
+        reservations = {**current.reservations, step_id: reservation}
+        return self.settle(msgspec.structs.replace(current, reservations=reservations))
+
+    async def _notify(self, run_id: str) -> None:
+        resolver = self.engine.plan_live_room
+        if resolver is None:
+            return
+        try:
+            with anyio.move_on_after(_LIVE_NOTIFICATION_TIMEOUT, shield=True) as scope:
+                async with self.engine._plan_notification_lock:
+                    room = resolver(self.owner_id, run_id)
+                    if room is None:
+                        return
+                    _, checkpoint = await self.load(run_id)
+                    if not isinstance(room.state, WorkflowLiveState) or room.state.run_id != run_id:
+                        room.state = WorkflowLiveState(run_id=run_id, workflow_name=checkpoint.workflow_name)
+                    room.state.status = checkpoint.status
+                    room.state.revision = checkpoint.revision
+                    room.state.active_nodes = sorted(
+                        step_id for step_id, record in checkpoint.reservations.items() if record.status == "running"
+                    )
+                    room.state.completed_nodes = list(checkpoint.completed_nodes)
+                    room.state.node_outputs = dict(checkpoint.node_outputs)
+                    await room.broadcast_pending()
+            if scope.cancelled_caught:
+                _LOGGER.warning("Workflow progress notification exceeded its timeout")
+        except Exception as exc:
+            _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__)
+
+
+def _ordered(value: Any) -> Any:
+    """Normalize object key ordering for stable action ids across workers."""
+    if isinstance(value, dict):
+        return {key: _ordered(value[key]) for key in sorted(value)}
+    if isinstance(value, (list, tuple)):
+        return [_ordered(item) for item in value]
+    return value
+
+
+def _dispatch_lease_expired(reservation: WorkflowReservation) -> bool:
+    return reservation.lease_expires_at is None or reservation.lease_expires_at <= time.time()
+
+
+@contextmanager
+def _active_dispatch(attempt_id: str) -> Iterator[None]:
+    with _ACTIVE_DISPATCH_LOCK:
+        _ACTIVE_DISPATCHES.add(attempt_id)
+    try:
+        yield
+    finally:
+        with _ACTIVE_DISPATCH_LOCK:
+            _ACTIVE_DISPATCHES.remove(attempt_id)

@@ -96,6 +96,7 @@ if TYPE_CHECKING:
         PlanNode,
         PlanNodeStatus,
         PlanTree,
+        WorkflowPlanner,
     )
     from vertebra.agent.plugin import (
         AgentPlugin,
@@ -130,12 +131,23 @@ if TYPE_CHECKING:
     from vertebra.agent.tools import build_tools
     from vertebra.agent.workflow import (
         Workflow,
+        WorkflowAction,
         WorkflowCheckpoint,
         WorkflowContext,
         WorkflowEngine,
         WorkflowLiveState,
+        WorkflowOutputBinding,
+        WorkflowPlan,
+        WorkflowPlanCheckpoint,
+        WorkflowPlanStep,
+        WorkflowReservation,
         WorkflowStep,
         WorkflowStepResult,
+    )
+    from vertebra.agent.workflow_store import (
+        MemoryWorkflowCheckpointStore,
+        SQLiteWorkflowCheckpointStore,
+        WorkflowCheckpointStore,
     )
 
 __all__ = (
@@ -184,6 +196,7 @@ __all__ = (
     "MCPHttpResponse",
     "MCPToolBridge",
     "MemorySessionStore",
+    "MemoryWorkflowCheckpointStore",
     "ModelDelta",
     "ModelProvider",
     "ObjectStoreSessionStore",
@@ -200,6 +213,7 @@ __all__ = (
     "RequireRoles",
     "RequireScopes",
     "RetryPolicy",
+    "SQLiteWorkflowCheckpointStore",
     "SQLSpecSessionStore",
     "SchemaBuilder",
     "SchemaDigestCache",
@@ -224,10 +238,18 @@ __all__ = (
     "TurnResponse",
     "TurnResult",
     "Workflow",
+    "WorkflowAction",
     "WorkflowCheckpoint",
+    "WorkflowCheckpointStore",
     "WorkflowContext",
     "WorkflowEngine",
     "WorkflowLiveState",
+    "WorkflowOutputBinding",
+    "WorkflowPlan",
+    "WorkflowPlanCheckpoint",
+    "WorkflowPlanStep",
+    "WorkflowPlanner",
+    "WorkflowReservation",
     "WorkflowStep",
     "WorkflowStepResult",
     "a2a",
@@ -339,6 +361,7 @@ _PLANNING_EXPORTS = frozenset(
         "PlanNode",
         "PlanNodeStatus",
         "PlanTree",
+        "WorkflowPlanner",
     }
 )
 
@@ -361,13 +384,23 @@ _RUNTIME_EXPORTS = frozenset(
 _WORKFLOW_EXPORTS = frozenset(
     {
         "Workflow",
+        "WorkflowAction",
         "WorkflowCheckpoint",
         "WorkflowContext",
         "WorkflowEngine",
         "WorkflowLiveState",
+        "WorkflowOutputBinding",
+        "WorkflowPlan",
+        "WorkflowPlanCheckpoint",
+        "WorkflowPlanStep",
+        "WorkflowReservation",
         "WorkflowStep",
         "WorkflowStepResult",
     }
+)
+
+_WORKFLOW_STORE_EXPORTS = frozenset(
+    {"MemoryWorkflowCheckpointStore", "SQLiteWorkflowCheckpointStore", "WorkflowCheckpointStore"}
 )
 
 _SESSION_EXPORTS = frozenset(
@@ -480,6 +513,12 @@ def __getattr__(name: str) -> Any:
 
     if name in _WORKFLOW_EXPORTS:
         mod = ensure_module("vertebra.agent.workflow")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+
+    if name in _WORKFLOW_STORE_EXPORTS:
+        mod = ensure_module("vertebra.agent.workflow_store")
         val = getattr(mod, name)
         globals()[name] = val
         return val
