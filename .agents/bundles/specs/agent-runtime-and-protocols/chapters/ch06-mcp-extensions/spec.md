@@ -4,7 +4,7 @@ flow_id: agent-runtime-and-protocols
 title: Implement MCP 2026-07-28 and extensions
 description: Implement MCP 2026-07-28 and extensions for Vertebra.
 status: stable
-state: planned
+state: active
 planning_quality: standard
 plan_revision: 1
 plan_commit: 627c6942

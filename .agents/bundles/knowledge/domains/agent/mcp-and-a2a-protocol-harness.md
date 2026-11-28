@@ -16,6 +16,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-28T23:58:12.066942+00:00"
+    commit: b826815c
+  - by: agent:flow-executor
     at: "2026-11-28T22:19:24.251594+00:00"
     commit: 7ab011a7
   - by: agent:flow-executor
@@ -40,6 +43,12 @@ verified:
     at: "2026-11-12T23:30:00Z"
     commit: 18baadcd
 sources:
+  - id: native-a2a-bindings
+    resource: src/py/vertebra/agent/a2a/routes.py
+    title: Native A2A HTTP and SSE bindings
+  - id: a2a-sdk-binding
+    resource: src/py/vertebra/agent/a2a/sdk.py
+    title: Shared A2A Protobuf handler
   - id: workflow-checkpoint-store
     resource: src/py/vertebra/agent/workflow_store.py
     title: Owner-scoped workflow checkpoints with SQLite compare-and-swap
@@ -134,7 +143,7 @@ sources:
 <!-- truth: start -->
 - `ToolSpec` and `ToolAnnotations` compile JSON Schemas once via `typing.get_type_hints` -> `msgspec.defstruct`; `Tool.authorize` runs guards once (`-32004`/`-32005`) before `Tool.call`, and `ConfirmationGate.consume_call_approval` enforces pending-only expiring single-use owner/argument-bound tickets (`-32003`).
 - `MCPCore` negotiates `SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26")` (`-32022` on mismatch), advertises `completions` (`completion/complete` via `ToolRegistry.get_completion`), validates `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` (`-32020`), and gates `LEGACY_ONLY_METHODS` (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`; `tasks/result` removed) to legacy sessions [^src-agent-mcp-service-py] [^mcp-sessions].
-- Distributed multi-worker state uses `MCPConfig(cache_url=...)` (`CacheMCPSessionStore` over `AsyncCacheStore`; `CacheMCPTaskStore` and `CacheSseStreamBroker` over `SyncCacheStore`) and `A2AConfig(cache_url=...)` (`CacheA2ATaskStore`, cache-backed `PushNotificationDispatcher`, and `CacheSseStreamBroker`) [^mcp-sessions] [^mcp-tasks] [^mcp-sse] [^src-agent-a2a-service-py].
+- MCP distributed state uses the configured cache stores. A2A 1.0.1 requires an injected atomic store for shared deployments; the legacy cache-backed task store remains available to compatibility endpoints. [^mcp-sessions] [^mcp-tasks] [^src-agent-a2a-service-py]
 - `SKILLS_EXTENSION` (`io.modelcontextprotocol/skills`), SEP-1865 `UI_EXTENSION` (`io.modelcontextprotocol/ui`, `MCPIcon`, app-only filtering, `MCPCore.validate()`), and canonical `/.well-known/mcp.json` wire identically across `AgentPlugin`, Starlette, FastAPI, Flask, Django, and `litestar-mcp>=0.20.0` [^agent-plugin] [^src-agent-mcp-skills-py] [^src-agent-mcp-routes-py].
 - `run_stdio_server` dispatches incrementally with `notifications/cancelled` cancellation and `vtb ai mcp serve --app` discovery; `run_stdio_http_bridge` supports dual-mode SSE + `OidcTokenSource` (`AsyncGcpIdTokenCache`, `401` retry); `IapIdentitySource` verifies ES256 `x-goog-iap-jwt-assertion` JWTs and `BearerJWTGuard` delegates to `JWKSVerifier` [^src-agent-mcp-stdio-py] [^src-agent-mcp-bridge-py] [^agent-identity].
 - `A2AService.stream_message` cleans up broker subscriptions in `finally`, `PushNotificationDispatcher.validate_webhook_url` pins DNS-resolved public IPs against SSRF, and `MCPTaskStore` dispatches via `QueueService` and prunes TTL-expired records [^src-agent-a2a-service-py] [^mcp-tasks].
@@ -160,7 +169,7 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 
 ## 3. A2A 1.0, Workflows & Native FFI Acceleration
 
-- **A2A 1.0 & TS Client ([`a2a/service.py`](../../../../../src/py/vertebra/agent/a2a/service.py)[^src-agent-a2a-service-py], [`agent/index.ts`](../../../../../src/ts/vertebra-client/src/agent/index.ts)[^src-src-agent-index-ts], [`webmcp.ts`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^src-ts-webmcp-ts])**: Dynamic request-origin `/.well-known/agent-card.json` discovery, RFC 7515 JWS (`HS256`) card signing, and owner-isolated A2A tasks (`A2ATaskStore` or `CacheA2ATaskStore` + `CacheSseStreamBroker` via `A2AConfig.cache_url`). Includes `stream_message` `finally` disconnect cleanup, DNS-pinned SSRF validation (`PushNotificationDispatcher.validate_webhook_url`), stateless TS `McpClient`, `A2aClient`, `AgentStreamClient`, and `WorkflowLiveSubscriber` in `agent/index.ts`, and `registerWebMCPTools` in `webmcp.ts`.
+- A2A 1.0.1 uses native JSON-RPC and HTTP+JSON with Vertebra SSE and the official Protobuf gRPC binding. Each transport uses version 1.0 and the same caller, tenant, task lifecycle, idempotency, and webhook configuration checks. Agent Cards use optional detached JWS after the active interface addresses are resolved. The compatibility endpoint serves the older slash-method dialect. [^native-a2a-bindings] [^a2a-sdk-binding] [^src-agent-a2a-service-py]
 - **Workflows, Planning, Agents & Native Caches ([`workflow.py`](../../../../../src/py/vertebra/agent/workflow.py)[^src-agent-workflow-py], [`planning.py`](../../../../../src/py/vertebra/agent/planning.py)[^src-agent-planning-py], [`agents.py`](../../../../../src/py/vertebra/agent/agents.py)[^src-agent-agents-py], [`agent.rs`](../../../../../src/rs/vertebra-py/src/agent.rs)[^src-vertebra-py-src-agent-rs], [`discovery.rs`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs])**: `Workflow`, `WorkflowStep`, `WorkflowStepResult`, `WorkflowEngine`, and `WorkflowLiveState` (`workflow.py`), hierarchical `PlanTree`/`PlanNode` (`planning.py`), multi-agent `Agent`/`AgentGroup`/`AgentMessage` (`agents.py`), and `AgentRuntime` (`runtime.py`) pair with PyO3 `classify_jsonrpc_frame`, `SchemaDigestCache`, and lock-free `WellKnownDiscoveryCache` `304` handling.
 
 The shared agent turn runner preserves ordered tool calls and results, resolves specialist providers at handoff, and coordinates approval resumption. The chat controller persists terminal transcripts before streaming outcomes, scopes background replay to the caller, and keeps provider replay and pending approvals out of public session history. Background turns run in the serving process. [^agent-runtime] [^agent-chat-controller]
@@ -202,3 +211,6 @@ The repository keeps engineering knowledge in OKF Markdown bundles. Validate sta
 [^agent-chat-controller]: `src/py/vertebra/agent/controller.py` — chat sessions and queued replay.
 
 [^workflow-checkpoint-store]: `src/py/vertebra/agent/workflow_store.py` — atomic workflow checkpoint persistence.
+
+[^native-a2a-bindings]: `src/py/vertebra/agent/a2a/routes.py` — native HTTP binding and SSE delivery.
+[^a2a-sdk-binding]: `src/py/vertebra/agent/a2a/sdk.py` — shared Protobuf and Agent Card adapter.
