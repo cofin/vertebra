@@ -11,10 +11,10 @@ plan_commit: 627c6942
 planning_status: complete
 has_chapters: true
 chapters: [ch01-unify-turns, ch02-gemini-and-telemetry, ch03-durable-workflows, ch04-provider-adapters, ch05-a2a-bindings, ch06-mcp-extensions, ch07-litestar-integration]
-current_chapter: ch02-gemini-and-telemetry
-last_reviewed_chapter: ch01-unify-turns
-last_reviewed_commit: 1c16948b
-current_task: agent-runtime-and-protocols:ch02-gemini-and-telemetry:t01
+current_chapter: ch03-durable-workflows
+last_reviewed_chapter: ch02-gemini-and-telemetry
+last_reviewed_commit: fb76b2b6
+current_task: agent-runtime-and-protocols:ch03-durable-workflows:t01
 generated: {by: flow/0.34.1, at: "2026-11-28T20:53:30.535396+00:00"}
 sources:
   - id: implementation
@@ -55,8 +55,8 @@ Update the agent usage, reference and protocol knowledge documentation as each c
 ## 5. Implementation Plan
 
 - [x] [1c16948b] ch01-unify-turns — Unify agent turn execution (chapters/ch01-unify-turns/spec.md)
-- [~] ch02-gemini-and-telemetry — Build Gemini and Vertex AI reference adapter and observability (chapters/ch02-gemini-and-telemetry/spec.md)
-- [ ] ch03-durable-workflows — Execute and revise model-authored plans (chapters/ch03-durable-workflows/spec.md)
+- [x] [fb76b2b6] ch02-gemini-and-telemetry — Build Gemini and Vertex AI reference adapter and observability (chapters/ch02-gemini-and-telemetry/spec.md)
+- [~] ch03-durable-workflows — Execute and revise model-authored plans (chapters/ch03-durable-workflows/spec.md)
 - [ ] ch04-provider-adapters — Add native and compatible model providers (chapters/ch04-provider-adapters/spec.md)
 - [ ] ch05-a2a-bindings — Implement A2A 1.0.1 across all bindings (chapters/ch05-a2a-bindings/spec.md)
 - [ ] ch06-mcp-extensions — Implement MCP 2026-07-28 and extensions (chapters/ch06-mcp-extensions/spec.md)
@@ -68,6 +68,6 @@ Run the touched public-interface tests and Ruff against changed Python files wit
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The shared turn runner, provider selection, transcripts, and owner-scoped stream replay are in place. The Gemini and observability chapter is active.
+The shared turn runner, provider selection, transcripts, and owner-scoped stream replay are in place. Gemini Developer API and Vertex AI support the Hydrogen fast and Neon thinking defaults. The model-authored workflow chapter is active.
 
 [^implementation]: `src/py/vertebra/agent/runtime.py` — existing implementation.

@@ -14,12 +14,18 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-28T21:51:20.416256+00:00"
+    commit: fb76b2b6
+  - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
   - by: agent:flow-setup
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: agent-genai-telemetry
+    resource: src/py/vertebra/agent/telemetry.py
+    title: Agent telemetry and optional OpenTelemetry integration
   - id: src-vertebra-core-src-logger-rs
     resource: src/rs/vertebra-core/src/logger.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/logger.rs)"
@@ -96,6 +102,8 @@ Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Pytho
 | `DbPoolMetricSample` / `DbPoolRecorder` | Records lease acquisition duration, active leases, and wait queue metrics for `vertebra.extensions.broker`; `samples`, `record_sample`, and `drain_samples` synchronize `self._samples` under `self._lock = threading.Lock()`. |
 | `GenAiMetricSample` / `GenAiRecorder` / [`GenAiUsage`](../../../../../src/py/vertebra/telemetry/genai.py)[^src-telemetry-genai-py] | OpenTelemetry `gen_ai.client.token.usage` and `gen_ai.client.operation.duration` sample/histogram types (`GenAiDurationHistogram`, `ModelPricing`, `inject_w3c_trace_context`). `GenAiRecorder` guards its bounded `deque(maxlen=max_samples)` with `self._lock = threading.Lock()` across `samples`, `record_generation`, `duration_histogram`, `total_cost`, `total_tokens`, and `drain`, and `telemetry/genai.py` places its tuple `__all__` at module top immediately after imports. |
 
+Agent model inference emits one logical sample per model operation with provider, resolved model, first-chunk timing, retry count and terminal status. Known usage retains cache and reasoning detail and unknown costs remain unset. The optional OpenTelemetry recorder uses the application's trace and meter providers and activates the exported span for downstream instrumentation. [^agent-genai-telemetry]
+
 ## 4. SQL Trace Propagation (`db_propagation.py`)
 
 [`SqlTracePropagator`](../../../../../src/py/vertebra/telemetry/db_propagation.py)[^src-telemetry-db-propagation-py] has only static methods:
@@ -121,3 +129,5 @@ Provenance sources: [^src-vertebra-http-src-access-log-rs].
 [^src-telemetry-db-propagation-py]: `src/py/vertebra/telemetry/db_propagation.py` — Python implementation module (src/py/vertebra/telemetry/db_propagation.py).
 [^src-src-telemetry-ts]: `src/ts/vertebra-client/src/telemetry.ts` — TypeScript client module (src/ts/vertebra-client/src/telemetry.ts).
 [^src-tests-unit-telemetry-test-telemetry-and-platform-py]: `src/py/tests/unit/telemetry/test_telemetry_and_platform.py` — Python implementation module (src/py/tests/unit/telemetry/test_telemetry_and_platform.py).
+
+[^agent-genai-telemetry]: `src/py/vertebra/agent/telemetry.py` — agent model and tool observability with optional SDK export.

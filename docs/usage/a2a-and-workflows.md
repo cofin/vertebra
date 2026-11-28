@@ -86,3 +86,18 @@ Buffered turns, SSE chat, and background turns use the same tool execution loop.
 For an agent turn paused at a confirmation gate, approve the ticket through `/agent/confirmations/{token}`. Submit another turn with the same `session_id`, the approved `confirmation_token`, and an empty `message` to resume the stored call.
 
 When an MCP tool sets `requires_confirmation=True`, unconfirmed calls fail and return a confirmation token. Approve the token once (for example through `/agent/confirmations/{token}` with `AgentPlugin`) and repeat the exact call with `_meta["vertebra/confirmationToken"]`. Confirmations are single-use, expire after `ttl_seconds`, and reject mismatched callers or modified arguments.
+
+### Gemini and Vertex AI
+
+Install `vertebra-core[google-genai]` and give `AgentRuntime` a `GoogleGenAIProvider`. The adapter streams model output, sends structured tool results, and preserves the signed response parts needed for later model calls. Fast mode defaults to `gemini-4-hydrogen` with low thinking. Pass `thinking=True` to default to `gemini-4-neon` with high thinking. An explicit `model` overrides the preset. [Gemini 4 model guide](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4)
+
+```python
+from vertebra.agent import AgentRuntime, GoogleGenAIProvider
+
+provider = GoogleGenAIProvider(vertexai=True, project="my-project", location="us")
+runtime = AgentRuntime(model_provider=provider)
+```
+
+For the Gemini Developer API, supply an API key or use the SDK's environment configuration. Vertex AI uses Application Default Credentials when configured with a project and location. Set `api_mode="interactions"` for the stateless Interactions API. On Vertex AI, that mode requires `global`, `us`, or `eu`. With `generate_content`, choose a location that serves your configured model. [Google Cloud model locations](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations)
+
+Reuse the provider across turns and close its client at application shutdown with `await provider.aclose()`. Applications that inject an SDK client own its lifecycle.

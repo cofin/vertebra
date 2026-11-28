@@ -2,34 +2,37 @@
 type: Task
 id: agent-runtime-and-protocols:ch02-gemini-and-telemetry:t01
 chapter_id: ch02-gemini-and-telemetry
-title: Build Gemini and Vertex AI reference adapter and observability
-description: Build Gemini and Vertex AI reference adapter and observability with public-interface regression coverage.
+title: Implement the native Google model adapter
+description: Implement the native Google model adapter with public-interface regression coverage.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
 depends_on: []
 read_set: [src/py/vertebra/agent/runtime.py, src/py/tests/unit/agent/test_runtime_and_workflows.py]
-files: [src/py/vertebra/agent/runtime.py]
+files: [src/py/vertebra/agent/runtime.py, src/py/vertebra/agent/agents.py, pyproject.toml, uv.lock]
 tests: [src/py/tests/unit/agent/test_runtime_and_workflows.py]
 estimated_loc: 230
-plan_revision: 1
-plan_commit: 627c6942
+plan_revision: 2
+plan_commit: 0442d0ad
 claimed_by: null
 claimed_at: null
-commit: null
+commit: fb76b2b6
+last_verified_commit: fb76b2b6
+last_verified_at: "2026-11-28T21:51:20.416256+00:00"
+verification_evidence: "419 targeted tests, Ruff, mypy, and independent correctness and quality reviews"
 sources:
   - id: implementation
     resource: src/py/vertebra/agent/runtime.py
     title: Existing implementation
 tags: [agent, tests]
 ---
-# Build Gemini and Vertex AI reference adapter and observability
+# Implement the native Google model adapter
 
 ## Objective & Scope Boundary
 
-Use native asynchronous GenerateContent and stateless Interactions for supported environments. Preserve signed parts, tools and tool results. Accept injected clients, Gemini API keys and explicit Vertex ADC locations. Use gemini-3.8-flash as the stock default. Export real normalized usage, request and resolved models, retry, outcome, first chunk and end-to-end time through local and optional OpenTelemetry recorders. Treat unknown usage and cost as unknown.
+Use asynchronous GenerateContent and stateless Interactions with explicit Developer API key or Vertex ADC, project and location. Replay signed parts in order and send structured tool responses. Preserve injected clients, hold partial arguments until complete and emit final provider-reported usage only. Use gemini-4-hydrogen with low thinking for the fast default and gemini-4-neon with high thinking for the thinking default. Preserve explicit model overrides.
 
 ## Bounded Read Manifest
 

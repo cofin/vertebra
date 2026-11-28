@@ -10,7 +10,7 @@
 | **SQL Trace Propagation** | Attach W3C `traceparent` comments or session variables to outbound SQL queries. |
 | **Structured Logging** | Emit JSON or console logs enriched with `trace_id` and `span_id`. |
 
-Install the optional `opentelemetry` extra to emit live `opentelemetry.metrics` instruments (`vertebra.loop.lag_ms` and `vertebra.loop.active_tasks`) from `EventLoopRecorder`:
+Install the optional `opentelemetry` extra to emit GenAI metrics from `AgentTelemetryRecorder` and event-loop metrics from `EventLoopRecorder`.
 
 === "uv"
 
@@ -53,6 +53,10 @@ Install the optional `opentelemetry` extra to emit live `opentelemetry.metrics` 
       heading_level: 3
 
 ## GenAI, Database Pool & Event Loop Metrics
+
+Create `AgentTelemetryRecorder(emit_otel=True)` and pass it to `AgentRuntime(telemetry=...)` to use the application's configured OpenTelemetry providers. Set `tracer_provider` and `meter_provider` on the recorder to select them explicitly. The recorder also keeps recent spans and measurements in bounded local buffers.
+
+Model metrics record duration, time to first chunk, and reported token usage. Traces identify requested and resolved models and include retry counts and terminal outcomes. A provider-reported charge takes precedence over an estimate from the configured price table. Unknown usage and cost remain unset. Agent telemetry omits prompts and tool payloads.
 
 ::: vertebra.telemetry.otel.GenAiUsage
     options:

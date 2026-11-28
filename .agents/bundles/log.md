@@ -1,5 +1,7 @@
 # Bundle Activity Log
 
+- 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch02-gemini-and-telemetry`) — Gemini 4 Hydrogen and Neon presets, SDK streaming, signed tool replay, and provider-aware telemetry are verified at `fb76b2b6`.
+- 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch01-unify-turns`) — Shared turn execution, transcript persistence, approvals, and owner-scoped streaming are verified at `1c16948b`.
 - 2026-11-28 **archive**: `retire-built-in-okf` — Retire Built-in OKF and Knowledge Catalog (verified at `74272d8`)
 - 2026-11-28 **archive**: `extract-okf-catalog` — Prepare Retirement of the Built-in OKF Catalog (verified at `0a74de7`)
 - 2026-11-28 `chapter-complete` (`extract-okf-catalog`) — Catalog sync preserves complete Dataplex entry IDs, validates ownership, and refuses stale pruning. The migration guide covers ZIP and aspect recovery and Data Agent Kit publication.
