@@ -132,10 +132,6 @@ Compare the recovered count and paths with your source inventory, then validate 
     options:
       heading_level: 3
       members:
-        - get_entry_group
-        - list_entry_groups
-        - create_entry_group
-        - resolve_context_set
         - get_entry
         - list_entries
         - create_entry
@@ -148,10 +144,6 @@ Compare the recovered count and paths with your source inventory, then validate 
     options:
       heading_level: 3
       members:
-        - get_entry_group
-        - list_entry_groups
-        - create_entry_group
-        - resolve_context_set
         - get_entry
         - list_entries
         - create_entry
