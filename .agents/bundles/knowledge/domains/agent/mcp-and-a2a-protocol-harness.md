@@ -16,6 +16,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-28T21:29:22.237284+00:00"
+    commit: 1c16948b
+  - by: agent:flow-executor
     at: "2026-11-28T20:17:00Z"
     commit: 11f8d8dfe9981ea14112bfa8120f96843bdc28a1
   - by: agent:flow-setup
@@ -34,6 +37,12 @@ verified:
     at: "2026-11-12T23:30:00Z"
     commit: 18baadcd
 sources:
+  - id: agent-runtime
+    resource: src/py/vertebra/agent/runtime.py
+    title: Shared agent turn runner, model replay, and approval gates
+  - id: agent-chat-controller
+    resource: src/py/vertebra/agent/controller.py
+    title: Chat entry points, session persistence, and background stream replay
   - id: agent-context
     resource: src/py/vertebra/agent/core/context.py::AgentContext
     title: Trusted context construction, independent forks, and binding restoration
@@ -148,6 +157,8 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 - **A2A 1.0 & TS Client ([`a2a/service.py`](../../../../../src/py/vertebra/agent/a2a/service.py)[^src-agent-a2a-service-py], [`agent/index.ts`](../../../../../src/ts/vertebra-client/src/agent/index.ts)[^src-src-agent-index-ts], [`webmcp.ts`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^src-ts-webmcp-ts])**: Dynamic request-origin `/.well-known/agent-card.json` discovery, RFC 7515 JWS (`HS256`) card signing, and owner-isolated A2A tasks (`A2ATaskStore` or `CacheA2ATaskStore` + `CacheSseStreamBroker` via `A2AConfig.cache_url`). Includes `stream_message` `finally` disconnect cleanup, DNS-pinned SSRF validation (`PushNotificationDispatcher.validate_webhook_url`), stateless TS `McpClient`, `A2aClient`, `AgentStreamClient`, and `WorkflowLiveSubscriber` in `agent/index.ts`, and `registerWebMCPTools` in `webmcp.ts`.
 - **Workflows, Planning, Agents & Native Caches ([`workflow.py`](../../../../../src/py/vertebra/agent/workflow.py)[^src-agent-workflow-py], [`planning.py`](../../../../../src/py/vertebra/agent/planning.py)[^src-agent-planning-py], [`agents.py`](../../../../../src/py/vertebra/agent/agents.py)[^src-agent-agents-py], [`agent.rs`](../../../../../src/rs/vertebra-py/src/agent.rs)[^src-vertebra-py-src-agent-rs], [`discovery.rs`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs])**: `Workflow`, `WorkflowStep`, `WorkflowStepResult`, `WorkflowEngine`, and `WorkflowLiveState` (`workflow.py`), hierarchical `PlanTree`/`PlanNode` (`planning.py`), multi-agent `Agent`/`AgentGroup`/`AgentMessage` (`agents.py`), and `AgentRuntime` (`runtime.py`) pair with PyO3 `classify_jsonrpc_frame`, `SchemaDigestCache`, and lock-free `WellKnownDiscoveryCache` `304` handling.
 
+The shared agent turn runner preserves ordered tool calls and results, resolves specialist providers at handoff, and coordinates approval resumption. The chat controller persists terminal transcripts before streaming outcomes, scopes background replay to the caller, and keeps provider replay and pending approvals out of public session history. Background turns run in the serving process. [^agent-runtime] [^agent-chat-controller]
+
 ## 4. Knowledge Bundles & Publishing
 
 The repository keeps engineering knowledge in OKF Markdown bundles. Validate standalone bundles with [upstream OKF tooling](https://github.com/open-knowledge-format/open-knowledge-format). Publish or export Google Cloud context sets with [Data Agent Kit](https://docs.cloud.google.com/knowledge-catalog/docs/curate-context-sets-data-agent-kit).
@@ -178,3 +189,6 @@ The repository keeps engineering knowledge in OKF Markdown bundles. Validate sta
 [^src-vertebra-http-src-discovery-rs]: `src/rs/vertebra-http/src/discovery.rs` — Rust `WellKnownDiscoveryCache` `ArcSwap` handler.
 [^src-src-agent-index-ts]: `src/ts/vertebra-client/src/agent/index.ts` — TypeScript `McpClient`, `A2aClient`, `AgentStreamClient`, and `WorkflowLiveSubscriber`.
 [^src-ts-webmcp-ts]: `src/ts/vertebra-client/src/webmcp.ts` — TypeScript `registerWebMCPTools` browser ModelContext bridge.
+
+[^agent-runtime]: `src/py/vertebra/agent/runtime.py` — shared turn runner.
+[^agent-chat-controller]: `src/py/vertebra/agent/controller.py` — chat sessions and queued replay.
