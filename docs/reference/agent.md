@@ -26,6 +26,14 @@
     options:
       heading_level: 3
 
+::: vertebra.agent.planning.WorkflowPlanner
+    options:
+      heading_level: 3
+
+::: vertebra.agent.workflow_store.SQLiteWorkflowCheckpointStore
+    options:
+      heading_level: 4
+
 ::: vertebra.agent.runtime.ConfirmationGate
     options:
       heading_level: 4

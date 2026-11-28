@@ -4,7 +4,7 @@ flow_id: agent-runtime-and-protocols
 title: Add native and compatible model providers
 description: Add native and compatible model providers for Vertebra.
 status: stable
-state: planned
+state: active
 planning_quality: standard
 plan_revision: 1
 plan_commit: 627c6942

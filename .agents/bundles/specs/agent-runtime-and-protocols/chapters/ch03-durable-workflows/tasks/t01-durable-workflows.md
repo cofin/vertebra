@@ -5,20 +5,23 @@ chapter_id: ch03-durable-workflows
 title: Execute and revise model-authored plans
 description: Execute and revise model-authored plans with public-interface regression coverage.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
 depends_on: []
 read_set: [src/py/vertebra/agent/workflow.py, src/py/tests/unit/agent/test_runtime_and_workflows.py]
-files: [src/py/vertebra/agent/workflow.py]
-tests: [src/py/tests/unit/agent/test_runtime_and_workflows.py]
+files: [src/py/vertebra/agent/workflow.py, src/py/vertebra/agent/planning.py, src/py/vertebra/agent/__init__.py]
+tests: [src/py/tests/unit/agent/test_workflow_planning.py, src/py/tests/unit/agent/test_runtime_and_workflows.py]
 estimated_loc: 230
-plan_revision: 1
-plan_commit: 627c6942
+plan_revision: 2
+plan_commit: a1ced285
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7ab011a7
+last_verified_commit: 7ab011a7
+last_verified_at: "2026-11-28T22:19:24.251594+00:00"
+verification_evidence: "359 targeted tests, Ruff, mypy, correctness and quality reviews"
 sources:
   - id: implementation
     resource: src/py/vertebra/agent/workflow.py
@@ -37,7 +40,7 @@ Read the implementation and tests listed in frontmatter and the chapter specific
 
 ## Contracts & Edge Cases
 
-Preserve the existing public entry points and stored data compatibility. Use the typed interfaces described by the chapter and retain optional dependencies.
+Expose typed plan, step, output binding, action and checkpoint APIs. Run, resume, revise and reconcile through WorkflowEngine. Use owner-scoped compare-and-swap to acquire an action reservation before dispatch and refuse to repeat ambiguous effects. WorkflowPlanner requests typed JSON from a configured AgentRuntime and validates it against the caller-visible registry before execution. Preserve the existing callable workflow and checkpoint APIs.
 
 ## Test Matrix
 

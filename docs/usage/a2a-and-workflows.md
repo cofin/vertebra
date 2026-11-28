@@ -75,6 +75,43 @@ workflow = Workflow(
 engine = WorkflowEngine()
 ```
 
+### Model-authored workflows
+
+Give `WorkflowPlanner` a dedicated agent without executable tools and an application-owned action catalog. The planner proposes a typed `WorkflowPlan`. `WorkflowEngine` validates the plan again before executing its registered actions, including dependencies and output bindings.
+
+```python
+from vertebra.agent import (
+    Agent,
+    AgentRuntime,
+    GoogleGenAIProvider,
+    SQLiteWorkflowCheckpointStore,
+    Tool,
+    WorkflowAction,
+    WorkflowEngine,
+    WorkflowPlanner,
+)
+
+
+def describe_order(order_id: str) -> dict[str, str]:
+    """Return a sample order's status."""
+    return {"order_id": order_id, "status": "shipped"}
+
+
+actions = {"describe_order": WorkflowAction(tool=Tool(describe_order), version="1", side_effecting=False)}
+planner = WorkflowPlanner(
+    AgentRuntime(agent=Agent(name="planner"), model_provider=GoogleGenAIProvider(thinking=True)),
+    actions,
+)
+store = SQLiteWorkflowCheckpointStore("workflows.db")
+engine = WorkflowEngine()
+plan = await planner.create_plan("Describe order A-23", name="order-status", context=context)
+checkpoint = await engine.run_plan(plan, actions=actions, store=store, context=context)
+```
+
+Pass the authenticated caller's `AgentContext` to plan execution and resume. Register MCP tools, skill actions, and A2A calls as application-owned `WorkflowAction` entries, with a visibility predicate when their availability varies by caller. A revision preserves started and completed steps. Use `plan_live_room` to resolve a LiveState room for each owner and run.
+
+Supply a `ConfirmationGate` for side-effecting actions. Use the gate that issued the token to approve it as the run owner and call `resume_plan`. If dispatch leaves the outcome uncertain, check the destination system using the action's `context.metadata["idempotency_key"]` before calling `reconcile_plan`. For a reservation left by a crashed worker, wait for its lease to expire and confirm the worker stopped. SQLite checkpoints survive process restarts. `MemoryWorkflowCheckpointStore` serves process-local workflows.
+
 ## Agent Runtime, Confirmation Gates & Sessions
 
 Combine `AgentRuntime`, guard chains, turn budgets, and human-in-the-loop confirmation gates with memory, cache, SQL, or object-store session backends.

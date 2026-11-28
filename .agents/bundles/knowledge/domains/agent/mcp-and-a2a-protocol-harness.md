@@ -16,6 +16,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-28T22:19:24.251594+00:00"
+    commit: 7ab011a7
+  - by: agent:flow-executor
     at: "2026-11-28T21:29:22.237284+00:00"
     commit: 1c16948b
   - by: agent:flow-executor
@@ -37,6 +40,9 @@ verified:
     at: "2026-11-12T23:30:00Z"
     commit: 18baadcd
 sources:
+  - id: workflow-checkpoint-store
+    resource: src/py/vertebra/agent/workflow_store.py
+    title: Owner-scoped workflow checkpoints with SQLite compare-and-swap
   - id: agent-runtime
     resource: src/py/vertebra/agent/runtime.py
     title: Shared agent turn runner, model replay, and approval gates
@@ -159,6 +165,8 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 
 The shared agent turn runner preserves ordered tool calls and results, resolves specialist providers at handoff, and coordinates approval resumption. The chat controller persists terminal transcripts before streaming outcomes, scopes background replay to the caller, and keeps provider replay and pending approvals out of public session history. Background turns run in the serving process. [^agent-runtime] [^agent-chat-controller]
 
+WorkflowPlanner validates model-authored steps against caller-visible actions. WorkflowEngine reserves and checkpoints each authored dispatch, preserves protected nodes across revisions, and requires reconciliation for uncertain side effects. SQLiteWorkflowCheckpointStore applies atomic owner-scoped compare-and-swap across executors. [^src-agent-workflow-py] [^src-agent-planning-py] [^workflow-checkpoint-store]
+
 ## 4. Knowledge Bundles & Publishing
 
 The repository keeps engineering knowledge in OKF Markdown bundles. Validate standalone bundles with [upstream OKF tooling](https://github.com/open-knowledge-format/open-knowledge-format). Publish or export Google Cloud context sets with [Data Agent Kit](https://docs.cloud.google.com/knowledge-catalog/docs/curate-context-sets-data-agent-kit).
@@ -192,3 +200,5 @@ The repository keeps engineering knowledge in OKF Markdown bundles. Validate sta
 
 [^agent-runtime]: `src/py/vertebra/agent/runtime.py` — shared turn runner.
 [^agent-chat-controller]: `src/py/vertebra/agent/controller.py` — chat sessions and queued replay.
+
+[^workflow-checkpoint-store]: `src/py/vertebra/agent/workflow_store.py` — atomic workflow checkpoint persistence.
