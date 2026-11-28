@@ -1101,6 +1101,8 @@ async def test_list_entries_preserves_nested_ids(use_async: bool) -> None:
         "foreign-group",
         "foreign-location",
         "foreign-project",
+        "conflicting-aliases",
+        "conflicting-paged-aliases",
         "duplicate-remote",
         "local-id-collision",
     ],
@@ -1116,6 +1118,7 @@ async def test_sync_bundle_preflights_all_entries_before_writing(use_async: bool
     docs: tuple[OkfDocument, ...] = (_make_okf_doc("knowledge/new.md", "New"), desired)
     pagination: dict[str, object] = {}
     expected_reads = 1
+    next_page: dict[str, object] | None = None
     match = desired_id
     match problem:
         case "missing-source":
@@ -1149,6 +1152,16 @@ async def test_sync_bundle_preflights_all_entries_before_writing(use_async: bool
             remote["name"] = entry_name.replace("locations/us-central1", "locations/us-east1")
         case "foreign-project":
             remote["name"] = entry_name.replace("projects/p/", "projects/other/")
+        case "conflicting-aliases" | "conflicting-paged-aliases":
+            remote["name"] = entry_name.replace("projects/p/", "projects/123/")
+            other = {"name": "projects/456/locations/us-central1/entryGroups/okf-context/entries/other"}
+            match = "conflicting project"
+            if problem == "conflicting-aliases":
+                entries.append(other)
+            else:
+                pagination["nextPageToken"] = "another-page"
+                next_page = {"entries": [other]}
+                expected_reads = 2
         case "duplicate-remote":
             entries.append(remote)
         case "local-id-collision":
@@ -1162,6 +1175,8 @@ async def test_sync_bundle_preflights_all_entries_before_writing(use_async: bool
         if method == "GET" and len(methods) <= expected_reads:
             if problem == "empty-response":
                 return (200, {}, b"")
+            if len(methods) == 2 and next_page is not None:
+                return (200, {}, encode_json_bytes(next_page))
             return (200, {}, encode_json_bytes({"entries": entries, **pagination}))
         pytest.fail(f"Preflight did not reject {problem}: {method}")
 

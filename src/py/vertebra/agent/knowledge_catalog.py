@@ -858,9 +858,8 @@ class _BaseKnowledgeCatalogClient:
             query.append(("pageToken", page_token))
         return self._url(f"{eg_path}/entries", query), eg_path
 
-    @staticmethod
     def _parse_entries_page(
-        data: Mapping[str, Any], entry_group_path: str
+        self, data: Mapping[str, Any], entry_group_path: str
     ) -> tuple[list[CatalogEntryRecord], str | None]:
         raw_entries = data.get("entries", [])
         if not isinstance(raw_entries, list):
@@ -868,7 +867,7 @@ class _BaseKnowledgeCatalogClient:
         next_token = data.get("nextPageToken")
         if next_token is not None and not isinstance(next_token, str):
             raise ImproperConfigurationError("Dataplex returned a malformed entries pagination token")
-        _, expected_project, expected_parent = entry_group_path.split("/", 2)
+        expected_parent = entry_group_path.split("/", 2)[2]
         records: list[CatalogEntryRecord] = []
         for item in raw_entries:
             if not isinstance(item, Mapping):
@@ -877,14 +876,25 @@ class _BaseKnowledgeCatalogClient:
             if not record.entry_id:
                 raise ImproperConfigurationError(f"Dataplex returned a malformed entry name {record.name!r}")
             parent_path = record.name.removesuffix(f"/entries/{record.entry_id}")
-            _, project, parent = parent_path.split("/", 2)
-            comparable_projects = project.isdecimal() == expected_project.isdecimal()
-            if parent != expected_parent or (comparable_projects and project != expected_project):
+            if parent_path.split("/", 2)[2] != expected_parent:
                 raise ImproperConfigurationError(
                     f"Dataplex returned entry {record.name!r} outside the requested group {entry_group_path!r}"
                 )
             records.append(record)
+        self._validate_entry_project_aliases(records)
         return records, next_token or None
+
+    def _validate_entry_project_aliases(self, records: Sequence[CatalogEntryRecord]) -> None:
+        """Check that a listing uses at most one project ID and one project number."""
+        requested_project = self._config.project_id
+        alias: str | None = None
+        for record in records:
+            project = record.name.split("/", 2)[1]
+            if project == requested_project:
+                continue
+            if project.isdecimal() == requested_project.isdecimal() or (alias is not None and alias != project):
+                raise ImproperConfigurationError(f"Dataplex returned conflicting project IDs for entry {record.name!r}")
+            alias = project
 
     @staticmethod
     def _required_context_labels(entry_group_id: str | None, labels: Mapping[str, str] | None) -> dict[str, str]:
@@ -1164,6 +1174,7 @@ class SyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
                 raise ImproperConfigurationError("Dataplex returned a repeated pagination token")
             seen_tokens.add(next_token)
             cursor = next_token
+        self._validate_entry_project_aliases(all_records)
         return all_records
 
     def create_entry(
@@ -1622,6 +1633,7 @@ class AsyncKnowledgeCatalogClient(_BaseKnowledgeCatalogClient):
                 raise ImproperConfigurationError("Dataplex returned a repeated pagination token")
             seen_tokens.add(next_token)
             cursor = next_token
+        self._validate_entry_project_aliases(all_records)
         return all_records
 
     async def create_entry(

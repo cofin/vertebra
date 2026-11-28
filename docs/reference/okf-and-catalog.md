@@ -11,7 +11,7 @@ Use the [Dataplex API or Google Cloud client library](https://docs.cloud.google.
 ## Prepare a staging bundle
 
 1. Start with the original Markdown directory. Copy it into a staging workspace so the publisher can edit the copy.
-2. For a Vertebra ZIP archive, load it with `OkfBundle.from_zip()` and call `export_directory()` into a fresh staging directory. This retains the archive's relative paths. Keep the original archive if downstream jobs rely on Vertebra's deterministic ZIP bytes.
+2. For a Vertebra ZIP archive, load it with `OkfBundle.from_zip()` and call `export_directory()` into a fresh staging directory. This retains the archive's relative paths. If jobs depend on deterministic ZIP bytes, keep the pinned Vertebra exporter until you verify deterministic output from its replacement.
 3. If the original files are unavailable, recover the Markdown from the legacy entry group as described below.
 
 Validate the staged bundle against its declared OKF version before publishing. Use the upstream validator for that version and resolve any discrepancies between the Vertebra profile and the portable format. Preserve the original export so you can compare document paths, Markdown content, and document counts after conversion.
