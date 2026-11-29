@@ -207,7 +207,7 @@ vtb js build [OPTIONS]
 
 #### `vtb js generate-types`
 
-Generate TypeScript types from Python route handlers.
+Generate TypeScript types and validation schemas from Python route handlers.
 
 ```bash
 vtb js generate-types [OPTIONS]
@@ -216,6 +216,7 @@ vtb js generate-types [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--output`, `-o` | `path` | - | Output directory. |
+| `--target`, `-t` | `choice(zod | valibot | openapi | protobuf)` | - | Schema targets to emit (repeatable; overrides [tool.vertebra] codegen_targets). |
 
 #### `vtb js exec`
 

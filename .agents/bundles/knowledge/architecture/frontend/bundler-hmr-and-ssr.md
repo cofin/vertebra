@@ -14,6 +14,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-29T22:00:00Z"
+    commit: d45b88de
+  - by: agent:flow-executor
     at: "2026-11-29T03:36:55Z"
     commit: dd43135e
   - by: agent:codex
@@ -132,15 +135,15 @@ The Python class (`PySourceWatcher`, exported as `SourceWatcher`) takes `(watch_
 
 ## Build orchestration (`build/_orchestrator.py`, `build/_import_map.py`)
 
-[`BuildOrchestrator(project_dir, config=None, *, app_path=None, hmr_base_url=None)`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] loads [`BuildConfig`](../../../../../src/py/vertebra/build/_config.py)[^src-build-config-py] from `[tool.vertebra]` (or `[tool.vtb]`) in `pyproject.toml`: `entry`, `outdir="dist"`, `bundler="native"`, `dev-port`, `codegen=False`, `codegen-output=".vertebra/generated"`, `app`, and `js.{dependencies,dev-dependencies}`.
+[`BuildOrchestrator(project_dir, config=None, *, app_path=None, hmr_base_url=None)`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] loads [`BuildConfig`](../../../../../src/py/vertebra/build/_config.py)[^src-build-config-py] from `[tool.vertebra]` (or `[tool.vtb]`) in `pyproject.toml`: `entry`, `outdir="dist"`, `bundler="native"`, `dev-port`, `codegen=False`, `codegen-output=".vertebra/generated"`, `codegen-targets=("zod",)` (accepting `zod`, `valibot`, `openapi`, `protobuf`, or `[]`), `app`, `precompress=True`, and `js.{dependencies,dev-dependencies}`.
 
 | Method | Callers | Stages |
 | --- | --- | --- |
 | `build()` | `vtb js build`, `vtb build --target frontend\|all` | Returns `False` without `entry`; otherwise codegen (if `codegen`), import map + wheel SDK sync, bundler. |
 | `dev()` | `vtb dev` (background thread) | Picks a dev port (`dev-port` or first free in 5173–5199), then runs the same stages in watch mode (`bundler.poll_events(200)`). |
-| `codegen_only(output_dir=None)` | `vtb js generate-types` | Codegen only. |
+| `codegen_only(output_dir=None, targets=None)` | `vtb js generate-types` | Codegen only, optionally overriding configured `codegen_targets` with `targets`. |
 
-1. **Codegen**: `import_app(app)`, `RouteCollector().collect(app)`, then write `types.d.ts`, `schemas.zod.ts`, `manifest.json`, `routes.ts`, and `litestar-vite.json` / `asyncapi.json` when an app plugin or state value exposes `export_vite_metadata` / `export_asyncapi_schema`. Skipped with a warning when `app` is unset. See [Codegen & Inertia](codegen-and-inertia.md).
+1. **Codegen**: `import_app(app)`, `RouteCollector().collect(app)`, then delegate artifact emission to `CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out)).emit_all(routes, output_dir=out)` (writing `types.d.ts`, `routes.ts`, `manifest.json`, and each enabled schema target among `schemas.zod.ts`, `schemas.valibot.ts`, `openapi.json`, and `service.proto`) plus `litestar-vite.json` / `asyncapi.json` when an app plugin or state value exposes `export_vite_metadata` / `export_asyncapi_schema`. Skipped with a warning when `app` is unset. See [Codegen & Inertia](codegen-and-inertia.md).
 2. **Import map & wheel SDK sync**: [`load_client_subpaths()`](../../../../../src/py/vertebra/build/_import_map.py)[^src-build-import-map-py] derives `@vertebra/client` and all subpath entries (`./vite`, `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./store`, `./hmr`, `./wasm`, `./arrow`, `./live`, `./apex`, `./telemetry`, `./router`, `./webmcp`, `./agent`) dynamically from repo `src/ts/vertebra-client/package.json` or wheel-bundled `server/_js/bundle/package.json`. `ImportMapGenerator.write(js_config, vertebra_dir, include_client=True)` writes `.vertebra/import_map.json` mapping `@vertebra/client` to `/__vertebra/client/index.js` and `@vertebra/client/` to `/__vertebra/client/` alongside `npm:<name>@<version>` dependencies, and `ImportMapGenerator.sync_wheel_client(vertebra_dir)` copies `server/_js/bundle/` (or source fallback) into `.vertebra/client/`.
 3. **Bundler**: `BuildOrchestrator._run_native` resolves the extension via `ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")` (`ImportError` triggers `_run_vite`). Production passes `BundleConfig(entry, outdir, minify=True, sourcemap=True)`; dev uses `BundleDevConfig(entry, watch_dirs=[<project>/src], hmr_port=<port>)` and `start_dev`. Isolated frontend dev (`frontend_prefix` set) copies the SDK client once per session into `.vertebra/dev-sdk/client` and runs `export_static_spa(..., development=True, sdk_client=...)` on each change, which bundles without minification, skips precompression, and reuses that copy. When `bundler != "native"` or `_bundler` is unavailable, it falls back to Vite: [`DevServerProcess`](../../../../../src/py/vertebra/build/_vite.py)[^src-build-vite-py] (`vite --port` or `npx vite --port`, sets `VERTEBRA_VITE_PROXY`) in dev, `run_vite_build` (`vite build`) in production.
 

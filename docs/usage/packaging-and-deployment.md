@@ -30,17 +30,39 @@ dist_dir = standalone.build(Path("dist/standalone"))
 onefile = OnefileBuilder(dist_dir=dist_dir, target=target)
 ```
 
-## TypeScript, Zod, OpenAPI & Protobuf Codegen
+## TypeScript, Zod, Valibot, OpenAPI & Protobuf Codegen
 
-Generate TypeScript route types and Zod validation schemas from your Python routes and `msgspec.Struct` models:
+Generate TypeScript route types and validation schemas from your Python routes and `msgspec.Struct` models:
 
 ```bash
 vtb js generate-types
 ```
 
-The command writes `types.d.ts`, `schemas.zod.ts`, `routes.ts`, and `manifest.json` to `.vertebra/generated` (or `--output`). The Zod schemas use the Zod 4 API (`z.int()`, `z.uuid()`, `z.iso.datetime()`, two-argument `z.record()`), so install `zod` 4 or later. UUIDs, dates, datetimes, and enums validate the strings msgspec encodes, and handler parameters with defaults are optional.
+By default the command writes `types.d.ts`, `routes.ts`, `manifest.json`, and `schemas.zod.ts` to `.vertebra/generated` (or `--output`). Select schema targets in `[tool.vertebra]` with `codegen_targets` (or `codegen-targets`), or override them per run with repeatable `--target` (`-t`) flags:
 
-`CodegenPlugin.emit_all` in `vertebra.build.codegen` also writes OpenAPI 3.1, `.proto`, and RPC client output from Python.
+```toml
+[tool.vertebra]
+app = "myapp:app"
+codegen = true
+codegen_output = "frontend/src/generated"
+codegen_targets = ["zod", "valibot", "openapi", "protobuf"]
+```
+
+```bash
+vtb js generate-types --target valibot
+vtb js generate-types -t zod -t valibot -t openapi -t protobuf
+```
+
+| Target | Output File | Notes |
+| --- | --- | --- |
+| `zod` (default) | `schemas.zod.ts` | Zod 4 API (`z.int()`, `z.uuid()`, `z.iso.datetime()`, two-argument `z.record()`, `z.enum()`). Requires `zod` 4 or later. |
+| `valibot` | `schemas.valibot.ts` | Valibot v1 tree-shakeable API (`v.integer()`, `v.uuid()`, `v.isoDate()`, aware and naive ISO datetime/time/duration validators, `v.picklist()`, `v.record()`). Requires `valibot` 1 or later. |
+| `openapi` | `openapi.json` | OpenAPI 3.1.0 document with `integer` and scalar string formats. |
+| `protobuf` | `service.proto` | Protobuf v3 message and RPC service definitions. |
+
+Set `codegen_targets = []` to emit only `types.d.ts`, `routes.ts`, and `manifest.json` without schema validators. UUIDs, dates, datetimes, times, durations, and enums validate the strings msgspec encodes, and handler parameters with defaults are emitted as optional.
+
+`BuildOrchestrator` and `CodegenPlugin.emit_all` share the same emission path. From Python, call `CodegenConfig.load(project_dir)` to read `[tool.vertebra]` settings or construct `CodegenConfig` directly (which also supports `procedures.client.ts` via `enable_procedures=True`).
 
 ## Release Wheels & Shared Python
 
