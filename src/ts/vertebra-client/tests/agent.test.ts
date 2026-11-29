@@ -41,7 +41,7 @@ describe("@vertebra/client/agent SDK", () => {
       capturedRequest = req;
       capturedBody = (await req.clone().json()) as Record<string, unknown>;
       return new Response(
-        'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"SSE tool output"}]}}\n\n',
+        `event: message\ndata: {"jsonrpc":"2.0","id":${JSON.stringify(capturedBody.id)},"result":{"resultType":"complete","content":[{"type":"text","text":"SSE tool output"}]}}\n\n`,
         {
           status: 200,
           headers: {
@@ -55,7 +55,6 @@ describe("@vertebra/client/agent SDK", () => {
     const client = new McpClient({
       baseUrl: "https://agent.example.com",
       transport: mockTransport,
-      sessionId: "initial_sess",
     });
 
     const result = await client.callTool<{ content: Array<{ text: string }> }>("lookup_order", { orderId: 45001 });
@@ -68,7 +67,7 @@ describe("@vertebra/client/agent SDK", () => {
     expect(req.headers.get("MCP-Protocol-Version")).toBe(MCP_PROTOCOL_VERSION);
     expect(req.headers.get("Mcp-Method")).toBe("tools/call");
     expect(req.headers.get("Mcp-Name")).toBe("lookup_order");
-    expect(req.headers.get("Mcp-Session-Id")).toBe("initial_sess");
+    expect(req.headers.get("Mcp-Session-Id")).toBeNull();
     expect(req.headers.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/i);
 
     const params = (capturedBody?.params ?? {}) as Record<string, unknown>;
@@ -76,7 +75,190 @@ describe("@vertebra/client/agent SDK", () => {
     expect(meta["io.modelcontextprotocol/protocolVersion"]).toBe(MCP_PROTOCOL_VERSION);
     expect(meta["io.modelcontextprotocol/clientCapabilities"]).toEqual({});
 
-    expect(client.getSessionId()).toBe("sess_server_999");
+    expect(client.getSessionId()).toBeUndefined();
+  });
+
+  it("McpClient drives MRTR with request-local opaque state and mirrored parameters", async () => {
+    const ids = new Set<unknown>();
+    const client = new McpClient({
+      baseUrl: "https://mcp.example",
+      inputHandlers: { "roots/list": async () => ({ roots: [{ uri: "file:///root" }] }) },
+      transport: async (req) => {
+        const body = await req.json();
+        expect(ids.has(body.id)).toBe(false);
+        ids.add(body.id);
+        expect(req.headers.get("mcp-param-query")).toBe("=?base64?IHBhZGRlZCA=?=");
+        expect(body.params._meta["io.modelcontextprotocol/clientCapabilities"]).toEqual({ roots: {} });
+        const envelope = { jsonrpc: "2.0", id: body.id };
+        if (ids.size === 1) {
+          return Response.json({
+            ...envelope,
+            result: {
+              resultType: "input_required",
+              requestState: "opaque/=",
+              inputRequests: { root: { method: "roots/list" } },
+            },
+          });
+        }
+        expect(body.params.requestState).toBe("opaque/=");
+        expect(body.params.inputResponses).toEqual({ root: { roots: [{ uri: "file:///root" }] } });
+        return Response.json({ ...envelope, result: { resultType: "complete", content: [] } });
+      },
+    });
+    expect(
+      await client.callTool(
+        "lookup",
+        { query: " padded " },
+        {
+          inputSchema: { properties: { query: { type: "string", "x-mcp-header": "Query" } } },
+        },
+      ),
+    ).toEqual({ resultType: "complete", content: [] });
+    expect(ids.size).toBe(2);
+  });
+
+  it.each(["legacy", "auto"] as const)(
+    "McpClient initializes and terminates a legacy session in %s mode",
+    async (mode) => {
+      const methods: string[] = [];
+      const client = new McpClient({
+        baseUrl: "https://mcp.example",
+        mode,
+        transport: async (req) => {
+          if (req.method === "DELETE") {
+            methods.push("DELETE");
+            expect(req.headers.get("mcp-session-id")).toBe("session");
+            return new Response(null, { status: 204 });
+          }
+          const body = await req.json();
+          methods.push(body.method);
+          if (body.method === "server/discover") {
+            expect(mode).toBe("auto");
+            return new Response("Missing session", { status: 400 });
+          }
+          if (body.method === "initialize") {
+            expect(body.params.protocolVersion).toBe("2025-11-25");
+            expect(body.params._meta).toBeUndefined();
+            return Response.json(
+              { jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18" } },
+              { headers: { "Mcp-Session-Id": "session" } },
+            );
+          }
+          expect(req.headers.get("mcp-session-id")).toBe("session");
+          expect(req.headers.get("mcp-protocol-version")).toBe("2025-06-18");
+          if (body.method === "notifications/initialized") {
+            expect(body.id).toBeUndefined();
+            return new Response(null, { status: 202 });
+          }
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
+        },
+      });
+      expect(await client.listTools()).toEqual({ tools: [] });
+      await client.close();
+      expect(methods).toEqual([
+        ...(mode === "auto" ? ["server/discover"] : []),
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "DELETE",
+      ]);
+    },
+  );
+
+  it("McpClient preserves modern 400 errors during automatic discovery", async () => {
+    const methods: string[] = [];
+    const client = new McpClient({
+      baseUrl: "https://mcp.example",
+      mode: "auto",
+      transport: async (req) => {
+        const body = await req.json();
+        methods.push(body.method);
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            error: { code: -32020, message: "Header mismatch", data: { header: "Mcp-Method" } },
+          },
+          { status: 400 },
+        );
+      },
+    });
+    await expect(client.callTool("example")).rejects.toMatchObject({
+      code: -32020,
+      status: 400,
+      data: { header: "Mcp-Method" },
+    });
+    expect(methods).toEqual(["server/discover"]);
+  });
+
+  it("McpClient polls flat Tasks results and sends input once across eventual acknowledgements", async () => {
+    const methods: string[] = [];
+    const statuses: string[] = [];
+    const client = new McpClient({
+      baseUrl: "https://mcp.example",
+      clientCapabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
+      inputHandlers: { "roots/list": () => ({ roots: [{ uri: "file:///root" }] }) },
+      transport: async (req) => {
+        const body = await req.json();
+        methods.push(body.method);
+        const result: Record<string, unknown> = { resultType: "complete" };
+        if (body.method === "tools/call")
+          Object.assign(result, { resultType: "task", taskId: "task", status: "working" });
+        else expect(req.headers.get("mcp-name")).toBe("task");
+        if (body.method === "tasks/get") {
+          Object.assign(result, { taskId: "task", pollIntervalMs: 0 });
+          if (methods.filter((method) => method === "tasks/get").length === 3) result.status = "completed";
+          else Object.assign(result, { status: "input_required", inputRequests: { roots: { method: "roots/list" } } });
+        }
+        if (body.method === "tasks/update")
+          expect(body.params.inputResponses).toEqual({
+            roots: { roots: [{ uri: "file:///root" }] },
+          });
+        return Response.json({ jsonrpc: "2.0", id: body.id, result });
+      },
+    });
+    const task = await client.callTool<{ taskId: string }>("start");
+    expect(
+      await client.pollTask(task.taskId, {
+        onTask: (value) => {
+          statuses.push(value.status);
+        },
+      }),
+    ).toMatchObject({
+      status: "completed",
+    });
+    expect(await client.cancelTask(task.taskId)).toEqual({ resultType: "complete" });
+    expect(methods).toEqual(["tools/call", "tasks/get", "tasks/update", "tasks/get", "tasks/get", "tasks/cancel"]);
+    expect(statuses).toEqual(["input_required", "input_required", "completed"]);
+  });
+
+  it("McpClient aborts the active SSE response without starting another request", async () => {
+    const caller = new AbortController();
+    let closed = false;
+    let sent = 0;
+    const client = new McpClient({
+      baseUrl: "https://mcp.example",
+      onNotification: () => caller.abort(new Error("caller stopped")),
+      transport: async () => {
+        sent++;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode('data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'),
+              );
+            },
+            cancel() {
+              closed = true;
+            },
+          }),
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
+      },
+    });
+    await expect(client.callTool("pending", {}, { signal: caller.signal })).rejects.toThrow("caller stopped");
+    expect(closed).toBe(true);
+    expect(sent).toBe(1);
   });
 
   it("A2aClient caches AgentCard with ETag and handles 304 Not Modified", async () => {
@@ -410,7 +592,7 @@ describe("@vertebra/client/agent SDK", () => {
             name: "create_ticket",
             title: "Create Ticket",
             description: "Create a support ticket",
-            inputSchema: { type: "object", properties: { title: { type: "string" } } },
+            inputSchema: { type: "object", properties: { title: { type: "string", "x-mcp-header": "Title" } } },
             outputSchema: { type: "object", properties: { id: { type: "number" } } },
             annotations: { consequentialHint: true },
           },
@@ -436,6 +618,7 @@ describe("@vertebra/client/agent SDK", () => {
       const handle2 = await registerWebMCPTools(manifest, {
         fetchImpl: fakeFetch,
         signal: abortCtrl.signal,
+        headers: { "Mcp-Method": "spoof", "Mcp-Param-Title": "spoof" },
       });
       expect(firstEntry?.signal?.aborted).toBe(true);
       expect(registered.size).toBe(1);
@@ -447,6 +630,7 @@ describe("@vertebra/client/agent SDK", () => {
       expect(capturedHeaders?.get("MCP-Protocol-Version")).toBe(MCP_PROTOCOL_VERSION);
       expect(capturedHeaders?.get("Mcp-Method")).toBe("tools/call");
       expect(capturedHeaders?.get("Mcp-Name")).toBe("create_ticket");
+      expect(capturedHeaders?.get("Mcp-Param-Title")).toBe("Broken login");
       expect(capturedSignal).toBe(execAbort.signal);
       expect((capturedBody?.params as { name?: string } | undefined)?.name).toBe("create_ticket");
 
@@ -476,17 +660,19 @@ describe("@vertebra/client/agent SDK", () => {
       ],
     };
 
-    const sseFetch: typeof fetch = async () =>
-      new Response(
+    const sseFetch: typeof fetch = async (_url, init) => {
+      const { id } = JSON.parse(String(init?.body));
+      return new Response(
         [
           'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":50}}\n\n',
-          'event: message\ndata: {"jsonrpc":"2.0","id":"1","result":{"ok":true}}\n\n',
+          `event: message\ndata: {"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":{"ok":true}}\n\n`,
         ].join(""),
         {
           status: 200,
           headers: { "content-type": "text/event-stream" },
         },
       );
+    };
 
     const handle = await registerWebMCPTools(manifest, {
       fetchImpl: sseFetch,
@@ -512,9 +698,10 @@ describe("@vertebra/client/agent SDK", () => {
     };
 
     let fetchCalls = 0;
-    const mockFetch: typeof fetch = async () => {
+    const mockFetch: typeof fetch = async (_url, init) => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ jsonrpc: "2.0", id: "1", result: { deleted: true } }), {
+      const { id } = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: true } }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });

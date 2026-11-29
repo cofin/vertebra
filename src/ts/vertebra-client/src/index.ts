@@ -5,8 +5,13 @@ export {
   type AgentStreamClientOptions,
   encodeMcpHeaderValue,
   MCP_PROTOCOL_VERSION,
+  type McpCallOptions,
   McpClient,
+  McpClientError,
   type McpClientOptions,
+  type McpInputHandler,
+  McpInputPending,
+  type McpTask,
   type WorkflowLiveStatePayload,
   WorkflowLiveSubscriber,
 } from "./agent/index";

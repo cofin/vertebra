@@ -20,9 +20,18 @@ import anyio
 import anyio.to_thread
 import msgspec
 
+from vertebra import __version__
 from vertebra._vertebra import AsyncGcpIdTokenCache
 from vertebra.agent.mcp.client import mcp_request_headers
-from vertebra.agent.mcp.models import LEGACY_PROTOCOL_VERSIONS, MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.models import LEGACY_PROTOCOL_VERSIONS, MCP_FALLBACK_SESSION_VERSION, MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.protocol import (
+    PROTOCOL_VERSION_META,
+    MCPParameterHeaders,
+    compile_mcp_parameter_headers,
+    mcp_parameter_headers,
+    modern_request_meta,
+)
+from vertebra.agent.providers._http import iter_provider_lines
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = [
@@ -54,7 +63,7 @@ class IdTokenCachePort(Protocol):
 
 
 _MAX_SSE_RECONNECTS = 5
-_PRE_NEGOTIATION_HEADERLESS_METHODS = frozenset({"ping", "notifications/initialized"})
+_PRE_NEGOTIATION_HEADERLESS_METHODS = frozenset({"notifications/initialized"})
 
 
 class BridgeResponse(msgspec.Struct, frozen=True):
@@ -168,7 +177,7 @@ class UrllibBridgeTransport:
         resp_headers = dict(resp.headers)
         content_type = _header_ci(resp_headers, "content-type") or ""
         if (
-            upper_method == "GET"
+            (upper_method == "GET" or _header_ci(headers, "mcp-method") != "initialize")
             and "text/event-stream" in accept_header.lower()
             and "text/event-stream" in content_type
         ):
@@ -316,7 +325,12 @@ def _extract_protocol_version(resp: BridgeResponse) -> str | None:
         return header_ver
     if resp.body:
         try:
-            decoded = decode_json(resp.body)
+            events = (
+                _parse_sse_events(resp.body)
+                if "text/event-stream" in (_header_ci(resp.headers, "content-type") or "")
+                else []
+            )
+            decoded = decode_json(events[-1] if events else resp.body)
         except Exception:
             decoded = None
         if isinstance(decoded, Mapping):
@@ -343,51 +357,62 @@ async def _consume_sse_stream(
     *,
     last_event_id: str | None,
     emit_payload: Callable[[bytes], Awaitable[None]],
+    limit: int,
 ) -> tuple[str | None, bool]:
     current_id = last_event_id
     received_any = False
     event_data: list[str] = []
     event_id_pending: str | None = None
+    data_size = 0
 
     async def _flush_event() -> None:
-        nonlocal current_id, event_id_pending, received_any
+        nonlocal current_id, event_id_pending, received_any, data_size
         if event_id_pending is not None:
             current_id = event_id_pending
             event_id_pending = None
         if event_data:
             payload = "\n".join(event_data).encode("utf-8")
             event_data.clear()
+            data_size = 0
             if payload.strip():
                 received_any = True
                 await emit_payload(payload)
 
-    async def _process_text_chunk(text: str) -> None:
-        nonlocal event_id_pending
-        for raw_line in text.splitlines():
-            line = raw_line.rstrip("\r")
+    try:
+        async for line in iter_provider_lines(_BridgeStreamReader(resp)):
             if not line:
                 await _flush_event()
-                continue
-            if line.startswith(":"):
-                continue
-            if line.startswith("id:"):
-                event_id_pending = line[3:].lstrip()
+            elif line.startswith("id:"):
+                event_id_pending = line[3:].removeprefix(" ")
             elif line.startswith("data:"):
-                event_data.append(line[5:].lstrip())
-
-    if resp.stream is not None:
-        if isinstance(resp.stream, AsyncIterable):
-            async for chunk in resp.stream:
-                await _process_text_chunk(bytes(chunk).decode("utf-8", errors="replace"))
-        else:
-            for chunk in resp.stream:
-                await _process_text_chunk(bytes(chunk).decode("utf-8", errors="replace"))
-        await _flush_event()
-    elif resp.body:
-        await _process_text_chunk(resp.body.decode("utf-8", errors="replace"))
-        await _flush_event()
+                value = line[5:].removeprefix(" ")
+                data_size += len(value.encode("utf-8")) + 1
+                if data_size > limit:
+                    raise ValueError("MCP SSE event exceeds the bridge size limit")
+                event_data.append(value)
+    finally:
+        closer = getattr(resp.stream, "aclose", None)
+        if closer is not None:
+            with anyio.CancelScope(shield=True):
+                await closer()
 
     return current_id, received_any
+
+
+class _BridgeStreamReader:
+    def __init__(self, response: BridgeResponse) -> None:
+        self.response = response
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        stream = self.response.stream
+        if isinstance(stream, AsyncIterable):
+            async for chunk in stream:
+                yield bytes(chunk)
+        elif stream is not None:
+            for chunk in stream:
+                yield bytes(chunk)
+        elif self.response.body:
+            yield self.response.body
 
 
 async def _run_bridge_async(
@@ -413,6 +438,8 @@ async def _run_bridge_async(
     negotiated_version: str | None = None
     relay_started = False
     relay_scope: anyio.CancelScope | None = None
+    active_posts: dict[str | int, anyio.CancelScope] = {}
+    tool_headers: dict[str, MCPParameterHeaders] = {}
 
     async def _emit_line(payload: bytes) -> None:
         text = payload.decode("utf-8", errors="replace").strip()
@@ -426,6 +453,8 @@ async def _run_bridge_async(
                 out_target.flush()
 
     async def _send_http(method: str, headers: Mapping[str, str], body: bytes) -> BridgeResponse:
+        if isinstance(resolved_transport, UrllibBridgeTransport):
+            return await anyio.to_thread.run_sync(resolved_transport.request, method, url, headers, body, timeout_s)
         if isinstance(resolved_transport, BridgeTransport):
             return cast(
                 BridgeResponse,
@@ -503,6 +532,7 @@ async def _run_bridge_async(
                         resp,
                         last_event_id=last_event_id,
                         emit_payload=_emit_line,
+                        limit=max_message_bytes,
                     )
                 except Exception:
                     received_any = False
@@ -522,6 +552,55 @@ async def _run_bridge_async(
 
     async with anyio.create_task_group() as session_tg:
 
+        async def _emit_rpc_response(data: bytes, rpc_method: str | None, req_id: Any) -> None:
+            if not data:
+                return
+            if len(data) > max_message_bytes:
+                await _emit_line(
+                    _build_jsonrpc_error_frame(req_id, -32600, "MCP bridge response exceeded its size limit")
+                )
+                return
+            try:
+                frame = decode_json(data)
+            except ValueError:
+                await _emit_line(_build_jsonrpc_error_frame(req_id, -32600, "Invalid MCP response"))
+                return
+            if isinstance(frame, dict) and negotiated_version is None and "method" in frame and "id" in frame:
+                await _emit_line(_build_jsonrpc_error_frame(req_id, -32600, "Unexpected modern MCP server request"))
+                return
+            if rpc_method == "tools/list" and isinstance(frame, dict) and frame.get("id") == req_id:
+                result = frame.get("result")
+                if isinstance(result, dict) and isinstance(tools := result.get("tools"), list):
+                    valid = []
+                    for tool in tools:
+                        if not isinstance(tool, dict) or not isinstance(name := tool.get("name"), str):
+                            continue
+                        try:
+                            tool_headers[name] = compile_mcp_parameter_headers(tool.get("inputSchema") or {})
+                        except (ValueError, AttributeError):
+                            tool_headers.pop(name, None)
+                            continue
+                        valid.append(tool)
+                    result["tools"] = valid
+            await _emit_line(encode_json_bytes(frame))
+
+        async def _relay_post(
+            response: BridgeResponse,
+            rpc_method: str | None,
+            req_id: str | int,
+            scope: anyio.CancelScope,
+        ) -> None:
+            async def emit(data: bytes) -> None:
+                await _emit_rpc_response(data, rpc_method, req_id)
+
+            try:
+                with scope:
+                    await _consume_sse_stream(response, last_event_id=None, emit_payload=emit, limit=max_message_bytes)
+            except ValueError:
+                await _emit_line(_build_jsonrpc_error_frame(req_id, -32600, "Invalid MCP SSE response"))
+            finally:
+                active_posts.pop(req_id, None)
+
         async def _handle_input_line(raw_text: str) -> None:
             nonlocal active_session_id, negotiated_version, relay_started
             stripped = raw_text.strip()
@@ -540,30 +619,48 @@ async def _run_bridge_async(
                 return
 
             method_name, req_id = _decode_frame_metadata(payload)
+            extra_headers: dict[str, str] = {}
             if method_name == "initialize":
                 req_protocol_version: str | None = None
             elif method_name in _PRE_NEGOTIATION_HEADERLESS_METHODS and negotiated_version is None:
                 req_protocol_version = None
             else:
                 req_protocol_version = negotiated_version or MCP_PROTOCOL_VERSION
+            if method_name and req_protocol_version == MCP_PROTOCOL_VERSION:
+                request = decode_json(payload)
+                params = request.setdefault("params", {})
+                if isinstance(params, dict):
+                    if method_name == "notifications/cancelled":
+                        request_id = params.get("requestId")
+                        if isinstance(request_id, (str, int)) and request_id in active_posts:
+                            active_posts[request_id].cancel()
+                        return
+                    meta = params.setdefault("_meta", {})
+                    if isinstance(meta, dict):
+                        defaults = modern_request_meta(client_info={"name": "vertebra-bridge", "version": __version__})
+                        params["_meta"] = {**defaults, **meta}
+                        version = params["_meta"].get(PROTOCOL_VERSION_META)
+                        if isinstance(version, str):
+                            req_protocol_version = version
+                    if method_name == "tools/call" and isinstance(name := params.get("name"), str):
+                        extra_headers = mcp_parameter_headers(tool_headers.get(name, ()), params.get("arguments") or {})
+                    payload = encode_json_bytes(request)
 
             resp = await _send_with_auth_retry(
                 method="POST",
                 payload=payload,
                 protocol_version=req_protocol_version,
+                extra_headers=extra_headers,
             )
             if resp.status == 401:
                 await _emit_line(_build_jsonrpc_error_frame(req_id, -32001, "Bridge authentication failed (HTTP 401)"))
                 return
 
-            resp_session = _header_ci(resp.headers, "mcp-session-id")
-            if resp_session:
-                active_session_id = resp_session
-
             if method_name == "initialize" and resp.status < 400:
                 detected_ver = _extract_protocol_version(resp)
-                if detected_ver:
+                if detected_ver in LEGACY_PROTOCOL_VERSIONS:
                     negotiated_version = detected_ver
+                    active_session_id = _header_ci(resp.headers, "mcp-session-id")
                 if (
                     supports_full_http
                     and active_session_id is not None
@@ -585,10 +682,21 @@ async def _run_bridge_async(
 
             c_type = _header_ci(resp.headers, "content-type") or ""
             if "text/event-stream" in c_type:
-                for event_text in _parse_sse_events(resp.body):
-                    await _emit_line(event_text.encode("utf-8"))
+                if resp.stream is not None and isinstance(req_id, (str, int)) and req_id not in active_posts:
+                    scope = anyio.CancelScope()
+                    active_posts[req_id] = scope
+                    session_tg.start_soon(_relay_post, resp, method_name, req_id, scope)
+                else:
+
+                    async def emit(data: bytes) -> None:
+                        await _emit_rpc_response(data, method_name, req_id)
+
+                    try:
+                        await _consume_sse_stream(resp, last_event_id=None, emit_payload=emit, limit=max_message_bytes)
+                    except ValueError:
+                        await _emit_line(_build_jsonrpc_error_frame(req_id, -32600, "Invalid MCP SSE response"))
             else:
-                await _emit_line(resp.body)
+                await _emit_rpc_response(resp.body, method_name, req_id)
 
         if isinstance(in_stream, AsyncIterable):
             async for raw_bytes in in_stream:
@@ -602,12 +710,14 @@ async def _run_bridge_async(
 
         if relay_scope is not None:
             relay_scope.cancel()
+        for scope in active_posts.values():
+            scope.cancel()
 
     if supports_full_http and active_session_id is not None:
         token = await _maybe_await(token_source.get_token())
         delete_headers: dict[str, str] = {
             "Mcp-Session-Id": active_session_id,
-            "MCP-Protocol-Version": negotiated_version or MCP_PROTOCOL_VERSION,
+            "MCP-Protocol-Version": negotiated_version or MCP_FALLBACK_SESSION_VERSION,
         }
         if token:
             delete_headers["Authorization"] = f"Bearer {token}"

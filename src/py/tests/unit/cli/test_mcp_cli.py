@@ -112,11 +112,11 @@ def test_extract_mcp_headers_resources_and_tasks() -> None:
 
 
 def test_extract_mcp_headers_base64_non_ascii() -> None:
-    """Verify non-ASCII parameter names are encoded using RFC 2047 format."""
+    """Verify non-ASCII parameter names use the MCP UTF-8 Base64 sentinel."""
     line = '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"тест_инструмент"}}'.encode()
     headers = extract_mcp_headers_from_jsonrpc(line)
     assert headers["Mcp-Method"] == "tools/call"
-    assert headers["Mcp-Name"].startswith("=?utf-8?B?")
+    assert headers["Mcp-Name"].startswith("=?base64?")
     assert headers["Mcp-Name"].endswith("?=")
 
 
@@ -139,8 +139,8 @@ def test_run_mcp_stdio_bridge_sse_unwrapping() -> None:
     assert stdout_buf.getvalue().strip() == '{"jsonrpc":"2.0","id":1,"result":"hello"}'
 
 
-def test_run_mcp_stdio_bridge_session_id_propagation() -> None:
-    """Verify Mcp-Session-Id from response headers is propagated to subsequent requests."""
+def test_run_mcp_stdio_bridge_ignores_unsolicited_modern_session_id() -> None:
+    """A modern response cannot convert the proxy into a stateful connection."""
     stdin_buf = io.StringIO(
         '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n{"jsonrpc":"2.0","id":2,"method":"prompts/list"}\n'
     )
@@ -160,7 +160,56 @@ def test_run_mcp_stdio_bridge_session_id_propagation() -> None:
     assert exit_code == 0
     assert len(received_headers) == 2
     assert "Mcp-Session-Id" not in received_headers[0]
-    assert received_headers[1]["Mcp-Session-Id"] == "sess-xyz-987"
+    assert "Mcp-Session-Id" not in received_headers[1]
+
+
+def test_mcp_stdio_bridge_multiplexes_modern_post_streams() -> None:
+    """SSE notifications cross stdin before the outstanding POST finishes."""
+    progress = anyio.Event()
+    second_call = anyio.Event()
+    first_done = anyio.Event()
+    frames: list[dict[str, Any]] = []
+
+    async def stdin() -> AsyncIterator[bytes]:
+        yield b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+        with anyio.fail_after(2):
+            await progress.wait()
+        yield b'{"jsonrpc":"2.0","id":2,"method":"prompts/list"}'
+        with anyio.fail_after(2):
+            await first_done.wait()
+
+    async def output(payload: bytes) -> None:
+        frame = decode_json(payload)
+        frames.append(frame)
+        if frame.get("method") == "notifications/progress":
+            progress.set()
+        if frame.get("id") == 1:
+            first_done.set()
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}\r'
+        yield b"\n\r\n"
+        await second_call.wait()
+        yield b'data: {"jsonrpc":"2.0","id":1,\r\ndata: "result":{"tools":[]}}\r\n\r\n'
+
+    class Peer:
+        async def request(
+            self, method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_s: float
+        ) -> BridgeResponse:
+            assert method == "POST"
+            request = decode_json(body)
+            meta = request["params"]["_meta"]
+            assert meta["io.modelcontextprotocol/protocolVersion"] == headers["MCP-Protocol-Version"]
+            assert meta["io.modelcontextprotocol/clientCapabilities"] == {}
+            if request["id"] == 1:
+                return BridgeResponse(
+                    status=200, headers={"Content-Type": "text/event-stream"}, body=b"", stream=stream()
+                )
+            second_call.set()
+            return BridgeResponse(status=200, headers={}, body=b'{"jsonrpc":"2.0","id":2,"result":{"prompts":[]}}')
+
+    assert run_stdio_http_bridge(url="https://mcp.example", stdin=stdin(), stdout=output, transport=Peer()) == 0
+    assert [item.get("id") for item in frames] == [None, 2, 1]
 
 
 def test_run_mcp_stdio_bridge_max_message_bytes_enforcement() -> None:
