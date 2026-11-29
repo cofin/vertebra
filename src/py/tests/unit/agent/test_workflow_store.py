@@ -9,7 +9,8 @@ from typing import Any
 import anyio
 import pytest
 
-from vertebra.agent import workflow_store
+import vertebra.agent
+from vertebra.agent import runtime, workflow_store
 from vertebra.agent.workflow_store import (
     MemoryWorkflowCheckpointStore,
     SQLiteWorkflowCheckpointStore,
@@ -17,6 +18,7 @@ from vertebra.agent.workflow_store import (
     WorkflowCheckpointStore,
 )
 from vertebra.db import OperationalError
+from vertebra.utils.module_loader import ensure_module
 
 backends = pytest.mark.parametrize("persistent", [False, True], ids=["memory", "sqlite"])
 
@@ -163,7 +165,7 @@ async def test_sqlite_load_takes_no_write_lock(tmp_path: Path) -> None:
     path = tmp_path / "workflows.db"
     store = SQLiteWorkflowCheckpointStore(path, busy_timeout_ms=50)
     assert await store.compare_and_swap("owner", "run", None, b"state", {"step": b"1"}, b"plan")
-    native = workflow_store.ensure_module("vertebra._sqlite")
+    native = ensure_module("vertebra._sqlite")
     writer = native.AsyncSQLiteClient(path=str(path), wal_mode=True, busy_timeout_ms=50)
     await writer.begin("IMMEDIATE")
     try:
@@ -187,7 +189,7 @@ async def test_sqlite_load_takes_no_write_lock(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_sqlite_store_reuses_one_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    native = workflow_store.ensure_module("vertebra._sqlite")
+    native = ensure_module("vertebra._sqlite")
     constructed: list[Any] = []
 
     def construct(**options: Any) -> Any:
@@ -228,3 +230,9 @@ async def test_sqlite_store_closes(tmp_path: Path) -> None:
     unused = SQLiteWorkflowCheckpointStore(tmp_path / "unused.db")
     await unused.aclose()
     assert not (tmp_path / "unused.db").exists()
+
+
+def test_store_contract_names_are_exported() -> None:
+    assert vertebra.agent.StoredCheckpoint is workflow_store.StoredCheckpoint
+    assert vertebra.agent.BatchedModelProvider is runtime.BatchedModelProvider
+    assert {"StoredCheckpoint", "BatchedModelProvider"} <= set(vertebra.agent.__all__)

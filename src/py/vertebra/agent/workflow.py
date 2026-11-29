@@ -13,8 +13,8 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -407,10 +407,25 @@ class WorkflowEngine:
         telemetry: AgentTelemetryRecorder | None = None,
         live_room: LiveStateRoom | None = None,
         plan_live_room: Callable[[str, str], LiveStateRoom | None] | None = None,
+        max_concurrent_steps: int = 16,
     ) -> None:
+        """Configure telemetry, live publication, and plan step concurrency.
+
+        Args:
+            telemetry: Recorder for workflow and plan step spans.
+            live_room: Room that receives `run` and `resume_run` progress.
+            plan_live_room: Resolver from `(owner_id, run_id)` to the room for a plan run.
+            max_concurrent_steps: Most plan steps one round reserves and dispatches together.
+
+        Raises:
+            ValueError: If `max_concurrent_steps` is less than 1.
+        """
+        if max_concurrent_steps < 1:
+            raise ValueError("max_concurrent_steps must be at least 1")
         self.telemetry = telemetry
         self.live_room = live_room
         self.plan_live_room = plan_live_room
+        self.max_concurrent_steps = max_concurrent_steps
         self._plan_notification_locks = SyncLoopShardedResource(anyio.Lock)
 
     def to_checkpoint(self, ctx: WorkflowContext, status: str = "running") -> WorkflowCheckpoint:
@@ -703,6 +718,26 @@ class WorkflowEngine:
             raise exc
 
 
+class _PreparedStep(msgspec.Struct, frozen=True, kw_only=True):
+    """One ready plan step after checks, binding, authorization, and approval resolution.
+
+    `reservation` is None only when `failure` is set. Garbage-collector
+    tracking stays on because the struct references a `Tool` and an `AgentContext`.
+    """
+
+    step: WorkflowPlanStep
+    tool: Tool
+    arguments: dict[str, Any]
+    key: str
+    context: AgentContext
+    ambiguous_on_failure: bool
+    timeout: float
+    reservation: WorkflowReservation | None
+    confirmation_token: str | None = None
+    proposed_token: str | None = None
+    failure: str | None = None
+
+
 class _PlanRun:
     """Owner-scoped compare-and-swap runner for authored plans.
 
@@ -803,7 +838,14 @@ class _PlanRun:
             raise
 
     async def advance(self, run_id: str) -> WorkflowPlanCheckpoint:
-        """Run ready steps from the head until none is ready, then settle the run."""
+        """Run rounds of ready steps from the head until none is ready, then settle the run.
+
+        A round prepares up to `max_concurrent_steps` ready steps in plan order,
+        writes every reservation in one commit, and dispatches the running steps
+        concurrently. An error raised while preparing a step is re-raised after
+        the steps prepared before it finish.
+        """
+        limit = self.engine.max_concurrent_steps
         while True:
             _, current = self._head or await self.load(run_id)
             self.context.cancellation_token.raise_if_cancelled()
@@ -815,13 +857,26 @@ class _PlanRun:
                 if step.id not in finished
                 and set(step.depends_on) <= completed
                 and self._can_advance(current.reservations.get(step.id))
-            ]
+            ][:limit]
             if not ready:
                 settled = await self._commit(run_id, self._against(current, self.settle))
                 if settled is not None:
                     return settled
                 continue
-            await self._execute(current, ready[0])
+            batch: list[_PreparedStep] = []
+            error: Exception | None = None
+            try:
+                for step in ready:
+                    batch.append(await self._prepare(current, step))
+            except Exception as exc:
+                error = exc
+            except BaseException:
+                self._reject_proposals(batch)
+                raise
+            if batch:
+                await self._run_round(current, batch)
+            if error is not None:
+                raise error
 
     def finalize(
         self,
@@ -903,7 +958,13 @@ class _PlanRun:
         expires = reservation.approval_expires_at_unix_ms
         return expires is None or expires <= int(time.time() * 1000)
 
-    async def _execute(self, current: WorkflowPlanCheckpoint, step: WorkflowPlanStep) -> None:
+    async def _prepare(self, current: WorkflowPlanCheckpoint, step: WorkflowPlanStep) -> _PreparedStep:
+        """Check, bind, authorize, and resolve approval for one ready step without writing.
+
+        Raises:
+            PermissionError: If the action is unavailable to the caller.
+            ValueError: If the action version, timeout, or confirmation gate is invalid.
+        """
         action = self.actions.get(step.action)
         if action is None or not action.is_visible(self.context):
             raise PermissionError(f"Workflow step '{step.id}' references an unavailable action")
@@ -926,41 +987,145 @@ class _PlanRun:
             metadata={**self.context.metadata, "idempotency_key": key},
         )
         await action.tool.authorize(call_context)
-
-        ambiguous_on_failure = action.side_effecting or action.tool.requires_confirmation
-        confirmation_token = None
-        if ambiguous_on_failure:
-            confirmation_token = await self._get_approval(current, step, key, arguments)
-            if confirmation_token is None:
-                return
-
         timeout = action.tool.timeout_seconds if action.tool.timeout_seconds is not None else _DEFAULT_ACTION_TIMEOUT
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Workflow action timeout must be positive and finite")
-        reservation = WorkflowReservation(
+
+        reservation: WorkflowReservation | None = WorkflowReservation(
             idempotency_key=key,
             status="running",
             attempt_id=uuid.uuid4().hex,
             lease_expires_at=time.time() + timeout + _RECONCILIATION_GRACE_SECONDS,
         )
-        with _active_dispatch(reservation.attempt_id):
-            reserve = self._against(current, lambda head: self._reserve(head, step.id, reservation))
-            if await self._commit(current.run_id, reserve) is None:
+        confirmation_token = proposed_token = failure = None
+        ambiguous_on_failure = action.side_effecting or action.tool.requires_confirmation
+        if ambiguous_on_failure:
+            gate = self.gate
+            if gate is None:
+                raise ValueError("Workflow side effects require a ConfirmationGate")
+            existing = current.reservations.get(step.id)
+            ticket = gate.get_ticket(existing.confirmation_token or "") if existing is not None else None
+            if ticket is not None and ticket.status == "rejected":
+                reservation, failure = None, "Approval rejected"
+            elif ticket is not None and gate.can_consume_call_approval(
+                ticket.token,
+                tool_name=step.action,
+                arguments=arguments,
+                owner_id=self.owner_id,
+                scope=("workflow", current.run_id, key),
+            ):
+                confirmation_token = ticket.token
+            else:
+                proposed = gate.request_confirmation(
+                    step.action,
+                    key,
+                    arguments,
+                    owner_id=self.owner_id,
+                    agent_name="workflow",
+                    session_id=current.run_id,
+                )
+                proposed_token = proposed.token
+                reservation = WorkflowReservation(
+                    idempotency_key=key,
+                    status="approval_required",
+                    confirmation_token=proposed.token,
+                    approval_expires_at_unix_ms=proposed.expires_at_unix_ms,
+                )
+        return _PreparedStep(
+            step=step,
+            tool=action.tool,
+            arguments=arguments,
+            key=key,
+            context=call_context,
+            ambiguous_on_failure=ambiguous_on_failure,
+            timeout=timeout,
+            reservation=reservation,
+            confirmation_token=confirmation_token,
+            proposed_token=proposed_token,
+            failure=failure,
+        )
+
+    async def _run_round(self, current: WorkflowPlanCheckpoint, batch: Sequence[_PreparedStep]) -> None:
+        """Write every prepared result in one commit, then dispatch the running steps concurrently.
+
+        Running attempt ids are registered before the write, so `reconcile_plan`
+        in this process refuses them from the moment their reservation exists.
+        """
+        running = [
+            prepared
+            for prepared in batch
+            if prepared.reservation is not None and prepared.reservation.status == "running"
+        ]
+        attempt_ids = [prepared.reservation.attempt_id for prepared in running if prepared.reservation is not None]
+
+        def apply(head: WorkflowPlanCheckpoint) -> WorkflowPlanCheckpoint:
+            reserved = {
+                prepared.step.id: prepared.reservation for prepared in batch if prepared.reservation is not None
+            }
+            updated = msgspec.structs.replace(head, reservations={**head.reservations, **reserved})
+            for prepared in batch:
+                if prepared.failure is not None:
+                    updated = self.finalize(updated, prepared.step.id, outcome="failed", error=prepared.failure)
+            return self.settle(updated)
+
+        with _ACTIVE_DISPATCH_LOCK:
+            _ACTIVE_DISPATCHES.update(attempt_ids)
+        try:
+            if await self._commit(current.run_id, self._against(current, apply)) is None:
+                self._reject_proposals(batch)
                 return
-            if confirmation_token is not None:
+            if len(running) == 1:
+                await self._run_prepared(current.run_id, running[0])
+                return
+            try:
+                async with anyio.create_task_group() as group:
+                    for prepared in running:
+                        group.start_soon(self._run_prepared, current.run_id, prepared)
+            except BaseExceptionGroup as failures:
+                raise _first_failure(failures) from None
+        finally:
+            with _ACTIVE_DISPATCH_LOCK:
+                _ACTIVE_DISPATCHES.difference_update(attempt_ids)
+
+    async def _run_prepared(self, run_id: str, prepared: _PreparedStep) -> None:
+        """Consume the step's approval when it has one, then dispatch it and commit its outcome."""
+        reservation = prepared.reservation
+        assert reservation is not None
+        step = prepared.step
+        try:
+            if prepared.confirmation_token is not None:
                 assert self.gate is not None
                 if not self.gate.consume_call_approval(
-                    confirmation_token,
+                    prepared.confirmation_token,
                     tool_name=step.action,
-                    arguments=arguments,
+                    arguments=prepared.arguments,
                     owner_id=self.owner_id,
-                    scope=("workflow", current.run_id, key),
+                    scope=("workflow", run_id, prepared.key),
                 ):
-                    await self._commit_outcome(current.run_id, step.id, reservation, "not_applied")
+                    with anyio.CancelScope(shield=True):
+                        await self._commit_outcome(run_id, step.id, reservation, "not_applied")
                     return
             await self._dispatch(
-                current.run_id, step, action.tool, arguments, call_context, reservation, ambiguous_on_failure, timeout
+                run_id,
+                step,
+                prepared.tool,
+                prepared.arguments,
+                prepared.context,
+                reservation,
+                prepared.ambiguous_on_failure,
+                prepared.timeout,
             )
+        finally:
+            with _ACTIVE_DISPATCH_LOCK:
+                _ACTIVE_DISPATCHES.discard(reservation.attempt_id)
+
+    def _reject_proposals(self, batch: Sequence[_PreparedStep]) -> None:
+        """Reject the approval tickets requested for a round whose reservations were not written."""
+        if self.gate is None:
+            return
+        for prepared in batch:
+            if prepared.proposed_token is not None:
+                self.gate.reject(prepared.proposed_token, owner_id=self.owner_id)
 
     async def _dispatch(
         self,
@@ -1021,48 +1186,6 @@ class _PlanRun:
             raise failure
         return output
 
-    async def _get_approval(
-        self,
-        current: WorkflowPlanCheckpoint,
-        step: WorkflowPlanStep,
-        key: str,
-        arguments: dict[str, Any],
-    ) -> str | None:
-        gate = self.gate
-        if gate is None:
-            raise ValueError("Workflow side effects require a ConfirmationGate")
-        existing = current.reservations.get(step.id)
-        ticket = gate.get_ticket(existing.confirmation_token or "") if existing is not None else None
-        if ticket is not None and ticket.status == "rejected":
-            await self._commit(
-                current.run_id,
-                self._against(
-                    current, lambda head: self.finalize(head, step.id, outcome="failed", error="Approval rejected")
-                ),
-            )
-            return None
-        if ticket is not None and gate.can_consume_call_approval(
-            ticket.token,
-            tool_name=step.action,
-            arguments=arguments,
-            owner_id=self.owner_id,
-            scope=("workflow", current.run_id, key),
-        ):
-            return ticket.token
-        proposed = gate.request_confirmation(
-            step.action, key, arguments, owner_id=self.owner_id, agent_name="workflow", session_id=current.run_id
-        )
-        waiting = WorkflowReservation(
-            idempotency_key=key,
-            status="approval_required",
-            confirmation_token=proposed.token,
-            approval_expires_at_unix_ms=proposed.expires_at_unix_ms,
-        )
-        wait = self._against(current, lambda head: self._reserve(head, step.id, waiting))
-        if await self._commit(current.run_id, wait) is None:
-            gate.reject(proposed.token, owner_id=self.owner_id)
-        return None
-
     async def _commit_outcome(
         self,
         run_id: str,
@@ -1078,12 +1201,6 @@ class _PlanRun:
             return self.finalize(current, step_id, outcome=outcome, output=output, error=error)
 
         await self._commit(run_id, settle_outcome, (step_id,) if outcome == "completed" else ())
-
-    def _reserve(
-        self, current: WorkflowPlanCheckpoint, step_id: str, reservation: WorkflowReservation
-    ) -> WorkflowPlanCheckpoint:
-        reservations = {**current.reservations, step_id: reservation}
-        return self.settle(msgspec.structs.replace(current, reservations=reservations))
 
     async def _notify(self, checkpoint: WorkflowPlanCheckpoint) -> None:
         """Publish a committed checkpoint to its live room under the running loop's lock."""
@@ -1140,12 +1257,15 @@ def _dispatch_lease_expired(reservation: WorkflowReservation) -> bool:
     return reservation.lease_expires_at is None or reservation.lease_expires_at <= time.time()
 
 
-@contextmanager
-def _active_dispatch(attempt_id: str) -> Iterator[None]:
-    with _ACTIVE_DISPATCH_LOCK:
-        _ACTIVE_DISPATCHES.add(attempt_id)
-    try:
-        yield
-    finally:
-        with _ACTIVE_DISPATCH_LOCK:
-            _ACTIVE_DISPATCHES.remove(attempt_id)
+def _first_failure(failures: BaseExceptionGroup) -> BaseException:
+    """Return the cancellation inside a dispatch task group failure, or its first exception."""
+    leaves: list[BaseException] = []
+    pending: list[BaseException] = [failures]
+    while pending:
+        failure = pending.pop(0)
+        if isinstance(failure, BaseExceptionGroup):
+            pending[:0] = failure.exceptions
+        else:
+            leaves.append(failure)
+    cancelled = anyio.get_cancelled_exc_class()
+    return next((leaf for leaf in leaves if isinstance(leaf, cancelled)), leaves[0])

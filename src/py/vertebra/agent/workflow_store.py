@@ -198,6 +198,7 @@ class SQLiteWorkflowCheckpointStore:
             operations.extend(
                 (False, _OUTPUT, (owner_id, run_id, step_id, output)) for step_id, output in outputs.items()
             )
+        results: list[Any] = []
         with anyio.CancelScope(shield=True):
             results = await client.execute_pipeline(operations)
         return bool(results[0] == 1)

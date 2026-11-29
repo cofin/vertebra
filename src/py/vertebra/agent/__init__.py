@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from vertebra.agent.runtime import (
         AgentRuntime,
         AgentStreamFrame,
+        BatchedModelProvider,
         ConfirmationCapacityError,
         ConfirmationGate,
         ConfirmationTicket,
@@ -156,6 +157,7 @@ if TYPE_CHECKING:
     from vertebra.agent.workflow_store import (
         MemoryWorkflowCheckpointStore,
         SQLiteWorkflowCheckpointStore,
+        StoredCheckpoint,
         WorkflowCheckpointStore,
     )
 
@@ -183,6 +185,7 @@ __all__ = (
     "AlchemySessionStore",
     "AnthropicProvider",
     "AzureOpenAIProvider",
+    "BatchedModelProvider",
     "BedrockProvider",
     "BudgetExceededError",
     "CacheSessionStore",
@@ -238,6 +241,7 @@ __all__ = (
     "SseFrame",
     "SseReplayBuffer",
     "SseStreamBroker",
+    "StoredCheckpoint",
     "TRANSFER_TOOL_NAME",
     "TenantIsolationGuard",
     "TokenBucketGuard",
@@ -385,6 +389,7 @@ _RUNTIME_EXPORTS = frozenset(
     {
         "AgentRuntime",
         "AgentStreamFrame",
+        "BatchedModelProvider",
         "ConfirmationCapacityError",
         "ConfirmationGate",
         "ConfirmationTicket",
@@ -416,7 +421,7 @@ _WORKFLOW_EXPORTS = frozenset(
 )
 
 _WORKFLOW_STORE_EXPORTS = frozenset(
-    {"MemoryWorkflowCheckpointStore", "SQLiteWorkflowCheckpointStore", "WorkflowCheckpointStore"}
+    {"MemoryWorkflowCheckpointStore", "SQLiteWorkflowCheckpointStore", "StoredCheckpoint", "WorkflowCheckpointStore"}
 )
 
 _SESSION_EXPORTS = frozenset(

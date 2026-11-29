@@ -2,7 +2,7 @@
 
 import asyncio
 import threading
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -560,7 +560,7 @@ async def test_live_updates_publish_committed_checkpoint_without_loading(owner: 
     assert room.state.node_outputs == {"s00": 0, "s01": 1, "s02": 2}
 
 
-def test_engine_notifies_from_two_event_loops(owner: AgentContext) -> None:
+def test_engine_notifies_from_two_event_loops(owner: AgentContext, caplog: pytest.LogCaptureFixture) -> None:
     rooms: dict[str, LiveStateRoom] = {}
     rooms_lock = threading.Lock()
     start = threading.Barrier(2)
@@ -603,6 +603,7 @@ def test_engine_notifies_from_two_event_loops(owner: AgentContext) -> None:
         assert isinstance(state, WorkflowLiveState)
         assert state.status == "completed"
         assert len(state.completed_nodes) == 10
+    assert "Workflow progress notification" not in caplog.text
 
 
 def test_plan_checkpoint_round_trips_through_typed_decode() -> None:
@@ -733,3 +734,271 @@ def test_plan_tree_checkpoint_bytes_are_stable() -> None:
     assert defaulted.root_id == "root"
     assert defaulted.list_nodes() == [PlanNode(id="only", title="Only")]
     assert PlanTree.from_checkpoint_bytes(b"{}").list_nodes() == []
+
+
+def fan_out_plan(
+    name: str, size: int, tool: Tool, *, side_effecting: bool = False
+) -> tuple[WorkflowPlan, dict[str, WorkflowAction]]:
+    """Build `size` independent steps that all call `tool` with their own index."""
+    steps = tuple(
+        WorkflowPlanStep(id=f"p{index:02d}", action="work", arguments={"value": index}) for index in range(size)
+    )
+    actions = {"work": WorkflowAction(tool=tool, version="1", side_effecting=side_effecting)}
+    return WorkflowPlan(name=name, steps=steps), actions
+
+
+@pytest.mark.anyio
+async def test_ready_steps_dispatch_concurrently(owner: AgentContext) -> None:
+    events: list[tuple[str, int]] = []
+
+    async def work(value: int) -> int:
+        events.append(("enter", value))
+        await anyio.sleep(0.02)
+        events.append(("exit", value))
+        return value
+
+    plan, actions = fan_out_plan("parallel", 10, Tool(work))
+    started = anyio.current_time()
+    result = await WorkflowEngine().run_plan(
+        plan, actions=actions, store=MemoryWorkflowCheckpointStore(), context=owner, run_id="parallel"
+    )
+    elapsed = anyio.current_time() - started
+    assert result.status == "completed"
+    assert result.node_outputs == {f"p{index:02d}": index for index in range(10)}
+    assert [kind for kind, _ in events[:10]] == ["enter"] * 10
+    assert elapsed < 0.15
+
+
+@pytest.mark.anyio
+async def test_ready_steps_share_one_reservation_write(owner: AgentContext) -> None:
+    async def work(value: int) -> int:
+        await anyio.sleep(0)
+        return value
+
+    plan, actions = fan_out_plan("batched", 10, Tool(work))
+    store = CountingStore()
+    result = await WorkflowEngine().run_plan(plan, actions=actions, store=store, context=owner, run_id="batched")
+    assert result.status == "completed"
+    assert store.loads == 0
+    assert store.swaps == 12
+    reserved = decode_json(store.states[1])["reservations"]
+    assert sorted(reserved) == [f"p{index:02d}" for index in range(10)]
+    assert {record["status"] for record in reserved.values()} == {"running"}
+
+
+@pytest.mark.anyio
+async def test_round_size_is_capped_and_leases_start_at_reservation(owner: AgentContext) -> None:
+    release = anyio.Event()
+    active: list[int] = []
+    peak = 0
+
+    async def work(value: int) -> int:
+        nonlocal peak
+        active.append(value)
+        peak = max(peak, len(active))
+        await release.wait()
+        active.remove(value)
+        return value
+
+    plan, actions = fan_out_plan("capped", 5, Tool(work))
+    store = MemoryWorkflowCheckpointStore()
+    results: list[WorkflowPlanCheckpoint] = []
+
+    async def execute() -> None:
+        engine = WorkflowEngine(max_concurrent_steps=2)
+        results.append(await engine.run_plan(plan, actions=actions, store=store, context=owner, run_id="capped"))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(execute)
+        with anyio.fail_after(2):
+            while len(active) < 2:
+                await anyio.sleep(0.001)
+        stored = await store.load("orders:alice", "capped")
+        assert stored is not None
+        running = WorkflowPlanCheckpoint.from_stored(stored)
+        assert sorted(running.reservations) == ["p00", "p01"]
+        for reservation in running.reservations.values():
+            assert reservation.status == "running"
+            assert reservation.lease_expires_at is not None
+            assert not workflow_module._dispatch_lease_expired(reservation)
+        release.set()
+
+    assert peak == 2
+    assert results[0].status == "completed"
+    assert results[0].node_outputs == {f"p{index:02d}": index for index in range(5)}
+
+
+@pytest.mark.anyio
+async def test_diamond_plan_runs_fan_out_in_parallel_and_joins(owner: AgentContext) -> None:
+    order: list[str] = []
+    left_entered, right_entered = anyio.Event(), anyio.Event()
+
+    async def left(seed: int) -> int:
+        order.append("left")
+        left_entered.set()
+        with anyio.fail_after(2):
+            await right_entered.wait()
+        return seed + 1
+
+    async def right(seed: int) -> int:
+        order.append("right")
+        right_entered.set()
+        with anyio.fail_after(2):
+            await left_entered.wait()
+        return seed * 10
+
+    def start() -> int:
+        order.append("start")
+        return 4
+
+    def join(a: int, b: int) -> int:
+        order.append("join")
+        return a + b
+
+    functions: dict[str, Callable[..., Any]] = {"start": start, "left": left, "right": right, "join": join}
+    actions = {
+        name: WorkflowAction(tool=Tool(function), version="1", side_effecting=False)
+        for name, function in functions.items()
+    }
+    plan = WorkflowPlan(
+        name="diamond",
+        steps=(
+            WorkflowPlanStep(id="a", action="start"),
+            WorkflowPlanStep(
+                id="b", action="left", depends_on=("a",), bindings={"seed": WorkflowOutputBinding(step_id="a")}
+            ),
+            WorkflowPlanStep(
+                id="c", action="right", depends_on=("a",), bindings={"seed": WorkflowOutputBinding(step_id="a")}
+            ),
+            WorkflowPlanStep(
+                id="d",
+                action="join",
+                depends_on=("b", "c"),
+                bindings={"a": WorkflowOutputBinding(step_id="b"), "b": WorkflowOutputBinding(step_id="c")},
+            ),
+        ),
+    )
+    result = await WorkflowEngine().run_plan(
+        plan, actions=actions, store=MemoryWorkflowCheckpointStore(), context=owner, run_id="diamond"
+    )
+    assert result.status == "completed"
+    assert order[0] == "start" and order[-1] == "join"
+    assert sorted(order[1:3]) == ["left", "right"]
+    assert result.node_outputs == {"a": 4, "b": 5, "c": 40, "d": 45}
+
+
+@pytest.mark.anyio
+async def test_failed_sibling_does_not_stop_parallel_steps(owner: AgentContext) -> None:
+    async def work(value: int) -> int:
+        await anyio.sleep(0.01)
+        if value == 1:
+            raise RuntimeError("Broken step")
+        return value
+
+    plan, actions = fan_out_plan("siblings", 3, Tool(work))
+    plan = msgspec.structs.replace(
+        plan,
+        steps=(*plan.steps, WorkflowPlanStep(id="after", action="work", depends_on=("p01",), arguments={"value": 9})),
+    )
+    result = await WorkflowEngine().run_plan(
+        plan, actions=actions, store=MemoryWorkflowCheckpointStore(), context=owner, run_id="siblings"
+    )
+    assert result.status == "failed"
+    assert result.failed_nodes == ("p01",)
+    assert result.node_outputs == {"p00": 0, "p02": 2}
+    assert result.skipped_nodes == ("after",)
+    assert result.errors == {"p01": "RuntimeError"}
+
+
+@pytest.mark.anyio
+async def test_approval_step_does_not_block_ready_siblings(owner: AgentContext) -> None:
+    gated_calls: list[int] = []
+
+    def gated(value: int) -> int:
+        gated_calls.append(value)
+        return value
+
+    actions = {
+        "free": WorkflowAction(tool=Tool(lambda value: value), version="1", side_effecting=False),
+        "gated": WorkflowAction(tool=Tool(gated, requires_confirmation=True), version="1", side_effecting=False),
+    }
+    plan = WorkflowPlan(
+        name="mixed",
+        steps=(
+            WorkflowPlanStep(id="first", action="free", arguments={"value": 1}),
+            WorkflowPlanStep(id="held", action="gated", arguments={"value": 2}),
+            WorkflowPlanStep(id="second", action="free", arguments={"value": 3}),
+        ),
+    )
+    store = CountingStore()
+    result = await WorkflowEngine().run_plan(
+        plan, actions=actions, store=store, context=owner, confirmation_gate=ConfirmationGate(), run_id="mixed"
+    )
+    assert result.status == "approval_required"
+    assert result.node_outputs == {"first": 1, "second": 3}
+    assert result.reservations["held"].status == "approval_required"
+    assert gated_calls == []
+    assert store.swaps == 4
+
+
+@pytest.mark.anyio
+async def test_cancellation_marks_every_running_sibling(owner: AgentContext) -> None:
+    entered: list[int] = []
+
+    async def submit(value: int) -> None:
+        entered.append(value)
+        await anyio.sleep_forever()
+
+    plan, actions = fan_out_plan("cancelled", 2, Tool(submit), side_effecting=True)
+    store = MemoryWorkflowCheckpointStore()
+    gate = ConfirmationGate()
+    engine = WorkflowEngine()
+    pending = await engine.run_plan(
+        plan, actions=actions, store=store, context=owner, confirmation_gate=gate, run_id="cancelled"
+    )
+    assert pending.status == "approval_required"
+    for reservation in pending.reservations.values():
+        assert reservation.confirmation_token is not None
+        assert gate.approve(reservation.confirmation_token, owner_id="orders:alice")
+
+    async def dispatch() -> None:
+        with pytest.raises(anyio.get_cancelled_exc_class()):
+            await engine.resume_plan("cancelled", actions=actions, store=store, context=owner, confirmation_gate=gate)
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as group:
+            group.start_soon(dispatch)
+            while len(entered) < 2:
+                await anyio.sleep(0.001)
+            owner.cancellation_token.cancel()
+    stored = await store.load("orders:alice", "cancelled")
+    assert stored is not None
+    checkpoint = WorkflowPlanCheckpoint.from_stored(stored)
+    assert checkpoint.status == "reconciliation_required"
+    assert {step_id: record.status for step_id, record in checkpoint.reservations.items()} == {
+        "p00": "uncertain",
+        "p01": "uncertain",
+    }
+
+
+@pytest.mark.anyio
+async def test_prepare_error_surfaces_after_earlier_steps_finish(owner: AgentContext) -> None:
+    plan, actions = fan_out_plan("versions", 2, Tool(lambda value: value))
+    store = MemoryWorkflowCheckpointStore()
+    checkpoint = WorkflowPlanCheckpoint(
+        run_id="versions", workflow_name=plan.name, plan=plan, action_versions={"p00": "1", "p01": "0"}
+    )
+    assert await store.compare_and_swap("orders:alice", "versions", None, *checkpoint.to_stored())
+    with pytest.raises(ValueError, match="changed version"):
+        await WorkflowEngine().resume_plan("versions", actions=actions, store=store, context=owner)
+    stored = await store.load("orders:alice", "versions")
+    assert stored is not None
+    finished = WorkflowPlanCheckpoint.from_stored(stored)
+    assert finished.node_outputs == {"p00": 0}
+    assert finished.reservations == {}
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_max_concurrent_steps_must_be_positive(limit: int) -> None:
+    with pytest.raises(ValueError, match="max_concurrent_steps"):
+        WorkflowEngine(max_concurrent_steps=limit)

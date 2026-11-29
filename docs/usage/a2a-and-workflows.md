@@ -139,11 +139,20 @@ plan = await planner.create_plan(
 checkpoint = await engine.run_plan(
     plan, actions=actions, store=store, context=context
 )
+await store.aclose()
 ```
 
 Pass the authenticated caller's `AgentContext` to plan execution and resume. Register MCP tools, skill actions, and A2A calls as application-owned `WorkflowAction` entries, with a visibility predicate when their availability varies by caller. A revision preserves started and completed steps. Use `plan_live_room` to resolve a LiveState room for each owner and run.
 
-Supply a `ConfirmationGate` for side-effecting actions. Use the gate that issued the token to approve it as the run owner and call `resume_plan`. If dispatch leaves the outcome uncertain, check the destination system using the action's `context.metadata["idempotency_key"]` before calling `reconcile_plan`. For a reservation left by a crashed worker, wait for its lease to expire and confirm the worker stopped. SQLite checkpoints survive process restarts. `MemoryWorkflowCheckpointStore` serves process-local workflows.
+Supply a `ConfirmationGate` for side-effecting actions. Use the gate that issued the token to approve it as the run owner and call `resume_plan`. If dispatch leaves the outcome uncertain, check the destination system using the action's `context.metadata["idempotency_key"]` before calling `reconcile_plan`. For a reservation left by a crashed worker, wait for its lease to expire and confirm the worker stopped. SQLite checkpoints survive process restarts.
+
+Steps that become ready in the same round run concurrently. `WorkflowEngine(max_concurrent_steps=16)` caps how many steps one round reserves, and each step keeps its own lease, reservation, and approval. Dependent steps start in the next round.
+
+### Checkpoint stores
+
+`SQLiteWorkflowCheckpointStore` requires the `vertebra-core[sqlite]` extra. It keeps one native SQLite client per store, which serves every event loop, so create one store per database file and close it at shutdown with `await store.aclose()`. `MemoryWorkflowCheckpointStore` serves process-local workflows.
+
+A store keeps each run as a small state document with an integer store revision, the plan document, and one row per step output. A write succeeds only when the caller's revision matches, and it carries only the outputs that changed. To persist checkpoints elsewhere, implement `load` and `compare_and_swap` from `WorkflowCheckpointStore`, returning a `StoredCheckpoint` from `load`.
 
 ## Agent Runtime, Confirmation Gates & Sessions
 
@@ -194,5 +203,7 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_provider_live.py -k openai
 ```
 
 Each case makes one model turn when its `VERTEBRA_LIVE_<ENDPOINT>_MODEL` variable is present.
+
+A custom provider implements `ModelProvider.stream_chat`. It may also define `stream_chat_batches` from `BatchedModelProvider` to hand the runtime every delta ready at one wake as a sequence. The runtime then drives that method instead of `stream_chat`.
 
 The adapters preserve native tool and reasoning replay within the configured provider and endpoint. For xAI, the Chat Completions profile supports the endpoint's text and tool contract. Encrypted reasoning across turns requires xAI Responses. Close owned provider clients with `await provider.aclose()` when the application shuts down. [xAI reasoning behavior](https://docs.x.ai/developers/advanced-api-usage/troubleshooting-reasoning#using-chat-completions-for-multi-turn-conversations)

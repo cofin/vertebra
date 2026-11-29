@@ -12,6 +12,7 @@ Tests cover:
 import asyncio
 import dataclasses
 import sqlite3
+import sys
 import threading
 from base64 import urlsafe_b64decode
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -1252,7 +1253,7 @@ async def test_agent_chat_controller_endpoints() -> None:
     with pytest.raises(SessionNotFoundError):
         await ctrl.get_session(sess_id, context=stranger_ctx)
 
-    code, headers, body = await ctrl.handle_request(
+    code, _, body = await ctrl.handle_request(
         "POST",
         "/agent/turns",
         {},
@@ -1439,6 +1440,101 @@ async def test_live_queued_stream_recovers_burst_from_replay() -> None:
         frames = [frame async for frame in stream]
 
     assert [int(frame.splitlines()[0].removeprefix(b"id: ")) for frame in frames] == list(range(2, 303))
+    assert b"event: done\n" in frames[-1]
+
+
+class _TurnClock:
+    """Monotonic clock the controller reads for turn stream expiry."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _GatedProvider:
+    """Provider that emits one delta and finishes once its gate opens."""
+
+    def __init__(self) -> None:
+        self.gate = asyncio.Event()
+
+    async def stream_chat(
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        system_instruction: str,
+        *,
+        context: AgentContext | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        yield ModelDelta(event_type="delta", text="Working")
+        await self.gate.wait()
+
+
+async def _finish_turn(controller: AgentChatController, provider: _GatedProvider) -> str:
+    """Start a turn, read its stream to the end, and return its id."""
+    provider.gate.set()
+    ticket = await controller.turns_async(ChatRequest(message="Hello"))
+    with anyio.fail_after(2):
+        frames = [frame async for frame in await controller.get_turn_stream(ticket.turn_id)]
+    assert b"event: done\n" in frames[-1]
+    return ticket.turn_id
+
+
+@pytest.mark.anyio
+async def test_expired_turn_stream_is_closed_and_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A finished turn past its replay window is pruned and its replay buffer is released."""
+    clock = _TurnClock()
+    monkeypatch.setattr("vertebra.agent.controller.time.monotonic", clock)
+    provider = _GatedProvider()
+    controller = AgentChatController(AgentRuntime(model_provider=provider))
+    turn_id = await _finish_turn(controller, provider)
+    assert list(controller.stream_broker.replay_after(turn_id, ""))
+
+    clock.now += 3600.0
+    with pytest.raises(SessionNotFoundError):
+        await controller.get_turn_stream(turn_id)
+    assert not list(controller.stream_broker.replay_after(turn_id, ""))
+
+
+@pytest.mark.anyio
+async def test_unexpired_turn_stream_survives_pruning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expiring an earlier turn leaves a later finished turn readable."""
+    clock = _TurnClock()
+    monkeypatch.setattr("vertebra.agent.controller.time.monotonic", clock)
+    provider = _GatedProvider()
+    controller = AgentChatController(AgentRuntime(model_provider=provider))
+    earlier = await _finish_turn(controller, provider)
+    clock.now += 10.0
+    later = await _finish_turn(controller, provider)
+
+    clock.now += 3595.0
+    with pytest.raises(SessionNotFoundError):
+        await controller.get_turn_stream(earlier)
+    with anyio.fail_after(2):
+        frames = [frame async for frame in await controller.get_turn_stream(later)]
+    assert b"event: done\n" in frames[-1]
+
+
+@pytest.mark.anyio
+async def test_running_turn_is_never_pruned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn whose background task is still running stays readable past the replay window."""
+    clock = _TurnClock()
+    monkeypatch.setattr("vertebra.agent.controller.time.monotonic", clock)
+    provider = _GatedProvider()
+    controller = AgentChatController(AgentRuntime(model_provider=provider))
+    finished = await _finish_turn(controller, provider)
+    provider.gate.clear()
+    running = await controller.turns_async(ChatRequest(message="Hello"))
+
+    clock.now += 7200.0
+    with pytest.raises(SessionNotFoundError):
+        await controller.get_turn_stream(finished)
+    stream = aiter(await controller.get_turn_stream(running.turn_id))
+    with anyio.fail_after(2):
+        assert b"Working" in await anext(stream)
+        provider.gate.set()
+        frames = [frame async for frame in stream]
     assert b"event: done\n" in frames[-1]
 
 
@@ -2591,6 +2687,52 @@ def test_confirmation_gate_capacity_holds_across_threads() -> None:
     assert len(flat) == 400
     assert len(issued) == len(set(issued)) == 50
     assert all(gate.get_ticket(token) is not None for token in issued)
+
+
+@pytest.fixture
+def forced_thread_switches() -> Any:
+    """Hand the GIL between threads every microsecond so GIL builds interleave inside gate calls."""
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    yield
+    sys.setswitchinterval(previous)
+
+
+@pytest.mark.usefixtures("forced_thread_switches")
+@pytest.mark.parametrize("method", ["consume", "consume_call_approval", "consume_call_approvals"])
+def test_confirmation_gate_single_use_holds_under_thread_stress(method: str) -> None:
+    """Eight threads released together on every ticket never consume one approval twice.
+
+    On 3.14t and 3.15t the threads run in parallel. On GIL builds the forced
+    switch interval interleaves them between the ticket check and the write.
+    """
+    gate = ConfirmationGate()
+    rounds, thread_count = 300, 8
+    tokens: list[str] = []
+    for index in range(rounds):
+        ticket = gate.request_confirmation("op", f"c{index}", {"id": index})
+        assert gate.approve(ticket.token) is True
+        tokens.append(ticket.token)
+    barrier = threading.Barrier(thread_count)
+    wins = [0] * rounds
+    wins_lock = threading.Lock()
+
+    def worker(thread_index: int) -> None:
+        for index, token in enumerate(tokens):
+            barrier.wait(timeout=10)
+            if method == "consume":
+                won = gate.consume(token, target="op", payload={"id": index})
+            elif method == "consume_call_approval":
+                won = gate.consume_call_approval(token, tool_name="op", arguments={"id": index})
+            else:
+                won = gate.consume_call_approvals([(token, "op", {"id": index}, None)])
+            if won:
+                with wins_lock:
+                    wins[index] += 1
+
+    _run_gate_threads(worker, thread_count)
+
+    assert wins == [1] * rounds
 
 
 def test_confirmation_gate_batch_consume_is_all_or_nothing() -> None:

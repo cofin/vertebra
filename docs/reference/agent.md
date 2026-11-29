@@ -11,7 +11,7 @@
 
 ## Agent Plugin & Harness Runtime
 
-`AgentPlugin` mounts MCP, A2A, and SSE chat routes onto `App`. `AgentRuntime` coordinates multi-turn LLM generation, approval checks, and tool invocation.
+`AgentPlugin` mounts MCP, A2A, and SSE chat routes onto `App`. `AgentRuntime` coordinates multi-turn LLM generation, approval checks, and tool invocation. `AgentChatController` loads and saves the session history for each turn, so `AgentRuntime` takes no session store.
 
 ::: vertebra.agent.plugin.AgentPluginConfig
     options:
@@ -34,6 +34,16 @@
     options:
       heading_level: 4
 
+::: vertebra.agent.workflow_store.WorkflowCheckpointStore
+    options:
+      heading_level: 4
+      show_bases: false
+
+::: vertebra.agent.workflow_store.StoredCheckpoint
+    options:
+      heading_level: 4
+      show_bases: false
+
 ::: vertebra.agent.runtime.ConfirmationGate
     options:
       heading_level: 4
@@ -41,6 +51,7 @@
         - request_confirmation
         - approve
         - reject
+        - consume_call_approvals
 
 ::: vertebra.agent.core.schema.Tool
     options:
@@ -57,6 +68,14 @@ built-in adapters keep streaming and replay state scoped to the configured provi
 ::: vertebra.agent.runtime.ModelProvider
     options:
       heading_level: 4
+
+A provider that also implements `BatchedModelProvider` hands the runtime every delta ready at one wake. The runtime
+drives `stream_chat_batches` in place of `stream_chat` for such a provider.
+
+::: vertebra.agent.runtime.BatchedModelProvider
+    options:
+      heading_level: 4
+      show_bases: false
 
 See the [provider table](../usage/a2a-and-workflows.md#other-model-providers) for the available classes and optional extras.
 

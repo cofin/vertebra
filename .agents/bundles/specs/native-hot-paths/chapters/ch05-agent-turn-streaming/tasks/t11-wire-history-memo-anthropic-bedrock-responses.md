@@ -66,8 +66,9 @@ Anthropic:
 
 Bedrock:
 
-- Extract `_content_blocks(self, message) -> tuple[str, list[dict[str, Any]]]` covering replay decode (`b64decode` of redacted content), tool results, and text plus tool-use blocks. Cache it through the memo.
-- `_transcript` merges adjacent roles into a list created in this call, with `list(content)` on first append. Today it appends the block list itself; that would mutate a cached fragment and must change.
+- `_replay_blocks(message) -> list[dict[str, Any]]` returns the blocks an assistant message replays, with redacted reasoning decoded by `b64decode`. Only an assistant message whose replay matches this provider's `replay_key` and model goes through the memo.
+- Tool results and text plus tool-use blocks are built on every step. They are a few small dicts that cost less to build than to look up.
+- `_transcript` merges adjacent roles into a list created in this call and tracks the open role and list in locals. A cached replay list is copied with `list(...)` before it opens a message, so no cached fragment is extended.
 
 Responses:
 
@@ -79,7 +80,7 @@ Responses:
 | Adjacent tool results merged into one user message | Wire output equals today's; cached fragments are unchanged after the call. |
 | History built twice from the same message objects | Second result equals the first, and the first is not mutated by the second. |
 | Replay for another provider or model | Variant or replay check rebuilds; no stale signed content is sent. |
-| Bedrock redacted reasoning | Decoded bytes are cached with the fragment; payload equals today's. |
+| Bedrock redacted reasoning | Decoded bytes are cached with the replay fragment; payload equals today's. |
 | `AzureOpenAIProvider` | Inherits the memo; no extra code. |
 
 Repository rules: no inline `#` comments, Google-style docstrings, PEP 585/604/695 types, JSON through `vertebra.utils.serializers`.
@@ -120,10 +121,10 @@ Tenth history build over the unchanged t10 transcript (60 messages: 20 user, 20 
 | --- | --- | --- | --- |
 | `AnthropicProvider._history` | 216.5 us | 24.9 us | 8.7x |
 | `OpenAIProvider._history` | 214.9 us | 18.8 us | 11.4x |
-| `BedrockProvider._transcript` | 22.8 us | 23.8 us | 0.96x |
+| `BedrockProvider._transcript` | 22.8 us | 21.2 us | 1.08x |
 
-- The Bedrock acceptance criterion ("faster than before") is not met on the t10 transcript. That transcript carries no provider replay, so the Bedrock builder only allocates small dicts, and 60 `WireHistoryMemo.fragment` hits alone cost 19.4 us (lock, key tuple, `move_to_end`). An interleaved A/B in one process (median of 300, best of 7) gives 22.8 us before and 23.8 us after.
-- Bedrock gains where the builder does real work. With 20 assistant messages replaying redacted reasoning, the tenth build falls from 67.0 us to 23.6 us at 1 KiB per block and from 197.9 us to 24.5 us at 4 KiB per block, because `b64decode` runs once per message.
-- `BedrockProvider._transcript` tracks the open merged role and list in locals. Indexing `transcript[-1]` per message costs a further 1.2 us (25.0 us against 23.8 us).
+- Bedrock routes only replaying assistant messages through the memo, through `_replay_blocks`. Sixty `WireHistoryMemo.fragment` hits cost 19.3 us (lock, key tuple, `move_to_end`), more than building the t10 transcript's small dicts, so tool results and plain messages are built on every step. The Bedrock row is an interleaved A/B in one process (median of 300, best of 7, load average 17).
+- With 20 assistant messages replaying redacted reasoning, the tenth build falls from 70.1 us to 22.1 us at 1 KiB per block and from 199.1 us to 22.4 us at 4 KiB per block, because `b64decode` runs once per message.
+- `BedrockProvider._transcript` tracks the open merged role and list in locals instead of indexing `transcript[-1]` per message.
 - Assistant messages produced inside a turn carry a replay for the same provider, so the Responses call-argument encode only runs for history messages without one. `test_responses_history_encodes_each_tool_output_once_per_turn` seeds such a history, as the t10 chat test does.
 - Each new test fails when its builder drops the `list(content)` copy or bypasses the memo.

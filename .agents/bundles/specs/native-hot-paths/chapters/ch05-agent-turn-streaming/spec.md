@@ -50,7 +50,7 @@ tags: [agent, streaming, workflow, sqlite, free-threading, performance]
 # Agent turn streaming
 
 <!-- truth: start -->
-A streamed agent turn crosses one task boundary through a deque relay that wakes the consumer once per batch. `run_turn` crosses none. A provider may hand the runtime every ready delta per wake through `stream_chat_batches`; ch07's native provider stream plugs in there with no extra queue. Provider accumulation appends fragments to lists and joins once. Gemini replay state merges adjacent unsigned text parts. `ConfirmationGate` verifies and consumes a ticket under one thread lock. The chat controller is the only owner of session persistence; `AgentRuntime` takes no session store. Workflow checkpoints are stored as a small state row with an integer store revision plus one row per step output. `SQLiteWorkflowCheckpointStore` uses the native `vertebra._sqlite.AsyncSQLiteClient` and migrates the `workflow_checkpoints` table in place. The plan runner loads once, carries the decoded checkpoint forward, reserves every ready step in one write, and dispatches them concurrently. No task is deferred.
+A streamed agent turn crosses one task boundary through a deque relay that wakes the consumer once per batch. `run_turn` crosses none. A provider may hand the runtime every ready delta per wake through `stream_chat_batches`; ch07's native provider stream plugs in there with no extra queue. Provider accumulation appends fragments to lists and joins once. Gemini replay state merges adjacent unsigned text parts. `ConfirmationGate` verifies and consumes a ticket under one thread lock. The chat controller is the only owner of session persistence; `AgentRuntime` takes no session store. Workflow checkpoints are stored as a small state row with an integer store revision, a plan row written only when the plan changes, and one row per step output. `SQLiteWorkflowCheckpointStore` uses the native `vertebra._sqlite.AsyncSQLiteClient` and creates its three tables on first use; it performs no migration. The plan runner loads once, carries the decoded checkpoint forward, reserves every ready step in one write, and dispatches them concurrently. No task is deferred.
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
@@ -78,7 +78,7 @@ Work starts after ch01 on `feat/agents-update`. None of this chapter's productio
 | Correctness | `ConfirmationGate.consume` and `consume_call_approval` check then write with no lock. [^runtime] | t01 |
 | Correctness | `WorkflowEngine._plan_notification_lock` is one `anyio.Lock` shared by every loop. [^workflow] | t08 |
 
-`workflow_store.py` is absent from `origin/main`. Existing database files come only from earlier commits of this branch. The migration in 2.6 still covers them.
+`workflow_store.py` is absent from `origin/main`, so no released database holds the earlier `workflow_checkpoints` table. The store neither reads nor migrates that table.
 
 ### 1.4 Ownership boundary with ch07
 
@@ -205,6 +205,7 @@ class StoredCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     revision: int
     state: bytes
     outputs: dict[str, bytes]
+    plan: bytes = b""
 
 class WorkflowCheckpointStore(Protocol):
     async def load(self, owner_id: str, run_id: str) -> StoredCheckpoint | None: ...
@@ -215,16 +216,18 @@ class WorkflowCheckpointStore(Protocol):
         expected_revision: int | None,
         state: bytes,
         outputs: Mapping[str, bytes] | None = None,
+        plan: bytes | None = None,
     ) -> bool: ...
 ```
 
 - `revision` is the store revision. It counts writes to one run. `WorkflowPlanCheckpoint.revision` still counts plan revisions and lives inside `state`.
 - `expected_revision=None` inserts at revision 1 when the run is absent. Any other value writes only when it equals the stored revision, and the stored revision becomes `expected_revision + 1`.
 - `outputs` upserts the named step rows in the same atomic write. Rows not named are untouched. A lost swap writes nothing.
-- `load` returns state and outputs from one consistent revision.
-- `state` is the checkpoint encoded with `node_outputs` empty. Each output value is the JSON encoding of one step output.
+- `plan` replaces the stored plan document in the same write. `None` keeps the stored plan.
+- `load` returns state, plan, and outputs from one consistent revision.
+- `state` is the checkpoint without `node_outputs`, `plan`, and `action_versions`. `plan` is the JSON object `{"plan", "action_versions"}`. Each output value is the JSON encoding of one step output.
 
-`WorkflowPlanCheckpoint` gains `to_stored() -> tuple[bytes, dict[str, bytes]]` and `from_stored(stored: StoredCheckpoint) -> WorkflowPlanCheckpoint`. `to_bytes` and `from_bytes` keep the single-document form for callers that export a checkpoint.
+`WorkflowPlanCheckpoint` gains `to_stored() -> tuple[bytes, dict[str, bytes], bytes]`, returning the `state`, `outputs`, and `plan` arguments, and `from_stored(stored: StoredCheckpoint) -> WorkflowPlanCheckpoint`. `from_stored` joins the state and plan objects and decodes them in one typed pass. The plan runner passes `plan` on insert and whenever `WorkflowPlanCheckpoint.revision` changes. `to_bytes` and `from_bytes` keep the single-document form for callers that export a checkpoint.
 
 SQLite schema:
 
@@ -234,6 +237,12 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     run_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
     state BLOB NOT NULL,
+    PRIMARY KEY (owner_id, run_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS workflow_plans (
+    owner_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    plan BLOB NOT NULL,
     PRIMARY KEY (owner_id, run_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS workflow_step_outputs (
@@ -249,20 +258,14 @@ Driver choice: `SQLiteWorkflowCheckpointStore` uses `vertebra._sqlite.AsyncSQLit
 
 - One client per store instance, created on first use under a `threading.Lock`, with `wal_mode=True`, `synchronous="NORMAL"`, and `max_readers=2`. The constructor takes `busy_timeout_ms: int = 5000`.
 - The native awaitable binds to the loop that is running at call time, so one client serves every loop. No loop sharding is needed.
-- Each `load` and each `compare_and_swap` is one `execute_pipeline` call. The pipeline runs `BEGIN IMMEDIATE` to `COMMIT` as one closure on the single writer connection. [^sqlite-worker]
-- The swap is the first statement. Each output upsert is `INSERT ... SELECT ... WHERE changes() = 1 ON CONFLICT (owner_id, run_id, step_id) DO UPDATE SET output = excluded.output`, so it applies only when the statement before it changed one row.
+- Each `load` is one `fetch_rows` call of a three-branch `UNION ALL` over the state, plan, and output rows. It runs on a reader connection and takes no write lock.
+- Each `compare_and_swap` is one `execute_pipeline` call. The pipeline runs `BEGIN IMMEDIATE` to `COMMIT` as one closure on the single writer connection. [^sqlite-worker]
+- The swap is the first statement. The plan upsert and each output upsert are `INSERT ... SELECT ... WHERE changes() = 1 ON CONFLICT ... DO UPDATE`, so each applies only when the statement before it changed one row.
 - `compare_and_swap` awaits its pipeline under `anyio.CancelScope(shield=True)`. A commit is never applied without the caller seeing the result.
 - `aclose()` closes the client. A closed store raises on use.
 - `":memory:"` is still rejected in the constructor.
 
-Migration of an existing file runs on first use, before any other statement:
-
-1. Create both new tables.
-2. If table `workflow_checkpoints` exists, count rows whose blob, cast to text, is not a JSON object. A non-zero count raises `ValueError` naming the count and changes nothing.
-3. In one pipeline: copy each row to `workflow_runs` at revision 1 with `json_remove(CAST(checkpoint AS TEXT), '$.node_outputs')`, copy each `node_outputs` member to `workflow_step_outputs` through `json_each` and the `->` operator on `fullkey`, then `DROP TABLE workflow_checkpoints`.
-4. Both copies use `INSERT OR IGNORE`, so a second store instance that races the first is harmless.
-
-Blobs are cast to text because SQLite 3.45 and later reads a BLOB argument as JSONB. Workers running the pre-migration code must be stopped before the first new worker opens the file.
+Schema setup runs once per store instance before its first statement. A file that also holds the earlier `workflow_checkpoints` table opens normally, and that table is neither read nor dropped.
 
 ### 2.7 Plan runner
 
@@ -271,7 +274,7 @@ Blobs are cast to text because SQLite 3.45 and later reads a BLOB argument as JS
 - `_commit(run_id, build, outputs)` takes the lock, applies `build` to the head, and swaps. On success it advances the head and notifies with the committed checkpoint. On a lost swap it reloads and retries. `build` returns `None` to abandon.
 - `advance` loads once. Each round it prepares ready steps in plan order, up to `WorkflowEngine(max_concurrent_steps=16)`.
 - Preparing a step checks visibility and version, resolves bindings, derives the idempotency key, awaits `tool.authorize`, and resolves approval. It yields a running reservation, an approval-required reservation, or a rejected-approval failure.
-- One `_commit` writes every prepared result. Attempt ids are registered in `_ACTIVE_DISPATCHES` before that write.
+- One `_commit` writes every prepared result. Its `build` abandons when the head is no longer the checkpoint the round was prepared from. Attempt ids are registered in `_ACTIVE_DISPATCHES` before that write.
 - After the write, steps with a running reservation consume their approval and dispatch concurrently in one task group. Each outcome is its own `_commit` under a shielded scope, and writes only that step's output row.
 - If the reservation write is abandoned or lost, proposed tickets are rejected and attempt ids are unregistered.
 - If preparing a step raises, the steps prepared before it are still reserved and dispatched, and the error is re-raised after they finish.
@@ -288,7 +291,7 @@ class WireHistoryMemo:
     def fragment[T](self, message: AgentMessage, variant: Hashable, build: Callable[[AgentMessage], T]) -> T: ...
 ```
 
-Each provider instance owns one memo. `variant` carries everything besides the message that shapes the fragment: the model, and for Mistral the call-id aliases, and for Ollama the resolved tool name. Cached fragments are read-only. A builder that merges adjacent messages copies the list it extends.
+Each provider instance owns one memo. `variant` carries everything besides the message that shapes the fragment: the model, and for Mistral the call-id aliases, and for Ollama the resolved tool name. Cached fragments are read-only. A builder that merges adjacent messages copies the list it extends. Bedrock sends only assistant messages that replay its own content through the memo, because decoding their redacted reasoning is its one costly step; its other messages cost less to build than to look up.
 
 ### 2.9 Edge cases
 
@@ -303,7 +306,7 @@ Each provider instance owns one memo. `variant` carries everything besides the m
 | Sibling steps finish together | Commits serialize on the runner lock; no swap is lost between siblings. |
 | Peer revises the plan mid-dispatch | The outcome commit reloads once and finalizes against the revised checkpoint. |
 | Step cancelled during dispatch | Outcome is `uncertain` or `not_applied` under a shielded commit, as today. |
-| Old table holds a non-object blob | `ValueError`; old table is untouched. |
+| File holds the earlier `workflow_checkpoints` table | Opens normally; that table is neither read nor dropped. |
 | Two engines in one process share a live room | Each publishes its own committed checkpoint; delivery stays advisory. |
 | Transcript mixes providers | Messages whose replay is filtered are rebuilt each step; results stay correct. |
 
@@ -316,9 +319,9 @@ Each provider instance owns one memo. `variant` carries everything besides the m
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/3 files documented]
+[3/3 files documented]
 
-- `docs/usage/a2a-and-workflows.md` — store contract, `sqlite` extra, `aclose`, parallel steps, `max_concurrent_steps`, upgrade note for existing files.
+- `docs/usage/a2a-and-workflows.md` — store contract, `sqlite` extra, `aclose`, parallel steps, `max_concurrent_steps`, and `stream_chat_batches`.
 - `docs/reference/agent.md` — `StoredCheckpoint`, `BatchedModelProvider`, `ConfirmationGate.consume_call_approvals`, and removal of `AgentRuntime(sessions=...)`.
 - `knowledge/domains/agent/mcp-and-a2a-protocol-harness.md` — turn runner relay, session owner, store revision, and parallel dispatch.
 
@@ -370,7 +373,7 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_runtime_and_workflows.py sr
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All twelve tasks are planned and none is started. The chapter waits for ch01. ch07 waits for this chapter because both edit `providers/*.py`.
+All twelve tasks are implemented in the working tree and pass the Chapter Recovery Checkpoint commands. Task state and commits are recorded by the coordinator. The `ConfirmationGate` thread tests run on the GIL build with forced thread switches; their 3.14t and 3.15t run is pending because no `.venv-ft` exists. ch07 follows this chapter because both edit `providers/*.py`.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 6.
 [^root-spec]: [Root spec](../../spec.md), requirements R5 and R13.

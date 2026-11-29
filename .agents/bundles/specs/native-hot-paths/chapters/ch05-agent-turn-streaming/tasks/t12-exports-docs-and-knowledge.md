@@ -66,9 +66,8 @@ In scope: the four files listed. Other chapters also edit these files; touch onl
 `docs/usage/a2a-and-workflows.md`:
 
 - State that `SQLiteWorkflowCheckpointStore` needs the `sqlite` extra and is closed with `await store.aclose()`. Update the example to close it.
-- Describe the store contract in two sentences: integer store revision, one row per step output.
+- Describe the store contract in two sentences: integer store revision, plan document, one row per step output.
 - State that steps ready in the same round run concurrently, capped by `WorkflowEngine(max_concurrent_steps=16)`, and that each step keeps its own lease and reservation.
-- Add an upgrade note: stop workers that run earlier code before opening an existing checkpoint file; the store migrates the file on first use.
 - State that custom stores implement `load` and `compare_and_swap` from `WorkflowCheckpointStore`.
 - In the provider section, state that a provider may define `stream_chat_batches` to deliver several deltas per wake.
 
@@ -118,3 +117,12 @@ The `grep` prints nothing. `make docs` is slower than 60 seconds and runs at `/f
 - The chapter spec's documentation counter reads `[3/3 files documented]`.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2 and 3.
+
+## Notes & Discoveries
+
+- **Done.** `vertebra.agent` exports `BatchedModelProvider` and `StoredCheckpoint` through the type-checking imports, `__all__`, `_RUNTIME_EXPORTS`, and `_WORKFLOW_STORE_EXPORTS`. `test_store_contract_names_are_exported` checks both identities and `__all__`.
+- **No upgrade note.** The store performs no migration (t07), and no released database holds the earlier table, so the usage guide carries no upgrade note.
+- **Docs.** `docs/usage/a2a-and-workflows.md` closes the store in the example, describes parallel rounds and `max_concurrent_steps`, adds a "Checkpoint stores" subsection (extra, one client per store, `aclose`, store contract, custom stores), and describes `stream_chat_batches`. `docs/reference/agent.md` adds `WorkflowCheckpointStore`, `StoredCheckpoint`, and `BatchedModelProvider` entries, lists `consume_call_approvals` under `ConfirmationGate`, and states that `AgentChatController` persists sessions.
+- **Knowledge.** `mcp-and-a2a-protocol-harness.md` describes the relay, batched providers, the thread-safe gate, the controller as session owner, the carried head, parallel rounds, per-loop notification locks, and the revisioned store. The `workflow-checkpoint-store` source title and footnote match, and `verified` has a new entry at `dd43135e`.
+- **Verified.** `pytest test_workflow_store.py`: 14 passed. `python -c "from vertebra.agent import BatchedModelProvider, StoredCheckpoint"` succeeds and imports no provider SDK. `ruff check` and `mypy` pass on `agent/__init__.py` and `test_workflow_store.py`. `grep -rn "sessions=" docs/usage/a2a-and-workflows.md docs/reference/agent.md` prints nothing. `make docs` runs at `/flow:finish`.
+

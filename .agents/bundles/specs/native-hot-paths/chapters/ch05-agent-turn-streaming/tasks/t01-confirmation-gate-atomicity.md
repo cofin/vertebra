@@ -129,7 +129,9 @@ When a free-threaded environment exists at `.venv-ft` (built by `make bench-ft`)
 - Uncontended cost on the GIL build in `.venv` (`python -m timeit -n 200000 -r 5`, best of 5). `approve(target=...)` plus `consume` on one token: 4.53 usec before, 4.83 usec after. `consume` on an already-consumed token: 265 nsec before, 394 nsec after.
 - The capacity check shared by `request_confirmation` and the `target` branch of `approve` lives in one private helper, `_reserve_slot_locked`, which assumes the lock is held.
 - `consume_call_approvals` may still move a stale ticket to `expired` while it verifies a batch that then fails. No ticket is marked `consumed` in that case.
-- `.venv-ft` is absent, so the free-threaded run of the gate tests is not recorded here. The threaded tests pass on the GIL build.
+- `.venv-ft` is absent, so the 3.14t and 3.15t run of the gate tests is pending. Run `.venv-ft/bin/python -m pytest src/py/tests/unit/agent/test_runtime_and_workflows.py -q -k "confirmation_gate"` once `make bench-ft` builds it.
+- `test_confirmation_gate_single_use_holds_under_thread_stress` covers the GIL build. It sets `sys.setswitchinterval(1e-6)` through the `forced_thread_switches` fixture, releases eight threads on every one of 300 approved tickets through a barrier, and asserts one win per ticket for `consume`, `consume_call_approval`, and `consume_call_approvals`. It passes in 0.85 s.
+- The stress loop catches the unlocked gate. Run against `ConfirmationGate` from HEAD `dd43135e` (`scratchpad/t01_stress_check.py`, five runs of 300 tickets), it double-consumes 41 to 72 tickets per run with `consume` and 52 to 110 with `consume_call_approval`. The current gate double-consumes none. At the default 5 ms switch interval neither gate double-consumes, which is why the earlier threaded tests could not tell them apart on a GIL build.
 
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.4.
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 6 correctness notes.

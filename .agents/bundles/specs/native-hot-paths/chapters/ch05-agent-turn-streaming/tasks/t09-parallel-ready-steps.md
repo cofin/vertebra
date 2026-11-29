@@ -173,7 +173,15 @@ Measurement script, before and after: ten independent steps that each sleep 20 m
 
 ## Notes & Discoveries
 
-None yet.
+- **Done.** `WorkflowEngine(max_concurrent_steps=16)` validates the cap. `_PlanRun.advance` prepares up to the cap through `_prepare`, then `_run_round` writes every prepared result in one `_commit` and dispatches the running steps through `_run_prepared`. `_execute`, `_get_approval`, `_reserve`, and `_active_dispatch` are removed.
+- **Round commit abandons on a reloaded head.** The reservation `build` goes through `_PlanRun._against`, as the t08 reservation writes do. It abandons whenever the head is not the checkpoint the round was prepared from, which covers a peer reservation, a peer revision, and a changed action version. Proposed tickets are then rejected and the next round decides again.
+- **Attempt registration.** `_run_round` adds every running attempt id to `_ACTIVE_DISPATCHES` before the write. Each `_run_prepared` discards its own id when it ends, and `_run_round` discards the rest in `finally`. Plain set updates under `_ACTIVE_DISPATCH_LOCK` replace the `ExitStack` of `_active_dispatch` contexts.
+- **One running step skips the task group.** A round with one running step awaits `_run_prepared` directly, so a linear plan creates no task per step. Several running steps share one task group. A `BaseExceptionGroup` from that group is re-raised as its cancellation member when it has one, else its first member, by `_first_failure`.
+- **Ticket rejection.** Proposed tickets are rejected when the round commit is abandoned or when preparing a later step is cancelled. They are not rejected when the commit itself raises, because the write may have applied.
+- **Timeout check order.** `_prepare` checks the action timeout before it resolves approval, so an invalid timeout raises before a ticket is requested.
+- **Blueprint test 3.** A peer `resume_plan` would reserve and dispatch the three unreserved steps, so the test reads the stored checkpoint through `store.load` and `WorkflowPlanCheckpoint.from_stored` instead. It also asserts that at most two steps ever run at once.
+- **Verified.** `pytest test_workflow_planning.py test_workflow_store.py`: 42 passed; the planning file passed 5 of 5 repeated runs. `pytest test_runtime_and_workflows.py -k workflow`: 113 passed. `ruff check`, `ruff format --check`, `mypy`, and `pyright` pass on `workflow.py` and `test_workflow_planning.py`.
+- **Measurement** (`scratchpad/t09_measure.py`: ten independent steps that each sleep 20 ms on `MemoryWorkflowCheckpointStore`, five runs, two rounds, load average 9 to 11). Before, HEAD `dd43135e`: median 224.1 ms and 222.7 ms. After: median 23.1 ms and 23.0 ms. `test_ready_steps_share_one_reservation_write` shows 12 swaps: the insert, one reservation write, and ten outcome writes.
 
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.7.
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 6 item 4.
