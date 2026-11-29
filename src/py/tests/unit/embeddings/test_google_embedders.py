@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, ClassVar, cast
 
 import pytest
 
@@ -1314,3 +1314,50 @@ async def test_remote_embedder_default_http_transport_handles_http_401_and_retri
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+class _LockProbingVertexEmbedder(VertexEmbedder):
+    """VertexEmbedder whose drain task takes the queue lock before its first suspension."""
+
+    lock_probes: ClassVar[list[bool]] = []
+
+    async def _drain_micro_batches(self, loop: asyncio.AbstractEventLoop, queue: Any) -> None:
+        """Record whether the queue lock is free when the drain task starts, then drain normally."""
+        acquired = self._queues_lock.acquire(timeout=1.0)
+        if acquired:
+            self._queues_lock.release()
+        self.lock_probes.append(acquired)
+        await super()._drain_micro_batches(loop, queue)
+
+
+def test_vertex_embedder_microbatch_drain_starts_outside_queue_lock_under_eager_task_factory() -> None:
+    """An eagerly started drain task can take the queue lock, so enqueue and reschedule never re-enter it."""
+
+    async def fake_transport(url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        _ = (url, headers)
+        count = len(json.loads(body.decode("utf-8"))["instances"])
+        predictions = [{"embeddings": {"values": [1.0, 0.0, 0.0, 0.0]}} for _ in range(count)]
+        return (200, {"content-type": "application/json"}, json.dumps({"predictions": predictions}).encode("utf-8"))
+
+    _LockProbingVertexEmbedder.lock_probes.clear()
+    embedder = _LockProbingVertexEmbedder(
+        "gemini-embedding-001",
+        dimensions=4,
+        project="test-gcp-project",
+        location="us-central1",
+        token_cache=cast("Any", _FakeTokenCache()),
+        transport=fake_transport,
+        coalesce_window_ms=1.0,
+    )
+
+    async def run() -> list[VectorView]:
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+        vectors: list[VectorView] = []
+        for wave in range(2):
+            batch = asyncio.gather(*(embedder.embed_query(f"query {wave}-{index}") for index in range(3)))
+            vectors.extend(await asyncio.wait_for(batch, timeout=5.0))
+        return vectors
+
+    vectors = asyncio.run(run())
+    assert [vector.dimensions for vector in vectors] == [4] * 6
+    assert _LockProbingVertexEmbedder.lock_probes == [True, True]

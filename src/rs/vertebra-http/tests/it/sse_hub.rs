@@ -435,17 +435,28 @@ mod scoped {
         assert_eq!(next(&mut rx).await.unwrap(), frame("2", b"new"));
     }
 
+    fn sequenced(hub: &SseHub, topic: &str, seq: u64, data: &[u8]) {
+        let mut op = TopicOp::new(TopicOpKind::Event, topic);
+        op.seq = seq;
+        op.assign_id = true;
+        hub.apply(op, Bytes::copy_from_slice(data));
+    }
+
     #[tokio::test]
     async fn duplicate_external_seq_is_dropped_and_assign_id_uses_seq() {
         let hub = hub();
         let mut rx = stream(hub.attach(AttachRequest::new("t")));
-        for (seq, data) in [(5u64, &b"a"[..]), (5, b"dup"), (4, b"old"), (6, b"b")] {
-            let mut op = TopicOp::new(TopicOpKind::Event, "t");
-            op.seq = seq;
-            op.assign_id = true;
-            hub.apply(op, Bytes::copy_from_slice(data));
+        for (seq, data) in [
+            (5u64, &b"a"[..]),
+            (5, b"dup"),
+            (4, b"late"),
+            (4, b"dup"),
+            (6, b"b"),
+        ] {
+            sequenced(&hub, "t", seq, data);
         }
         assert_eq!(next(&mut rx).await.unwrap(), frame("5", b"a"));
+        assert_eq!(next(&mut rx).await.unwrap(), frame("4", b"late"));
         assert_eq!(next(&mut rx).await.unwrap(), frame("6", b"b"));
         let mut req = AttachRequest::new("t");
         req.resume_seq = 5;
@@ -459,6 +470,56 @@ mod scoped {
             SSE_DEFAULT_EXCEEDED_FRAME
         );
         ends(&mut gap).await;
+    }
+
+    #[tokio::test]
+    async fn late_lower_seq_is_delivered_once_and_replayed_in_seq_order() {
+        let hub = hub();
+        sequenced(&hub, "t", 1, b"one");
+        let mut live = stream(hub.attach(AttachRequest::new("t")));
+        sequenced(&hub, "t", 3, b"relayed");
+        sequenced(&hub, "t", 2, b"local");
+        sequenced(&hub, "t", 2, b"relay-echo");
+        sequenced(&hub, "t", 3, b"local-echo");
+        sequenced(&hub, "t", 4, b"next");
+        assert_eq!(next(&mut live).await.unwrap(), frame("3", b"relayed"));
+        assert_eq!(next(&mut live).await.unwrap(), frame("2", b"local"));
+        assert_eq!(next(&mut live).await.unwrap(), frame("4", b"next"));
+
+        let mut req = AttachRequest::new("t");
+        req.replay = ReplayMode::Retained;
+        let mut retained = stream(hub.attach(req));
+        for (id, data) in [
+            ("1", &b"one"[..]),
+            ("2", b"local"),
+            ("3", b"relayed"),
+            ("4", b"next"),
+        ] {
+            assert_eq!(next(&mut retained).await.unwrap(), frame(id, data));
+        }
+    }
+
+    #[tokio::test]
+    async fn hole_left_at_attach_is_filled_live_but_seq_below_window_is_dropped() {
+        let hub = hub();
+        sequenced(&hub, "t", 1, b"one");
+        sequenced(&hub, "t", 3, b"three");
+        let mut live = stream(hub.attach(AttachRequest::new("t")));
+        sequenced(&hub, "t", 2, b"two");
+        sequenced(&hub, "t", 100, b"far");
+        sequenced(&hub, "t", 30, b"stale");
+        sequenced(&hub, "t", 101, b"next");
+        assert_eq!(next(&mut live).await.unwrap(), frame("2", b"two"));
+        assert_eq!(next(&mut live).await.unwrap(), frame("100", b"far"));
+        assert_eq!(next(&mut live).await.unwrap(), frame("101", b"next"));
+
+        let mut req = AttachRequest::new("t");
+        req.resume_seq = 100;
+        let mut resumed = stream(hub.attach(req));
+        sequenced(&hub, "t", 99, b"late-but-covered");
+        sequenced(&hub, "t", 102, b"after");
+        assert_eq!(next(&mut resumed).await.unwrap(), frame("101", b"next"));
+        assert_eq!(next(&mut resumed).await.unwrap(), frame("102", b"after"));
     }
 
     #[tokio::test]

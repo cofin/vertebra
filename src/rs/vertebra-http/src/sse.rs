@@ -453,6 +453,7 @@ pub const SSE_SCOPED_KEEPALIVE: &[u8] = b": keepalive\n\n";
 pub const SSE_DEFAULT_EXCEEDED_FRAME: &[u8] = b"event: resync\ndata:\n\n";
 
 const DETACH_PENDING_CAP: usize = 65_536;
+const SEQ_WINDOW: u64 = 64;
 const CAP_REJECT_BODY: &[u8] = b"{\"error\":\"sse_topic_capacity_exhausted\"}";
 
 /// Sizing and timing for an [`SseHub`].
@@ -517,9 +518,59 @@ enum HubSignal {
     End,
 }
 
+/// Sequences recorded within `SEQ_WINDOW` of the highest one.
+///
+/// Bit `i` of `bits` records `last - i`. Sequences older than the window count
+/// as recorded, so a late event is accepted only while it is within the window.
+#[derive(Clone, Copy, Default)]
+struct SeqWindow {
+    last: u64,
+    bits: u64,
+}
+
+impl SeqWindow {
+    fn contains(&self, seq: u64) -> bool {
+        if seq > self.last {
+            return false;
+        }
+        let distance = self.last - seq;
+        distance >= SEQ_WINDOW || self.bits & (1 << distance) != 0
+    }
+
+    /// Record `seq` and return whether it was new.
+    fn insert(&mut self, seq: u64) -> bool {
+        if seq > self.last {
+            let shift = seq - self.last;
+            self.bits = if shift >= SEQ_WINDOW {
+                0
+            } else {
+                self.bits << shift
+            };
+            self.bits |= 1;
+            self.last = seq;
+            return true;
+        }
+        if self.contains(seq) {
+            return false;
+        }
+        self.bits |= 1 << (self.last - seq);
+        true
+    }
+
+    /// Record every sequence up to and including `seq`.
+    fn mark_through(&mut self, seq: u64) {
+        if seq >= self.last {
+            self.last = seq;
+            self.bits = u64::MAX;
+        } else if self.last - seq < SEQ_WINDOW {
+            self.bits |= u64::MAX << (self.last - seq);
+        }
+    }
+}
+
 struct ScopedRing {
     entries: VecDeque<Arc<ScopedEntry>>,
-    last_seq: u64,
+    applied: SeqWindow,
 }
 
 struct ScopedTopic {
@@ -542,7 +593,7 @@ impl ScopedTopic {
             owner: Mutex::new(owner.into()),
             ring: RwLock::new(ScopedRing {
                 entries: VecDeque::with_capacity(capacity.min(64)),
-                last_seq: 0,
+                applied: SeqWindow::default(),
             }),
             capacity,
             evicted: AtomicBool::new(false),
@@ -555,15 +606,21 @@ impl ScopedTopic {
         }
     }
 
-    fn entries_after(&self, seq: u64) -> (Vec<Arc<ScopedEntry>>, bool) {
+    /// Return retained entries `seen` has not recorded, and whether entries it missed were evicted.
+    fn entries_unseen(&self, seen: &SeqWindow) -> (Vec<Arc<ScopedEntry>>, bool) {
         let ring = self.ring.read().expect("sse ring read lock");
         let gap = ring
             .entries
             .front()
-            .is_some_and(|first| first.seq > seq + 1)
-            || (ring.entries.is_empty() && ring.last_seq > seq);
-        let start = ring.entries.partition_point(|entry| entry.seq <= seq);
-        (ring.entries.range(start..).cloned().collect(), gap)
+            .is_some_and(|first| first.seq > seen.last + 1)
+            || (ring.entries.is_empty() && ring.applied.last > seen.last);
+        let unseen = ring
+            .entries
+            .iter()
+            .filter(|entry| !seen.contains(entry.seq))
+            .cloned()
+            .collect();
+        (unseen, gap)
     }
 }
 
@@ -756,7 +813,7 @@ impl Drop for SubscriberGuard {
 struct SubscriberPlan {
     prelude: Bytes,
     replay: Vec<Arc<ScopedEntry>>,
-    last_seq: u64,
+    seen: SeqWindow,
     end_after_replay: bool,
     exceeded: Option<Bytes>,
     exceeded_frame: Bytes,
@@ -813,12 +870,11 @@ async fn run_subscriber(
         let _ = send_frame(&out, exceeded).await;
         return;
     }
-    let mut last = plan.last_seq;
+    let mut seen = plan.seen;
     for entry in &plan.replay {
         if !send_frame(&out, plan.frame_for(entry)).await {
             return;
         }
-        last = entry.seq;
         if plan.ends_after(entry) {
             return;
         }
@@ -840,29 +896,30 @@ async fn run_subscriber(
             () = out.closed() => return,
             signal = rx.recv() => match signal {
                 Ok(HubSignal::Entry(entry)) => {
-                    if entry.seq <= last {
+                    if !seen.insert(entry.seq) {
                         continue;
                     }
                     if !send_frame(&out, plan.frame_for(&entry)).await {
                         return;
                     }
-                    last = entry.seq;
                     if plan.ends_after(&entry) {
                         return;
                     }
                 }
                 Ok(HubSignal::End) | Err(broadcast::error::RecvError::Closed) => return,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let (missed, gap) = topic.entries_after(last);
+                    let (missed, gap) = topic.entries_unseen(&seen);
                     if gap {
                         let _ = send_frame(&out, plan.exceeded_frame.clone()).await;
                         return;
                     }
                     for entry in missed {
+                        if !seen.insert(entry.seq) {
+                            continue;
+                        }
                         if !send_frame(&out, plan.frame_for(&entry)).await {
                             return;
                         }
-                        last = entry.seq;
                         if plan.ends_after(&entry) {
                             return;
                         }
@@ -919,11 +976,11 @@ impl SseHub {
                 let terminal = op.kind == TopicOpKind::Terminal;
                 let mut ring = topic.ring.write().expect("sse ring write lock");
                 let seq = if op.seq == 0 {
-                    ring.last_seq + 1
+                    ring.applied.last + 1
                 } else {
                     op.seq
                 };
-                if seq <= ring.last_seq {
+                if !ring.applied.insert(seq) {
                     return;
                 }
                 let seq_id = itoa_buf(seq);
@@ -944,12 +1001,12 @@ impl SseHub {
                     terminal,
                     pause: op.pause,
                 });
-                ring.last_seq = seq;
                 if ring.entries.len() >= topic.capacity {
                     ring.entries.pop_front();
                     topic.evicted.store(true, Ordering::Release);
                 }
-                ring.entries.push_back(Arc::clone(&entry));
+                let position = ring.entries.partition_point(|retained| retained.seq < seq);
+                ring.entries.insert(position, Arc::clone(&entry));
                 if terminal {
                     topic.closed.store(true, Ordering::Release);
                 }
@@ -1058,15 +1115,14 @@ impl SseHub {
             } else {
                 ring.entries.range(start..).cloned().collect()
             };
-            let last_seq = if request.resume_seq > 0 && replay.is_empty() {
-                ring.last_seq.max(request.resume_seq)
-            } else {
-                replay.last().map_or(ring.last_seq, |entry| entry.seq)
-            };
+            let mut seen = ring.applied;
+            if request.resume_seq > 0 {
+                seen.mark_through(request.resume_seq);
+            }
             SubscriberPlan {
                 prelude: Bytes::copy_from_slice(request.prelude),
                 replay,
-                last_seq,
+                seen,
                 end_after_replay: closed,
                 exceeded: gap.then(|| exceeded_frame.clone()),
                 exceeded_frame,

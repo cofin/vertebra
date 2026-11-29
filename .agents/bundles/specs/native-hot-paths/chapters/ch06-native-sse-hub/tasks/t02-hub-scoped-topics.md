@@ -92,8 +92,9 @@ struct ScopedTopic {
 | `Retained` replay with `evicted` set | Exceeded signal, then end |
 | `resume_seq > 0` and oldest retained `seq > resume_seq + 1` while the ring holds newer entries | Exceeded signal, then end |
 | `resume_seq > 0` and all entries at or below it | No replay; stream goes live |
-| Broadcast `Lagged` | Re-read the ring above the last sent `seq`; a gap sends the exceeded signal and ends |
-| Entry with caller `seq` at or below the last stored `seq` | Dropped |
+| Broadcast `Lagged` | Re-read the retained entries the subscriber has not sent; a gap above the newest sent `seq` sends the exceeded signal and ends |
+| Entry with caller `seq` already applied, or more than 64 below the newest applied `seq` | Dropped |
+| Entry with an unseen caller `seq` below the newest applied `seq` | Inserted in `seq` order and delivered once to live subscribers |
 | Attach to a closed topic | Prelude and replay, then end |
 | Entry with `pause` set | Subscribers with `end_on_pause` end after it, in replay and live; others continue |
 | `data_prefix` or `data_suffix` set | Frame built per subscriber from `prefix, data, suffix`; the exceeded frame and prelude pass through unchanged |

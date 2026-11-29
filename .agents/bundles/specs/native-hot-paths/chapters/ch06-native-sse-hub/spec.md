@@ -196,7 +196,7 @@ pub fn encode_frame(id: &str, event: &str, data: &[&[u8]], dst: &mut BytesMut);
 
 - **Scoped topics**: `apply` and `attach` use a second map. `publish`, `publish_raw`, and `subscribe_response` keep the public map. A scoped topic records its owner at creation; an attach with a different owner returns `NotFound`.
 - **Framing**: `encode_frame` output equals ch02 `SseFrame.encode()` for the same id, event, and data. It splits only on LF, CR, and CRLF.
-- **Ring**: Each entry holds `seq`, `id`, `event`, `data`, and the encoded frame. `seq` is the caller's when non-zero, otherwise the topic counter. A frame with `seq` at or below the last stored one is dropped.
+- **Ring**: Each entry holds `seq`, `id`, `event`, `data`, and the encoded frame. `seq` is the caller's when non-zero, otherwise the topic counter. The ring keeps entries in `seq` order and records applied sequences in a 64-wide window: a frame whose `seq` is already applied, or more than 64 below the newest, is dropped; a lower unseen `seq` is inserted in order and delivered once to live subscribers.
 - **Replay**: `Live` sends nothing. `Cursor` sends entries after the cursor id. `Retained` sends every entry. A non-zero `resume_seq` sends entries above it instead.
 - **Replay window exceeded**: A missing cursor, an evicted start, or a sequence gap sends `exceeded_frame` and ends the stream. An empty `exceeded_frame` becomes `event: resync` with empty data.
 - **Bounded lag**: The per-subscriber queue holds `subscriber_queue` frames. On broadcast lag the task re-reads the ring above its last sequence. A gap ends the stream with the exceeded signal.
