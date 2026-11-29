@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Self
@@ -28,7 +27,7 @@ from vertebra.db.driver import (
     NotFoundError,
     OperationalError,
 )
-from vertebra.db.driver._common import MYSQL_DIALECT_TAG, _lease_releaser
+from vertebra.db.driver._common import MYSQL_DIALECT_TAG
 
 if TYPE_CHECKING:
     from vertebra._mysql import AsyncMySQLCursor
@@ -543,31 +542,6 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
         if self._closed or (self._client is not None and bool(getattr(self._client, "is_closed", False))):
             msg = "AsyncMySQLDriver is closed"
             raise OperationalError(msg)
-
-    async def _acquire_broker_lease_async(self, timeout_ms: int = 5000, bind_key_hash: int = 0) -> Any:
-        broker = self._broker
-        if broker is None:
-            return None
-        plan = self._lease_plan()
-        if plan.has_acquire:
-            try:
-                if plan.acquire_is_coroutine:
-                    return await broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-                return broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-            except RuntimeError:
-                return None
-        lease_table = getattr(broker, "lease_table", None)
-        if lease_table is not None:
-            with contextlib.suppress(RuntimeError):
-                return lease_table.acquire(os.getpid())
-        return None
-
-    async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int = 5000) -> bool:
-        lease = await self._acquire_broker_lease_async(timeout_ms)
-        if lease is None:
-            return False
-        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
-        return True
 
     def _create_native_client(self, token: str | None, *, skip_iam_sync: bool = False) -> Any:
         mod = MySQLCore.require_native_module()

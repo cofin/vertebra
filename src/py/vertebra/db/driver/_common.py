@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import inspect
@@ -19,7 +20,7 @@ from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
 __all__ = (
     "BIGQUERY_DIALECT_TAG",
@@ -179,6 +180,59 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
                 return lease_table.acquire(os.getpid())
         return None
 
+    async def _acquire_broker_lease_async(self, timeout_ms: int = 5000, bind_key_hash: int = 0) -> Any:
+        """Acquire a connection lease without blocking the event loop.
+
+        A native ``LeaseBroker`` is polled with ``try_acquire``; when every slot is leased, the task
+        awaits ``wait_for_wake_async`` until any process releases one or ``timeout_ms`` passes, so
+        the loop keeps running the tasks that hold leases. Async transports are awaited directly.
+        """
+        broker = self._broker
+        if broker is None:
+            return None
+        plan = self._lease_plan()
+        if plan.acquire_is_coroutine:
+            try:
+                return await broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
+            except RuntimeError:
+                return None
+        try_acquire = getattr(broker, "try_acquire", None)
+        wait_for_wake: Callable[[int, int], Awaitable[int]] | None = getattr(broker, "wait_for_wake_async", None)
+        if not (callable(try_acquire) and callable(wait_for_wake)):
+            return self._acquire_broker_lease(timeout_ms, bind_key_hash)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_ms / 1000
+        pid = os.getpid()
+        while True:
+            seq = broker.wake_seq()
+            try:
+                lease = try_acquire(pid, bind_key_hash=bind_key_hash)
+            except RuntimeError:
+                return None
+            if lease is not None:
+                return lease
+            remaining_ms = int((deadline - loop.time()) * 1000)
+            if remaining_ms <= 0:
+                broker.record_timeout()
+                return None
+            await wait_for_wake(seq, remaining_ms)
+
+    async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int = 5000) -> bool:
+        """Acquire a checkout lease without blocking the event loop and attach its releaser to ``client``."""
+        lease = await self._acquire_broker_lease_async(timeout_ms)
+        if lease is None:
+            return False
+        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
+        return True
+
+    async def _acquire_pid_lease_async(self) -> Any:
+        """Acquire a PID-bound lease without blocking the event loop."""
+        if self._broker is None:
+            return None
+        with contextlib.suppress(Exception):
+            return await self._acquire_broker_lease_async(5000, 0)
+        return None
+
     def _attach_checkout_lease(self, client: Any, timeout_ms: int = 5000) -> bool:
         """Acquire a checkout lease and attach its releaser to `client.attach_lease`."""
         lease = self._acquire_broker_lease(timeout_ms)
@@ -238,7 +292,6 @@ class _BrokerLeasePlan:
         "accepts_timeout_ms",
         "acquire_is_coroutine",
         "broker",
-        "default_acquire_kwargs",
         "has_acquire",
         "has_sync_release",
     )
@@ -261,7 +314,6 @@ class _BrokerLeasePlan:
         release_fn = getattr(broker, "release", None)
         self.has_sync_release: bool = callable(release_fn) and not inspect.iscoroutinefunction(release_fn)
         self._self_releasing_lease_types: dict[type, str | None] = {}
-        self.default_acquire_kwargs: dict[str, Any] = self.acquire_kwargs(5000, 0)
 
     def acquire_kwargs(self, timeout_ms: int, bind_key_hash: int) -> dict[str, Any]:
         """Return the keyword arguments the broker's `acquire` accepts."""

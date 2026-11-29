@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
@@ -26,7 +25,6 @@ from vertebra.db.arrow import (
     _table_to_rows_and_cols,
 )
 from vertebra.db.driver import AsyncDatabaseDriver, InterfaceError, NotificationEvent
-from vertebra.db.driver._common import _lease_releaser
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -868,31 +866,6 @@ class AsyncOracleDriver(AsyncDatabaseDriver[OracleConfig]):
         updated.pop(id(self), None)
         _ASYNC_PINNED_TX.set(updated or None)
         return entry
-
-    async def _acquire_broker_lease_async(self, timeout_ms: int = 5000, bind_key_hash: int = 0) -> Any:
-        broker = self._broker
-        if broker is None:
-            return None
-        plan = self._lease_plan()
-        if plan.has_acquire:
-            try:
-                if plan.acquire_is_coroutine:
-                    return await broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-                return broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-            except RuntimeError:
-                return None
-        lease_table = getattr(broker, "lease_table", None)
-        if lease_table is not None:
-            with suppress(RuntimeError):
-                return lease_table.acquire(os.getpid())
-        return None
-
-    async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int = 5000) -> bool:
-        lease = await self._acquire_broker_lease_async(timeout_ms)
-        if lease is None:
-            return False
-        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
-        return True
 
     async def _acquire_pool_client(self) -> Any:
         if self._pool is None:

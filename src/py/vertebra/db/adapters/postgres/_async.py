@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-import os
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -36,7 +35,7 @@ from vertebra.db.adapters.postgres.options import build_native_client_options, i
 from vertebra.db.adapters.postgres.pipeline import AsyncPostgresPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, _lease_releaser, _release_lease
+from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, _release_lease
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.schema import to_value_type
@@ -823,33 +822,6 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         self._publish_fast_pool()
         return self._pool
 
-    async def _acquire_broker_lease_async(self, timeout_ms: int = 5000, bind_key_hash: int = 0) -> Any:
-        """Acquire a connection lease from the attached broker, awaiting async transports."""
-        broker = self._broker
-        if broker is None:
-            return None
-        plan = self._lease_plan()
-        if plan.has_acquire:
-            try:
-                if plan.acquire_is_coroutine:
-                    return await broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-                return broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-            except RuntimeError:
-                return None
-        lease_table = getattr(broker, "lease_table", None)
-        if lease_table is not None:
-            with contextlib.suppress(RuntimeError):
-                return lease_table.acquire(os.getpid())
-        return None
-
-    async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int = 5000) -> bool:
-        """Acquire a checkout lease asynchronously and attach its releaser to ``client.attach_lease``."""
-        lease = await self._acquire_broker_lease_async(timeout_ms)
-        if lease is None:
-            return False
-        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
-        return True
-
     async def _acquire_pool_client(self) -> Any:
         """Acquire a pooled async client, refreshing IAM tokens once on authentication rejection."""
         pool = await self._ensure_pool_async()
@@ -980,11 +952,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         lease: Any = None
         plan = self._lease_plan() if self._lease_at_checkout else None
         if plan is not None:
-            if plan.has_acquire and not plan.acquire_is_coroutine:
-                with contextlib.suppress(RuntimeError):
-                    lease = self._broker.acquire(os.getpid(), **plan.default_acquire_kwargs)
-            else:
-                lease = await self._acquire_broker_lease_async()
+            lease = await self._acquire_broker_lease_async()
         try:
             pool = (
                 self._pool
