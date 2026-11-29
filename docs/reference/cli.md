@@ -125,10 +125,16 @@ vtb build [OPTIONS]
 | `--profile` | `text` | `"release"` | Build profile: debug, release |
 | `--standalone` | `flag` | `False` | Assemble a relocatable standalone distribution directory |
 | `--onefile` | `flag` | `False` | Package application into a self-extracting single-file executable |
+| `--tauri-sidecar` | `flag` | `False` | Emit a native Tauri binary. Requires --standalone --onefile. |
+| `--runtime-archive` | `file` | - | Local target Python archive for the native Tauri sidecar. |
+| `--runtime-sha256` | `text` | - | Pinned SHA-256 checksum of --runtime-archive. |
+| `--wheelhouse` | `directory` | - | Local directory of offline wheels for the native Tauri sidecar. |
+| `--requirements-lock` | `file` | - | Requirements lock with exact versions and SHA-256 wheel hashes. |
+| `--server-sha256` | `text` | - | Pinned SHA-256 checksum of --server-binary for the native Tauri sidecar. |
 | `--server-binary` | `file` | - | Compiled vertebra-server executable to bundle under bin/ in the staged distribution |
 | `--entrypoint` | `text` | `"app:app"` | Application entrypoint module:attribute (default: app:app) |
 | `--python-version` | `text` | `"3.12"` | Target Python runtime version (3.12, 3.13, 3.14, 3.14t, 3.15, 3.15t) |
-| `--output` | `path` | - | Output directory (for --standalone) or binary path (for --onefile) |
+| `--output` | `path` | - | Output directory for --standalone or --tauri-sidecar, or binary path for ordinary --onefile |
 | `--project-dir` | `directory` | - | Project directory containing pyproject.toml and any frontend workspace |
 | `--include-agent-skills` | `flag` | `False` | Stage .agents/skills into the standalone bundle (application repositories only) |
 | `--compression` | `choice(zlib | zstd)` | `"zlib"` | Compression algorithm for --onefile payloads |
@@ -185,11 +191,18 @@ vtb js install
 
 #### `vtb js build`
 
-Build frontend assets for production.
+Build frontend assets or export a static SPA for production.
 
 ```bash
-vtb js build
+vtb js build [OPTIONS]
 ```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--target` | `choice(assets | static)` | `"assets"` | Build assets or a static SPA. |
+| `--entry` | `text` | - | Select a configured frontend entry for the static SPA. |
+| `--api-base-url` | `text` | - | Set the static SPA API endpoint. |
+| `--asset-base-url` | `text` | - | Set the static SPA asset base path (defaults to ./). |
 
 #### `vtb js generate-types`
 

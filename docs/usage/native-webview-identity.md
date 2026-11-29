@@ -14,7 +14,11 @@ of the app signing certificate's 32-byte SHA-256 fingerprint. Apple uses the
 associated relying-party domain.
 
 ```python
-from vertebra.framework.auth.passkeys import PasskeyConfig, PasskeyMemoryStore, PasskeyService
+from vertebra.framework.auth.passkeys import (
+    PasskeyConfig,
+    PasskeyMemoryStore,
+    PasskeyService,
+)
 
 passkeys = PasskeyService(
     PasskeyConfig(
@@ -118,11 +122,19 @@ identifier in the authorization response.
 Mount `AppAssociations` on the HTTPS app that serves the relying-party domain.
 
 ```python
-from vertebra.framework.auth import AppleAppAssociation, AppAssociations, mount_app_associations
+from vertebra.framework.auth import (
+    AppleAppAssociation,
+    AppAssociations,
+    mount_app_associations,
+)
 
 mount_app_associations(
     app,
-    AppAssociations(apple=(AppleAppAssociation(team_id="ABCDE12345", bundle_id="com.example.inventory"),)),
+    AppAssociations(apple=(
+        AppleAppAssociation(
+            team_id="ABCDE12345", bundle_id="com.example.inventory",
+        ),
+    )),
 )
 ```
 

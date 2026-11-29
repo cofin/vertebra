@@ -1,5 +1,9 @@
 # Native webviews
 
+See [Passkeys and OAuth](native-webview-identity.md) and
+[Authenticated LiveState](queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
+for identity and realtime connections to a remote API.
+
 ## Export the frontend
 
 Use `vtb js build --target static` to produce `dist/index.html`, the bundled TypeScript SDK, stylesheets, lazy modules, WASM, and files from `public/`. The static build uses Bun's browser bundler with metafile support. Set `outdir` to choose another output directory.
@@ -45,8 +49,15 @@ python -m pip download --only-binary=:all: --require-hashes \
 Use version-pinned wheel requirements with SHA-256 hashes for local dependencies as well. Prefetch the launcher's locked Rust dependencies before disconnecting the build host. The installed Vertebra package carries the launcher manifest and lockfile.
 
 ```sh
-launcher_manifest="$(python -c 'from pathlib import Path; import vertebra.build.packaging.onefile as m; print(Path(m.__file__).with_name("_tauri_launcher") / "Cargo.toml")')"
-cargo fetch --locked --manifest-path "$launcher_manifest" --target aarch64-apple-darwin
+launcher_manifest="$(python - <<'PY'
+from pathlib import Path
+from vertebra.build.packaging import onefile
+
+print(Path(onefile.__file__).with_name("_tauri_launcher") / "Cargo.toml")
+PY
+)"
+cargo fetch --locked --manifest-path "$launcher_manifest" \
+  --target aarch64-apple-darwin
 ```
 
 Build the executable using the pinned hashes from your prepared release manifest. In this example, `inputs/python.sha256` and `inputs/server.sha256` each contain the trusted digest followed by the file name.
@@ -73,7 +84,10 @@ In `src-tauri/tauri.conf.json`, set `frontendDist` and the logical `externalBin`
   "build": { "frontendDist": "../dist" },
   "app": {
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost http://127.0.0.1:39479"
+      "csp": {
+        "default-src": ["'self'"],
+        "connect-src": ["ipc:", "http://ipc.localhost", "http://127.0.0.1:39479"]
+      }
     }
   },
   "bundle": { "externalBin": ["binaries/demo-desktop"] }
@@ -106,6 +120,9 @@ const child = await Command.sidecar("binaries/demo-desktop", [], {
 ```
 
 Bind the app server to the loopback address configured in the SPA and wait for its health endpoint before issuing application requests. Retain the child handle with the app lifecycle and call `await child.kill()` on shutdown. For this macOS configuration, allow `tauri://localhost` in the API's CORS policy. Handle the webview's `OPTIONS` preflight and permit the methods and headers the frontend sends. [Tauri external binaries](https://v2.tauri.app/develop/sidecar/)
+
+Keep writable application files outside the extracted runtime cache. The
+launcher verifies the cache matches the embedded archive before each start.
 
 ## Verify a packaged launch
 

@@ -89,55 +89,7 @@ Spanner's adapter exports `SpannerToolProvider` with optional read-only snapshot
 
 ## Model Context Protocol
 
-::: vertebra.agent.mcp.service.MCPCore
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.agent.mcp.models.MCPConfig
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.agent.mcp.client.MCPStreamableHttpClient
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.agent.mcp.routes.MCPBindingsConfig
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.agent.mcp.mrtr.MRTRManager
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.agent.core.identity.IapIdentitySource
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.agent.mcp.registry.ToolRegistry
-    options:
-      heading_level: 3
-      members:
-        - register_tool
-        - register_provider
-        - list_tools
-        - list_specs
-        - register_controller
-
-::: vertebra.agent.mcp.skills.MCPSkillsConfig
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.agent.mcp.tasks.MCPTaskConfig
-    options:
-      heading_level: 4
-      members: false
+See the [Model Context Protocol API Reference](mcp.md) for the service, clients, registry, and extension configuration.
 
 ## Agent-to-Agent Protocol & Bridges
 

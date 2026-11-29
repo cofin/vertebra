@@ -19,6 +19,8 @@ from tools.docs.generate_cli_docs import ensure_native_stub_module
 
 from vertebra import App, handler_id
 from vertebra._vertebra import Request, Response
+from vertebra.agent.mcp.client import mcp_request_headers
+from vertebra.agent.mcp.protocol import modern_request_meta
 from vertebra.db.adapters.postgres import PostgresEmbeddingPushdown, PostgresNotifyConfig
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import EmbeddingPushdown
@@ -400,12 +402,18 @@ async def test_native_example_responses() -> None:
     assert search["hits"][0]["document"] == "inventory"
 
     mcp = _load_example_module(EXAMPLES_DIR / "agent_mcp_tools.py")
+    frame = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {"_meta": modern_request_meta()},
+    }
     response = await _example_response(
         mcp.app,
         "POST",
         "/mcp",
-        body={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-        extra_headers=[("accept", "application/json, text/event-stream")],
+        body=frame,
+        extra_headers=list(mcp_request_headers(frame).items()),
     )
     assert response.status == 200
     assert decode_json(response.body)["result"]["tools"][0]["name"] == "check_stock"

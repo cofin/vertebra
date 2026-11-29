@@ -45,4 +45,5 @@ Reference documentation for Vertebra's Python packages, PyO3 extension stubs, th
 | Module / Page | Summary |
 | --- | --- |
 | **[Agent Runtime (MCP & A2A)](agent.md)** | Agent plugin and runtime loop, confirmation gates, MCP and A2A protocol services, workflow DAG execution, and session stores. |
+| **[Model Context Protocol](mcp.md)** | MCP service and transport, tool registry, continuation grants, Skills, and task configuration. |
 | **[PyO3 Native Stubs](native-stubs.md)** | Low-level Rust extension classes and functions exposed through PEP 561 `.pyi` stubs across Vertebra's compiled modules. |

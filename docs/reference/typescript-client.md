@@ -61,7 +61,8 @@ import {
 | Export | Kind | Description |
 | --- | --- | --- |
 | `HttpClient` | Class | Type-safe fetch client with automatic JSON serialization, timeout handling, and retry backoff (`baseURL`). |
-| `ClientConfig` | Type | Base URL, default headers, timeout, and `RetryConfig` options for `HttpClient`. |
+| `ClientConfig` | Type | API origin, bearer supplier, refresh hook, fetch credentials, and retry settings. |
+| `ClientCallOptions` | Type | Per-call headers, timeout, abort signal, bearer requirement, and replay controls. |
 | `RetryConfig` | Type | Maximum attempts, base delay, jitter, and retryable HTTP status codes. |
 | `RouteDefinition` | Type | Generated route descriptor containing HTTP `method` and `path` pattern. |
 | `RouteRegistry` | Type | Immutable mapping of route names to `RouteDefinition` entries. |
@@ -102,7 +103,11 @@ import {
 | `SseEventHandler` | Type | Callback signature invoked for each parsed SSE event frame. |
 | `SseMessageMeta` | Type | Event ID, event type, and retry metadata accompanying an SSE payload. |
 | `WebSocketClient` | Class | Multiplexed WebSocket client supporting pub/sub channels and automatic reconnect. |
-| `WebSocketClientOptions` | Type | WebSocket URL, protocols, heartbeat interval, and reconnect policy. |
+| `WebSocketClientOptions` | Type | Protocols, reconnect policy, ticket supplier, and native connector configuration. |
+| `WebSocketBinaryFrame` | Type | Binary frame represented as an `ArrayBuffer` or view. |
+| `WebSocketConnection` | Type | Socket interface used by a browser or custom native connector. |
+| `WebSocketConnectOptions` | Type | Per-attempt endpoint, protocol, header, and cancellation settings. |
+| `WebSocketConnector` | Type | Factory for opening a custom socket with the per-attempt settings. |
 | `PubSubWireFrame` | Type | Wire frame structure for topic subscribe, publish, and unsubscribe messages. |
 | `HotReloadClient` | Class | Development HMR client that applies CSS updates and page reloads from `vertebra-bundler`. |
 | `initHotReload` | Function | Bootstraps a singleton `HotReloadClient` in browser development mode. |
@@ -130,6 +135,9 @@ import {
 | --- | --- | --- |
 | `LiveStateClient` | Class | Synchronizes component state with `vertebra.framework.live.LiveState` over binary delta frames. |
 | `LiveStateListener` | Type | Listener callback invoked whenever a state snapshot or delta patch is applied. |
+| `LiveStateTicketOptions` | Type | Authenticated HTTP client and fixed path used for ticket issuance. |
+| `LiveStateTransportCodec` | Type | MessagePack encoder and decoder preserving 64-bit state and timestamp fields. |
+| `LiveStateTransportOptions` | Type | Room URL, topic, codec, authentication, and socket settings. |
 | `StateDeltaMessage` | Type | Decoded state transition message containing `StateOpcode`, field hash, and HLC timestamp. |
 | `StateOpcode` | Const | Numeric opcodes (`FieldSet`, `FieldDelete`, `ObjectReplace`, `SyncRequest`, `SyncResponse`, `ActionCall`, `ActionResult`, `BatchPatch`) for binary state deltas. |
 | `StateOpcodeValue` | Type | Union of valid `StateOpcode` numeric values. |
@@ -167,9 +175,14 @@ import {
 | Export | Kind | Description |
 | --- | --- | --- |
 | `McpClient` | Class | Streamable HTTP client for invoking MCP tools, reading resources, and fetching prompts. |
-| `McpClientOptions` | Type | Endpoint URL, session headers, and timeout options for `McpClient`. |
+| `McpClientOptions` | Type | Endpoint, protocol mode, per-request capabilities, bearer supplier, and input handlers. |
+| `McpCallOptions` | Type | Cancellation and interaction settings for a call. |
+| `McpClientError` | Class | MCP transport or JSON-RPC error retaining status and protocol error data. |
+| `McpInputHandler` | Type | Host callback that supplies a typed response for a continuation request. |
+| `McpInputPending` | Class | Carries an incomplete result that requires application input. |
+| `McpTask` | Type | Polled task state and any outstanding input or terminal result. |
 | `MCP_PROTOCOL_VERSION` | Const | Supported Model Context Protocol version constant. |
-| `encodeMcpHeaderValue` | Function | Base64url-encodes structured metadata headers for MCP HTTP requests. |
+| `encodeMcpHeaderValue` | Function | Encodes values requiring the MCP UTF-8 Base64 routing header envelope. |
 | `A2aClient` | Class | Agent-to-Agent client for fetching `AgentCard` metadata and managing remote tasks. |
 | `A2aClientOptions` | Type | Configuration options for `A2aClient`. |
 | `AgentStreamClient` | Class | Streams token deltas, tool call events, and confirmation tickets from `AgentRuntime`. |

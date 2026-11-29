@@ -19,7 +19,14 @@ resources. Tool JSON Schemas compile once at registration time.
 
 ```python
 from vertebra.agent.core import tool
-from vertebra.agent.mcp import PromptArgument, PromptEntry, PromptMessage, ResourceEntry, TextContent, ToolRegistry
+from vertebra.agent.mcp import (
+    PromptArgument,
+    PromptEntry,
+    PromptMessage,
+    ResourceEntry,
+    TextContent,
+    ToolRegistry,
+)
 
 registry = ToolRegistry()
 
@@ -30,7 +37,8 @@ def check_stock(sku: str) -> dict[str, int | str]:
 
 
 def restock_prompt(sku: str, quantity: str = "50") -> tuple[PromptMessage, ...]:
-    return (PromptMessage(content=TextContent(text=f"Please restock {quantity} units of {sku}.")),)
+    text = f"Please restock {quantity} units of {sku}."
+    return (PromptMessage(content=TextContent(text=text)),)
 
 
 def list_warehouses() -> str:
@@ -40,10 +48,17 @@ def list_warehouses() -> str:
 registry.register_tool(check_stock)
 registry.register_prompt(PromptEntry(
     name="restock_prompt", description="Draft a restock request.",
-    arguments=(PromptArgument(name="sku", required=True), PromptArgument(name="quantity")),
+    arguments=(
+        PromptArgument(name="sku", required=True),
+        PromptArgument(name="quantity"),
+    ),
     getter=restock_prompt,
 ))
-registry.register_resource(ResourceEntry(uri="inventory://warehouses", name="Warehouses", reader=list_warehouses))
+registry.register_resource(
+    ResourceEntry(
+        uri="inventory://warehouses", name="Warehouses", reader=list_warehouses
+    )
+)
 ```
 
 ## Transport, Extensions & CLI

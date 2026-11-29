@@ -91,6 +91,7 @@ nav = [
     ] },
     { "Agents & Native SDKs" = [
       { "Agent Runtime (MCP & A2A)" = "reference/agent.md" },
+      { "Model Context Protocol" = "reference/mcp.md" },
       { "PyO3 Native Stubs" = "reference/native-stubs.md" },
     ] },
   ] },

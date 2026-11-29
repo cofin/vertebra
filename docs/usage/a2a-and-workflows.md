@@ -34,7 +34,9 @@ card = AgentCard(
 service = A2AService(
     A2AConfig(path="/a2a", base_url="https://orders.example.com", agent_card=card)
 )
-handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/a2a/http"))
+handler = A2AHttpHandler(
+    service, bindings=A2ABindingsConfig(http_json_path="/a2a/http")
+)
 app = App()
 handler.mount(app)
 ```
@@ -116,15 +118,26 @@ def describe_order(order_id: str) -> dict[str, str]:
     return {"order_id": order_id, "status": "shipped"}
 
 
-actions = {"describe_order": WorkflowAction(tool=Tool(describe_order), version="1", side_effecting=False)}
+actions = {
+    "describe_order": WorkflowAction(
+        tool=Tool(describe_order), version="1", side_effecting=False
+    )
+}
 planner = WorkflowPlanner(
-    AgentRuntime(agent=Agent(name="planner"), model_provider=GoogleGenAIProvider(thinking=True)),
+    AgentRuntime(
+        agent=Agent(name="planner"),
+        model_provider=GoogleGenAIProvider(thinking=True),
+    ),
     actions,
 )
 store = SQLiteWorkflowCheckpointStore("workflows.db")
 engine = WorkflowEngine()
-plan = await planner.create_plan("Describe order A-23", name="order-status", context=context)
-checkpoint = await engine.run_plan(plan, actions=actions, store=store, context=context)
+plan = await planner.create_plan(
+    "Describe order A-23", name="order-status", context=context
+)
+checkpoint = await engine.run_plan(
+    plan, actions=actions, store=store, context=context
+)
 ```
 
 Pass the authenticated caller's `AgentContext` to plan execution and resume. Register MCP tools, skill actions, and A2A calls as application-owned `WorkflowAction` entries, with a visibility predicate when their availability varies by caller. A revision preserves started and completed steps. Use `plan_live_room` to resolve a LiveState room for each owner and run.

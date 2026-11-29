@@ -104,7 +104,9 @@ from vertebra.framework.realtime_auth import (
     WebViewOriginPolicy,
 )
 
-origins = WebViewOriginPolicy(tauri=True, browser_origins=("https://app.example.com",))
+origins = WebViewOriginPolicy(
+    tauri=True, browser_origins=("https://app.example.com",)
+)
 live = LiveStateTicketMount(
     audience="inventory",
     origins=origins,
@@ -160,6 +162,11 @@ shared namespace per deployment. Ticket expiry is capped by session
 expiry. The room resolver can reject revoked authority before upgrade or
 during the connection's periodic check. Return the same room instance while
 the connection still has access to it.
+
+The Apple arm64 Tauri fixture sends `tauri://localhost` from WKWebView.
+It shares one refresh across concurrent HTTP 401s, negotiates
+`vertebra.livestate.v1`, and synchronizes binary room state again after an
+expired socket obtains a new ticket.
 
 ## Key-Value Stores & Email
 
