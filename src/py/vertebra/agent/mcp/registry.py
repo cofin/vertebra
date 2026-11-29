@@ -13,6 +13,8 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import msgspec
+
 from vertebra.agent.core.schema import (
     SchemaDigestCache,
     Tool,
@@ -20,7 +22,10 @@ from vertebra.agent.core.schema import (
     ToolSpec,
     extract_ui_resource_uris,
 )
+from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    UI_EXTENSION,
     UI_MIME_TYPE,
     PromptEntry,
     ResourceEntry,
@@ -35,11 +40,19 @@ if TYPE_CHECKING:
     from vertebra.agent.runtime import ConfirmationGate
 
 __all__ = (
+    "MCPAppAudience",
     "RegistryChangeKind",
     "ToolRegistry",
 )
 
 type RegistryChangeKind = Literal["tools", "resources", "prompts"]
+type MCPAppAudience = Literal["host", "model", "app"]
+
+_MCP_APPS_REVISION = "2026-01-26"
+_MCP_APPS_SOURCE = (
+    "https://github.com/modelcontextprotocol/ext-apps/blob/87bcdc8cb626d214917f7485595169d1540db61d/"
+    "specification/2026-01-26/apps.mdx"
+)
 
 
 class ToolRegistry:
@@ -135,8 +148,72 @@ class ToolRegistry:
         """Return registered Tool descriptors sorted by name, optionally filtered by exposure."""
         return [t for _, t in self.entries(exposure=exposure)]
 
+    def apps_binding(self, configured_mime_types: Sequence[str] | None = None) -> ExtensionBinding | None:
+        """Project Apps capability from explicit policy or registered UI resources."""
+        if configured_mime_types is None:
+            configured_mime_types = (
+                *[res.mimeType for res in self._resources.values() if res.uri.startswith("ui://")],
+                *[entry.mimeType for entry in self._templates.values() if entry.uriTemplate.startswith("ui://")],
+            )
+        if UI_MIME_TYPE not in {_normalize_mime_type(mime) for mime in configured_mime_types}:
+            return None
+        return ExtensionBinding(
+            identifier=UI_EXTENSION,
+            revision=_MCP_APPS_REVISION,
+            source=_MCP_APPS_SOURCE,
+            protocol_versions=SUPPORTED_PROTOCOL_VERSIONS,
+            advertised_settings={"mimeTypes": [UI_MIME_TYPE]},
+            peer_validator=_supports_apps_mime_type,
+            capability_only=True,
+        )
+
+    @staticmethod
+    def mcp_tool_visible(
+        spec: ToolSpec, *, apps_enabled: bool, hide_app_only: bool = True, audience: MCPAppAudience = "host"
+    ) -> bool:
+        """Apply Apps visibility to both listing and dispatch for a trusted audience.
+
+        Hosts can discover and route tools for their model and App frames. An
+        application can supply the narrower audience after authenticating the
+        connection or frame. Peer capabilities alone do not authorize tools.
+        """
+        visibility = _tool_ui_visibility(spec)
+        if audience == "app":
+            return apps_enabled and "app" in visibility
+        if audience == "model":
+            return "model" in visibility
+        if "model" in visibility:
+            return True
+        return "app" in visibility and (apps_enabled or not hide_app_only)
+
+    @staticmethod
+    def project_mcp_tool(spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:
+        """Project a tool with canonical Apps metadata only for a compatible peer."""
+        item: dict[str, Any] = {"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema}
+        if spec.title is not None:
+            item["title"] = spec.title
+        if spec.output_schema is not None:
+            item["outputSchema"] = spec.output_schema
+        annotations = spec.annotations.to_mcp_dict()
+        if annotations:
+            item["annotations"] = annotations
+        metadata = dict(spec.meta or {})
+        ui = metadata.pop("ui", None)
+        legacy_uri = metadata.pop("ui/resourceUri", None)
+        if apps_enabled:
+            ui_metadata = dict(ui) if isinstance(ui, Mapping) else {}
+            if ui_metadata.get("resourceUri") is None and legacy_uri is not None:
+                ui_metadata["resourceUri"] = legacy_uri
+            if ui_metadata:
+                metadata["ui"] = ui_metadata
+        if metadata:
+            item["_meta"] = metadata
+        return item
+
     def register_resource(self, resource: ResourceEntry) -> None:
         """Register a static resource descriptor."""
+        if resource.uri.startswith("ui://") and _normalize_mime_type(resource.mimeType) == UI_MIME_TYPE:
+            resource = msgspec.structs.replace(resource, mimeType=UI_MIME_TYPE)
         self._resources[resource.uri] = resource
         res_dict = {
             "uri": resource.uri,
@@ -160,6 +237,8 @@ class ToolRegistry:
 
     def register_resource_template(self, template: ResourceTemplateEntry) -> None:
         """Register a dynamic URI template resource descriptor."""
+        if template.uriTemplate.startswith("ui://") and _normalize_mime_type(template.mimeType) == UI_MIME_TYPE:
+            template = msgspec.structs.replace(template, mimeType=UI_MIME_TYPE)
         self._templates[template.uriTemplate] = template
         tmpl_dict = {
             "uriTemplate": template.uriTemplate,
@@ -175,21 +254,25 @@ class ToolRegistry:
 
     def validate_ui_links(self, *, allowed_mime_types: Sequence[str] = (UI_MIME_TYPE,)) -> None:
         """Verify all ``ui://`` resources and tool UI resource links resolve with allowed MIME types."""
-        allowed = {mime.strip().lower() for mime in allowed_mime_types if isinstance(mime, str) and mime.strip()}
+        allowed = {_normalize_mime_type(mime) for mime in allowed_mime_types if isinstance(mime, str) and mime.strip()}
 
         for res in self._resources.values():
-            if res.uri.startswith("ui://") and res.mimeType.strip().lower() not in allowed:
+            if res.uri.startswith("ui://") and _normalize_mime_type(res.mimeType) not in allowed:
                 raise ImproperConfigurationError(
                     f"UI resource {res.uri!r} has disallowed mimeType {res.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                 )
 
         for tmpl in self._templates.values():
-            if tmpl.uriTemplate.startswith("ui://") and tmpl.mimeType.strip().lower() not in allowed:
+            if tmpl.uriTemplate.startswith("ui://") and _normalize_mime_type(tmpl.mimeType) not in allowed:
                 raise ImproperConfigurationError(
                     f"UI resource template {tmpl.uriTemplate!r} has disallowed mimeType {tmpl.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                 )
 
         for spec, _ in self.entries():
+            ui = (spec.meta or {}).get("ui")
+            if isinstance(ui, Mapping) and "visibility" in ui and _read_ui_visibility(ui["visibility"]) is None:
+                msg = f"Tool {spec.name!r} specifies invalid MCP Apps visibility; expected model and/or app"
+                raise ImproperConfigurationError(msg)
             for raw_uri in extract_ui_resource_uris(spec.meta):
                 if not isinstance(raw_uri, str) or not raw_uri.startswith("ui://") or raw_uri == "ui://":
                     raise ImproperConfigurationError(
@@ -201,7 +284,7 @@ class ToolRegistry:
                     target = matched[0] if matched is not None else None
                 if target is None:
                     raise ImproperConfigurationError(f"Tool {spec.name!r} references missing UI resource {raw_uri!r}")
-                if target.mimeType.strip().lower() not in allowed:
+                if _normalize_mime_type(target.mimeType) not in allowed:
                     raise ImproperConfigurationError(
                         f"UI resource {raw_uri!r} referenced by tool {spec.name!r} has disallowed mimeType {target.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                     )
@@ -460,3 +543,27 @@ class ToolRegistry:
         ]
         has_varargs = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
         return has_varargs or len(positional) >= 1
+
+
+def _normalize_mime_type(mime_type: str) -> str:
+    return ";".join(parameter.strip().lower() for parameter in mime_type.split(";"))
+
+
+def _supports_apps_mime_type(settings: Mapping[str, Any]) -> bool:
+    mime_types = settings.get("mimeTypes")
+    return isinstance(mime_types, list | tuple) and any(
+        isinstance(mime, str) and _normalize_mime_type(mime) == UI_MIME_TYPE for mime in mime_types
+    )
+
+
+def _read_ui_visibility(value: object) -> frozenset[str] | None:
+    if isinstance(value, list | tuple) and all(isinstance(item, str) and item in {"app", "model"} for item in value):
+        return frozenset(value)
+    return None
+
+
+def _tool_ui_visibility(spec: ToolSpec) -> frozenset[str]:
+    ui = (spec.meta or {}).get("ui")
+    if isinstance(ui, Mapping) and "visibility" in ui:
+        return _read_ui_visibility(ui["visibility"]) or frozenset()
+    return frozenset({"app", "model"})

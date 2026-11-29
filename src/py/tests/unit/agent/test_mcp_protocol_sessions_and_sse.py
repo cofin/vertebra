@@ -28,7 +28,7 @@ from vertebra.agent.core.jsonrpc import (
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
 )
-from vertebra.agent.core.schema import tool
+from vertebra.agent.core.schema import Tool, tool
 from vertebra.agent.core.sse import SseFrame, StreamLimitExceededError
 from vertebra.agent.mcp import (
     HEADER_MISMATCH,
@@ -41,7 +41,6 @@ from vertebra.agent.mcp import (
     SKILLS_EXTENSION,
     SUPPORTED_PROTOCOL_VERSIONS,
     UI_EXTENSION,
-    UI_MIME_TYPE,
     UNSUPPORTED_PROTOCOL_VERSION,
     MCPConfig,
     MCPCore,
@@ -57,6 +56,8 @@ from vertebra.agent.mcp import (
     ToolRegistry,
     encode_mcp_header_value,
 )
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ConfirmationGate
@@ -92,7 +93,12 @@ async def test_mcp_asgi_adapter_context_controls_guard(authenticated: bool) -> N
 
     core.registry.register_tool(admin_only)
     body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "admin_only"}})
-    scope: dict[str, Any] = {"type": "http", "method": "POST", "path": "/mcp", "headers": []}
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "headers": [(b"mcp-protocol-version", b"2025-11-25")],
+    }
     if authenticated:
         scope["user"] = SimpleNamespace(id="ana", roles=["admin"])
     messages: list[dict[str, Any]] = []
@@ -222,6 +228,7 @@ async def test_mcp_tool_guard_errors_map_to_typed_codes_before_confirmation_and_
         MCPHttpRequest(
             method="POST",
             path="/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25"},
             body=encode_json_bytes(
                 {
                     "jsonrpc": "2.0",
@@ -407,7 +414,7 @@ async def test_mcp_http_param_header_validation(
         MCPHttpRequest(
             method="POST",
             path="/mcp",
-            headers=headers,
+            headers={"MCP-Protocol-Version": "2025-03-26", **headers},
             body=encode_json_bytes(payload),
         )
     )
@@ -438,14 +445,24 @@ async def test_mcp_protocol_version_negotiation_echoes_supported_versions(versio
         MCPHttpRequest(
             method="POST",
             path="/mcp",
-            headers={"MCP-Protocol-Version": version},
-            body=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            headers={"MCP-Protocol-Version": version, "Mcp-Method": "tools/list", "Accept": MCP_HTTP_ACCEPT},
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/list",
+                    "params": {"_meta": modern_request_meta()} if version == MCP_PROTOCOL_VERSION else {},
+                }
+            ),
         )
     )
     assert resp.status == 200
     assert resp.headers["MCP-Protocol-Version"] == version
     decoded = decode_json(resp.body)
-    assert decoded["result"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == version
+    if version == MCP_PROTOCOL_VERSION:
+        assert decoded["result"]["resultType"] == "complete"
+    else:
+        assert decoded["result"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == version
 
 
 @pytest.mark.anyio
@@ -517,22 +534,33 @@ async def test_mcp_disabled_capabilities_omitted_and_gated_with_method_not_found
 ) -> None:
     """Disabled capability families are omitted from capabilities and return -32601 on dispatch."""
     core = MCPCore(config=MCPConfig(**config_kwargs))
-    core.register_extension("io.modelcontextprotocol/custom", {"enabled": True})
+    core.register_extension("com.example/custom", {"enabled": True})
 
     discover_resp = await core.handle(
         MCPHttpRequest(
             method="POST",
             path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}),
+            headers={
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                "Mcp-Method": "server/discover",
+                "Accept": MCP_HTTP_ACCEPT,
+            },
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "server/discover",
+                    "params": {"_meta": modern_request_meta()},
+                }
+            ),
         )
     )
     caps = decode_json(discover_resp.body)["result"]["capabilities"]
     assert disabled_key not in caps
-    assert caps["extensions"]["io.modelcontextprotocol/custom"] == {"enabled": True}
-    assert caps["extensions"][UI_EXTENSION] == {"mimeTypes": [UI_MIME_TYPE]}
+    assert "com.example/custom" not in caps.get("extensions", {})
+    assert UI_EXTENSION not in caps.get("extensions", {})
     if disabled_key == "skills":
-        assert SKILLS_EXTENSION not in caps["extensions"]
+        assert SKILLS_EXTENSION not in caps.get("extensions", {})
 
     init_resp = await core.handle(
         MCPHttpRequest(
@@ -545,8 +573,8 @@ async def test_mcp_disabled_capabilities_omitted_and_gated_with_method_not_found
     )
     init_caps = decode_json(init_resp.body)["result"]["capabilities"]
     assert disabled_key not in init_caps
-    assert init_caps["extensions"]["io.modelcontextprotocol/custom"] == {"enabled": True}
-    assert init_caps["extensions"][UI_EXTENSION] == {"mimeTypes": [UI_MIME_TYPE]}
+    assert init_caps["extensions"]["com.example/custom"] == {"enabled": True}
+    assert UI_EXTENSION not in init_caps["extensions"]
 
     call_resp = await core.handle(
         MCPHttpRequest(
@@ -832,8 +860,20 @@ async def test_mcp_legacy_invalid_session_returns_404_and_modern_strips_session(
         MCPHttpRequest(
             method="POST",
             path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28", "Mcp-Session-Id": "caller-invented-id"},
-            body=encode_json_bytes({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+            headers={
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                "Mcp-Session-Id": "caller-invented-id",
+                "Mcp-Method": "tools/list",
+                "Accept": MCP_HTTP_ACCEPT,
+            },
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/list",
+                    "params": {"_meta": modern_request_meta()},
+                }
+            ),
         )
     )
     assert modern_resp.status == 200
@@ -1238,7 +1278,8 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     flask_iter, flask_status, _ = flask_res
     assert flask_status == 200
     core.stream_broker.publish(sid, SseFrame(id="fl-1", event="message", data="flask-chunk"))
-    assert b"flask-chunk" in await anyio.to_thread.run_sync(next, iter(flask_iter))
+    flask_chunk = await anyio.to_thread.run_sync(next, iter(flask_iter))
+    assert isinstance(flask_chunk, bytes) and b"flask-chunk" in flask_chunk
     await anyio.to_thread.run_sync(cast(Any, flask_iter).close)
     assert flask_closed[0] is True
 
@@ -1348,3 +1389,169 @@ class AsyncMockBytes:
 
     async def __call__(self) -> bytes:
         return b""
+
+
+@pytest.mark.anyio
+async def test_published_modern_mcp_envelopes_require_headers_and_per_request_capabilities() -> None:
+    """Exercise published wire fields without test helpers supplying any defaults."""
+    core = MCPCore(MCPConfig(server_name="official", server_version="1.0"))
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "server/discover",
+    }
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": meta}}
+    response = await core.handle(MCPHttpRequest(headers=headers, body=encode_json_bytes(request)))
+    assert response.status == 200
+    result = decode_json(response.body)["result"]
+    assert result["resultType"] == "complete"
+    assert "2026-07-28" in result["supportedVersions"]
+    assert result["_meta"]["io.modelcontextprotocol/serverInfo"] == {"name": "official", "version": "1.0"}
+    assert result["ttlMs"] >= 0
+    assert result["cacheScope"] in {"private", "public"}
+    assert "Mcp-Session-Id" not in response.headers
+    for key in ("Mcp-Method", "MCP-Protocol-Version"):
+        invalid = {name: value for name, value in headers.items() if name != key}
+        response = await core.handle(MCPHttpRequest(headers=invalid, body=encode_json_bytes(request)))
+        assert response.status == 400
+        assert decode_json(response.body) == {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": HEADER_MISMATCH,
+                "message": decode_json(response.body)["error"]["message"],
+            },
+        }
+
+    missing_capabilities = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+    request["params"] = {"_meta": missing_capabilities}
+    response = await core.handle(MCPHttpRequest(headers=headers, body=encode_json_bytes(request)))
+    assert response.status == 400 and decode_json(response.body)["error"]["code"] == INVALID_PARAMS
+
+
+@pytest.mark.anyio
+async def test_modern_schema_mirrors_nested_typed_argument_headers() -> None:
+    """Compare the published sentinel against exactly the announced argument path."""
+    core = MCPCore()
+
+    def routed(config: dict[str, str]) -> str:
+        return config["region"]
+
+    core.registry.register_tool(
+        Tool(
+            routed,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "config": {
+                        "type": "object",
+                        "properties": {"region": {"type": "string", "x-mcp-header": "Geo"}},
+                    },
+                },
+            },
+        )
+    )
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "routed",
+    }
+    body = {
+        "jsonrpc": "2.0",
+        "id": "test",
+        "method": "tools/call",
+        "params": {
+            "name": "routed",
+            "arguments": {"config": {"region": "日本"}},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    }
+    response = await core.handle(MCPHttpRequest(headers=headers, body=encode_json_bytes(body)))
+    assert response.status == 400 and decode_json(response.body)["error"]["code"] == HEADER_MISMATCH
+    response = await core.handle(
+        MCPHttpRequest(headers={**headers, "mcp-param-GEO": "=?base64?5pel5pys?="}, body=encode_json_bytes(body))
+    )
+    assert response.status == 200
+    assert decode_json(response.body)["result"]["content"][0]["text"] == "日本"
+
+
+@pytest.mark.anyio
+async def test_modern_subscription_acknowledges_requested_notifications_and_closes_with_result() -> None:
+    """A native modern listener acknowledges first, filters updates, and closes cleanly."""
+    core = MCPCore()
+    core.registry.register_resource(ResourceEntry(uri="docs://public", name="public", reader=lambda: "hey"))
+    body = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "subscriptions/listen",
+        "params": {
+            "_meta": modern_request_meta(),
+            "notifications": {"resourceSubscriptions": ["docs://public", "docs://missing"]},
+        },
+    }
+    response = await core.handle(
+        MCPHttpRequest(
+            headers={
+                "Accept": MCP_HTTP_ACCEPT,
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                "Mcp-Method": "subscriptions/listen",
+            },
+            body=encode_json_bytes(body),
+        )
+    )
+    stream = response.stream
+    assert response.status == 200 and stream is not None
+    within = "io.modelcontextprotocol/subscriptionId"
+
+    def decode_frame(raw: bytes) -> dict[str, Any]:
+        assert raw.startswith(b"data: ")
+        return cast("dict[str, Any]", decode_json(raw.removeprefix(b"data: ").strip()))
+
+    assert decode_frame(await anext(stream)) == {
+        "jsonrpc": "2.0",
+        "method": "notifications/subscriptions/acknowledged",
+        "params": {"_meta": {within: 7}, "notifications": {"resourceSubscriptions": ["docs://public"]}},
+    }
+    assert await core.notify_resource_updated("docs://missing") == 0
+    assert await core.notify_resource_updated("docs://public") == 1
+    notification = decode_frame(await anext(stream))
+    assert notification["method"] == "notifications/resources/updated"
+    assert notification["params"]["_meta"][within] == 7
+    await core.aclose()
+    completion = decode_frame(await anext(stream))
+    assert completion["id"] == 7
+    assert completion["result"]["resultType"] == "complete"
+    assert completion["result"]["_meta"][within] == 7
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+
+
+@pytest.mark.anyio
+async def test_modern_cache_tags_do_not_replay_another_callers_representation() -> None:
+    """Reusing an application context does not carry an earlier request's MCP metadata."""
+    core = MCPCore()
+    alice = AgentContext(CallerIdentity(tenant_id="team", user_id="alice", auth_scheme="jwt"))
+    bob = AgentContext(CallerIdentity(tenant_id="team", user_id="bob", auth_scheme="jwt"))
+    headers = {"Accept": MCP_HTTP_ACCEPT, "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": "tools/list"}
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/list",
+        "params": {"_meta": modern_request_meta(capabilities={"roots": {}})},
+    }
+    received = await core.handle(MCPHttpRequest(headers=headers, body=encode_json_bytes(payload), context=alice))
+    assert decode_json(received.body)["result"]["cacheScope"] == "private"
+    assert alice.metadata == {}
+    headers["If-None-Match"] = received.headers["ETag"]
+    payload["id"] = 12
+    response = await core.handle(MCPHttpRequest(headers=headers, body=encode_json_bytes(payload), context=alice))
+    assert response.status == 304
+    response = await core.handle(MCPHttpRequest(headers=headers, body=encode_json_bytes(payload), context=bob))
+    assert response.status == 200 and response.headers["ETag"] != received.headers["ETag"]

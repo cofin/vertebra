@@ -5,7 +5,7 @@ protocol version constants, and server configurations across MCP 2026-07-28 and
 legacy Streamable HTTP protocol revisions.
 """
 
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -14,7 +14,11 @@ from vertebra.cache._sync import _parse_url_scheme
 from vertebra.typing import FrozenBaseStruct
 
 if TYPE_CHECKING:
+    from vertebra.agent.core.context import AgentContext
     from vertebra.agent.core.identity import IdentitySource
+    from vertebra.agent.core.schema import ToolSpec
+    from vertebra.agent.mcp.extensions import ExtensionBinding
+    from vertebra.agent.mcp.mrtr import MRTRManager
 
 __all__ = [
     "HEADER_MISMATCH",
@@ -155,8 +159,16 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Maximum number of active resource URI subscriptions permitted per session."""
     subscription_authorizer: Callable[..., Any] | None = None
     """Optional sync or async callable authorizing resource subscription requests."""
-    ui_mime_types: tuple[str, ...] = (UI_MIME_TYPE,)
-    """Allowed MIME types for SEP-1865 ``ui://`` app resources; empty disables the UI extension."""
+    ui_mime_types: tuple[str, ...] | None = None
+    """Explicit UI MIME policy. None enables Apps for registered UI resources, and an empty tuple disables it."""
+    extensions: tuple["ExtensionBinding", ...] = ()
+    """Explicitly installed MCP protocol extension bindings."""
+    continuation: "MRTRManager | None" = None
+    """Continuation manager for stateless multi-round-trip tool, prompt, and resource operations."""
+    task_promoter: "Callable[[ToolSpec, Mapping[str, Any], AgentContext], bool | Awaitable[bool]] | None" = None
+    """Application policy choosing which authorized tool calls return an asynchronous task."""
+    skill_resource_authorizer: "Callable[[AgentContext, str], bool | Awaitable[bool]] | None" = None
+    """Optional caller policy for the modern Skills resource and manifest projection."""
     hide_app_only_tools: bool = True
     """Hide app-only tools from ``tools/list`` when caller capabilities lack the UI extension."""
     cache_url: str | None = None
@@ -191,7 +203,7 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
             raise ValueError("MCPConfig.max_subscriptions_per_session must be non-negative")
         if self.subscription_authorizer is not None and not callable(self.subscription_authorizer):
             raise TypeError("MCPConfig.subscription_authorizer must be callable")
-        for mime in self.ui_mime_types:
+        for mime in self.ui_mime_types or ():
             if not isinstance(mime, str) or not mime.strip():
                 raise ValueError("MCPConfig.ui_mime_types entries must be non-empty strings")
 

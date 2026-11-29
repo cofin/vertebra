@@ -5616,6 +5616,7 @@ litestar = [
 ]
 mcp = [
     { name = "litestar-mcp" },
+    { name = "pyyaml" },
 ]
 mssql = [
     { name = "vertebra-mssql" },
@@ -5768,6 +5769,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "pytest-databases" },
     { name = "pytest-xdist" },
+    { name = "pyyaml" },
     { name = "ruff" },
     { name = "sqlalchemy" },
     { name = "sqlalchemy-bigquery", marker = "python_full_version < '3.14'" },
@@ -5828,6 +5830,7 @@ test = [
     { name = "pytest-cov" },
     { name = "pytest-databases" },
     { name = "pytest-xdist" },
+    { name = "pyyaml" },
     { name = "sqlalchemy" },
     { name = "sqlalchemy-bigquery", marker = "python_full_version < '3.14'" },
     { name = "sqlalchemy-spanner", marker = "python_full_version < '3.14'" },
@@ -5875,6 +5878,7 @@ requires-dist = [
     { name = "pydantic", marker = "extra == 'fastapi'", specifier = ">=2.9.0" },
     { name = "pydantic", marker = "extra == 'pydantic'", specifier = ">=2.9.0" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'iap'", specifier = ">=2.9.0" },
+    { name = "pyyaml", marker = "extra == 'mcp'", specifier = ">=6.0" },
     { name = "rich", specifier = ">=13.0" },
     { name = "rich-click", specifier = ">=1.7" },
     { name = "rloop", marker = "sys_platform != 'win32' and extra == 'rloop'", specifier = ">=0.5.0" },
@@ -5968,6 +5972,7 @@ dev = [
     { name = "pytest-cov", specifier = ">=5.0" },
     { name = "pytest-databases", specifier = ">=0.20.0b3" },
     { name = "pytest-xdist", specifier = ">=3.6.1" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff" },
     { name = "sqlalchemy", specifier = ">=2.1.0" },
     { name = "sqlalchemy-bigquery", marker = "python_full_version < '3.14'" },
@@ -6026,6 +6031,7 @@ test = [
     { name = "pytest-cov", specifier = ">=5.0" },
     { name = "pytest-databases", specifier = ">=0.20.0b3" },
     { name = "pytest-xdist", specifier = ">=3.6.1" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "sqlalchemy", specifier = ">=2.1.0" },
     { name = "sqlalchemy-bigquery", marker = "python_full_version < '3.14'" },
     { name = "sqlalchemy-spanner", marker = "python_full_version < '3.14'" },

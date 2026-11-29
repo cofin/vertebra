@@ -63,6 +63,8 @@ from vertebra.agent.mcp import (
     resource,
 )
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ConfirmationGate
@@ -74,6 +76,24 @@ from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
+def _modern_request(
+    method: str,
+    *,
+    params: dict[str, Any] | None = None,
+    request_id: int | None = 1,
+) -> tuple[dict[str, str], bytes]:
+    fields = dict(params or {})
+    fields["_meta"] = {**modern_request_meta(), **fields.get("_meta", {})}
+    headers = {"Accept": MCP_HTTP_ACCEPT, "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": method}
+    name_field = MCP_NAME_FIELDS.get(method)
+    if name_field is not None and isinstance(fields.get(name_field), str):
+        headers["Mcp-Name"] = fields[name_field]
+    frame: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": fields}
+    if request_id is not None:
+        frame["id"] = request_id
+    return headers, encode_json_bytes(frame)
+
+
 async def _post_mcp(
     core: MCPCore,
     body: bytes | dict[str, Any],
@@ -81,10 +101,18 @@ async def _post_mcp(
     headers: dict[str, str] | None = None,
     context: AgentContext | None = None,
 ) -> MCPHttpResponse:
+    supplied = headers or {}
     raw = body if isinstance(body, bytes) else encode_json_bytes(body)
-    return await core.handle(
-        MCPHttpRequest(method="POST", path="/mcp", headers=headers or {}, body=raw, context=context)
-    )
+    decoded = decode_json(raw)
+    version = supplied.get("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+    if (
+        version == MCP_PROTOCOL_VERSION
+        and isinstance(decoded, dict)
+        and decoded.get("method") != "notifications/initialized"
+    ):
+        defaults, raw = _modern_request(decoded["method"], params=decoded.get("params"), request_id=decoded.get("id"))
+        supplied = {**defaults, **supplied}
+    return await core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=supplied, body=raw, context=context))
 
 
 @pytest.mark.anyio
@@ -99,14 +127,11 @@ async def test_mcp_core_discover_and_removed_2024_methods() -> None:
     assert isinstance(discover_resp, MCPHttpResponse)
     assert discover_resp.status == 200
     discover_res = decode_json(discover_resp.body)["result"]
-    assert discover_res["protocolVersion"] == "2026-07-28"
-    assert discover_res["serverInfo"]["name"] == "test-mcp"
-    assert discover_res["serverInfo"]["version"] == "1.2.3"
-    assert discover_res["counts"]["tools"] == 0
-    assert discover_res["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
-    assert discover_res["_meta"]["resultType"] == "server/discover"
-    assert discover_res["_meta"]["ttlMs"] == 60000
-    assert discover_res["_meta"]["cacheScope"] == "public"
+    assert "2026-07-28" in discover_res["supportedVersions"]
+    assert discover_res["_meta"]["io.modelcontextprotocol/serverInfo"] == {"name": "test-mcp", "version": "1.2.3"}
+    assert discover_res["resultType"] == "complete"
+    assert discover_res["ttlMs"] == 60000
+    assert discover_res["cacheScope"] == "public"
 
 
 @pytest.mark.parametrize(
@@ -337,17 +362,19 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     )
     assert batch_resp.status == 400
 
+    discovery_headers, discovery_body = _modern_request("server/discover")
     discover_status, discover_headers, _ = await _hpost(
-        {"Origin": "https://app.example.com"},
-        b'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}',
+        {**discovery_headers, "Origin": "https://app.example.com"},
+        discovery_body,
     )
     assert discover_status == 200
     etag = discover_headers.get("ETag")
     assert etag is not None
 
+    _, new_id_body = _modern_request("server/discover", request_id=2)
     not_mod_status, _, not_mod_body = await _hpost(
-        {"Origin": "https://app.example.com", "If-None-Match": etag},
-        b'{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}',
+        {**discovery_headers, "Origin": "https://app.example.com", "If-None-Match": etag},
+        new_id_body,
     )
     assert not_mod_status == 304
     assert not_mod_body == b""
@@ -807,13 +834,11 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
     get_mcp = route_map[("GET", "/mcp")]
     get_wk = route_map[("GET", "/.well-known/mcp.json")]
 
-    status_disc, headers_disc, body_disc = await post_mcp(
-        body=b'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}',
-        headers={"content-type": "application/json"},
-    )
+    discovery_headers, discovery_body = _modern_request("server/discover")
+    status_disc, headers_disc, body_disc = await post_mcp(body=discovery_body, headers=discovery_headers)
     assert status_disc == 200
     assert "ETag" in headers_disc
-    assert decode_json(body_disc)["result"]["protocolVersion"] == "2026-07-28"
+    assert "2026-07-28" in decode_json(body_disc)["result"]["supportedVersions"]
 
     status_origin, _, _ = await post_mcp(
         body=b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
@@ -825,10 +850,8 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
     assert status_get == 405
     assert "POST" in headers_get.get("Allow", "")
 
-    status_notif, _, body_notif = await post_mcp(
-        body=b'{"jsonrpc":"2.0","method":"notifications/cancelled"}',
-        headers={"content-type": "application/json"},
-    )
+    notification_headers, notification_body = _modern_request("notifications/cancelled", request_id=None)
+    status_notif, _, body_notif = await post_mcp(body=notification_body, headers=notification_headers)
     assert status_notif == 202
     assert body_notif == b""
 
@@ -960,7 +983,7 @@ async def test_mcp_core_binds_agent_context(entrypoint: str, user_id: str | None
     try:
         payload: bytes | None
         if entrypoint == "handle":
-            response = await core.handle(MCPHttpRequest(method="POST", path="/mcp", body=body, context=context))
+            response = await _post_mcp(core, body, context=context)
             payload = response.body
         else:
             payload = await core.handle_payload(body, context=context)
@@ -1157,6 +1180,7 @@ async def test_mcp_adapters_propagate_agent_context(surface: str, identity_case:
         "path": "/mcp",
         "headers": [
             (b"content-type", b"application/json"),
+            (b"mcp-protocol-version", b"2025-11-25"),
             (b"x-goog-authenticated-user-email", b"ana@example.com"),
             (b"x-vertebra-mtls-subject", b"CN=svc"),
             (b"x-user", b"erin"),
@@ -1203,6 +1227,7 @@ def test_mcp_wsgi_adapters_propagate_agent_context(surface: str) -> None:
                 "REQUEST_METHOD": "POST",
                 "PATH_INFO": "/mcp",
                 "REMOTE_USER": "carol",
+                "HTTP_MCP_PROTOCOL_VERSION": "2025-11-25",
                 "REMOTE_ADDR": "10.0.0.5",
                 "HTTP_X_VERTEBRA_MTLS_SUBJECT": "CN=svc",
                 "wsgi.input": io.BytesIO(body),
@@ -1217,7 +1242,7 @@ def test_mcp_wsgi_adapters_propagate_agent_context(surface: str) -> None:
             "/mcp",
             method="POST",
             data=body,
-            headers={"x-vertebra-mtls-subject": "CN=svc"},
+            headers={"x-vertebra-mtls-subject": "CN=svc", "MCP-Protocol-Version": "2025-11-25"},
             environ_overrides={"REMOTE_ADDR": "10.0.0.5", "REMOTE_USER": "carol"},
         ):
             result = app.handle_flask_view()
@@ -1226,11 +1251,17 @@ def test_mcp_wsgi_adapters_propagate_agent_context(surface: str) -> None:
         expected = "carol|CN=svc"
     else:
         result = app.handle_flask_view(
-            SimpleNamespace(method="POST", path="/mcp", headers={"x-vertebra-mtls-subject": "CN=svc"}, body=body)
+            SimpleNamespace(
+                method="POST",
+                path="/mcp",
+                headers={"x-vertebra-mtls-subject": "CN=svc", "MCP-Protocol-Version": "2025-11-25"},
+                body=body,
+            )
         )
         assert isinstance(result, tuple)
         payload = result[0]
         expected = "None|None"
+    assert isinstance(payload, bytes)
     assert decode_json(payload)["result"]["content"][0]["text"] == expected
 
 
@@ -1253,7 +1284,9 @@ def test_mcp_native_request_adapter_propagates_explicit_identity() -> None:
 
     core.registry.register_tool(whoami)
     body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
-    request = NativeRequest.from_parts("POST", "/mcp", body=body, headers=[("x-user", "ana")])
+    request = NativeRequest.from_parts(
+        "POST", "/mcp", body=body, headers=[("x-user", "ana"), ("mcp-protocol-version", "2025-11-25")]
+    )
     response = WsgiMCPApp(core).handle_vertebra_request(request)
     assert decode_json(bytes(response.body))["result"]["content"][0]["text"] == "ana"
 
@@ -1275,7 +1308,11 @@ async def test_native_plugin_context_and_delete_route(trusted: bool) -> None:
     plugin.mount_native(app)
     routes = {(route.method.upper(), route.path): route.handler for route in app.routes}
     assert ("DELETE", "/mcp") in routes
-    headers = {"x-test-email": "ana@example.com", "x-goog-authenticated-user-email": "ana@example.com"}
+    headers = {
+        "x-test-email": "ana@example.com",
+        "x-goog-authenticated-user-email": "ana@example.com",
+        "MCP-Protocol-Version": "2025-11-25",
+    }
     header_obj = SimpleNamespace(as_dict=lambda: headers) if trusted else headers
     status, _, raw = await routes[("POST", "/mcp")](
         body=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}}),
@@ -1284,7 +1321,7 @@ async def test_native_plugin_context_and_delete_route(trusted: bool) -> None:
     assert status == 200
     assert decode_json(raw)["result"]["content"][0]["text"] == ("ana@example.com" if trusted else "None")
     delete_status, _, _ = await routes[("DELETE", "/mcp")](headers={})
-    assert delete_status == 400
+    assert delete_status == 405
     delete_missing_status, _, _ = await routes[("DELETE", "/mcp")](headers={"Mcp-Session-Id": "missing"})
     assert delete_missing_status == 404
 
@@ -1305,30 +1342,24 @@ def test_litestar_fallback_preserves_core_responses_and_context() -> None:
         assert notified.content == b""
         forbidden = client.post("/mcp", content=b"{}", headers={"Origin": "https://evil.example.com"})
         assert forbidden.status_code == 403
-        listed = client.post(
-            "/mcp",
-            content=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-        )
+        list_headers, list_body = _modern_request("tools/list")
+        listed = client.post("/mcp", content=list_body, headers=list_headers)
         assert listed.status_code == 200
         assert listed.headers["mcp-protocol-version"] == "2026-07-28"
         cached = client.post(
             "/mcp",
-            content=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
-            headers={"If-None-Match": listed.headers["etag"]},
+            content=list_body,
+            headers={**list_headers, "If-None-Match": listed.headers["etag"]},
         )
         assert cached.status_code == 304
         assert cached.content == b""
-        called = client.post(
-            "/mcp",
-            content=b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami"}}',
-            headers={"x-user": "ana"},
-        )
+        call_headers, call_body = _modern_request("tools/call", params={"name": "whoami"}, request_id=2)
+        called = client.post("/mcp", content=call_body, headers={**call_headers, "x-user": "ana"})
         assert called.json()["result"]["content"][0]["text"] == "ana"
         refused_get = client.get("/mcp")
         assert refused_get.status_code == 405
-        assert refused_get.headers["allow"] == "POST, DELETE, OPTIONS"
+        assert refused_get.headers["allow"] == "POST, OPTIONS"
         refused_delete = client.delete("/mcp")
-        assert refused_delete.status_code == 400
+        assert refused_delete.status_code == 405
         missing_delete = client.delete("/mcp", headers={"Mcp-Session-Id": "missing"})
         assert missing_delete.status_code == 404

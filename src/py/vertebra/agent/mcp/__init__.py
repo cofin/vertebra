@@ -4,6 +4,8 @@ This package provides native registries, handlers, Streamable HTTP/stdio transpo
 progressive skills catalog, durable tasks, and controllers.
 """
 
+from typing import TYPE_CHECKING, Any
+
 from vertebra.agent.mcp.bridge import run_stdio_http_bridge
 from vertebra.agent.mcp.client import (
     MCPStreamableHttpClient,
@@ -20,6 +22,7 @@ from vertebra.agent.mcp.controllers import (
     prompt,
     resource,
 )
+from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionMethod, ExtensionToolHook, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,
     LEGACY_ONLY_METHODS,
@@ -50,7 +53,7 @@ from vertebra.agent.mcp.models import (
     TextContent,
     ToolCallOutput,
 )
-from vertebra.agent.mcp.registry import RegistryChangeKind, ToolRegistry
+from vertebra.agent.mcp.registry import MCPAppAudience, RegistryChangeKind, ToolRegistry
 from vertebra.agent.mcp.routes import (
     AsgiMCPApp,
     MCPHttpHandler,
@@ -99,6 +102,10 @@ from vertebra.agent.mcp.webmcp import (
     build_webmcp_manifest,
     render_webmcp_manifest_json,
 )
+from vertebra.utils.module_loader import ensure_module
+
+if TYPE_CHECKING:
+    from vertebra.agent.mcp.mrtr import MCPInputRequest, MCPInputRequired, MCPStepContinuation, MRTRManager
 
 __all__ = [
     "CONFIRMATION_REQUIRED",
@@ -120,14 +127,22 @@ __all__ = [
     "AsgiMCPApp",
     "BlobContent",
     "ContentBlock",
+    "ExtensionBinding",
+    "ExtensionMethod",
+    "ExtensionToolHook",
     "FilesystemSkillSource",
+    "MCPAppAudience",
     "MCPConfig",
     "MCPCore",
+    "MCPExtensionRegistry",
     "MCPHttpHandler",
+    "MCPInputRequest",
+    "MCPInputRequired",
     "MCPSession",
     "MCPSessionStore",
     "MCPSkillsConfig",
     "MCPStreamableHttpClient",
+    "MCPStepContinuation",
     "MCPTaskConfig",
     "MCPTaskStatus",
     "MCPTaskStore",
@@ -135,6 +150,7 @@ __all__ = [
     "MCPHttpResponse",
     "MCPIcon",
     "MCPLogLevel",
+    "MRTRManager",
     "NegotiatedProtocol",
     "PromptArgument",
     "PromptController",
@@ -180,3 +196,15 @@ __all__ = [
     "run_stdio_http_bridge",
     "run_stdio_server",
 ]
+
+_MRTR_EXPORTS = frozenset({"MCPInputRequest", "MCPInputRequired", "MCPStepContinuation", "MRTRManager"})
+
+
+def __getattr__(name: str) -> Any:
+    """Load authenticated multi-round-trip support only when requested."""
+    if name in _MRTR_EXPORTS:
+        value = getattr(ensure_module("vertebra.agent.mcp.mrtr"), name)
+        globals()[name] = value
+        return value
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
