@@ -9,8 +9,8 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra._typing import PreconditionError
 from vertebra.cache._types import CacheStats
+from vertebra.typing import PreconditionError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Self
 
-from vertebra._typing import PreconditionError
 from vertebra.cache._sync import (
     _APPEND_CAPPED_SCRIPT,
     _CAPPED_PROBES,
@@ -33,6 +32,7 @@ from vertebra.cache._sync import (
     _resolve_px_ms,
 )
 from vertebra.cache._types import CacheStats
+from vertebra.typing import PreconditionError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

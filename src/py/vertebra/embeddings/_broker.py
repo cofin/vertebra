@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib
 import os
 import sys
 import threading
@@ -19,7 +18,7 @@ import msgspec
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.server._gil_audit import is_free_threaded
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
@@ -581,9 +580,8 @@ def _unlink_shm_segment(shm_name: str) -> None:
     clean_name = shm_name.lstrip("/")
     if not clean_name:
         return
-    try:
-        posixshmem = importlib.import_module("_posixshmem")
-    except ImportError:
+    posixshmem = import_optional("_posixshmem")
+    if posixshmem is None:
         return
     with contextlib.suppress(OSError):
         posixshmem.shm_unlink(f"/{clean_name}")
