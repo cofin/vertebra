@@ -3,12 +3,12 @@
 import asyncio
 import base64
 import binascii
+import contextvars
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, aclosing, contextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import msgspec
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
@@ -16,10 +16,9 @@ from a2a.types import a2a_pb2 as proto
 from a2a.utils import errors
 from a2a.utils.proto_utils import to_stream_response, validate_proto_required_fields
 from google.protobuf.json_format import MessageToDict, ParseDict
-from google.protobuf.message import Message as ProtobufMessage
 from google.protobuf.struct_pb2 import Struct, Value
 
-from vertebra.agent.a2a import models
+from vertebra.agent.a2a import models, wire
 from vertebra.agent.a2a.service import (
     CONTENT_TYPE_NOT_SUPPORTED,
     EXTENDED_CARD_NOT_CONFIGURED,
@@ -343,11 +342,121 @@ def build_agent_card(
 
 def serialize_push_event(event: models.TaskStatusUpdateEvent | models.TaskArtifactUpdateEvent) -> tuple[bytes, str]:
     """Deliver the same A2A event envelope used by the streaming bindings."""
-    return encode_json_bytes(MessageToDict(to_stream_response(_event_to_wire(event)))), "application/a2a+json"
+    try:
+        return wire.encode_stream_event(event), "application/a2a+json"
+    except wire.WireShapeError:
+        return encode_json_bytes(MessageToDict(to_stream_response(_event_to_wire(event)))), "application/a2a+json"
+
+
+class A2ACall(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Transport-neutral facts of one A2A request that the model operations authorize against."""
+
+    headers: Mapping[str, str]
+    transport: str
+    context: AgentContext | None = None
+    load_context: Callable[[], Awaitable[AgentContext]] | None = None
+    tenant: str = ""
+    requested_extensions: frozenset[str] = frozenset()
+
+
+def _call_from_server_context(context: ServerCallContext) -> A2ACall:
+    state = context.state
+    identity = state.get(AGENT_CONTEXT)
+    return A2ACall(
+        headers=state.get("headers", {}),
+        transport=str(state.get(TRANSPORT, "")),
+        context=identity if isinstance(identity, AgentContext) else None,
+        load_context=state.get(AGENT_CONTEXT_LOADER),
+        tenant=context.tenant or "",
+        requested_extensions=frozenset(context.requested_extensions),
+    )
+
+
+def _event_or_message_to_wire(event: models.Message | models.A2ATaskEvent) -> WireEvent:
+    return _message_to_wire(event) if isinstance(event, models.Message) else _event_to_wire(event)
+
+
+type _StreamSetup = Callable[
+    [],
+    Awaitable[tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]],
+]
+
+
+class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
+    """Events of one streaming A2A operation, owning its RPC span.
+
+    The span is entered in a setup task that runs in a copied `contextvars.Context`, and `aclose`
+    exits it in that same `Context`, so any task may consume the stream. Callers close the stream
+    in `finally`.
+    """
+
+    __slots__ = ("_closed", "_context", "_failure", "_finished", "_first", "_source", "_span")
+
+    def __init__(
+        self,
+        context: contextvars.Context,
+        span: AbstractContextManager[Any],
+        first: models.Message | models.A2ATaskEvent,
+        source: AsyncGenerator[models.A2ATaskEvent] | None,
+    ) -> None:
+        self._context = context
+        self._span = span
+        self._first: models.Message | models.A2ATaskEvent | None = first
+        self._source = source
+        self._closed = False
+        self._finished = False
+        self._failure: BaseException | None = None
+
+    def __aiter__(self) -> "A2AEventStream":
+        return self
+
+    async def __anext__(self) -> models.Message | models.A2ATaskEvent:
+        """Return the buffered first event once, then the service's next event."""
+        first = self._first
+        if first is not None:
+            self._first = None
+            return first
+        source = self._source
+        if source is None or self._closed:
+            self._finished = True
+            raise StopAsyncIteration
+        try:
+            with _service_errors():
+                return await anext(source)
+        except StopAsyncIteration:
+            self._finished = True
+            raise
+        except BaseException as exc:
+            self._failure = exc
+            raise
+
+    async def aclose(self) -> None:
+        """Close the service generator, then exit the span with the stream's failure, if any."""
+        if self._closed:
+            return
+        self._closed = True
+        failure = self._failure
+        if failure is None and not self._finished:
+            failure = GeneratorExit()
+        try:
+            if self._source is not None:
+                await self._source.aclose()
+        finally:
+            self._context.run(
+                self._span.__exit__,
+                type(failure) if failure is not None else None,
+                failure,
+                failure.__traceback__ if failure is not None else None,
+            )
 
 
 class A2ARequestHandler(RequestHandler):
-    """Map all A2A operations to the caller-scoped Vertebra task service."""
+    """Map all A2A operations to the caller-scoped Vertebra task service.
+
+    The model operations (`send`, `open_send_stream`, `task`, ...) are transport-neutral and run
+    the version, extension, tenant, capability, and input-mode checks, the RPC span, and the
+    service error mapping. The protobuf `on_*` methods validate, convert, and call them.
+    """
 
     def __init__(
         self,
@@ -374,57 +483,24 @@ class A2ARequestHandler(RequestHandler):
         interfaces = self._resolve_interfaces(headers) if self._resolve_interfaces is not None else ()
         return build_agent_card(self.service, self.options, interfaces=interfaces, headers=headers, extended=extended)
 
-    def _observe_rpc(self, operation: str, context: ServerCallContext) -> AbstractContextManager["TraceContext"]:
-        return self.service.telemetry.span_rpc("a2a", operation, headers=context.state.get("headers"))
+    def _observe_rpc(self, operation: str, call: A2ACall) -> AbstractContextManager["TraceContext"]:
+        return self.service.telemetry.span_rpc("a2a", operation, headers=call.headers)
 
-    async def _observe_stream(
-        self, operation: str, context: ServerCallContext, source: AsyncGenerator[WireEvent]
-    ) -> AsyncGenerator[WireEvent]:
-        """Keep the stream and its span in one task even when the transport changes consumers."""
-        sender, receiver = anyio.create_memory_object_stream[WireEvent](0)
-
-        async def produce() -> Exception | None:
-            async with sender:
-                try:
-                    with self._observe_rpc(operation, context):
-                        async with aclosing(source):
-                            async for event in source:
-                                await sender.send(event)
-                except Exception as error:
-                    return error
-            return None
-
-        producer = asyncio.create_task(produce())
-        async with receiver:
-            try:
-                async for event in receiver:
-                    yield event
-                if (error := await producer) is not None:
-                    raise error
-            finally:
-                if not producer.done():
-                    producer.cancel()
-                    with anyio.CancelScope(shield=True), suppress(asyncio.CancelledError):
-                        await producer
-
-    async def _context(self, request: ProtobufMessage, context: ServerCallContext) -> tuple[AgentContext, str]:
-        headers = context.state.get("headers", {})
+    async def _authorize(self, call: A2ACall, field_tenant: str) -> tuple[AgentContext, str]:
+        headers = call.headers
         version = headers.get("a2a-version") or headers.get("A2A-Version") or "0.3"
         if not isinstance(version, str) or _VERSION.fullmatch(version.strip()) is None:
             raise errors.VersionNotSupportedError("This interface supports A2A version 1.0")
-        missing = {ext.uri for ext in self._capabilities.extensions if ext.required} - context.requested_extensions
+        missing = {ext.uri for ext in self._capabilities.extensions if ext.required} - call.requested_extensions
         if missing:
             raise errors.ExtensionSupportRequiredError(data={"requiredExtensions": sorted(missing)})
-        validate_proto_required_fields(request)
-        identity = context.state.get(AGENT_CONTEXT)
-        if identity is None and (load_context := context.state.get(AGENT_CONTEXT_LOADER)) is not None:
-            identity = await load_context()
-            context.state[AGENT_CONTEXT] = identity
+        identity = call.context
+        if identity is None and call.load_context is not None:
+            identity = await call.load_context()
         caller = identity if isinstance(identity, AgentContext) else AgentContext()
-        field_tenant = str(getattr(request, "tenant", ""))
-        if context.tenant and field_tenant and context.tenant != field_tenant:
+        if call.tenant and field_tenant and call.tenant != field_tenant:
             raise errors.InvalidParamsError("Conflicting tenant selectors")
-        tenant = context.tenant or field_tenant
+        tenant = call.tenant or field_tenant
         if tenant and (not caller.identity.is_authenticated or tenant != caller.identity.tenant_id):
             authorizer = self.options.authorize_tenant
             if authorizer is None or not caller.identity.is_authenticated:
@@ -442,33 +518,218 @@ class A2ARequestHandler(RequestHandler):
         if not self._capabilities.push_notifications:
             raise errors.PushNotificationNotSupportedError
 
-    def _incoming(self, params: proto.SendMessageRequest) -> tuple[models.Message, models.A2ASendOptions]:
+    def _require_streaming(self) -> None:
+        if not self._capabilities.streaming:
+            raise errors.UnsupportedOperationError("A2A streaming is disabled")
+
+    def _accept(self, message: models.Message, options: models.A2ASendOptions) -> None:
+        if message.role != "user" or not message.parts:
+            raise errors.InvalidParamsError("A2A send requires a user message with at least one part")
         if self._input_modes:
-            for part in params.message.parts:
-                kind = self._media_type(part.media_type)
+            for part in message.parts:
+                kind = self._media_type(part.media_type or "")
                 general = kind.partition("/")[0] + "/*"
                 if kind and not self._input_modes.intersection((kind, general, "*/*")):
                     raise errors.ContentTypeNotSupportedError
-        options = _send_options(params)
         if options.push_notification_config is not None:
             self._require_push()
-        return _message_from_wire(params.message), options
+
+    async def _open_stream(self, operation: str, call: A2ACall, setup: _StreamSetup) -> A2AEventStream:
+        context = contextvars.copy_context()
+        span = self._observe_rpc(operation, call)
+
+        async def enter() -> tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]:
+            span.__enter__()
+            try:
+                return await setup()
+            except BaseException as exc:
+                span.__exit__(type(exc), exc, exc.__traceback__)
+                raise
+
+        first, source = await asyncio.get_running_loop().create_task(enter(), context=context)
+        return A2AEventStream(context, span, first, source)
+
+    @staticmethod
+    async def _first_event(
+        source: AsyncGenerator[models.A2ATaskEvent],
+    ) -> tuple[models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent]]:
+        try:
+            return await anext(source), source
+        except BaseException:
+            await source.aclose()
+            raise
+
+    async def send(
+        self,
+        call: A2ACall,
+        message: models.Message,
+        options: models.A2ASendOptions,
+        *,
+        field_tenant: str = "",
+    ) -> models.Task | models.Message:
+        """Start or continue a task, or return a standalone reply, for the authorized caller."""
+        with self._observe_rpc("SendMessage", call):
+            caller, tenant = await self._authorize(call, field_tenant)
+            self._accept(message, options)
+            with _service_errors():
+                reply = await self.service.respond_direct(message, caller, tenant=tenant, options=options)
+                if reply is not None:
+                    return reply
+                return await self.service.send_message(message, caller, tenant=tenant, options=options)
+
+    async def open_send_stream(
+        self,
+        call: A2ACall,
+        message: models.Message,
+        options: models.A2ASendOptions,
+        *,
+        field_tenant: str = "",
+    ) -> A2AEventStream:
+        """Send a message and return its stream; the first event is ready without suspending."""
+
+        async def setup() -> tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]:
+            caller, tenant = await self._authorize(call, field_tenant)
+            self._require_streaming()
+            self._accept(message, options)
+            with _service_errors():
+                reply = await self.service.respond_direct(message, caller, tenant=tenant, options=options)
+                if reply is not None:
+                    return reply, None
+                return await self._first_event(
+                    self.service.send_streaming_message(message, caller, tenant=tenant, options=options)
+                )
+
+        return await self._open_stream("SendStreamingMessage", call, setup)
+
+    async def open_task_stream(self, call: A2ACall, task_id: str, *, field_tenant: str = "") -> A2AEventStream:
+        """Subscribe to a caller-owned task; the first event is its snapshot."""
+
+        async def setup() -> tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]:
+            caller, tenant = await self._authorize(call, field_tenant)
+            self._require_streaming()
+            with _service_errors():
+                return await self._first_event(self.service.subscribe_to_task(task_id, caller, tenant=tenant))
+
+        return await self._open_stream("SubscribeToTask", call, setup)
+
+    async def task(
+        self, call: A2ACall, task_id: str, *, history_length: int | None = None, field_tenant: str = ""
+    ) -> models.Task:
+        """Fetch a caller-owned task with the requested history."""
+        with self._observe_rpc("GetTask", call):
+            caller, tenant = await self._authorize(call, field_tenant)
+            with _service_errors():
+                return self.service.get_task(task_id, caller, tenant=tenant, history_length=history_length)
+
+    async def tasks(
+        self,
+        call: A2ACall,
+        *,
+        context_id: str | None,
+        status: models.TaskState | None,
+        page_size: int,
+        page_token: str | None,
+        history_length: int | None,
+        include_artifacts: bool,
+        status_timestamp_after: str | None,
+        field_tenant: str = "",
+    ) -> models.A2ATaskPage:
+        """List the caller's tasks newest first and return a server-issued page."""
+        with self._observe_rpc("ListTasks", call):
+            caller, tenant = await self._authorize(call, field_tenant)
+            with _service_errors():
+                return self.service.list_tasks(
+                    caller,
+                    tenant=tenant,
+                    context_id=context_id,
+                    status=status,
+                    page_size=page_size,
+                    page_token=page_token,
+                    history_length=history_length,
+                    include_artifacts=include_artifacts,
+                    status_timestamp_after=status_timestamp_after,
+                )
+
+    async def cancel(self, call: A2ACall, task_id: str, *, field_tenant: str = "") -> models.Task:
+        """Cancel a caller-owned task and return its persisted terminal state."""
+        with self._observe_rpc("CancelTask", call):
+            caller, tenant = await self._authorize(call, field_tenant)
+            with _service_errors():
+                return await self.service.cancel_task(task_id, caller, tenant=tenant)
+
+    async def create_push_config(
+        self,
+        call: A2ACall,
+        task_id: str,
+        config: models.PushNotificationConfig,
+        *,
+        config_id: str | None = None,
+        field_tenant: str = "",
+    ) -> models.TaskPushNotificationConfig:
+        """Register webhook delivery for a caller-owned task."""
+        with self._observe_rpc("CreateTaskPushNotificationConfig", call):
+            caller, tenant = await self._authorize(call, field_tenant)
+            self._require_push()
+            with _service_errors():
+                return await self.service.create_push_notification_config(
+                    task_id, config, caller, tenant=tenant, config_id=config_id
+                )
+
+    async def push_config(
+        self, call: A2ACall, task_id: str, config_id: str, *, field_tenant: str = ""
+    ) -> models.TaskPushNotificationConfig:
+        """Return one webhook configuration of a caller-owned task without its credentials."""
+        with self._observe_rpc("GetTaskPushNotificationConfig", call):
+            caller, tenant = await self._authorize(call, field_tenant)
+            self._require_push()
+            with _service_errors():
+                return self.service.get_push_notification_config(task_id, config_id, caller, tenant=tenant)
+
+    async def push_configs(
+        self, call: A2ACall, task_id: str, *, page_size: int, page_token: str | None, field_tenant: str = ""
+    ) -> models.A2APushConfigPage:
+        """Page the webhook configurations of a caller-owned task."""
+        with self._observe_rpc("ListTaskPushNotificationConfigs", call):
+            caller, tenant = await self._authorize(call, field_tenant)
+            self._require_push()
+            with _service_errors():
+                return self.service.list_push_notification_configs(
+                    task_id, caller, tenant=tenant, page_size=page_size, page_token=page_token
+                )
+
+    async def delete_push_config(self, call: A2ACall, task_id: str, config_id: str, *, field_tenant: str = "") -> None:
+        """Remove a webhook configuration from a caller-owned task."""
+        with self._observe_rpc("DeleteTaskPushNotificationConfig", call):
+            caller, tenant = await self._authorize(call, field_tenant)
+            self._require_push()
+            with _service_errors():
+                self.service.delete_push_notification_config(task_id, config_id, caller, tenant=tenant)
+
+    async def extended_card(self, call: A2ACall) -> proto.AgentCard:
+        """Return the signed extended card after the service authorizes the caller."""
+        with self._observe_rpc("GetExtendedAgentCard", call):
+            caller, _ = await self._authorize(call, "")
+            if not self._capabilities.extended_agent_card:
+                raise errors.UnsupportedOperationError("An extended A2A Agent Card is unavailable")
+            with _service_errors():
+                local = self.service.get_extended_agent_card(caller, headers=call.headers)
+            result = self.card(call.headers, extended=local)
+            if result is None:
+                raise errors.ExtendedAgentCardNotConfiguredError
+            return result
 
     async def on_message_send(
         self, params: proto.SendMessageRequest, context: ServerCallContext
     ) -> proto.Task | proto.Message:
         """Start or continue a task using the caller's authorization."""
-        with self._observe_rpc("SendMessage", context):
-            caller, tenant = await self._context(params, context)
-            message, options = self._incoming(params)
-            with _service_errors():
-                reply = await self.service.respond_direct(message, caller, tenant=tenant, options=options)
-                if reply is not None:
-                    return _message_to_wire(reply)
-                result = await self.service.send_message(message, caller, tenant=tenant, options=options)
-            wire = _event_to_wire(result)
-            assert isinstance(wire, proto.Task)
-            return wire
+        validate_proto_required_fields(params)
+        message, options = _message_from_wire(params.message), _send_options(params)
+        result = await self.send(_call_from_server_context(context), message, options, field_tenant=params.tenant)
+        if isinstance(result, models.Message):
+            return _message_to_wire(result)
+        wire_task = _event_to_wire(result)
+        assert isinstance(wire_task, proto.Task)
+        return wire_task
 
     async def on_message_send_stream(
         self,
@@ -476,82 +737,65 @@ class A2ARequestHandler(RequestHandler):
         context: ServerCallContext,
     ) -> AsyncGenerator[WireEvent]:
         """Send a message and stream official snapshots and updates."""
-        events = self._message_send_stream(params, context)
-        async with aclosing(self._observe_stream("SendStreamingMessage", context, events)) as stream:
+        validate_proto_required_fields(params)
+        message, options = _message_from_wire(params.message), _send_options(params)
+        stream = await self.open_send_stream(
+            _call_from_server_context(context), message, options, field_tenant=params.tenant
+        )
+        try:
             async for event in stream:
-                yield event
-
-    async def _message_send_stream(
-        self, params: proto.SendMessageRequest, context: ServerCallContext
-    ) -> AsyncGenerator[WireEvent]:
-        caller, tenant = await self._context(params, context)
-        if not self._capabilities.streaming:
-            raise errors.UnsupportedOperationError("A2A streaming is disabled")
-        message, options = self._incoming(params)
-        with _service_errors():
-            reply = await self.service.respond_direct(message, caller, tenant=tenant, options=options)
-            if reply is not None:
-                yield _message_to_wire(reply)
-                return
-            stream = self.service.send_streaming_message(message, caller, tenant=tenant, options=options)
-            async with aclosing(stream):
-                async for event in stream:
-                    yield _event_to_wire(event)
+                yield _event_or_message_to_wire(event)
+        finally:
+            await stream.aclose()
 
     async def on_get_task(self, params: proto.GetTaskRequest, context: ServerCallContext) -> proto.Task:
         """Fetch a task and its requested history."""
-        with self._observe_rpc("GetTask", context):
-            caller, tenant = await self._context(params, context)
-            with _service_errors():
-                task = self.service.get_task(
-                    params.id,
-                    caller,
-                    tenant=tenant,
-                    history_length=params.history_length if params.HasField("history_length") else None,
-                )
-            wire = _event_to_wire(task)
-            assert isinstance(wire, proto.Task)
-            return wire
+        validate_proto_required_fields(params)
+        task = await self.task(
+            _call_from_server_context(context),
+            params.id,
+            history_length=params.history_length if params.HasField("history_length") else None,
+            field_tenant=params.tenant,
+        )
+        wire_task = _event_to_wire(task)
+        assert isinstance(wire_task, proto.Task)
+        return wire_task
 
     async def on_list_tasks(
         self, params: proto.ListTasksRequest, context: ServerCallContext
     ) -> proto.ListTasksResponse:
         """Filter tasks within the caller's scope and return a server-issued page."""
-        with self._observe_rpc("ListTasks", context):
-            caller, tenant = await self._context(params, context)
-            status = _STATE_NAMES.get(params.status)
-            if status is None and params.status != proto.TASK_STATE_UNSPECIFIED:
-                raise errors.InvalidParamsError("Unknown A2A task status")
-            with _service_errors():
-                page = self.service.list_tasks(
-                    caller,
-                    tenant=tenant,
-                    context_id=params.context_id or None,
-                    status=status,
-                    page_size=params.page_size if params.HasField("page_size") else 50,
-                    page_token=params.page_token or None,
-                    history_length=params.history_length if params.HasField("history_length") else None,
-                    include_artifacts=params.include_artifacts,
-                    status_timestamp_after=params.status_timestamp_after.ToJsonString()
-                    if params.HasField("status_timestamp_after")
-                    else None,
-                )
-            return proto.ListTasksResponse(
-                tasks=[cast("proto.Task", _event_to_wire(task)) for task in page.tasks],
-                page_size=page.page_size,
-                next_page_token=page.next_page_token or "",
-                total_size=page.total_size,
-            )
+        validate_proto_required_fields(params)
+        status = _STATE_NAMES.get(params.status)
+        if status is None and params.status != proto.TASK_STATE_UNSPECIFIED:
+            raise errors.InvalidParamsError("Unknown A2A task status")
+        page = await self.tasks(
+            _call_from_server_context(context),
+            context_id=params.context_id or None,
+            status=status,
+            page_size=params.page_size if params.HasField("page_size") else 50,
+            page_token=params.page_token or None,
+            history_length=params.history_length if params.HasField("history_length") else None,
+            include_artifacts=params.include_artifacts,
+            status_timestamp_after=params.status_timestamp_after.ToJsonString()
+            if params.HasField("status_timestamp_after")
+            else None,
+            field_tenant=params.tenant,
+        )
+        return proto.ListTasksResponse(
+            tasks=[cast("proto.Task", _event_to_wire(task)) for task in page.tasks],
+            page_size=page.page_size,
+            next_page_token=page.next_page_token or "",
+            total_size=page.total_size,
+        )
 
     async def on_cancel_task(self, params: proto.CancelTaskRequest, context: ServerCallContext) -> proto.Task:
         """Cancel a caller-owned task and return its persisted terminal state."""
-        with self._observe_rpc("CancelTask", context):
-            caller, tenant = await self._context(params, context)
-            with _service_errors():
-                task = await self.service.cancel_task(params.id, caller, tenant=tenant)
-            wire = _event_to_wire(task)
-            assert isinstance(wire, proto.Task)
-            return wire
+        validate_proto_required_fields(params)
+        task = await self.cancel(_call_from_server_context(context), params.id, field_tenant=params.tenant)
+        wire_task = _event_to_wire(task)
+        assert isinstance(wire_task, proto.Task)
+        return wire_task
 
     async def on_subscribe_to_task(
         self,
@@ -559,21 +803,13 @@ class A2ARequestHandler(RequestHandler):
         context: ServerCallContext,
     ) -> AsyncGenerator[WireEvent]:
         """Subscribe to a caller-owned task's remaining events."""
-        events = self._subscribe_to_task(params, context)
-        async with aclosing(self._observe_stream("SubscribeToTask", context, events)) as stream:
+        validate_proto_required_fields(params)
+        stream = await self.open_task_stream(_call_from_server_context(context), params.id, field_tenant=params.tenant)
+        try:
             async for event in stream:
-                yield event
-
-    async def _subscribe_to_task(
-        self, params: proto.SubscribeToTaskRequest, context: ServerCallContext
-    ) -> AsyncGenerator[WireEvent]:
-        caller, tenant = await self._context(params, context)
-        if not self._capabilities.streaming:
-            raise errors.UnsupportedOperationError("A2A streaming is disabled")
-        with _service_errors():
-            async with aclosing(self.service.subscribe_to_task(params.id, caller, tenant=tenant)) as stream:
-                async for event in stream:
-                    yield _event_to_wire(event)
+                yield _event_or_message_to_wire(event)
+        finally:
+            await stream.aclose()
 
     async def on_create_task_push_notification_config(
         self,
@@ -581,18 +817,12 @@ class A2ARequestHandler(RequestHandler):
         context: ServerCallContext,
     ) -> proto.TaskPushNotificationConfig:
         """Set up webhook delivery for a caller-owned task."""
-        with self._observe_rpc("CreateTaskPushNotificationConfig", context):
-            caller, tenant = await self._context(params, context)
-            self._require_push()
-            with _service_errors():
-                config = await self.service.create_push_notification_config(
-                    params.task_id,
-                    _push_from_wire(params),
-                    caller,
-                    tenant=tenant,
-                    config_id=params.id or None,
-                )
-            return _push_to_wire(config, tenant)
+        validate_proto_required_fields(params)
+        call = _call_from_server_context(context)
+        config = await self.create_push_config(
+            call, params.task_id, _push_from_wire(params), config_id=params.id or None, field_tenant=params.tenant
+        )
+        return _push_to_wire(config, call.tenant or params.tenant)
 
     async def on_get_task_push_notification_config(
         self,
@@ -600,13 +830,10 @@ class A2ARequestHandler(RequestHandler):
         context: ServerCallContext,
     ) -> proto.TaskPushNotificationConfig:
         """Get a caller-owned task's webhook configuration."""
-        with self._observe_rpc("GetTaskPushNotificationConfig", context):
-            caller, tenant = await self._context(params, context)
-            self._require_push()
-            with _service_errors():
-                return _push_to_wire(
-                    self.service.get_push_notification_config(params.task_id, params.id, caller, tenant=tenant), tenant
-                )
+        validate_proto_required_fields(params)
+        call = _call_from_server_context(context)
+        config = await self.push_config(call, params.task_id, params.id, field_tenant=params.tenant)
+        return _push_to_wire(config, call.tenant or params.tenant)
 
     async def on_list_task_push_notification_configs(
         self,
@@ -614,21 +841,20 @@ class A2ARequestHandler(RequestHandler):
         context: ServerCallContext,
     ) -> proto.ListTaskPushNotificationConfigsResponse:
         """List the available webhook configurations for the task."""
-        with self._observe_rpc("ListTaskPushNotificationConfigs", context):
-            caller, tenant = await self._context(params, context)
-            self._require_push()
-            with _service_errors():
-                page = self.service.list_push_notification_configs(
-                    params.task_id,
-                    caller,
-                    tenant=tenant,
-                    page_size=params.page_size or 50,
-                    page_token=params.page_token or None,
-                )
-            return proto.ListTaskPushNotificationConfigsResponse(
-                configs=[_push_to_wire(config, tenant) for config in page.configs],
-                next_page_token=page.next_page_token or "",
-            )
+        validate_proto_required_fields(params)
+        call = _call_from_server_context(context)
+        page = await self.push_configs(
+            call,
+            params.task_id,
+            page_size=params.page_size or 50,
+            page_token=params.page_token or None,
+            field_tenant=params.tenant,
+        )
+        tenant = call.tenant or params.tenant
+        return proto.ListTaskPushNotificationConfigsResponse(
+            configs=[_push_to_wire(config, tenant) for config in page.configs],
+            next_page_token=page.next_page_token or "",
+        )
 
     async def on_delete_task_push_notification_config(
         self,
@@ -636,11 +862,10 @@ class A2ARequestHandler(RequestHandler):
         context: ServerCallContext,
     ) -> None:
         """Remove an existing webhook configuration."""
-        with self._observe_rpc("DeleteTaskPushNotificationConfig", context):
-            caller, tenant = await self._context(params, context)
-            self._require_push()
-            with _service_errors():
-                self.service.delete_push_notification_config(params.task_id, params.id, caller, tenant=tenant)
+        validate_proto_required_fields(params)
+        await self.delete_push_config(
+            _call_from_server_context(context), params.task_id, params.id, field_tenant=params.tenant
+        )
 
     async def on_get_extended_agent_card(
         self,
@@ -648,14 +873,5 @@ class A2ARequestHandler(RequestHandler):
         context: ServerCallContext,
     ) -> proto.AgentCard:
         """Return a signed extended card only after the service authorizes the caller."""
-        with self._observe_rpc("GetExtendedAgentCard", context):
-            caller, _ = await self._context(params, context)
-            if not self._capabilities.extended_agent_card:
-                raise errors.UnsupportedOperationError("An extended A2A Agent Card is unavailable")
-            headers = context.state.get("headers", {})
-            with _service_errors():
-                local = self.service.get_extended_agent_card(caller, headers=headers)
-            result = self.card(headers, extended=local)
-            if result is None:
-                raise errors.ExtendedAgentCardNotConfiguredError
-            return result
+        validate_proto_required_fields(params)
+        return await self.extended_card(_call_from_server_context(context))

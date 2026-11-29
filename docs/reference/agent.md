@@ -135,10 +135,38 @@ and discovery signing.
       heading_level: 3
       members:
         - handle_payload
+        - handle_decoded
         - execute_task_flow
         - handle_message_send
         - handle_message_stream
         - stream_message
+
+`A2ATaskStore` declares `atomic_operations`, `blocking_io`, and `settlement_notifications`. A store with
+`blocking_io = True` is called from a worker thread; a store with `settlement_notifications = False` makes task
+streams poll. `watch_settlement`, `add_eviction_listener`, and `task_page` are the hooks a replacement store
+implements for event-driven streams, replay buffer cleanup, and indexed listing.
+
+::: vertebra.agent.a2a.tasks.A2ATaskStore
+    options:
+      heading_level: 4
+      members:
+        - watch_settlement
+        - add_eviction_listener
+        - task_page
+        - next_event_id
+
+::: vertebra.agent.a2a.service.PushNotificationDispatcher
+    options:
+      heading_level: 4
+      members:
+        - enqueue
+        - drain
+        - aclose
+        - dropped
+        - dispatch
+
+`encode_json_sorted` from `vertebra.utils.serializers` encodes mapping keys and struct fields in sorted order. The
+A2A idempotency digest and `AgentCardSigner` use it.
 
 `MCPToolBridge(card)` exposes the skills of a remote agent as `tools` and owns one pooled `httpx2` client, which
 requires the `vertebra-core[httpx2]` extra. Release the client with `async with` or `aclose`. `from_agent_card` and

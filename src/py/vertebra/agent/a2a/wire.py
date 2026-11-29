@@ -17,7 +17,9 @@ _REQUEST_DEPTH = 49
 _PART_DEPTH = 48
 _MAX_JSON_INTEGER = 2**1023
 _TIMESTAMP = re.compile(
-    r"(\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", re.ASCII
+    r"(\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?"
+    r"(Z|[+-]\d\d:\d\d)",
+    re.ASCII,
 )
 
 
@@ -532,7 +534,7 @@ def event_to_wire(event: models.Message | models.A2ATaskEvent) -> StreamResponse
                 task_id=_required(event.task_id),
                 status=_status_to_wire(event.status),
                 context_id=event.context_id or "",
-                metadata=_metadata(event.metadata),
+                metadata=None if event.metadata is None else _metadata(event.metadata),
             )
         )
     return StreamResponseJson(
@@ -609,13 +611,16 @@ def wire_timestamp(value: str) -> str:
     seconds, fraction, offset = match.groups()
     try:
         if offset == "Z" or offset == "+00:00":
-            datetime.fromisoformat(seconds)
+            if seconds[8:10] > "28" or seconds[:4] == "0000":
+                datetime.fromisoformat(seconds)
         else:
             seconds = datetime.fromisoformat(seconds + offset).astimezone(UTC).isoformat()[:19]
     except (ValueError, OverflowError):
         raise WireShapeError("A2A timestamp is not a valid instant") from None
     if fraction is None:
         return f"{seconds}Z"
+    if len(fraction) == 6 and fraction[3:] != "000":
+        return f"{seconds}.{fraction}Z"
     significant = len(fraction.rstrip("0"))
     if significant == 0:
         return f"{seconds}Z"

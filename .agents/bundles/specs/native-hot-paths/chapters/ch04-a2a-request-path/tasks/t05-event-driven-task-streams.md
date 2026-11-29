@@ -109,22 +109,37 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_lifecycle.py src/py/tes
 
 ## Notes & Discoveries
 
-No code or test is edited for this task. The read set, the ch02 spec, and the current `agent/core/sse.py` are read; no measurement is taken. The next step is to take the three "before" measurements against the unedited `service.py`, then apply the design below.
+Done. The design follows the ch02 `follow` primitive (coordinator direction) in place of the queue reader in Contracts:
 
-Design that fits the ch02 `follow` primitive (the coordinator directs `follow` in place of the queue reader this worksheet describes):
+- `_replay_from(task_id, last_event_id)` returns `replay_after` and the reader cursor (last replayed id, else the given id). Callers compute the cursor before their first `yield`: the frame from `_begin_message` when claimed, otherwise the newest retained id. An empty cursor only occurs when nothing is retained, so the reader never replays frames of an earlier message.
+- `_task_updates` is an async context manager entered before the snapshot `yield`; it opens `stream_broker.follow(task_id, cursor)` (local mode) or `replay_subscription` (shared mode) and yields a reader of `(frame, update)` pairs, closed with `contextlib.aclosing`.
+- `_follow_updates` (local) awaits `anext(subscription)` inside an `anyio.CancelScope`. `_SettlementWake.notify` (thread-safe through `call_soon_threadsafe`) sets `fired` and cancels the current scope. On a wake it re-arms first, then reads the store once: a state that does not end the stream continues on the subscription; a state that ends it drains `replay_after_checked(task_id, cursor)` and yields one synthesized status frame when no drained frame ends the stream. `SseReplayGapError` maps to the replay-window `INTERNAL_ERROR`. No reader parses `evt-<n>`.
+- `_poll_updates` (shared) keeps the 50 ms loop. Shared mode applies to a `CacheSseStreamBroker` or to a store with `settlement_notifications == False`, so a local broker over a cross-process store never waits for a wake that cannot come.
+- `_await_settlement` replaces the 25 ms sleep: a listener sets an `asyncio.Event` through `call_soon_threadsafe`; the 25 ms re-check runs only when `settlement_notifications` is `False`.
+- `_publish_event` encodes once with `encode_json_bytes(event)`; the memo is an `OrderedDict[SseFrame, A2ATaskUpdate]` capped at 1,024 under a `threading.Lock`, read without the lock. Keying by frame value (in place of `(task_id, event_id)`) means a reused task id cannot hit a stale entry, so `_close_stream` drops no memo entries.
+- `_close_stream` (eviction listener) calls `close_session` and drops the topic. `close()` removes the listener and releases every tracked topic, except on a `CacheSseStreamBroker`, whose buffers are shared with other workers and expire by cache TTL.
 
-- Callers (`send_streaming_message`, `subscribe_to_task`, `stream_message`, `stream_resubscribe`) compute the cursor before the first `yield`: the frame returned by `_begin_message` when the message is claimed, otherwise the last id of `stream_broker.replay_after(task_id, "")`. Local mode opens `stream_broker.follow(task_id, cursor or None)` at that point and closes it in `finally`. `follow(None)` starts after the newest frame, which is the empty-cursor fix.
-- Local reader: await `anext(subscription)` inside an `anyio.CancelScope`; the settlement listener calls `loop.call_soon_threadsafe(wake)`, and `wake` sets the flag and cancels the current scope on the reader's loop. On a wake, read `replay_after_checked(task_id, cursor)` once (`None` raises the replay-window error), yield those frames, read the store once, and synthesize the final status frame when the stored task ends the stream. When the stream continues after a drain, close the subscription and re-open `follow(task_id, cursor)`, so no `evt-<n>` parsing is needed. `SseReplayGapError` maps to the replay-window `INTERNAL_ERROR`.
-- No reader parses `evt-<n>`. ch02 planner notes item 5 moves ids to `SseEventIdSequence`, which would break that parse.
-- Shared mode opens `replay_subscription` inside the reader and keeps the 50 ms poll.
-- The reader yields `(frame, update)` pairs so each frame is resolved once; `_decode_update` becomes a method reading the memo, an `OrderedDict` under a `threading.Lock` (front pops on a plain `dict` scan dead slots, as t02 records).
-- Only `service.py` references `_decode_update`, `_follow_frames`, and `_publish_event`. `routes.py` consumes `stream_message` and `stream_resubscribe` frames, which then carry `bytes` data.
+Open points resolved:
 
-Open points for the coordinator:
+- Cross-handle idle readers: `A2ATaskStore.watch_settlement` gains `next_message: bool = False` (edit in `tasks.py`, t02's file). With it, an inactive task registers the listener for the next `finish` or `cancel` instead of calling it at once. Readers arm with the default first (covering anything settled before arming) and re-arm with `next_message=True`, so a subscriber on handle B to an `input-required` task hears a later message or cancel on handle A without a timer. Chapter spec section 2.3 needs this keyword added; this worksheet cannot edit the spec.
+- `CacheA2ATaskStore` sets `settlement_notifications = False` and `blocking_io = True` here, not in t07.
+- `_stream_topics` is an insertion-ordered `dict` capped at `task_store.max_tasks`; on overflow (only possible on a store that announces no evictions) the oldest topic's buffer is closed.
+- Section 2.7 lists the broker methods A2A may call and does not include `follow`; the spec list needs `follow`.
 
-- `watch_settlement` fires at once for a task with no active message and cannot be re-armed without spinning. A `subscribe_to_task` reader on handle B, attached to an `input-required` task, does not hear a later message or cancel made on handle A with a separate broker. The 50 ms poll covers this today. Closing it needs a store hook for the next reservation, in `tasks.py`.
-- `CacheA2ATaskStore` inherits `settlement_notifications = True` until t07. Between t05 and t07 a duplicate `send_message` whose job settles in another process waits without the 25 ms re-check.
-- `_stream_topics` never shrinks on `CacheA2ATaskStore`, because that store fires no eviction listener.
-- Chapter spec section 2.7 lists the broker methods A2A may call and does not include `follow`.
+Tests: the seven named tests are in `test_a2a_lifecycle.py`; `test_next_message_listener_waits_for_the_next_settlement_of_an_inactive_task` is in `test_a2a_task_store.py`. `test_native_primed_stream_closes_if_client_disconnects_before_first_frame` in `test_a2a_http_bindings.py` now checks `active_stream_ids()` instead of the private `_subscribers` (the reader is a follower).
+
+Verification: ruff, ruff format, mypy, pyright pass on `service.py` and `tasks.py`; the three named suites plus task store, HTTP bindings, gRPC, and wire suites pass (312 tests). `move_on_after` appears only in `_poll_updates` and `_await_settlement`'s non-notifying branch.
+
+Measurements (`t05_bench.py` scratch script, load average 8–10):
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| Idle stream, `replay_after_checked` / `task_store.get` calls in 0.9 s | 18 / 18 | 0 / 0 |
+| Second-handle reader, finish to final event, 100 runs | median 50.0 ms, max 66.8 ms | median 0.12 ms, max 0.23 ms |
+| `_publish_event` plus one reader decode, per event over 20,000 | 4.98 µs | 1.54–1.68 µs |
+
+Replay reads in readers now use ch02's `areplay_after` and `areplay_after_checked` (recorded in t07).
+
+The publish ratio is 3.0–3.2×, short of the 5× target. Remaining cost per publish: `task_store.next_event_id` 0.27 µs (store lock), `encode_json_bytes` 0.30 µs, broker `publish` 0.29 µs (ch02), memo insert 0.20 µs, memo read 0.07 µs. Reaching 5× needs a lock-free event id or a cheaper broker publish.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3, 2.7, and 2.8.

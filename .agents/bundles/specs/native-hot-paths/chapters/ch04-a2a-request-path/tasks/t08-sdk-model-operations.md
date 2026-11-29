@@ -117,6 +117,27 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_sdk.py src/py/tests/uni
 
 ## Notes & Discoveries
 
-Record whether the OpenTelemetry scope returned by `activate_span` exits cleanly through `Context.run`, with the OTel SDK installed. A detach error is a contradiction with section 2.6; stop and route it through `/flow:revise`.
+OpenTelemetry check: with the OTel SDK installed (`AgentTelemetryRecorder(tracer_provider=TracerProvider())`, in-memory exporter), a stream read first in one task and finished and closed in another exports `a2a.rpc.SendStreamingMessage` plus the task spans, and the root logger records no detach error. `activate_span` (`trace.use_span`) exits cleanly through `Context.run`.
+
+Done:
+
+- `A2ACall`, `A2AEventStream`, and the eleven model operations are in `sdk.py`; `_call_from_server_context` builds the call from `ServerCallContext.state`. `_authorize` and `_accept` replace `_context` and `_incoming`; `_observe_stream`, `_message_send_stream`, and `_subscribe_to_task` are deleted. Every `on_*` method validates with `validate_proto_required_fields`, converts with the existing helpers, and calls the model operation (11 call sites, none elsewhere).
+- `_open_stream` runs setup in a task created with `context=contextvars.copy_context()`, enters the span there, and exits it there on a setup failure. `A2AEventStream.aclose` closes the service generator and exits the span with `Context.run`; a stream closed before it finished passes `GeneratorExit`, so the span records status 499 as the old producer cancellation did (`test_native_primed_stream_closes_if_client_disconnects_before_first_frame` stays green).
+- `serialize_push_event` uses `wire.encode_stream_event` and falls back to the protobuf expression on `WireShapeError`.
+
+Deviations:
+
+- `_message_from_wire` keeps its user-role and non-empty-parts check, so the protobuf path still rejects at conversion and the t03 decode-equality oracle is unchanged; `_accept` repeats the check for model callers.
+- Validation and conversion in `on_*` now run before the span and before the version check, as the four-step order in Symbol & Signature Contracts states. A request that is both malformed and of an unsupported version now reports the malformed field.
+- `_authorize` no longer writes a loaded `AgentContext` back into `ServerCallContext.state`; each operation loads it once.
+
+Verification: ruff, ruff format, mypy, pyright pass on `sdk.py`; SDK, gRPC, and HTTP binding suites pass (28 tests); the wire suite passes. `git grep -nE "_observe_stream|create_memory_object_stream" src/py/vertebra/agent/a2a/sdk.py` returns nothing.
+
+Measurements (`t08_bench.py` scratch script, load average 11 before, 35 after):
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| Per-event delivery through `on_message_send_stream`, 1,000 artifact events, best of 5 | 42.11 µs | 4.39 µs (9.6×) |
+| Tasks alive with 100 idle streams | 200 (100 producers, 100 executor jobs) | 100 (executor jobs only) |
 
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.6.

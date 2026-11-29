@@ -58,7 +58,7 @@ Structs, type aliases, `WireShapeError`, and function signatures are in chapter 
 | `TaskStatusUpdateEvent.final` | — | Not emitted; the wire message has no such field |
 | `models.Message` event | `StreamResponseJson(message=…)` | |
 
-`wire_timestamp` takes the direct route for strings shaped `YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00` or ending in `Z`, using slicing only. It emits 0, 3, or 6 fractional digits, as protobuf does, and a `Z` suffix. Any other string is parsed with `datetime.fromisoformat`; a naive, unparseable, or sub-microsecond value raises `WireShapeError`.
+`wire_timestamp` takes the direct route for strings shaped `YYYY-MM-DDTHH:MM:SS[.f]` with a `Z` or `+00:00` suffix, matched by one compiled pattern. It emits 0, 3, or 6 fractional digits, as protobuf does, and a `Z` suffix. Any other string is parsed with `datetime.fromisoformat`; a naive, unparseable, or sub-microsecond value raises `WireShapeError`.
 
 `state_from_wire("TASK_STATE_UNSPECIFIED")` returns `None`.
 
@@ -111,12 +111,12 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_wire.py -q
 
 Record any ProtoJSON form found during fixture work where the two paths disagree on a canonical input. Such a case blocks the task until the struct or converter matches protobuf.
 
-Done: `wire.py` holds every struct, converter, and encoder of section 2.4. The fixture has 42 request, 30 response, 50 timestamp, 24 non-canonical, and 42 rejected cases; goldens come from the protobuf oracle. The six named tests plus coverage, refusal, 2^53, and `RpcEnvelope` tests pass. Execution stopped early on a coordinator wrap-up; the items under "Not done" remain.
+Done: `wire.py` holds every struct, converter, and encoder of section 2.4. The fixture has 42 request, 30 response, 50 timestamp, 24 non-canonical, and 42 rejected cases; goldens come from the protobuf oracle. The six named tests plus coverage, refusal, 2^53, and `RpcEnvelope` tests pass. Verification commands pass: ruff, mypy, pyright, 234 tests in `test_a2a_wire.py`, and the import grep returns nothing.
 
 Deviations from section 2.4, each made to match protobuf:
 
 - `ListTasksParams.status_timestamp_after` is `str | None`, not `datetime | None`. msgspec `datetime` rounds nine fractional digits to microseconds and accepts lowercase `t`/`z`, a space separator, and `+0530`, all of which protobuf handles differently. t10 passes the text through `wire_timestamp` and treats `WireShapeError` as the signal for the protobuf path. In the normalized retry the text is already `ToJsonString()` output and is passed as is; a nine-digit value fails `wire_timestamp` there too.
-- `wire_timestamp` validates calendar fields with `datetime.fromisoformat` on the 19-character seconds slice in addition to slicing, and accepts only `YYYY-MM-DDTHH:MM:SS[.f{1,9}]` plus `Z` or `±HH:MM`. Plain `fromisoformat` accepts forms protobuf rejects (no seconds, compact offsets, hour 24 on Python 3.13+). A 120,000-case mutation run against `Timestamp.FromJsonString` found no returned value that differs.
+- `wire_timestamp` matches one compiled ASCII pattern, `YYYY-MM-DDTHH:MM:SS[.f{1,9}]` plus `Z` or `±HH:MM`, with month, day, hour (no 24), minute, and second ranges in the pattern. `datetime.fromisoformat` checks the calendar only when the day is above 28 or the year is 0000, and converts non-UTC offsets. Plain `fromisoformat` accepts forms protobuf rejects (no seconds, compact offsets, any separator, hour 24 on Python 3.13+). A 120,030-case mutation run against `Timestamp.FromJsonString` accepts the same 7,108 inputs as the earlier slicing version and finds no returned value that differs.
 - Subclasses of `_Wire` restate `frozen=True, kw_only=True`; mypy requires it.
 - Metadata and part data are checked against protobuf's nesting limit. `ParseDict` spends two of 100 recursion levels per JSON container: request, message, and `CancelTask` metadata nest 49 containers, part metadata and part data 48. The decode converters use those exact limits (`CancelTaskParams` checks in `__post_init__`); fixtures pin both sides of each limit. Encode uses 48.
 - `*_to_wire` refuses with `WireShapeError` an empty required string, empty `parts`, an empty first push scheme, non-finite floats, non-string keys, non-JSON types, and integers of 2^1023 or more, because protobuf omits or rejects those.
@@ -129,11 +129,16 @@ Other findings:
 - `MessageToDict` returns `Struct` numbers as floats (`1.0`); goldens store `1`, and comparison is on decoded values.
 - A `ROLE_AGENT` request message converts on the direct path and is rejected by `sdk._message_from_wire`; t08 rejects it in the model operation as section 2.6 states. No fixture covers it.
 
-Measurements (best of 15 repeats, busy machine, two runs): decode 3.5–3.8 µs direct against 126–146 µs protobuf (33–42×). Encode 2.5–4.9 µs direct against 30–47 µs protobuf (9.6–11.8×); the protobuf side measured 30 µs here, not the brief's 60 µs.
+Measurements (best of 15 repeats, `bench.py` from the scratch measurement script, load average 25–28):
 
-Not done:
+| Path | Direct | Protobuf | Ratio |
+| --- | --- | --- | --- |
+| Decode, one-part `SendMessage` | 1.41–1.44 µs | 45–49 µs | 31–34× |
+| Encode, status update (slicing `wire_timestamp`) | 1.96 µs | 14.7 µs | 7.5× |
+| Encode, status update (pattern `wire_timestamp`, six-digit early return) | 1.33–1.37 µs | 13.6–13.9 µs | 10.0–10.3× |
 
-- The encode ratio sits at the 10× line. `wire_timestamp` costs about 1.0 µs of the 1.8–2.5 µs. Next step: shorten its `Z`/`+00:00` route (for example, validate with `datetime.fromisoformat(seconds).isoformat() == seconds` in place of the six index checks, and avoid `ljust` and `_digits` calls), re-run the timestamp fixture group and the mutation comparison, then re-measure.
-- The fixture generator is a scratch script, not in the repository; fixture edits are made by hand or by regenerating goldens from the oracle.
+`wire_timestamp` costs 0.60 µs of the 1.34 µs (1.0 µs before); the three struct constructions cost 0.42 µs and the msgspec encode 0.32 µs. Against the brief's 60 µs protobuf figure the direct encode is 44× faster. One run under a load spike measured 7.2×; four consecutive runs at steady load measured 10.0–10.3×.
+
+The fixture generator, mutation script, and benchmark are scratch scripts, not in the repository; fixture edits are made by hand or by regenerating goldens from the oracle.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4 and 2.5.

@@ -11,16 +11,19 @@ import asyncio
 import base64
 import builtins
 import contextlib
+import functools
 import hashlib
 import ipaddress
+import logging
 import re
 import secrets
 import socket
 import time
 import urllib.parse
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from datetime import UTC, datetime
-from threading import RLock
+from threading import Lock, RLock
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -68,15 +71,22 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCRequest,
     JSONRPCRouter,
 )
-from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame, SseStreamBroker
+from vertebra.agent.core.sse import (
+    CacheSseStreamBroker,
+    SseFrame,
+    SseReplay,
+    SseReplayGapError,
+    SseStreamBroker,
+    SseSubscription,
+)
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import SyncCacheStore
 from vertebra.cache._sync import _parse_url_scheme
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
 if TYPE_CHECKING:
-    import httpx
+    import httpx2
 
 __all__ = (
     "CONTENT_TYPE_NOT_SUPPORTED",
@@ -97,6 +107,12 @@ __all__ = (
 PUSH_NOTIFICATION_NOT_SUPPORTED: int = -32003
 CONTENT_TYPE_NOT_SUPPORTED: int = -32005
 EXTENDED_CARD_NOT_CONFIGURED: int = -32006
+
+_EVENT_MEMO_SIZE = 1024
+_TARGET_CACHE_SIZE = 1024
+_TARGET_FAILURE_SECONDS = 10.0
+_MAX_WEBHOOK_CLIENTS = 64
+_LOGGER = logging.getLogger(__name__)
 
 
 def get_owner_key(context: AgentContext | None) -> str:
@@ -150,9 +166,14 @@ class A2AConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class CacheA2ATaskStore(A2ATaskStore):
-    """Read and write cache task records across workers."""
+    """Read and write cache task records across workers.
+
+    Reservations stay process-local, so settlements made by another worker never reach this
+    store's listeners. `blocking_io` is `False` only for a `memory://` cache.
+    """
 
     atomic_operations = False
+    settlement_notifications = False
 
     def __init__(
         self,
@@ -171,38 +192,76 @@ class CacheA2ATaskStore(A2ATaskStore):
             if store is not None
             else SyncCacheStore(cache_url, key_prefix=key_prefix, default_ttl=float(ttl_seconds))
         )
+        self.blocking_io = self._store.scheme != "memory"
+        self._indexed: set[tuple[str, str]] = set()
 
-    def save(self, task: Task, owner_id: str) -> None:
-        """Store or update a task with caller ownership, enforcing monotonic terminal states."""
-        existing = self._load_entry(task.task_id)
-        if existing is not None:
-            existing_task, existing_owner = existing
-            if existing_owner != owner_id:
-                raise JSONRPCException(JSONRPCError(code=TASK_NOT_FOUND, message=f"Task '{task.task_id}' not found"))
-            if existing_task.status.state in TERMINAL_A2A_STATES:
-                return
-        payload = {
-            "task": _serialize_struct(task),
-            "owner_id": owner_id,
-            "updated_at": self._now(),
-        }
+    def owned_tasks(self, owner_id: str) -> tuple[Task, ...]:
+        """Read the owner index, omit foreign entries, and prune ids whose record expired."""
+        owner_key = self._owner_key(owner_id)
+        task_ids = self._load_id_list(owner_key)
+        tasks: builtins.list[Task] = []
+        present: builtins.list[str] = []
+        for task_id in task_ids:
+            entry = self._find(task_id)
+            if entry is None:
+                continue
+            present.append(task_id)
+            if entry[1] == owner_id:
+                tasks.append(entry[0])
+        if len(present) < len(task_ids):
+            self._save_id_list(owner_key, present)
+            with self._lock:
+                self._indexed.difference_update((owner_id, task_id) for task_id in task_ids)
+        return tuple(tasks)
+
+    def task_page(
+        self,
+        owner_id: str,
+        *,
+        context_id: str | None = None,
+        status: TaskState | None = None,
+        not_before: datetime | None = None,
+        before: tuple[datetime, str] | None = None,
+        limit: int,
+    ) -> tuple[tuple[Task, ...], int]:
+        """Page an owner's cached tasks from the newest status timestamp downward with one sort."""
+        lower = not_before if not_before is None or not_before.tzinfo is not None else not_before.replace(tzinfo=UTC)
+        keyed = sorted(
+            (
+                (_task_order(task), task)
+                for task in self.owned_tasks(owner_id)
+                if (context_id is None or task.context_id == context_id)
+                and (status is None or task.status.state == status)
+                and (lower is None or _task_order(task)[0] >= lower)
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        if before is not None:
+            bound = (before[0] if before[0].tzinfo is not None else before[0].replace(tzinfo=UTC), before[1])
+            page = [task for order, task in keyed if order < bound]
+        else:
+            page = [task for _, task in keyed]
+        return tuple(page[:limit]), len(keyed)
+
+    def _find(self, task_id: str) -> tuple[Task, str] | None:
+        return self._load_entry(task_id)
+
+    def _store_task(self, task: Task, owner_id: str) -> None:
+        """Write the task record, and add it to the owner index the first time this process sees it."""
+        payload = {"task": task, "owner_id": owner_id, "updated_at": self._now()}
         self._store.set(self._item_key(task.task_id), encode_json_bytes(payload), ttl=float(self.ttl_seconds))
+        indexed = (owner_id, task.task_id)
+        if indexed in self._indexed:
+            return
         owner_key = self._owner_key(owner_id)
         task_ids = self._load_id_list(owner_key)
         if task.task_id not in task_ids:
             task_ids.append(task.task_id)
             self._save_id_list(owner_key, task_ids)
-
-    def owned_tasks(self, owner_id: str) -> tuple[Task, ...]:
-        """Read the owner index and omit absent and foreign entries."""
-        return tuple(
-            entry[0]
-            for task_id in self._load_id_list(self._owner_key(owner_id))
-            if (entry := self._find(task_id)) is not None and entry[1] == owner_id
-        )
-
-    def _find(self, task_id: str) -> tuple[Task, str] | None:
-        return self._load_entry(task_id)
+        if len(self._indexed) >= self.max_tasks:
+            self._indexed.clear()
+        self._indexed.add(indexed)
 
     def close(self) -> None:
         """Release the backing SyncCacheStore if owned by this task store."""
@@ -239,7 +298,7 @@ class CacheA2ATaskStore(A2ATaskStore):
         if not ids:
             self._store.delete(key)
             return
-        unique_ids = builtins.list(dict.fromkeys(ids))
+        unique_ids = builtins.list(dict.fromkeys(ids))[-self.max_tasks :]
         self._store.set(key, encode_json_bytes(unique_ids), ttl=float(self.ttl_seconds))
 
 
@@ -250,14 +309,23 @@ class PushNotificationDispatcher:
         self,
         allow_insecure_webhooks: bool = False,
         *,
-        http_client: httpx.AsyncClient | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        http_client: httpx2.AsyncClient | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
         store: SyncCacheStore | None = None,
         cache_url: str | None = None,
         key_prefix: str = "vtb:a2a:push:",
         ttl_seconds: float | None = 86400.0,
+        max_pending: int = 1024,
+        delivery_shards: int = 4,
+        dns_ttl_seconds: float = 60.0,
     ) -> None:
+        if max_pending < 1 or delivery_shards < 1 or dns_ttl_seconds < 0:
+            msg = "max_pending and delivery_shards must be positive and dns_ttl_seconds non-negative"
+            raise ValueError(msg)
         self.allow_insecure_webhooks = allow_insecure_webhooks
+        self.max_pending = max_pending
+        self.delivery_shards = delivery_shards
+        self.dns_ttl_seconds = dns_ttl_seconds
         self._http_client = http_client
         self._transport = transport
         self.key_prefix = key_prefix
@@ -273,6 +341,19 @@ class PushNotificationDispatcher:
         self._named_configs: dict[str, tuple[float | None, dict[str, PushNotificationConfig]]] = {}
         self._config_lock = RLock()
         self.event_serializer: Callable[[A2ATaskUpdate], tuple[bytes, str]] | None = None
+        self._delivery_lock = Lock()
+        self._deliveries: dict[asyncio.AbstractEventLoop, _LoopDelivery] = {}
+        self._background: set[asyncio.Task[Any]] = set()
+        self._accepting = True
+        self._dropped = 0
+        self._last_drop_warning = 0.0
+        self._target_lock = Lock()
+        self._targets: OrderedDict[tuple[str, bool], tuple[float, _WebhookTarget | ValueError]] = OrderedDict()
+
+    @property
+    def dropped(self) -> int:
+        """Count of queued webhook events dropped by a full queue or by `aclose`."""
+        return self._dropped
 
     @staticmethod
     def _is_disallowed_ip(
@@ -384,10 +465,60 @@ class PushNotificationDispatcher:
         if self._owns_store and self._store is not None:
             self._store.close()
 
+    def _resolve_target(self, url: str) -> _WebhookTarget:
+        """Validate a webhook URL through the DNS validation cache.
+
+        A validated target is kept for `dns_ttl_seconds` and a rejection for 10 seconds, in a
+        1,024-entry LRU keyed by URL and the insecure-webhook setting.
+
+        Raises:
+            ValueError: If `validate_webhook_url` rejects the URL now or did within the failure window.
+        """
+        cached = self._cached_target(url)
+        if cached is not None:
+            return cached
+        key = (url, self.allow_insecure_webhooks)
+        try:
+            target = _WebhookTarget(*self.validate_webhook_url(url))
+        except ValueError as exc:
+            self._remember_target(key, _TARGET_FAILURE_SECONDS, exc)
+            raise
+        self._remember_target(key, self.dns_ttl_seconds, target)
+        return target
+
+    def _cached_target(self, url: str) -> _WebhookTarget | None:
+        """Return the cached validated target, or None when the URL needs resolving.
+
+        Raises:
+            ValueError: If the URL was rejected within the failure window.
+        """
+        key = (url, self.allow_insecure_webhooks)
+        with self._target_lock:
+            entry = self._targets.get(key)
+            if entry is None:
+                return None
+            if entry[0] <= time.monotonic():
+                del self._targets[key]
+                return None
+            self._targets.move_to_end(key)
+        value = entry[1]
+        if isinstance(value, ValueError):
+            raise ValueError(str(value))
+        return value
+
+    def _remember_target(self, key: tuple[str, bool], lifetime: float, value: _WebhookTarget | ValueError) -> None:
+        if lifetime <= 0:
+            return
+        with self._target_lock:
+            self._targets[key] = (time.monotonic() + lifetime, value)
+            self._targets.move_to_end(key)
+            if len(self._targets) > _TARGET_CACHE_SIZE:
+                self._targets.popitem(last=False)
+
     def set_config(self, task_id: str, config: PushNotificationConfig, owner_id: str) -> None:
         """Register or update a push notification config for a task."""
         try:
-            self.validate_webhook_url(config.url)
+            self._resolve_target(config.url)
         except ValueError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
         if self._store is not None:
@@ -490,34 +621,186 @@ class PushNotificationDispatcher:
         else:
             self._named_configs.pop(key, None)
 
+    def enqueue(self, task_id: str, event: A2ATaskUpdate, *, owner_id: str) -> bool:
+        """Queue one event for background delivery to the owner's webhooks without suspending.
+
+        Events of one task are delivered in order. A full queue drops the event and logs at most one
+        warning per second.
+
+        Returns:
+            Whether the event was queued.
+
+        Raises:
+            RuntimeError: If no event loop is running.
+        """
+        loop = asyncio.get_running_loop()
+        warn = False
+        with self._delivery_lock:
+            if not self._accepting:
+                return False
+            state = self._delivery_state(loop)
+            if state.pending >= self.max_pending:
+                self._dropped += 1
+                now = time.monotonic()
+                if now - self._last_drop_warning >= 1.0:
+                    self._last_drop_warning = now
+                    warn = True
+            else:
+                index = hash(task_id) % len(state.shards)
+                state.shards[index].append((task_id, event, owner_id))
+                state.pending += 1
+                drainer = state.drainers[index]
+                if drainer is None or drainer.done():
+                    state.drainers[index] = loop.create_task(self._drain_shard(state, index))
+                return True
+        if warn:
+            _LOGGER.warning("A2A webhook queue is full; dropped %d events so far", self._dropped)
+        return False
+
+    async def drain(self) -> None:
+        """Wait until every event queued on the running loop is delivered or skipped."""
+        loop = asyncio.get_running_loop()
+        while True:
+            with self._delivery_lock:
+                state = self._deliveries.get(loop)
+                running = [task for task in state.drainers if task is not None] if state is not None else []
+            if not running:
+                return
+            await asyncio.wait(running)
+
+    async def aclose(self, *, timeout: float = 5.0) -> None:
+        """Stop intake, drain until `timeout`, cancel what remains, and close the clients built here.
+
+        Events still queued at the timeout are counted in `dropped`. An injected `http_client` is never
+        closed.
+        """
+        loop = asyncio.get_running_loop()
+        with self._delivery_lock:
+            self._accepting = False
+        deadline = loop.time() + timeout
+        while True:
+            with self._delivery_lock:
+                state = self._deliveries.get(loop)
+                running = [task for task in state.drainers if task is not None] if state is not None else []
+            remaining = deadline - loop.time()
+            if not running or remaining <= 0:
+                break
+            await asyncio.wait(running, timeout=remaining)
+        closing: list[Any] = []
+        cancelled: list[asyncio.Task[None]] = []
+        with self._delivery_lock:
+            states, self._deliveries = self._deliveries, {}
+            for state in states.values():
+                if state.loop is loop:
+                    for queue in state.shards:
+                        self._dropped += len(queue)
+                        queue.clear()
+                    state.pending = 0
+                    cancelled.extend(task for task in state.drainers if task is not None and not task.done())
+                    closing.extend(state.clients.values())
+                elif not state.loop.is_closed():
+                    for client in state.clients.values():
+                        with contextlib.suppress(RuntimeError):
+                            asyncio.run_coroutine_threadsafe(client.aclose(), state.loop)
+                state.clients.clear()
+        for task in cancelled:
+            task.cancel()
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
+        for client in closing:
+            with contextlib.suppress(Exception):
+                await client.aclose()
+
     async def dispatch(self, task_id: str, event: A2ATaskUpdate, *, owner_id: str | None = None) -> None:
-        """Deliver one event to the caller's registered webhooks."""
-        entry = self._load_config_entry(task_id)
-        if entry is not None and (owner_id is None or entry[1] == owner_id):
+        """Deliver one event to the caller's registered webhooks and wait for the deliveries."""
+        if self._store is None:
+            entry, named = self._delivery_configs(task_id, owner_id)
+        else:
+            entry, named = await anyio.to_thread.run_sync(self._delivery_configs, task_id, owner_id)
+        if entry is not None:
             if owner_id is None:
-                await self._deliver(entry[0], event, v1=False)
+                await self._deliver(entry, event, v1=False)
             else:
                 with contextlib.suppress(ValueError):
-                    await self._deliver(entry[0], event, v1=False)
-        if owner_id is not None:
-            for config in self.named_configs(task_id, owner_id):
-                with contextlib.suppress(ValueError):
-                    await self._deliver(config, event, v1=True)
+                    await self._deliver(entry, event, v1=False)
+        for config in named:
+            with contextlib.suppress(ValueError):
+                await self._deliver(config, event, v1=True)
+
+    def _delivery_configs(
+        self, task_id: str, owner_id: str | None
+    ) -> tuple[PushNotificationConfig | None, tuple[PushNotificationConfig, ...]]:
+        entry = self._load_config_entry(task_id)
+        single = entry[0] if entry is not None and (owner_id is None or entry[1] == owner_id) else None
+        return single, self.named_configs(task_id, owner_id) if owner_id is not None else ()
+
+    def _delivery_state(self, loop: asyncio.AbstractEventLoop) -> _LoopDelivery:
+        """Return this loop's queue state, dropping the state of closed loops; call under the lock."""
+        state = self._deliveries.get(loop)
+        if state is None:
+            for other in [item for item in self._deliveries if item.is_closed()]:
+                del self._deliveries[other]
+            state = self._deliveries[loop] = _LoopDelivery(loop, self.delivery_shards)
+        return state
+
+    async def _drain_shard(self, state: _LoopDelivery, index: int) -> None:
+        queue = state.shards[index]
+        while True:
+            with self._delivery_lock:
+                if not queue:
+                    state.drainers[index] = None
+                    return
+                task_id, event, owner_id = queue.popleft()
+                state.pending -= 1
+            try:
+                await self.dispatch(task_id, event, owner_id=owner_id)
+            except Exception:
+                _LOGGER.exception("A2A webhook delivery failed for task %s", task_id)
+
+    def _client(self, scheme: str, host: str, port: int) -> httpx2.AsyncClient:
+        """Return the pooled client for one webhook host on the running loop.
+
+        Each `(scheme, host, port)` has its own client, so a pooled TLS connection never serves another
+        SNI host that resolves to the same address. At most 64 clients are kept per loop, in LRU order.
+        """
+        if self._http_client is not None:
+            return self._http_client
+        httpx2_module = ensure_module("httpx2", package="httpx2", extra="httpx2")
+        loop = asyncio.get_running_loop()
+        key = (scheme, host, port)
+        evicted = None
+        with self._delivery_lock:
+            state = self._delivery_state(loop)
+            client = state.clients.get(key)
+            if client is not None:
+                state.clients.move_to_end(key)
+                return cast("httpx2.AsyncClient", client)
+            client = httpx2_module.AsyncClient(transport=self._transport, timeout=10.0, follow_redirects=False)
+            state.clients[key] = client
+            if len(state.clients) > _MAX_WEBHOOK_CLIENTS:
+                _, evicted = state.clients.popitem(last=False)
+        if evicted is not None:
+            closing = loop.create_task(evicted.aclose())
+            self._background.add(closing)
+            closing.add_done_callback(self._background.discard)
+        return cast("httpx2.AsyncClient", client)
 
     async def _deliver(self, config: PushNotificationConfig, event: A2ATaskUpdate, *, v1: bool) -> None:
-        scheme, host, port, path, resolved_ip = await anyio.to_thread.run_sync(self.validate_webhook_url, config.url)
-        ip_obj = ipaddress.ip_address(resolved_ip)
-        connect_host = f"[{resolved_ip}]" if ip_obj.version == 6 else resolved_ip
+        target = self._cached_target(config.url)
+        if target is None:
+            target = await anyio.to_thread.run_sync(self._resolve_target, config.url)
+        scheme, host, port, address = target.scheme, target.host, target.port, target.address
+        connect_host = f"[{address}]" if ":" in address else address
         default_port = 443 if scheme == "https" else 80
         target_url = (
-            f"{scheme}://{connect_host}:{port}{path}" if port != default_port else f"{scheme}://{connect_host}{path}"
+            f"{scheme}://{connect_host}:{port}{target.path}"
+            if port != default_port
+            else f"{scheme}://{connect_host}{target.path}"
         )
         host_header = f"{host}:{port}" if port != default_port else host
         serializer = self.event_serializer if v1 else None
         payload, media_type = (
-            serializer(event)
-            if serializer is not None
-            else (encode_json_bytes(_serialize_struct(event)), "application/json")
+            serializer(event) if serializer is not None else (encode_json_bytes(event), "application/json")
         )
         headers: dict[str, str] = {"Content-Type": media_type, "Host": host_header}
         if v1 and config.authentication is not None and config.authentication.credentials:
@@ -525,22 +808,40 @@ class PushNotificationDispatcher:
         elif config.token:
             headers["Authorization"] = f"Bearer {config.token}"
         extensions = {"sni_hostname": host} if scheme == "https" else {}
-        httpx_mod = ensure_module("httpx")
-        if self._http_client is not None:
-            with contextlib.suppress(httpx_mod.HTTPError):
-                await self._http_client.post(
-                    target_url,
-                    content=payload,
-                    headers=headers,
-                    extensions=extensions,
-                    follow_redirects=False,
-                    timeout=10.0,
-                )
-            return
+        client = self._client(scheme, host, port)
+        httpx2_module = ensure_module("httpx2", package="httpx2", extra="httpx2")
+        with contextlib.suppress(httpx2_module.HTTPError):
+            await client.post(
+                target_url,
+                content=payload,
+                headers=headers,
+                extensions=extensions,
+                follow_redirects=False,
+                timeout=10.0,
+            )
 
-        async with httpx_mod.AsyncClient(transport=self._transport, timeout=10.0, follow_redirects=False) as client:
-            with contextlib.suppress(httpx_mod.HTTPError):
-                await client.post(target_url, content=payload, headers=headers, extensions=extensions)
+
+class _WebhookTarget(msgspec.Struct, frozen=True, gc=False):
+    """Validated webhook destination: URL parts plus the address delivery connects to."""
+
+    scheme: str
+    host: str
+    port: int
+    path: str
+    address: str
+
+
+class _LoopDelivery:
+    """Webhook queue shards, drain tasks, and pooled clients of one event loop."""
+
+    __slots__ = ("clients", "drainers", "loop", "pending", "shards")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, shards: int) -> None:
+        self.loop = loop
+        self.shards: list[deque[tuple[str, A2ATaskUpdate, str]]] = [deque() for _ in range(shards)]
+        self.drainers: list[asyncio.Task[None] | None] = [None] * shards
+        self.clients: OrderedDict[tuple[str, str, int], Any] = OrderedDict()
+        self.pending = 0
 
 
 type A2AExecutorCallable = Callable[
@@ -604,6 +905,7 @@ class A2AService:
                 resolved_push = PushNotificationDispatcher(
                     allow_insecure_webhooks=self.config.allow_insecure_webhooks,
                 )
+        self._built_push_dispatcher = push_dispatcher is None and self.config.push_dispatcher is None
         self.push_dispatcher: PushNotificationDispatcher = resolved_push
 
         resolved_broker = stream_broker if stream_broker is not None else self.config.stream_broker
@@ -628,6 +930,14 @@ class A2AService:
         self._running: dict[MessageKey, asyncio.Task[Task]] = {}
         self._running_contexts: dict[asyncio.Task[Task], AgentContext] = {}
         self._closing = False
+        self._closed = False
+        self._shared_replay = (
+            isinstance(self.stream_broker, CacheSseStreamBroker) or not self.task_store.settlement_notifications
+        )
+        self._events_lock = Lock()
+        self._recent_events: OrderedDict[SseFrame, A2ATaskUpdate] = OrderedDict()
+        self._stream_topics: dict[str, None] = {}
+        self.task_store.add_eviction_listener(self._close_stream)
         self._register_routes()
 
     def _ensure_owned_sync_cache(self) -> SyncCacheStore:
@@ -641,7 +951,18 @@ class A2AService:
         if any(not job.done() for job in self._running.values()):
             msg = "Await aclose() to stop active A2A tasks"
             raise RuntimeError(msg)
+        if self._closed:
+            return
         self._closing = True
+        self._closed = True
+        self.task_store.remove_eviction_listener(self._close_stream)
+        with self._events_lock:
+            topics = tuple(self._stream_topics)
+            self._stream_topics.clear()
+            self._recent_events.clear()
+        if not isinstance(self.stream_broker, CacheSseStreamBroker):
+            for task_id in topics:
+                self.stream_broker.close_session(task_id)
         if self._owns_task_store:
             close_fn = getattr(self.task_store, "close", None)
             if callable(close_fn):
@@ -659,7 +980,9 @@ class A2AService:
             self._owned_sync_cache = None
 
     async def aclose(self) -> None:
-        """Stop active execution before releasing resources owned by the service."""
+        """Stop active execution before releasing resources owned by the service; later calls do nothing."""
+        if self._closed:
+            return
         self._closing = True
         pending = tuple(self._running.items())
         for _, job in pending:
@@ -681,6 +1004,8 @@ class A2AService:
                             task_id=task.task_id, context_id=task.context_id, status=status, final=True
                         ),
                     )
+        if self._built_push_dispatcher:
+            await self.push_dispatcher.aclose()
         self.close()
 
     async def handle_payload(self, body: bytes, context: AgentContext | None = None) -> bytes:
@@ -694,7 +1019,11 @@ class A2AService:
                 "error": {"code": -32700, "message": f"Parse error: {exc}"},
             }
             return encode_json_bytes(err_resp)
+        return await self.handle_decoded(req_data, context)
 
+    async def handle_decoded(self, payload: Any, context: AgentContext | None = None) -> bytes:
+        """Dispatch an already decoded 0.3 JSON-RPC object or batch and return response bytes."""
+        req_data = payload
         if isinstance(req_data, list):
             results: list[dict[str, Any]] = []
             for item in req_data:
@@ -803,20 +1132,17 @@ class A2AService:
         resolved = options or A2ASendOptions()
         _validate_history_length(resolved.history_length)
         owner_id = _scoped_owner(context, tenant)
-        reservation, _ = await self._begin_message(message, owner_id, context, resolved, tenant=tenant)
+        reservation, initial_frame = await self._begin_message(message, owner_id, context, resolved, tenant=tenant)
         task = reservation.task
-        with self.stream_broker.replay_subscription(task.task_id) as (stream, replay):
-            yield _task_view(task, resolved.history_length)
-            if reservation.settled:
-                return
-            async for frame in self._follow_frames(
-                task.task_id,
-                owner_id,
-                stream,
-                replay[-1].id if replay else "",
-                stop_on_interrupt=True,
-            ):
-                yield _decode_update(frame)
+        snapshot = _task_view(task, resolved.history_length)
+        if reservation.settled:
+            yield snapshot
+            return
+        cursor = initial_frame.id if initial_frame is not None else (await self._replay_from(task.task_id))[1]
+        async with self._task_updates(task.task_id, owner_id, cursor, stop_on_interrupt=True) as updates:
+            yield snapshot
+            async for _, update in updates:
+                yield update
 
     async def subscribe_to_task(
         self, task_id: str, context: AgentContext | None = None, *, tenant: str = ""
@@ -825,15 +1151,15 @@ class A2AService:
         self.require_atomic_task_store()
         self._require_streaming()
         owner_id = _scoped_owner(context, tenant)
-        task = _task_view(self.task_store.get(task_id, owner_id))
+        task = _task_view(await self._store(self.task_store.get, task_id, owner_id))
         if task.status.state in TERMINAL_A2A_STATES:
             raise JSONRPCException(
                 JSONRPCError(code=UNSUPPORTED_OPERATION, message="Cannot subscribe to a terminal task")
             )
-        with self.stream_broker.replay_subscription(task_id) as (stream, replay):
+        async with self._task_updates(task_id, owner_id, (await self._replay_from(task_id))[1]) as updates:
             yield task
-            async for frame in self._follow_frames(task_id, owner_id, stream, replay[-1].id if replay else ""):
-                yield _decode_update(frame)
+            async for _, update in updates:
+                yield update
 
     def get_task(
         self,
@@ -868,26 +1194,16 @@ class A2AService:
         if status_timestamp_after is not None and cutoff is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid status timestamp"))
         owner_id = _scoped_owner(context, tenant)
-        visible = self.task_store.owned_tasks(owner_id)
-        ordered = sorted(
-            (
-                task
-                for task in visible
-                if (context_id is None or task.context_id == context_id)
-                and (status is None or task.status.state == status)
-                and (cutoff is None or _task_order(task)[0] >= cutoff)
-            ),
-            key=_task_order,
-            reverse=True,
-        )
         scope = hashlib.sha256(encode_json_bytes([owner_id, context_id, status, status_timestamp_after])).hexdigest()
         boundary = _parse_task_page_token(page_token, scope) if page_token else None
-        available = ordered if boundary is None else [task for task in ordered if _task_order(task) < boundary]
-        items = available[:page_size]
-        next_page_token = _task_page_token(scope, items[-1]) if len(available) > page_size else None
+        page, total = self.task_store.task_page(
+            owner_id, context_id=context_id, status=status, not_before=cutoff, before=boundary, limit=page_size + 1
+        )
+        items = page[:page_size]
+        next_page_token = _task_page_token(scope, items[-1]) if len(page) > page_size else None
         return A2ATaskPage(
             tasks=tuple(_task_view(task, history_length, include_artifacts=include_artifacts) for task in items),
-            total_size=len(ordered),
+            total_size=total,
             page_size=page_size,
             next_page_token=next_page_token,
         )
@@ -897,10 +1213,12 @@ class A2AService:
         return await self._cancel_task(task_id, _scoped_owner(context, tenant))
 
     async def _cancel_task(self, task_id: str, owner_id: str) -> Task:
-        updated = self.task_store.cancel(task_id, owner_id, source=self.stream_broker)
+        updated = await self._store(
+            functools.partial(self.task_store.cancel, source=self.stream_broker), task_id, owner_id
+        )
         update = _status_update(updated)
         self._publish_event(task_id, update)
-        await self._dispatch_update(owner_id, update)
+        self._dispatch_update(owner_id, update)
         return _task_view(updated)
 
     async def execute_task_flow(
@@ -953,55 +1271,152 @@ class A2AService:
         owner_id = get_owner_key(context)
         reservation, initial_frame = await self._begin_message(message, owner_id, context, A2ASendOptions(), v03=True)
         task_id = reservation.task.task_id
-        with self.stream_broker.replay_subscription(task_id) as (stream, replay):
-            initial = [initial_frame] if initial_frame is not None else replay
+        replay, cursor = await self._replay_from(task_id, initial_frame.id if initial_frame is not None else "")
+        initial = [initial_frame, *replay] if initial_frame is not None else replay
+        if reservation.settled:
             for frame in initial:
                 yield frame
-            if reservation.settled:
-                return
-            async for frame in self._follow_frames(
-                task_id, owner_id, stream, initial[-1].id if initial else "", stop_on_interrupt=True
-            ):
+            return
+        async with self._task_updates(task_id, owner_id, cursor, stop_on_interrupt=True) as updates:
+            for frame in initial:
+                yield frame
+            async for frame, _ in updates:
                 yield frame
 
-    async def _follow_frames(
+    async def _store[T](self, operation: Callable[..., T], *args: Any) -> T:
+        """Run a task store call inline, or on a worker thread when the store does network I/O."""
+        if not self.task_store.blocking_io:
+            return operation(*args)
+        return await anyio.to_thread.run_sync(operation, *args)
+
+    async def _replay_from(self, task_id: str, last_event_id: str = "") -> tuple[SseReplay, str]:
+        """Return the frames retained after a cursor and the cursor a reader continues from.
+
+        An unknown or evicted cursor replays every retained frame.
+        """
+        replay = await self.stream_broker.areplay_after(task_id, last_event_id)
+        return replay, replay[-1].id if replay else last_event_id
+
+    @contextlib.asynccontextmanager
+    async def _task_updates(
+        self, task_id: str, owner_id: str, cursor: str, *, stop_on_interrupt: bool = False
+    ) -> AsyncIterator[AsyncIterator[tuple[SseFrame, A2ATaskUpdate]]]:
+        """Subscribe to a task's frames after `cursor` and yield the reader of `(frame, update)` pairs.
+
+        The subscription opens on entry, so frames published while the caller yields its snapshot are
+        read afterwards. A local broker is followed and a settlement wakes the reader; a shared cache
+        broker is polled every 50 ms, because frames published by another worker never reach this one.
+        """
+        if self._shared_replay:
+            stream, _ = self.stream_broker.subscribe(task_id)
+            try:
+                async with contextlib.aclosing(
+                    self._poll_updates(task_id, owner_id, stream, cursor, stop_on_interrupt=stop_on_interrupt)
+                ) as polled:
+                    yield polled
+            finally:
+                stream.close()
+            return
+        wake = _SettlementWake(asyncio.get_running_loop())
+        subscription = self.stream_broker.follow(task_id, cursor)
+        try:
+            async with contextlib.aclosing(
+                self._follow_updates(task_id, owner_id, subscription, cursor, wake, stop_on_interrupt=stop_on_interrupt)
+            ) as followed:
+                yield followed
+        finally:
+            self.task_store.unwatch_settlement(task_id, wake.notify)
+            await subscription.aclose()
+
+    async def _follow_updates(
+        self,
+        task_id: str,
+        owner_id: str,
+        subscription: SseSubscription,
+        cursor: str,
+        wake: _SettlementWake,
+        *,
+        stop_on_interrupt: bool,
+    ) -> AsyncGenerator[tuple[SseFrame, A2ATaskUpdate]]:
+        store = self.task_store
+        store.watch_settlement(task_id, owner_id, wake.notify)
+        while True:
+            if not wake.fired:
+                frame: SseFrame | None = None
+                with anyio.CancelScope() as scope:
+                    wake.scope = scope
+                    try:
+                        frame = await anext(subscription)
+                    except StopAsyncIteration:
+                        return
+                    except SseReplayGapError:
+                        raise self._replay_window_error(task_id, owner_id) from None
+                    finally:
+                        wake.scope = None
+                if frame is not None:
+                    cursor = frame.id or cursor
+                    update = self._decode_update(frame)
+                    yield frame, update
+                    if _ends_stream(update, stop_on_interrupt=stop_on_interrupt):
+                        return
+                    continue
+            wake.fired = False
+            store.watch_settlement(task_id, owner_id, wake.notify, next_message=True)
+            settled = _status_update(store.get(task_id, owner_id))
+            if not _ends_stream(settled, stop_on_interrupt=stop_on_interrupt):
+                continue
+            retained = await self.stream_broker.areplay_after_checked(task_id, cursor)
+            if retained is None:
+                raise self._replay_window_error(task_id, owner_id)
+            for frame in retained:
+                update = self._decode_update(frame)
+                yield frame, update
+                if _ends_stream(update, stop_on_interrupt=stop_on_interrupt):
+                    return
+            yield _status_frame(settled), settled
+            return
+
+    async def _poll_updates(
         self,
         task_id: str,
         owner_id: str,
         stream: MemoryObjectReceiveStream[SseFrame],
         cursor: str,
         *,
-        stop_on_interrupt: bool = False,
-    ) -> AsyncIterator[SseFrame]:
+        stop_on_interrupt: bool,
+    ) -> AsyncGenerator[tuple[SseFrame, A2ATaskUpdate]]:
         while True:
-            retained = self.stream_broker.replay_after_checked(task_id, cursor)
+            retained = await self.stream_broker.areplay_after_checked(task_id, cursor)
             if retained is None:
-                authoritative = self.task_store.get(task_id, owner_id)
-                raise JSONRPCException(
-                    JSONRPCError(
-                        code=INTERNAL_ERROR,
-                        message="A2A stream exceeded its replay window. Retrieve the current task to reconcile.",
-                        data={"taskId": task_id, "state": authoritative.status.state},
-                    )
-                )
+                raise self._replay_window_error(task_id, owner_id)
             if retained:
                 for frame in retained:
                     cursor = frame.id
-                    yield frame
-                    if _ends_stream(_decode_update(frame), stop_on_interrupt=stop_on_interrupt):
+                    update = self._decode_update(frame)
+                    yield frame, update
+                    if _ends_stream(update, stop_on_interrupt=stop_on_interrupt):
                         return
                 continue
 
-            authoritative = self.task_store.get(task_id, owner_id)
-            update = _status_update(authoritative)
-            if _ends_stream(update, stop_on_interrupt=stop_on_interrupt):
-                yield SseFrame(event=update.kind, data=encode_json(_serialize_struct(update)))
+            settled = _status_update(await self._store(self.task_store.get, task_id, owner_id))
+            if _ends_stream(settled, stop_on_interrupt=stop_on_interrupt):
+                yield _status_frame(settled), settled
                 return
             with anyio.move_on_after(0.05):
                 try:
                     await stream.receive()
                 except (anyio.EndOfStream, anyio.ClosedResourceError):
                     return
+
+    def _replay_window_error(self, task_id: str, owner_id: str) -> JSONRPCException:
+        authoritative = self.task_store.get(task_id, owner_id)
+        return JSONRPCException(
+            JSONRPCError(
+                code=INTERNAL_ERROR,
+                message="A2A stream exceeded its replay window. Retrieve the current task to reconcile.",
+                data={"taskId": task_id, "state": authoritative.status.state},
+            )
+        )
 
     def _v03_message(self, params: dict[str, Any]) -> Message:
         if "message" not in params:
@@ -1042,7 +1457,7 @@ class A2AService:
         if push_config is not None:
             self._require_push()
             if message.task_id and not v03:
-                self.task_store.get(message.task_id, owner_id)
+                await self._store(self.task_store.get, message.task_id, owner_id)
             await self._validate_push_url(push_config)
 
         inputs = {
@@ -1051,8 +1466,10 @@ class A2AService:
             "metadata": options.metadata,
             "accepted_output_modes": options.accepted_output_modes,
         }
-        digest = hashlib.sha256(encode_json_bytes(_ordered_json(decode_json(encode_json_bytes(inputs))))).digest()
-        reservation, claimed = self.task_store.reserve(message, owner_id, digest, allow_client_task_id=v03)
+        digest = hashlib.sha256(encode_json_sorted(inputs)).digest()
+        reservation, claimed = await self._store(
+            functools.partial(self.task_store.reserve, allow_client_task_id=v03), message, owner_id, digest
+        )
         task = reservation.task
         frame = None
         if claimed:
@@ -1061,7 +1478,7 @@ class A2AService:
                     self.push_dispatcher.add_config(task.task_id, push_config, owner_id)
                 except Exception:
                     failed = TaskStatus(state="failed", timestamp=datetime.now(UTC).isoformat())
-                    self.task_store.finish(reservation, msgspec.structs.replace(task, status=failed))
+                    await self._store(self.task_store.finish, reservation, msgspec.structs.replace(task, status=failed))
                     raise
             initial_event = TaskStatusUpdateEvent(task_id=task.task_id, context_id=task.context_id, status=task.status)
             frame = self._publish_event(task.task_id, initial_event)
@@ -1076,7 +1493,7 @@ class A2AService:
                     lambda completed: self._forget_job(reservation.key, task.task_id, listener, completed)
                 )
             else:
-                self.task_store.finish(reservation, task)
+                await self._store(self.task_store.finish, reservation, task)
         return reservation, frame
 
     def _cancellation_listener(self, job: asyncio.Task[Task], context: AgentContext) -> CancellationListener:
@@ -1114,13 +1531,37 @@ class A2AService:
                     requester = asyncio.current_task()
                     if not running.cancelled() or (requester is not None and requester.cancelling()):
                         raise
-            found = self.task_store.message_outcome(current.key)
+            else:
+                await self._await_settlement(current)
+            found = await self._store(self.task_store.message_outcome, current.key)
             if found is None:
                 raise task_not_found(current.task.task_id)
             current = found
-            if not current.settled:
-                await anyio.sleep(0.025)
         return current.task
+
+    async def _await_settlement(self, reservation: TaskReservation) -> None:
+        """Wait until the reservation's task settles; re-check every 25 ms on a store without notifications."""
+        loop = asyncio.get_running_loop()
+        settled = asyncio.Event()
+
+        def notify(_task: Task) -> None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(settled.set)
+
+        store = self.task_store
+        task_id = reservation.task.task_id
+        try:
+            store.watch_settlement(task_id, reservation.key[0], notify)
+        except JSONRPCException:
+            return
+        try:
+            if store.settlement_notifications:
+                await settled.wait()
+            else:
+                with anyio.move_on_after(0.025):
+                    await settled.wait()
+        finally:
+            store.unwatch_settlement(task_id, notify)
 
     async def _run_message(
         self, reservation: TaskReservation, initial_event: TaskStatusUpdateEvent, context: AgentContext
@@ -1130,13 +1571,13 @@ class A2AService:
         token = bind_agent_context(context)
         try:
             with self.telemetry.span_a2a_task(task_id, "working"):
-                await self._dispatch_update(reservation.key[0], initial_event)
+                self._dispatch_update(reservation.key[0], initial_event)
                 status, artifacts = await self._execute_message(task)
                 if status.state in {"submitted", "working"}:
                     msg = "An A2A executor must return a settled or interrupted task state"
                     raise ValueError(msg)
         except asyncio.CancelledError:
-            current = self.task_store.get(task_id, reservation.key[0])
+            current = await self._store(self.task_store.get, task_id, reservation.key[0])
             if current.status.state == "canceled":
                 return current
             status, artifacts = TaskStatus(state="failed"), ()
@@ -1157,7 +1598,7 @@ class A2AService:
             history=(*task.history, response_message) if response_message is not None else task.history,
             artifacts=(*task.artifacts, *artifacts),
         )
-        committed, won = self.task_store.finish(reservation, completed)
+        committed, won = await self._store(self.task_store.finish, reservation, completed)
         if not won:
             return committed
         updates: list[A2ATaskUpdate] = [
@@ -1176,7 +1617,7 @@ class A2AService:
             for update in updates:
                 self._publish_event(task_id, update)
             for update in updates:
-                await self._dispatch_update(reservation.key[0], update)
+                self._dispatch_update(reservation.key[0], update)
         return committed
 
     async def _execute_message(self, task: Task) -> tuple[TaskStatus, tuple[Artifact, ...]]:
@@ -1210,7 +1651,7 @@ class A2AService:
             if not task_id:
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
             owner_id = get_owner_key(context)
-            task = self.task_store.get(task_id, owner_id)
+            task = await self._store(self.task_store.get, task_id, owner_id)
             return _serialize_struct(_task_view(task, 0))
 
     async def handle_tasks_list(
@@ -1223,7 +1664,9 @@ class A2AService:
             limit = int(params.get("limit", 50))
             cursor = params.get("cursor")
             owner_id = get_owner_key(context)
-            tasks, next_cursor = self.task_store.list(owner_id, limit=limit, cursor=cursor)
+            tasks, next_cursor = await self._store(
+                functools.partial(self.task_store.list, limit=limit, cursor=cursor), owner_id
+            )
             return {
                 "tasks": [_serialize_struct(_task_view(task, 0)) for task in tasks],
                 "nextCursor": next_cursor,
@@ -1253,7 +1696,7 @@ class A2AService:
             if not task_id:
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
             owner_id = get_owner_key(context)
-            task = self.task_store.get(task_id, owner_id)
+            task = await self._store(self.task_store.get, task_id, owner_id)
             return _serialize_struct(_task_view(task, 0))
 
     async def stream_resubscribe(
@@ -1266,14 +1709,16 @@ class A2AService:
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
         owner_id = get_owner_key(context)
-        task = self.task_store.get(task_id, owner_id)
-        with self.stream_broker.replay_subscription(task_id, params.get("lastEventId") or "") as (stream, replay):
+        task = await self._store(self.task_store.get, task_id, owner_id)
+        replay, cursor = await self._replay_from(task_id, params.get("lastEventId") or "")
+        if _ends_stream(_status_update(task), stop_on_interrupt=True):
             for frame in replay:
                 yield frame
-            if _ends_stream(_status_update(task), stop_on_interrupt=True):
-                return
-            cursor = replay[-1].id if replay else params.get("lastEventId") or ""
-            async for frame in self._follow_frames(task_id, owner_id, stream, cursor, stop_on_interrupt=True):
+            return
+        async with self._task_updates(task_id, owner_id, cursor, stop_on_interrupt=True) as updates:
+            for frame in replay:
+                yield frame
+            async for frame, _ in updates:
                 yield frame
 
     async def create_push_notification_config(
@@ -1288,9 +1733,9 @@ class A2AService:
         """Validate and store a webhook for a visible task."""
         self._require_push()
         owner_id = _scoped_owner(context, tenant)
-        self.task_store.get(task_id, owner_id)
+        await self._store(self.task_store.get, task_id, owner_id)
         await self._validate_push_url(config)
-        self.task_store.get(task_id, owner_id)
+        await self._store(self.task_store.get, task_id, owner_id)
         if config_id and config.id and config_id != config.id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Push configuration IDs differ"))
         named = msgspec.structs.replace(config, id=config_id or config.id)
@@ -1360,7 +1805,8 @@ class A2AService:
             if config.token and any(not 33 <= ord(char) <= 126 for char in config.token):
                 msg = "Invalid webhook token"
                 raise ValueError(msg)
-            await anyio.to_thread.run_sync(self.push_dispatcher.validate_webhook_url, config.url)
+            if self.push_dispatcher._cached_target(config.url) is None:
+                await anyio.to_thread.run_sync(self.push_dispatcher._resolve_target, config.url)
         except ValueError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
 
@@ -1385,7 +1831,7 @@ class A2AService:
                     JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' or 'config' in params")
                 )
             owner_id = get_owner_key(context)
-            self.task_store.get(task_id, owner_id)
+            await self._store(self.task_store.get, task_id, owner_id)
 
             try:
                 config = msgspec.convert(config_data, PushNotificationConfig)
@@ -1408,7 +1854,7 @@ class A2AService:
             if not task_id:
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
             owner_id = get_owner_key(context)
-            self.task_store.get(task_id, owner_id)
+            await self._store(self.task_store.get, task_id, owner_id)
             config = self.push_dispatcher.get_config(task_id, owner_id)
             return _serialize_struct(config)
 
@@ -1423,7 +1869,7 @@ class A2AService:
             if not task_id:
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
             owner_id = get_owner_key(context)
-            self.task_store.get(task_id, owner_id)
+            await self._store(self.task_store.get, task_id, owner_id)
             configs = self.push_dispatcher.list_configs(task_id, owner_id)
             return {"configs": [_serialize_struct(c) for c in configs]}
 
@@ -1438,7 +1884,7 @@ class A2AService:
             if not task_id:
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
             owner_id = get_owner_key(context)
-            self.task_store.get(task_id, owner_id)
+            await self._store(self.task_store.get, task_id, owner_id)
             deleted = self.push_dispatcher.delete_config(task_id, owner_id)
             return {"deleted": deleted}
 
@@ -1523,14 +1969,54 @@ class A2AService:
         event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent,
     ) -> SseFrame:
         event_id = self.task_store.next_event_id(task_id)
-        data_str = encode_json(_serialize_struct(event))
-        frame = SseFrame(id=event_id, event=event.kind, data=data_str)
+        frame = SseFrame(id=event_id, event=event.kind, data=encode_json_bytes(event))
+        overflow = self._remember_event(task_id, frame, event)
         self.stream_broker.publish(task_id, frame)
+        if overflow is not None:
+            self.stream_broker.close_session(overflow)
         return frame
 
-    async def _dispatch_update(self, owner_id: str, event: A2ATaskUpdate) -> None:
+    def _remember_event(self, task_id: str, frame: SseFrame, event: A2ATaskUpdate) -> str | None:
+        """Keep the event for in-process readers of its frame and track the task's replay topic.
+
+        The memo is keyed by frame value, so a frame with the same id and bytes always maps to an equal
+        event, even after a task id is reused.
+
+        Returns:
+            The oldest tracked topic when tracking exceeds the store capacity, which happens only on a
+            store that announces no evictions; the caller releases its replay buffer.
+        """
+        with self._events_lock:
+            events = self._recent_events
+            events[frame] = event
+            if len(events) > _EVENT_MEMO_SIZE:
+                events.popitem(last=False)
+            topics = self._stream_topics
+            if task_id in topics:
+                return None
+            topics[task_id] = None
+            if len(topics) <= self.task_store.max_tasks:
+                return None
+            oldest = next(iter(topics))
+            del topics[oldest]
+            return oldest
+
+    def _decode_update(self, frame: SseFrame) -> A2ATaskUpdate:
+        """Return the event a frame carries, from the in-process memo when this service published it."""
+        update = self._recent_events.get(frame)
+        if update is not None:
+            return update
+        return cast(A2ATaskUpdate, decode_json(frame.data, type=A2ATaskUpdate))
+
+    def _close_stream(self, task_id: str) -> None:
+        """Release an evicted task's replay buffer."""
+        with self._events_lock:
+            self._stream_topics.pop(task_id, None)
+        self.stream_broker.close_session(task_id)
+
+    def _dispatch_update(self, owner_id: str, event: A2ATaskUpdate) -> None:
         if self.config.enable_push_notifications:
-            await self.push_dispatcher.dispatch(event.task_id, event, owner_id=owner_id)
+            self.push_dispatcher.enqueue(event.task_id, event, owner_id=owner_id)
 
     def _parse_message(self, message_data: dict[str, Any]) -> Message:
         try:
@@ -1586,14 +2072,6 @@ def _task_view(task: Task, history_length: int | None = None, *, include_artifac
     )
 
 
-def _ordered_json(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: _ordered_json(value[key]) for key in sorted(value)}
-    if isinstance(value, list):
-        return [_ordered_json(item) for item in value]
-    return value
-
-
 def _timestamp(value: str | None) -> datetime | None:
     if value is None:
         return None
@@ -1627,8 +2105,30 @@ def _parse_task_page_token(token: str, scope: str) -> tuple[datetime, str]:
     return boundary, task_id
 
 
-def _decode_update(frame: SseFrame) -> A2ATaskUpdate:
-    return cast(A2ATaskUpdate, msgspec.convert(decode_json(frame.data), A2ATaskUpdate))
+def _status_frame(update: TaskStatusUpdateEvent) -> SseFrame:
+    return SseFrame(event=update.kind, data=encode_json_bytes(update))
+
+
+class _SettlementWake:
+    """Settlement signal that interrupts one stream reader on the reader's event loop."""
+
+    __slots__ = ("fired", "loop", "scope")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.fired = False
+        self.scope: anyio.CancelScope | None = None
+
+    def notify(self, task: Task) -> None:
+        """Schedule the wake on the reader's loop; callable from any thread."""
+        del task
+        with contextlib.suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(self._fire)
+
+    def _fire(self) -> None:
+        self.fired = True
+        if self.scope is not None:
+            self.scope.cancel()
 
 
 def _status_update(task: Task) -> TaskStatusUpdateEvent:

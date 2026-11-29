@@ -128,6 +128,25 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_lifecycle.py src/py/tes
 
 ## Notes & Discoveries
 
-Confirm `httpx2` honors `extensions={"sni_hostname": …}` on a real TLS connection by reading its transport code; record the file and function here.
+SNI check: `httpx2` passes `request.extensions` through `httpx2/_transports/default.py::AsyncHTTPTransport.handle_async_request` to `httpcore2`, and `httpcore2/_async/connection.py::AsyncHTTPConnection._connect` uses `request.extensions.get("sni_hostname")` as the TLS `server_hostname`. The `httpcore2` pool keys connections by origin (the validated IP and port), which is why clients are per host.
+
+Done:
+
+- `PushNotificationDispatcher` takes `max_pending`, `delivery_shards`, and `dns_ttl_seconds` and adds `enqueue`, `drain`, `aclose(timeout=)`, and `dropped`. Per-loop state is `_LoopDelivery` (shards, drain tasks, LRU of clients, pending count) in a dict keyed by loop under `_delivery_lock`; states of closed loops are dropped on the next lookup.
+- `_resolve_target` and `_cached_target` implement the DNS validation cache (`OrderedDict`, 1,024 entries, successes for `dns_ttl_seconds`, `ValueError` for 10 s). `_deliver` resolves inline on a hit and through `anyio.to_thread.run_sync` on a miss. `set_config` and `A2AService._validate_push_url` go through the cache. `dns_ttl_seconds=0` disables caching.
+- `_client(scheme, host, port)` is the only client construction (`httpx2.AsyncClient(` appears once). `httpx2` is loaded with `ensure_module("httpx2", package="httpx2", extra="httpx2")` because it is an optional extra; the `TYPE_CHECKING` import is `httpx2`.
+- `dispatch` keeps its awaited behavior and loads configs through `anyio.to_thread.run_sync` when a cache store backs the dispatcher. The webhook body is `encode_json_bytes(event)` (same bytes as the previous decode/encode round trip).
+- `A2AService._dispatch_update` is a plain method calling `enqueue`; `_cancel_task` and `_run_message` no longer await delivery. `_built_push_dispatcher` is set when the service builds the dispatcher, and `aclose` awaits `push_dispatcher.aclose()` before `close()`.
+
+Test changes: `test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding` builds its dispatcher with `dns_ttl_seconds=0`, because a cached address is reused inside the TTL by design (spec 2.12); the SNI assertion stays. `test_named_push_configs_keep_credentials_in_delivery_only` awaits `drain()`. All three listed test files import `httpx2`.
+
+Verification: ruff and mypy pass on `service.py` and the conformance app; `test_a2a_lifecycle.py` and `test_a2a_protocol.py` pass with the seven new tests (87 tests across the A2A unit suites except wire). `git grep -nE "\bhttpx\b" src/py/vertebra/agent/a2a/` returns nothing.
+
+Measurements (`t06_bench.py` scratch script; before loads the HEAD `service.py` from `git show`; load average 27):
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| `send_message` with one push config and a 50 ms webhook, median of 50 | 105.7 ms | 0.88 ms (0.20 ms with no push config) |
+| Client constructions, `getaddrinfo` calls for 100 events to one host | 100, 100 | 1, 1 |
 
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.9.

@@ -306,6 +306,24 @@ def test_settlement_listener_fires_immediately_for_an_inactive_task() -> None:
     assert seen == ["idle", "completed"]
 
 
+@pytest.mark.parametrize("settle", ["finish", "cancel"])
+def test_next_message_listener_waits_for_the_next_settlement_of_an_inactive_task(settle: str) -> None:
+    store = ClockedStore()
+    seen: list[str] = []
+    first = begin(store, "m-1")
+    task_id = complete(store, first, "input-required").task_id
+
+    store.watch_settlement(task_id, "alice", lambda task: seen.append(task.status.state), next_message=True)
+    assert seen == []
+    if settle == "finish":
+        again, claimed = store.reserve(incoming("m-2", task_id=task_id), "alice", b"digest")
+        assert claimed
+        complete(store, again)
+    else:
+        store.cancel(task_id, "alice")
+    assert seen == ["completed" if settle == "finish" else "canceled"]
+
+
 def test_eviction_listener_receives_expired_and_capacity_evictions() -> None:
     store = ClockedStore(max_tasks=2, ttl_seconds=100)
     evicted: list[str] = []

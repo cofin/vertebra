@@ -16,6 +16,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-29T04:49:28Z"
+    commit: dd43135e
+  - by: agent:flow-executor
     at: "2026-11-29T04:22:58Z"
     commit: dd43135e
   - by: agent:flow-executor
@@ -58,6 +61,12 @@ sources:
   - id: a2a-sdk-binding
     resource: src/py/vertebra/agent/a2a/sdk.py
     title: Shared A2A Protobuf handler
+  - id: a2a-wire
+    resource: src/py/vertebra/agent/a2a/wire.py
+    title: ProtoJSON wire structs for A2A 1.0 JSON bindings
+  - id: a2a-tasks
+    resource: src/py/vertebra/agent/a2a/tasks.py
+    title: Indexed A2A task store and listeners
   - id: workflow-checkpoint-store
     resource: src/py/vertebra/agent/workflow_store.py
     title: Revisioned owner-scoped workflow checkpoints on the native SQLite client
@@ -198,6 +207,9 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 ## 4. A2A 1.0, Workflows & Native FFI Acceleration
 
 - A2A 1.0.1 uses native JSON-RPC and HTTP+JSON with Vertebra SSE and the official Protobuf gRPC binding. Each transport uses version 1.0 and the same caller, tenant, task lifecycle, idempotency, and webhook configuration checks. Agent Cards use optional detached JWS after the active interface addresses are resolved. The 0.3 endpoint (`v03_path`) serves the slash-method dialect. [^native-a2a-bindings] [^a2a-sdk-binding] [^src-agent-a2a-service-py]
+- **A2A request path**: JSON-RPC and HTTP+JSON requests decode into the ProtoJSON-shaped structs of `agent/a2a/wire.py` and responses encode from them in one pass. Protobuf serves gRPC, non-canonical JSON input (snake_case keys, numeric enums, string numbers), and any value outside the direct form; an operation never runs twice. Both transports call the model operations of `A2ARequestHandler` (`send`, `open_send_stream`, `task`, ...); `A2AEventStream` owns the RPC span through one `contextvars.Context`, so no producer task runs per stream. [^a2a-wire] [^a2a-sdk-binding] [^native-a2a-bindings]
+- **Task store and streams**: `A2ATaskStore` evicts and pages through ordered indexes and announces settlements and evictions to listeners. A task stream follows the local broker and wakes on settlement; only a `CacheSseStreamBroker`, or a store with `settlement_notifications = False`, keeps the 50 ms replay poll. An evicted task's replay buffer is closed, and `A2AService.close` releases the buffers it published to. Webhooks leave through `PushNotificationDispatcher.enqueue`: a bounded per-loop queue, ordered per task, with one pooled `httpx2` client per webhook host and a DNS validation cache. [^a2a-tasks] [^src-agent-a2a-service-py]
+- **Request task entry**: native ingress steps a handler coroutine once outside any task, so A2A and MCP endpoints await `enter_request_task()` (`agent/core/context.py`) before thread offload, cancel scopes, user awaitables, or a context variable held across a suspension. The A2A endpoint skips it only for the six HTTP+JSON read operations (`GetTask`, `ListTasks`, the push config get, list, and delete, `GetExtendedAgentCard`) when an `AgentContext` is bound or no identity source is configured, no tenant authorizer is set, and the task store has `blocking_io = False`. The public agent card is memoized per origin and answers `If-None-Match` before building. [^native-a2a-bindings]
 - **Workflows, Planning, Agents & Native Caches ([`workflow.py`](../../../../../src/py/vertebra/agent/workflow.py)[^src-agent-workflow-py], [`planning.py`](../../../../../src/py/vertebra/agent/planning.py)[^src-agent-planning-py], [`agents.py`](../../../../../src/py/vertebra/agent/agents.py)[^src-agent-agents-py], [`agent.rs`](../../../../../src/rs/vertebra-py/src/agent.rs)[^src-vertebra-py-src-agent-rs], [`discovery.rs`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs])**: `Workflow`, `WorkflowStep`, `WorkflowStepResult`, `WorkflowEngine`, and `WorkflowLiveState` (`workflow.py`), hierarchical `PlanTree`/`PlanNode` (`planning.py`), multi-agent `Agent`/`AgentGroup`/`AgentMessage` (`agents.py`), and `AgentRuntime` (`runtime.py`) pair with PyO3 `classify_jsonrpc_frame`, `SchemaDigestCache`, and the ingress `WellKnownDiscoveryCache`.
 - **Published discovery documents**: on a native `App`, `MCPHttpHandler.mount` publishes the Server Card, AI Catalog, authorization metadata, `mcp.json`, and the WebMCP manifest through `App.publish_discovery_document` (`vertebra.server._discovery.DiscoveryDocument`), and `A2AHttpHandler.mount` publishes `discovery_document()`, which is `None` unless `base_url` or explicit interfaces fix the card origin. The manifests are memoized and republished when the tool registry or skill catalog changes. Each document keeps a sync Python route that returns the same bytes and ETag; Litestar handlers are sync with `sync_to_thread=False`. In shared-memory topology a worker whose document differs from the ingress copy withdraws it, and every worker then serves its own document from Python. [^src-vertebra-http-src-discovery-rs]
 
@@ -267,3 +279,5 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 
 [^native-a2a-bindings]: `src/py/vertebra/agent/a2a/routes.py` — native HTTP binding and SSE delivery.
 [^a2a-sdk-binding]: `src/py/vertebra/agent/a2a/sdk.py` — shared Protobuf and Agent Card adapter.
+[^a2a-wire]: `src/py/vertebra/agent/a2a/wire.py` — ProtoJSON-shaped msgspec structs and converters.
+[^a2a-tasks]: `src/py/vertebra/agent/a2a/tasks.py::A2ATaskStore` — indexed task store with settlement and eviction listeners.

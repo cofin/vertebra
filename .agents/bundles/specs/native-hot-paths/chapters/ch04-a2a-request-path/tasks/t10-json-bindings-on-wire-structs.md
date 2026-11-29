@@ -133,4 +133,30 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_http_bindings.py src/py
 - Measurement: bytes-out cost per stream event from model to framed bytes, over 20,000 events. The brief measured 33.8 µs; after is under 5 µs.
 - Measurement: `GetTask` over HTTP+JSON at 10,000 stored tasks, before and after.
 
+## Notes & Discoveries
+
+Done:
+
+- `_Operation` carries `params` (the `wire.py` struct). `_decode_params` decodes JSON-RPC params (`msgspec.Raw`, copied to `bytes` because `decode_json` takes `bytes`) or a mapping directly, and on `ValidationError` or `WireShapeError` runs `ParseDict`, `validate_proto_required_fields`, `MessageToDict`, and converts into the same struct (`_normalize_params`). `ListTasksParams.status_timestamp_after` passes through `wire_timestamp` on the direct path (`_canonical_timestamp`); a refusal sends the request through protobuf, whose `ToJsonString` text is passed as is.
+- JSON-RPC decodes the body once as `RpcEnvelope`; an envelope failure re-runs the old dict checks for the same error. Results are framed as `{"jsonrpc":"2.0","id":…,"result":…}` bytes (`_rpc_result`).
+- HTTP+JSON merges the decoded body, path fields (conflicts raise "Conflicting parameter selectors"), and single-valued query parameters, then converts with `msgspec.convert(..., strict=False)` only when a query is present. Repeated keys, unknown keys, or conversion failures take the old protobuf route (`parse_params`, `ParseDict`, path fields) and the normalization.
+- `_call` builds `A2ACall` directly; `_call_context` and every `ServerCallContext(` construction are gone from `routes.py`. `_invoke` maps the eleven operations to the t08 model methods; `_respond` runs one operation and encodes the result through `wire.py` (`_encode_result`), falling back to the `sdk.py` protobuf converters and `MessageToDict` (`_protobuf_result`) on `WireShapeError` without re-running the operation.
+- Streams: `_PrimedStream` wraps the `A2AEventStream`; frames are `SseFrame(data=<bytes>)` from `wire.encode_stream_event` (protobuf fallback on `WireShapeError`), wrapped in the JSON-RPC envelope bytes for JSON-RPC. `_event_frame` takes bytes.
+
+Finding: `a2a.server.request_handlers.response_helpers.build_error_response` raises a pydantic `ValidationError` for `JSONParseError` (it maps the class to `InternalError`, whose `code` literal is -32603, while the error carries -32700). The old route raised the same `JSONParseError`, so a malformed JSON-RPC body fails the same way before and after this task; the parse-error case is left out of `test_invalid_requests_keep_their_error_codes_and_data`. Fixing it needs a local error envelope for parse errors.
+
+`GetExtendedAgentCard` keeps `_card_document`, which uses `MessageToDict`; `test_canonical_requests_do_not_touch_protobuf` therefore covers the other ten operations.
+
+Verification: ruff, ruff format, mypy, pyright pass on `routes.py`; HTTP binding, wire, SDK, protocol, and gRPC suites pass (311 tests) with the seven new tests.
+
+Measurements (`t10_bench.py` scratch script; load average 14 before, 8 after):
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| `handle_request` JSON-RPC `SendMessage` with a direct responder, 20,000 calls | 94.6 µs | 26.3 µs (3.6×) |
+| Bytes out per stream event, model to framed bytes | 14.38 µs | 1.67 µs |
+| HTTP+JSON `GetTask` at 10,000 stored tasks | 64.1 µs | 21.2 µs |
+
+The 5× target for `SendMessage` is not met. A profile of the after path shows no protobuf work; the remaining time is the RPC telemetry span and its log-sink emit, three `secrets.token_hex` ids, two `AgentContext` constructions (`respond_direct` forks the caller context), and the responder call, all outside `routes.py`.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4, 2.5, and 2.6.

@@ -83,9 +83,6 @@ class A2ATaskStore:
         self._settlement_listeners: dict[str, list[SettlementListener]] = {}
         self._eviction_listeners: list[EvictionListener] = []
         self._evicted: list[str] = []
-        self._write: Callable[[Task, str], None] = (
-            self._store_task if type(self).save is A2ATaskStore.save else self.save
-        )
 
     def save(self, task: Task, owner_id: str) -> None:
         """Store a 0.3 task record while preserving owner and terminal state."""
@@ -232,7 +229,7 @@ class A2ATaskStore:
                     artifacts=previous.artifacts if previous is not None else (),
                     metadata=previous.metadata if previous is not None else None,
                 )
-                self._write(task, owner_id)
+                self._store_task(task, owner_id)
                 reservation = TaskReservation(
                     key=key, request_digest=request_digest, task=task, expires_at=self._now() + self.ttl_seconds
                 )
@@ -260,7 +257,7 @@ class A2ATaskStore:
             if current.status.state in TERMINAL_A2A_STATES or self._active.get(task.task_id) != reservation.key:
                 resolved = self._messages.get(reservation.key)
                 return (resolved.task if resolved is not None and resolved.settled else current), False
-            self._write(task, owner_id)
+            self._store_task(task, owner_id)
             listeners = self._settle(task)
         _announce_settlement(task, listeners)
         return task, True
@@ -287,22 +284,27 @@ class A2ATaskStore:
             if self._cancel_listeners.get(task_id) is listener:
                 self._cancel_listeners.pop(task_id)
 
-    def watch_settlement(self, task_id: str, owner_id: str, listener: SettlementListener) -> None:
+    def watch_settlement(
+        self, task_id: str, owner_id: str, listener: SettlementListener, *, next_message: bool = False
+    ) -> None:
         """Call the listener once when the task's active message settles.
 
-        A task with no active message calls the listener before this method returns.
+        A task with no active message calls the listener before this method returns, unless
+        `next_message` is set.
 
         Args:
             task_id: Task to watch.
             owner_id: Owner the caller acts for.
             listener: Receives the settled task outside the store lock.
+            next_message: Wait for the next settlement, by `finish` of a later message or by
+                `cancel`, when the task has no active message.
 
         Raises:
             JSONRPCException: The task is unknown or owned by another caller.
         """
         with self._lock:
             task = self._owned(task_id, owner_id)
-            if task_id in self._active:
+            if next_message or task_id in self._active:
                 self._settlement_listeners.setdefault(task_id, []).append(listener)
                 return
         _announce_settlement(task, (listener,))
@@ -352,7 +354,7 @@ class A2ATaskStore:
                 status=TaskStatus(state="canceled", message=cancellation, timestamp=datetime.now(UTC).isoformat()),
                 history=(*task.history, cancellation),
             )
-            self._write(updated, owner_id)
+            self._store_task(updated, owner_id)
             settlement_listeners = self._settle(updated)
             listener = self._cancel_listeners.pop(task_id, None)
         if listener is not None:

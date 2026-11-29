@@ -115,6 +115,7 @@ class AgentPlugin:
             else None
         )
         self.a2a_http_handler: A2AHttpHandler | None = None
+        self._a2a_shutdown_apps: list[App] = []
         self.chat_controller = AgentChatController(
             runtime=self.runtime,
             session_store=self.config.session_store,
@@ -133,6 +134,9 @@ class AgentPlugin:
         if self.a2a_service is not None:
             self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
             self.a2a_http_handler.mount(app, identity_source=self.config.identity_source)
+            if not any(mounted is app for mounted in self._a2a_shutdown_apps):
+                self._a2a_shutdown_apps.append(app)
+                app.on_shutdown(self.a2a_service.aclose)
 
         ctrl = self.chat_controller
 
@@ -473,13 +477,13 @@ class AgentPlugin:
 
         async def endpoint(request: "LitestarRequest[Any, Any, Any]") -> "LitestarResponse[bytes] | Any":
             path = request.scope["path"]
-            headers = dict(request.headers)
+            headers = {name.lower(): value for name, value in request.headers.items()}
             if request.scope.get("scheme") == "https":
                 headers.setdefault("x-forwarded-proto", "https")
             context = None
             if request.method != "OPTIONS" and normalized_path(path) != card_path:
                 context = await handler.request_context(request.scope, headers, self.config.identity_source)
-            status, response_headers, payload = await handler.handle_request(
+            status, response_headers, payload = await handler.dispatch(
                 request.method, path, headers, await request.body(), context, query=request.url.query
             )
             if isinstance(payload, bytes):

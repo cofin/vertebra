@@ -53,6 +53,35 @@ Set `v03_path` to publish the A2A 0.3 slash-method JSON-RPC dialect on a separat
 Set `card_signer=create_a2a_card_signer(...)` on the bindings configuration to attach a detached JWS to the published card. The
 signing key and its key ID come from the application. Supply an explicit public origin for a signed card.
 
+### Webhook delivery
+
+Task updates reach webhooks through a background queue, so `send_message` and `cancel_task` return without waiting
+for delivery. Delivery is best-effort: events of one task arrive in order, a full queue drops new events, and
+`PushNotificationDispatcher.dropped` counts them. Each webhook host gets its own pooled `httpx2` client, and a
+validated DNS answer is reused for `dns_ttl_seconds`.
+
+```python
+import httpx2
+
+from vertebra.agent.a2a import A2AConfig, A2AService, PushNotificationDispatcher
+
+dispatcher = PushNotificationDispatcher(
+    transport=httpx2.AsyncHTTPTransport(retries=1),
+    max_pending=1024,
+    delivery_shards=4,
+    dns_ttl_seconds=60.0,
+)
+service = A2AService(A2AConfig(push_dispatcher=dispatcher))
+
+await dispatcher.drain()
+await service.aclose()
+await dispatcher.aclose()
+```
+
+`drain()` waits for the events queued on the running loop. `aclose()` stops intake, drains for up to five seconds,
+and closes the clients the dispatcher built. `A2AService.aclose` closes a dispatcher the service built itself, and
+`AgentPlugin.mount_native` registers `aclose` as an app shutdown hook. Close a dispatcher you pass in yourself.
+
 ## Browser WebMCP & Protocol Bridges
 
 - **Browser WebMCP**: Use `@vertebra/client/webmcp` to register client-side tools on `document.modelContext` (falling back to `navigator.modelContext`) via `registerWebMCPTools`. Mark server tools with `@mcp_tool(webmcp=True)` to publish them in `/.well-known/webmcp.json`, including confirmation hints when `requires_confirmation=True`.

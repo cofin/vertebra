@@ -124,4 +124,27 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_http_bindings.py src/py
 - Measurement, recorded here before and after: time `handle_request("GET", prefix + "/tenant-a/tasks/" + id, …)` to the point `_handle_rest` is entered, over 50,000 calls with a stub `_handle_rest`. The after value is at least 3× lower.
 - Measurement: event-loop iterations for a native `GET /tasks/{id}` with no identity source. Before is one forced yield; after is zero.
 
+## Notes & Discoveries
+
+Done:
+
+- `dispatch(method, path, lower_headers, body, context, *, query)` is public and expects lowercase keys. `handle_request` lowercases once and calls the private `_dispatch` directly (one coroutine fewer than going through `dispatch`). The native endpoint calls `_dispatch` with the REST route it resolved before any `await`.
+- `_resolve_rest` replaces `_REST_OPERATIONS`, `_TASK`, `_CONFIGS`, `self._rest_routes`, and the `re` import. It matches on segment count and literals through three small tables (`_REST_SINGLE`, `_REST_TASK`, `_REST_CONFIGS`); path values are unquoted only when they contain `%`. A raw `:` inside a task id is refused, as the old `[^/:]+` pattern did.
+- `_handle_v03` decodes once, builds `{**params, "lastEventId": header}` for resubscribe without touching the decoded object, sends a truthy non-object `params` to `handle_decoded`, and calls `service.handle_decoded` for every non-stream request.
+- `_Operation.inline` marks the six read operations. `mount` computes `inline_allowed` once; the endpoint skips `_enter_request_task` for `OPTIONS`, the card GET, and inline HTTP+JSON reads when `AgentContext.current()` is bound or no identity source is configured. The local `_enter_request_task` is deleted: on coordinator direction the endpoint awaits the shared `enter_request_task` from `agent/core/context.py` (added by ch03), which has the same body and documents the yield.
+- `request.asgi_scope()` is read only when no `AgentContext` is bound and the request has a call context, or for the scheme when `x-forwarded-proto` is absent, no `base_url` is configured, and the request is discovery, a JSON-RPC POST, or `GetExtendedAgentCard`. The JSON-RPC POST is included because `GetExtendedAgentCard` over JSON-RPC builds interface URLs from the headers and its operation is known only after decoding.
+
+Deviation: the native endpoint still lowercases header keys once. `Request.headers.as_dict()` keeps the case given to `Request.from_parts` (`{'Authorization': ..., 'A2A-Version': ...}`), so the lowercase guarantee assumed in Contracts does not hold for every ingress; `test_native_plugin_dispatches_task_actions_with_trusted_identity` failed without it. The double lowercasing of brief item 11 is now single.
+
+Verification: ruff, ruff format, mypy, pyright pass on `routes.py`; HTTP binding, protocol, and MCP native mount suites pass (59 tests) with the seven new tests. `git grep -nE "^import re|re\.compile|fullmatch" src/py/vertebra/agent/a2a/routes.py` returns nothing; `agent/mcp/routes.py` is unchanged.
+
+Measurements (`t09_bench.py` scratch script, stub `_handle_rest`, 50,000 calls, best of 7, load average 21–24):
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| `handle_request("GET", "/a2a/http/tenant-a/tasks/{id}")` to `_handle_rest` entry | 2.99 µs | 1.67–1.68 µs (1.8×) |
+| Loop yields for a native `GET /tasks/{id}` with no identity source | 1 | 0 (`test_inline_read_completes_without_a_loop_yield` finishes in one `send(None)` outside a loop) |
+
+The 3× target is not met. Of the 1.67 µs, the public `handle_request` lowercasing of six headers costs 0.43 µs, `_resolve_rest` about 0.4 µs, and the three coroutine frames (`handle_request`, `_dispatch`, stub) about 0.55 µs.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.11.

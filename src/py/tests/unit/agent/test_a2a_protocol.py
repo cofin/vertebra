@@ -1108,3 +1108,85 @@ async def test_blocking_task_store_runs_off_the_event_loop() -> None:
     assert (await service.handle_tasks_get({"taskId": sent["taskId"]}, owner))["taskId"] == sent["taskId"]
     assert reads and threading.get_ident() not in reads
     await service.aclose()
+
+
+class _CountingSigner:
+    """Card signer that counts how often the card is built and signed."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, card: Any) -> Any:
+        self.calls += 1
+        return card
+
+
+def _signed_card_handler(registry: ToolRegistry | None = None) -> tuple[A2AHttpHandler, _CountingSigner]:
+    from vertebra.agent.a2a.sdk import A2ABindingsConfig
+
+    signer = _CountingSigner()
+    service = A2AService(A2AConfig(agent_card=_sample_card(), base_url="https://agent.test"), tool_registry=registry)
+    return A2AHttpHandler(service, registry=registry, bindings=A2ABindingsConfig(card_signer=signer)), signer
+
+
+@pytest.mark.anyio
+async def test_card_is_built_once_per_origin() -> None:
+    """Build and sign the public card once for repeated GETs from one origin."""
+    handler, signer = _signed_card_handler()
+    bodies = {(await handler.handle_request("GET", "/.well-known/agent-card.json", {}, b""))[2] for _ in range(100)}
+    assert len(bodies) == 1
+    assert signer.calls == 1
+
+
+@pytest.mark.anyio
+async def test_matching_if_none_match_skips_the_build() -> None:
+    """Answer a matching conditional GET with 304 from the memo."""
+    handler, signer = _signed_card_handler()
+    status, response_headers, _ = await handler.handle_request("GET", "/.well-known/agent-card.json", {}, b"")
+    assert status == 200
+    status, revalidated, body = await handler.handle_request(
+        "GET", "/.well-known/agent-card.json", {"If-None-Match": f"W/{response_headers['ETag']}"}, b""
+    )
+    assert (status, body) == (304, b"")
+    assert revalidated["ETag"] == response_headers["ETag"]
+    assert signer.calls == 1
+
+
+@pytest.mark.anyio
+async def test_registry_change_refreshes_the_card() -> None:
+    """Rebuild the card with a new body and ETag after an A2A tool is registered."""
+    registry = ToolRegistry()
+    handler, _ = _signed_card_handler(registry)
+    _, first_headers, first = await handler.handle_request("GET", "/.well-known/agent-card.json", {}, b"")
+
+    @tool(name="late_skill", description="Registered after the first GET", exposure=frozenset({"a2a"}))
+    def late_skill(query: str) -> str:
+        return query
+
+    registry.register_tool(late_skill)
+    _, second_headers, second = await handler.handle_request("GET", "/.well-known/agent-card.json", {}, b"")
+    assert isinstance(first, bytes) and isinstance(second, bytes)
+    assert second != first and second_headers["ETag"] != first_headers["ETag"]
+    assert "late_skill" in [skill["id"] for skill in decode_json(second)["skills"]]
+
+
+@pytest.mark.anyio
+async def test_card_memo_is_bounded_by_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep at most 64 origins, dropping the least recently used one."""
+    service = A2AService(A2AConfig(agent_card=_sample_card()))
+    handler = A2AHttpHandler(service)
+    builds: list[object] = []
+    resolve = service.resolve_agent_card
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        builds.append(kwargs.get("headers"))
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(service, "resolve_agent_card", counting)
+    for index in range(70):
+        await handler.handle_request("GET", "/.well-known/agent-card.json", {"Host": f"h{index}.test"}, b"")
+    assert len(builds) == 70
+    await handler.handle_request("GET", "/.well-known/agent-card.json", {"Host": "h69.test"}, b"")
+    assert len(builds) == 70
+    await handler.handle_request("GET", "/.well-known/agent-card.json", {"Host": "h0.test"}, b"")
+    assert len(builds) == 71

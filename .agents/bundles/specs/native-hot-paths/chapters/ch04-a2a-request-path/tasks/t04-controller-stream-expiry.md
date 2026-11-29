@@ -72,4 +72,12 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_runtime_and_workflows.py -q
 - `_prune_streams` contains no iteration over `self._queued_turns`.
 - Measurement, recorded here before and after: with 5,000 finished, unexpired entries in `_queued_turns`, time 10,000 `_prune_streams()` calls. The after value is under 1 µs per call and does not grow with the entry count.
 
+## Notes & Discoveries
+
+Done: `AgentChatController._expiring_turns` is a `deque[tuple[float, str]]` appended in `_background_task`'s `finally` block. `_prune_streams` returns at once on an empty deque, reads `time.monotonic()` once, and pops expired entries from the left; it no longer iterates `_queued_turns`. The three tests read finished turns through `get_turn_stream` (the stream ends on `disconnect`, after the deque append) and patch `vertebra.agent.controller.time.monotonic`.
+
+Verification: ruff, ruff format, mypy, pyright pass on `controller.py`; `pytest test_runtime_and_workflows.py -k "chat or turn or controller"` passes 24 tests.
+
+Measurement (load average 28): 5,000 finished unexpired entries, before 111.6 µs per call (HEAD scan), after 0.100 µs per call over 10,000 calls; 50,000 entries, before 1,557 µs, after 0.097 µs.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.7.

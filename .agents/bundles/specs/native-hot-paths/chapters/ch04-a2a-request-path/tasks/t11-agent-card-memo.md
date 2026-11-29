@@ -101,4 +101,19 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_protocol.py src/py/test
 - Measurement, recorded here before and after: 20,000 card GETs through `handle_request` with a signed card and 20 projected skills. The after value is at least 20× lower.
 - Measurement: the same with a matching `If-None-Match`. After is under 3 µs per call.
 
+## Notes & Discoveries
+
+Done: `_CardEntry(body, etag)`; `A2AHttpHandler._card_entry(headers)` memoizes by `(AgentCard._resolve_origin(base_url, headers), self._card_generation)` in a lock-guarded 64-entry `OrderedDict`. `__init__` registers `_refresh_card` with `add_listener` on `self.registry` and on `service.tool_registry` (deduplicated); the listener bumps the generation and clears the memo, and an entry built under an older generation is not stored. The card branch reads the entry and checks `If-None-Match` before anything else; a miss builds through `_card_bytes` and hashes once. `_match_etag` is a module function with the same weak comparison.
+
+Change against the worksheet: `register_in_discovery_cache` no longer exists in `routes.py`; ch09 replaced it with `discovery_document()`, which `mount` publishes. `discovery_document()` now takes its body and ETag from `_card_entry({})`. The three discovery tests (`test_a2a_protocol.py` lines around 212, 271, 281, and the HTTP binding mount test) stay green.
+
+Verification: ruff, ruff format, mypy pass on `routes.py`; protocol and HTTP binding suites pass (67 tests) with the five new tests (`test_card_memo_is_bounded_by_origin` counts builds through a wrapped `A2AService.resolve_agent_card` on a 0.3 handler, because a card signer requires a fixed base URL and so a single origin).
+
+Measurements (`t11_bench.py` scratch script; signed card, 20 projected skills, 2,000 calls, best of 5; load average 5):
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| Card GET through `handle_request` | 690.4 µs | 1.3 µs |
+| Card GET with a matching `If-None-Match` | 689.3 µs | 1.61 µs |
+
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.10.

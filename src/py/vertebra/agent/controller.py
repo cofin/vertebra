@@ -9,6 +9,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from contextlib import aclosing
 from typing import Any, Literal
@@ -119,6 +120,7 @@ class AgentChatController:
             self.stream_broker.ttl_seconds if isinstance(self.stream_broker, CacheSseStreamBroker) else 3600.0
         )
         self._queued_turns: dict[str, _QueuedTurn] = {}
+        self._expiring_turns: deque[tuple[float, str]] = deque()
         self._background_tasks: set[asyncio.Task[None]] = set()
 
     async def chat(
@@ -209,6 +211,7 @@ class AgentChatController:
             finally:
                 if self._replay_ttl_seconds is not None:
                     queued.expires_at = time.monotonic() + self._replay_ttl_seconds
+                    self._expiring_turns.append((queued.expires_at, turn_id))
                 self.stream_broker.disconnect(turn_id)
 
         task = asyncio.create_task(_background_task())
@@ -242,17 +245,20 @@ class AgentChatController:
             latest_id = 0
 
             async def _frames() -> AsyncGenerator[SseFrame]:
-                with self.stream_broker.replay_subscription(turn_id, last_event_id or "") as (recv_stream, replay):
-                    for frame in replay:
+                recv_stream, _ = self.stream_broker.subscribe(turn_id)
+                try:
+                    for frame in await self.stream_broker.areplay_after(turn_id, last_event_id or ""):
                         yield frame
                     if terminal is None:
                         async for frame in recv_stream:
                             if latest_id and int(frame.id) > latest_id + 1:
-                                for retained in self.stream_broker.replay_after(turn_id, str(latest_id)):
+                                for retained in await self.stream_broker.areplay_after(turn_id, str(latest_id)):
                                     yield retained
                             yield frame
+                finally:
+                    recv_stream.close()
 
-                for frame in self.stream_broker.replay_after(turn_id, str(latest_id)):
+                for frame in await self.stream_broker.areplay_after(turn_id, str(latest_id)):
                     yield frame
                 if queued.terminal is not None:
                     yield queued.terminal
@@ -453,13 +459,13 @@ class AgentChatController:
             yield terminal
 
     def _prune_streams(self) -> None:
+        """Close finished turn streams whose replay window has passed, oldest deadline first."""
+        expiring = self._expiring_turns
+        if not expiring:
+            return
         now = time.monotonic()
-        expired = [
-            turn_id
-            for turn_id, turn in self._queued_turns.items()
-            if turn.expires_at is not None and turn.expires_at <= now
-        ]
-        for turn_id in expired:
+        while expiring and expiring[0][0] <= now:
+            _, turn_id = expiring.popleft()
             self._queued_turns.pop(turn_id, None)
             self.stream_broker.close_session(turn_id)
 

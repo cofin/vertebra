@@ -7,7 +7,7 @@ from typing import Any
 
 import anyio
 import grpc
-import httpx
+import httpx2
 
 from vertebra.agent.a2a.grpc import register_a2a_grpc
 from vertebra.agent.a2a.models import (
@@ -91,7 +91,7 @@ service = A2AService(
     ),
     executor=execute,
     message_responder=respond,
-    push_dispatcher=PushNotificationDispatcher(transport=httpx.MockTransport(lambda request: httpx.Response(204))),
+    push_dispatcher=PushNotificationDispatcher(transport=httpx2.MockTransport(lambda request: httpx2.Response(204))),
 )
 http = A2AHttpHandler(
     service,

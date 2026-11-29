@@ -97,4 +97,19 @@ Run `make docs` only at `/flow:finish`; it is outside the 60-second gate.
 - Chapter spec section 3 reads `[3/3 files documented]`.
 - Measurement, recorded here: time for the app's shutdown hooks to finish with 100 queued webhooks to a 1 ms mock endpoint. It completes under the 5 s drain window with zero dropped events.
 
+## Notes & Discoveries
+
+Done:
+
+- `AgentPlugin.mount_native` registers `a2a_service.aclose` with `app.on_shutdown` once per app. `App` defines `__slots__` without `__weakref__`, so the worksheet's `weakref.WeakSet` raises `TypeError`; `_a2a_shutdown_apps` is a plain list checked by identity (a plugin mounts on one app in practice).
+- `A2AService.aclose` and `close` are idempotent through `_closed`, so a second shutdown hook run does nothing.
+- The Litestar A2A endpoint lowercases header keys once and calls `A2AHttpHandler.dispatch`; route-collision checks and the `on_shutdown` append are unchanged.
+- Documentation: `docs/usage/a2a-and-workflows.md` gains "Webhook delivery" (queued, ordered per task, bounded, best-effort; `drain`, `aclose`, `dropped`, `max_pending`, `delivery_shards`, `dns_ttl_seconds`; `httpx2` transport). `docs/reference/agent.md` documents `handle_decoded`, the `A2ATaskStore` attributes and hooks, `PushNotificationDispatcher`, and `encode_json_sorted`. `knowledge/domains/agent/mcp-and-a2a-protocol-harness.md` section 4 gains the A2A request path, task store and streams, and request-task rule bullets, with `a2a-wire` and `a2a-tasks` sources and footnotes and a `verified` entry.
+
+Not done here: chapter spec section 3 still reads `[0/3 files documented]`; the executor brief limits Flow Markdown edits to this chapter's worksheets, so the coordinator updates it to `[3/3 files documented]`.
+
+Verification: ruff and mypy pass on `plugin.py`; `test_a2a_http_bindings.py` and `test_mcp_core_and_plugin.py` pass (116 tests) with the three new tests (the Litestar test runs; Litestar is installed). `git grep -nE "_observe_stream|_ordered_json|_canonicalize_value" docs .agents/bundles/knowledge` returns nothing. The docs viewport-width and inline-comment checks in `test_examples.py` pass. `make docs` is left for `/flow:finish`.
+
+Measurement (`t12_bench.py` scratch script, load average 13): app shutdown with 100 queued webhooks to a 1 ms mock endpoint finishes in 0.157 s with 100 delivered and 0 dropped.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.9 and 3.

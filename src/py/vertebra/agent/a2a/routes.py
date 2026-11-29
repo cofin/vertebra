@@ -1,9 +1,9 @@
 """Native Agent Card discovery, JSON-RPC, and HTTP+JSON bindings for A2A 1.0."""
 
-import asyncio
 import hashlib
 import logging
-import re
+import threading
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, KeysView, Mapping
 from functools import cache
 from types import ModuleType
@@ -14,9 +14,10 @@ import anyio
 import msgspec
 
 from vertebra._vertebra import Request
+from vertebra.agent.a2a import models, wire
 from vertebra.agent.a2a.models import AgentCard
 from vertebra.agent.a2a.service import A2AConfig, A2AService
-from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.sse import SseFrame
 from vertebra.framework._router import Route
@@ -25,13 +26,12 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from a2a.server.context import ServerCallContext
-    from a2a.types import a2a_pb2 as wire
+    from a2a.types import a2a_pb2 as pb
     from a2a.utils.errors import A2AError
     from google.protobuf.message import Message as ProtobufMessage
     from starlette.datastructures import QueryParams
 
-    from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ARequestHandler, WireEvent
+    from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2AEventStream, A2ARequestHandler
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.framework import App
 
@@ -54,7 +54,12 @@ HttpResponse = tuple[int, dict[str, str], bytes | _ResponseStream]
 class _Operation(NamedTuple):
     handler: str
     request_type: str
+    params: type[Any]
     stream: bool = False
+    inline: bool = False
+
+
+type _RestRoute = tuple[str, dict[str, str], str]
 
 
 class _HttpSdk(NamedTuple):
@@ -84,43 +89,69 @@ def _load_http_sdk() -> _HttpSdk:
 
 
 _OPERATIONS = {
-    "SendMessage": _Operation("on_message_send", "SendMessageRequest"),
-    "SendStreamingMessage": _Operation("on_message_send_stream", "SendMessageRequest", True),
-    "GetTask": _Operation("on_get_task", "GetTaskRequest"),
-    "ListTasks": _Operation("on_list_tasks", "ListTasksRequest"),
-    "CancelTask": _Operation("on_cancel_task", "CancelTaskRequest"),
-    "SubscribeToTask": _Operation("on_subscribe_to_task", "SubscribeToTaskRequest", True),
+    "SendMessage": _Operation("on_message_send", "SendMessageRequest", wire.SendMessageParams),
+    "SendStreamingMessage": _Operation(
+        "on_message_send_stream", "SendMessageRequest", wire.SendMessageParams, stream=True
+    ),
+    "GetTask": _Operation("on_get_task", "GetTaskRequest", wire.GetTaskParams, inline=True),
+    "ListTasks": _Operation("on_list_tasks", "ListTasksRequest", wire.ListTasksParams, inline=True),
+    "CancelTask": _Operation("on_cancel_task", "CancelTaskRequest", wire.CancelTaskParams),
+    "SubscribeToTask": _Operation(
+        "on_subscribe_to_task", "SubscribeToTaskRequest", wire.SubscribeToTaskParams, stream=True
+    ),
     "CreateTaskPushNotificationConfig": _Operation(
-        "on_create_task_push_notification_config", "TaskPushNotificationConfig"
+        "on_create_task_push_notification_config", "TaskPushNotificationConfig", wire.PushConfigJson
     ),
     "GetTaskPushNotificationConfig": _Operation(
-        "on_get_task_push_notification_config", "GetTaskPushNotificationConfigRequest"
+        "on_get_task_push_notification_config",
+        "GetTaskPushNotificationConfigRequest",
+        wire.PushConfigSelector,
+        inline=True,
     ),
     "ListTaskPushNotificationConfigs": _Operation(
-        "on_list_task_push_notification_configs", "ListTaskPushNotificationConfigsRequest"
+        "on_list_task_push_notification_configs",
+        "ListTaskPushNotificationConfigsRequest",
+        wire.ListPushConfigsParams,
+        inline=True,
     ),
     "DeleteTaskPushNotificationConfig": _Operation(
-        "on_delete_task_push_notification_config", "DeleteTaskPushNotificationConfigRequest"
+        "on_delete_task_push_notification_config",
+        "DeleteTaskPushNotificationConfigRequest",
+        wire.PushConfigSelector,
+        inline=True,
     ),
-    "GetExtendedAgentCard": _Operation("on_get_extended_agent_card", "GetExtendedAgentCardRequest"),
+    "GetExtendedAgentCard": _Operation(
+        "on_get_extended_agent_card", "GetExtendedAgentCardRequest", wire.ExtendedCardParams, inline=True
+    ),
+}
+_FIELD_NAMES = {"id": "id", "taskId": "task_id"}
+_REST_ROOTS = frozenset(("message:send", "message:stream", "tasks", "extendedAgentCard"))
+_REST_SINGLE = {
+    ("POST", "message:send"): "SendMessage",
+    ("POST", "message:stream"): "SendStreamingMessage",
+    ("GET", "tasks"): "ListTasks",
+    ("GET", "extendedAgentCard"): "GetExtendedAgentCard",
+}
+_REST_TASK = {
+    ("GET", ""): "GetTask",
+    ("POST", "cancel"): "CancelTask",
+    ("GET", "subscribe"): "SubscribeToTask",
+    ("POST", "subscribe"): "SubscribeToTask",
+}
+_REST_CONFIGS = {
+    ("POST", 3): "CreateTaskPushNotificationConfig",
+    ("GET", 3): "ListTaskPushNotificationConfigs",
+    ("GET", 4): "GetTaskPushNotificationConfig",
+    ("DELETE", 4): "DeleteTaskPushNotificationConfig",
+}
+_V03_STREAM_METHODS = frozenset(("message/stream", "tasks/resubscribe"))
+_V03_SSE_HEADERS = {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "A2A-Version": "1.0",
 }
 
-_TASK = r"/tasks/(?P<id>[^/:]+)"
-_CONFIGS = r"/tasks/(?P<taskId>[^/:]+)/pushNotificationConfigs"
-_REST_OPERATIONS = (
-    ("POST", r"/message:send", "SendMessage"),
-    ("POST", r"/message:stream", "SendStreamingMessage"),
-    ("POST", _TASK + r":cancel", "CancelTask"),
-    ("POST", _TASK + r":subscribe", "SubscribeToTask"),
-    ("GET", _TASK + r":subscribe", "SubscribeToTask"),
-    ("GET", _TASK, "GetTask"),
-    ("GET", r"/tasks", "ListTasks"),
-    ("POST", _CONFIGS, "CreateTaskPushNotificationConfig"),
-    ("GET", _CONFIGS, "ListTaskPushNotificationConfigs"),
-    ("GET", _CONFIGS + r"/(?P<id>[^/]+)", "GetTaskPushNotificationConfig"),
-    ("DELETE", _CONFIGS + r"/(?P<id>[^/]+)", "DeleteTaskPushNotificationConfig"),
-    ("GET", r"/extendedAgentCard", "GetExtendedAgentCard"),
-)
 _REST_MOUNTS = (
     ("POST", "/message:send"),
     ("POST", "/message:stream"),
@@ -133,6 +164,29 @@ _REST_MOUNTS = (
     ("DELETE", "/tasks/{task_id}/pushNotificationConfigs/{config_id}"),
     ("GET", "/extendedAgentCard"),
 )
+
+
+def _canonical_timestamp(params: Any) -> Any:
+    """Return ListTasks params with the status timestamp in protobuf form.
+
+    Raises:
+        WireShapeError: If the timestamp is outside the direct form.
+    """
+    if isinstance(params, wire.ListTasksParams) and params.status_timestamp_after is not None:
+        return msgspec.structs.replace(
+            params, status_timestamp_after=wire.wire_timestamp(params.status_timestamp_after)
+        )
+    return params
+
+
+class _CardEntry(msgspec.Struct, frozen=True, gc=False):
+    """Encoded public agent card and its ETag for one origin."""
+
+    body: bytes
+    etag: str
+
+
+_CARD_MEMO_SIZE = 64
 
 
 class _QueryParameters:
@@ -158,22 +212,28 @@ def _route_path(path: str) -> str:
     return "/" + path.strip("/")
 
 
-async def _enter_request_task() -> None:
-    """Yield eager native dispatch when the remaining work needs a running task."""
-    try:
-        if asyncio.current_task() is not None:
-            return
-    except RuntimeError:
-        pass
-    await asyncio.sleep(0)
+def _unquoted(value: str) -> str:
+    return unquote(value) if "%" in value else value
 
 
 def _content_type(headers: Mapping[str, str]) -> str:
     return headers.get("content-type", "").partition(";")[0].strip().lower()
 
 
-def _event_frame(payload: dict[str, Any], event: str = "message") -> bytes:
-    return SseFrame(data=encode_json_bytes(payload).decode(), event=event).encode()
+def _event_frame(payload: bytes, event: str = "message") -> bytes:
+    return SseFrame(data=payload, event=event).encode()
+
+
+def _rpc_result(request_id: str | int | None, payload: bytes) -> bytes:
+    return b'{"jsonrpc":"2.0","id":%b,"result":%b}' % (encode_json_bytes(request_id), payload)
+
+
+def _parse_query(query: str) -> dict[str, str] | None:
+    """Return single-valued query parameters, or None when a key repeats."""
+    values = parse_qs(query, keep_blank_values=True)
+    if any(len(items) != 1 for items in values.values()):
+        return None
+    return {key: items[0] for key, items in values.items()}
 
 
 def _card_etag(card_bytes: bytes) -> str:
@@ -181,7 +241,7 @@ def _card_etag(card_bytes: bytes) -> str:
 
 
 def _card_document(
-    card: "wire.AgentCard", message_to_dict: Callable[["ProtobufMessage"], dict[str, Any]]
+    card: "pb.AgentCard", message_to_dict: Callable[["ProtobufMessage"], dict[str, Any]]
 ) -> dict[str, Any]:
     payload = message_to_dict(card)
     for key in ("name", "description", "version"):
@@ -196,13 +256,13 @@ def _card_document(
 
 
 class _PrimedStream(AsyncIterator[bytes]):
-    """Own the subscription even if native ingress disconnects before reading the first frame."""
+    """Own the event stream even if native ingress disconnects before reading the first frame."""
 
     def __init__(
         self,
-        source: AsyncGenerator["WireEvent"],
+        source: "A2AEventStream",
         first: bytes,
-        encode: Callable[["WireEvent"], bytes],
+        encode: Callable[["models.Message | models.A2ATaskEvent"], bytes],
         encode_error: Callable[[Exception], bytes],
     ) -> None:
         self._source = source
@@ -261,7 +321,15 @@ class A2AHttpHandler:
             if bindings is None or bindings.http_json_path is None
             else (_route_path(bindings.http_json_path).rstrip("/"))
         )
-        self._rest_routes: tuple[tuple[str, re.Pattern[str], str], ...] = ()
+        self._rest_lead = self._rest_prefix + "/" if self._rest_prefix is not None else None
+        self._card_lock = threading.Lock()
+        self._card_memo: OrderedDict[tuple[str, int], _CardEntry] = OrderedDict()
+        self._card_generation = 0
+        registries = {id(source): source for source in (self.registry, service.tool_registry) if source is not None}
+        for source in registries.values():
+            add_listener = getattr(source, "add_listener", None)
+            if callable(add_listener):
+                add_listener(self._refresh_card)
         v03_card = self.config.agent_card
         if (
             bindings is None
@@ -276,14 +344,6 @@ class A2AHttpHandler:
                 raise ValueError("A2A card signing requires a configured public base URL")
             if self._v03_path == self._rpc_path:
                 raise ValueError("The A2A 0.3 path must differ from the JSON-RPC path")
-            if self._rest_prefix is not None:
-                prefix = re.escape(self._rest_prefix)
-                prefixes = (prefix, prefix + r"/(?P<tenant>[^/]+)")
-                self._rest_routes = tuple(
-                    (method, re.compile(mount_prefix + pattern), name)
-                    for mount_prefix in prefixes
-                    for method, pattern, name in _REST_OPERATIONS
-                )
             self._http_sdk = _load_http_sdk()
             self.request_handler = self._http_sdk.adapter.A2ARequestHandler(
                 service, bindings, resolve_interfaces=self._interfaces
@@ -294,7 +354,7 @@ class A2AHttpHandler:
         assert self._http_sdk is not None
         return self._http_sdk
 
-    def _interfaces(self, headers: Mapping[str, str]) -> tuple["wire.AgentInterface", ...]:
+    def _interfaces(self, headers: Mapping[str, str]) -> tuple["pb.AgentInterface", ...]:
         proto = self._sdk.proto
         origin = AgentCard._resolve_origin(base_url=self.config.base_url, headers=headers)
         interfaces = [
@@ -315,22 +375,52 @@ class A2AHttpHandler:
     def mount(self, app: "App", *, identity_source: "IdentitySource | None" = None) -> None:
         """Register native discovery, JSON-RPC, HTTP+JSON, and explicit 0.3 routes."""
 
+        bindings = self.bindings
+        inline_allowed = (
+            bindings is not None and bindings.authorize_tenant is None and not self.service.task_store.blocking_io
+        )
+        fixed_origin = bool((self.config.base_url or "").strip())
+
         async def endpoint(request: Request) -> HttpResponse:
-            method, path = request.method, request.path
-            has_call_context = method != "OPTIONS" and (method != "GET" or path != self._card_path)
-            if has_call_context:
-                await _enter_request_task()
-            scope = cast("Mapping[str, Any]", request.asgi_scope())
-            headers = {name.lower(): value for name, value in request.headers.as_dict().items()}
-            if scope.get("scheme") == "https":
-                headers.setdefault("x-forwarded-proto", "https")
-            context = (
-                await self.request_context(scope, headers, identity_source)
-                if has_call_context
-                else AgentContext.current()
+            method = request.method
+            raw_path, _, raw_query = request.path.partition("?")
+            path = _route_path(raw_path)
+            rest = self._resolve_rest(method, path)
+            discovery = method == "OPTIONS" or (method == "GET" and path == self._card_path)
+            current = AgentContext.current()
+            inline = discovery or (
+                rest is not None
+                and inline_allowed
+                and _OPERATIONS[rest[0]].inline
+                and (current is not None or identity_source is None)
             )
-            return await self.handle_request(
-                method, path, headers, request.body or b"", context, query=request.query or ""
+            if not inline:
+                await enter_request_task()
+            headers = {name.lower(): value for name, value in request.headers.as_dict().items()}
+            scope: Mapping[str, Any] | None = None
+            if not discovery and current is None:
+                scope = cast("Mapping[str, Any]", request.asgi_scope())
+            if (
+                not fixed_origin
+                and "x-forwarded-proto" not in headers
+                and (
+                    discovery
+                    or scope is not None
+                    or path == self._rpc_path
+                    or (rest is not None and rest[0] == "GetExtendedAgentCard")
+                )
+            ):
+                if scope is None:
+                    scope = cast("Mapping[str, Any]", request.asgi_scope())
+                if scope.get("scheme") == "https":
+                    headers["x-forwarded-proto"] = "https"
+            if discovery or current is not None:
+                context = current
+            else:
+                assert scope is not None
+                context = await self.request_context(scope, headers, identity_source)
+            return await self._dispatch(
+                method, path, headers, request.body or b"", context, request.query or raw_query, rest
             )
 
         for method, path in self.route_bindings():
@@ -396,18 +486,44 @@ class A2AHttpHandler:
         else:
             card = self.config.agent_card
             fixed = card is not None and (self.config.base_url is not None or card.has_explicit_interfaces())
-        if not fixed or (card_bytes := self._card_bytes({})) is None:
+        if not fixed or (entry := self._card_entry({})) is None:
             return None
         return DiscoveryDocument(
             path=self._card_path,
-            body=card_bytes,
-            etag=_card_etag(card_bytes),
+            body=entry.body,
+            etag=entry.etag,
             headers=(
                 ("Cache-Control", "public, max-age=300"),
                 ("Vary", _CARD_VARY),
                 *_VERSION_HEADER.items(),
             ),
         )
+
+    def _refresh_card(self) -> None:
+        """Drop memoized cards after the tool registry changes."""
+        with self._card_lock:
+            self._card_generation += 1
+            self._card_memo.clear()
+
+    def _card_entry(self, headers: Mapping[str, str]) -> _CardEntry | None:
+        """Return the memoized public card for the request origin, building it on a miss."""
+        key = (AgentCard._resolve_origin(base_url=self.config.base_url, headers=headers), self._card_generation)
+        memo = self._card_memo
+        with self._card_lock:
+            entry = memo.get(key)
+            if entry is not None:
+                memo.move_to_end(key)
+                return entry
+        body = self._card_bytes(headers)
+        if body is None:
+            return None
+        entry = _CardEntry(body, _card_etag(body))
+        with self._card_lock:
+            if key[1] == self._card_generation:
+                memo[key] = entry
+                if len(memo) > _CARD_MEMO_SIZE:
+                    memo.popitem(last=False)
+        return entry
 
     def _card_bytes(self, headers: Mapping[str, str]) -> bytes | None:
         if self.request_handler is not None:
@@ -426,12 +542,88 @@ class A2AHttpHandler:
         *,
         query: str = "",
     ) -> HttpResponse:
-        """Process native discovery, JSON-RPC, and HTTP+JSON requests."""
-        lower = {key.lower(): value for key, value in headers.items()}
+        """Process native discovery, JSON-RPC, and HTTP+JSON requests with headers in any case."""
+        raw_path, separator, raw_query = path.partition("?")
+        path = _route_path(raw_path)
+        return await self._dispatch(
+            method,
+            path,
+            {key.lower(): value for key, value in headers.items()},
+            body,
+            context,
+            query or (raw_query if separator else ""),
+            self._resolve_rest(method, path),
+        )
+
+    async def dispatch(
+        self,
+        method: str,
+        path: str,
+        lower_headers: Mapping[str, str],
+        body: bytes,
+        context: AgentContext | None = None,
+        *,
+        query: str = "",
+    ) -> HttpResponse:
+        """Process native discovery, JSON-RPC, and HTTP+JSON requests.
+
+        Header keys must already be lowercase; `handle_request` lowercases them for other callers.
+        """
         raw_path, separator, raw_query = path.partition("?")
         path = _route_path(raw_path)
         if separator and not query:
             query = raw_query
+        return await self._dispatch(method, path, lower_headers, body, context, query, self._resolve_rest(method, path))
+
+    def _resolve_rest(self, method: str, path: str) -> _RestRoute | None:
+        """Return the HTTP+JSON operation name, path fields, and tenant for a normalized path."""
+        lead = self._rest_lead
+        if lead is None or not path.startswith(lead):
+            return None
+        segments = path[len(lead) :].split("/")
+        tenant = ""
+        head = segments[0]
+        if head not in _REST_ROOTS:
+            if not head or len(segments) == 1:
+                return None
+            tenant = _unquoted(head)
+            del segments[0]
+            head = segments[0]
+        count = len(segments)
+        if count == 1:
+            name = _REST_SINGLE.get((method, head))
+            return (name, {}, tenant) if name is not None else None
+        if head != "tasks":
+            return None
+        task_segment = segments[1]
+        if count == 2:
+            task_id, colon, verb = task_segment.partition(":")
+            name = _REST_TASK.get((method, verb))
+            if name is None or not task_id or (colon and not verb) or ":" in verb:
+                return None
+            return name, {"id": _unquoted(task_id)}, tenant
+        if count > 4 or segments[2] != "pushNotificationConfigs" or not task_segment or ":" in task_segment:
+            return None
+        name = _REST_CONFIGS.get((method, count))
+        if name is None:
+            return None
+        if count == 3:
+            return name, {"taskId": _unquoted(task_segment)}, tenant
+        config_id = segments[3]
+        if not config_id:
+            return None
+        return name, {"taskId": _unquoted(task_segment), "id": _unquoted(config_id)}, tenant
+
+    async def _dispatch(
+        self,
+        method: str,
+        path: str,
+        lower: Mapping[str, str],
+        body: bytes,
+        context: AgentContext | None,
+        query: str,
+        rest: _RestRoute | None,
+    ) -> HttpResponse:
         if method == "OPTIONS":
             origin = lower.get("origin")
             if self.request_handler is not None and origin:
@@ -453,30 +645,27 @@ class A2AHttpHandler:
         if method == "GET" and (
             path == self._card_path or (self.request_handler is None and path == "/.well-known/agent-card.json")
         ):
-            card_bytes = self._card_bytes(lower)
-            if card_bytes is None:
+            entry = self._card_entry(lower)
+            if entry is None:
                 return 404, {"Content-Type": "text/plain"}, b"AgentCard not configured"
-            etag = _card_etag(card_bytes)
             metadata = {
-                "ETag": etag,
+                "ETag": entry.etag,
                 "Cache-Control": "public, max-age=300",
                 "Vary": _CARD_VARY,
                 **_VERSION_HEADER,
             }
-            if self._match_etag(lower.get("if-none-match"), etag):
+            if _match_etag(lower.get("if-none-match"), entry.etag):
                 return 304, metadata, b""
-            return 200, {"Content-Type": "application/json", **metadata}, card_bytes
+            return 200, {"Content-Type": "application/json", **metadata}, entry.body
         if method == "POST" and path == self._v03_path:
             return await self._handle_v03(lower, body, context)
         if self.request_handler is None:
             return _NOT_FOUND
         if method == "POST" and path == self._rpc_path:
             return await self._handle_rpc(lower, body, context)
-        for http_method, pattern, name in self._rest_routes:
-            if http_method == method and (match := pattern.fullmatch(path)) is not None:
-                fields = {field: unquote(value) for field, value in match.groupdict().items() if value is not None}
-                tenant = fields.pop("tenant", "")
-                return await self._handle_rest(name, lower, body, query, fields, tenant, context)
+        if rest is not None:
+            name, fields, tenant = rest
+            return await self._handle_rest(name, lower, body, query, dict(fields), tenant, context)
         return _NOT_FOUND
 
     async def _handle_v03(
@@ -491,61 +680,305 @@ class A2AHttpHandler:
             resp_bytes = await self.service.handle_payload(body, context)
             return 200, {"Content-Type": "application/json", "A2A-Version": "1.0"}, resp_bytes
 
-        if isinstance(parsed, dict) and parsed.get("method") == "message/stream":
-            params = parsed.get("params") or {}
+        method = parsed.get("method") if isinstance(parsed, dict) else None
+        if method in _V03_STREAM_METHODS:
+            raw_params = parsed.get("params")
+            if not raw_params or isinstance(raw_params, dict):
+                params: dict[str, Any] = raw_params or {}
+                if method == "message/stream":
 
-            async def _stream_message_bytes() -> AsyncGenerator[bytes]:
-                async for frame in self.service.stream_message(params, context):
-                    yield frame.encode()
+                    async def _stream_message_bytes() -> AsyncGenerator[bytes]:
+                        async for frame in self.service.stream_message(params, context):
+                            yield frame.encode()
 
-            sse_headers = {
-                "Content-Type": "text/event-stream",
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "A2A-Version": "1.0",
-            }
-            return 200, sse_headers, _stream_message_bytes()
+                    return 200, dict(_V03_SSE_HEADERS), _stream_message_bytes()
+                if "lastEventId" not in params and "last-event-id" in lower_headers:
+                    params = {**params, "lastEventId": lower_headers["last-event-id"]}
 
-        if isinstance(parsed, dict) and parsed.get("method") == "tasks/resubscribe":
-            params = parsed.get("params") or {}
-            if "lastEventId" not in params and "last-event-id" in lower_headers:
-                params["lastEventId"] = lower_headers["last-event-id"]
+                async def _stream_resubscribe_bytes() -> AsyncGenerator[bytes]:
+                    async for frame in self.service.stream_resubscribe(params, context):
+                        yield frame.encode()
 
-            async def _stream_resubscribe_bytes() -> AsyncGenerator[bytes]:
-                async for frame in self.service.stream_resubscribe(params, context):
-                    yield frame.encode()
+                return 200, dict(_V03_SSE_HEADERS), _stream_resubscribe_bytes()
 
-            sse_headers = {
-                "Content-Type": "text/event-stream",
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "A2A-Version": "1.0",
-            }
-            return 200, sse_headers, _stream_resubscribe_bytes()
-
-        resp_bytes = await self.service.handle_payload(body, context)
+        resp_bytes = await self.service.handle_decoded(parsed, context)
         return 200, {"Content-Type": "application/json", "A2A-Version": "1.0"}, resp_bytes
 
-    def _call_context(
-        self,
-        headers: Mapping[str, str],
-        context: AgentContext | None,
-        transport: str,
-        tenant: str = "",
-    ) -> "ServerCallContext":
-        sdk = self._sdk
-        call_context: ServerCallContext = sdk.context.ServerCallContext(
-            state={
-                "headers": headers,
-                sdk.adapter.AGENT_CONTEXT: context or AgentContext.current(),
-                sdk.adapter.TRANSPORT: transport,
-            },
+    def _call(
+        self, headers: Mapping[str, str], context: AgentContext | None, transport: str, tenant: str = ""
+    ) -> "A2ACall":
+        extensions = headers.get("a2a-extensions")
+        call: A2ACall = self._sdk.adapter.A2ACall(
+            headers=headers,
+            transport=transport,
+            context=context or AgentContext.current(),
             tenant=tenant,
-            requested_extensions={
-                value.strip() for value in headers.get("a2a-extensions", "").split(",") if value.strip()
-            },
+            requested_extensions=frozenset(value.strip() for value in extensions.split(",") if value.strip())
+            if extensions
+            else frozenset(),
         )
-        return call_context
+        return call
+
+    def _normalize_params(self, operation: _Operation, request: "ProtobufMessage") -> Any:
+        """Convert a protobuf request into the operation's params struct after the SDK's required-field check."""
+        sdk = self._sdk
+        sdk.proto_utils.validate_proto_required_fields(request)
+        try:
+            return msgspec.convert(sdk.json.MessageToDict(request), operation.params)
+        except (msgspec.ValidationError, wire.WireShapeError):
+            raise sdk.errors.InvalidParamsError("Invalid A2A request fields") from None
+
+    def _decode_params(self, operation: _Operation, raw: bytes | msgspec.Raw | Mapping[str, Any]) -> Any:
+        """Return the operation's params struct, through protobuf when the input is not canonical ProtoJSON."""
+        if isinstance(raw, msgspec.Raw):
+            raw = bytes(raw)
+        try:
+            params = (
+                msgspec.convert(raw, operation.params)
+                if isinstance(raw, Mapping)
+                else decode_json(raw, type=operation.params)
+            )
+            return _canonical_timestamp(params)
+        except (msgspec.ValidationError, wire.WireShapeError):
+            pass
+        obj = raw if isinstance(raw, Mapping) else decode_json(raw)
+        if not isinstance(obj, dict):
+            raise self._sdk.errors.InvalidParamsError
+        sdk = self._sdk
+        request = sdk.json.ParseDict(obj, getattr(sdk.proto, operation.request_type)(), ignore_unknown_fields=True)
+        return self._normalize_params(operation, request)
+
+    def _rest_params(
+        self, operation: _Operation, headers: Mapping[str, str], body: bytes, query: str, fields: Mapping[str, str]
+    ) -> Any:
+        sdk = self._sdk
+        errors = sdk.errors
+        obj: Any = {}
+        if body:
+            if _content_type(headers) not in {"", "application/a2a+json", "application/json"}:
+                raise errors.ContentTypeNotSupportedError("HTTP+JSON requires an A2A JSON request")
+            obj = decode_json(body)
+            if not isinstance(obj, dict):
+                raise errors.InvalidParamsError
+        values = dict(obj)
+        for field, value in fields.items():
+            existing = values.get(field)
+            if existing and existing != value:
+                raise errors.InvalidParamsError("Conflicting parameter selectors")
+            values[field] = value
+        single = _parse_query(query) if query else {}
+        if single is not None:
+            try:
+                params = msgspec.convert({**single, **values}, operation.params, strict=not single)
+                return _canonical_timestamp(params)
+            except (msgspec.ValidationError, wire.WireShapeError):
+                pass
+        request = getattr(sdk.proto, operation.request_type)()
+        if query:
+            sdk.proto_utils.parse_params(cast("QueryParams", _QueryParameters(query)), request)
+        if obj:
+            sdk.json.ParseDict(obj, request, ignore_unknown_fields=True)
+        for field, value in fields.items():
+            descriptor = request.DESCRIPTOR.fields_by_camelcase_name[field]
+            existing = getattr(request, descriptor.name)
+            if existing and existing != value:
+                raise errors.InvalidParamsError("Conflicting parameter selectors")
+            setattr(request, descriptor.name, value)
+        return self._normalize_params(operation, request)
+
+    async def _invoke(self, name: str, params: Any, call: "A2ACall") -> Any:
+        """Run one model operation of `A2ARequestHandler` with decoded params."""
+        handler = self.request_handler
+        assert handler is not None
+        match name:
+            case "SendMessage" | "SendStreamingMessage":
+                message = wire.message_from_wire(params.message)
+                options = wire.send_options_from_wire(params)
+                if name == "SendMessage":
+                    return await handler.send(call, message, options, field_tenant=params.tenant)
+                return await handler.open_send_stream(call, message, options, field_tenant=params.tenant)
+            case "GetTask":
+                return await handler.task(
+                    call, params.id, history_length=params.history_length, field_tenant=params.tenant
+                )
+            case "ListTasks":
+                return await handler.tasks(
+                    call,
+                    context_id=params.context_id or None,
+                    status=wire.state_from_wire(params.status),
+                    page_size=params.page_size if params.page_size is not None else 50,
+                    page_token=params.page_token or None,
+                    history_length=params.history_length,
+                    include_artifacts=params.include_artifacts,
+                    status_timestamp_after=params.status_timestamp_after,
+                    field_tenant=params.tenant,
+                )
+            case "CancelTask":
+                return await handler.cancel(call, params.id, field_tenant=params.tenant)
+            case "SubscribeToTask":
+                return await handler.open_task_stream(call, params.id, field_tenant=params.tenant)
+            case "CreateTaskPushNotificationConfig":
+                return await handler.create_push_config(
+                    call,
+                    params.task_id,
+                    wire.push_config_from_wire(params),
+                    config_id=params.id or None,
+                    field_tenant=params.tenant,
+                )
+            case "GetTaskPushNotificationConfig":
+                return await handler.push_config(call, params.task_id, params.id, field_tenant=params.tenant)
+            case "ListTaskPushNotificationConfigs":
+                return await handler.push_configs(
+                    call,
+                    params.task_id,
+                    page_size=params.page_size or 50,
+                    page_token=params.page_token or None,
+                    field_tenant=params.tenant,
+                )
+            case "DeleteTaskPushNotificationConfig":
+                await handler.delete_push_config(call, params.task_id, params.id, field_tenant=params.tenant)
+                return None
+            case _:
+                return await handler.extended_card(call)
+
+    def _encode_result(self, name: str, result: Any, tenant: str) -> bytes:
+        """Encode an operation result as ProtoJSON, through protobuf when a value is outside the direct form."""
+        if name == "DeleteTaskPushNotificationConfig":
+            return b"{}"
+        if name == "GetExtendedAgentCard":
+            return encode_json_bytes(_card_document(result, self._sdk.json.MessageToDict))
+        try:
+            match name:
+                case "SendMessage":
+                    response: Any = (
+                        wire.SendMessageResponseJson(message=wire.message_to_wire(result))
+                        if isinstance(result, models.Message)
+                        else wire.SendMessageResponseJson(task=wire.task_to_wire(result))
+                    )
+                case "GetTask" | "CancelTask":
+                    response = wire.task_to_wire(result)
+                case "ListTasks":
+                    response = wire.task_page_to_wire(result)
+                case "ListTaskPushNotificationConfigs":
+                    response = wire.push_page_to_wire(result, tenant)
+                case _:
+                    response = wire.push_config_to_wire(result, tenant)
+            return encode_json_bytes(response)
+        except wire.WireShapeError:
+            return encode_json_bytes(self._sdk.json.MessageToDict(self._protobuf_result(name, result, tenant)))
+
+    def _protobuf_result(self, name: str, result: Any, tenant: str) -> "ProtobufMessage":
+        adapter = self._sdk.adapter
+        proto = self._sdk.proto
+        match name:
+            case "SendMessage":
+                if isinstance(result, models.Message):
+                    return cast("ProtobufMessage", proto.SendMessageResponse(message=adapter._message_to_wire(result)))
+                return cast("ProtobufMessage", proto.SendMessageResponse(task=adapter._event_to_wire(result)))
+            case "GetTask" | "CancelTask":
+                return cast("ProtobufMessage", adapter._event_to_wire(result))
+            case "ListTasks":
+                return cast(
+                    "ProtobufMessage",
+                    proto.ListTasksResponse(
+                        tasks=[adapter._event_to_wire(task) for task in result.tasks],
+                        page_size=result.page_size,
+                        next_page_token=result.next_page_token or "",
+                        total_size=result.total_size,
+                    ),
+                )
+            case "ListTaskPushNotificationConfigs":
+                return cast(
+                    "ProtobufMessage",
+                    proto.ListTaskPushNotificationConfigsResponse(
+                        configs=[adapter._push_to_wire(config, tenant) for config in result.configs],
+                        next_page_token=result.next_page_token or "",
+                    ),
+                )
+            case _:
+                return cast("ProtobufMessage", adapter._push_to_wire(result, tenant))
+
+    def _stream_payload(self, event: "models.Message | models.A2ATaskEvent") -> bytes:
+        try:
+            return wire.encode_stream_event(event)
+        except wire.WireShapeError:
+            sdk = self._sdk
+            return encode_json_bytes(
+                sdk.json.MessageToDict(sdk.proto_utils.to_stream_response(sdk.adapter._event_or_message_to_wire(event)))
+            )
+
+    async def _respond(
+        self,
+        name: str,
+        params: Any,
+        call: "A2ACall",
+        headers: dict[str, str],
+        request_id: str | int | None = None,
+        *,
+        rpc: bool = False,
+    ) -> HttpResponse:
+        """Run the operation once and encode its result or its primed event stream."""
+        sdk = self._sdk
+        errors = sdk.errors
+        tenant = call.tenant or getattr(params, "tenant", "")
+        result = await self._invoke(name, params, call)
+        if not _OPERATIONS[name].stream:
+            payload = self._encode_result(name, result, tenant)
+            return 200, headers, _rpc_result(request_id, payload) if rpc else payload
+        stream = cast("A2AEventStream", result)
+
+        def encode(event: "models.Message | models.A2ATaskEvent") -> bytes:
+            payload = self._stream_payload(event)
+            return _event_frame(_rpc_result(request_id, payload) if rpc else payload)
+
+        try:
+            first = encode(await anext(stream))
+        except StopAsyncIteration:
+            await stream.aclose()
+            raise errors.InvalidAgentResponseError("A2A stream returned no events") from None
+        except BaseException:
+            await stream.aclose()
+            raise
+
+        def error_frame(error: Exception) -> bytes:
+            if isinstance(error, errors.A2AError):
+                safe = error
+            else:
+                _logger.exception("A2A stream failed")
+                safe = errors.InternalError()
+            payload = (
+                sdk.responses.build_error_response(request_id, safe)
+                if rpc
+                else sdk.rest_errors.build_rest_error_payload(safe)
+            )
+            return _event_frame(encode_json_bytes(payload), "message" if rpc else "error")
+
+        return 200, dict(_SSE_HEADERS), _PrimedStream(stream, first, encode, error_frame)
+
+    def _rpc_request(self, headers: Mapping[str, str], body: bytes) -> tuple[str | int | None, bool, str, Any]:
+        """Return the request id, notification flag, method, and raw params of a JSON-RPC body.
+
+        Raises:
+            A2AError: The JSON-RPC error a malformed request maps to.
+        """
+        errors = self._sdk.errors
+        try:
+            envelope = decode_json(body, type=wire.RpcEnvelope)
+        except msgspec.DecodeError:
+            try:
+                obj = decode_json(body)
+            except msgspec.DecodeError:
+                raise errors.JSONParseError from None
+            if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0" or not isinstance(obj.get("method"), str):
+                raise errors.InvalidRequestError from None
+            identifier = obj.get("id")
+            if identifier is not None and (isinstance(identifier, bool) or not isinstance(identifier, (str, int))):
+                raise errors.InvalidRequestError from None
+            return identifier, "id" not in obj, obj["method"], obj.get("params", {})
+        identifier = envelope.id
+        if identifier is msgspec.UNSET:
+            return None, True, envelope.method, envelope.params
+        return cast("str | int | None", identifier), False, envelope.method, envelope.params
 
     async def _handle_rpc(
         self,
@@ -559,37 +992,23 @@ class A2AHttpHandler:
         notification = False
         response_headers = {"Content-Type": "application/json", **_VERSION_HEADER}
         try:
-            try:
-                obj = decode_json(body)
-            except msgspec.DecodeError:
-                raise errors.JSONParseError from None
-            if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0" or not isinstance(obj.get("method"), str):
-                raise errors.InvalidRequestError
-            identifier = obj.get("id")
-            if identifier is not None and (isinstance(identifier, bool) or not isinstance(identifier, (str, int))):
-                raise errors.InvalidRequestError
-            request_id = identifier
-            notification = "id" not in obj
+            request_id, notification, name, raw_params = self._rpc_request(headers, body)
             if _content_type(headers) not in {"", "application/json"}:
                 raise errors.ContentTypeNotSupportedError("JSON-RPC requires application/json")
-            name = obj["method"]
             operation = _OPERATIONS.get(name)
             if operation is None:
                 raise errors.MethodNotFoundError
-            params = obj.get("params", {})
-            if not isinstance(params, dict):
+            if not isinstance(raw_params, (dict, msgspec.Raw)):
                 raise errors.InvalidParamsError
-            request = sdk.json.ParseDict(
-                params, getattr(sdk.proto, operation.request_type)(), ignore_unknown_fields=True
-            )
-            call_context = self._call_context(headers, context, "JSONRPC")
-            response = await self._execute(operation, request, call_context, response_headers, request_id, rpc=True)
+            params = self._decode_params(operation, raw_params)
+            call = self._call(headers, context, "JSONRPC")
+            response = await self._respond(name, params, call, response_headers, request_id, rpc=True)
             if not notification:
                 return response
             if not isinstance(response[2], bytes):
                 await response[2].aclose()
             return 204, dict(_VERSION_HEADER), b""
-        except sdk.json.ParseError:
+        except (msgspec.DecodeError, sdk.json.ParseError):
             error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")
         except errors.A2AError as exc:
             error = exc
@@ -613,26 +1032,10 @@ class A2AHttpHandler:
         sdk = self._sdk
         errors = sdk.errors
         response_headers = {"Content-Type": "application/a2a+json", **_VERSION_HEADER}
-        operation = _OPERATIONS[name]
         try:
-            request = getattr(sdk.proto, operation.request_type)()
-            if query:
-                sdk.proto_utils.parse_params(cast("QueryParams", _QueryParameters(query)), request)
-            if body:
-                if _content_type(headers) not in {"", "application/a2a+json", "application/json"}:
-                    raise errors.ContentTypeNotSupportedError("HTTP+JSON requires an A2A JSON request")
-                obj = decode_json(body)
-                if not isinstance(obj, dict):
-                    raise errors.InvalidParamsError
-                sdk.json.ParseDict(obj, request, ignore_unknown_fields=True)
-            for field, value in fields.items():
-                descriptor = request.DESCRIPTOR.fields_by_camelcase_name[field]
-                existing = getattr(request, descriptor.name)
-                if existing and existing != value:
-                    raise errors.InvalidParamsError("Conflicting parameter selectors")
-                setattr(request, descriptor.name, value)
-            call_context = self._call_context(headers, context, "HTTP+JSON", tenant)
-            return await self._execute(operation, request, call_context, response_headers)
+            params = self._rest_params(_OPERATIONS[name], headers, body, query, fields)
+            call = self._call(headers, context, "HTTP+JSON", tenant)
+            return await self._respond(name, params, call, response_headers)
         except (msgspec.DecodeError, sdk.json.ParseError):
             error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")
         except errors.A2AError as exc:
@@ -643,77 +1046,16 @@ class A2AHttpHandler:
         payload = sdk.rest_errors.build_rest_error_payload(error)
         return cast("int", payload["error"]["code"]), response_headers, encode_json_bytes(payload)
 
-    async def _execute(
-        self,
-        operation: _Operation,
-        request: "ProtobufMessage",
-        call_context: "ServerCallContext",
-        headers: dict[str, str],
-        request_id: str | int | None = None,
-        *,
-        rpc: bool = False,
-    ) -> HttpResponse:
-        sdk = self._sdk
-        proto = sdk.proto
-        errors = sdk.errors
-        invoke = getattr(self.request_handler, operation.handler)
 
-        def serialize(response: "ProtobufMessage | None") -> dict[str, Any]:
-            if isinstance(response, proto.AgentCard):
-                payload = _card_document(cast("wire.AgentCard", response), sdk.json.MessageToDict)
-            else:
-                payload = sdk.json.MessageToDict(response) if response is not None else {}
-            return {"jsonrpc": "2.0", "id": request_id, "result": payload} if rpc else payload
-
-        if not operation.stream:
-            response = await invoke(request, call_context)
-            if operation.handler == "on_message_send":
-                response = (
-                    proto.SendMessageResponse(task=response)
-                    if isinstance(response, proto.Task)
-                    else proto.SendMessageResponse(message=response)
-                )
-            return 200, headers, encode_json_bytes(serialize(response))
-
-        source = invoke(request, call_context)
-
-        def encode(event: "WireEvent") -> bytes:
-            return _event_frame(serialize(sdk.proto_utils.to_stream_response(event)))
-
-        try:
-            first_event = await anext(source)
-        except StopAsyncIteration:
-            raise errors.InvalidAgentResponseError("A2A stream returned no events") from None
-        try:
-            first = encode(first_event)
-        except BaseException:
-            await source.aclose()
-            raise
-
-        def error_frame(error: Exception) -> bytes:
-            if isinstance(error, errors.A2AError):
-                safe = error
-            else:
-                _logger.exception("A2A stream failed")
-                safe = errors.InternalError()
-            payload = (
-                sdk.responses.build_error_response(request_id, safe)
-                if rpc
-                else sdk.rest_errors.build_rest_error_payload(safe)
-            )
-            return _event_frame(payload, "message" if rpc else "error")
-
-        return 200, dict(_SSE_HEADERS), _PrimedStream(source, first, encode, error_frame)
-
-    def _match_etag(self, if_none_match: str | None, current_etag: str) -> bool:
-        if not if_none_match:
-            return False
-        tokens = [t.strip() for t in if_none_match.split(",")]
-        normalized_current = current_etag.strip('"')
-        for token in tokens:
-            if token == "*":
-                return True
-            raw = token.removeprefix("W/").removeprefix("w/").strip('"')
-            if raw == normalized_current:
-                return True
+def _match_etag(if_none_match: str | None, current_etag: str) -> bool:
+    """Compare an `If-None-Match` header with an ETag using weak comparison."""
+    if not if_none_match:
         return False
+    normalized_current = current_etag.strip('"')
+    for token in if_none_match.split(","):
+        token = token.strip()
+        if token == "*":
+            return True
+        if token.removeprefix("W/").removeprefix("w/").strip('"') == normalized_current:
+            return True
+    return False
