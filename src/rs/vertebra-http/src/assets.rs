@@ -5,11 +5,182 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use http::{HeaderMap, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// Cross-origin embedder policy selected for a frontend deployment.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrossOriginIsolationMode {
+    #[default]
+    Off,
+    RequireCorp,
+    Credentialless,
+}
+
+/// Isolation policy for the explicitly selected private frontend mount.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CrossOriginIsolationPolicy {
+    pub mode: CrossOriginIsolationMode,
+    pub frontend_prefix: String,
+    pub worker_paths: Vec<String>,
+    pub shared_asset_prefixes: Vec<String>,
+}
+
+impl Default for CrossOriginIsolationPolicy {
+    fn default() -> Self {
+        Self {
+            mode: CrossOriginIsolationMode::Off,
+            frontend_prefix: "/".into(),
+            worker_paths: Vec::new(),
+            shared_asset_prefixes: Vec::new(),
+        }
+    }
+}
+
+impl CrossOriginIsolationPolicy {
+    /// Validate the canonical paths carried by the Python offload plan.
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_isolation_path(&self.frontend_prefix) {
+            return Err(
+                "cross-origin isolation requires an absolute, unescaped frontend prefix".into(),
+            );
+        }
+        for path in &self.shared_asset_prefixes {
+            if !valid_isolation_path(path)
+                || *path == self.frontend_prefix
+                || self.relative_path(path).is_none()
+            {
+                return Err(format!(
+                    "shared asset path {path:?} must be below the frontend prefix"
+                ));
+            }
+        }
+        for path in &self.worker_paths {
+            if !valid_isolation_path(path)
+                || path == "/"
+                || self.relative_path(path).is_none()
+                || self.is_shared(path)
+            {
+                return Err(format!(
+                    "worker path {path:?} must be inside the private frontend scope"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return whether any isolation headers are enabled.
+    pub fn enabled(&self) -> bool {
+        self.mode != CrossOriginIsolationMode::Off
+    }
+
+    /// Match the configured scope at a path segment boundary.
+    pub fn relative_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        relative_to_prefix(path, &self.frontend_prefix)
+    }
+
+    /// True for an explicitly shared subtree inside the frontend.
+    pub fn is_shared(&self, path: &str) -> bool {
+        self.shared_asset_prefixes
+            .iter()
+            .any(|prefix| relative_to_prefix(path, prefix).is_some())
+    }
+
+    /// Apply the frontend policy after any static mount headers have been merged.
+    pub(crate) fn apply(
+        &self,
+        path: &str,
+        mime: &str,
+        request_headers: &HeaderMap,
+        status: StatusCode,
+        headers: &mut HeaderMap,
+    ) {
+        if !self.enabled()
+            || self.relative_path(path).is_none()
+            || self.is_shared(path)
+            || !(status.is_success() || status == StatusCode::NOT_MODIFIED)
+        {
+            return;
+        }
+        let document = mime == "text/html";
+        let explicit_worker = self.worker_paths.iter().any(|worker| worker == path);
+        let script = mime == "application/javascript";
+        let worker = explicit_worker
+            || (script
+                && request_headers
+                    .get("sec-fetch-dest")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|dest| {
+                        matches!(dest, "worker" | "sharedworker" | "serviceworker")
+                    }));
+        if script && !explicit_worker && !varies_on_fetch_destination(headers) {
+            headers.append(header::VARY, HeaderValue::from_static("Sec-Fetch-Dest"));
+        }
+        headers.insert(
+            "cross-origin-resource-policy",
+            HeaderValue::from_static("same-origin"),
+        );
+        if document {
+            headers.insert(
+                "cross-origin-opener-policy",
+                HeaderValue::from_static("same-origin"),
+            );
+        } else {
+            headers.remove("cross-origin-opener-policy");
+        }
+        if document || worker {
+            let coep = match self.mode {
+                CrossOriginIsolationMode::RequireCorp => "require-corp",
+                CrossOriginIsolationMode::Credentialless => "credentialless",
+                CrossOriginIsolationMode::Off => return,
+            };
+            headers.insert(
+                "cross-origin-embedder-policy",
+                HeaderValue::from_static(coep),
+            );
+        } else {
+            headers.remove("cross-origin-embedder-policy");
+        }
+    }
+}
+
+fn valid_isolation_path(path: &str) -> bool {
+    path == "/"
+        || (path.starts_with('/')
+            && !path.ends_with('/')
+            && !path.contains("//")
+            && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+            && path
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"/._~!$&'()*+,;=:@-".contains(&byte)))
+}
+
+fn relative_to_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix == "/" {
+        return Some(path);
+    }
+    if path == prefix {
+        return Some("/");
+    }
+    path.strip_prefix(prefix)
+        .filter(|suffix| suffix.starts_with('/'))
+}
+
+fn varies_on_fetch_destination(headers: &HeaderMap) -> bool {
+    headers.get_all(header::VARY).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value.split(',').any(|field| {
+                let field = field.trim();
+                field == "*" || field.eq_ignore_ascii_case("sec-fetch-dest")
+            })
+        })
+    })
+}
 
 /// Configuration for static asset serving, pre-compression, caching, and range requests.
 #[derive(Debug, Clone)]
@@ -61,6 +232,11 @@ pub struct AssetManager {
     dev_proxy_url: Option<String>,
     manifest: Option<Manifest>,
     config: StaticAssetServeConfig,
+}
+
+pub(crate) struct StaticAssetResponse {
+    pub response: Response<Full<Bytes>>,
+    pub mime: &'static str,
 }
 
 impl AssetManager {
@@ -130,17 +306,30 @@ impl AssetManager {
         path: &str,
         req_headers: &HeaderMap,
     ) -> Option<Response<Full<Bytes>>> {
+        self.serve_static_representation(path, req_headers, true, false)
+            .await
+            .map(|asset| asset.response)
+    }
+
+    pub(crate) async fn serve_static_representation(
+        &self,
+        path: &str,
+        req_headers: &HeaderMap,
+        allow_spa_fallback: bool,
+        confine_to_root: bool,
+    ) -> Option<StaticAssetResponse> {
         let clean = path.trim_start_matches('/');
         if clean.contains("..") {
             return None;
         }
         if is_protected_build_metadata(clean) {
-            return Some(
-                Response::builder()
+            return Some(StaticAssetResponse {
+                response: Response::builder()
                     .status(StatusCode::NOT_FOUND)
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
-            );
+                mime: "application/octet-stream",
+            });
         }
         let is_index = clean.is_empty() || clean == "index.html";
 
@@ -152,7 +341,7 @@ impl AssetManager {
 
         let effective = if file_path.exists() && file_path.is_file() {
             file_path
-        } else if self.config.spa_fallback {
+        } else if self.config.spa_fallback && allow_spa_fallback {
             let index = self.static_dir.join("index.html");
             if index.exists() {
                 index
@@ -163,7 +352,18 @@ impl AssetManager {
             return None;
         };
 
-        let meta = tokio::fs::metadata(&effective).await.ok()?;
+        let (static_root, read_effective) = if confine_to_root {
+            let root = tokio::fs::canonicalize(&self.static_dir).await.ok()?;
+            let resolved = tokio::fs::canonicalize(&effective).await.ok()?;
+            if !resolved.starts_with(&root) {
+                return None;
+            }
+            (Some(root), resolved)
+        } else {
+            (None, effective.clone())
+        };
+        let mime = mime_for_path(&effective);
+        let meta = tokio::fs::metadata(&read_effective).await.ok()?;
         let total_len = meta.len();
         let mtime_secs = meta
             .modified()
@@ -176,11 +376,21 @@ impl AssetManager {
             .get("accept-encoding")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let (read_target, content_encoding) = if self.config.precompressed && range_header.is_none()
-        {
+        let (candidate, content_encoding) = if self.config.precompressed && range_header.is_none() {
             resolve_precompressed_sidecar(&effective, accept_enc)
         } else {
             (effective.clone(), None)
+        };
+        let read_target = if content_encoding.is_none() {
+            read_effective.clone()
+        } else if let Some(root) = &static_root {
+            let resolved = tokio::fs::canonicalize(candidate).await.ok()?;
+            if !resolved.starts_with(root) {
+                return None;
+            }
+            resolved
+        } else {
+            candidate
         };
 
         let etag_value = match content_encoding {
@@ -212,10 +422,11 @@ impl AssetManager {
             if self.config.precompressed {
                 builder = builder.header("vary", "Accept-Encoding");
             }
-            return Some(builder.body(Full::new(Bytes::new())).unwrap());
+            return Some(StaticAssetResponse {
+                response: builder.body(Full::new(Bytes::new())).unwrap(),
+                mime,
+            });
         }
-
-        let mime = mime_for_path(&effective);
 
         if self.config.range_requests
             && let Some(raw_range) = range_header
@@ -223,7 +434,7 @@ impl AssetManager {
             match parse_byte_range(raw_range, total_len) {
                 Some((start, end_inclusive)) => {
                     let take_len = (end_inclusive - start + 1) as usize;
-                    let mut fh = tokio::fs::File::open(&effective).await.ok()?;
+                    let mut fh = tokio::fs::File::open(&read_effective).await.ok()?;
                     fh.seek(SeekFrom::Start(start)).await.ok()?;
                     let mut buf = vec![0u8; take_len];
                     fh.read_exact(&mut buf).await.ok()?;
@@ -240,16 +451,20 @@ impl AssetManager {
                     if self.config.etag {
                         builder = builder.header("etag", &etag_value);
                     }
-                    return Some(builder.body(Full::new(Bytes::from(buf))).unwrap());
+                    return Some(StaticAssetResponse {
+                        response: builder.body(Full::new(Bytes::from(buf))).unwrap(),
+                        mime,
+                    });
                 }
                 None => {
-                    return Some(
-                        Response::builder()
+                    return Some(StaticAssetResponse {
+                        response: Response::builder()
                             .status(StatusCode::RANGE_NOT_SATISFIABLE)
                             .header("content-range", format!("bytes */{total_len}"))
                             .body(Full::new(Bytes::new()))
                             .unwrap(),
-                    );
+                        mime,
+                    });
                 }
             }
         }
@@ -318,7 +533,10 @@ impl AssetManager {
             }
         }
 
-        Some(builder.body(Full::new(Bytes::from(content))).unwrap())
+        Some(StaticAssetResponse {
+            response: builder.body(Full::new(Bytes::from(content))).unwrap(),
+            mime,
+        })
     }
 }
 

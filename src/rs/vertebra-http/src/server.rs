@@ -215,6 +215,7 @@ pub struct ServerState {
     pub cors: Option<CompiledCorsOffload>,
     pub compression: Option<CompressionOffloadConfig>,
     pub static_mounts: Vec<StaticAssetMount>,
+    pub(crate) frontend_assets: Option<AssetManager>,
     pub openapi_cache: Option<CompiledOpenApiCache>,
     pub profile_endpoint: ProfileEndpoint,
     pub zpages_endpoint: ZPagesEndpoint,
@@ -246,6 +247,13 @@ impl ServerState {
             .iter()
             .map(StaticAssetMount::from_config)
             .collect();
+        let frontend_assets = config
+            .frontend_asset_dir
+            .as_deref()
+            .filter(|directory| {
+                config.cross_origin_isolation.enabled() && std::path::Path::new(directory).is_dir()
+            })
+            .map(|directory| AssetManager::new(Some(directory), None));
         let openapi_cache = config
             .openapi_cache
             .as_ref()
@@ -305,6 +313,7 @@ impl ServerState {
             cors,
             compression,
             static_mounts,
+            frontend_assets,
             openapi_cache,
             profile_endpoint,
             zpages_endpoint,

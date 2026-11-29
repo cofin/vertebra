@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::access_log::AccessLogFormat;
+use crate::assets::CrossOriginIsolationPolicy;
 use crate::backpressure::{BackpressureConfig, CircuitBreakerConfig};
 use crate::compression::CompressionOffloadConfig;
 use crate::cors::CorsOffloadConfig;
@@ -45,6 +46,7 @@ struct OffloadPlanPayload {
     pub compression: Option<CompressionOffloadConfig>,
     pub cors: Option<CorsOffloadConfig>,
     pub static_mounts: Vec<StaticMountConfig>,
+    pub cross_origin_isolation: Option<CrossOriginIsolationPolicy>,
     pub openapi: Option<OpenApiCacheConfig>,
     pub discovery: HashMap<String, String>,
     pub payload_limits: Option<PayloadLimits>,
@@ -110,6 +112,10 @@ pub struct ServerConfig {
     pub compression: Option<CompressionOffloadConfig>,
     /// Optional Rust static file mount configurations.
     pub static_mounts: Vec<StaticMountConfig>,
+    /// Isolation policy for the selected frontend mount.
+    pub cross_origin_isolation: CrossOriginIsolationPolicy,
+    /// Built frontend directory used for otherwise unmatched frontend GET/HEAD requests.
+    pub frontend_asset_dir: Option<String>,
     /// Optional pre-rendered OpenAPI schema cache served directly in Rust.
     pub openapi_cache: Option<OpenApiCacheConfig>,
     /// Request body and decompression byte limits (`413 Payload Too Large`).
@@ -222,6 +228,8 @@ impl Default for ServerConfig {
             cors: None,
             compression: None,
             static_mounts: Vec::new(),
+            cross_origin_isolation: CrossOriginIsolationPolicy::default(),
+            frontend_asset_dir: None,
             openapi_cache: None,
             payload_limits: PayloadLimits::default(),
             multipart_limits: MultipartLimits::default(),
@@ -238,6 +246,12 @@ impl ServerConfig {
     /// Parse a JSON middleware offload payload (`VERTEBRA_OFFLOAD_CONFIG`) into this `ServerConfig`.
     pub fn apply_offload_json(&mut self, raw: &str) -> Result<(), serde_json::Error> {
         let parsed: OffloadPlanPayload = serde_json::from_str(raw)?;
+        if let Some(policy) = parsed.cross_origin_isolation {
+            policy
+                .validate()
+                .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+            self.cross_origin_isolation = policy;
+        }
         if let Some(comp) = parsed.compression {
             self.compression = Some(comp);
         }
@@ -354,6 +368,11 @@ impl ServerConfig {
             && let Err(e) = config.apply_offload_json(&raw_offload)
         {
             eprintln!("[vertebra] warning: failed to parse VERTEBRA_OFFLOAD_CONFIG: {e}");
+        }
+        if config.cross_origin_isolation.enabled() {
+            config.frontend_asset_dir = std::env::var("VERTEBRA_STATIC_DIR")
+                .ok()
+                .filter(|path| !path.is_empty());
         }
 
         // TLS config

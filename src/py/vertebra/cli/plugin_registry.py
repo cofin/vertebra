@@ -18,6 +18,7 @@ import msgspec
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.framework._app import App
 from vertebra.utils.module_loader import import_app
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -373,6 +374,8 @@ def enter_app_server_lifespan(
     with contextlib.ExitStack() as stack:
         _enter_framework_lifespans(stack, resolved_app, app_path=resolved_path)
         offload_json = _extract_offload_config_json(resolved_app) or os.environ.get("VERTEBRA_OFFLOAD_CONFIG")
+        if isinstance(resolved_app, App):
+            offload_json = _attach_frontend_policy(resolved_app, offload_json)
         prev_offload = os.environ.get("VERTEBRA_OFFLOAD_CONFIG")
         if isinstance(offload_json, str) and offload_json:
             os.environ["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
@@ -604,6 +607,22 @@ def _enter_framework_lifespans(
             cm = lifespan_fn()
             if hasattr(cm, "__enter__"):
                 stack.enter_context(cast("contextlib.AbstractContextManager[Any]", cm))
+
+
+def _attach_frontend_policy(app: App, raw: str | None) -> str | None:
+    policy = app.cross_origin_isolation
+    key = "cross_origin_isolation"
+    if policy.mode == "off" and (raw is None or key not in raw):
+        return raw
+    config = decode_json(raw) if raw else {}
+    if not isinstance(config, dict):
+        msg = "Vertebra offload configuration must be a JSON object"
+        raise ValueError(msg)
+    if policy.mode == "off":
+        config.pop(key, None)
+    else:
+        config[key] = policy
+    return encode_json(config)
 
 
 def _extract_offload_config_json(app: Any) -> str | None:
