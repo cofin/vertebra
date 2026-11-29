@@ -125,7 +125,7 @@ describe("LiveState ticket transport", () => {
   });
 
   it("rotates the bearer through HttpClient and reconnects with fresh binary LiveState tickets", async () => {
-    const live = new LiveStateClient("GameState", { score: 0 });
+    const live = new LiveStateClient("GameState", { score: 0, retired: "deleted while offline" });
     const decode = vi.fn(() => ({
       opcode: StateOpcode.SyncResponse,
       stateId: live.stateId,

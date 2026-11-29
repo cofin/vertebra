@@ -253,6 +253,31 @@ describe("HttpClient", () => {
     expect(getAccessToken).toHaveBeenCalledTimes(3);
   });
 
+  it("refreshes the token actually rejected after a delayed credential read", async () => {
+    let token = "first";
+    let release: (value: string) => void = () => {};
+    const delayed = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    const getAccessToken = vi.fn<() => string | Promise<string>>(() => token).mockImplementationOnce(() => delayed);
+    const refresh = vi.fn(async () => {
+      token = token === "first" ? "second" : "third";
+      return true;
+    });
+    const client = new HttpClient({ baseURL: "https://api.test", getAccessToken, onUnauthorized: refresh });
+    vi.mocked(fetch).mockImplementation(async (url, options) => {
+      const sent = new Headers(options?.headers).get("authorization");
+      const denied = String(url).endsWith("/fast") ? sent === "Bearer first" : sent === "Bearer second";
+      return denied ? new Response(null, { status: 401 }) : new Response("ok");
+    });
+
+    const slow = client.call("GET", "/slow");
+    await expect(client.call("GET", "/fast")).resolves.toBe("ok");
+    release(token);
+    await expect(slow).resolves.toBe("ok");
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
   it("lets a caller abort during a shared refresh and avoids replay after logout", async () => {
     let token: string | null = "old";
     let complete: (refreshed: boolean) => void = () => {};
@@ -321,6 +346,33 @@ describe("HttpClient", () => {
     await expect(client.call("POST", "/ticket", {}, options)).rejects.toMatchObject({ status: 503 });
     expect(mocked).toHaveBeenCalledOnce();
     expect(mocked.mock.lastCall?.[1]?.credentials).toBe("omit");
+  });
+
+  it("enforces transport and redirect safety for an explicit Authorization header", async () => {
+    const call = { headers: { Authorization: "Bearer explicit" } };
+    const insecure = new HttpClient({ baseURL: "http://api.test" });
+    await expect(insecure.call("GET", "/private", undefined, call)).rejects.toThrow("configured HTTPS origin");
+    expect(fetch).not.toHaveBeenCalled();
+    const secure = new HttpClient({ baseURL: "https://api.test" });
+    const mocked = vi.mocked(fetch);
+    mocked.mockResolvedValueOnce(new Response(null, { status: 307, headers: { Location: "/other" } }));
+    await expect(secure.call("GET", "/private", undefined, call)).rejects.toMatchObject({ status: 307 });
+    expect(mocked.mock.lastCall?.[1]).toMatchObject({ credentials: "omit", redirect: "manual" });
+  });
+
+  it("replays a bearer POST after a network or status failure only when its caller opts in", async () => {
+    const client = new HttpClient({
+      baseURL: "https://api.test",
+      getAccessToken: () => "secret",
+      retry: { initialDelay: 1 },
+    });
+    const mocked = vi.mocked(fetch);
+    mocked.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(client.call("POST", "/private", {})).rejects.toMatchObject({ status: 503 });
+    expect(mocked).toHaveBeenCalledOnce();
+    mocked.mockResolvedValueOnce(new Response(null, { status: 503 })).mockResolvedValueOnce(new Response("ok"));
+    await expect(client.call("POST", "/private", {}, { retry: true })).resolves.toBe("ok");
+    expect(mocked).toHaveBeenCalledTimes(3);
   });
 });
 

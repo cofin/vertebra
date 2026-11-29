@@ -84,6 +84,83 @@ shows how to deliver decoded frames to the UI.
 Inertia supplies page props on navigation. Live updates arrive through the
 application's event stream or another transport.
 
+### Authenticated LiveState for a native webview
+
+Use `LiveStateTicketMount` with a WebSocket-capable ASGI server to expose a
+guarded ticket POST and MessagePack room sockets. Mount it at `/live` to
+serve `POST /live/ticket` and `wss://api.example.com/live/<topic>`.
+Its authentication callback takes the request headers and returns a
+`RealtimeSession` containing a verified `Principal` and its absolute expiry.
+The room resolver receives the same `SecurityContext` for ticket and cookie
+sessions and authorizes the specific tenant and topic.
+
+```python
+from starlette.applications import Starlette
+from starlette.routing import Mount
+
+from vertebra.framework.realtime_auth import (
+    LiveStateTicketMount,
+    MemoryRealtimeTicketStore,
+    WebViewOriginPolicy,
+)
+
+origins = WebViewOriginPolicy(tauri=True, browser_origins=("https://app.example.com",))
+live = LiveStateTicketMount(
+    audience="inventory",
+    origins=origins,
+    store=MemoryRealtimeTicketStore(),
+    authenticate=verify_api_bearer,
+    resolve_room=resolve_authorized_room,
+)
+app = Starlette(routes=[Mount("/live", app=live)])
+```
+
+Reuse the application's existing JWT or session verifier in the
+authentication callback. A cookie-based socket can use
+`socket_authenticate` and `allow_credentials=True` on the origin policy.
+A native socket implementation that sets HTTP headers can also
+authenticate through `socket_authenticate`. Supply a publication stream
+through `subscribe` if a room publishes updates to multiple sockets.
+
+`WebViewOriginPolicy` accepts explicit `tauri://localhost`,
+`http://tauri.localhost`, `https://tauri.localhost`, and
+`capacitor://localhost` presets, plus configured browser and development
+origins. Enable the preset corresponding to the webview's actual
+`Origin`. Use its `cors()` descriptor for matching HTTP CORS settings.
+The ticket route allows explicit `Authorization` and `Content-Type`
+headers on preflight and emits `Cache-Control: no-store` on ticket responses.
+
+```typescript
+import { HttpClient, LiveStateClient } from "@vertebra/client";
+
+const http = new HttpClient({
+  baseURL: "https://api.example.com",
+  getAccessToken,
+  onUnauthorized: refreshAccessToken,
+});
+const state = new LiveStateClient("Inventory", { count: 0 });
+const disconnect = state.connectTransport({
+  url: "wss://api.example.com/live/inventory",
+  topic: "inventory",
+  ticket: { client: http, path: "/live/ticket" },
+  codec: messagePackCodec,
+});
+```
+
+Use a codec that preserves 64-bit fields as `bigint`. The client obtains a
+fresh one-use ticket on every connection attempt and requests a state
+snapshot after the socket opens. The WebSocket offer carries the ticket
+in a reserved subprotocol; the server selects the ordinary application
+protocol. Configure reverse-proxy header logging to omit
+`Sec-WebSocket-Protocol` so it never captures the ticket offer.
+
+The memory ticket store is process-local. For multiple workers,
+implement `RealtimeTicketStore` with an atomic conditional consume and one
+shared namespace per deployment. Ticket expiry is capped by session
+expiry. The room resolver can reject revoked authority before upgrade or
+during the connection's periodic check. Return the same room instance while
+the connection still has access to it.
+
 ## Key-Value Stores & Email
 
 Store cached responses or application state in memory, Redis, or Valkey, and send transactional email through `EmailService` over memory, SMTP, Resend, SendGrid, Mailgun, or SES transports.

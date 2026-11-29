@@ -6,7 +6,7 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping
 from typing import Annotated, Any, Protocol
 from urllib.parse import urlsplit
 
@@ -14,7 +14,7 @@ import anyio
 import msgspec
 
 from vertebra.framework.live import LiveStateRoom, StateDeltaFrame, StateOpcode
-from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
 from vertebra.server._offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -36,7 +36,7 @@ _PROTOCOL = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 _CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "sec-websocket-protocol"})
 
-type _Message = dict[str, Any]
+type _Message = MutableMapping[str, Any]
 type _Receive = Callable[[], Awaitable[_Message]]
 type _Send = Callable[[_Message], Awaitable[None]]
 type _Authenticate = Callable[[Mapping[str, str]], Awaitable["RealtimeSession | None"]]
@@ -265,7 +265,9 @@ class LiveStateTicketMount:
             return
         authorization = headers.get("authorization", "")
         session = (
-            await self._authenticate(_auth_headers(headers, allow_cookie=False)) if _is_bearer(authorization) else None
+            await _authenticate_session(self._authenticate, _auth_headers(headers, allow_cookie=False))
+            if _is_bearer(authorization)
+            else None
         )
         if session is None or not _active(session, self._clock()):
             await _response(send, 401, [*headers_out, ("www-authenticate", "Bearer")])
@@ -276,7 +278,7 @@ class LiveStateTicketMount:
             await _response(send, 400, headers_out)
             return
         topic = request.topic
-        if not _TOPIC.fullmatch(topic) or await self._resolve_room(_context(session, headers, scope), topic) is None:
+        if not _TOPIC.fullmatch(topic) or await self._authorized_room(_context(session, headers, scope), topic) is None:
             await _response(send, 403, headers_out)
             return
         ticket = secrets.token_urlsafe(32)
@@ -328,46 +330,47 @@ class LiveStateTicketMount:
         elif self._socket_authenticate is not None and (
             origin is not None or _is_bearer(headers.get("authorization", ""))
         ):
-            session = await self._socket_authenticate(
-                _auth_headers(headers, allow_cookie=origin is not None and self._cors.allow_credentials)
+            session = await _authenticate_session(
+                self._socket_authenticate,
+                _auth_headers(headers, allow_cookie=origin is not None and self._cors.allow_credentials),
             )
         if session is None or not _active(session, self._clock()):
             await _deny(scope, send, 401)
             return
         context = _context(session, headers, scope)
-        room = await self._resolve_room(context, topic)
+        room = await self._authorized_room(context, topic)
         if room is None or not _active(session, self._clock()):
             await _deny(scope, send, 403)
             return
         await send({"type": "websocket.accept", "subprotocol": protocol})
+        revoked = False
         with anyio.move_on_after(max(0, session.expires_at - self._clock())) as validity:
             async with anyio.create_task_group() as tasks:
+
+                async def watch_authority() -> None:
+                    nonlocal revoked
+                    while True:
+                        await anyio.sleep(self._recheck_seconds)
+                        if await self._authorized_room(context, topic) is not room:
+                            revoked = True
+                            tasks.cancel_scope.cancel()
+                            return
+
+                tasks.start_soon(watch_authority)
                 if self._subscribe is not None:
                     tasks.start_soon(self._forward_publications, room, send)
                 try:
-                    await self._handle_frames(room, context, topic, receive, send)
+                    await self._handle_frames(room, receive, send)
                 finally:
                     tasks.cancel_scope.cancel()
-        if validity.cancelled_caught:
+        if revoked or validity.cancelled_caught:
             await send({"type": "websocket.close", "code": 1008})
 
-    async def _handle_frames(
-        self, room: LiveStateRoom, context: SecurityContext, topic: str, receive: _Receive, send: _Send
-    ) -> None:
-        next_check = self._clock() + self._recheck_seconds
+    async def _handle_frames(self, room: LiveStateRoom, receive: _Receive, send: _Send) -> None:
         while True:
-            event: _Message | None = None
-            with anyio.move_on_after(max(0, next_check - self._clock())):
-                event = await receive()
-            if event is not None and event["type"] == "websocket.disconnect":
+            event = await receive()
+            if event["type"] == "websocket.disconnect":
                 return
-            if self._clock() >= next_check:
-                if await self._resolve_room(context, topic) is None:
-                    await send({"type": "websocket.close", "code": 1008})
-                    return
-                next_check = self._clock() + self._recheck_seconds
-            if event is None:
-                continue
             payload = event.get("bytes")
             if not isinstance(payload, bytes):
                 await send({"type": "websocket.close", "code": 1003})
@@ -388,6 +391,12 @@ class LiveStateTicketMount:
         if self._subscribe is not None:
             async for payload in self._subscribe(room):
                 await send({"type": "websocket.send", "bytes": payload})
+
+    async def _authorized_room(self, context: SecurityContext, topic: str) -> LiveStateRoom | None:
+        try:
+            return await self._resolve_room(context, topic)
+        except PermissionDeniedError:
+            return None
 
     def _secure(self, scope: _Message) -> bool:
         scheme = scope.get("scheme")
@@ -428,6 +437,13 @@ def _headers(scope: _Message) -> dict[str, str]:
 def _auth_headers(headers: Mapping[str, str], *, allow_cookie: bool) -> dict[str, str]:
     excluded = {"sec-websocket-protocol"} if allow_cookie else {"sec-websocket-protocol", "cookie"}
     return {name: value for name, value in headers.items() if name not in excluded}
+
+
+async def _authenticate_session(authenticate: _Authenticate, headers: Mapping[str, str]) -> RealtimeSession | None:
+    try:
+        return await authenticate(headers)
+    except (PermissionDeniedError, ValueError):
+        return None
 
 
 def _is_bearer(value: str) -> bool:

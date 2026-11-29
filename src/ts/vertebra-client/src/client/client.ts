@@ -4,12 +4,17 @@ import { computeBackoffDelay } from "./retry";
 import type { ClientCallOptions, ClientConfig, RouteResponse } from "./types";
 
 type AuthOptions = Pick<ClientConfig, "getAccessToken" | "onUnauthorized">;
-type ResolvedConfig = Required<Omit<ClientConfig, keyof AuthOptions>> & AuthOptions;
+type ResolvedConfig = Required<Omit<ClientConfig, keyof AuthOptions | "credentials">> &
+  AuthOptions &
+  Pick<ClientConfig, "credentials">;
 
 class HttpClient {
   private readonly config: ResolvedConfig;
   private authGeneration = 0;
-  private authRefresh: { generation: number; result: Promise<boolean> } | null = null;
+  private readonly authRefreshes = new Map<
+    string | null,
+    { generation: number; result: Promise<boolean>; finished: boolean }
+  >();
   private ws: WebSocketClient | null = null;
 
   constructor(config: ClientConfig) {
@@ -20,7 +25,7 @@ class HttpClient {
       wsURL: config.wsURL || `${config.baseURL.replace(/^http/, "ws")}/__vertebra/ws`,
       getAccessToken: config.getAccessToken,
       onUnauthorized: config.onUnauthorized,
-      credentials: config.credentials ?? (config.getAccessToken ? "omit" : "same-origin"),
+      credentials: config.credentials,
       allowInsecureLoopback: config.allowInsecureLoopback ?? false,
       retry: {
         maxAttempts: config.retry?.maxAttempts ?? 3,
@@ -66,16 +71,19 @@ class HttpClient {
     });
     const managedAuth =
       !reqHeaders.has("authorization") && Boolean(this.config.getAccessToken || this.config.onUnauthorized);
+    const bearerProtected = Boolean(this.config.getAccessToken) || reqHeaders.has("authorization");
     if (options.requireBearer && (!this.config.getAccessToken || reqHeaders.has("authorization"))) {
       throw new TypeError("This request requires a managed bearer token");
     }
-    if (managedAuth) {
-      this.verifyAuthTarget(url);
+    if (managedAuth || bearerProtected) {
+      this.verifyAuthTarget(url, bearerProtected);
     }
-    const canReplayUnauthorized = options.retryUnauthorized ?? ["GET", "HEAD"].includes(method.toUpperCase());
+    const safeMethod = ["GET", "HEAD"].includes(method.toUpperCase());
+    const canReplayUnauthorized = options.retryUnauthorized ?? safeMethod;
+    const canRetry = options.retry ?? (!bearerProtected || safeMethod);
 
     const body = bodyInput !== undefined ? JSON.stringify(bodyInput) : undefined;
-    const maxAttempts = options.retry === false ? 0 : (this.config.retry.maxAttempts ?? 3);
+    const maxAttempts = canRetry ? (this.config.retry.maxAttempts ?? 3) : 0;
     const initialDelay = this.config.retry.initialDelay ?? 1000;
     const retryableStatuses = this.config.retry.retryableStatuses ?? [408, 429, 500, 502, 503, 504];
 
@@ -96,14 +104,16 @@ class HttpClient {
             headers,
             body,
             signal: controller.signal,
-            credentials: options.requireBearer ? "omit" : this.config.credentials,
-            redirect: managedAuth ? "manual" : undefined,
+            credentials: options.requireBearer
+              ? "omit"
+              : (this.config.credentials ?? (bearerProtected ? "omit" : "same-origin")),
+            redirect: managedAuth || bearerProtected ? "manual" : undefined,
           });
-        const generation = this.authGeneration;
         const headers = managedAuth ? await this.authHeaders(reqHeaders, controller.signal) : reqHeaders;
         if (options.requireBearer && !headers.has("authorization")) {
           throw new TypeError("This request requires a managed bearer token");
         }
+        const generation = this.authGeneration;
         let response = await fetchAttempt(headers);
         if (
           response.status === 401 &&
@@ -113,7 +123,7 @@ class HttpClient {
           !authRetried
         ) {
           authRetried = true;
-          if (await waitForSignal(this.refreshAuth(generation), controller.signal)) {
+          if (await waitForSignal(this.refreshAuth(headers.get("authorization"), generation), controller.signal)) {
             const refreshed = await this.authHeaders(reqHeaders, controller.signal);
             if (!this.config.getAccessToken || refreshed.has("authorization")) {
               void response.body?.cancel().catch(() => {});
@@ -203,12 +213,12 @@ class HttpClient {
     return this.ws.subscribe<T>(channel, (data) => callback(data));
   }
 
-  private verifyAuthTarget(url: string): void {
+  private verifyAuthTarget(url: string, bearerProtected: boolean): void {
     const page = globalThis.location?.href;
     const base = new URL(this.config.baseURL, page);
     const target = new URL(url, page);
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
-    const permitsHttp = !this.config.getAccessToken || (loopback && this.config.allowInsecureLoopback);
+    const permitsHttp = !bearerProtected || (loopback && this.config.allowInsecureLoopback);
     const secure = base.protocol === "https:" || (base.protocol === "http:" && permitsHttp);
     if (
       !secure ||
@@ -233,16 +243,23 @@ class HttpClient {
     return authenticated;
   }
 
-  private refreshAuth(generation: number): Promise<boolean> {
-    if (this.authRefresh && generation <= this.authRefresh.generation) {
-      return this.authRefresh.result;
+  private refreshAuth(credential: string | null, generation: number): Promise<boolean> {
+    const previous = this.authRefreshes.get(credential);
+    if (previous && (!previous.finished || generation <= previous.generation)) {
+      return previous.result;
     }
     const result = Promise.resolve()
       .then(() => this.config.onUnauthorized?.() ?? false)
       .finally(() => {
         this.authGeneration += 1;
+        const current = this.authRefreshes.get(credential);
+        if (current?.result === result) current.finished = true;
+        for (const [key, refresh] of this.authRefreshes) {
+          if (this.authRefreshes.size <= 8) break;
+          if (refresh.finished) this.authRefreshes.delete(key);
+        }
       });
-    this.authRefresh = { generation: this.authGeneration, result };
+    this.authRefreshes.set(credential, { generation: this.authGeneration, result, finished: false });
     return result;
   }
 

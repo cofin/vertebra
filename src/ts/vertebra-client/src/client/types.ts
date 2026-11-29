@@ -29,7 +29,7 @@ export interface ClientCallOptions {
   signal?: AbortSignal;
   /** Allow one credential-refresh replay. Defaults to GET and HEAD. */
   retryUnauthorized?: boolean;
-  /** Disable network and HTTP status retries for this call. */
+  /** Override network and HTTP status retries. Bearer requests retry only GET and HEAD by default. */
   retry?: boolean;
   /** Require a managed bearer token and omit cookies for this call. */
   requireBearer?: boolean;

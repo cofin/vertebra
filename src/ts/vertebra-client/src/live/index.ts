@@ -210,7 +210,11 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
         } catch {
           return;
         }
-        if (delta !== null) this.applyServerDelta(delta);
+        if (delta?.opcode === StateOpcode.SyncResponse) {
+          this.applyServerSnapshot(delta, true);
+        } else if (delta !== null) {
+          this.applyServerDelta(delta);
+        }
       },
       onConnectionChange: (connected) => {
         if (this.transport?.socket !== socket) return;
@@ -288,16 +292,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       }
       return true;
     }
-    if (delta.opcode === StateOpcode.SyncResponse && delta.value && typeof delta.value === "object") {
-      const incoming = delta.value as Record<string, unknown>;
-      for (const k of Object.keys(incoming)) {
-        this.fieldIdToKey.set(fnv1aFieldId(k), k as keyof TState & string);
-      }
-      this.state = { ...this.state, ...(incoming as Partial<TState>) };
-      this.notify();
-      return true;
-    }
-    return false;
+    return delta.opcode === StateOpcode.SyncResponse && this.applyServerSnapshot(delta, false);
   }
 
   flushOfflineQueue(): StateDeltaMessage[] {
@@ -316,6 +311,24 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     } else {
       this.onSend?.(delta);
     }
+  }
+
+  private applyServerSnapshot(delta: StateDeltaMessage, replace: boolean): boolean {
+    if (
+      delta.stateId !== this.stateId ||
+      !delta.value ||
+      typeof delta.value !== "object" ||
+      Array.isArray(delta.value)
+    ) {
+      return false;
+    }
+    const incoming = delta.value as TState;
+    for (const key of Object.keys(incoming)) {
+      this.fieldIdToKey.set(fnv1aFieldId(key), key as keyof TState & string);
+    }
+    this.state = replace ? { ...incoming } : { ...this.state, ...incoming };
+    this.notify();
+    return true;
   }
 
   private notify(): void {

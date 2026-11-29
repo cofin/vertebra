@@ -2,8 +2,10 @@
 
 import asyncio
 import time
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
@@ -27,7 +29,7 @@ class Document(LiveState):
     title: str = "Draft"
 
 
-async def _authenticate(headers: dict[str, str]) -> RealtimeSession | None:
+async def _authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
     if headers.get("authorization") != "Bearer verified":
         return None
     return RealtimeSession(Principal(subject="editor", tenant_id="team"), time.time() + 60)
@@ -55,7 +57,12 @@ def mount() -> LiveStateTicketMount:
 
 
 async def _open(
-    mount: LiveStateTicketMount, ticket: str, *, path: str = "/document", origin: str = ORIGIN
+    mount: LiveStateTicketMount,
+    ticket: str | None = None,
+    *,
+    path: str = "/document",
+    origin: str | None = ORIGIN,
+    headers: tuple[tuple[bytes, bytes], ...] = (),
 ) -> tuple[Any, list[dict[str, Any]]]:
     incoming: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     outgoing: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -66,8 +73,8 @@ async def _open(
         "path": path,
         "root_path": "/live",
         "client": ("127.0.0.1", 9000),
-        "headers": [(b"origin", origin.encode())],
-        "subprotocols": [LIVE_STATE_PROTOCOL, f"vertebra.ticket.{ticket}"],
+        "headers": [*headers, *([(b"origin", origin.encode())] if origin is not None else [])],
+        "subprotocols": [LIVE_STATE_PROTOCOL, *([f"vertebra.ticket.{ticket}"] if ticket else [])],
     }
     incoming.put_nowait(
         {"type": "websocket.receive", "bytes": StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0).encode()}
@@ -157,3 +164,84 @@ async def test_denied_session_cannot_redeem_and_room_rechecks_authority() -> Non
     now = 105
     denied, _ = await _open(mount, second.json()["ticket"])
     assert (denied.accepted, denied.status) == (False, 401)
+
+
+@pytest.mark.anyio
+async def test_cookie_and_native_bearer_have_the_same_verified_room_identity() -> None:
+    """Both opt-in socket credentials populate the same safe room security context."""
+    owner = Principal(subject="editor", tenant_id="team")
+    room = LiveStateRoom("team:document", Document())
+
+    async def verify(headers: dict[str, str]) -> RealtimeSession | None:
+        if headers.get("cookie") == "id=session" or headers.get("authorization") == "Bearer verified":
+            return RealtimeSession(owner, time.time() + 60)
+        raise ValueError("Invalid client credential")
+
+    identities: list[Principal | None] = []
+
+    async def resolve(context: SecurityContext, _topic: str) -> LiveStateRoom:
+        assert "cookie" not in context.headers and "authorization" not in context.headers
+        identities.append(context.principal)
+        return room
+
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True, allow_credentials=True),
+        store=MemoryRealtimeTicketStore(),
+        authenticate=verify,
+        socket_authenticate=verify,
+        resolve_room=resolve,
+    )
+    cookie = ((b"cookie", b"id=session"),)
+    bearer = ((b"authorization", b"Bearer verified"),)
+    assert (await _open(mount, headers=cookie))[0].accepted
+    assert (await _open(mount, origin=None, headers=bearer))[0].accepted
+    assert (await _open(mount, origin=None, headers=cookie))[0].status == 401
+    assert (await _open(mount, origin="null", headers=cookie))[0].status == 403
+    assert (await _open(mount, origin=None, headers=((b"authorization", b"Bearer invalid"),)))[0].status == 401
+    assert identities == [owner, owner]
+
+
+@pytest.mark.anyio
+async def test_policy_revocation_cancels_blocked_actions_and_publications() -> None:
+    """An active operation cannot delay policy revocation for the rest of its socket."""
+    entered = anyio.Event()
+    stopped = anyio.Event()
+    published = anyio.Event()
+
+    class WaitingRoom(LiveStateRoom):
+        async def handle_client_frame(self, raw_bytes: bytes) -> list[bytes]:
+            entered.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                stopped.set()
+            return []
+
+    room = WaitingRoom("team:document", Document())
+
+    async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom | None:
+        return None if entered.is_set() else room
+
+    async def updates(_room: LiveStateRoom) -> AsyncIterator[bytes]:
+        try:
+            await anyio.sleep_forever()
+            yield b"publication"
+        finally:
+            published.set()
+
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        store=MemoryRealtimeTicketStore(),
+        authenticate=_authenticate,
+        socket_authenticate=_authenticate,
+        resolve_room=resolve,
+        subscribe=updates,
+        recheck_seconds=0.01,
+    )
+    with anyio.fail_after(1):
+        handshake, frames = await _open(mount, headers=((b"authorization", b"Bearer verified"),))
+    assert handshake.accepted
+    assert stopped.is_set() and published.is_set()
+    assert frames == [{"type": "websocket.close", "code": 1008, "reason": ""}]
