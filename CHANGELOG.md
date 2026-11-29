@@ -6,6 +6,9 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ### Changed
 
+- The `MCPTaskStore` and `CacheMCPTaskStore` state methods (`create`, `get`, `list_for_owner`, `require_input`, `submit_input`, `submit_input_responses`, `cancel`, `cancel_if_active`, `complete`, `fail`, `prune_expired`) are coroutines. Await them from tool code. `CacheMCPTaskStore` takes an `AsyncCacheStore`, and `close()` is `async def aclose()`.
+- `MCPHttpHandler.dispatch` uses the context it receives without copying it and writes the identity returned by the authorization policy into that context. Pass a context built for the one request, as `MCPHttpHandler.request_context` builds it, and never a shared or ambient context.
+- `MCPCore.log` sends a message only to session streams open on the worker that calls it. A client whose stream is held by another worker does not receive it. This holds until the native SSE hub lands; until then, call `log` on every worker that holds streams.
 - Renamed the MCP session-revision constants exported from `vertebra.agent.mcp`: `MCP_FALLBACK_SESSION_VERSION` is `MCP_SESSION_PROTOCOL_VERSION`, `LEGACY_PROTOCOL_VERSIONS` is `SESSION_PROTOCOL_VERSIONS`, and `LEGACY_ONLY_METHODS` is `SESSION_ONLY_METHODS`. `NegotiatedProtocol.modern` is `NegotiatedProtocol.stateless`. The old names are removed.
 
 ### Fixed
