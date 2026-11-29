@@ -26,10 +26,18 @@ if TYPE_CHECKING:
         SourceWatcher,
         minify_css,
     )
-    from vertebra.build._config import BuildConfig, JsConfig
+    from vertebra.build._config import (
+        CODEGEN_SCHEMA_TARGETS,
+        DEFAULT_CODEGEN_TARGETS,
+        BuildConfig,
+        JsConfig,
+        normalize_codegen_targets,
+    )
     from vertebra.build._orchestrator import BuildOrchestrator
 
 __all__ = (
+    "CODEGEN_SCHEMA_TARGETS",
+    "DEFAULT_CODEGEN_TARGETS",
     "PROTECTED_METADATA_FILENAMES",
     "AssetManifest",
     "BuildConfig",
@@ -50,10 +58,13 @@ __all__ = (
     "is_fingerprinted_asset",
     "is_protected_build_metadata_path",
     "minify_css",
+    "normalize_codegen_targets",
     "packaging",
 )
 
 _EXPORTS: dict[str, str] = {
+    "CODEGEN_SCHEMA_TARGETS": "vertebra.build._config",
+    "DEFAULT_CODEGEN_TARGETS": "vertebra.build._config",
     "PROTECTED_METADATA_FILENAMES": "vertebra.build._assets",
     "AssetManifest": "vertebra.build._assets",
     "BuildConfig": "vertebra.build._config",
@@ -74,6 +85,7 @@ _EXPORTS: dict[str, str] = {
     "is_fingerprinted_asset": "vertebra.build._assets",
     "is_protected_build_metadata_path": "vertebra.build._assets",
     "minify_css": "vertebra.build._bundler",
+    "normalize_codegen_targets": "vertebra.build._config",
     "packaging": "vertebra.build.packaging",
 }
 

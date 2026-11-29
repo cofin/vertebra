@@ -222,11 +222,68 @@ def test_codegen_only_uses_runtime_app_override(tmp_path: Path, monkeypatch: pyt
 
     assert (output_dir / "types.d.ts").exists()
     assert (output_dir / "schemas.zod.ts").exists()
+    assert not (output_dir / "schemas.valibot.ts").exists()
     assert (output_dir / "manifest.json").exists()
     routes_ts = (output_dir / "routes.ts").read_text(encoding="utf-8")
     assert "export const routes = {" in routes_ts
     assert '"get.health": { method: "GET", path: "/health" }' in routes_ts
     assert "} as const;" in routes_ts
+
+
+def test_codegen_only_respects_configured_targets_and_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """codegen_only() should honor codegen_targets and explicit target overrides including empty tuples."""
+    app_module = tmp_path / "targets_sample_app.py"
+    app_module.write_text(
+        textwrap.dedent(
+            """
+            import msgspec
+            from vertebra.framework._app import App
+
+            class Item(msgspec.Struct):
+                id: int
+                label: str
+
+            app = App()
+
+            @app.get("/items/{item_id}")
+            def get_item(item_id: int) -> Item:
+                return Item(id=item_id, label="widget")
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    cfg = BuildConfig(
+        app="targets_sample_app:app",
+        codegen=True,
+        codegen_output="generated-valibot",
+        codegen_targets=("valibot", "openapi", "protobuf"),
+    )
+    orch = BuildOrchestrator(tmp_path, config=cfg)
+
+    output_dir = orch.codegen_only()
+    assert (output_dir / "types.d.ts").is_file()
+    assert (output_dir / "routes.ts").is_file()
+    assert (output_dir / "manifest.json").is_file()
+    assert (output_dir / "schemas.valibot.ts").is_file()
+    assert (output_dir / "openapi.json").is_file()
+    assert (output_dir / "service.proto").is_file()
+    assert not (output_dir / "schemas.zod.ts").exists()
+    assert "import * as v from 'valibot';" in (output_dir / "schemas.valibot.ts").read_text(encoding="utf-8")
+
+    empty_dir = tmp_path / "generated-empty"
+    orch.codegen_only(output_dir=empty_dir, targets=())
+    assert (empty_dir / "types.d.ts").is_file()
+    assert (empty_dir / "routes.ts").is_file()
+    assert (empty_dir / "manifest.json").is_file()
+    assert not (empty_dir / "schemas.valibot.ts").exists()
+    assert not (empty_dir / "schemas.zod.ts").exists()
+    assert not (empty_dir / "openapi.json").exists()
+    assert not (empty_dir / "service.proto").exists()
 
 
 def test_cli_build_invokes_orchestrator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

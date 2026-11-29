@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from vertebra.build import BuildConfig, JsConfig
 
 
@@ -104,3 +106,26 @@ dev-port = 3000
     )
     cfg = BuildConfig.load(pyproject)
     assert cfg.dev_port == 3000
+
+
+def test_build_config_load_codegen_targets_variants(tmp_path: Path) -> None:
+    """Verify codegen_targets defaults, normalization, empty list preservation, and validation."""
+    pyproject = tmp_path / "pyproject.toml"
+    assert BuildConfig().codegen_targets == ("zod",)
+
+    pyproject.write_text('[tool.vertebra]\ncodegen-targets = ["Valibot", "zod", "valibot", "openapi"]\n')
+    assert BuildConfig.load(pyproject).codegen_targets == ("valibot", "zod", "openapi")
+
+    pyproject.write_text('[tool.vertebra]\ncodegen_targets = "valibot"\n')
+    assert BuildConfig.load(pyproject).codegen_targets == ("valibot",)
+
+    pyproject.write_text("[tool.vertebra]\ncodegen-targets = []\n")
+    assert BuildConfig.load(pyproject).codegen_targets == ()
+
+    pyproject.write_text('[tool.vertebra]\ncodegen_targets = ["yup"]\n')
+    with pytest.raises(ValueError, match="Unknown codegen target"):
+        BuildConfig.load(pyproject)
+
+    pyproject.write_text("[tool.vertebra]\ncodegen_targets = [123]\n")
+    with pytest.raises(ValueError, match="codegen_targets entries must be target names"):
+        BuildConfig.load(pyproject)

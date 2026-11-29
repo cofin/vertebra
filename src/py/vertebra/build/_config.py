@@ -1,5 +1,6 @@
 """Build configuration from ``[tool.vertebra]`` in *pyproject.toml*."""
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -7,7 +8,61 @@ import msgspec
 
 from vertebra.utils.config_tools import read_pyproject_section
 
-__all__ = ("BuildConfig", "JsConfig")
+__all__ = (
+    "CODEGEN_SCHEMA_TARGETS",
+    "DEFAULT_CODEGEN_TARGETS",
+    "BuildConfig",
+    "JsConfig",
+    "normalize_codegen_targets",
+)
+
+CODEGEN_SCHEMA_TARGETS: tuple[str, ...] = ("zod", "valibot", "openapi", "protobuf")
+"""Supported schema codegen target identifiers."""
+
+DEFAULT_CODEGEN_TARGETS: tuple[str, ...] = ("zod",)
+"""Default schema codegen targets emitted when ``codegen_targets`` is omitted."""
+
+_VALID_CODEGEN_TARGET_SET: frozenset[str] = frozenset(CODEGEN_SCHEMA_TARGETS)
+
+
+def normalize_codegen_targets(raw: str | Sequence[str]) -> tuple[str, ...]:
+    """Validate and deduplicate schema codegen target names in declaration order.
+
+    Args:
+        raw: A single target name or sequence of target names from configuration or CLI flags.
+
+    Returns:
+        Tuple of canonical lowercase target names in first-seen order.
+
+    Raises:
+        ValueError: If ``raw`` is not a string or sequence of valid target identifiers.
+    """
+    items: Sequence[object]
+    if isinstance(raw, str):
+        items = (raw,)
+    elif isinstance(raw, (bytes, bytearray)) or not isinstance(raw, Sequence):
+        valid = ", ".join(CODEGEN_SCHEMA_TARGETS)
+        msg = f"codegen_targets must be a string or list of target names ({valid})"
+        raise ValueError(msg)
+    else:
+        items = raw
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            valid = ", ".join(CODEGEN_SCHEMA_TARGETS)
+            msg = f"codegen_targets entries must be target names ({valid})"
+            raise ValueError(msg)
+        target = item.strip().lower()
+        if target not in _VALID_CODEGEN_TARGET_SET:
+            valid = ", ".join(CODEGEN_SCHEMA_TARGETS)
+            msg = f"Unknown codegen target {item!r}; expected one of: {valid}"
+            raise ValueError(msg)
+        if target not in seen:
+            seen.add(target)
+            normalized.append(target)
+    return tuple(normalized)
 
 
 class JsConfig(msgspec.Struct, frozen=True, gc=False):
@@ -32,6 +87,7 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
     api_base_url: str = ""
     asset_base_url: str = "./"
     precompress: bool = True
+    codegen_targets: tuple[str, ...] = DEFAULT_CODEGEN_TARGETS
 
     @property
     def has_frontend(self) -> bool:
@@ -65,6 +121,12 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
         codegen_output: str = str(
             vertebra_cfg.get("codegen-output") or vertebra_cfg.get("codegen_output") or ".vertebra/generated"
         )
+        if "codegen-targets" in vertebra_cfg:
+            codegen_targets = normalize_codegen_targets(vertebra_cfg["codegen-targets"])
+        elif "codegen_targets" in vertebra_cfg:
+            codegen_targets = normalize_codegen_targets(vertebra_cfg["codegen_targets"])
+        else:
+            codegen_targets = DEFAULT_CODEGEN_TARGETS
         app_path: str = vertebra_cfg.get("app", "")
 
         js_section: dict[str, Any] = vertebra_cfg.get("js", {})
@@ -90,4 +152,5 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
             api_base_url=vertebra_cfg.get("api_base_url", vertebra_cfg.get("api-base-url", "")),
             asset_base_url=vertebra_cfg.get("asset_base_url", vertebra_cfg.get("asset-base-url", "./")),
             precompress=precompress,
+            codegen_targets=codegen_targets,
         )

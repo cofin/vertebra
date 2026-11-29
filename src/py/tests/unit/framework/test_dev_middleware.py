@@ -172,3 +172,26 @@ async def test_dev_middleware_injects_hmr_script_into_welcome_page(type_bridge: 
     assert (b"content-type", b"text/html; charset=utf-8") in start["headers"]
     assert b"/__vertebra/client/hmr.js" in body["body"]
     assert b"VERTEBRA" in body["body"]
+
+
+@pytest.mark.anyio()
+async def test_dev_middleware_serves_valibot_schemas_and_updates_version(
+    tmp_path: Path,
+) -> None:
+    """DevMiddleware serves /__vertebra/schemas.valibot.ts and hashes it into TypeBridge.version."""
+    bridge = TypeBridge(tmp_path)
+    initial_version = bridge.version
+    valibot_source = "import * as v from 'valibot';\nexport const PingSchema = v.object({});\n"
+    (tmp_path / "schemas.valibot.ts").write_text(valibot_source, encoding="utf-8")
+    bridge.invalidate()
+    assert bridge.version != initial_version
+
+    dev_mw = DevMiddleware(AsyncMock(), bridge)
+    send = AsyncMock()
+    await dev_mw({"type": "http", "path": "/__vertebra/schemas.valibot.ts"}, AsyncMock(), send)
+    sent = [c.args[0] for c in send.call_args_list]
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = next(m for m in sent if m["type"] == "http.response.body")
+    assert start["status"] == 200
+    assert (b"content-type", b"application/typescript") in start["headers"]
+    assert body["body"] == valibot_source.encode("utf-8")
