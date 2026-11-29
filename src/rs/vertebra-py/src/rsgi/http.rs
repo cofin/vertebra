@@ -1393,7 +1393,7 @@ mod tests {
                 nodes: vec![vertebra_core::transport::TransportNode {
                     method_tag: 0,
                     http_version_tag: 1,
-                    request_flags: 0,
+                    request_flags: vertebra_core::transport::NODE_FLAG_TLS,
                     _pad: 0,
                     handler_id: 0,
                     correlation_id: 2,
@@ -1407,7 +1407,7 @@ mod tests {
                     body_len: 0,
                 }],
                 components: vec![b"/v2/secure", b"", b""],
-                flags: 1,
+                flags: 0,
             };
             let mut raw = vec![0u8; writer.serialized_size()];
             writer.serialize_into(&mut raw);
