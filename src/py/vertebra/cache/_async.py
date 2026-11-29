@@ -36,7 +36,7 @@ from vertebra.typing import PreconditionError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 
     from vertebra.db.adapters.redis._async import AsyncRedisDriver
     from vertebra.db.adapters.valkey._async import AsyncValkeyDriver
@@ -377,7 +377,7 @@ class AsyncCacheStore(_BaseCacheStore):
             return bool(await self._driver.execute_command("DEL", log_key, seq_key))
         return await self._store_delete_capped(key)
 
-    async def relay_listener(self, pattern: str) -> AsyncIterator[tuple[str, bytes]]:
+    async def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
         """Yield ``(channel, payload)`` for every message on channels matching ``pattern``.
 
         One pattern subscription runs on the store's Redis or Valkey connection and
