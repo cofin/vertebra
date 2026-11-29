@@ -132,12 +132,15 @@ with tempfile.TemporaryDirectory() as tmp:
 
 | Measure | Before | After |
 | --- | --- | --- |
-| Manifest bytes, 3,500 files | none emitted | record |
-| Manifest build seconds | none | record |
+| Manifest bytes, 3,500 files | none emitted | 299,200 |
+| Manifest build seconds | none | 0.357 s (load average 13.8) |
 
 ## Notes & Discoveries
 
 - The launcher keeps the cache directory keyed by the payload checksum. The tree digest is a second compiled-in value, not the key.
-- `tar.add` in `_create_sidecar_payload` uses `dereference=True`; `_verify_sidecar_distribution` has already rejected links, so the manifest walk and the tar see the same regular files.
+- `build_native_sidecar` computes the digest from the manifest bytes it holds, not by rereading `tree.bin`; the value is the same.
+- `test_native_builder_passes_tree_inputs_to_cargo` monkeypatches `subprocess.run` on the `subprocess` module itself, because mypy rejects `onefile.subprocess` as an implicit re-export. It also asserts the captured manifest equals `_tree_manifest(stage)`.
+- Measured on Apple M1 Max, load average 13.8: 299,200 bytes and 0.357 s for the 3,500-file bench stage. Both are under the targets.
+- The sidecar tar is written by `_write_payload(stream, dereference=True)` (t05); `_verify_sidecar_distribution` has already rejected links, so the manifest walk and the tar see the same regular files.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — manifest format and launcher inputs.

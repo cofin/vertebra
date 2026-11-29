@@ -58,7 +58,7 @@ def _write_payload(self, sink: BinaryIO, *, dereference: bool) -> tuple[bytes, i
 - `_write_payload` writes the 4-byte tag (`b"ZLIB"` or `b"ZSTD"`) through the digest writer, then opens the compressor on it, then opens `tarfile.open(fileobj=compressor, mode="w|")`.
 - Members are added as today: `sorted(self.dist_dir.iterdir())`, `arcname=item.name`, `filter=self._normalize_tar_member`.
 - zlib: a small writer around `zlib.compressobj(9)` that writes each compressed chunk and flushes on close.
-- zstd: `zstd.ZstdCompressor(level=19, threads=_zstd_threads()).stream_writer(writer, closefd=False)`, closed before the digest is read.
+- zstd: `zstd.ZstdCompressor(level=19, threads=_zstd_threads()).stream_writer(writer, size=<tar length>, closefd=False)`, closed before the digest is read. The tar length comes from a first pass of the same tar stream into a byte counter (`_ByteCounter`), because the unchanged `_onefile_extract.decompress_payload` calls `ZstdDecompressor().decompress`, which needs the content size in the frame header.
 - `_zstd_threads()` returns `min(8, os.cpu_count() or 1)`. It never returns 0, because zstd output for 0 differs from output for 1 or more.
 - `build_native_sidecar` opens `payload.bin` and calls `_write_payload(stream, dereference=True)`. It uses the returned digest for `VERTEBRA_SIDECAR_SHA256`.
 - `build` streams into a `NamedTemporaryFile` in the output's parent directory, then writes the stub, copies the payload with `shutil.copyfileobj`, and writes the trailer from the returned digest and length.
@@ -128,11 +128,21 @@ uv run --no-sync python -m tools.scripts.sidecar_startup_bench --compression zli
 
 | Measure | Before (t01 baseline) | After |
 | --- | --- | --- |
-| `payload_seconds`, zstd | record | record |
-| `payload_python_peak_bytes`, zstd | record | record |
-| `payload_bytes`, zlib and zstd | record | record |
-| `cold_seconds`, zlib and zstd | record | record |
+| `payload_seconds`, zstd | 41.65 s | 17.35 s |
+| `payload_python_peak_bytes`, zstd | 206,525,837 | 4,333,400 |
+| `payload_bytes`, zlib and zstd | 39,928,812 and 35,020,623 | 39,928,812 and 35,005,094 |
+| `cold_seconds`, zlib and zstd | 1.54 s and 1.35 s | 1.25 s and 2.42 s |
 
 Planner reference: 78 MiB of mixed input took 47.5 s on one zstd worker and 23.5 s on four, with identical output. zlib 9 gave 44.75 MiB and zstd 19 gave 35.93 MiB.
+
+## Notes & Discoveries
+
+- A zstd frame written by `stream_writer` without `size=` has no content size, and `ZstdDecompressor().decompress` rejects it with `could not determine content size in frame header`. The ordinary onefile extractor is out of scope, so `_write_payload` runs a counting pass over the tar first and passes the length as `size`. The pass reads the tree a second time; it costs a fraction of a second against seconds of level-19 compression. `test_zstd_payload_is_identical_across_worker_counts` builds a real zstd onefile and extracts it to pin this.
+- `_write_tar` holds the one `tarfile.open(fileobj=..., mode="w|")` loop shared by both passes. `_ZlibWriter` wraps `zlib.compressobj(9)`.
+- `MissingDependencyError` is an `ImportError`, not a `ValueError`, so the Tauri branch of `vtb build` now also catches it and raises `click.ClickException` with the `ensure_module` message.
+- The fake `zstandard` in `test_onefile_builder_compression_defaults_zstd_and_backtick_escaping` gained a `stream_writer` that asserts `size > 0`, `closefd=False`, and `threads >= 1`.
+- The end-to-end sidecar test now builds a zstd payload by default and skips without `zstandard`.
+- Measured on Apple M1 Max (10 cores, so 8 zstd workers). Load average was 17 to 42 during the zstd run and 42 at the start of the zlib run. zstd: `payload_seconds` 17.35 s (0.42 times the 41.65 s baseline), `payload_python_peak_bytes` 4,333,400, `payload_bytes` 35,005,094, `cold_seconds` 2.42 s, `warm_seconds_median` 0.0616 s. zlib: `payload_seconds` 4.97 s, peak 2,376,643, `cold_seconds` 1.25 s, `warm_seconds_median` 0.0538 s.
+- The zstd `cold_seconds` (2.42 s) was above zlib (1.25 s) in that run, at load average 17 to 42. The t11 runs at load average 4 to 8 gave zstd 1.32 s and 1.31 s against zlib 1.46 s and 1.45 s, so zstd cold is not above zlib once the host is quiet.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — compression rules and probe results.

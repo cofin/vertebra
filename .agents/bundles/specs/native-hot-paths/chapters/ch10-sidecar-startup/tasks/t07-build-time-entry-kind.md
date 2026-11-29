@@ -73,7 +73,7 @@ def _render_sidecar_bootstrap(self, kind: EntryKind) -> str:
 - `_probe_entry_kind` runs `[python, "-I", "-S", "-B", "-c", _ENTRY_PROBE, module, attribute]` through `subprocess.run` with `cwd=stage / "app"`, `env=_clean_env()`, and captured output.
 - The probe runs after `_install_wheels` and before `_compile_bytecode`.
 - `build_sidecar` validates `entry_kind` against the three values, resolves `auto` through the probe, stores the result in `manifest["entry_kind"]`, and passes it to `_write_outputs`.
-- `_write_outputs` renders `_render_sidecar_bootstrap(kind)` when `offline` is true. `_render_bootstrap` loses its `offline` parameter and every `offline` branch, and renders only the ordinary bootstrap.
+- `_write_outputs` takes `entry_kind: EntryKind | None` in place of `offline`. It renders `_render_sidecar_bootstrap(entry_kind)` when the kind is set and the ordinary bootstrap otherwise, and records `staged_paths` only for the sidecar. `_render_bootstrap` loses its `offline` parameter and every `offline` branch, and renders only the ordinary bootstrap.
 - `_validate_staged_output` also requires `manifest.get("entry_kind")` to be `server` or `command`.
 
 Server-kind bootstrap, required properties:
@@ -170,13 +170,20 @@ done
 | Measure | Before | After |
 | --- | --- | --- |
 | Bootstrap-process imports of the entry module, server kind | 1 | 0 |
-| Server-kind launch to stub server, median | record | record |
-| Modules imported by the server-kind bootstrap (`python -X importtime` line count) | record | record |
+| Server-kind launch to stub server, median | 0.1001 s | 0.0291 s |
+| Modules imported by the server-kind bootstrap (`python -X importtime` line count) | 82 | 22 |
 
 ## Notes & Discoveries
 
 - Parsing the entry source cannot classify an assigned object such as `app = App()`, which is the common server case. That is why the probe imports.
 - The sidecar feature is new on this branch and unreleased, so the bootstrap contract can change without a migration path.
+- `_ZERO_ARGUMENT_PREDICATE` holds the `_accepts_zero_positional_args` source once. The ordinary bootstrap, the command-kind bootstrap, and `_ENTRY_PROBE` all embed it. A check against the `dd43135e` renderer confirmed the ordinary bootstrap text is byte-identical for three entrypoint shapes, with and without a bundled server.
+- `_entry_target()` returns `(module, attribute or "app")` for the probe and both renderers.
+- The probe reads the last non-empty stdout line, so an entry module that prints at import still classifies. A non-zero exit or any other last line raises the `ValueError` with the last stderr line.
+- `test_sidecar_runtime.py` gained `test_server_kind_bootstrap_starts_server_without_importing_the_app`, which also covers the command-kind rejection (the planned `test_command_kind_rejects_non_command_entry`), and `test_explicit_entry_kind_skips_the_build_time_import`, which also covers the auto-kind failure (the planned `test_auto_entry_kind_reports_unimportable_entry`). Combining them keeps the file under 60 seconds on the loaded host (48.8 s at load average 35).
+- t06's application syntax-error case passes `entry_kind="command"`, because the build-time probe now runs before bytecode compilation and would report the syntax error first. That case is `test_sidecar_rejects_uncompilable_application`; the dependency case moved into `test_sidecar_stages_unchecked_hash_bytecode`.
+- The stub server in `native_runtime` exits 3 unless `VERTEBRA_APP`, `VERTEBRA_APP_ROOT`, `PYTHONHOME`, and `PYTHONPATH` are set, and 19 only with `VERTEBRA_PYTHON_BIN` under `/runtime/bin/python3`.
+- Measurement on Apple M1 Max, load average 21: one staged tree (with t06 bytecode) whose `app.py` sleeps 0.05 s at import, against a stub server that exits 19. The `dd43135e` sidecar bootstrap gave a 0.1001 s median and 82 `-X importtime` lines. The server-kind bootstrap gave 0.0291 s and 22 lines, 0.071 s lower.
 - This decision is listed for the user in `planner-notes.md` under Open Questions.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — verified double import and the entry-kind contract.

@@ -137,7 +137,8 @@ vtb build [OPTIONS]
 | `--output` | `path` | - | Output directory for --standalone or --tauri-sidecar, or binary path for ordinary --onefile |
 | `--project-dir` | `directory` | - | Project directory containing pyproject.toml and any frontend workspace |
 | `--include-agent-skills` | `flag` | `False` | Stage .agents/skills into the standalone bundle (application repositories only) |
-| `--compression` | `choice(zlib | zstd)` | `"zlib"` | Compression algorithm for --onefile payloads |
+| `--compression` | `choice(zlib | zstd)` | - | Compression for --onefile payloads (default: zstd with --tauri-sidecar, zlib otherwise) |
+| `--entry-kind` | `choice(auto | server | command)` | - | Tauri sidecar entry kind (default: auto, resolved by importing the entry once at build time). |
 
 ## JavaScript & Frontend Tooling
 

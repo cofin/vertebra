@@ -96,7 +96,7 @@ pub fn precompress_tree(
 ) -> crate::errors::Result<Vec<String>>;
 
 #[pyfunction]
-#[pyo3(signature = (root, paths, *, min_size=MIN_SIZE, threads=None))]
+#[pyo3(signature = (root, paths, *, min_size=1024, threads=None))]
 pub fn precompress_assets(
     py: Python<'_>,
     root: &str,
@@ -208,10 +208,17 @@ for threads in (1, None):
 | Measure | Before | After |
 | --- | --- | --- |
 | Precompressed outputs from the static export | none | `.zst`, `.br`, `.gz` per eligible file |
-| Wall time, `threads=1` | not applicable | record |
-| Wall time, default threads | not applicable | record |
+| Wall time, `threads=1` | not applicable | 78.87 s (debug extension) |
+| Wall time, default threads | not applicable | 35.19 s (debug extension) |
 
 ## Notes & Discoveries
+
+- The PyO3 signature uses the literal `min_size=1024`. With `min_size=MIN_SIZE` the generated text signature shows `...` as the default and `stubtest` reports a mismatch against the stub's `1024`.
+- Path validation also rejects a `.` component anywhere (`a/./b`), which `Path::components` would otherwise drop silently. A missing path fails with an I/O error whose message starts with the path.
+- The calling thread is one of the workers, and the worker count is clamped to the job count. Written paths are collected under a mutex and sorted at the end.
+- `cargo tree -p vertebra-bundler -d` lists no second `zstd`, `brotli`, or `flate2`. `src/rs/Cargo.lock` gained only the three dependency edges on `vertebra-bundler`.
+- The extension was rebuilt with `make dev-ext EXT=bundler` (debug profile). `stubtest vertebra._bundler` passes.
+- Measurement on Apple M1 Max (10 cores), load average 5.8, debug extension: 2 MiB JS, 1 MiB CSS, 4 MiB wasm (half random). `threads=1` took 78.87 s and the default took 35.19 s, 2.24 times faster. The absolute times reflect the unoptimized debug build of brotli quality 11 and zstd 19; a release build is far faster.
 
 - The asset server picks zstd, then brotli, then gzip, from `Accept-Encoding`, and serves whatever sibling exists. That is why an output that is not smaller is never written.
 - The asset server does not use siblings for `Range` requests, and its `ETag` comes from the source file. Neither needs a change.

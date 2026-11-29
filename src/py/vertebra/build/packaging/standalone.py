@@ -6,6 +6,7 @@ import py_compile
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
@@ -45,7 +46,7 @@ print(json.dumps({
     "base_prefix": sys.base_prefix, "machine": platform.machine(), "platform": sys.platform,
     "version": platform.python_version(), "implementation": sys.implementation.name,
     "free_threaded": bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
-    "library": sysconfig.get_config_var("LDLIBRARY"),
+    "library": sysconfig.get_config_var("LDLIBRARY"), "stdlib": sysconfig.get_path("stdlib"),
 }))
 """
 _EMBEDDED_SERVER_ENV = (
@@ -56,19 +57,55 @@ _EMBEDDED_SERVER_ENV = (
     "    except ImportError:\n"
     "        pass\n"
 )
-_SIDECAR_SERVER_ENV = (
-    "    root = app_dir.parent\n"
-    '    runtime = root / "runtime"\n'
-    '    srv_env = {key: val for key, val in os.environ.items() if not key.startswith(("PYTHON", "DYLD_", "LD_"))}\n'
-    '    srv_env.pop("VIRTUAL_ENV", None)\n'
-    '    srv_env["PYTHONHOME"] = str(runtime)\n'
-    '    srv_env["PYTHONNOUSERSITE"] = "1"\n'
-    '    srv_env["PYTHONDONTWRITEBYTECODE"] = "1"\n'
-    '    srv_env["PYTHONPATH"] = str(root / "site-packages")\n'
-    '    srv_env["VERTEBRA_PYTHON_BIN"] = str(runtime / "bin" / "python3")\n'
-    '    loader_path = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"\n'
-    '    srv_env[loader_path] = str(runtime / "lib")\n'
+_ZERO_ARGUMENT_PREDICATE = (
+    "def _accepts_zero_positional_args(fn: object) -> bool:\n"
+    "    if not callable(fn) or hasattr(fn, '__rsgi__'):\n"
+    "        return False\n"
+    "    if inspect.iscoroutinefunction(fn) or (\n"
+    "        not inspect.isfunction(fn)\n"
+    "        and not inspect.ismethod(fn)\n"
+    "        and inspect.iscoroutinefunction(getattr(fn, '__call__', None))\n"
+    "    ):\n"
+    "        return False\n"
+    "    try:\n"
+    "        sig = inspect.signature(fn)\n"
+    "    except (TypeError, ValueError):\n"
+    "        return False\n"
+    "    for param in sig.parameters.values():\n"
+    "        if (\n"
+    "            param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)\n"
+    "            and param.default is inspect.Parameter.empty\n"
+    "        ):\n"
+    "            return False\n"
+    "    return True\n"
 )
+_ENTRY_PROBE = (
+    "import importlib\n"
+    "import inspect\n"
+    "import os\n"
+    "import sys\n\n\n"
+    f"{_ZERO_ARGUMENT_PREDICATE}\n\n"
+    "app_dir = os.getcwd()\n"
+    'sys.path[:0] = [app_dir, os.path.join(os.path.dirname(app_dir), "site-packages")]\n'
+    "target = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])\n"
+    "runner = None if inspect.isclass(target) else getattr(target, 'run', None)\n"
+    "command = _accepts_zero_positional_args(target) or _accepts_zero_positional_args(runner)\n"
+    'print("command" if command else "server")\n'
+)
+_SIDECAR_SERVER_ENV = (
+    '    runtime = os.path.join(root, "runtime")\n'
+    '    env = {key: val for key, val in os.environ.items() if not key.startswith(("PYTHON", "DYLD_", "LD_"))}\n'
+    '    env.pop("VIRTUAL_ENV", None)\n'
+    '    env["PYTHONHOME"] = runtime\n'
+    '    env["PYTHONNOUSERSITE"] = "1"\n'
+    '    env["PYTHONDONTWRITEBYTECODE"] = "1"\n'
+    '    env["VERTEBRA_PYTHON_BIN"] = os.path.join(runtime, "bin", "python3")\n'
+    '    loader_path = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"\n'
+    '    env[loader_path] = os.path.join(runtime, "lib")\n'
+)
+_ENTRY_KINDS = frozenset({"auto", "server", "command"})
+
+type EntryKind = Literal["server", "command"]
 
 
 class StandaloneBuilder:
@@ -101,11 +138,12 @@ class StandaloneBuilder:
         self.include_agent_skills = include_agent_skills
 
     def build(self, output_dir: Path) -> Path:
-        """Stage application sources, compile hash-checked .pyc files, and write manifest.json and __main__.py.
+        """Stage application sources, compile hash-checked bytecode, and write manifest.json and __main__.py.
 
-        Bytecode uses `PycInvalidationMode.CHECKED_HASH` and app-relative source paths, so `.pyc`
-        files carry neither mtimes nor build-machine paths and repeated builds of the same tree
-        produce identical bytes.
+        Bytecode goes to `__pycache__/<name>.<tag>.pyc` for the building interpreter's cache tag, where
+        the import system finds it. It uses `PycInvalidationMode.CHECKED_HASH` and app-relative source
+        paths, so `.pyc` files carry neither mtimes nor build-machine paths and repeated builds of the
+        same tree produce identical bytes.
         Lockfiles (`*.lock`, `pylock.toml`, `pyproject.toml`) are staged as-is for whichever
         package manager the project uses.
         """
@@ -121,8 +159,16 @@ class StandaloneBuilder:
         requirements_lock: Path,
         server_sha256: str,
         excluded_paths: tuple[Path, ...] = (),
+        entry_kind: EntryKind | Literal["auto"] = "auto",
     ) -> Path:
-        """Stage a verified native Python, offline wheels and matching server for a Tauri sidecar."""
+        """Stage a verified native Python, offline wheels and matching server for a Tauri sidecar.
+
+        The bootstrap is rendered for one entry kind. ``auto`` imports the entry once at build time with
+        the staged interpreter to choose: ``command`` for a zero-argument callable or ``run``, else
+        ``server``. A server-kind launch starts ``vertebra-server`` without importing the application.
+        """
+        if entry_kind not in _ENTRY_KINDS:
+            raise ValueError(f"Unsupported Tauri sidecar entry kind: {entry_kind!r}")
         self.target.require_native_sidecar_staging()
         if self.server_binary is None:
             raise ValueError("A Tauri sidecar requires an explicit verified vertebra-server binary")
@@ -149,6 +195,7 @@ class StandaloneBuilder:
             stage = scratch / "staged"
             _stage_python(archive, runtime_sha256, scratch / "unpacked", stage / "runtime")
             python_meta = _validate_python(stage, self.target)
+            stdlib = stage / python_meta["stdlib"]
             ignored = inputs | {output, scratch} | {path.resolve() for path in excluded_paths}
             skills_staged = self._build_app(stage, ignored=ignored)
             server = stage / _RUNTIME_SERVER
@@ -158,10 +205,13 @@ class StandaloneBuilder:
             _require_digest(server, server_sha256, "Vertebra server")
             link = _validate_server(server, stage / "runtime" / "lib", self.target)
             _install_wheels(stage, scratch, wheels, requirements)
-            compiled_count = _compile_application(stage)
+            module_name, attribute = self._entry_target()
+            kind: EntryKind = _probe_entry_kind(stage, module_name, attribute) if entry_kind == "auto" else entry_kind
+            compiled_count = _compile_bytecode(stage, stdlib)
             manifest = self._manifest(
                 compiled_count, server_binary_rel=_RUNTIME_SERVER, agent_skills_staged=skills_staged, offline=True
             )
+            manifest["entry_kind"] = kind
             manifest["runtime"] = {
                 "python": _RUNTIME_PYTHON,
                 "python_version": python_meta["version"],
@@ -173,7 +223,7 @@ class StandaloneBuilder:
                 "server_source_sha256": _expected_hash(server_sha256, "Vertebra server"),
                 "server_sha256": _file_hash(server),
             }
-            self._write_outputs(stage, manifest, server_binary_rel=_RUNTIME_SERVER, offline=True)
+            self._write_outputs(stage, manifest, server_binary_rel=_RUNTIME_SERVER, entry_kind=kind)
             _publish_directory(stage, output, scratch / "previous")
         return output
 
@@ -186,8 +236,9 @@ class StandaloneBuilder:
 
         app_stage = dist_root / "app"
         compiled_count = 0
+        cache_tag = sys.implementation.cache_tag
         for py_file in sorted(app_stage.rglob("*.py")):
-            cfile = py_file.with_suffix(".pyc")
+            cfile = py_file.parent / "__pycache__" / f"{py_file.stem}.{cache_tag}.pyc"
             py_compile.compile(
                 str(py_file),
                 cfile=str(cfile),
@@ -301,12 +352,20 @@ class StandaloneBuilder:
         return manifest
 
     def _write_outputs(
-        self, dist_root: Path, manifest: dict[str, object], *, server_binary_rel: str | None, offline: bool = False
+        self,
+        dist_root: Path,
+        manifest: dict[str, object],
+        *,
+        server_binary_rel: str | None,
+        entry_kind: EntryKind | None = None,
     ) -> None:
-        (dist_root / "__main__.py").write_text(
-            self._render_bootstrap(server_binary_rel=server_binary_rel, offline=offline), encoding="utf-8"
+        bootstrap = (
+            self._render_bootstrap(server_binary_rel=server_binary_rel)
+            if entry_kind is None
+            else self._render_sidecar_bootstrap(entry_kind)
         )
-        if offline:
+        (dist_root / "__main__.py").write_text(bootstrap, encoding="utf-8")
+        if entry_kind is not None:
             manifest["staged_paths"] = _staged_paths(dist_root)
         formatted = format_json(manifest, indent=2)
         for filename in _STAGE_MANIFESTS:
@@ -319,34 +378,76 @@ class StandaloneBuilder:
             project_root / "src" / "py" / "vertebra"
         ).exists()
 
-    def _render_bootstrap(self, *, server_binary_rel: str | None = None, offline: bool = False) -> str:
+    def _entry_target(self) -> tuple[str, str]:
         module_name, _, attr_name = self.entrypoint.partition(":")
-        target_attr = attr_name or "app"
-        entrypoint_spec = f"{module_name}:{target_attr}"
+        return module_name, attr_name or "app"
+
+    def _render_sidecar_bootstrap(self, kind: EntryKind) -> str:
+        """Render the sidecar bootstrap for one entry kind.
+
+        Args:
+            kind: ``server`` replaces the process with the bundled server and imports only ``os`` and
+                ``sys``; ``command`` imports the entry once and calls it or its zero-argument ``run``.
+
+        Returns:
+            The bootstrap source.
+        """
+        module_name, attribute = self._entry_target()
+        header = '"""Auto-generated Vertebra Tauri sidecar bootstrap."""\n\n{imports}import os\nimport sys\n\n\n'
+        locations = (
+            "    root = os.path.dirname(os.path.abspath(__file__))\n"
+            '    app_dir = os.path.join(root, "app")\n'
+            f"    server = os.path.join(root, {_RUNTIME_SERVER!r})\n"
+        )
+        footer = '\n\nif __name__ == "__main__":\n    sys.exit(main())\n'
+        if kind == "server":
+            return (
+                header.format(imports="")
+                + "def main() -> int:\n"
+                + locations
+                + "    if not os.path.isfile(server):\n"
+                + '        sys.stderr.write("vertebra-server binary not found\\n")\n'
+                + "        return 1\n"
+                + _SIDECAR_SERVER_ENV
+                + f'    env["VERTEBRA_APP"] = {f"{module_name}:{attribute}"!r}\n'
+                + '    env["VERTEBRA_APP_ROOT"] = app_dir\n'
+                + '    env["VERTEBRA_SERVER_BINARY"] = server\n'
+                + '    env["PYTHONPATH"] = app_dir + os.pathsep + os.path.join(root, "site-packages")\n'
+                + "    os.chdir(app_dir)\n"
+                + "    os.execve(server, [server, *sys.argv[1:]], env)\n"
+                + footer
+            )
+        return (
+            header.format(imports="import importlib\nimport inspect\n")
+            + f"{_ZERO_ARGUMENT_PREDICATE}\n\n"
+            + "def main() -> int:\n"
+            + locations
+            + '    os.environ["VERTEBRA_APP_ROOT"] = app_dir\n'
+            + '    os.environ["VERTEBRA_SERVER_BINARY"] = server\n'
+            + "    os.chdir(app_dir)\n"
+            + '    sys.path.insert(0, os.path.join(root, "site-packages"))\n'
+            + "    sys.path.insert(0, app_dir)\n"
+            + f"    target = getattr(importlib.import_module({module_name!r}), {attribute!r})\n"
+            + "    if _accepts_zero_positional_args(target):\n"
+            + "        ret = target()\n"
+            + "        return ret if isinstance(ret, int) else 0\n"
+            + "    runner = None if inspect.isclass(target) else getattr(target, 'run', None)\n"
+            + "    if _accepts_zero_positional_args(runner):\n"
+            + "        ret = runner()\n"
+            + "        return ret if isinstance(ret, int) else 0\n"
+            + '    sys.stderr.write("Sidecar entrypoint is not a zero-argument command\\n")\n'
+            + "    return 1\n"
+            + footer
+        )
+
+    def _render_bootstrap(self, *, server_binary_rel: str | None = None) -> str:
+        module_name, attr_name = self._entry_target()
+        entrypoint_spec = f"{module_name}:{attr_name}"
         server_env_line = (
             f'    os.environ.setdefault("VERTEBRA_SERVER_BINARY", str(root_dir / {server_binary_rel!r}))\n'
             if server_binary_rel is not None
             else ""
         )
-        if offline and server_binary_rel is not None:
-            server_env_line = f'    os.environ["VERTEBRA_SERVER_BINARY"] = str(root_dir / {server_binary_rel!r})\n'
-        site_packages_line = '    sys.path.insert(0, str(root_dir / "site-packages"))\n' if offline else ""
-        app_root_setup = (
-            '    os.environ["VERTEBRA_APP_ROOT"] = str(app_dir)\n    os.chdir(app_dir)\n'
-            if offline
-            else '    os.environ.setdefault("VERTEBRA_APP_ROOT", str(app_dir))\n'
-        )
-        server_entry = (
-            '    srv_env["VERTEBRA_APP"] = entrypoint_spec\n'
-            if offline
-            else '    srv_env.setdefault("VERTEBRA_APP", entrypoint_spec)\n'
-        )
-        return_action = (
-            "    os.execve(server_bin, [server_bin, *sys.argv[1:]], srv_env)\n"
-            if offline
-            else "    return subprocess.run([server_bin, *sys.argv[1:]], env=srv_env, check=False).returncode\n"
-        )
-        runtime_env = _SIDECAR_SERVER_ENV if offline else _EMBEDDED_SERVER_ENV
         return (
             '"""Auto-generated Vertebra standalone bootstrap."""\n\n'
             "import importlib\n"
@@ -355,26 +456,7 @@ class StandaloneBuilder:
             "from pathlib import Path\n"
             "import subprocess\n"
             "import sys\n\n\n"
-            "def _accepts_zero_positional_args(fn: object) -> bool:\n"
-            "    if not callable(fn) or hasattr(fn, '__rsgi__'):\n"
-            "        return False\n"
-            "    if inspect.iscoroutinefunction(fn) or (\n"
-            "        not inspect.isfunction(fn)\n"
-            "        and not inspect.ismethod(fn)\n"
-            "        and inspect.iscoroutinefunction(getattr(fn, '__call__', None))\n"
-            "    ):\n"
-            "        return False\n"
-            "    try:\n"
-            "        sig = inspect.signature(fn)\n"
-            "    except (TypeError, ValueError):\n"
-            "        return False\n"
-            "    for param in sig.parameters.values():\n"
-            "        if (\n"
-            "            param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)\n"
-            "            and param.default is inspect.Parameter.empty\n"
-            "        ):\n"
-            "            return False\n"
-            "    return True\n\n\n"
+            f"{_ZERO_ARGUMENT_PREDICATE}\n\n"
             "def _launch_server_for_app(app_dir: Path, entrypoint_spec: str) -> int:\n"
             '    server_bin = os.environ.get("VERTEBRA_SERVER_BINARY", "")\n'
             "    if not server_bin:\n"
@@ -386,23 +468,22 @@ class StandaloneBuilder:
             "    if not server_bin or not Path(server_bin).is_file():\n"
             '        sys.stderr.write("vertebra-server binary not found; bundle with --server-binary or set VERTEBRA_SERVER_BINARY\\n")\n'
             "        return 1\n"
-            f"{runtime_env}"
-            f"{server_entry}"
+            f"{_EMBEDDED_SERVER_ENV}"
+            '    srv_env.setdefault("VERTEBRA_APP", entrypoint_spec)\n'
             '    srv_env.setdefault("VERTEBRA_APP_ROOT", str(app_dir))\n'
             '    existing_py_path = srv_env.get("PYTHONPATH", "")\n'
             "    srv_env['PYTHONPATH'] = (\n"
             '        f"{app_dir}{os.pathsep}{existing_py_path}" if existing_py_path else str(app_dir)\n'
             "    )\n"
-            f"{return_action}\n\n"
+            "    return subprocess.run([server_bin, *sys.argv[1:]], env=srv_env, check=False).returncode\n\n\n"
             "def main() -> int:\n"
             "    root_dir = Path(__file__).resolve().parent\n"
             '    app_dir = root_dir / "app"\n'
-            f"{app_root_setup}"
+            '    os.environ.setdefault("VERTEBRA_APP_ROOT", str(app_dir))\n'
             f"{server_env_line}"
-            f"{site_packages_line}"
             "    sys.path.insert(0, str(app_dir))\n"
             f"    module = importlib.import_module({module_name!r})\n"
-            f"    target = getattr(module, {target_attr!r})\n"
+            f"    target = getattr(module, {attr_name!r})\n"
             "    if _accepts_zero_positional_args(target):\n"
             "        ret = target()\n"
             "        return ret if isinstance(ret, int) else 0\n"
@@ -557,6 +638,9 @@ def _validate_python(stage: Path, target: BuildTarget) -> dict[str, Any]:
         env=_clean_env(),
     )
     values: dict[str, Any] = decode_json(payload, type=dict[str, Any])
+    runtime = (stage / "runtime").resolve()
+    stdlib = values.get("stdlib")
+    stdlib_path = Path(stdlib).resolve() if isinstance(stdlib, str) else None
     version = ".".join(values["version"].split(".")[:2]) + ("t" if values["free_threaded"] else "")
     arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64", "AMD64": "x86_64"}.get(values["machine"])
     if (
@@ -565,6 +649,9 @@ def _validate_python(stage: Path, target: BuildTarget) -> dict[str, Any]:
         or arch != target.arch
         or version != target.python_version
         or Path(values["base_prefix"]).resolve() != stage / "runtime"
+        or stdlib_path is None
+        or not stdlib_path.is_dir()
+        or not stdlib_path.is_relative_to(runtime)
     ):
         raise ValueError(f"Staged Python ABI {version} does not match {target.python_version} on {target.rust_triple}")
     library = values["library"]
@@ -574,6 +661,7 @@ def _validate_python(stage: Path, target: BuildTarget) -> dict[str, Any]:
         or not (stage / "runtime/lib" / library).is_file()
     ):
         raise ValueError("The staged Python runtime must include its shared libpython")
+    values["stdlib"] = (Path("runtime") / stdlib_path.relative_to(runtime)).as_posix()
     return values
 
 
@@ -660,24 +748,81 @@ def _install_wheels(stage: Path, scratch: Path, wheelhouse: Path, requirements: 
     _run_checked(args, "Unable to install pinned offline wheels", env=_clean_env())
 
 
-def _compile_application(stage: Path) -> int:
+def _probe_entry_kind(stage: Path, module: str, attribute: str) -> EntryKind:
+    """Import the staged entry once with the staged interpreter and classify it.
+
+    The probe runs in ``app/`` of the stage with a clean environment and no arguments, so import side
+    effects happen once on the build host.
+
+    Args:
+        stage: Sidecar stage root with the application and site-packages installed.
+        module: Entry module name.
+        attribute: Entry attribute name.
+
+    Returns:
+        ``command`` when the entry or its ``run`` is a zero-argument callable, else ``server``.
+
+    Raises:
+        ValueError: When the entry cannot be imported or classified.
+    """
+    spec = f"{module}:{attribute}"
+    hint = "Pass --entry-kind server or --entry-kind command."
+    try:
+        result = subprocess.run(
+            [str(stage / _RUNTIME_PYTHON), "-I", "-S", "-B", "-c", _ENTRY_PROBE, module, attribute],
+            cwd=stage / "app",
+            env=_clean_env(),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise ValueError(f"Unable to classify the sidecar entrypoint {spec}: {exc}. {hint}") from exc
+    lines = result.stdout.strip().splitlines()
+    kind = lines[-1] if lines else ""
+    if result.returncode or kind not in {"server", "command"}:
+        details = result.stderr.strip().splitlines()
+        tail = details[-1] if details else f"exit status {result.returncode}"
+        raise ValueError(f"Unable to classify the sidecar entrypoint {spec}: {tail}. {hint}")
+    return "server" if kind == "server" else "command"
+
+
+def _compile_bytecode(stage: Path, stdlib: Path) -> int:
+    """Compile unchecked-hash bytecode for the staged application, site-packages, and standard library.
+
+    Bytecode goes to `__pycache__` beside each source and is loaded without reading or hashing the
+    source, which is safe because the launcher verifies source and bytecode as one tree. Stored source
+    paths are relative to `app/`, the sidecar's working directory. An application file that fails to
+    compile fails the build; a site-packages or standard-library file that fails is left without bytecode.
+
+    Args:
+        stage: Sidecar stage root.
+        stdlib: Staged standard-library directory inside `stage`.
+
+    Returns:
+        The number of bytecode files under `app/`.
+
+    Raises:
+        ValueError: When the application does not compile or the staged interpreter cannot run.
+    """
+    python = str(stage / _RUNTIME_PYTHON)
+    base = [python, "-I", "-S", "-B", "-m", "compileall", "-q", "-j", "0", "--invalidation-mode", "unchecked-hash"]
+    env = _clean_env()
     app = stage / "app"
-    args = [
-        str(stage / _RUNTIME_PYTHON),
-        "-I",
-        "-S",
-        "-B",
-        "-m",
-        "compileall",
-        "-q",
-        "-b",
-        "--invalidation-mode",
-        "checked-hash",
-        "-s",
-        str(app),
-        str(app),
-    ]
-    _run_checked(args, "Unable to compile the application with the staged Python ABI", env=_clean_env())
+    _run_checked(
+        [*base, "-s", str(app), str(app)],
+        "Unable to compile the application with the staged Python ABI",
+        env=env,
+    )
+    dependencies = (
+        [*base, "-qq", "-s", str(stage), "-p", "..", str(stage / "site-packages")],
+        [*base, "-qq", "-s", str(stage), "-p", "..", "-x", re.escape(str(stdlib)) + "/test/", str(stdlib)],
+    )
+    for command in dependencies:
+        try:
+            subprocess.run(command, check=False, capture_output=True, env=env)
+        except OSError as exc:
+            raise ValueError(f"Unable to compile dependencies with the staged Python ABI: {exc}") from exc
     return sum(1 for _ in app.rglob("*.pyc"))
 
 
@@ -727,6 +872,7 @@ def _validate_staged_output(directory: Path) -> None:
             or not isinstance(runtime, dict)
             or runtime.get("python") != _RUNTIME_PYTHON
             or manifest.get("server_binary") != _RUNTIME_SERVER
+            or manifest.get("entry_kind") not in {"server", "command"}
             or not (directory / "__main__.py").is_file()
             or not (directory / _RUNTIME_PYTHON).is_file()
             or not (directory / "site-packages").is_dir()

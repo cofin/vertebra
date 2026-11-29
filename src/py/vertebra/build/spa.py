@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote, urlsplit
 from vertebra.build._assets import AssetManifest, ManifestEntry, escape_html_json
 from vertebra.build._config import BuildConfig
 from vertebra.build._import_map import ImportMapGenerator, load_client_subpaths
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = ("export_static_spa",)
@@ -41,10 +42,10 @@ connect();
 _JAVASCRIPT = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
 _BUN_DRIVER = """
 import { relative } from "node:path";
-const { entry, outdir, assetBase, sdk } = await Bun.stdin.json();
+const { entry, outdir, assetBase, sdk, minify } = await Bun.stdin.json();
 const result = await Bun.build({
   entrypoints: [entry], outdir, target: "browser", format: "esm",
-  splitting: true, minify: true, env: "disable", metafile: true,
+  splitting: true, minify, env: "disable", metafile: true,
   publicPath: assetBase,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
   loader: { ".wasm": "file" },
@@ -70,8 +71,15 @@ def export_static_spa(
     api_base_url: str | None = None,
     asset_base_url: str | None = None,
     development: bool = False,
+    sdk_client: Path | None = None,
 ) -> Path:
-    """Build the selected frontend and atomically publish its verified output tree."""
+    """Build the selected frontend and atomically publish its verified output tree.
+
+    A production export minifies and, when ``config.precompress`` is set, writes zstd, brotli, and gzip
+    siblings for compressible files. A development export does neither. ``sdk_client`` names an
+    already copied ``@vertebra/client`` package to alias, so repeated development exports skip the
+    per-build SDK copy.
+    """
     project = project.resolve()
     asset_base = _asset_base(asset_base_url if asset_base_url is not None else config.asset_base_url)
     api_base = _api_base(
@@ -87,9 +95,12 @@ def export_static_spa(
         scratch = Path(scratch_dir)
         stage = scratch / "output"
         stage.mkdir()
-        manifest = _bundle(bun, project, source, stage, scratch, asset_base)
+        client = sdk_client if sdk_client is not None else ImportMapGenerator.sync_wheel_client(scratch)
+        manifest = _bundle(bun, project, source, stage, asset_base, _sdk_aliases(client), minify=not development)
         _write_document(stage, manifest, asset_base, api_base, development=development)
         _copy_public(project / "public", stage)
+        if config.precompress and not development:
+            _precompress(stage)
         owner = stage / _OWNERSHIP_FILE
         owner.parent.mkdir(parents=True, exist_ok=True)
         owner.write_text(encode_json(_output_ownership(stage)) + "\n", encoding="utf-8")
@@ -171,8 +182,7 @@ def _output_directory(project: Path, configured: str, source: Path) -> Path:
     return output
 
 
-def _sdk_aliases(scratch: Path) -> dict[str, str]:
-    client = ImportMapGenerator.sync_wheel_client(scratch)
+def _sdk_aliases(client: Path | None) -> dict[str, str]:
     if client is None:
         return {}
     return {
@@ -182,12 +192,22 @@ def _sdk_aliases(scratch: Path) -> dict[str, str]:
     }
 
 
-def _bundle(bun: str, project: Path, source: Path, stage: Path, scratch: Path, asset_base: str) -> AssetManifest:
+def _bundle(
+    bun: str,
+    project: Path,
+    source: Path,
+    stage: Path,
+    asset_base: str,
+    sdk: dict[str, str],
+    *,
+    minify: bool,
+) -> AssetManifest:
     request = {
         "entry": str(source),
         "outdir": str(stage),
         "assetBase": asset_base,
-        "sdk": _sdk_aliases(scratch),
+        "sdk": sdk,
+        "minify": minify,
     }
     result = subprocess.run(
         [bun, "--eval", _BUN_DRIVER],
@@ -263,6 +283,29 @@ def _copy_public(public: Path, stage: Path) -> None:
             if relative.as_posix() in _RESERVED or output.exists():
                 raise ValueError(f"Static public file collides with a generated output: {relative.as_posix()}")
             shutil.copyfile(file, output)
+
+
+def _precompress(stage: Path) -> list[str]:
+    """Write zstd, brotli, and gzip siblings for compressible staged files and return their relative paths.
+
+    Every regular file except ``manifest.json`` and the ownership file is passed to the native pass,
+    which applies the extension filter and size floor and never overwrites an existing sibling.
+
+    Args:
+        stage: Staged output directory.
+
+    Returns:
+        Sorted relative paths of the written siblings.
+    """
+    bundler = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+    excluded = {"manifest.json", _OWNERSHIP_FILE}
+    paths = sorted(
+        relative
+        for file in stage.rglob("*")
+        if file.is_file() and not file.is_symlink() and (relative := file.relative_to(stage).as_posix()) not in excluded
+    )
+    written: list[str] = bundler.precompress_assets(str(stage), paths)
+    return written
 
 
 def _integrity(file: Path) -> str:

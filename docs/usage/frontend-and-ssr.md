@@ -81,6 +81,13 @@ vtb js build --target static --asset-base-url /lab/
 vtb run main:app
 ```
 
+The static build writes `.zst`, `.br`, and `.gz` siblings next to each
+compressible file of 1 KiB or more (JavaScript, CSS, HTML, JSON, source maps,
+SVG, text, XML, WASM, web manifests, and fonts) when the compressed file is
+smaller than the source. The Vertebra asset server picks one by the request's
+`Accept-Encoding`. Development builds skip this step and minification. Set
+`precompress = false` under `[tool.vertebra]` to turn it off.
+
 Import the WASM file as a URL so the static build emits a hashed artifact.
 For Vite development or a Vite production build, use
 `import wasmURL from "./counter.wasm?url&no-inline"` to keep a separate asset.

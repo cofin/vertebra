@@ -186,8 +186,8 @@ uv run --no-sync python -m tools.scripts.sidecar_startup_bench --compression zli
 
 | Measure | Reviewer | Before (t02 result) | After |
 | --- | --- | --- | --- |
-| `warm_seconds_median`, zlib | 0.90 s | record | record |
-| `cold_seconds`, zlib | not reported | record | record |
+| `warm_seconds_median`, zlib | 0.90 s | 0.3996 s | 0.0495 s |
+| `cold_seconds`, zlib | not reported | 2.2108 s | 1.3250 s |
 
 Planner reference on an Apple M1 Max: hashing 3,500 files totalling 78 MB took 0.115 s on one hardware-SHA thread and 0.045 s on eight.
 
@@ -195,6 +195,14 @@ Planner reference on an Apple M1 Max: hashing 3,500 files totalling 78 MB took 0
 
 - The marker file keeps holding `CHECKSUM`. It stays a completion flag; the manifest check is what proves content.
 - The walk checks each directory once. That replaces one `symlink_metadata` per ancestor per file.
+- `materialize(root, tree)` takes the parsed tree as a second argument, because extraction checks each member against it. It has no `extract` flag.
+- `Tree::require_runtime` holds the required-file check, called from `embedded_tree`. Keeping it out of `Tree::parse` lets the parser tests use small manifests.
+- `Tree::parse` also rejects a path whose `checked_member` form differs from its bytes, such as `a//b`. Such a path would otherwise never match the path the walk produces.
+- The duplicate-member check runs after the manifest lookup, so a duplicate of an unlisted path reports `archive path is not in the tree manifest`.
+- `verify_files(root, tree, files, workers)` holds the worker pool, so the lowest-index test drives 1 and 8 workers directly. The calling thread is one of the workers. A failed `spawn_scoped` stops spawning and the remaining workers drain the queue.
+- `copy_hashed` feeds one 64 KiB heap buffer to the hasher and the writer. `digest` is `copy_hashed` into `io::sink()`. `write_member` removes a file whose size or digest does not match, so a failed member leaves no file in the stage.
+- The Rust tamper test covers twelve cases, adding a file mode change that stays private (`0o700`, caught by the mode comparison), a loosened directory, and a listed directory replaced by a file.
+- Measured on Apple M1 Max (10 cores), load average 9.4: `warm_seconds_median` 0.0495 s, `warm_seconds_min` 0.0477 s, `cold_seconds` 1.325 s, `launcher_bytes` 40,768,576. The warm target (at or below 0.10 s) is met, and cold is below the t02 value.
 - Residual limits are listed in chapter spec section 2.7 and are unchanged by this task.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — manifest format, launcher inputs, both verification paths, and the threat table.

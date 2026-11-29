@@ -36,6 +36,11 @@ rquickjs = { version = "0.14", features = ["classes", "properties", "parallel"] 
 # Async runtime / channels
 crossbeam-channel = { workspace = true }
 
+# Static asset precompression
+brotli = "7.0"
+flate2 = { workspace = true }
+zstd = { workspace = true }
+
 # Utilities
 thiserror = { workspace = true }
 

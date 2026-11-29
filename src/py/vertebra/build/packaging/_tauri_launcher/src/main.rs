@@ -1,22 +1,35 @@
-//! Verify and extract a linked Tauri sidecar payload before replacing the launcher with CPython.
+//! Verify a cached Tauri sidecar tree against its linked manifest, extracting the linked payload
+//! when no cache exists, before replacing the launcher with CPython.
 
-use std::collections::HashSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use flate2::read::ZlibDecoder;
 use sha2::{Digest, Sha256};
 
 const PAYLOAD: &[u8] = include_bytes!(env!("VERTEBRA_SIDECAR_PAYLOAD"));
 const CHECKSUM: &str = env!("VERTEBRA_SIDECAR_SHA256");
+const TREE: &[u8] = include_bytes!(env!("VERTEBRA_SIDECAR_TREE"));
+const TREE_CHECKSUM: &str = env!("VERTEBRA_SIDECAR_TREE_SHA256");
+const TREE_MAGIC: &[u8; 8] = b"VTBTREE1";
+const TREE_DIRECTORY: u8 = 0x64;
+const TREE_FILE: u8 = 0x66;
+const MAX_HASH_WORKERS: usize = 8;
 const COMPLETE: &str = ".vertebra-sidecar-complete";
 const PYTHON: &str = "runtime/bin/python3";
 const BOOTSTRAP: &str = "__main__.py";
+const SERVER: &str = "bin/vertebra-server";
+const BUFFER_SIZE: usize = 64 * 1024;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.into())
@@ -140,39 +153,217 @@ fn read_regular(path: &Path) -> io::Result<(File, Metadata)> {
     Ok((file, metadata))
 }
 
-fn digest(mut stream: impl Read) -> io::Result<[u8; 32]> {
+fn copy_hashed(mut reader: impl Read, mut writer: impl Write) -> io::Result<(u64, [u8; 32])> {
     let mut hasher = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0; BUFFER_SIZE];
+    let mut total = 0;
     loop {
-        let count = stream.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(hasher.finalize().into());
-        }
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => return Ok((total, hasher.finalize().into())),
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         hasher.update(&buffer[..count]);
+        writer.write_all(&buffer[..count])?;
+        total += count as u64;
     }
 }
 
-fn verify_parents(root: &Path, file: &Path) -> io::Result<()> {
-    let parent = file
-        .parent()
-        .and_then(|directory| directory.strip_prefix(root).ok())
-        .ok_or_else(|| invalid("missing cache parent"))?;
-    let mut directory = root.to_path_buf();
-    for component in parent.components() {
-        directory.push(component);
-        private_directory(&directory)?;
+fn digest(stream: impl Read) -> io::Result<[u8; 32]> {
+    copy_hashed(stream, io::sink()).map(|(_, digest)| digest)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    text
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    Directory,
+    File,
+}
+
+struct TreeEntry<'a> {
+    path: &'a Path,
+    kind: EntryKind,
+    mode: u32,
+    size: u64,
+    digest: Option<&'a [u8; 32]>,
+}
+
+struct Tree<'a> {
+    entries: Vec<TreeEntry<'a>>,
+}
+
+fn malformed() -> io::Error {
+    invalid("invalid linked tree manifest")
+}
+
+fn take<'a>(bytes: &mut &'a [u8], count: usize) -> io::Result<&'a [u8]> {
+    let (head, rest) = bytes.split_at_checked(count).ok_or_else(malformed)?;
+    *bytes = rest;
+    Ok(head)
+}
+
+fn take_array<'a, const N: usize>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8; N]> {
+    take(bytes, N)?.try_into().map_err(|_| malformed())
+}
+
+impl<'a> Tree<'a> {
+    fn parse(bytes: &'a [u8]) -> io::Result<Self> {
+        let mut rest = bytes;
+        if take_array::<8>(&mut rest)? != TREE_MAGIC {
+            return Err(malformed());
+        }
+        let count = u32::from_le_bytes(*take_array::<4>(&mut rest)?) as usize;
+        let mut tree = Tree {
+            entries: Vec::with_capacity(count.min(rest.len() / 5)),
+        };
+        for _ in 0..count {
+            let kind = take_array::<1>(&mut rest)?[0];
+            let mode = u32::from(u16::from_le_bytes(*take_array::<2>(&mut rest)?));
+            let length = usize::from(u16::from_le_bytes(*take_array::<2>(&mut rest)?));
+            let raw = take(&mut rest, length)?;
+            let path = Path::new(OsStr::from_bytes(raw));
+            if checked_member(path)?.as_os_str().as_bytes() != raw {
+                return Err(malformed());
+            }
+            if tree
+                .entries
+                .last()
+                .is_some_and(|previous| previous.path.as_os_str().as_bytes() >= raw)
+            {
+                return Err(malformed());
+            }
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty());
+            if parent.is_some_and(|parent| {
+                tree.position(parent)
+                    .is_none_or(|index| tree.entries[index].kind != EntryKind::Directory)
+            }) {
+                return Err(malformed());
+            }
+            let entry = match (kind, mode) {
+                (TREE_DIRECTORY, 0o700) => TreeEntry {
+                    path,
+                    kind: EntryKind::Directory,
+                    mode,
+                    size: 0,
+                    digest: None,
+                },
+                (TREE_FILE, 0o600 | 0o700) => TreeEntry {
+                    path,
+                    kind: EntryKind::File,
+                    mode,
+                    size: u64::from_le_bytes(*take_array::<8>(&mut rest)?),
+                    digest: Some(take_array::<32>(&mut rest)?),
+                },
+                _ => return Err(malformed()),
+            };
+            tree.entries.push(entry);
+        }
+        if !rest.is_empty() {
+            return Err(malformed());
+        }
+        Ok(tree)
+    }
+
+    fn position(&self, path: &Path) -> Option<usize> {
+        let wanted = path.as_os_str().as_bytes();
+        self.entries
+            .binary_search_by(|entry| entry.path.as_os_str().as_bytes().cmp(wanted))
+            .ok()
+    }
+
+    fn require_runtime(&self) -> io::Result<()> {
+        for required in [PYTHON, BOOTSTRAP, SERVER] {
+            if self
+                .position(Path::new(required))
+                .is_none_or(|index| self.entries[index].kind != EntryKind::File)
+            {
+                return Err(invalid(format!(
+                    "missing required archive file: {required}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn embedded_tree() -> io::Result<Tree<'static>> {
+    if hex(&digest(TREE)?) != TREE_CHECKSUM {
+        return Err(invalid("linked tree manifest integrity check failed"));
+    }
+    let tree = Tree::parse(TREE)?;
+    tree.require_runtime()?;
+    Ok(tree)
+}
+
+fn hash_workers(files: usize) -> usize {
+    thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_HASH_WORKERS)
+        .min(files)
+        .max(1)
+}
+
+fn verify_file(root: &Path, entry: &TreeEntry<'_>) -> io::Result<()> {
+    let (file, metadata) = read_regular(&root.join(entry.path))?;
+    let expected = entry.digest.ok_or_else(malformed)?;
+    if metadata.len() != entry.size
+        || metadata.mode() & 0o777 != entry.mode
+        || digest(file)? != *expected
+    {
+        return Err(invalid(format!(
+            "cache integrity check failed: {}",
+            entry.path.display()
+        )));
     }
     Ok(())
 }
 
-fn verify_cache_paths(root: &Path, members: &HashSet<PathBuf>) -> io::Result<()> {
-    let mut expected: HashSet<&Path> = members
-        .iter()
-        .flat_map(|path| path.ancestors())
-        .filter(|path| !path.as_os_str().is_empty())
-        .collect();
-    expected.insert(Path::new(COMPLETE));
+fn verify_files(root: &Path, tree: &Tree<'_>, files: &[usize], workers: usize) -> io::Result<()> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let failure: Mutex<Option<(usize, io::Error)>> = Mutex::new(None);
+    let work = || {
+        while !failed.load(Ordering::Relaxed) {
+            let Some(&index) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                return;
+            };
+            if let Err(error) = verify_file(root, &tree.entries[index]) {
+                let mut stored = failure.lock().unwrap_or_else(PoisonError::into_inner);
+                if stored.as_ref().is_none_or(|(lowest, _)| index < *lowest) {
+                    *stored = Some((index, error));
+                }
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..workers {
+            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
+}
 
+fn verify_cache(root: &Path, tree: &Tree<'_>) -> io::Result<()> {
+    let mut matched = 0;
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(&directory)? {
@@ -181,68 +372,115 @@ fn verify_cache_paths(root: &Path, members: &HashSet<PathBuf>) -> io::Result<()>
             let relative = path
                 .strip_prefix(root)
                 .map_err(|_| invalid("invalid cache path"))?;
-            if !expected.remove(relative) {
-                return Err(invalid(format!(
-                    "unexpected cache path: {}",
-                    relative.display()
-                )));
+            if relative == Path::new(COMPLETE) {
+                continue;
             }
+            let index = tree
+                .position(relative)
+                .ok_or_else(|| invalid(format!("unexpected cache path: {}", relative.display())))?;
             let kind = entry.file_type()?;
-            if kind.is_dir() {
-                private_directory(&path)?;
-                directories.push(path);
-            } else if !kind.is_file() {
-                return Err(invalid(format!(
-                    "unsafe cache file type: {}",
-                    relative.display()
-                )));
+            match tree.entries[index].kind {
+                EntryKind::Directory if kind.is_dir() => {
+                    private_directory(&path)?;
+                    directories.push(path);
+                }
+                EntryKind::File if kind.is_file() => {}
+                _ => {
+                    return Err(invalid(format!(
+                        "unsafe cache file type: {}",
+                        relative.display()
+                    )));
+                }
             }
+            matched += 1;
         }
     }
-    if !expected.is_empty() {
+    if matched < tree.entries.len() {
         return Err(invalid("missing expected cache path"));
     }
-    Ok(())
+    let files: Vec<usize> = (0..tree.entries.len())
+        .filter(|&index| tree.entries[index].kind == EntryKind::File)
+        .collect();
+    verify_files(root, tree, &files, hash_workers(files.len()))
 }
 
-fn transfer_tree(reader: impl Read, root: &Path, extract: bool) -> io::Result<()> {
-    let mut archive = tar::Archive::new(reader);
-    let mut visited = HashSet::new();
-    for member in archive.entries()? {
-        let mut member = member?;
-        let relative = checked_member(&member.path()?)?;
-        let destination = root.join(&relative);
-        if !visited.insert(relative.clone()) {
-            return Err(invalid(format!(
-                "duplicate archive path: {}",
+fn write_member(
+    member: impl Read,
+    destination: &Path,
+    mode: u32,
+    size: u64,
+    expected: &[u8; 32],
+    relative: &Path,
+) -> io::Result<()> {
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(destination)?;
+    let result = copy_hashed(member, output).and_then(|(count, actual)| {
+        if count != size {
+            Err(invalid("truncated archive file"))
+        } else if actual != *expected {
+            Err(invalid(format!(
+                "archive integrity check failed: {}",
                 relative.display()
-            )));
+            )))
+        } else {
+            Ok(())
         }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+fn extract_tree(reader: impl Read, root: &Path, tree: &Tree<'_>) -> io::Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    let mut visited = vec![false; tree.entries.len()];
+    for member in archive.entries()? {
+        let member = member?;
+        let relative = checked_member(&member.path()?)?;
         let kind = member.header().entry_type();
-        if kind.is_dir() {
-            if extract {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&destination)?;
-            } else {
-                verify_parents(root, &destination)?;
-                private_directory(&destination)?;
-            }
-            continue;
-        }
-        if !kind.is_file() {
+        if !kind.is_dir() && !kind.is_file() {
             return Err(invalid(format!(
                 "unsafe archive file type for {}",
                 relative.display()
             )));
         }
-        let mode = if member.header().mode()? & 0o111 == 0 {
-            0o600
-        } else {
-            0o700
+        let unlisted = || {
+            invalid(format!(
+                "archive path is not in the tree manifest: {}",
+                relative.display()
+            ))
         };
-        if extract {
+        let index = tree.position(&relative).ok_or_else(unlisted)?;
+        if visited[index] {
+            return Err(invalid(format!(
+                "duplicate archive path: {}",
+                relative.display()
+            )));
+        }
+        let entry = &tree.entries[index];
+        let destination = root.join(&relative);
+        if kind.is_dir() {
+            if entry.kind != EntryKind::Directory {
+                return Err(unlisted());
+            }
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&destination)?;
+        } else {
+            let mode = if member.header().mode()? & 0o111 == 0 {
+                0o600
+            } else {
+                0o700
+            };
+            let expected = entry.digest.ok_or_else(unlisted)?;
+            if entry.kind != EntryKind::File || entry.mode != mode || entry.size != member.size() {
+                return Err(unlisted());
+            }
             let parent = destination
                 .parent()
                 .ok_or_else(|| invalid("missing archive parent"))?;
@@ -250,54 +488,39 @@ fn transfer_tree(reader: impl Read, root: &Path, extract: bool) -> io::Result<()
                 .recursive(true)
                 .mode(0o700)
                 .create(parent)?;
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(destination)?;
-            if io::copy(&mut member, &mut output)? != member.size() {
-                return Err(invalid("truncated archive file"));
-            }
-        } else {
-            verify_parents(root, &destination)?;
-            let (file, metadata) = read_regular(&destination)?;
-            if metadata.len() != member.size()
-                || metadata.mode() & 0o777 != mode
-                || digest(file)? != digest(&mut member)?
-            {
-                return Err(invalid(format!(
-                    "cache integrity check failed: {}",
-                    relative.display()
-                )));
+            let size = member.size();
+            write_member(member, &destination, mode, size, expected, &relative)?;
+        }
+        visited[index] = true;
+    }
+    for index in 0..tree.entries.len() {
+        if visited[index] {
+            for ancestor in tree.entries[index].path.ancestors().skip(1) {
+                if let Some(parent) = tree.position(ancestor) {
+                    visited[parent] = true;
+                }
             }
         }
     }
-    for required in [PYTHON, BOOTSTRAP, "bin/vertebra-server"] {
-        if !visited.contains(Path::new(required)) || !root.join(required).is_file() {
-            return Err(invalid(format!(
-                "missing required archive file: {required}"
-            )));
-        }
-    }
-    if !extract {
-        verify_cache_paths(root, &visited)?;
+    if visited.contains(&false) {
+        return Err(invalid("missing expected archive path"));
     }
     Ok(())
 }
 
-fn materialize(root: &Path, extract: bool) -> io::Result<()> {
+fn materialize(root: &Path, tree: &Tree<'_>) -> io::Result<()> {
     let (tag, body) = PAYLOAD
         .split_at_checked(4)
         .ok_or_else(|| invalid("invalid linked payload header"))?;
     match tag {
-        b"ZLIB" => transfer_tree(ZlibDecoder::new(body), root, extract),
+        b"ZLIB" => extract_tree(ZlibDecoder::new(body), root, tree),
         #[cfg(feature = "zstd")]
-        b"ZSTD" => transfer_tree(zstd::Decoder::new(body)?, root, extract),
+        b"ZSTD" => extract_tree(zstd::Decoder::new(body)?, root, tree),
         _ => Err(invalid("unsupported linked payload compression")),
     }
 }
 
-fn validate_cache(extracted: &Path) -> io::Result<()> {
+fn validate_cache(extracted: &Path, tree: &Tree<'_>) -> io::Result<()> {
     private_directory(extracted)?;
     let (marker, metadata) = read_regular(&extracted.join(COMPLETE))?;
     let mut contents = String::new();
@@ -307,24 +530,25 @@ fn validate_cache(extracted: &Path) -> io::Result<()> {
     if metadata.len() != CHECKSUM.len() as u64 || contents != CHECKSUM {
         return Err(invalid("cache integrity marker mismatch"));
     }
-    materialize(extracted, false)
+    verify_cache(extracted, tree)
         .map_err(|error| invalid(format!("cache integrity check failed: {error}")))
 }
 
 fn extracted_runtime() -> io::Result<PathBuf> {
-    if format!("{:x}", Sha256::digest(PAYLOAD)) != CHECKSUM {
-        return Err(invalid("linked payload integrity check failed"));
-    }
+    let tree = embedded_tree()?;
     let root = cache_directory()?;
     let extracted = root.join(CHECKSUM);
     match fs::symlink_metadata(&extracted) {
-        Ok(_) => validate_cache(&extracted)?,
+        Ok(_) => validate_cache(&extracted, &tree)?,
         Err(error) if error.kind() == ErrorKind::NotFound => {
+            if hex(&digest(PAYLOAD)?) != CHECKSUM {
+                return Err(invalid("linked payload integrity check failed"));
+            }
             let temporary = tempfile::Builder::new()
                 .prefix(".stage-")
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in(&root)?;
-            materialize(temporary.path(), true)?;
+            materialize(temporary.path(), &tree)?;
             let mut marker = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -336,7 +560,7 @@ fn extracted_runtime() -> io::Result<PathBuf> {
                 if !extracted.exists() {
                     return Err(error);
                 }
-                validate_cache(&extracted)?;
+                validate_cache(&extracted, &tree)?;
             }
         }
         Err(error) => return Err(error),
@@ -373,6 +597,63 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    type Spec<'a> = (&'a str, EntryKind, u32, &'a [u8]);
+    type Tamper = fn(&Path, &Path);
+
+    const FIXTURE: [Spec<'static>; 9] = [
+        (BOOTSTRAP, EntryKind::File, 0o600, b"print('bootstrap')\n"),
+        ("app", EntryKind::Directory, 0o700, b""),
+        ("app/app.py", EntryKind::File, 0o600, b"VALUE = 1\n"),
+        ("bin", EntryKind::Directory, 0o700, b""),
+        (SERVER, EntryKind::File, 0o700, b"server bytes"),
+        ("empty", EntryKind::Directory, 0o700, b""),
+        ("runtime", EntryKind::Directory, 0o700, b""),
+        ("runtime/bin", EntryKind::Directory, 0o700, b""),
+        (PYTHON, EntryKind::File, 0o700, b"python bytes"),
+    ];
+
+    fn tree_bytes(entries: &[Spec<'_>]) -> Vec<u8> {
+        let mut bytes = TREE_MAGIC.to_vec();
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (path, kind, mode, content) in entries {
+            let tag = match kind {
+                EntryKind::Directory => TREE_DIRECTORY,
+                EntryKind::File => TREE_FILE,
+            };
+            bytes.push(tag);
+            bytes.extend_from_slice(&(*mode as u16).to_le_bytes());
+            bytes.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(path.as_bytes());
+            if *kind == EntryKind::File {
+                bytes.extend_from_slice(&(content.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(&digest(*content).unwrap());
+            }
+        }
+        bytes
+    }
+
+    fn archive(entries: &[Spec<'_>]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, mode, content) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(*mode);
+            match kind {
+                EntryKind::Directory if *path == "empty" => {
+                    header.set_size(0);
+                    header.set_entry_type(tar::EntryType::Directory);
+                    builder.append_data(&mut header, path, io::empty()).unwrap();
+                }
+                EntryKind::Directory => {}
+                EntryKind::File => {
+                    header.set_size(content.len() as u64);
+                    header.set_entry_type(tar::EntryType::Regular);
+                    builder.append_data(&mut header, path, *content).unwrap();
+                }
+            }
+        }
+        builder.into_inner().unwrap()
+    }
+
     fn member_archive(name: &[u8], kind: tar::EntryType) -> Vec<u8> {
         let mut archive = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -385,8 +666,78 @@ mod tests {
         archive.into_inner().unwrap()
     }
 
+    fn extracted(manifest: &[u8]) -> tempfile::TempDir {
+        let tree = Tree::parse(manifest).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        extract_tree(archive(&FIXTURE).as_slice(), stage.path(), &tree).unwrap();
+        fs::write(stage.path().join(COMPLETE), CHECKSUM).unwrap();
+        stage
+    }
+
+    #[test]
+    fn digest_matches_known_vector() {
+        assert_eq!(
+            hex(&digest(&b"abc"[..]).unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn parses_sorted_manifest_and_finds_paths() {
+        let bytes = tree_bytes(&[
+            ("a", EntryKind::Directory, 0o700, b""),
+            ("a/b", EntryKind::File, 0o700, b"run"),
+            ("c", EntryKind::File, 0o600, b"data"),
+        ]);
+        let tree = Tree::parse(&bytes).unwrap();
+        assert_eq!(tree.entries.len(), 3);
+        for (index, path) in ["a", "a/b", "c"].into_iter().enumerate() {
+            assert_eq!(tree.position(Path::new(path)), Some(index));
+        }
+        assert_eq!(tree.position(Path::new("b")), None);
+        assert_eq!(tree.entries[1].size, 3);
+        assert_eq!(tree.entries[2].mode, 0o600);
+        assert_eq!(tree.entries[2].digest, Some(&digest(&b"data"[..]).unwrap()));
+        assert!(tree.require_runtime().is_err());
+        Tree::parse(&tree_bytes(&FIXTURE))
+            .unwrap()
+            .require_runtime()
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_manifests() {
+        let file = |path| (path, EntryKind::File, 0o600, &b"x"[..]);
+        let valid = tree_bytes(&[file("a")]);
+        let mut bad_magic = valid.clone();
+        bad_magic[7] = b'2';
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        let mut bad_kind = valid.clone();
+        bad_kind[12] = b'l';
+        for bytes in [
+            bad_magic,
+            valid[..valid.len() - 1].to_vec(),
+            trailing,
+            bad_kind,
+            tree_bytes(&[file("b"), file("a")]),
+            tree_bytes(&[file("a"), file("a")]),
+            tree_bytes(&[file("../x")]),
+            tree_bytes(&[file("a//b")]),
+            tree_bytes(&[file("a/b")]),
+            tree_bytes(&[file("a"), file("a/b")]),
+            tree_bytes(&[("a", EntryKind::File, 0o644, b"x")]),
+            tree_bytes(&[("a", EntryKind::Directory, 0o600, b"")]),
+            tree_bytes(&[file(COMPLETE)]),
+        ] {
+            assert!(Tree::parse(&bytes).is_err());
+        }
+    }
+
     #[test]
     fn rejects_paths_and_links_without_writing_outside_stage() {
+        let manifest = tree_bytes(&FIXTURE);
+        let tree = Tree::parse(&manifest).unwrap();
         let owner = tempfile::tempdir().unwrap();
         let stage = owner.path().join("stage");
         fs::create_dir(&stage).unwrap();
@@ -403,7 +754,7 @@ mod tests {
             ),
         ] {
             let archive = member_archive(name, kind);
-            let error = transfer_tree(archive.as_slice(), &stage, true).unwrap_err();
+            let error = extract_tree(archive.as_slice(), &stage, &tree).unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
         }
         assert!(!owner.path().join("outside").exists());
@@ -411,23 +762,128 @@ mod tests {
     }
 
     #[test]
-    fn verifies_implicit_cache_parents_and_rejects_extra_directories() {
-        let stage = tempfile::tempdir().unwrap();
-        let mut archive = tar::Builder::new(Vec::new());
-        for path in [PYTHON, BOOTSTRAP, "bin/vertebra-server"] {
-            let mut header = tar::Header::new_gnu();
-            header.set_mode(0o600);
-            header.set_size(0);
-            header.set_entry_type(tar::EntryType::Regular);
-            archive.append_data(&mut header, path, io::empty()).unwrap();
-        }
-        let payload = archive.into_inner().unwrap();
-        transfer_tree(payload.as_slice(), stage.path(), true).unwrap();
-        fs::write(stage.path().join(COMPLETE), []).unwrap();
-        transfer_tree(payload.as_slice(), stage.path(), false).unwrap();
+    fn extracts_and_verifies_matching_archive() {
+        let manifest = tree_bytes(&FIXTURE);
+        let tree = Tree::parse(&manifest).unwrap();
+        let stage = extracted(&manifest);
+        verify_cache(stage.path(), &tree).unwrap();
+        assert!(stage.path().join("empty").is_dir());
+        let partial = tempfile::tempdir().unwrap();
+        let error = extract_tree(archive(&FIXTURE[..3]).as_slice(), partial.path(), &tree);
+        assert!(
+            error
+                .unwrap_err()
+                .to_string()
+                .contains("missing expected archive path")
+        );
+    }
 
-        fs::create_dir(stage.path().join("runtime/bin/extra")).unwrap();
-        let error = transfer_tree(payload.as_slice(), stage.path(), false).unwrap_err();
-        assert!(error.to_string().contains("unexpected cache path"));
+    #[test]
+    fn rejects_archive_member_that_differs_from_manifest() {
+        let manifest = tree_bytes(&FIXTURE);
+        let tree = Tree::parse(&manifest).unwrap();
+        for (replacement, message) in [
+            (
+                ("app/app.py", EntryKind::File, 0o600, &b"VALUE = 2\n"[..]),
+                "archive integrity check failed: app/app.py",
+            ),
+            (
+                ("app/app.py", EntryKind::File, 0o600, &b"VALUE = 22\n"[..]),
+                "archive path is not in the tree manifest: app/app.py",
+            ),
+            (
+                ("app/app.py", EntryKind::File, 0o700, &b"VALUE = 1\n"[..]),
+                "archive path is not in the tree manifest: app/app.py",
+            ),
+            (
+                ("app/extra.py", EntryKind::File, 0o600, &b"VALUE = 1\n"[..]),
+                "archive path is not in the tree manifest: app/extra.py",
+            ),
+        ] {
+            let mut entries = FIXTURE.to_vec();
+            entries[2] = replacement;
+            let stage = tempfile::tempdir().unwrap();
+            let error =
+                extract_tree(archive(&entries).as_slice(), stage.path(), &tree).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert!(!stage.path().join(replacement.0).exists());
+        }
+    }
+
+    #[test]
+    fn verify_cache_rejects_each_tamper_case() {
+        let manifest = tree_bytes(&FIXTURE);
+        let tree = Tree::parse(&manifest).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cases: [(&str, Tamper); 12] = [
+            ("cache integrity check failed: app/app.py", |root, _| {
+                fs::write(root.join("app/app.py"), b"VALUE = 2\n").unwrap()
+            }),
+            ("cache integrity check failed: app/app.py", |root, _| {
+                fs::write(root.join("app/app.py"), b"VALUE = 22\n").unwrap()
+            }),
+            ("cache file is not private", |root, _| {
+                fs::set_permissions(root.join("app/app.py"), fs::Permissions::from_mode(0o644))
+                    .unwrap()
+            }),
+            ("cache integrity check failed: app/app.py", |root, _| {
+                fs::set_permissions(root.join("app/app.py"), fs::Permissions::from_mode(0o700))
+                    .unwrap()
+            }),
+            ("unexpected cache path: app/extra.py", |root, _| {
+                fs::write(root.join("app/extra.py"), b"").unwrap()
+            }),
+            ("unexpected cache path: extra", |root, _| {
+                fs::create_dir(root.join("extra")).unwrap()
+            }),
+            ("unexpected cache path: runtime/link", |root, outside| {
+                std::os::unix::fs::symlink(outside, root.join("runtime/link")).unwrap()
+            }),
+            ("missing expected cache path", |root, _| {
+                fs::remove_file(root.join("app/app.py")).unwrap()
+            }),
+            ("unsafe cache file type: app/app.py", |root, outside| {
+                fs::remove_file(root.join("app/app.py")).unwrap();
+                std::os::unix::fs::symlink(outside, root.join("app/app.py")).unwrap();
+            }),
+            ("cache file is not private", |root, outside| {
+                fs::hard_link(root.join(BOOTSTRAP), outside.join("linked")).unwrap()
+            }),
+            ("cache directory is not private", |root, _| {
+                fs::set_permissions(root.join("app"), fs::Permissions::from_mode(0o755)).unwrap()
+            }),
+            ("unsafe cache file type: empty", |root, _| {
+                fs::remove_dir(root.join("empty")).unwrap();
+                fs::write(root.join("empty"), b"").unwrap();
+            }),
+        ];
+        for (message, tamper) in cases {
+            let stage = extracted(&manifest);
+            tamper(stage.path(), outside.path());
+            let error = verify_cache(stage.path(), &tree).unwrap_err();
+            assert!(error.to_string().contains(message), "{message}: {error}");
+            let _ = fs::remove_file(outside.path().join("linked"));
+        }
+    }
+
+    #[test]
+    fn verify_cache_reports_lowest_failing_entry() {
+        let manifest = tree_bytes(&FIXTURE);
+        let tree = Tree::parse(&manifest).unwrap();
+        let stage = extracted(&manifest);
+        fs::write(stage.path().join(PYTHON), b"python bytez").unwrap();
+        fs::write(stage.path().join("app/app.py"), b"VALUE = 2\n").unwrap();
+        let files: Vec<usize> = (0..tree.entries.len())
+            .filter(|&index| tree.entries[index].kind == EntryKind::File)
+            .collect();
+        for workers in [1, 8] {
+            let error = verify_files(stage.path(), &tree, &files, workers).unwrap_err();
+            assert!(error.to_string().ends_with("app/app.py"), "{error}");
+        }
+        let error = verify_cache(stage.path(), &tree).unwrap_err();
+        assert!(error.to_string().ends_with("app/app.py"), "{error}");
+        assert_eq!(hash_workers(0), 1);
+        assert_eq!(hash_workers(1), 1);
+        assert!(hash_workers(100) <= MAX_HASH_WORKERS);
     }
 }

@@ -50,7 +50,7 @@ python -m pip download --only-binary=:all: --require-hashes \
   --requirement inputs/requirements.lock --dest inputs/wheels
 ```
 
-Use version-pinned wheel requirements with SHA-256 hashes for local dependencies as well. Prefetch the launcher's locked Rust dependencies before disconnecting the build host. The installed Vertebra package carries the launcher manifest and lockfile.
+Use version-pinned wheel requirements with SHA-256 hashes for local dependencies as well. Prefetch the launcher's locked Rust dependencies before disconnecting the build host, and run the fetch again after upgrading Vertebra, because the launcher lockfile changes with it. The installed Vertebra package carries the launcher manifest and lockfile.
 
 ```sh
 launcher_manifest="$(python - <<'PY'
@@ -77,7 +77,13 @@ vtb build --standalone --onefile --tauri-sidecar \
   --server-binary inputs/vertebra-server --server-sha256 "$server_hash"
 ```
 
-For a project named `demo-desktop`, this creates `src-tauri/binaries/demo-desktop-aarch64-apple-darwin`. Project names come from `[project].name` when configured. `--output` selects a directory in Tauri mode. The packaged sidecar starts the pinned interpreter from a private extraction directory keyed by the payload checksum. It verifies the cached payload on reuse. The packaged runtime and wheels support launch with an empty `PATH` and outbound networking disabled.
+For a project named `demo-desktop`, this creates `src-tauri/binaries/demo-desktop-aarch64-apple-darwin`. Project names come from `[project].name` when configured. `--output` selects a directory in Tauri mode. The packaged sidecar starts the pinned interpreter from a private extraction directory keyed by the payload checksum. Before each start, the launcher checks every cached file's content, size, mode, ownership, and link count, and the exact set of cached paths, against a per-file manifest compiled into the executable. On first launch it verifies the embedded archive's checksum, then verifies each extracted file against the same manifest before publishing the directory. The packaged runtime and wheels support launch with an empty `PATH` and outbound networking disabled.
+
+Tauri sidecars compress their payload with zstd by default. The build host then needs the Vertebra `zstandard` extra and a C compiler, which builds the launcher's zstd decoder. Pass `--compression zlib` to build without either.
+
+The bundle ships bytecode for the standard library, the installed wheels, and the application, so the sidecar imports without compiling. Nothing is written into the extraction directory at run time.
+
+`--entry-kind` fixes how the sidecar starts. The default, `auto`, imports the entrypoint once on the build host to classify it: a zero-argument callable, or an object with a zero-argument `run`, is a command; anything else is served by `vertebra-server`. A server-kind launch starts the server without importing the application first. Pass `--entry-kind server` or `--entry-kind command` to skip the build-time import, for example when importing the entrypoint has side effects on the build host.
 
 ## Wire Tauri to the export
 
@@ -126,7 +132,7 @@ const child = await Command.sidecar("binaries/demo-desktop", [], {
 Bind the app server to the loopback address configured in the SPA and wait for its health endpoint before issuing application requests. Retain the child handle with the app lifecycle and call `await child.kill()` on shutdown. For this macOS configuration, allow `tauri://localhost` in the API's CORS policy. Handle the webview's `OPTIONS` preflight and permit the methods and headers the frontend sends. [Tauri external binaries](https://v2.tauri.app/develop/sidecar/)
 
 Keep writable application files outside the extracted runtime cache. The
-launcher verifies the cache matches the embedded archive before each start.
+launcher checks every cached file against its compiled-in manifest before each start.
 
 ## Verify a packaged launch
 

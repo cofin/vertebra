@@ -31,6 +31,7 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
     entries: tuple[str, ...] = ()
     api_base_url: str = ""
     asset_base_url: str = "./"
+    precompress: bool = True
 
     @property
     def has_frontend(self) -> bool:
@@ -72,6 +73,9 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
         dev_dependencies = tuple(dev_deps_raw)
 
         js = JsConfig(dependencies=dependencies, dev_dependencies=dev_dependencies)
+        precompress = vertebra_cfg.get("precompress", True)
+        if not isinstance(precompress, bool):
+            raise ValueError("precompress must be true or false")
 
         return cls(
             entry=entry,
@@ -85,4 +89,5 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
             entries=entries,
             api_base_url=vertebra_cfg.get("api_base_url", vertebra_cfg.get("api-base-url", "")),
             asset_base_url=vertebra_cfg.get("asset_base_url", vertebra_cfg.get("asset-base-url", "./")),
+            precompress=precompress,
         )

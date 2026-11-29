@@ -9,11 +9,13 @@ import sys
 import sysconfig
 import tarfile
 from pathlib import Path
+from typing import Literal
 from zipfile import ZipFile
 
 import pytest
 
 from vertebra.build.packaging import BuildTarget, StandaloneBuilder
+from vertebra.build.packaging.standalone import EntryKind, _staged_paths
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json
 
@@ -23,11 +25,14 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _wheel(output: Path, name: str = "fixture", tag: str = "py3-none-any") -> Path:
+def _wheel(
+    output: Path, name: str = "fixture", tag: str = "py3-none-any", files: dict[str, bytes] | None = None
+) -> Path:
     version = "1.0.0"
     stem = f"{name}-{version}.dist-info"
     files = {
         f"{name}.py": b"VALUE = 23\n",
+        **(files or {}),
         f"{stem}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n\n".encode(),
         f"{stem}/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n".encode(),
     }
@@ -69,6 +74,8 @@ def native_runtime(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path
         "int main(int argc, char **argv) {\n"
         "    Py_Initialize();\n"
         '    const char *python = getenv("VERTEBRA_PYTHON_BIN");\n'
+        '    const char *names[] = {"VERTEBRA_APP", "VERTEBRA_APP_ROOT", "PYTHONHOME", "PYTHONPATH"};\n'
+        "    for (int i = 0; i < 4; i++) if (!getenv(names[i])) return 3;\n"
         '    return argc == 2 && strcmp(argv[1], "server") == 0 && python\n'
         '        && strstr(python, "/runtime/bin/python3") ? 19 : 2;\n'
         "}\n"
@@ -155,10 +162,7 @@ def test_stages_and_runs_verified_target_python_with_no_host_python(
         "    import fixture, sys\n"
         "    assert fixture.VALUE == 23 and sys.argv[1:] == ['check']\n"
         "    assert '/runtime/' in sys.executable and '/site-packages/' in fixture.__file__\n"
-        "    return 17\n"
-        "import sys\n"
-        "if sys.argv[1:] == ['server']:\n"
-        "    main = object()\n",
+        "    return 17\n",
         encoding="utf-8",
     )
     wheelhouse = tmp_path / "wheelhouse"
@@ -178,6 +182,7 @@ def test_stages_and_runs_verified_target_python_with_no_host_python(
         server_sha256=_sha256(server),
     )
     manifest = decode_json((staged / "manifest.json").read_bytes())
+    assert manifest["entry_kind"] == "command"
     assert manifest["target"]["rust_triple"] == target.rust_triple
     assert manifest["runtime"]["python"] == "runtime/bin/python3"
     assert (staged / "site-packages" / "fixture.py").is_file()
@@ -193,13 +198,6 @@ def test_stages_and_runs_verified_target_python_with_no_host_python(
         capture_output=True,
     )
     assert result.returncode == 17, result.stderr.decode()
-    launched = subprocess.run(
-        [str(staged / "runtime/bin/python3"), "-I", "-S", str(staged / "__main__.py"), "server"],
-        env={**os.environ, "PATH": ""},
-        check=False,
-        capture_output=True,
-    )
-    assert launched.returncode == 19, launched.stderr.decode()
     before = (staged / "manifest.json").read_bytes()
     lock.write_text(f"fixture==1.0.0 --hash=sha256:{'0' * 64}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="offline wheel"):
@@ -226,6 +224,165 @@ def test_stages_and_runs_verified_target_python_with_no_host_python(
             server_sha256=_sha256(server),
         )
     assert (staged / "manifest.json").read_bytes() == before
+
+
+def _sidecar(
+    tmp_path: Path,
+    native_runtime: tuple[Path, Path, BuildTarget],
+    app_source: str,
+    wheels: list[tuple[str, dict[str, bytes] | None]],
+    *,
+    entrypoint: str = "app:main",
+    entry_kind: EntryKind | Literal["auto"] = "auto",
+) -> Path:
+    archive, server, target = native_runtime
+    project = tmp_path / "project"
+    project.mkdir(parents=True)
+    (project / "app.py").write_text(app_source, encoding="utf-8")
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    lock = tmp_path / "requirements.lock"
+    lock.write_text(
+        "".join(
+            f"{name}==1.0.0 --hash=sha256:{_sha256(_wheel(wheelhouse, name, files=files))}\n" for name, files in wheels
+        ),
+        encoding="utf-8",
+    )
+    return StandaloneBuilder(project, target, entrypoint, server_binary=server).build_sidecar(
+        tmp_path / "dist",
+        runtime_archive=archive,
+        runtime_sha256=_sha256(archive),
+        wheelhouse=wheelhouse,
+        requirements_lock=lock,
+        server_sha256=_sha256(server),
+        entry_kind=entry_kind,
+    )
+
+
+def _launch(staged: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        [str(staged / "runtime/bin/python3"), "-I", "-S", "-B", str(staged / "__main__.py"), *args],
+        env={**os.environ, "PATH": "", **(env or {})},
+        check=False,
+        capture_output=True,
+    )
+
+
+def _staged_stdlib(staged: Path) -> Path:
+    (stdlib,) = {path.parent for path in (staged / "runtime" / "lib").glob("python3*/os.py")}
+    return stdlib
+
+
+def test_sidecar_stages_unchecked_hash_bytecode(tmp_path: Path, native_runtime: tuple[Path, Path, BuildTarget]) -> None:
+    staged = _sidecar(
+        tmp_path,
+        native_runtime,
+        "def main():\n    import fixture\n    return fixture.VALUE - 6\n",
+        [("fixture", {"fixture_template.py": b"def broken(:\n"})],
+    )
+    tag = sys.implementation.cache_tag
+    stdlib = _staged_stdlib(staged)
+    assert (staged / "site-packages" / "fixture_template.py").is_file()
+    assert not (staged / "site-packages" / "__pycache__" / f"fixture_template.{tag}.pyc").exists()
+    bytecode = [
+        staged / "app" / "__pycache__" / f"app.{tag}.pyc",
+        staged / "site-packages" / "__pycache__" / f"fixture.{tag}.pyc",
+        stdlib / "__pycache__" / f"os.{tag}.pyc",
+    ]
+    for path in bytecode:
+        assert path.read_bytes()[4:8] == b"\x01\x00\x00\x00", path
+    assert not any(path.parent.name != "__pycache__" for path in (staged / "app").rglob("*.pyc"))
+    assert not (stdlib / "test" / "__pycache__").exists()
+    manifest = decode_json((staged / "manifest.json").read_bytes())
+    assert manifest["compiled_modules"] == sum(1 for _ in (staged / "app").rglob("*.pyc"))
+
+    python = str(staged / "runtime/bin/python3")
+    source = staged / "site-packages" / "fixture.py"
+    original = source.read_bytes()
+    source.write_bytes(b"VALUE = 99\n")
+    try:
+        probe = subprocess.run(
+            [
+                python,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                f"import sys; sys.path.insert(0, {str(staged / 'site-packages')!r}); import fixture; "
+                "print(fixture.VALUE, fixture.__cached__)",
+            ],
+            env={**os.environ, "PATH": ""},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        source.write_bytes(original)
+    value, cached = probe.stdout.split()
+    assert value == "23" and Path(cached) == bytecode[1]
+
+    before = _staged_paths(staged)
+    launched = subprocess.run(
+        [python, "-I", "-S", str(staged / "__main__.py")], env={**os.environ, "PATH": ""}, capture_output=True
+    )
+    assert launched.returncode == 17, launched.stderr.decode()
+    assert _staged_paths(staged) == before
+
+
+def test_sidecar_rejects_uncompilable_application(
+    tmp_path: Path, native_runtime: tuple[Path, Path, BuildTarget]
+) -> None:
+    with pytest.raises(ValueError, match="compile the application"):
+        _sidecar(tmp_path, native_runtime, "def main(:\n", [("fixture", None)], entry_kind="command")
+
+
+def test_server_kind_bootstrap_starts_server_without_importing_the_app(
+    tmp_path: Path, native_runtime: tuple[Path, Path, BuildTarget], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "imports.log"
+    log.touch()
+    monkeypatch.setenv("IMPORT_LOG", str(log))
+    source = (
+        "import os\n"
+        "with open(os.environ['IMPORT_LOG'], 'a') as stream:\n"
+        "    stream.write('imported\\n')\n"
+        "app = object()\n"
+    )
+    staged = _sidecar(tmp_path / "server", native_runtime, source, [("fixture", None)], entrypoint="app:app")
+    assert decode_json((staged / "manifest.json").read_bytes())["entry_kind"] == "server"
+    assert log.read_text().splitlines() == ["imported"]
+    bootstrap = (staged / "__main__.py").read_text()
+    for forbidden in ("import importlib", "import inspect", "import subprocess", "pathlib"):
+        assert forbidden not in bootstrap
+    log.write_text("")
+    launched = _launch(staged, "server", env={"IMPORT_LOG": str(log)})
+    assert launched.returncode == 19, launched.stderr.decode()
+    assert log.read_text() == ""
+
+    rejected = _sidecar(
+        tmp_path / "command",
+        native_runtime,
+        source,
+        [("fixture", None)],
+        entrypoint="app:app",
+        entry_kind="command",
+    )
+    refused = _launch(rejected, "server", env={"IMPORT_LOG": str(log)})
+    assert refused.returncode == 1 and b"not a zero-argument command" in refused.stderr
+
+
+def test_explicit_entry_kind_skips_the_build_time_import(
+    tmp_path: Path, native_runtime: tuple[Path, Path, BuildTarget]
+) -> None:
+    source = "raise RuntimeError('import only at run time')\n"
+    with pytest.raises(ValueError, match="--entry-kind server"):
+        _sidecar(tmp_path / "auto", native_runtime, source, [("fixture", None)], entrypoint="app:app")
+    staged = _sidecar(
+        tmp_path / "explicit", native_runtime, source, [("fixture", None)], entrypoint="app:app", entry_kind="server"
+    )
+    assert decode_json((staged / "manifest.json").read_bytes())["entry_kind"] == "server"
+    launched = _launch(staged, "server")
+    assert launched.returncode == 19, launched.stderr.decode()
 
 
 @pytest.mark.parametrize("link", [None, "../../outside"])

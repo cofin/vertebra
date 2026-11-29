@@ -94,7 +94,14 @@ uv run --no-sync python -m tools.scripts.sidecar_startup_bench --compression zst
 | Run | `warm_seconds_median` | `cold_seconds` | `payload_seconds` | `payload_python_peak_bytes` | `payload_bytes` |
 | --- | --- | --- | --- | --- | --- |
 | Reviewer, zlib | 0.90 s | not reported | not reported | not reported | not reported |
-| Executor baseline, zlib | record | record | record | record | record |
-| Executor baseline, zstd | record | record | record | record | record |
+| Executor baseline, zlib | 1.0119 s | 1.5395 s | 5.0943 s | 174,019,253 | 39,928,812 |
+| Executor baseline, zstd | 0.9068 s | 1.3514 s | 41.6521 s | 206,525,837 | 35,020,623 |
+
+## Notes & Discoveries
+
+- Baseline host: Apple M1 Max, macOS, HEAD `dd43135e` launcher, load average 15 to 25 during the runs (shared machine with other chapter workers). Stage: 3,500 files, 81,822,909 bytes (78 MiB), seed 0.
+- zlib baseline JSON: `launcher_bytes` 40,502,128, `build_seconds` 10.08, `warm_seconds_min` 0.9645. zstd baseline JSON: `launcher_bytes` 35,808,368, `build_seconds` 50.417, `warm_seconds_min` 0.8727.
+- The zlib `warm_seconds_median` (1.01 s) is within a factor of two of the reviewer's 0.90 s.
+- `payload_python_peak_bytes` is about 2.1 times the tree size for zlib and 2.5 times for zstd, which matches the three in-memory copies the chapter spec describes.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — measurement plan and targets.

@@ -110,10 +110,16 @@ uv run --no-sync python -m tools.scripts.sidecar_startup_bench --compression zli
 
 | Measure | Before (t01 baseline) | After |
 | --- | --- | --- |
-| `warm_seconds_median`, zlib | record | record |
-| `cold_seconds`, zlib | record | record |
-| Launcher code size (`launcher_bytes - payload_bytes`) | record | record |
+| `warm_seconds_median`, zlib | 1.0119 s | 0.3996 s |
+| `cold_seconds`, zlib | 1.5395 s | 2.2108 s |
+| Launcher code size (`launcher_bytes - payload_bytes`) | 573,316 bytes | 511,108 bytes |
 
 Planner reference on an Apple M1 Max: one-thread SHA-256 moved from 333 MB/s to 1,977 MB/s between the two crate versions.
+
+## Notes & Discoveries
+
+- The offline lockfile regeneration gave 33 packages, as planned. `zlib-rs 0.6.9` was already in the lockfile as an optional `flate2` dependency.
+- `cold_seconds` rose from 1.54 s to 2.21 s while `warm_seconds_median` fell from 1.01 s to 0.40 s. Load average was 14 to 17 on the shared host for both runs; the cold number is a single sample and t04 replaces the cold path, so it is recorded, not acted on.
+- No `unwrap` or `expect` exists outside `#[cfg(test)]` in `main.rs`, so `panic = "abort"` never skips cleanup on a hostile-cache path.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — crate verification, compression rules, and targets.

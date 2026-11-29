@@ -19,6 +19,7 @@ files:
   - src/py/vertebra/build/packaging/standalone.py
 tests:
   - src/py/tests/unit/build/test_sidecar_runtime.py
+  - src/py/tests/unit/build/test_packaging_and_pgo.py
 estimated_loc: 110
 plan_revision: 1
 plan_commit: null
@@ -33,7 +34,7 @@ tags: [sidecar, bytecode, startup, packaging]
 
 ## Objective & Scope Boundary
 
-Fix the bytecode half of brief item 3. [^chapter-spec] Only the sidecar path changes: `build_sidecar`, `_validate_python`, and `_compile_application`. `StandaloneBuilder._build`, the ordinary standalone bootstrap, and `_EMBEDDED_SERVER_ENV` are not touched. The bootstrap text is t07's.
+Fix the bytecode half of brief item 3. [^chapter-spec] The sidecar path changes in `build_sidecar`, `_validate_python`, and `_compile_application`. The ordinary `StandaloneBuilder._build` keeps its checked-hash bytecode but writes it to `__pycache__/<name>.<tag>.pyc` for the building interpreter's cache tag, in place of the dead sibling `.pyc`. The ordinary standalone bootstrap and `_EMBEDDED_SERVER_ENV` are not touched. The bootstrap text is t07's.
 
 ## Bounded Read Manifest
 
@@ -58,6 +59,7 @@ Read chapter spec sections 1.3 and 2.8. In `standalone.py`, read `build_sidecar`
 - `_stage_python` keeps ignoring `__pycache__` from the archive. The staged bytecode is only what this function writes.
 - `_staged_paths` already lists every new file, so `staged_paths` in `manifest.json` covers the bytecode.
 - `_SIDECAR_SERVER_ENV` keeps `PYTHONDONTWRITEBYTECODE=1` and the launcher keeps `-B`. Do not remove either.
+- The ordinary `_build` writes `py_file.parent / "__pycache__" / f"{py_file.stem}.{sys.implementation.cache_tag}.pyc"`. It builds the path by hand, not through `importlib.util.cache_from_source`, so `PYTHONPYCACHEPREFIX` on the build host cannot move bytecode outside the stage. Bytecode for a cache tag other than the runtime's is ignored by the import system, as the sibling files were.
 - Build output stays reproducible: `unchecked-hash` bytecode holds a source hash, no timestamp, and a build-independent source path.
 
 Edge cases:
@@ -85,6 +87,7 @@ All tests go in `test_sidecar_runtime.py` and use the `native_runtime` fixture.
 | Third-party syntax error tolerated | `test_sidecar_tolerates_uncompilable_dependency_file` (add) | A wheel carrying `fixture_template.py` with invalid syntax builds; that file has no bytecode |
 | Application syntax error rejected | Same test | An invalid `app.py` raises `ValueError` matching `compile the application` |
 | Existing staging behavior | The four existing tests | Pass unchanged |
+| Ordinary standalone layout | `test_packaging_and_pgo.py::test_standalone_and_onefile_builder_roundtrip` | Every staged `.pyc` sits in `__pycache__`; `app/app/__pycache__/main.<tag>.pyc` has flags `0b11` and is identical across rebuilds |
 | Manifest count | `test_sidecar_stages_unchecked_hash_bytecode` | `manifest["compiled_modules"]` equals the number of `*.pyc` files under `app/` |
 
 Build the two extra wheels with the existing `_wheel` helper, extended with an optional `files` mapping.
@@ -118,8 +121,17 @@ done
 
 | Measure | Reviewer | Before | After |
 | --- | --- | --- | --- |
-| `import vertebra`, staged interpreter | 0.23 s against 0.06 s with bytecode | record | record |
-| Staged tree bytes | not reported | record | record |
-| Staged tree file count | not reported | record | record |
+| `import vertebra`, staged interpreter | 0.23 s against 0.06 s with bytecode | 0.0678 s | 0.0234 s |
+| Staged tree bytes | not reported | runtime 42,467,014; framework site 785,192,043 | runtime 54,823,421; framework site 804,135,862 |
+| Staged tree file count | not reported | runtime 1,422; framework site 1,447 | runtime 2,108; framework site 2,676 |
+
+## Notes & Discoveries
+
+- `_PYTHON_METADATA` reports `sysconfig.get_path("stdlib")`. `_validate_python` resolves it, requires a directory inside the resolved `runtime/`, and rewrites `values["stdlib"]` as a stage-relative POSIX path such as `runtime/lib/python3.12`. `build_sidecar` joins that with the unresolved stage path, so the `-s <stage>` strip prefix always matches the directory passed to `compileall`, including on macOS where `/var` resolves to `/private/var`.
+- The two dependency passes run with `capture_output=True` so `compileall` noise does not reach the build output.
+- The "bytecode is used" test rewrites `site-packages/fixture.py` to `VALUE = 99` before importing and expects `23`, which proves the unchecked-hash bytecode is loaded without reading the source. The "nothing written" check runs `__main__.py` without `-B`, a stricter check than the launcher's flags.
+- The import measurement used the vertebra-core wheel in `src/rs/target/wheels`, which turned out to be an editable `.pth` build. The framework tree was therefore copied from `src/py/vertebra` without `__pycache__` (608 modules plus the debug extension modules, which explain the 785 MB size) into a target directory beside its pinned dependencies (installed with `uv pip install --target`), and the host CPython 3.12.13 runtime was copied without `__pycache__` or `site-packages`. Before: no bytecode anywhere. After: `compileall --invalidation-mode unchecked-hash -j 0` over the dependencies, the framework, and the standard library minus `test/`. Medians of ten `-I -S -B -c "import vertebra"` runs on Apple M1 Max, load average 11.7: 0.0678 s before, 0.0234 s after (0.35 times). `import vertebra` is lazy, so the absolute numbers are below the reviewer's.
+- Standard-library bytecode adds 686 files and 12.4 MB to the runtime tree.
+- `test_sidecar_runtime.py` runs in about 28 to 48 s under load, so no module-scoped fixture is needed.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — verified bytecode facts and the bytecode contract.

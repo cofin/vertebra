@@ -1,5 +1,6 @@
 """Public static SPA build tests using the browser asset graph."""
 
+import gzip
 import hashlib
 import os
 import re
@@ -14,7 +15,11 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from click.testing import CliRunner
 
+from vertebra.build._config import BuildConfig
+from vertebra.build._import_map import ImportMapGenerator
+from vertebra.build.spa import export_static_spa
 from vertebra.cli.js import js
+from vertebra.utils.serializers import decode_json
 
 
 def _project(path: Path, config: str = 'entry = "src/main.ts"') -> None:
@@ -193,6 +198,118 @@ def test_native_default_build_keeps_bundle_entrypoint_and_validates_static_optio
     assert default_build.exit_code == 0, default_build.output
     assert (tmp_path / "dist" / "main.js").is_file()
     assert not (tmp_path / "dist" / "index.html").exists()
+
+
+_SIBLINGS = (".br", ".gz", ".zst")
+_BIG_MODULE = 'export const banner = "' + "vertebra static asset " * 200 + '";\n'
+
+
+def _siblings(directory: Path) -> list[Path]:
+    return sorted(path for path in directory.rglob("*") if path.suffix in _SIBLINGS)
+
+
+def test_native_precompress_writes_decodable_siblings(tmp_path: Path) -> None:
+    bundler = pytest.importorskip("vertebra._bundler")
+    source = b"export const value = 'vertebra';\n" * 512
+    (tmp_path / "app.js").write_bytes(source)
+    (tmp_path / "tiny.js").write_bytes(b"export {};\n")
+    assert bundler.precompress_assets(str(tmp_path), ["app.js", "tiny.js"]) == ["app.js.br", "app.js.gz", "app.js.zst"]
+    assert gzip.decompress((tmp_path / "app.js.gz").read_bytes()) == source
+    assert not list(tmp_path.glob("tiny.js.*"))
+
+
+def _large_entry_project(path: Path, config: str = 'entry = "src/main.ts"') -> None:
+    _project(path, config)
+    (path / "src" / "big.ts").write_text(_BIG_MODULE, encoding="utf-8")
+    (path / "src" / "main.ts").write_text(
+        'import { banner } from "./big";\n'
+        "function measure() {\n"
+        "  const veryLongLocalIdentifierName = Math.random();\n"
+        "  return veryLongLocalIdentifierName * 2;\n"
+        "}\n"
+        "document.body.dataset.banner = banner + String(measure());\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_writes_precompressed_siblings_in_ownership_manifest(tmp_path: Path) -> None:
+    pytest.importorskip("vertebra._bundler")
+    _large_entry_project(tmp_path)
+    output = export_static_spa(tmp_path, BuildConfig.load(tmp_path))
+    entry = next(path for path in output.glob("main-*.js") if path.suffix == ".js")
+    owned = decode_json((output / ".vertebra" / "spa" / "manifest.json").read_bytes())["paths"]
+    relative = entry.relative_to(output).as_posix()
+    for suffix in _SIBLINGS:
+        sibling = output / f"{relative}{suffix}"
+        assert sibling.is_file()
+        assert f"{relative}{suffix}" in owned
+    assert gzip.decompress((output / f"{relative}.gz").read_bytes()) == entry.read_bytes()
+    assert not list(output.glob("manifest.json.*"))
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_honors_precompress_setting(tmp_path: Path) -> None:
+    pytest.importorskip("vertebra._bundler")
+    disabled = tmp_path / "disabled"
+    disabled.mkdir()
+    _large_entry_project(disabled, 'entry = "src/main.ts"\nprecompress = false')
+    assert _siblings(export_static_spa(disabled, BuildConfig.load(disabled))) == []
+
+    enabled = tmp_path / "enabled"
+    enabled.mkdir()
+    _large_entry_project(enabled)
+    (enabled / "public").mkdir()
+    vendor = b"window.vendor = true;\n" * 200
+    (enabled / "public" / "vendor.js").write_bytes(vendor)
+    (enabled / "public" / "vendor.js.gz").write_bytes(b"prebuilt gzip")
+    config = BuildConfig.load(enabled)
+    development = export_static_spa(enabled, config, development=True)
+    assert _siblings(development) == [development / "vendor.js.gz"]
+    output = export_static_spa(enabled, config)
+    output = export_static_spa(enabled, config)
+    assert (output / "vendor.js.gz").read_bytes() == b"prebuilt gzip"
+    assert (output / "vendor.js.zst").is_file() and (output / "vendor.js.br").is_file()
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_development_export_skips_minification_and_precompression(tmp_path: Path) -> None:
+    pytest.importorskip("vertebra._bundler")
+    _large_entry_project(tmp_path)
+    config = BuildConfig.load(tmp_path)
+
+    def entry_source(output: Path) -> str:
+        return next(path for path in output.glob("main-*.js") if path.suffix == ".js").read_text()
+
+    production = export_static_spa(tmp_path, config)
+    assert "veryLongLocalIdentifierName" not in entry_source(production)
+    development = export_static_spa(tmp_path, config, development=True)
+    assert "veryLongLocalIdentifierName" in entry_source(development)
+    assert _siblings(development) == []
+    assert (development / "vertebra-hmr.js").is_file()
+    assert "vertebra-hmr.js" in (development / "index.html").read_text()
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_uses_supplied_sdk_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _project(project)
+    (project / "src" / "main.ts").write_text(
+        'import { HttpClient } from "@vertebra/client";\ndocument.body.dataset.client = String(typeof HttpClient);\n',
+        encoding="utf-8",
+    )
+    client = ImportMapGenerator.sync_wheel_client(tmp_path / "sdk")
+    if client is None:
+        pytest.skip("The @vertebra/client package is not available in this checkout")
+
+    def refuse(output_dir: Path) -> Path | None:
+        raise AssertionError(f"unexpected SDK copy into {output_dir}")
+
+    monkeypatch.setattr(ImportMapGenerator, "sync_wheel_client", staticmethod(refuse))
+    output = export_static_spa(project, BuildConfig.load(project), development=True, sdk_client=client)
+    source = next(path for path in output.glob("main-*.js") if path.suffix == ".js").read_text()
+    assert "@vertebra/client" not in source
 
 
 @pytest.mark.skipif(

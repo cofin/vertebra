@@ -14,6 +14,7 @@ from vertebra.build.packaging import (
     StandaloneBuilder,
 )
 from vertebra.cli.theme import console
+from vertebra.typing import MissingDependencyError
 
 __all__ = ("build",)
 
@@ -94,9 +95,15 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
 @click.option(
     "--compression",
     type=click.Choice(["zlib", "zstd"]),
-    default="zlib",
-    show_default=True,
-    help="Compression algorithm for --onefile payloads",
+    default=None,
+    show_default=False,
+    help="Compression for --onefile payloads (default: zstd with --tauri-sidecar, zlib otherwise)",
+)
+@click.option(
+    "--entry-kind",
+    type=click.Choice(["auto", "server", "command"]),
+    default=None,
+    help="Tauri sidecar entry kind (default: auto, resolved by importing the entry once at build time).",
 )
 def build(
     target: str,
@@ -115,11 +122,15 @@ def build(
     output: Path | None,
     project_dir: Path,
     include_agent_skills: bool,
-    compression: Literal["zlib", "zstd"],
+    compression: Literal["zlib", "zstd"] | None,
+    entry_kind: Literal["auto", "server", "command"] | None,
 ) -> None:
     """Build Vertebra application assets, standalone distributions, or onefile binaries."""
     resolved_project = project_dir.resolve()
+    payload_compression: Literal["zlib", "zstd"] = compression or ("zstd" if tauri_sidecar else "zlib")
     sidecar_inputs = (runtime_archive, runtime_sha256, wheelhouse, requirements_lock, server_sha256)
+    if entry_kind is not None and not tauri_sidecar:
+        raise click.ClickException("--entry-kind requires --tauri-sidecar")
     if tauri_sidecar:
         if not standalone or not onefile:
             raise click.ClickException("--tauri-sidecar requires --standalone --onefile")
@@ -160,11 +171,12 @@ def build(
                     requirements_lock=requirements_lock,
                     server_sha256=server_sha256,
                     excluded_paths=(artifact_dir, resolved_project / "src-tauri"),
+                    entry_kind=entry_kind or "auto",
                 )
-                created = OnefileBuilder(staged, native_target, compression=compression).build_native_sidecar(
+                created = OnefileBuilder(staged, native_target, compression=payload_compression).build_native_sidecar(
                     artifact_dir / filename
                 )
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, MissingDependencyError) as exc:
             raise click.ClickException(str(exc)) from exc
         console.success(f"Native Tauri sidecar created -> {created}")
         return
@@ -196,7 +208,7 @@ def build(
 
         if onefile:
             binary_out = output or (resolved_project / "dist" / f"{resolved_project.name}-{target_tuple.rust_triple}")
-            onefile_builder = OnefileBuilder(dist_dir=staged_dir, target=target_tuple, compression=compression)
+            onefile_builder = OnefileBuilder(dist_dir=staged_dir, target=target_tuple, compression=payload_compression)
             created = onefile_builder.build(binary_out)
             console.success(f"Onefile executable created -> {created}")
         return

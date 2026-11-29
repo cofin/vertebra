@@ -50,6 +50,7 @@ class BuildOrchestrator:
         self._dev_port: int | None = None
         self._vite_server: DevServerProcess | None = None
         self._native_bundler: Any = None
+        self._dev_sdk_client: Path | None = None
         self._dev_watch_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
 
@@ -229,10 +230,18 @@ class BuildOrchestrator:
                     "webp",
                 ]
         bundler = bundler_mod.Bundler(bundle_config, dev_config=dev_config)
+        if dev and self._frontend_base is not None:
+            self._dev_sdk_client = ImportMapGenerator.sync_wheel_client(self.project_dir / ".vertebra" / "dev-sdk")
 
         def build() -> None:
             if dev and self._frontend_base is not None:
-                export_static_spa(self.project_dir, self.config, asset_base_url=self._frontend_base, development=True)
+                export_static_spa(
+                    self.project_dir,
+                    self.config,
+                    asset_base_url=self._frontend_base,
+                    development=True,
+                    sdk_client=self._dev_sdk_client,
+                )
             else:
                 result = bundler.build()
                 logger.info("Build: %d files in %dms", len(result.outputs), result.duration_ms)

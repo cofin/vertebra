@@ -2,16 +2,17 @@
 
 import hashlib
 import inspect
-import io
 import os
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import tarfile
 import zlib
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any, Literal
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import IO, Any, Literal
 
 from vertebra.build.packaging import _onefile_extract
 from vertebra.build.packaging._onefile_extract import (
@@ -41,6 +42,127 @@ _WINDOWS_RESERVED = frozenset(
 )
 _LAUNCHER_NAME = "vertebra-tauri-launcher"
 _LAUNCHER_SOURCE = Path(__file__).with_name("_tauri_launcher")
+_TREE_MAGIC: bytes = b"VTBTREE1"
+_TREE_COUNT = struct.Struct("<I")
+_TREE_ENTRY = struct.Struct("<BHH")
+_TREE_FILE = struct.Struct("<Q32s")
+_TREE_DIRECTORY = 0x64
+_TREE_REGULAR = 0x66
+_TREE_PATH_LIMIT = 0xFFFF
+_TREE_COUNT_LIMIT = 0xFFFFFFFF
+_ZSTD_LEVEL = 19
+_ZSTD_MAX_THREADS = 8
+
+
+def _zstd_threads() -> int:
+    """Return the zstd worker count: the CPU count capped at 8, never 0.
+
+    zstd output for ``threads=0`` differs from output for one or more workers, while any count of
+    one or more yields identical bytes.
+    """
+    return min(_ZSTD_MAX_THREADS, os.cpu_count() or 1)
+
+
+class _ByteCounter:
+    """Binary sink that counts bytes and discards them."""
+
+    __slots__ = ("size",)
+
+    def __init__(self) -> None:
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        """Count ``data`` and return its length."""
+        self.size += len(data)
+        return len(data)
+
+
+class _DigestWriter:
+    """Binary sink wrapper that hashes and counts every byte it forwards."""
+
+    __slots__ = ("hasher", "sink", "size")
+
+    def __init__(self, sink: IO[bytes]) -> None:
+        self.sink = sink
+        self.hasher = hashlib.sha256()
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        """Forward ``data`` to the sink, update the digest and length, and return the byte count."""
+        self.sink.write(data)
+        self.hasher.update(data)
+        self.size += len(data)
+        return len(data)
+
+    def flush(self) -> None:
+        """Flush the wrapped sink."""
+        self.sink.flush()
+
+
+class _ZlibWriter:
+    """Binary sink wrapper that deflates at level 9 and writes the remaining output on close."""
+
+    __slots__ = ("compressor", "sink")
+
+    def __init__(self, sink: _DigestWriter) -> None:
+        self.sink = sink
+        self.compressor = zlib.compressobj(9)
+
+    def write(self, data: bytes) -> int:
+        """Compress ``data`` into the sink and return its length."""
+        self.sink.write(self.compressor.compress(data))
+        return len(data)
+
+    def close(self) -> None:
+        """Write the end of the zlib stream."""
+        self.sink.write(self.compressor.flush())
+
+
+def _tree_manifest(directory: Path) -> bytes:
+    """Return the VTBTREE1 manifest for every directory and file under ``directory``.
+
+    Entries are sorted by path bytes. Each records the mode the sidecar launcher writes and checks:
+    ``0o700`` for directories and executable files, ``0o600`` for other files.
+
+    Args:
+        directory: Staged sidecar distribution root. The root itself has no entry.
+
+    Returns:
+        The encoded manifest.
+
+    Raises:
+        ValueError: When the tree holds a link or special file, a path longer than 65,535 bytes,
+            or more entries than the format can count.
+    """
+    entries: list[tuple[bytes, Path, os.stat_result]] = []
+    for path in directory.rglob("*"):
+        info = path.lstat()
+        relative = path.relative_to(directory)
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError(f"Unsafe file in Tauri sidecar distribution: {relative}")
+        encoded = os.fsencode(relative.as_posix())
+        if len(encoded) > _TREE_PATH_LIMIT:
+            raise ValueError(f"Tauri sidecar path is too long for the tree manifest: {relative}")
+        entries.append((encoded, path, info))
+    if len(entries) > _TREE_COUNT_LIMIT:
+        raise ValueError("Tauri sidecar distribution has too many entries for the tree manifest")
+    entries.sort(key=lambda entry: entry[0])
+    chunks = [_TREE_MAGIC, _TREE_COUNT.pack(len(entries))]
+    for encoded, path, info in entries:
+        if stat.S_ISDIR(info.st_mode):
+            chunks.extend((_TREE_ENTRY.pack(_TREE_DIRECTORY, 0o700, len(encoded)), encoded))
+            continue
+        mode = 0o700 if info.st_mode & 0o111 else 0o600
+        with path.open("rb") as stream:
+            file_digest = hashlib.file_digest(stream, "sha256").digest()
+        chunks.extend(
+            (
+                _TREE_ENTRY.pack(_TREE_REGULAR, mode, len(encoded)),
+                encoded,
+                _TREE_FILE.pack(info.st_size, file_digest),
+            )
+        )
+    return b"".join(chunks)
 
 
 class OnefileBuilder:
@@ -66,21 +188,22 @@ class OnefileBuilder:
         self.compression: Literal["zlib", "zstd"] = compression
 
     def build(self, output_path: Path) -> Path:
-        """Create a single-file executable containing a launcher stub, compressed tar archive, and 48-byte footer."""
-        payload = self._create_compressed_archive()
-        digest = hashlib.sha256(payload).digest()
-        hex_digest = digest.hex()
+        """Create a single-file executable containing a launcher stub, compressed tar archive, and 48-byte footer.
 
-        stub = self._launcher_stub(hex_digest[:16])
-        trailer = ONEFILE_TRAILER_STRUCT.pack(ONEFILE_MAGIC, len(payload), digest)
-
+        The payload streams into a temporary file beside the output, so no full archive is held in memory
+        and a failed payload write leaves the destination untouched.
+        """
         out = output_path.resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("wb") as handle:
-            handle.write(stub)
-            handle.write(payload)
-            handle.write(trailer)
-
+        with NamedTemporaryFile(prefix=f".{out.name}-", suffix=".payload", dir=out.parent) as payload:
+            digest, length = self._write_payload(payload, dereference=False)
+            payload.seek(0)
+            stub = self._launcher_stub(digest.hex()[:16])
+            trailer = ONEFILE_TRAILER_STRUCT.pack(ONEFILE_MAGIC, length, digest)
+            with out.open("wb") as handle:
+                handle.write(stub)
+                shutil.copyfileobj(payload, handle)
+                handle.write(trailer)
         out.chmod(0o755)
         return out
 
@@ -114,14 +237,19 @@ class OnefileBuilder:
                 raise ValueError("The native Tauri launcher source is missing from the Vertebra package")
             shutil.copytree(_LAUNCHER_SOURCE, crate, ignore=shutil.ignore_patterns("target"))
             payload = workspace / "payload.bin"
-            compressed = self._create_sidecar_payload()
-            payload.write_bytes(compressed)
-            digest = hashlib.sha256(compressed).hexdigest()
+            with payload.open("wb") as stream:
+                payload_digest, _ = self._write_payload(stream, dereference=True)
+            digest = payload_digest.hex()
+            tree = workspace / "tree.bin"
+            manifest = _tree_manifest(self.dist_dir)
+            tree.write_bytes(manifest)
             cargo_out = workspace / "cargo-output"
             env = {
                 **os.environ,
                 "VERTEBRA_SIDECAR_PAYLOAD": str(payload),
                 "VERTEBRA_SIDECAR_SHA256": digest,
+                "VERTEBRA_SIDECAR_TREE": str(tree),
+                "VERTEBRA_SIDECAR_TREE_SHA256": hashlib.sha256(manifest).hexdigest(),
             }
             command = [
                 cargo,
@@ -176,12 +304,41 @@ class OnefileBuilder:
         for path, label in zip(executables, ("Python runtime", "Vertebra server"), strict=True):
             _check_native_binary(path, self.target, label)
 
-    def _create_sidecar_payload(self) -> bytes:
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w", dereference=True) as tar:
+    def _write_payload(self, sink: IO[bytes], *, dereference: bool) -> tuple[bytes, int]:
+        """Stream the tagged, compressed tar of ``dist_dir`` into ``sink`` and return its SHA-256 digest and length.
+
+        The payload is the 4-byte tag ``ZLIB`` or ``ZSTD`` followed by the compressed tar stream. zstd runs
+        at level 19 on several worker threads and records the tar length in its frame header, which the
+        onefile extractor needs, so a counting pass over the tar runs first.
+
+        Args:
+            sink: Binary output that receives the payload.
+            dereference: Archive the targets of symbolic links instead of the links.
+
+        Returns:
+            The payload SHA-256 digest and byte length.
+        """
+        writer = _DigestWriter(sink)
+        if self.compression == "zstd":
+            zstd = ensure_module("zstandard", package="zstandard", extra="zstandard")
+            counter = _ByteCounter()
+            self._write_tar(counter, dereference=dereference)
+            writer.write(b"ZSTD")
+            compressor = zstd.ZstdCompressor(level=_ZSTD_LEVEL, threads=_zstd_threads())
+            with compressor.stream_writer(writer, size=counter.size, closefd=False) as encoder:
+                self._write_tar(encoder, dereference=dereference)
+        else:
+            writer.write(b"ZLIB")
+            deflater = _ZlibWriter(writer)
+            self._write_tar(deflater, dereference=dereference)
+            deflater.close()
+        return writer.hasher.digest(), writer.size
+
+    def _write_tar(self, fileobj: Any, *, dereference: bool) -> None:
+        """Write the normalized tar stream of ``dist_dir`` into ``fileobj`` without seeking."""
+        with tarfile.open(fileobj=fileobj, mode="w|", dereference=dereference) as tar:
             for item in sorted(self.dist_dir.iterdir()):
                 tar.add(item, arcname=item.name, filter=self._normalize_tar_member)
-        return self._compress_payload(archive.getvalue(), compression=self.compression)
 
     @classmethod
     def inspect_trailer(cls, binary_path: Path) -> dict[str, Any]:
@@ -199,15 +356,6 @@ class OnefileBuilder:
         """Verify the VTB1FILE trailer and extract the embedded archive into destination."""
         return extract_payload_archive(binary_path, destination)
 
-    def _create_compressed_archive(self) -> bytes:
-        """Archive the distribution with normalized tar headers so identical trees yield identical payloads."""
-        tar_buffer = io.BytesIO()
-        with tarfile.open(fileobj=tar_buffer, mode="w") as tar:
-            for item in sorted(self.dist_dir.iterdir()):
-                tar.add(item, arcname=item.name, filter=self._normalize_tar_member)
-        tar_bytes = tar_buffer.getvalue()
-        return self._compress_payload(tar_bytes, compression=self.compression)
-
     @classmethod
     def _normalize_tar_member(cls, info: tarfile.TarInfo) -> tarfile.TarInfo:
         """Strip ownership and pin mtimes to `SOURCE_DATE_EPOCH` (or `0`) for reproducible archives."""
@@ -223,23 +371,6 @@ class OnefileBuilder:
         """Return the `SOURCE_DATE_EPOCH` timestamp, or `0` when unset or invalid."""
         raw = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
         return int(raw) if raw.isdigit() else 0
-
-    @classmethod
-    def _compress_payload(
-        cls,
-        raw_tar: bytes,
-        *,
-        compression: Literal["zlib", "zstd"] = "zlib",
-    ) -> bytes:
-        """Compress a raw tar archive using stdlib zlib or optional zstandard."""
-        if compression == "zlib":
-            return b"ZLIB" + zlib.compress(raw_tar, level=9)
-        if compression == "zstd":
-            zstd = ensure_module("zstandard", package="zstandard", extra="zstandard")
-            compressor = zstd.ZstdCompressor(level=19)
-            return b"ZSTD" + bytes(compressor.compress(raw_tar))
-        msg = f"Unsupported onefile compression: {compression!r}"
-        raise ValueError(msg)
 
     @classmethod
     def _launcher_stub(cls, short_hash: str) -> bytes:

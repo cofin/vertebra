@@ -107,12 +107,20 @@ uv run --no-sync python -m tools.scripts.sidecar_startup_bench --compression zst
 
 | Measure | Reviewer | Baseline (t01) | Final |
 | --- | --- | --- | --- |
-| `warm_seconds_median`, zlib | 0.90 s | record | record |
-| `warm_seconds_median`, zstd | not reported | record | record |
-| `cold_seconds`, zlib and zstd | not reported | record | record |
-| `payload_seconds`, zstd | 23.8 s | record | record |
-| `payload_python_peak_bytes` | not reported | record | record |
-| `import vertebra`, staged interpreter (from t06) | 0.23 s | record | record |
-| Development export median (from t10) | not reported | record | record |
+| `warm_seconds_median`, zlib | 0.90 s | 1.0119 s | 0.0562 s |
+| `warm_seconds_median`, zstd | not reported | 0.9068 s | 0.0545 s |
+| `cold_seconds`, zlib and zstd | not reported | 1.5395 s and 1.3514 s | 1.4645 s and 1.3203 s |
+| `payload_seconds`, zstd | 23.8 s | 41.65 s | 18.71 s |
+| `payload_python_peak_bytes` | not reported | zlib 174,019,253; zstd 206,525,837 | zlib 2,376,811; zstd 4,336,452 |
+| `import vertebra`, staged interpreter (from t06) | 0.23 s | 0.0678 s | 0.0234 s |
+| Development export median (from t10) | not reported | 58.7 ms | 30.9 ms |
+
+## Notes & Discoveries
+
+- Host for the final table: Apple M1 Max (10 cores), macOS. The baseline column is the t01 run at `dd43135e` (load average 15 to 25); the final column is the first of two runs per compression at load average 4.4 to 7.5. The second runs gave zlib warm 0.0602 s and cold 1.445 s, and zstd warm 0.0566 s, cold 1.3092 s, and payload 20.15 s. The import and development-export rows come from t06 and t10 on the same host.
+- Final `launcher_bytes`: 40,768,576 (zlib) and 36,025,040 (zstd), for payloads of 39,928,812 and 35,005,094 bytes.
+- `docs/reference/cli.md` was regenerated with `tools.docs.generate_cli_docs`; the only change is the `--compression` row and the new `--entry-kind` row.
+- `validate.py --bundle .agents/bundles --flow native-hot-paths --allow-uncommitted` from the Flow plugin passes.
+- The chapter spec section 2.12 "After" column is left for `/flow:sync`, as this worksheet requires.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — threat table, measurement plan, and documentation plan.

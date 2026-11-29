@@ -54,7 +54,7 @@ Step one, before any edit:
 
 Step two:
 
-- `export_static_spa` gains the keyword `sdk_client: Path | None = None`. When given, `_sdk_aliases` reads `package.json` and the client files from that directory and does not call `sync_wheel_client`.
+- `export_static_spa` gains the keyword `sdk_client: Path | None = None`. It resolves the client once, `sdk_client` or `ImportMapGenerator.sync_wheel_client(scratch)`, and passes it to `_sdk_aliases(client)`, which reads `package.json` and the client files from that directory. With `sdk_client` given, `sync_wheel_client` is not called.
 - `_bundle` adds `"minify": not development` to the Bun request. `_BUN_DRIVER` reads `minify` from the request in place of the literal `true`.
 - `BuildOrchestrator` gains `self._dev_sdk_client: Path | None = None`. In `_run_native`, when `dev` and `self._frontend_base is not None`, it calls `ImportMapGenerator.sync_wheel_client(self.project_dir / ".vertebra" / "dev-sdk")` once before the first build and stores the result.
 - The nested `build` passes `sdk_client=self._dev_sdk_client` to `export_static_spa`.
@@ -103,8 +103,14 @@ uv run --no-sync pytest src/py/tests/unit/build/test_spa_export.py -q -k "not fi
 
 | Measure | Planner (M1 Max) | Before (executor) | After (executor) |
 | --- | --- | --- | --- |
-| Development export, median of six | 64 ms | record | record |
-| `sync_wheel_client` per rebuild | 28 ms | record | 0 ms after the first build |
-| Bun subprocess per rebuild | 23 ms | record | record |
+| Development export, median of six | 64 ms | 58.7 ms | 30.9 ms |
+| `sync_wheel_client` per rebuild | 28 ms | 22.1 ms | 0 ms after the first build |
+| Bun subprocess per rebuild | 23 ms | 24.7 ms | 27.9 ms |
+
+## Notes & Discoveries
+
+- Step one ran after the production edits were on disk, so the "before" numbers come from the `dd43135e` `spa.py` loaded from `git show` as a separate module against the same fixture. The before and after runs share the host, the fixture, and the Bun binary.
+- Two runs at load average 5.7 gave 58.7 and 58.9 ms before, and 30.9 and 31.5 ms after. `cProfile` put `sync_wheel_client` at 22.1 to 24.0 ms per export before and absent after; the Bun subprocess stayed at 23 to 28 ms. The after median meets the 40 ms target.
+- `test_isolated_dev_reuses_one_sdk_client_copy` wraps `sync_wheel_client` and the orchestrator's `export_static_spa` with pass-through counters. It waits for the initial export and two rebuilds, then asserts one copy into `.vertebra/dev-sdk` and one `sdk_client` value across all exports.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — measured dev rebuild cost and the lighter path.

@@ -6602,8 +6602,10 @@ dependencies = [
 name = "vertebra-bundler"
 version = "0.5.0"
 dependencies = [
+ "brotli",
  "criterion",
  "crossbeam-channel",
+ "flate2",
  "oxc_allocator",
  "oxc_ast",
  "oxc_codegen",
@@ -6618,14 +6620,17 @@ dependencies = [
  "rquickjs",
  "tempfile",
  "thiserror 2.0.21",
+ "zstd",
 ]
 
 [[package]]
 name = "vertebra-core"
 version = "0.5.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "crc32fast",
  "criterion",
  "crossbeam-channel",
  "crossbeam-utils",
@@ -6633,18 +6638,24 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "libc",
  "lz4_flex",
  "proptest",
  "pyo3",
+ "rcgen",
  "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "twox-hash",
  "url",
  "windows-sys 0.61.2",

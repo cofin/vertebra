@@ -123,7 +123,14 @@ for path in sorted(out.rglob('*.js*')): print(path.name, path.stat().st_size)
 
 | Measure | Before | After |
 | --- | --- | --- |
-| Entry module bytes served to a zstd, brotli, or gzip client | identity size (record) | record per encoding |
-| Production export wall time | record | record |
+| Entry module bytes served to a zstd, brotli, or gzip client | identity 30,901 | zstd 9,875; brotli 9,087; gzip 10,156 |
+| Production export wall time | 60.0 ms (`precompress = false`) | 278.5 ms (debug extension) |
+
+## Notes & Discoveries
+
+- `test_static_export_honors_precompress_setting` covers the setting, the development export, the rebuild over a precompressed output, and the public `vendor.js.gz` that is kept while `.zst` and `.br` are still written for `vendor.js`.
+- `test_wasm_static_assets.py` calls `export_static_spa` with the default config, so it now runs the native pass; it passes with the built `_bundler`.
+- `export_static_spa` resolves the SDK client before `_bundle` (t10), so `_bundle` takes the alias map and a `minify` flag instead of the scratch directory.
+- Measurement on Apple M1 Max, load average 5.9, debug `_bundler` build: the dev-rebuild fixture with an `@vertebra/client` import added, so the entry passes the 1 KiB floor. Median of five production exports: 60.0 ms with `precompress = false` and 278.5 ms with it on. The entry module is 30,901 bytes; its siblings are 9,875 (zstd), 9,087 (brotli), and 10,156 (gzip) bytes.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — export integration and policy.
