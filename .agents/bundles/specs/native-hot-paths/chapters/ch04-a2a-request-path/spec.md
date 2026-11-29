@@ -126,7 +126,9 @@ class A2ATaskStore:
     settlement_notifications = True
 
     def next_event_id(self, task_id: str) -> str: ...
-    def watch_settlement(self, task_id: str, owner_id: str, listener: SettlementListener) -> None: ...
+    def watch_settlement(
+        self, task_id: str, owner_id: str, listener: SettlementListener, *, next_message: bool = False
+    ) -> None: ...
     def unwatch_settlement(self, task_id: str, listener: SettlementListener) -> None: ...
     def add_eviction_listener(self, listener: EvictionListener) -> None: ...
     def remove_eviction_listener(self, listener: EvictionListener) -> None: ...
@@ -143,7 +145,7 @@ class A2ATaskStore:
 ```
 
 - `next_event_id(task_id)` returns `evt-<n>` with `n` counted per task from 1. The counter is dropped when the task is evicted.
-- `watch_settlement` calls the listener once when `finish` or `cancel` settles the task. It calls it at once when the task has no active message. Listeners run outside the store lock.
+- `watch_settlement` calls the listener once when `finish` or `cancel` settles the task. It calls it at once when the task has no active message, unless `next_message` is set; then it waits for the next `finish` of a later message or a `cancel`. Listeners run outside the store lock.
 - Eviction listeners receive each task id removed by expiry or by capacity, outside the lock.
 - `task_page` returns up to `limit` tasks ordered by `(status timestamp, task_id)` descending, and the count of all tasks that pass the filters. `before` is an exclusive upper bound.
 - `settlement_notifications` is `False` on a store whose settlements can happen in another process. `blocking_io` is `True` on a store that does network I/O.
@@ -185,7 +187,7 @@ type StateName = Literal[
 | `SendConfigurationJson` | `accepted_output_modes: tuple[str, ...] = ()`, `task_push_notification_config: PushConfigJson \| None = None`, `history_length: Int32 \| None = None`, `return_immediately: bool = False` |
 | `SendMessageParams` | `message: MessageJson`, `tenant: str = ""`, `configuration: SendConfigurationJson \| None = None`, `metadata` |
 | `GetTaskParams` | `id: NonEmpty`, `tenant`, `history_length: Int32 \| None = None` |
-| `ListTasksParams` | `tenant`, `context_id: str = ""`, `status: StateName \| Literal["TASK_STATE_UNSPECIFIED"] = "TASK_STATE_UNSPECIFIED"`, `page_size: Int32 \| None = None`, `page_token: str = ""`, `history_length: Int32 \| None = None`, `status_timestamp_after: datetime \| None = None`, `include_artifacts: bool = False` |
+| `ListTasksParams` | `tenant`, `context_id: str = ""`, `status: StateName \| Literal["TASK_STATE_UNSPECIFIED"] = "TASK_STATE_UNSPECIFIED"`, `page_size: Int32 \| None = None`, `page_token: str = ""`, `history_length: Int32 \| None = None`, `status_timestamp_after: str \| None = None` (passed through `wire_timestamp`; a refusal sends the request through protobuf), `include_artifacts: bool = False` |
 | `CancelTaskParams` | `id: NonEmpty`, `tenant`, `metadata` |
 | `SubscribeToTaskParams` | `id: NonEmpty`, `tenant` |
 | `PushConfigSelector` | `task_id: NonEmpty`, `id: NonEmpty`, `tenant` |
@@ -268,7 +270,7 @@ Each operation runs the version check, required-extension check, tenant authoriz
 
 ### 2.7 Broker surface used by A2A
 
-A2A and the chat controller call only `publish`, `replay_subscription`, `replay_after_checked`, `replay_after`, `disconnect`, and `close_session` on the ch02 broker. [^sse-broker] ch06 can swap the broker without touching A2A logic. A2A needs three guarantees from ch02:
+A2A and the chat controller call only `publish`, `follow`, `subscribe`, `replay_after`, `areplay_after`, `replay_after_checked`, `areplay_after_checked`, `disconnect`, and `close_session` on the ch02 broker. Event-loop callers use the `areplay_*` reads, which run network-backed cache reads on a worker thread. [^sse-broker] ch06 can swap the broker without touching A2A logic. A2A needs three guarantees from ch02:
 
 - `SseFrame` takes the JSON payload as bytes and frames it without a `str` round trip.
 - A subscriber either receives every frame published after it subscribed or can detect the loss.
@@ -347,7 +349,7 @@ A Rust task store was rejected: the store holds Python `Task` structs and the br
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/3 files documented]
+[3/3 files documented]
 
 - `docs/usage/a2a-and-workflows.md` — webhook delivery is queued and best-effort; `PushNotificationDispatcher.drain` and `aclose`; `httpx2` types.
 - `docs/reference/agent.md` — `encode_json_sorted`, the dispatcher parameters, and the task store attributes.

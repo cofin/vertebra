@@ -159,4 +159,29 @@ Measurements (`t10_bench.py` scratch script; load average 14 before, 8 after):
 
 The 5× target for `SendMessage` is not met. A profile of the after path shows no protobuf work; the remaining time is the RPC telemetry span and its log-sink emit, three `secrets.token_hex` ids, two `AgentContext` constructions (`respond_direct` forks the caller context), and the responder call, all outside `routes.py`.
 
+Parse-error fix: a JSON-RPC body that is not JSON now returns the local envelope `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON payload"}}` (`_RPC_PARSE_ERROR`). This avoids the SDK's `build_error_response`, which raises for `JSONParseError`. `test_malformed_rpc_body_returns_a_parse_error_response` covers garbled, empty, and truncated bodies.
+
+Second performance pass:
+
+- `_authorize` returns `None` for an anonymous caller instead of building `AgentContext()`, and checks tenants against a shared default `CallerIdentity`. The service accepts `None`.
+- `_execution_context` builds the execution `AgentContext` directly and takes the caller's `cancellation_token`. `respond_direct` no longer builds a token through `fork()` only to replace it.
+- `A2ARequestHandler` precomputes the required-extension set, and accepted `A2A-Version` values (`1.0`, `1.0.0`, `1.0.1`) skip the regular expression.
+- `_invoke` returns the model operation's awaitable instead of awaiting it, which removes one coroutine frame.
+
+Measured again (load average 15–20): JSON-RPC `SendMessage` with a direct responder now takes 23.7–24.5 µs (3.9–4.0× against 94.6 µs). Bytes out per stream event: 1.63–1.66 µs. HTTP+JSON `GetTask` at 10,000 tasks: 19.5–20.8 µs.
+
+What remains:
+
+- The RPC span from `AgentTelemetryRecorder.span_rpc` costs 7.9 µs on its own: 2.1 µs for `TraceContext.generate` (two `secrets.token_hex` calls), plus `SpanData` recording, `AgentAuditEvent` encoding, and the `LogSink` emit. `agent/telemetry.py` is outside this chapter's files.
+- The responder's `AgentContext` costs 1.4 µs, mostly `CancellationToken`'s `anyio.Event`, which goes through `sniffio`.
+- `secrets.token_hex` for the generated `contextId`.
+- The rest is JSON decode and encode, about 1 µs each.
+
+Without the span cost the call would take about 16 µs (5.9×). Reaching 5× needs one of:
+
+- (a) In `agent/telemetry.py`, a span that draws its ids from a per-process counter or a native random source, and defers the audit-event encode and the `LogSink` write to a batch. This is a Python change in another chapter's file.
+- (b) Rust work in ch06 or ch12: a native span recorder in `vertebra-py` that takes `(name, parent, attributes)` and emits the span record and audit log off the request path.
+
+Either one brings the call below 19 µs.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4, 2.5, and 2.6.

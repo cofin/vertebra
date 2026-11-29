@@ -142,4 +142,13 @@ Replay reads in readers now use ch02's `areplay_after` and `areplay_after_checke
 
 The publish ratio is 3.0–3.2×, short of the 5× target. Remaining cost per publish: `task_store.next_event_id` 0.27 µs (store lock), `encode_json_bytes` 0.30 µs, broker `publish` 0.29 µs (ch02), memo insert 0.20 µs, memo read 0.07 µs. Reaching 5× needs a lock-free event id or a cheaper broker publish.
 
+Second performance pass:
+
+- `A2ATaskStore.next_event_id` keeps one `itertools.count` per task and takes the store lock only to create it; `next()` on a count is atomic on every supported build, including 3.14t and 3.15t.
+- The memo maps `id(frame)` to `(frame, event)`; it holds the frame, so the id cannot be reused while the entry lives, and the lookup hashes an int instead of the frame bytes. Memo writes take no lock: single `OrderedDict` operations are atomic, and a concurrent publisher can at most evict one extra entry. The topic lock is taken only the first time a task publishes (`_track_topic`).
+
+Publish plus one reader decode is now 1.33–1.35 µs (3.7× against 4.98 µs; load average 15–20). Per event: broker `publish` 0.29–0.38 µs and `encode_json_bytes` 0.30–0.42 µs, both required; event id 0.16 µs; frame construction 0.07 µs; memo read 0.07–0.11 µs; the rest is call overhead.
+
+Reaching 5× (about 1.0 µs) needs Rust work in ch06, which owns the broker swap behind section 2.7: a native hub whose `publish(task_id, kind, payload)` assigns the per-task event id, builds the frame, appends to the replay log, and wakes followers in one call. That removes the Python event-id call, the `SseFrame` construction, and most of the 0.3–0.4 µs Python broker publish, leaving the encode and the memo write.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3, 2.7, and 2.8.

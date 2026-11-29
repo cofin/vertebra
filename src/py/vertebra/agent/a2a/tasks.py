@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import secrets
 import time
@@ -78,7 +79,7 @@ class A2ATaskStore:
         self._settled: OrderedDict[MessageKey, None] = OrderedDict()
         self._by_owner: dict[str, dict[str, None]] = {}
         self._ordered: dict[str, list[tuple[datetime, str]]] = {}
-        self._event_counters: dict[str, int] = {}
+        self._event_counters: dict[str, itertools.count[int]] = {}
         self._cancel_listeners: dict[str, CancellationListener] = {}
         self._settlement_listeners: dict[str, list[SettlementListener]] = {}
         self._eviction_listeners: list[EvictionListener] = []
@@ -263,11 +264,16 @@ class A2ATaskStore:
         return task, True
 
     def next_event_id(self, task_id: str) -> str:
-        """Allocate the next replay ID of one task, counted from `evt-1`."""
-        with self._lock:
-            sequence = self._event_counters.get(task_id, 0) + 1
-            self._event_counters[task_id] = sequence
-            return f"evt-{sequence}"
+        """Allocate the next replay ID of one task, counted from `evt-1`.
+
+        Only the first call for a task takes the store lock. `itertools.count` advances atomically,
+        including on the free-threaded 3.14t and 3.15t builds.
+        """
+        counter = self._event_counters.get(task_id)
+        if counter is None:
+            with self._lock:
+                counter = self._event_counters.setdefault(task_id, itertools.count(1))
+        return f"evt-{next(counter)}"
 
     def watch_cancellation(self, task_id: str, owner_id: str, listener: CancellationListener) -> None:
         """Register one running executor to receive the committed cancellation."""

@@ -61,7 +61,13 @@ from vertebra.agent.a2a.tasks import (
     TaskReservation,
     task_not_found,
 )
-from vertebra.agent.core.context import AgentContext, bind_agent_context, reset_agent_context
+from vertebra.agent.core.context import (
+    AgentContext,
+    CallerIdentity,
+    CancellationToken,
+    bind_agent_context,
+    reset_agent_context,
+)
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import (
     INTERNAL_ERROR,
@@ -935,7 +941,7 @@ class A2AService:
             isinstance(self.stream_broker, CacheSseStreamBroker) or not self.task_store.settlement_notifications
         )
         self._events_lock = Lock()
-        self._recent_events: OrderedDict[SseFrame, A2ATaskUpdate] = OrderedDict()
+        self._recent_events: OrderedDict[int, tuple[SseFrame, A2ATaskUpdate]] = OrderedDict()
         self._stream_topics: dict[str, None] = {}
         self.task_store.add_eviction_listener(self._close_stream)
         self._register_routes()
@@ -1078,10 +1084,11 @@ class A2AService:
             return None
         self._validate_incoming_message(message)
         _validate_history_length(resolved.history_length)
-        responder_context = _execution_context(context, tenant, resolved)
         if context is not None:
-            responder_context.cancellation_token = context.cancellation_token
-            responder_context.cancellation_token.raise_if_cancelled()
+            context.cancellation_token.raise_if_cancelled()
+        responder_context = _execution_context(
+            context, tenant, resolved, cancellation_token=context.cancellation_token if context is not None else None
+        )
         token = bind_agent_context(responder_context)
         try:
             reply = await responder(message, responder_context)
@@ -1968,32 +1975,33 @@ class A2AService:
         task_id: str,
         event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent,
     ) -> SseFrame:
-        event_id = self.task_store.next_event_id(task_id)
-        frame = SseFrame(id=event_id, event=event.kind, data=encode_json_bytes(event))
-        overflow = self._remember_event(task_id, frame, event)
+        """Encode one event once, remember it for in-process readers, and publish its frame.
+
+        The memo maps `id(frame)` to `(frame, event)` and holds the frame, so the id is not reused
+        while the entry lives. Single dict operations are atomic on every supported build; the cap
+        and topic bookkeeping tolerate a concurrent publisher evicting one extra entry.
+        """
+        frame = SseFrame(id=self.task_store.next_event_id(task_id), event=event.kind, data=encode_json_bytes(event))
+        events = self._recent_events
+        events[id(frame)] = (frame, event)
+        if len(events) > _EVENT_MEMO_SIZE:
+            with contextlib.suppress(KeyError):
+                events.popitem(last=False)
+        overflow = None if task_id in self._stream_topics else self._track_topic(task_id)
         self.stream_broker.publish(task_id, frame)
         if overflow is not None:
             self.stream_broker.close_session(overflow)
         return frame
 
-    def _remember_event(self, task_id: str, frame: SseFrame, event: A2ATaskUpdate) -> str | None:
-        """Keep the event for in-process readers of its frame and track the task's replay topic.
-
-        The memo is keyed by frame value, so a frame with the same id and bytes always maps to an equal
-        event, even after a task id is reused.
+    def _track_topic(self, task_id: str) -> str | None:
+        """Track a task's replay topic.
 
         Returns:
             The oldest tracked topic when tracking exceeds the store capacity, which happens only on a
             store that announces no evictions; the caller releases its replay buffer.
         """
         with self._events_lock:
-            events = self._recent_events
-            events[frame] = event
-            if len(events) > _EVENT_MEMO_SIZE:
-                events.popitem(last=False)
             topics = self._stream_topics
-            if task_id in topics:
-                return None
             topics[task_id] = None
             if len(topics) <= self.task_store.max_tasks:
                 return None
@@ -2003,9 +2011,9 @@ class A2AService:
 
     def _decode_update(self, frame: SseFrame) -> A2ATaskUpdate:
         """Return the event a frame carries, from the in-process memo when this service published it."""
-        update = self._recent_events.get(frame)
-        if update is not None:
-            return update
+        entry = self._recent_events.get(id(frame))
+        if entry is not None and entry[0] is frame:
+            return entry[1]
         return cast(A2ATaskUpdate, decode_json(frame.data, type=A2ATaskUpdate))
 
     def _close_stream(self, task_id: str) -> None:
@@ -2042,15 +2050,28 @@ def _scoped_owner(context: AgentContext | None, tenant: str) -> str:
     return "a2a_" + base64.urlsafe_b64encode(encode_json_bytes(owner)).decode("ascii")
 
 
-def _execution_context(context: AgentContext | None, tenant: str, options: A2ASendOptions) -> AgentContext:
-    execution = context.fork() if context is not None else AgentContext()
-    if tenant:
-        execution.identity = msgspec.structs.replace(execution.identity, tenant_id=tenant)
-    execution.metadata["a2a"] = {
-        "accepted_output_modes": options.accepted_output_modes,
-        "request_metadata": options.metadata,
-    }
-    return execution
+def _execution_context(
+    context: AgentContext | None,
+    tenant: str,
+    options: A2ASendOptions,
+    *,
+    cancellation_token: CancellationToken | None = None,
+) -> AgentContext:
+    """Fork the caller context for one execution, sharing `cancellation_token` when one is given."""
+    a2a = {"accepted_output_modes": options.accepted_output_modes, "request_metadata": options.metadata}
+    if context is None:
+        identity = CallerIdentity(tenant_id=tenant) if tenant else None
+        return AgentContext(identity, cancellation_token=cancellation_token, metadata={"a2a": a2a})
+    identity = msgspec.structs.replace(context.identity, tenant_id=tenant) if tenant else context.identity
+    return type(context)(
+        identity,
+        session_id=context.session_id,
+        turn_id=context.turn_id,
+        cancellation_token=cancellation_token,
+        progress_reporter=context.progress_reporter,
+        trace_context=context.trace_context,
+        metadata={**context.metadata, "a2a": a2a},
+    )
 
 
 def _public_push_config(config: PushNotificationConfig) -> PushNotificationConfig:

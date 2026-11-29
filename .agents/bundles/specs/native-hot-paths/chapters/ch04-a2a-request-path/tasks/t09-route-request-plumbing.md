@@ -147,4 +147,13 @@ Measurements (`t09_bench.py` scratch script, stub `_handle_rest`, 50,000 calls, 
 
 The 3× target is not met. Of the 1.67 µs, the public `handle_request` lowercasing of six headers costs 0.43 µs, `_resolve_rest` about 0.4 µs, and the three coroutine frames (`handle_request`, `_dispatch`, stub) about 0.55 µs.
 
+Second performance pass:
+
+- `_dispatch` is now the synchronous `_route`, which answers discovery inline and returns the binding's coroutine; callers await it only when it is not a ready response. That removes one coroutine frame per request.
+- Header lowercasing runs only when a key is not already lowercase (`_lowercase_keys` in `handle_request`; the same check in the native endpoint). Real ingress headers are lowercase; `Request.from_parts` keeps the caller's case.
+
+Measured again (load average 15–20): `handle_request` to `_handle_rest` stays at 1.66–1.67 µs for the worksheet's mixed-case headers (1.8×). Breakdown: lowercasing six mixed-case keys 0.48 µs (0.20 µs when already lowercase), `_resolve_rest` 0.54 µs, path normalization 0.12 µs, `_route` 0.21 µs, two coroutine frames about 0.3 µs.
+
+The 3× target (about 1.0 µs) is out of reach in Python while the public entry must lowercase mixed-case keys and resolve the path again. The Rust work that reaches it on the native path belongs to the chapter that owns `src/rs/vertebra-py/src/request.rs` (ch12 for A2A gRPC, or ch06): expose the router's matched path parameters (`tenant`, `task_segment`, `task_id`, `config_id`) and a guaranteed-lowercase header view on `Request`, and let `mount` register one endpoint closure per operation template. The endpoint then skips `_resolve_rest` and lowercasing, leaving about 0.5 µs of Python.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.11.

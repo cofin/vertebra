@@ -28,7 +28,7 @@ from vertebra.agent.a2a.service import (
     UNSUPPORTED_OPERATION,
     A2AService,
 )
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 AGENT_CONTEXT = "vertebra.agent_context"
 AGENT_CONTEXT_LOADER = "vertebra.agent_context_loader"
 TRANSPORT = "vertebra.a2a_transport"
+_ANONYMOUS = CallerIdentity()
+_ACCEPTED_VERSIONS = frozenset(("1.0", "1.0.0", "1.0.1"))
 _VERSION = re.compile(r"1\.0(?:\.[0-9]+)?")
 _STATES: dict[models.TaskState, proto.TaskState] = {
     "submitted": proto.TASK_STATE_SUBMITTED,
@@ -470,6 +472,7 @@ class A2ARequestHandler(RequestHandler):
         self.options = options or A2ABindingsConfig()
         self._resolve_interfaces = resolve_interfaces
         self._capabilities = _effective_capabilities(service, self.options)
+        self._required_extensions = frozenset(ext.uri for ext in self._capabilities.extensions if ext.required)
         template = self.options.card_template
         local_card = service.config.agent_card
         input_modes: Sequence[str] = tuple(template.default_input_modes) if template is not None else ()
@@ -486,24 +489,27 @@ class A2ARequestHandler(RequestHandler):
     def _observe_rpc(self, operation: str, call: A2ACall) -> AbstractContextManager["TraceContext"]:
         return self.service.telemetry.span_rpc("a2a", operation, headers=call.headers)
 
-    async def _authorize(self, call: A2ACall, field_tenant: str) -> tuple[AgentContext, str]:
+    async def _authorize(self, call: A2ACall, field_tenant: str) -> tuple[AgentContext | None, str]:
+        """Check version, extensions, and tenant; return the caller context, or None for an anonymous call."""
         headers = call.headers
         version = headers.get("a2a-version") or headers.get("A2A-Version") or "0.3"
-        if not isinstance(version, str) or _VERSION.fullmatch(version.strip()) is None:
+        if version not in _ACCEPTED_VERSIONS and (
+            not isinstance(version, str) or _VERSION.fullmatch(version.strip()) is None
+        ):
             raise errors.VersionNotSupportedError("This interface supports A2A version 1.0")
-        missing = {ext.uri for ext in self._capabilities.extensions if ext.required} - call.requested_extensions
+        missing = self._required_extensions - call.requested_extensions if self._required_extensions else None
         if missing:
             raise errors.ExtensionSupportRequiredError(data={"requiredExtensions": sorted(missing)})
-        identity = call.context
-        if identity is None and call.load_context is not None:
-            identity = await call.load_context()
-        caller = identity if isinstance(identity, AgentContext) else AgentContext()
+        caller = call.context
+        if caller is None and call.load_context is not None:
+            caller = await call.load_context()
         if call.tenant and field_tenant and call.tenant != field_tenant:
             raise errors.InvalidParamsError("Conflicting tenant selectors")
         tenant = call.tenant or field_tenant
-        if tenant and (not caller.identity.is_authenticated or tenant != caller.identity.tenant_id):
+        identity = caller.identity if caller is not None else _ANONYMOUS
+        if tenant and (not identity.is_authenticated or tenant != identity.tenant_id):
             authorizer = self.options.authorize_tenant
-            if authorizer is None or not caller.identity.is_authenticated:
+            if authorizer is None or caller is None or not identity.is_authenticated:
                 raise errors.InvalidParamsError("Tenant is unavailable to this caller")
             allowed = authorizer(caller, tenant)
             if not (allowed if isinstance(allowed, bool) else await allowed):

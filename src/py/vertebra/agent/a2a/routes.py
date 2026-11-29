@@ -4,7 +4,16 @@ import hashlib
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, KeysView, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    KeysView,
+    Mapping,
+)
 from functools import cache
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
@@ -42,6 +51,7 @@ _VERSION_HEADER = {"A2A-Version": "1.0"}
 _CARD_VARY = "Host, X-Forwarded-Host, X-Forwarded-Proto, Forwarded"
 _SSE_HEADERS = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **_VERSION_HEADER}
 _NOT_FOUND = (404, {"Content-Type": "text/plain"}, b"Not Found")
+_RPC_PARSE_ERROR = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON payload"}}'
 
 
 class _ResponseStream(AsyncIterable[bytes], Protocol):
@@ -210,6 +220,14 @@ class _ResolvedIdentitySource:
 
 def _route_path(path: str) -> str:
     return "/" + path.strip("/")
+
+
+def _lowercase_keys(headers: Mapping[str, str]) -> Mapping[str, str]:
+    """Return headers with lowercase keys, reusing a mapping whose keys already are."""
+    for key in headers:
+        if not key.islower():
+            return {name.lower(): value for name, value in headers.items()}
+    return headers
 
 
 def _unquoted(value: str) -> str:
@@ -396,7 +414,9 @@ class A2AHttpHandler:
             )
             if not inline:
                 await enter_request_task()
-            headers = {name.lower(): value for name, value in request.headers.as_dict().items()}
+            headers = request.headers.as_dict()
+            if not all(name.islower() for name in headers):
+                headers = {name.lower(): value for name, value in headers.items()}
             scope: Mapping[str, Any] | None = None
             if not discovery and current is None:
                 scope = cast("Mapping[str, Any]", request.asgi_scope())
@@ -419,9 +439,10 @@ class A2AHttpHandler:
             else:
                 assert scope is not None
                 context = await self.request_context(scope, headers, identity_source)
-            return await self._dispatch(
+            response = self._route(
                 method, path, headers, request.body or b"", context, request.query or raw_query, rest
             )
+            return response if isinstance(response, tuple) else await response
 
         for method, path in self.route_bindings():
             app._route(method, path)(endpoint)
@@ -545,15 +566,16 @@ class A2AHttpHandler:
         """Process native discovery, JSON-RPC, and HTTP+JSON requests with headers in any case."""
         raw_path, separator, raw_query = path.partition("?")
         path = _route_path(raw_path)
-        return await self._dispatch(
+        response = self._route(
             method,
             path,
-            {key.lower(): value for key, value in headers.items()},
+            _lowercase_keys(headers),
             body,
             context,
             query or (raw_query if separator else ""),
             self._resolve_rest(method, path),
         )
+        return response if isinstance(response, tuple) else await response
 
     async def dispatch(
         self,
@@ -573,7 +595,8 @@ class A2AHttpHandler:
         path = _route_path(raw_path)
         if separator and not query:
             query = raw_query
-        return await self._dispatch(method, path, lower_headers, body, context, query, self._resolve_rest(method, path))
+        response = self._route(method, path, lower_headers, body, context, query, self._resolve_rest(method, path))
+        return response if isinstance(response, tuple) else await response
 
     def _resolve_rest(self, method: str, path: str) -> _RestRoute | None:
         """Return the HTTP+JSON operation name, path fields, and tenant for a normalized path."""
@@ -614,7 +637,7 @@ class A2AHttpHandler:
             return None
         return name, {"taskId": _unquoted(task_segment), "id": _unquoted(config_id)}, tenant
 
-    async def _dispatch(
+    def _route(
         self,
         method: str,
         path: str,
@@ -623,7 +646,8 @@ class A2AHttpHandler:
         context: AgentContext | None,
         query: str,
         rest: _RestRoute | None,
-    ) -> HttpResponse:
+    ) -> HttpResponse | Coroutine[Any, Any, HttpResponse]:
+        """Answer discovery inline, or return the coroutine of the binding that serves the request."""
         if method == "OPTIONS":
             origin = lower.get("origin")
             if self.request_handler is not None and origin:
@@ -658,14 +682,14 @@ class A2AHttpHandler:
                 return 304, metadata, b""
             return 200, {"Content-Type": "application/json", **metadata}, entry.body
         if method == "POST" and path == self._v03_path:
-            return await self._handle_v03(lower, body, context)
+            return self._handle_v03(lower, body, context)
         if self.request_handler is None:
             return _NOT_FOUND
         if method == "POST" and path == self._rpc_path:
-            return await self._handle_rpc(lower, body, context)
+            return self._handle_rpc(lower, body, context)
         if rest is not None:
             name, fields, tenant = rest
-            return await self._handle_rest(name, lower, body, query, dict(fields), tenant, context)
+            return self._handle_rest(name, lower, body, query, fields, tenant, context)
         return _NOT_FOUND
 
     async def _handle_v03(
@@ -786,8 +810,8 @@ class A2AHttpHandler:
             setattr(request, descriptor.name, value)
         return self._normalize_params(operation, request)
 
-    async def _invoke(self, name: str, params: Any, call: "A2ACall") -> Any:
-        """Run one model operation of `A2ARequestHandler` with decoded params."""
+    def _invoke(self, name: str, params: Any, call: "A2ACall") -> Awaitable[Any]:
+        """Start one model operation of `A2ARequestHandler` with decoded params; the caller awaits it."""
         handler = self.request_handler
         assert handler is not None
         match name:
@@ -795,14 +819,12 @@ class A2AHttpHandler:
                 message = wire.message_from_wire(params.message)
                 options = wire.send_options_from_wire(params)
                 if name == "SendMessage":
-                    return await handler.send(call, message, options, field_tenant=params.tenant)
-                return await handler.open_send_stream(call, message, options, field_tenant=params.tenant)
+                    return handler.send(call, message, options, field_tenant=params.tenant)
+                return handler.open_send_stream(call, message, options, field_tenant=params.tenant)
             case "GetTask":
-                return await handler.task(
-                    call, params.id, history_length=params.history_length, field_tenant=params.tenant
-                )
+                return handler.task(call, params.id, history_length=params.history_length, field_tenant=params.tenant)
             case "ListTasks":
-                return await handler.tasks(
+                return handler.tasks(
                     call,
                     context_id=params.context_id or None,
                     status=wire.state_from_wire(params.status),
@@ -814,11 +836,11 @@ class A2AHttpHandler:
                     field_tenant=params.tenant,
                 )
             case "CancelTask":
-                return await handler.cancel(call, params.id, field_tenant=params.tenant)
+                return handler.cancel(call, params.id, field_tenant=params.tenant)
             case "SubscribeToTask":
-                return await handler.open_task_stream(call, params.id, field_tenant=params.tenant)
+                return handler.open_task_stream(call, params.id, field_tenant=params.tenant)
             case "CreateTaskPushNotificationConfig":
-                return await handler.create_push_config(
+                return handler.create_push_config(
                     call,
                     params.task_id,
                     wire.push_config_from_wire(params),
@@ -826,9 +848,9 @@ class A2AHttpHandler:
                     field_tenant=params.tenant,
                 )
             case "GetTaskPushNotificationConfig":
-                return await handler.push_config(call, params.task_id, params.id, field_tenant=params.tenant)
+                return handler.push_config(call, params.task_id, params.id, field_tenant=params.tenant)
             case "ListTaskPushNotificationConfigs":
-                return await handler.push_configs(
+                return handler.push_configs(
                     call,
                     params.task_id,
                     page_size=params.page_size or 50,
@@ -836,10 +858,9 @@ class A2AHttpHandler:
                     field_tenant=params.tenant,
                 )
             case "DeleteTaskPushNotificationConfig":
-                await handler.delete_push_config(call, params.task_id, params.id, field_tenant=params.tenant)
-                return None
+                return handler.delete_push_config(call, params.task_id, params.id, field_tenant=params.tenant)
             case _:
-                return await handler.extended_card(call)
+                return handler.extended_card(call)
 
     def _encode_result(self, name: str, result: Any, tenant: str) -> bytes:
         """Encode an operation result as ProtoJSON, through protobuf when a value is outside the direct form."""
@@ -1017,6 +1038,8 @@ class A2AHttpHandler:
             error = errors.InternalError()
         if notification:
             return 204, dict(_VERSION_HEADER), b""
+        if isinstance(error, errors.JSONParseError):
+            return 200, response_headers, _RPC_PARSE_ERROR
         return 200, response_headers, encode_json_bytes(sdk.responses.build_error_response(request_id, error))
 
     async def _handle_rest(
@@ -1025,7 +1048,7 @@ class A2AHttpHandler:
         headers: Mapping[str, str],
         body: bytes,
         query: str,
-        fields: dict[str, str],
+        fields: Mapping[str, str],
         tenant: str,
         context: AgentContext | None,
     ) -> HttpResponse:

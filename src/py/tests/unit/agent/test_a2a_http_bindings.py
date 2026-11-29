@@ -1013,3 +1013,22 @@ def test_litestar_mount_dispatches_with_normalized_headers(monkeypatch: pytest.M
         response = client.post("/rest/message:send", content=encode_json_bytes(message), headers={"A2A-Version": "1.0"})
         assert response.status_code == 200
         assert response.json()["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [b"{not json", b"", b"[1,"], ids=["garbled", "empty", "truncated"])
+async def test_malformed_rpc_body_returns_a_parse_error_response(body: bytes) -> None:
+    """Answer a JSON-RPC body that is not JSON with a -32700 error and a null id."""
+    service = A2AService()
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
+        status, response_headers, payload = await handler.handle_request("POST", "/a2a", headers, body)
+        assert status == 200 and response_headers["Content-Type"] == "application/json"
+        assert isinstance(payload, bytes)
+        assert decode_json(payload) == {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32700, "message": "Invalid JSON payload"},
+        }
+    finally:
+        await service.aclose()
