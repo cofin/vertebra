@@ -11,9 +11,23 @@ interface ClientConfig {
   retry?: RetryConfig;
   /** WebSocket URL for HMR updates. */
   wsURL?: string;
+  /** Read the current bearer token before each HTTP request. */
+  getAccessToken?: () => string | null | Promise<string | null>;
+  /** Refresh credentials after a 401. Return true when refresh succeeds. */
+  onUnauthorized?: () => Promise<boolean>;
+  /** Fetch credentials mode. Defaults to same-origin. */
+  credentials?: RequestCredentials;
 }
 
 export type { ClientConfig };
+
+export interface ClientCallOptions {
+  headers?: Record<string, string>;
+  timeout?: number;
+  signal?: AbortSignal;
+  /** Allow credential-refresh replay for this request. Defaults to safe HTTP methods. */
+  retryUnauthorized?: boolean;
+}
 
 export interface RetryConfig {
   /** Maximum number of retry attempts. Default: 3. */

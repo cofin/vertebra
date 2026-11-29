@@ -30,7 +30,7 @@ export {
 export { HttpClient } from "./client/client";
 export * from "./client/errors";
 export { computeBackoffDelay } from "./client/retry";
-export type { ClientConfig, RetryConfig, RouteResponse } from "./client/types";
+export type { ClientCallOptions, ClientConfig, RetryConfig, RouteResponse } from "./client/types";
 export { HotReloadClient, initHotReload, type ServerMessage } from "./hmr/index";
 export {
   fnv1aFieldId,

@@ -1,10 +1,15 @@
 import { WebSocketClient } from "../websocket";
 import { NetworkError, TimeoutError, throwParsedError } from "./errors";
 import { computeBackoffDelay } from "./retry";
-import type { ClientConfig, RouteResponse } from "./types";
+import type { ClientCallOptions, ClientConfig, RouteResponse } from "./types";
+
+type AuthOptions = Pick<ClientConfig, "getAccessToken" | "onUnauthorized">;
+type ResolvedConfig = Required<Omit<ClientConfig, keyof AuthOptions>> & AuthOptions;
 
 class HttpClient {
-  private config: Required<ClientConfig>;
+  private readonly config: ResolvedConfig;
+  private authGeneration = 0;
+  private authRefresh: { generation: number; result: Promise<boolean> } | null = null;
   private ws: WebSocketClient | null = null;
 
   constructor(config: ClientConfig) {
@@ -13,6 +18,9 @@ class HttpClient {
       headers: config.headers || {},
       timeout: config.timeout || 30000,
       wsURL: config.wsURL || `${config.baseURL.replace(/^http/, "ws")}/__vertebra/ws`,
+      getAccessToken: config.getAccessToken,
+      onUnauthorized: config.onUnauthorized,
+      credentials: config.credentials ?? "same-origin",
       retry: {
         maxAttempts: config.retry?.maxAttempts ?? 3,
         initialDelay: config.retry?.initialDelay ?? 1000,
@@ -28,7 +36,7 @@ class HttpClient {
     method: string,
     path: string,
     input?: TInput,
-    options: { headers?: Record<string, string>; timeout?: number } = {},
+    options: ClientCallOptions = {},
   ): Promise<TOutput> {
     const response = await this.callWithResponse<TInput, TOutput>(method, path, input, options);
     return response.data;
@@ -41,7 +49,7 @@ class HttpClient {
     method: string,
     path: string,
     input?: TInput,
-    options: { headers?: Record<string, string>; timeout?: number } = {},
+    options: ClientCallOptions = {},
   ): Promise<RouteResponse<TOutput>> {
     const { url, bodyInput } = this.buildUrl(path, method, input);
     const reqHeaders = new Headers({
@@ -50,6 +58,13 @@ class HttpClient {
       "Content-Type": "application/json",
       Accept: "application/json",
     });
+    const managedAuth =
+      !reqHeaders.has("authorization") && Boolean(this.config.getAccessToken || this.config.onUnauthorized);
+    if (managedAuth) {
+      this.verifyAuthTarget(url);
+    }
+    const canReplayUnauthorized =
+      options.retryUnauthorized ?? ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase());
 
     const body = bodyInput !== undefined ? JSON.stringify(bodyInput) : undefined;
     const maxAttempts = this.config.retry.maxAttempts ?? 3;
@@ -57,24 +72,55 @@ class HttpClient {
     const retryableStatuses = this.config.retry.retryableStatuses ?? [408, 429, 500, 502, 503, 504];
 
     let lastError: Error | undefined;
+    let authRetried = false;
 
     for (let attempt = 0; attempt <= maxAttempts; attempt++) {
+      options.signal?.throwIfAborted();
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), options.timeout || this.config.timeout);
+      const abortFromCaller = () => controller.abort(options.signal?.reason);
+      options.signal?.addEventListener("abort", abortFromCaller, { once: true });
 
       try {
-        const response = await fetch(url, {
-          method,
-          headers: reqHeaders,
-          body,
-          signal: controller.signal,
-        });
+        const fetchAttempt = (headers: Headers) =>
+          fetchResponse(url, {
+            method,
+            headers,
+            body,
+            signal: controller.signal,
+            credentials: this.config.credentials,
+            redirect: managedAuth ? "manual" : undefined,
+          });
+        const generation = this.authGeneration;
+        const headers = managedAuth ? await this.authHeaders(reqHeaders, controller.signal) : reqHeaders;
+        let response = await fetchAttempt(headers);
+        if (
+          response.status === 401 &&
+          managedAuth &&
+          this.config.onUnauthorized &&
+          canReplayUnauthorized &&
+          !authRetried
+        ) {
+          authRetried = true;
+          if (await waitForSignal(this.refreshAuth(generation), controller.signal)) {
+            const refreshed = await this.authHeaders(reqHeaders, controller.signal);
+            if (!this.config.getAccessToken || refreshed.has("authorization")) {
+              void response.body?.cancel().catch(() => {});
+              controller.signal.throwIfAborted();
+              response = await fetchAttempt(refreshed);
+            }
+          }
+        }
 
         if (!response.ok) {
           // Check if retryable and not final attempt
-          if (attempt < maxAttempts && retryableStatuses.includes(response.status)) {
+          if (
+            attempt < maxAttempts &&
+            retryableStatuses.includes(response.status) &&
+            !(managedAuth && response.status === 401)
+          ) {
             const delay = parseRetryDelay(response, initialDelay, attempt);
-            await sleep(delay);
+            await sleep(delay, options.signal);
             continue;
           }
           await throwParsedError(response);
@@ -106,10 +152,14 @@ class HttpClient {
           requestId,
         };
       } catch (error: unknown) {
-        if ((error instanceof DOMException || error instanceof Error) && error.name === "AbortError") {
+        options.signal?.throwIfAborted();
+        if (
+          controller.signal.aborted ||
+          ((error instanceof DOMException || error instanceof Error) && error.name === "AbortError")
+        ) {
           lastError = new TimeoutError();
-        } else if (error instanceof TypeError) {
-          lastError = new NetworkError(error.message);
+        } else if (error instanceof NetworkError) {
+          lastError = error;
         } else {
           throw error;
         }
@@ -117,12 +167,13 @@ class HttpClient {
         // Network/timeout errors are retryable
         if (attempt < maxAttempts) {
           const delay = computeBackoffDelay(attempt, initialDelay);
-          await sleep(delay);
+          await sleep(delay, options.signal);
           continue;
         }
         throw lastError;
       } finally {
         clearTimeout(timeoutId);
+        options.signal?.removeEventListener("abort", abortFromCaller);
       }
     }
 
@@ -138,6 +189,39 @@ class HttpClient {
       this.ws = new WebSocketClient(this.config.wsURL);
     }
     return this.ws.subscribe<T>(channel, (data) => callback(data));
+  }
+
+  private verifyAuthTarget(url: string): void {
+    const page = globalThis.location?.href;
+    const base = new URL(this.config.baseURL, page);
+    const target = new URL(url, page);
+    if (!["https:", "http:"].includes(base.protocol) || target.origin !== base.origin) {
+      throw new TypeError("Managed credentials require a request on the configured HTTP origin");
+    }
+  }
+
+  private async authHeaders(headers: Headers, signal: AbortSignal): Promise<Headers> {
+    signal.throwIfAborted();
+    const token = await waitForSignal(this.config.getAccessToken?.(), signal);
+    if (!token) {
+      return headers;
+    }
+    const authenticated = new Headers(headers);
+    authenticated.set("authorization", `Bearer ${token}`);
+    return authenticated;
+  }
+
+  private refreshAuth(generation: number): Promise<boolean> {
+    if (this.authRefresh && generation <= this.authRefresh.generation) {
+      return this.authRefresh.result;
+    }
+    const result = Promise.resolve()
+      .then(() => this.config.onUnauthorized?.() ?? false)
+      .finally(() => {
+        this.authGeneration += 1;
+      });
+    this.authRefresh = { generation: this.authGeneration, result };
+    return result;
   }
 
   /**
@@ -187,8 +271,53 @@ class HttpClient {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function fetchResponse(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (error instanceof TypeError && !init.signal?.aborted) {
+      throw new NetworkError(error.message);
+    }
+    throw error;
+  }
+}
+
+async function waitForSignal<T>(value: T | PromiseLike<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return value;
+  }
+  let abort = () => {};
+  const canceled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) {
+      abort();
+    } else {
+      signal.addEventListener("abort", abort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([value, canceled]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const canceled = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", canceled);
+      resolve();
+    }, ms);
+    if (signal?.aborted) {
+      canceled();
+    } else {
+      signal?.addEventListener("abort", canceled, { once: true });
+    }
+  });
 }
 
 /** Parse retry delay from response headers or compute exponential backoff. */
