@@ -13,12 +13,12 @@ import threading
 import time
 import warnings
 import weakref
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
+from tests.unit.extensions.shm_test_support import shm_exists, unique_shm_name
 from vertebra._vertebra import LeaseBroker, StatementCache
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions import alchemy as alchemy_pkg
@@ -91,7 +91,7 @@ def _worker_hold_and_release_named(
 
 def test_native_lease_broker_named_cross_process_cap() -> None:
     """Verify cross-process lease contention adheres to pool_size and max_overflow."""
-    name = f"/vtb-test-py-contention-{os.getpid()}-{int(time.time())}"
+    name = unique_shm_name("ctn")
     broker = LeaseBroker.create_named(name, pool_size=3, max_overflow=1)
     ctx = mp.get_context("spawn")
     start_barrier = ctx.Barrier(4)
@@ -110,7 +110,7 @@ def test_native_lease_broker_named_cross_process_cap() -> None:
 
 def test_native_lease_broker_sigkill_worker_reclamation() -> None:
     """Verify child worker crash reclamation recovers slots and resets active lease gauge."""
-    name = f"/vtb-test-py-kill-{os.getpid()}-{int(time.time())}"
+    name = unique_shm_name("kill")
     broker = LeaseBroker.create_named(name, pool_size=4, max_overflow=2)
     ctx = mp.get_context("spawn")
 
@@ -147,8 +147,8 @@ def test_native_lease_broker_from_env_fd_inheritance() -> None:
 
 def test_open_or_create_named_broker_and_statement_cache() -> None:
     """Verify open_or_create_named reports created status, owner_pid, and clean unlink."""
-    broker_name = f"/vtb-py-ooc-brk-{os.getpid()}-{int(time.time() * 1000)}"
-    cache_name = f"/vtb-py-ooc-sc-{os.getpid()}-{int(time.time() * 1000)}"
+    broker_name = unique_shm_name("ooc-b")
+    cache_name = unique_shm_name("ooc-s")
 
     broker1, created1 = LeaseBroker.open_or_create_named(broker_name, pool_size=3, max_overflow=1, stmt_capacity=16)
     assert created1 is True
@@ -158,7 +158,7 @@ def test_open_or_create_named_broker_and_statement_cache() -> None:
     assert created2 is False
     assert broker2.owner_pid == os.getpid()
     assert broker1.unlink() is True
-    assert not Path(f"/dev/shm/{broker_name.lstrip('/')}").exists()
+    assert not shm_exists(broker_name)
 
     sc1, sc_created1 = StatementCache.open_or_create_named(cache_name, capacity=16)
     assert sc_created1 is True
@@ -177,13 +177,12 @@ def test_worker_role_attach_failures_raise_without_fallback(case: str) -> None:
             SyncSHMBrokerTransport(BrokerConfig(role="worker"))
         return
 
-    name = f"/vtb-worker-err-{case}-{os.getpid()}-{int(time.time() * 1000)}"
-    shm_path = Path(f"/dev/shm/{name.lstrip('/')}")
+    name = unique_shm_name("werr")
 
     if case == "enoent":
         with pytest.raises(BrokerAttachError):
             SyncSHMBrokerTransport(BrokerConfig(shm_name=name, role="worker"))
-        assert not shm_path.exists()
+        assert not shm_exists(name)
         return
 
     owner = SyncSHMBrokerTransport(
@@ -202,7 +201,7 @@ def test_worker_role_attach_failures_raise_without_fallback(case: str) -> None:
 
 def test_owner_and_worker_roles_share_pool_capacity() -> None:
     """Verify owner and worker role transports share a single underlying LeaseBroker capacity."""
-    name = f"/vtb-role-share-{os.getpid()}-{int(time.time() * 1000)}"
+    name = unique_shm_name("role")
     owner = SyncSHMBrokerTransport(
         BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50, shm_name=name, role="owner")
     )
@@ -757,7 +756,7 @@ async def test_async_broker_release_sync_wakes_local_waiter() -> None:
 @pytest.mark.anyio
 async def test_async_broker_cross_process_wake_via_named_shm() -> None:
     """Verify a remote OS process releasing a named SHM slot wakes AsyncSHMBrokerTransport promptly."""
-    name = f"/vtb-test-async-wake-{os.getpid()}-{time.monotonic_ns()}"
+    name = unique_shm_name("wake")
     transport = AsyncSHMBrokerTransport(
         BrokerConfig(pool_size=1, max_overflow=0, shm_name=name, role="owner", acquire_timeout_ms=2000)
     )

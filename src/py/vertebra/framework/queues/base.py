@@ -803,9 +803,15 @@ class QueueService:
         month: int = 1,
         day_of_week: int = 0,
     ) -> list[Any]:
-        """Enqueue and execute all registered cron tasks matching the specified timestamp components."""
-        scheduler_cls = import_string("vertebra.framework.queues.scheduler.CronScheduler")
-        sched = self._scheduler or scheduler_cls(self)
+        """Enqueue and execute all registered cron tasks matching the specified timestamp components.
+
+        The first call binds a `CronScheduler` to the service when none is configured, so repeated calls
+        keep one node identity and re-acquire the leader lease they already hold.
+        """
+        if self._scheduler is None:
+            scheduler_cls = import_string("vertebra.framework.queues.scheduler.CronScheduler")
+            self._scheduler = scheduler_cls(self)
+        sched = self._scheduler
         target_dt = datetime(2026, month, day_of_month, hour, minute, 0, tzinfo=UTC)
         count = await sched.tick(now=target_dt)
         if count == 0:

@@ -25,6 +25,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
+from tests.unit.extensions.shm_test_support import read_shm_bytes, shm_exists
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import (
     AsyncSHMBrokerTransport,
@@ -268,11 +269,6 @@ async def test_proxy_async_driver_small_inline_results() -> None:
     assert metrics.total_released >= 1
 
 
-def _shm_exists(shm_name: str) -> bool:
-    """Return True when a POSIX shared-memory segment file is still present under /dev/shm."""
-    return (Path("/dev/shm") / shm_name.lstrip("/")).exists()
-
-
 @pytest.mark.anyio
 async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cleanup() -> None:
     """Verify >= 256 row results and select_to_arrow spill to VTBARROW ArrowCursor and always unlink."""
@@ -293,7 +289,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
         spilled_shm_name = sync_driver.last_response.arrow_shm_name
         assert spilled_shm_name.lstrip("/").startswith("vtb-arrow-")
         assert sync_driver.last_response.arrow_byte_len > 0
-        assert not _shm_exists(spilled_shm_name)
+        assert not shm_exists(spilled_shm_name)
         assert len(provider.active_arrow_buffers) == 0
 
         arrow_result = sync_driver.select_to_arrow("SELECT id, name FROM items WHERE id <= 5 ORDER BY id")
@@ -309,7 +305,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
         assert sync_driver.last_response is not None
         assert sync_driver.last_response.is_arrow_shm is True
         arrow_shm_name = sync_driver.last_response.arrow_shm_name
-        assert not _shm_exists(arrow_shm_name)
+        assert not shm_exists(arrow_shm_name)
         assert len(provider.active_arrow_buffers) == 0
 
         with pytest.raises(msgspec.ValidationError):
@@ -320,7 +316,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
         assert sync_driver.last_response is not None
         failed_shm_name = sync_driver.last_response.arrow_shm_name
         assert failed_shm_name.lstrip("/").startswith("vtb-arrow-")
-        assert not _shm_exists(failed_shm_name)
+        assert not shm_exists(failed_shm_name)
         assert len(provider.active_arrow_buffers) == 0
 
     direct_resp = provider.handle_request(
@@ -333,8 +329,8 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
         )
     )
     assert direct_resp.is_arrow_shm is True
-    assert _shm_exists(direct_resp.arrow_shm_name)
-    assert (Path("/dev/shm") / direct_resp.arrow_shm_name.lstrip("/")).read_bytes()[:8] == b"VTBARROW"
+    assert shm_exists(direct_resp.arrow_shm_name)
+    assert read_shm_bytes(direct_resp.arrow_shm_name)[:8] == b"VTBARROW"
     provider.handle_request(
         BrokerRpcRequest(
             request_id=701,
@@ -344,7 +340,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
             in_tx=False,
         )
     )
-    assert not _shm_exists(direct_resp.arrow_shm_name)
+    assert not shm_exists(direct_resp.arrow_shm_name)
     assert len(provider.active_arrow_buffers) == 0
 
     async_upstream = _SQLiteAsyncUpstreamDriver(upstream)
@@ -360,7 +356,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
         assert async_result.get_data() is not None
         assert async_driver.last_response is not None
         assert async_driver.last_response.is_arrow_shm is True
-        assert not _shm_exists(async_driver.last_response.arrow_shm_name)
+        assert not shm_exists(async_driver.last_response.arrow_shm_name)
         assert len(async_provider.active_arrow_buffers) == 0
 
         with pytest.raises(msgspec.ValidationError):
@@ -369,7 +365,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
                 schema_type=StrictPositiveRow,
             )
         assert async_driver.last_response is not None
-        assert not _shm_exists(async_driver.last_response.arrow_shm_name)
+        assert not shm_exists(async_driver.last_response.arrow_shm_name)
         assert len(async_provider.active_arrow_buffers) == 0
 
 
