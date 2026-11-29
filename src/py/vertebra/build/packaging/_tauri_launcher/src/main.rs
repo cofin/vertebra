@@ -127,7 +127,11 @@ fn read_regular(path: &Path) -> io::Result<(File, Metadata)> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != user_id() || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != user_id()
+        || metadata.mode() & 0o077 != 0
+    {
         return Err(invalid(format!(
             "cache file is not private: {}",
             path.display()
@@ -149,8 +153,54 @@ fn digest(mut stream: impl Read) -> io::Result<[u8; 32]> {
 }
 
 fn verify_parents(root: &Path, file: &Path) -> io::Result<()> {
-    for directory in file.ancestors().skip(1).take_while(|path| *path != root) {
-        private_directory(directory)?;
+    let parent = file
+        .parent()
+        .and_then(|directory| directory.strip_prefix(root).ok())
+        .ok_or_else(|| invalid("missing cache parent"))?;
+    let mut directory = root.to_path_buf();
+    for component in parent.components() {
+        directory.push(component);
+        private_directory(&directory)?;
+    }
+    Ok(())
+}
+
+fn verify_cache_paths(root: &Path, members: &HashSet<PathBuf>) -> io::Result<()> {
+    let mut expected: HashSet<&Path> = members
+        .iter()
+        .flat_map(|path| path.ancestors())
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
+    expected.insert(Path::new(COMPLETE));
+
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| invalid("invalid cache path"))?;
+            if !expected.remove(relative) {
+                return Err(invalid(format!(
+                    "unexpected cache path: {}",
+                    relative.display()
+                )));
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                private_directory(&path)?;
+                directories.push(path);
+            } else if !kind.is_file() {
+                return Err(invalid(format!(
+                    "unsafe cache file type: {}",
+                    relative.display()
+                )));
+            }
+        }
+    }
+    if !expected.is_empty() {
+        return Err(invalid("missing expected cache path"));
     }
     Ok(())
 }
@@ -228,6 +278,9 @@ fn transfer_tree(reader: impl Read, root: &Path, extract: bool) -> io::Result<()
                 "missing required archive file: {required}"
             )));
         }
+    }
+    if !extract {
+        verify_cache_paths(root, &visited)?;
     }
     Ok(())
 }
@@ -355,5 +408,26 @@ mod tests {
         }
         assert!(!owner.path().join("outside").exists());
         assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn verifies_implicit_cache_parents_and_rejects_extra_directories() {
+        let stage = tempfile::tempdir().unwrap();
+        let mut archive = tar::Builder::new(Vec::new());
+        for path in [PYTHON, BOOTSTRAP, "bin/vertebra-server"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o600);
+            header.set_size(0);
+            header.set_entry_type(tar::EntryType::Regular);
+            archive.append_data(&mut header, path, io::empty()).unwrap();
+        }
+        let payload = archive.into_inner().unwrap();
+        transfer_tree(payload.as_slice(), stage.path(), true).unwrap();
+        fs::write(stage.path().join(COMPLETE), []).unwrap();
+        transfer_tree(payload.as_slice(), stage.path(), false).unwrap();
+
+        fs::create_dir(stage.path().join("runtime/bin/extra")).unwrap();
+        let error = transfer_tree(payload.as_slice(), stage.path(), false).unwrap_err();
+        assert!(error.to_string().contains("unexpected cache path"));
     }
 }

@@ -135,7 +135,7 @@ def test_native_tauri_binary_executes_without_host_python_and_reuses_private_pay
         with executable.open("rb") as binary:
             assert binary.read(4) == b"\x7fELF"
 
-    cache = tmp_path / "cache"
+    cache = tmp_path / "application" / "nested" / "cache"
     env = {**os.environ, "VERTEBRA_CACHE_DIR": str(cache), "PATH": ""}
     unsafe = tmp_path / "unsafe-cache"
     unsafe.mkdir()
@@ -172,6 +172,25 @@ def test_native_tauri_binary_executes_without_host_python_and_reuses_private_pay
     restarted = subprocess.run([str(executable), "restart"], env=env, capture_output=True, check=False, timeout=15)
     assert restarted.returncode == 17 and (payload / "__main__.py").stat().st_ino == inode
     assert decode_json(restarted.stdout)[2] == str(payload / "app")
+
+    extra = payload / "runtime" / "lib" / "unexpected-cache-file"
+    extra.touch(exist_ok=False)
+    refused = subprocess.run([str(executable), "extra"], env=env, capture_output=True, check=False, timeout=15)
+    assert refused.returncode == 1 and b"unexpected cache path" in refused.stderr
+    assert refused.stdout == b""
+    extra.unlink()
+
+    extra.symlink_to(outside, target_is_directory=True)
+    refused = subprocess.run([str(executable), "extra-link"], env=env, capture_output=True, check=False, timeout=15)
+    assert refused.returncode == 1 and b"unexpected cache path" in refused.stderr
+    assert list(outside.iterdir()) == []
+    extra.unlink()
+
+    linked = outside / "bootstrap"
+    linked.hardlink_to(payload / "__main__.py")
+    refused = subprocess.run([str(executable), "linked"], env=env, capture_output=True, check=False, timeout=15)
+    assert refused.returncode == 1 and b"cache file is not private" in refused.stderr
+    linked.unlink()
 
     with subprocess.Popen(
         [str(executable), "wait"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
