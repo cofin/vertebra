@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from vertebra.build._config import BuildConfig, normalize_codegen_targets
+from vertebra.build._config import BuildConfig
 from vertebra.build._import_map import ImportMapGenerator
 from vertebra.build._vite import DevServerProcess, run_vite_build
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
@@ -319,11 +319,8 @@ class BuildOrchestrator:
             collector = RouteCollector()
             routes = collector.collect(app)
 
-            resolved_targets = (
-                normalize_codegen_targets(targets) if targets is not None else self.config.codegen_targets
-            )
-            plugin = CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out))
-            plugin.emit_all(routes, output_dir=out)
+            resolved_targets = targets if targets is not None else self.config.codegen_targets
+            CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out)).emit_all(routes)
             self.export_litestar_artifacts(app, output_dir=out)
 
             logger.info("Codegen complete: %d routes", len(routes))

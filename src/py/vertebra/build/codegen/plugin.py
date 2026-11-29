@@ -6,12 +6,7 @@ from typing import Any
 
 import msgspec
 
-from vertebra.build._config import (
-    CODEGEN_SCHEMA_TARGETS,
-    DEFAULT_CODEGEN_TARGETS,
-    BuildConfig,
-    normalize_codegen_targets,
-)
+from vertebra.build._config import BuildConfig, normalize_codegen_targets
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen._metadata import RouteMetadata
 from vertebra.build.codegen._typescript import TypeScriptGenerator, render_routes_ts
@@ -26,12 +21,9 @@ from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
 
 __all__ = (
-    "CODEGEN_SCHEMA_TARGETS",
     "CODEGEN_STATE_KEY",
-    "DEFAULT_CODEGEN_TARGETS",
     "CodegenConfig",
     "CodegenPlugin",
-    "normalize_codegen_targets",
 )
 
 CODEGEN_STATE_KEY: str = "codegen"
@@ -91,7 +83,7 @@ class CodegenConfig(msgspec.Struct, frozen=True, gc=False):
     def load(cls, pyproject_path: Path | str) -> "CodegenConfig":
         """Load codegen configuration from ``[tool.vertebra]`` in *pyproject.toml*."""
         path = Path(pyproject_path)
-        project_dir = path.parent if path.is_file() else path
+        project_dir = path.parent if (path.is_file() or path.suffix == ".toml") else path
         build_cfg = BuildConfig.load(path)
         return cls.from_targets(
             build_cfg.codegen_targets,

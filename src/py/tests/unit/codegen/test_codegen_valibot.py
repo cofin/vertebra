@@ -16,7 +16,7 @@ from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.build.codegen.markers import Parameter
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.framework._app import App
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.serializers import encode_json
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 _CLIENT_NODE_MODULES = _REPO_ROOT / "src" / "ts" / "vertebra-client" / "node_modules"
@@ -145,6 +145,7 @@ def test_generate_valibot_v1_formats_picklist_records_constraints_and_optional_p
     def get_ticket(
         ticket_id: Annotated[int, Parameter(ge=1, le=1000)],
         threshold: Annotated[float, Parameter(gt=0.0, lt=1.0)],
+        code: Annotated[str, Parameter(pattern=r"^[a-z]+/\d{4}$")],
         tag: Annotated[str, Parameter(default="all")] = "all",
         verbose: bool = False,
     ) -> Ticket:
@@ -162,6 +163,7 @@ def test_generate_valibot_v1_formats_picklist_records_constraints_and_optional_p
     assert "counts: v.record(v.string(), v.pipe(v.number(), v.integer()))" in output
     assert "ticket_id: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(1000))" in output
     assert "threshold: v.pipe(v.number(), v.gtValue(0.0), v.ltValue(1.0))" in output
+    assert r"code: v.pipe(v.string(), v.regex(/^[a-z]+\/\d{4}$/))" in output
     assert "tag: v.optional(v.string())" in output
     assert "verbose: v.optional(v.boolean())" in output
     assert "v.pipe(v.pipe(" not in output
@@ -180,6 +182,7 @@ def test_generated_valibot_typechecks_and_parses_msgspec_payloads(tmp_path: Path
     def get_ticket(
         ticket_id: Annotated[int, Parameter(ge=1, le=1000)],
         ratio: Annotated[float, Parameter(gt=0.0, lt=1.0)] = 0.5,
+        code: Annotated[str, Parameter(pattern=r"^[a-z]+/\d{4}$")] = "eng/2026",
         verbose: bool = False,
     ) -> Ticket:
         raise NotImplementedError
@@ -226,9 +229,9 @@ def test_generated_valibot_typechecks_and_parses_msgspec_payloads(tmp_path: Path
 
     payloads_json = encode_json(
         {
-            "aware": decode_json(encode_json(aware_ticket)),
-            "offset": decode_json(encode_json(offset_ticket)),
-            "naive": decode_json(encode_json(naive_ticket)),
+            "aware": aware_ticket,
+            "offset": offset_ticket,
+            "naive": naive_ticket,
         }
     )
     (tmp_path / "payloads.json").write_text(payloads_json, encoding="utf-8")
@@ -268,8 +271,13 @@ const minimalParams = v.parse(get_tickets_by_ticket_idParams, { ticket_id: 42 })
 if (minimalParams.ticket_id !== 42 || minimalParams.verbose !== undefined) {
   throw new Error('Optional query parameter mismatch');
 }
-const fullParams = v.parse(get_tickets_by_ticket_idParams, { ticket_id: 42, ratio: 0.25, verbose: true });
-if (fullParams.verbose !== true || fullParams.ratio !== 0.25) {
+const fullParams = v.parse(get_tickets_by_ticket_idParams, {
+  ticket_id: 42,
+  ratio: 0.25,
+  code: 'ops/2026',
+  verbose: true,
+});
+if (fullParams.verbose !== true || fullParams.ratio !== 0.25 || fullParams.code !== 'ops/2026') {
   throw new Error('Explicit query parameter mismatch');
 }
 
@@ -285,6 +293,7 @@ const invalidCases: Array<[string, unknown, v.BaseSchema<unknown, unknown, v.Bas
   ['exclusive lower bound', { ticket_id: 1, ratio: 0.0 }, get_tickets_by_ticket_idParams],
   ['exclusive upper bound', { ticket_id: 1, ratio: 1.0 }, get_tickets_by_ticket_idParams],
   ['non-integer param', { ticket_id: 1.5 }, get_tickets_by_ticket_idParams],
+  ['invalid pattern param', { ticket_id: 1, code: 'ops/abcd' }, get_tickets_by_ticket_idParams],
 ];
 
 for (const [label, sample, schema] of invalidCases) {

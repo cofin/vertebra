@@ -341,3 +341,8 @@ def test_codegen_config_load_and_unified_plugin_emit_all(tmp_path: Path) -> None
     assert not (tmp_path / "generated" / "schemas.zod.ts").exists()
     assert (tmp_path / "generated" / "openapi.json").is_file()
     assert (tmp_path / "generated" / "service.proto").is_file()
+
+    missing_cfg = CodegenConfig.load(tmp_path / "missing" / "pyproject.toml")
+    assert missing_cfg.output_dir == tmp_path / "missing" / ".vertebra/generated"
+    assert missing_cfg.enable_zod is True
+    assert missing_cfg.enable_valibot is False

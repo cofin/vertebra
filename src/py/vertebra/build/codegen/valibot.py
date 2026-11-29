@@ -1,5 +1,6 @@
 """Valibot v1 tree-shakeable TypeScript validation schema generator."""
 
+import re
 from collections.abc import Sequence
 
 from vertebra.build.codegen._emitter import _BaseValidatorEmitter
@@ -87,7 +88,7 @@ class ValibotGenerator(_BaseValidatorEmitter):
             if fn is not None:
                 actions.append(f"v.{fn}({encode_json(value)})")
             elif key == "pattern":
-                escaped = str(value).replace("\\", "\\\\").replace("/", "\\/")
+                escaped = re.sub(r"\\.|/", lambda m: r"\/" if m.group(0) == "/" else m.group(0), str(value))
                 actions.append(f"v.regex(/{escaped}/)")
         if not actions:
             return base

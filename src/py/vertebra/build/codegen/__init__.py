@@ -1,5 +1,10 @@
 """Unified multi-target schema, TypeScript, and RPC codegen package for Vertebra."""
 
+from vertebra.build._config import (
+    CODEGEN_SCHEMA_TARGETS,
+    DEFAULT_CODEGEN_TARGETS,
+    normalize_codegen_targets,
+)
 from vertebra.build.codegen._emitter import SchemaEmitter
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
@@ -56,12 +61,9 @@ from vertebra.build.codegen.markers import (
 )
 from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.plugin import (
-    CODEGEN_SCHEMA_TARGETS,
     CODEGEN_STATE_KEY,
-    DEFAULT_CODEGEN_TARGETS,
     CodegenConfig,
     CodegenPlugin,
-    normalize_codegen_targets,
 )
 from vertebra.build.codegen.procedures import (
     ProcedureClientGenerator,
