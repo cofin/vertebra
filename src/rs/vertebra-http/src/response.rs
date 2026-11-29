@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
-use http_body_util::{Either, Full};
+use http_body_util::Either;
 use hyper::Request;
 use hyper::body::{Body, Incoming};
 use hyper::upgrade::OnUpgrade;
@@ -23,7 +23,7 @@ use tracing::{debug, warn};
 use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
 
 use crate::access_log::AccessLogEntry;
-use crate::assets::StaticAssetResponse;
+use crate::assets::{AssetBody, StaticAssetResponse, stream_file};
 use crate::backpressure::{BackpressureMetricsSnapshot, CircuitState, RejectionReason};
 use crate::batcher::{PendingRequest, PendingResponse, http_version_tag, method_tag};
 use crate::compression::CompressionOffloadConfig;
@@ -37,6 +37,8 @@ use crate::health::HealthState;
 use crate::hmr;
 use crate::mcp_bridge::extract_mcp_observability_headers;
 use crate::multipart::parse_multipart_body;
+use crate::pubsub::is_private_topic;
+use crate::realtime::handle_realtime_upgrade;
 use crate::payload::{
     PayloadError, collect_bounded_body, decode_buffered_body, is_active_content_encoding,
 };
@@ -191,12 +193,13 @@ fn static_asset_response(
             &mut parts.headers,
         );
     }
-    let body = if request.method == Method::HEAD {
-        Full::new(Bytes::new())
-    } else {
-        body
+    let body = match body {
+        _ if request.method == Method::HEAD => full_body(Bytes::new()),
+        AssetBody::Empty => full_body(Bytes::new()),
+        AssetBody::Bytes(bytes) => full_body(bytes),
+        AssetBody::File { path, start, len } => stream_file(path, start, len),
     };
-    Response::from_parts(parts, Either::Left(body))
+    Response::from_parts(parts, body)
 }
 
 fn accepts_spa_fallback(path: &str, headers: &http::HeaderMap) -> bool {
@@ -305,6 +308,9 @@ async fn dispatch_request_inner(
         && let Some(topic) = req_path.strip_prefix("/__vertebra/sse/")
         && !topic.is_empty()
     {
+        if names_private_topic(topic) {
+            return error_response(StatusCode::NOT_FOUND, "Not Found");
+        }
         let last_event_id = parts
             .headers
             .get("last-event-id")
@@ -316,6 +322,12 @@ async fn dispatch_request_inner(
 
     // Native Rust RFC 6455 WebSocket pub/sub mount (`/__vertebra/ws/{topic}` and `ServerState::ws_mounts`).
     if parts.headers.contains_key(header::UPGRADE) {
+        if let Some(realtime) = state.realtime.as_ref()
+            && let Some((mount, topic)) = realtime.match_mount(req_path)
+        {
+            return handle_realtime_upgrade(&parts, on_upgrade, peer_ip, mount, topic, state)
+                .await;
+        }
         if let Some(ws_mount) = match_ws_mount(req_path, state) {
             if is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers) {
                 return handle_ws_upgrade(&parts, on_upgrade, ws_mount, state).await;
@@ -406,7 +418,13 @@ async fn dispatch_request_inner(
                 let is_frontend = policy.enabled() && mount.path_prefix == policy.frontend_prefix;
                 for manager in &mount.managers {
                     if let Some(asset) = manager
-                        .serve_static_representation(rel_path, &parts.headers, true, is_frontend)
+                        .serve_static_representation(
+                            rel_path,
+                            &parts.headers,
+                            true,
+                            is_frontend,
+                            parts.method == Method::HEAD,
+                        )
                         .await
                     {
                         return static_asset_response(
@@ -486,6 +504,7 @@ async fn dispatch_request_inner(
                         &parts.headers,
                         !policy.is_shared(path) && accepts_spa_fallback(relative, &parts.headers),
                         true,
+                        parts.method == Method::HEAD,
                     )
                     .await
             {
@@ -910,10 +929,21 @@ struct ResolvedWsMount<'a> {
     config: &'a WsConfig,
 }
 
+/// Return `true` when a raw or percent-encoded request topic names the private namespace.
+fn names_private_topic(topic: &str) -> bool {
+    is_private_topic(topic)
+        || topic
+            .get(..3)
+            .is_some_and(|escape| escape.eq_ignore_ascii_case("%00"))
+}
+
 fn match_ws_mount<'a>(req_path: &'a str, state: &'a ServerState) -> Option<ResolvedWsMount<'a>> {
     if let Some(topic) = req_path.strip_prefix("/__vertebra/ws/")
         && !topic.is_empty()
     {
+        if names_private_topic(topic) {
+            return None;
+        }
         return Some(ResolvedWsMount {
             topic,
             allowed_origins: &state.ws_allowed_origins,
@@ -1169,32 +1199,33 @@ fn build_zpage_pending(path: &'static str) -> (PendingRequest, oneshot::Receiver
     (pending, rx)
 }
 
-enum CancelTarget<'a> {
+pub(crate) enum CancelTarget<'a> {
     Bridge(&'a BridgeCorrelation),
     Shm(&'a ShmDispatcher),
 }
 
-struct CorrelationCancelGuard<'a> {
+/// Cancels an in-flight correlation on drop unless disarmed after its reply arrives.
+pub(crate) struct CorrelationCancelGuard<'a> {
     target: CancelTarget<'a>,
     cid: Option<u64>,
 }
 
 impl<'a> CorrelationCancelGuard<'a> {
-    fn bridge(corr: &'a BridgeCorrelation, cid: u64) -> Self {
+    pub(crate) fn bridge(corr: &'a BridgeCorrelation, cid: u64) -> Self {
         Self {
             target: CancelTarget::Bridge(corr),
             cid: Some(cid),
         }
     }
 
-    fn shm(shm: &'a ShmDispatcher, cid: u64) -> Self {
+    pub(crate) fn shm(shm: &'a ShmDispatcher, cid: u64) -> Self {
         Self {
             target: CancelTarget::Shm(shm),
             cid: Some(cid),
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.cid = None;
     }
 }
@@ -1763,6 +1794,111 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn frontend_state(directory: &std::path::Path, dev_mode: bool) -> Arc<ServerState> {
+        isolation_state(
+            ServerConfig {
+                frontend_asset_dir: Some(directory.to_string_lossy().into_owned()),
+                cross_origin_isolation: CrossOriginIsolationPolicy {
+                    mode: CrossOriginIsolationMode::RequireCorp,
+                    frontend_prefix: "/site".into(),
+                    ..CrossOriginIsolationPolicy::default()
+                },
+                dev_mode,
+                ..ServerConfig::default()
+            },
+            Vec::new(),
+        )
+    }
+
+    async fn frontend_get(
+        state: &Arc<ServerState>,
+        method: Method,
+        path: &str,
+        accept: &str,
+    ) -> HttpResponse {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::ACCEPT, accept)
+            .body(Bytes::new())
+            .unwrap();
+        handle_buffered(request, Arc::clone(state)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn frontend_miss_does_not_fall_back_for_asset_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join(".vite")).unwrap();
+        std::fs::write(
+            directory.path().join(".vite/manifest.json"),
+            r#"{"index.html":{"file":"assets/index-a1.js","css":["assets/index-a1.css"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("index.html"), "<html>Frontend</html>").unwrap();
+        let state = frontend_state(directory.path(), false);
+        assert!(state.frontend_assets.as_ref().unwrap().is_indexed());
+
+        let miss = frontend_get(&state, Method::GET, "/site/missing.json", "text/html").await;
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+        let navigation = frontend_get(&state, Method::GET, "/site/nested", "text/html").await;
+        assert_eq!(navigation.status(), StatusCode::OK);
+        assert_eq!(navigation.headers().get_all(header::LINK).iter().count(), 2);
+        assert_eq!(
+            read_http_body(navigation).await,
+            Bytes::from_static(b"<html>Frontend</html>")
+        );
+    }
+
+    #[tokio::test]
+    async fn dev_mode_serves_files_created_after_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("index.html"), "<html></html>").unwrap();
+        let state = frontend_state(directory.path(), true);
+        assert!(!state.frontend_assets.as_ref().unwrap().is_indexed());
+        std::fs::write(directory.path().join("late.js"), "export {};").unwrap();
+        let late = frontend_get(&state, Method::GET, "/site/late.js", "*/*").await;
+        assert_eq!(late.status(), StatusCode::OK);
+        assert_eq!(
+            read_http_body(late).await,
+            Bytes::from_static(b"export {};")
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_asset_body_matches_file_and_content_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
+        std::fs::write(directory.path().join("module.wasm"), &payload).unwrap();
+        let state = frontend_state(directory.path(), false);
+
+        let response = frontend_get(&state, Method::GET, "/site/module.wasm", "*/*").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            payload.len().to_string().as_str()
+        );
+        assert!(matches!(response.body(), Either::Right(_)));
+        assert_eq!(read_http_body(response).await, payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn head_on_large_asset_has_headers_and_empty_body() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("module.wasm"),
+            vec![7u8; 4 * 1024 * 1024],
+        )
+        .unwrap();
+        let state = frontend_state(directory.path(), false);
+
+        let response = frontend_get(&state, Method::HEAD, "/site/module.wasm", "*/*").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "4194304");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/wasm");
+        assert!(response.headers().contains_key(header::ETAG));
+        assert!(read_http_body(response).await.is_empty());
     }
 
     #[tokio::test]

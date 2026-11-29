@@ -15,8 +15,8 @@ import anyio
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
-from vertebra.agent.a2a.routes import _enter_request_task, _ResolvedIdentitySource
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.a2a.routes import _ResolvedIdentitySource
+from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.schema import Tool, ToolExposure
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS, decode_mcp_header_value
@@ -27,11 +27,12 @@ from vertebra.agent.mcp.server_card import (
     AI_CATALOG_PATH,
     SERVER_CARD_MEDIA_TYPE,
     MCPServerCard,
-    _DiscoveryDocument,
+    discovery_document,
 )
 from vertebra.agent.mcp.service import CACHEABLE_METHODS, MCPCore
 from vertebra.agent.mcp.webmcp import build_webmcp_manifest
 from vertebra.framework._router import Route
+from vertebra.server._discovery import DiscoveryDocument
 from vertebra.utils.module_loader import MissingDependencyError, import_optional
 from vertebra.utils.portal import Portal, PortalProvider
 from vertebra.utils.serializers import encode_json_bytes
@@ -55,6 +56,8 @@ __all__ = [
 ]
 
 type _HttpResponse = tuple[int, dict[str, str], bytes | AsyncIterable[bytes]]
+
+_MANIFEST_HEADERS = (("Cache-Control", "public, max-age=60"),)
 
 
 class MCPBindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -140,23 +143,32 @@ class MCPHttpHandler:
         self.service = service
         self.config: MCPConfig = service.config
         self.bindings = bindings or MCPBindingsConfig()
-        self._discovery: dict[str, _DiscoveryDocument] = {}
+        self._discovery: dict[str, DiscoveryDocument] = {}
+        self._app: App | None = None
+        self._well_known_document: DiscoveryDocument | None = None
+        self._webmcp_document: DiscoveryDocument | None = None
         self._path = "/" + self.config.path.strip("/")
         if (card := self.bindings.server_card) is not None:
             if (card.name, card.version) != (self.config.server_name, self.config.server_version):
                 raise ValueError("MCP Server Card identity must match configured serverInfo")
-            self._discovery[self._path.rstrip("/") + "/server-card"] = _DiscoveryDocument(
-                card.document(), SERVER_CARD_MEDIA_TYPE, card.max_age
+            card_path = self._path.rstrip("/") + "/server-card"
+            self._discovery[card_path] = discovery_document(
+                card_path, card.document(), SERVER_CARD_MEDIA_TYPE, card.max_age
             )
             if (catalog := card.catalog()) is not None:
-                self._discovery[AI_CATALOG_PATH] = _DiscoveryDocument(catalog, AI_CATALOG_MEDIA_TYPE, card.max_age)
+                self._discovery[AI_CATALOG_PATH] = discovery_document(
+                    AI_CATALOG_PATH, catalog, AI_CATALOG_MEDIA_TYPE, card.max_age
+                )
         if (policy := self.bindings.authorization) is not None:
             for path, document in policy.metadata_documents().items():
                 if path in self._discovery:
                     raise ValueError("Duplicate MCP metadata route")
-                self._discovery[path] = _DiscoveryDocument(document, "application/json", 300)
+                self._discovery[path] = discovery_document(path, document, "application/json", 300)
             for extension in policy.extension_bindings():
                 self.service.register_binding(extension)
+        service.registry.add_listener(self._invalidate_manifests)
+        if service.skill_catalog is not None:
+            service.skill_catalog.add_listener(self._invalidate_manifests)
 
     def _public_tools(self, exposure: ToolExposure) -> list[Tool]:
         if self.bindings.authorization is not None or not self.config.tools_enabled:
@@ -187,18 +199,77 @@ class MCPHttpHandler:
             msgspec.to_builtins(build_webmcp_manifest(self._public_tools("webmcp"), self.config.webmcp)),
         )
 
+    @property
+    def well_known_path(self) -> str:
+        """Return the absolute path of the public Vertebra manifest."""
+        return "/" + self.config.well_known_path.strip("/")
+
+    @property
+    def webmcp_path(self) -> str | None:
+        """Return the absolute WebMCP manifest path, or `None` when WebMCP is disabled."""
+        webmcp = self.config.webmcp
+        return "/" + webmcp.manifest_path.strip("/") if webmcp is not None and webmcp.enabled else None
+
+    def well_known_document(self) -> DiscoveryDocument:
+        """Return the memoized public Vertebra manifest document."""
+        document = self._well_known_document
+        if document is None:
+            document = DiscoveryDocument(
+                path=self.well_known_path,
+                body=encode_json_bytes(self.well_known()),
+                headers=_MANIFEST_HEADERS,
+            )
+            self._well_known_document = document
+        return document
+
+    def webmcp_document(self) -> DiscoveryDocument:
+        """Return the memoized WebMCP manifest document.
+
+        Raises:
+            ValueError: If WebMCP is disabled.
+        """
+        document = self._webmcp_document
+        if document is None:
+            path = self.webmcp_path
+            if path is None:
+                raise ValueError("WebMCP is disabled")
+            document = DiscoveryDocument(path=path, body=encode_json_bytes(self.webmcp()), headers=_MANIFEST_HEADERS)
+            self._webmcp_document = document
+        return document
+
+    def _manifest_documents(self) -> list[DiscoveryDocument]:
+        documents = []
+        if self.config.expose_well_known:
+            documents.append(self.well_known_document())
+        if self.webmcp_path is not None:
+            documents.append(self.webmcp_document())
+        return documents
+
+    def _invalidate_manifests(self, *_args: object) -> None:
+        """Drop both manifest memos and republish them when the handler is mounted."""
+        self._well_known_document = None
+        self._webmcp_document = None
+        if (app := self._app) is not None:
+            for document in self._manifest_documents():
+                app.publish_discovery_document(document)
+
     def metadata_paths(self) -> tuple[str, ...]:
         """Return the opted-in public HTTP metadata routes."""
         return tuple(self._discovery)
 
     def metadata_response(self, method: str, path: str, if_none_match: str = "") -> MCPHttpResponse:
         """Serve one of the immutable static discovery representations."""
-        return self._discovery[path].response(method, if_none_match)
+        status, headers, body = self._discovery[path].response(method, if_none_match)
+        return MCPHttpResponse(status=status, headers=headers, body=body)
 
     async def request_context(
         self, scope: Mapping[str, Any], headers: Mapping[str, str], identity_source: IdentitySource | None
     ) -> AgentContext:
-        """Build a request-local context using native connection metadata and the application resolver."""
+        """Build one request-local context from native connection metadata and the application resolver.
+
+        A context already bound by the caller is copied so the caller's metadata stays intact;
+        otherwise the context built from ``headers`` is returned without a copy.
+        """
         client = scope.get("client")
         peer = client[0] if client else None
         current = AgentContext.current()
@@ -215,12 +286,16 @@ class MCPHttpHandler:
                 else await anyio.to_thread.run_sync(identity_source.resolve, identity_request)
             )
             resolved = _ResolvedIdentitySource(identity)
-        base = current or AgentContext.from_headers(
-            headers, peer=peer, user=scope.get("user"), auth=scope.get("auth"), identity_source=resolved
-        )
-        return _copy_context(
-            base,
-            metadata={**base.metadata, "mcp_http_scheme": scope.get("scheme"), "mcp_http_peer": peer},
+        transport_metadata = {"mcp_http_scheme": scope.get("scheme"), "mcp_http_peer": peer}
+        if current is not None:
+            return _copy_context(current, metadata={**current.metadata, **transport_metadata})
+        return AgentContext.from_headers(
+            headers,
+            peer=peer,
+            user=scope.get("user"),
+            auth=scope.get("auth"),
+            identity_source=resolved,
+            metadata=transport_metadata,
         )
 
     def mount(self, app: App, *, identity_source: IdentitySource | None = None) -> None:
@@ -230,35 +305,35 @@ class MCPHttpHandler:
 
         async def transport(request: Request) -> _HttpResponse:
             method, path = request.method, request.path
-            headers = cast("Mapping[str, str]", request.headers)
-            lower = {name.lower(): value for name, value in headers.items()}
+            lower = LoweredHeaders.from_pairs(cast("Mapping[str, str]", request.headers).items(), lowered=True)
             context = None
             if method != "OPTIONS":
-                await _enter_request_task()
-                if self.service._is_origin_allowed(lower.get("origin"), lower.get("host")):
-                    context = await self.request_context(
-                        cast("Mapping[str, Any]", request.asgi_scope()), lower, identity_source
-                    )
+                rejected = self.service.reject_early(method, lower)
+                if rejected is not None:
+                    return rejected.status, rejected.headers, rejected.body
+                await enter_request_task()
+                context = await self.request_context(
+                    cast("Mapping[str, Any]", request.asgi_scope()), lower, identity_source
+                )
                 if self.bindings.authorization is not None and len(request.headers.get_all("authorization")) > 1:
-                    headers = {name: value for name, value in headers.items() if name.lower() != "authorization"}
-            return await self.handle_request(method, path, headers, request.body or b"", context)
+                    lower = lower.without("authorization")
+            return await self.handle_request(method, path, lower, request.body or b"", context)
 
-        async def discovery(request: Request) -> _HttpResponse:
-            response = self.metadata_response(request.method, request.path, request.headers.get("if-none-match") or "")
-            return response.status, response.headers, response.body
+        def discovery(request: Request) -> tuple[int, dict[str, str], bytes]:
+            return self._discovery[request.path].response(request.method, request.headers.get("if-none-match") or "")
 
-        async def well_known() -> dict[str, Any]:
-            return self.well_known()
+        def well_known(request: Request) -> tuple[int, dict[str, str], bytes]:
+            return self.well_known_document().response(request.method, request.headers.get("if-none-match") or "")
 
-        async def webmcp() -> dict[str, Any]:
-            return self.webmcp()
+        def webmcp(request: Request) -> tuple[int, dict[str, str], bytes]:
+            return self.webmcp_document().response(request.method, request.headers.get("if-none-match") or "")
 
         transport_paths = (self._path, self._path + "/") if self._path != "/" else (self._path,)
         public_paths = list(self._discovery)
         if self.config.expose_well_known:
-            public_paths.append("/" + self.config.well_known_path.strip("/"))
-        if self.config.webmcp is not None and self.config.webmcp.enabled:
-            public_paths.append("/" + self.config.webmcp.manifest_path.strip("/"))
+            public_paths.append(self.well_known_path)
+        if self.webmcp_path is not None:
+            public_paths.append(self.webmcp_path)
         if len(set(public_paths)) != len(public_paths) or set(public_paths).intersection(transport_paths):
             raise ValueError("MCP discovery and transport routes must have separate paths")
         for method in ("POST", "GET", "DELETE", "OPTIONS"):
@@ -267,27 +342,42 @@ class MCPHttpHandler:
         for path in self._discovery:
             for method in ("GET", "HEAD", "OPTIONS"):
                 app.add_route(Route(method=method, path=path, handler=discovery, preserve_trailing_slash=True))
+        manifest_routes: list[tuple[str, Callable[[Request], tuple[int, dict[str, str], bytes]]]] = []
         if self.config.expose_well_known:
-            app.get(self.config.well_known_path)(well_known)
-        if self.config.webmcp is not None and self.config.webmcp.enabled:
-            app.get(self.config.webmcp.manifest_path)(webmcp)
+            manifest_routes.append((self.well_known_path, well_known))
+        if self.webmcp_path is not None:
+            manifest_routes.append((self.webmcp_path, webmcp))
+        for path, manifest in manifest_routes:
+            for method in ("GET", "HEAD"):
+                app.add_route(Route(method=method, path=path, handler=manifest, preserve_trailing_slash=True))
+        self._app = app
+        for document in (*self._discovery.values(), *self._manifest_documents()):
+            app.publish_discovery_document(document)
 
     async def dispatch(
         self, method: str, path: str, headers: Mapping[str, str], body: bytes, context: AgentContext | None
     ) -> MCPHttpResponse:
-        """Authorize regular MCP operations before handing them to the protocol core."""
+        """Authorize regular MCP operations before handing them to the protocol core.
+
+        ``context`` must be request-local, as :meth:`request_context` builds it: the core adopts
+        it without a copy, and an authorization policy writes the authorized identity into it.
+        """
         origin = None
+        lower = headers if type(headers) is LoweredHeaders else LoweredHeaders.from_pairs(headers.items())
         if (policy := self.bindings.authorization) is not None and method.upper() != "OPTIONS":
-            lower = {name.lower(): value for name, value in headers.items()}
             request_origin = lower.get("origin")
             if self.service._is_origin_allowed(request_origin, lower.get("host")):
                 authorized = await policy.authorize(lower)
                 if isinstance(authorized, MCPHttpResponse):
                     return authorized
-                context = _copy_context(context, identity=authorized) if context else AgentContext(identity=authorized)
+                if context is None:
+                    context = AgentContext(identity=authorized)
+                else:
+                    context.identity = authorized
                 origin = request_origin
         response = await self.service.handle(
-            MCPHttpRequest(method=method, path=path, headers=headers, body=body, context=context)
+            MCPHttpRequest(method=method, path=path, headers=lower, body=body, context=context),
+            adopt_context=True,
         )
         if origin is not None:
             response.headers["Access-Control-Allow-Origin"] = origin

@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
     from vertebra.agent.a2a.sdk import A2ABindingsConfig
     from vertebra.agent.core.identity import IdentitySource
+    from vertebra.server._discovery import DiscoveryDocument
 
 __all__ = [
     "AgentPlugin",
@@ -278,7 +279,16 @@ class AgentPlugin:
                     )
                 bind_skill_sources(upstream)
 
-            async def _litestar_mcp_metadata(
+            def _litestar_document_response(
+                document: "DiscoveryDocument", request: "LitestarRequest[Any, Any, Any]"
+            ) -> "LitestarResponse[bytes]":
+                status, headers, body = document.response(request.method, request.headers.get("if-none-match", ""))
+                return cast(
+                    "LitestarResponse[bytes]",
+                    litestar_mod.Response(content=body, status_code=status, headers=headers),
+                )
+
+            def _litestar_mcp_metadata(
                 request: "LitestarRequest[Any, Any, Any]",
             ) -> "LitestarResponse[bytes]":
                 response = handler.metadata_response(
@@ -298,6 +308,7 @@ class AgentPlugin:
                         http_method=["GET", "HEAD", "OPTIONS"],
                         include_in_schema=False,
                         opt={"exclude_from_auth": True},
+                        sync_to_thread=False,
                         signature_namespace={
                             "LitestarRequest": litestar_mod.Request,
                             "LitestarResponse": litestar_mod.Response,
@@ -310,8 +321,10 @@ class AgentPlugin:
             well_known_already_mounted = normalized_path(srv.config.well_known_path) in descriptors
             if srv.config.expose_well_known and not well_known_already_mounted:
 
-                async def _litestar_mcp_well_known() -> dict[str, Any]:
-                    return handler.well_known()
+                def _litestar_mcp_well_known(
+                    request: "LitestarRequest[Any, Any, Any]",
+                ) -> "LitestarResponse[bytes]":
+                    return _litestar_document_response(handler.well_known_document(), request)
 
                 route_handlers.append(
                     mcp_descriptor_handler(upstream, srv.config.well_known_path)
@@ -320,6 +333,11 @@ class AgentPlugin:
                         srv.config.well_known_path,
                         include_in_schema=False,
                         opt={"exclude_from_auth": True},
+                        sync_to_thread=False,
+                        signature_namespace={
+                            "LitestarRequest": litestar_mod.Request,
+                            "LitestarResponse": litestar_mod.Response,
+                        },
                     )(_litestar_mcp_well_known)
                 )
 
@@ -401,14 +419,21 @@ class AgentPlugin:
             ):
                 webmcp_cfg = srv.config.webmcp
 
-                async def _litestar_webmcp_well_known() -> dict[str, Any]:
-                    return handler.webmcp()
+                def _litestar_webmcp_well_known(
+                    request: "LitestarRequest[Any, Any, Any]",
+                ) -> "LitestarResponse[bytes]":
+                    return _litestar_document_response(handler.webmcp_document(), request)
 
                 route_handlers.append(
                     get_fn(
                         webmcp_cfg.manifest_path,
                         include_in_schema=False,
                         opt={"exclude_from_auth": True},
+                        sync_to_thread=False,
+                        signature_namespace={
+                            "LitestarRequest": litestar_mod.Request,
+                            "LitestarResponse": litestar_mod.Response,
+                        },
                     )(_litestar_webmcp_well_known)
                 )
 

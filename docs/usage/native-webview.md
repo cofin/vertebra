@@ -32,6 +32,10 @@ const api = new HttpClient({ baseURL: runtime.__VERTEBRA_CONFIG__.apiBaseURL });
 
 Use hash routing with the relative `./` asset base in Tauri so reloads resolve to the bundled `index.html`. For an HTTP deployment below `/portal/`, set `asset_base_url = "/portal/"` and have the static host return `/portal/index.html` for browser navigation to otherwise-unmatched paths under `/portal/`. Serve the generated assets directly and serve `.wasm` as `application/wasm`.
 
+When the Vertebra ingress serves the build directory outside dev mode, it indexes the directory once at startup. The frontend asset directory is always indexed. A static mount is indexed when its directory holds a Vite manifest; a mount without one, such as an uploads directory, resolves each request against the filesystem. Hits, misses, `304` replies, and the SPA `index.html` with its `Link` preload headers are answered from the index. A file added to an indexed directory after startup returns `404` until the server restarts. A file replaced in place is detected on its next full read and served with a new `ETag`. A directory with more than 50,000 files is served without an index. In dev mode every directory resolves against the filesystem.
+
+Bodies above 256 KiB stream from disk in 64 KiB frames, and `HEAD` and `304` replies open no file. Fingerprinted files listed in the Vite manifest, up to 1 MiB each, are cached in memory within a 64 MiB budget per directory.
+
 ## Package an offline Tauri sidecar
 
 Prepare the release inputs on the target host. Pin the CPython archive and `vertebra-server` with trusted SHA-256 checksums. Both artifacts must match the target CPU, operating system, Python version, and free-threaded ABI. Use an install-only python-build-standalone archive and a server executable linked to shared libpython. The `.tar.zst` input requires the Vertebra `zstandard` extra. [Python distribution archives](https://gregoryszorc.com/docs/python-build-standalone/main/distributions.html)

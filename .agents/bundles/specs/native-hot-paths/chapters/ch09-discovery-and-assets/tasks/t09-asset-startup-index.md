@@ -191,4 +191,13 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 - `StaticAssetMount::from_config` has one caller, in `ServerState::new`.
 - `AssetManager::new` keeps `Live` as its default, so library callers and the existing integration tests see no change.
 
+- Done: `AssetDirectoryMode`, `StaticAssetServeConfig.directory_mode`, `AssetIndex` with `IndexedAsset`, `IndexedMeta`, and `IndexedSidecar`, the startup walk, `select_indexed`, `AssetManager::is_indexed`, `StaticAssetMount::from_config(cfg, dev_mode)`, and an indexed `frontend_assets` outside dev mode. The eight assets tests and the three response tests in the blueprint exist and pass, plus `index_build_on_bench_fixture_records_startup_cost`.
+- Design change: sidecar ETags live in `IndexedMeta.sidecar_etags` beside the identity ETag, because sidecar ETags are derived from the base file's length and mtime and must change when the base entry refreshes. `IndexedSidecar` holds `path`, `len`, `encoding`, and the t10 body slot. `IndexedAsset` holds no `content_type` value; `HeaderValue::from_static(mime)` costs nothing.
+- Design change: symlinked files inside the root are indexed; symlinked directories are not followed, which rules out walk cycles.
+- `AssetManager::build(static_dir, dev_proxy_url, config, max_indexed_files)` is the private constructor the limit test calls; `with_config` passes `MAX_INDEXED_FILES`.
+- Verified: `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,http3,compression --lib -- assets response::tests dev_proxy` (51 passed), `--test it -- mcp_discovery_bridge assets_and_observability streaming_body` (30 passed), the bench in `--test` mode (nine scenarios succeed).
+- Acceptance: `asset_not_modified` is under 1 percent of t01 and `spa_navigation` about 25 percent, both met. `frontend_miss` is 24 to 38 percent of t01, not the 10 percent target: the t01 miss already cost 2.4 to 3.8 µs and the router miss alone (`isolation_off_route_miss`) costs 0.25 to 0.32 µs, so 10 percent is below the dispatch floor. `isolation_off_route_miss` (253.56 and 322.54 ns against 269.02 and 652.37 ns) shows no regression within this noise.
+- Startup walk on the bench fixture (debug build, `index_build_on_bench_fixture_records_startup_cost --nocapture`, load average about 10): 480 µs, 433 µs, and 463 µs on three runs after a first cold run of 6.36 ms. Under the 5 ms target once the directory is in the page cache.
+- Documented the restart rule for indexed directories in `docs/usage/native-webview.md`.
+
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

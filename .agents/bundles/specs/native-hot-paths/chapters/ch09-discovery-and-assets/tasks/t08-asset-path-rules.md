@@ -157,4 +157,16 @@ Facts the plan did not state:
 
 Next step: once t02 compiles, run the `--test it` and `clippy --all-targets` commands, then the bench with the regex filter on a quiet machine, and fill the table.
 
+After-chapter numbers (t08 through t10 together; no separate after-t08 run exists), load average 46 and 26:
+
+| Scenario id | t01 baseline | After t10, run 1 | After t10, run 2 |
+| --- | --- | --- | --- |
+| `asset_fingerprinted_200` | 159.09 / 183.56 µs | 1.5490 µs | 2.2613 µs |
+| `asset_not_modified` | 365.48 / 129.80 µs | 1.3618 µs | 1.4084 µs |
+| `spa_navigation` | 155.28 / 126.48 µs | 34.559 µs | 37.112 µs |
+| `frontend_miss` | 3.7536 / 2.3561 µs | 894.80 ns | 947.01 ns |
+
+- Resolved: `--test it assets_and_observability` compiles and passes. The `tests/it/server.rs` blocker is fixed.
+- `cargo fmt --all -- --check` still reports diffs in ch08 files (`response.rs` realtime imports and call, `realtime.rs`). `rustfmt --edition 2024 --check` is clean on `assets.rs` and `dev_proxy.rs`, and on every ch09 hunk of `response.rs`.
+
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

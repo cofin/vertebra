@@ -20,6 +20,7 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.sse import SseFrame
 from vertebra.framework._router import Route
+from vertebra.server._discovery import DiscoveryDocument
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -38,6 +39,7 @@ __all__ = ("A2AHttpHandler",)
 
 _logger = logging.getLogger(__name__)
 _VERSION_HEADER = {"A2A-Version": "1.0"}
+_CARD_VARY = "Host, X-Forwarded-Host, X-Forwarded-Proto, Forwarded"
 _SSE_HEADERS = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **_VERSION_HEADER}
 _NOT_FOUND = (404, {"Content-Type": "text/plain"}, b"Not Found")
 
@@ -172,6 +174,10 @@ def _content_type(headers: Mapping[str, str]) -> str:
 
 def _event_frame(payload: dict[str, Any], event: str = "message") -> bytes:
     return SseFrame(data=encode_json_bytes(payload).decode(), event=event).encode()
+
+
+def _card_etag(card_bytes: bytes) -> str:
+    return '"' + hashlib.sha256(card_bytes).hexdigest()[:16] + '"'
 
 
 def _card_document(
@@ -334,6 +340,8 @@ class A2AHttpHandler:
                 app.add_route(
                     Route(method=method, path=self._rpc_path + "/", handler=endpoint, preserve_trailing_slash=True)
                 )
+        if (document := self.discovery_document()) is not None:
+            app.publish_discovery_document(document)
 
     def route_bindings(self) -> tuple[tuple[str, str], ...]:
         """Return the configured route methods and paths for an HTTP framework mount."""
@@ -377,23 +385,29 @@ class A2AHttpHandler:
             headers, peer=peer, identity_source=resolved_source, user=scope.get("user"), auth=scope.get("auth")
         )
 
-    def register_in_discovery_cache(self, cache: Any) -> None:
-        """Register the AgentCard in Rust WellKnownDiscoveryCache when URLs are static."""
+    def discovery_document(self) -> DiscoveryDocument | None:
+        """Return the agent card as a discovery document when its origin is fixed.
+
+        The origin is fixed when a public base URL is configured, or when a v0.3-only card
+        declares absolute interfaces. Cards whose URLs follow request headers return `None`.
+        """
         if self.request_handler is not None:
-            if self.config.base_url is None:
-                return
-            card_bytes = self._card_bytes({})
+            fixed = self.config.base_url is not None
         else:
             card = self.config.agent_card
-            if card is None or (self.config.base_url is None and not card.has_explicit_interfaces()):
-                return
-            card_bytes = self._card_bytes({})
-        if card_bytes is None:
-            return
-        if self._card_path == "/.well-known/agent-card.json" and hasattr(cache, "register_agent_card"):
-            cache.register_agent_card(card_bytes)
-        elif hasattr(cache, "register_document"):
-            cache.register_document(self._card_path, "application/json", ("a2a-version", "1.0"), card_bytes)
+            fixed = card is not None and (self.config.base_url is not None or card.has_explicit_interfaces())
+        if not fixed or (card_bytes := self._card_bytes({})) is None:
+            return None
+        return DiscoveryDocument(
+            path=self._card_path,
+            body=card_bytes,
+            etag=_card_etag(card_bytes),
+            headers=(
+                ("Cache-Control", "public, max-age=300"),
+                ("Vary", _CARD_VARY),
+                *_VERSION_HEADER.items(),
+            ),
+        )
 
     def _card_bytes(self, headers: Mapping[str, str]) -> bytes | None:
         if self.request_handler is not None:
@@ -442,11 +456,11 @@ class A2AHttpHandler:
             card_bytes = self._card_bytes(lower)
             if card_bytes is None:
                 return 404, {"Content-Type": "text/plain"}, b"AgentCard not configured"
-            etag = '"' + hashlib.sha256(card_bytes).hexdigest()[:16] + '"'
+            etag = _card_etag(card_bytes)
             metadata = {
                 "ETag": etag,
                 "Cache-Control": "public, max-age=300",
-                "Vary": "Host, X-Forwarded-Host, X-Forwarded-Proto, Forwarded",
+                "Vary": _CARD_VARY,
                 **_VERSION_HEADER,
             }
             if self._match_etag(lower.get("if-none-match"), etag):

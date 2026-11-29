@@ -10,6 +10,7 @@ from google.protobuf.json_format import ParseDict
 
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.framework import App
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -270,9 +271,9 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
             rpc("SendStreamingMessage", message),
         )
         assert response_status == 200 and not isinstance(payload, bytes)
-        assert len(service.stream_broker._subscribers) == 1
+        assert len(service.stream_broker.active_stream_ids()) == 1
         await asyncio.ensure_future(payload.aclose())
-        assert not service.stream_broker._subscribers
+        assert service.stream_broker.active_stream_ids() == ()
         span = next(
             span for span in service.telemetry.span_exporter.get_spans() if span.name == "a2a.rpc.SendStreamingMessage"
         )
@@ -352,3 +353,38 @@ def test_discovery_signing_requires_a_configured_public_origin() -> None:
     """Require applications to choose the origin that signed cards will advertise."""
     with pytest.raises(ValueError, match="configured public base URL"):
         A2AHttpHandler(A2AService(), bindings=A2ABindingsConfig(card_signer=lambda card: card))
+
+
+@pytest.mark.anyio
+async def test_fixed_origin_card_is_published_on_mount() -> None:
+    """A card with a configured base URL is published with the route's body, ETag, and version header."""
+    service = A2AService(
+        A2AConfig(
+            path="/rpc", agent_card_path="/card", base_url="https://agent.example", agent_card=AgentCard(name="X")
+        )
+    )
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig())
+        app = App()
+        handler.mount(app)
+        published = {document.path: document for document in app.discovery_documents}
+        document = published["/card"]
+        assert dict(document.headers)["A2A-Version"] == "1.0"
+        status, metadata, payload = await handler.handle_request("GET", "/card", {}, b"")
+        assert (status, payload, metadata["ETag"]) == (200, document.body, document.etag)
+        assert document.preflight_headers == ()
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.anyio
+async def test_dynamic_origin_card_is_not_published() -> None:
+    """A card whose URLs follow request headers stays on the Python route."""
+    service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="X")))
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig())
+        app = App()
+        handler.mount(app)
+        assert "/card" not in {document.path for document in app.discovery_documents}
+    finally:
+        await service.aclose()

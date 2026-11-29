@@ -147,4 +147,10 @@ PY
 - The ETag is computed in Python and passed to Rust so both hosts return the same validator.
 - `framework/_app.py` gains one slot, one method, and one property.
 
+- Done: `vertebra.server._discovery.DiscoveryDocument` with `response_headers` and `response`, `App.publish_discovery_document`, `App.discovery_documents`, and the association mount publishing documents and registering sync routes. The weak comparison helper is the private `_etag_matches`.
+- `discovery_documents` keeps first-publication order; republishing a path replaces the value in place.
+- Verified: `uv run --no-sync pytest src/py/tests/unit/server/test_discovery_documents.py src/py/tests/unit/framework/test_app_associations.py -q` (20 passed); ruff, mypy, and pyright clean on the three source files and both test files. `make dev-ext EXT=core` ran (the extension was already current).
+- Handler cost, minimum of 5 x 20,000 calls through `compile_handler_spec(...).invoker` with an event loop for awaitables, load average 25: the async handler of `dd43135e` 33.71 µs per call, the sync `DiscoveryDocument` handler 2.31 µs per call.
+- End-to-end check: `vtb run` on an app mounting associations, an `AgentPlugin` with an MCP server card, and A2A with `base_url`, served by a debug `vertebra-server` built with `PYO3_PYTHON=.venv/bin/python` in a scratch target directory (the shared `src/rs/target` binary links the system Python 3.13 framework and cannot start this venv). `DiscoveryDocument.response` was patched in the app module to log each call. `/.well-known/assetlinks.json`, `/mcp/server-card`, `/.well-known/mcp.json`, and `/.well-known/agent-card.json` returned 200 with the Python-computed ETags; `If-None-Match` on the association document returned 304; the patched method logged zero calls across those requests and 40,000 load requests.
+
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

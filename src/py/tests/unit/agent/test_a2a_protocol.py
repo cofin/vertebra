@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any, cast
 
 import anyio
-import httpx
+import httpx2
 import pytest
 
 from vertebra.agent.a2a import (
@@ -209,15 +209,11 @@ async def test_a2a_http_handler_agent_card_etag_304_and_rust_discovery() -> None
     )
     assert status_weak == 304
 
-    class MockDiscoveryCache:
-        registered_body: bytes | None = None
-
-        def register_agent_card(self, payload: bytes) -> None:
-            self.registered_body = payload
-
-    cache = MockDiscoveryCache()
-    handler.register_in_discovery_cache(cache)
-    assert cache.registered_body == card.to_json_bytes()
+    document = handler.discovery_document()
+    assert document is not None
+    assert document.path == "/.well-known/agent-card.json"
+    assert document.body == card.to_json_bytes()
+    assert document.etag == etag
 
 
 @pytest.mark.anyio
@@ -272,15 +268,7 @@ async def test_a2a_agent_card_auto_interfaces_and_dynamic_request_url() -> None:
     payload_fwd = decode_json(body_fwd)
     assert payload_fwd["supportedInterfaces"][0]["url"] == "https://mesh.internal.example:8443/a2a"
 
-    class MockDiscoveryCache:
-        registered_body: bytes | None = None
-
-        def register_agent_card(self, payload: bytes) -> None:
-            self.registered_body = payload
-
-    dynamic_cache = MockDiscoveryCache()
-    handler.register_in_discovery_cache(dynamic_cache)
-    assert dynamic_cache.registered_body is None
+    assert handler.discovery_document() is None
 
     static_base_service = A2AService(
         A2AConfig(
@@ -290,13 +278,9 @@ async def test_a2a_agent_card_auto_interfaces_and_dynamic_request_url() -> None:
         )
     )
     static_base_handler = A2AHttpHandler(static_base_service)
-    static_cache = MockDiscoveryCache()
-    static_base_handler.register_in_discovery_cache(static_cache)
-    assert static_cache.registered_body is not None
-    assert (
-        decode_json(static_cache.registered_body)["supportedInterfaces"][0]["url"]
-        == "https://static.agents.example.com/a2a"
-    )
+    static_document = static_base_handler.discovery_document()
+    assert static_document is not None
+    assert decode_json(static_document.body)["supportedInterfaces"][0]["url"] == "https://static.agents.example.com/a2a"
 
 
 @pytest.mark.anyio
@@ -824,7 +808,7 @@ def test_a2a_push_dispatcher_rejects_internal_and_mixed_dns_records(
 async def test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify dispatch pins outbound httpx requests to resolved IP with Host/SNI and blocks DNS swaps."""
+    """Verify dispatch pins outbound requests to the resolved IP with Host/SNI and, with no DNS cache, blocks swaps."""
     current_ips = ["93.184.216.34"]
     monkeypatch.setattr(
         socket,
@@ -833,14 +817,14 @@ async def test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding(
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443)) for ip in current_ips
         ],
     )
-    recorded_requests: list[httpx.Request] = []
+    recorded_requests: list[httpx2.Request] = []
 
-    def _mock_handler(request: httpx.Request) -> httpx.Response:
+    def _mock_handler(request: httpx2.Request) -> httpx2.Response:
         recorded_requests.append(request)
-        return httpx.Response(202, json={"ok": True})
+        return httpx2.Response(202, json={"ok": True})
 
-    transport = httpx.MockTransport(_mock_handler)
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=False, transport=transport)
+    transport = httpx2.MockTransport(_mock_handler)
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=False, transport=transport, dns_ttl_seconds=0)
     dispatcher.set_config(
         "task-pin-1",
         PushNotificationConfig(url="https://webhook.example.com/hooks/a2a", token="test-token-placeholder"),
@@ -1053,3 +1037,74 @@ async def test_a2a_distributed_cache_stores_cross_worker_resubscribe_and_close()
     worker1.close()
     worker2.close()
     shared_sync.close()
+
+
+@pytest.mark.anyio
+async def test_handle_decoded_matches_handle_payload() -> None:
+    """Answer an already decoded 0.3 request or batch with the bytes the raw body path returns."""
+    service = A2AService()
+    owner = AgentContext(identity=CallerIdentity(tenant_id="t", user_id="alice"))
+    sent = await service.handle_message_send(
+        {"message": {"messageId": "m-1", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}}, owner
+    )
+    single = {"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"taskId": sent["taskId"]}}
+    batch = [single, {"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"taskId": "missing"}}]
+    for request in (single, batch):
+        raw = await service.handle_payload(encode_json_bytes(request), owner)
+        assert await service.handle_decoded(request, owner) == raw
+    await service.aclose()
+
+
+class _CountingCache(SyncCacheStore):
+    """In-memory cache that counts writes to owner index keys."""
+
+    def __init__(self) -> None:
+        super().__init__("memory://")
+        self.owner_writes = 0
+
+    def set(self, key: str, value: Any, *args: Any, **kwargs: Any) -> Any:
+        if ":owner:" in key:
+            self.owner_writes += 1
+        return super().set(key, value, *args, **kwargs)
+
+
+def test_cache_task_store_owner_index_is_bounded_and_written_once() -> None:
+    """Write the owner index once per new task and keep at most max_tasks ids in it."""
+    cache = _CountingCache()
+    store = CacheA2ATaskStore(store=cache, max_tasks=3)
+    for index in range(5):
+        task = Task(task_id=f"task-{index}", status=TaskStatus(state="working"))
+        store.save(task, "alice")
+        store.save(task, "alice")
+    assert cache.owner_writes == 5
+    assert [task.task_id for task in store.owned_tasks("alice")] == ["task-2", "task-3", "task-4"]
+    assert not store.blocking_io
+    store.close()
+    cache.close()
+
+
+@pytest.mark.anyio
+async def test_blocking_task_store_runs_off_the_event_loop() -> None:
+    """Call a store that does network I/O from a worker thread inside async handlers."""
+    import threading
+
+    from vertebra.agent.a2a.tasks import A2ATaskStore
+
+    reads: list[int] = []
+
+    class NetworkStore(A2ATaskStore):
+        blocking_io = True
+
+        def get(self, task_id: str, owner_id: str) -> Task:
+            reads.append(threading.get_ident())
+            return super().get(task_id, owner_id)
+
+    service = A2AService(task_store=NetworkStore())
+    owner = AgentContext(identity=CallerIdentity(tenant_id="t", user_id="alice"))
+    sent = await service.handle_message_send(
+        {"message": {"messageId": "m-1", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}}, owner
+    )
+    reads.clear()
+    assert (await service.handle_tasks_get({"taskId": sent["taskId"]}, owner))["taskId"] == sent["taskId"]
+    assert reads and threading.get_ident() not in reads
+    await service.aclose()

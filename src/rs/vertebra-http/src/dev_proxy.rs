@@ -9,11 +9,13 @@ use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
 };
-use http_body_util::{BodyExt, Empty, Full, Limited};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
 
-use crate::assets::{CrossOriginIsolationPolicy, StaticAssetResponse, is_protected_build_metadata};
+use crate::assets::{
+    AssetBody, CrossOriginIsolationPolicy, StaticAssetResponse, is_protected_build_metadata,
+};
 
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -74,7 +76,7 @@ impl DevAssetProxy {
                 return Some(StaticAssetResponse {
                     response: Response::builder()
                         .status(StatusCode::BAD_GATEWAY)
-                        .body(Full::new(Bytes::from_static(
+                        .body(AssetBody::Bytes(Bytes::from_static(
                             b"Frontend development server unavailable",
                         )))
                         .unwrap(),
@@ -131,13 +133,17 @@ impl DevAssetProxy {
             );
         }
 
-        Some(StaticAssetResponse { response, mime })
+        let (parts, body) = response.into_parts();
+        Some(StaticAssetResponse {
+            response: Response::from_parts(parts, AssetBody::Bytes(body)),
+            mime,
+        })
     }
 
     async fn forward(
         &self,
         request: &http::request::Parts,
-    ) -> Option<(Response<Full<Bytes>>, &'static str)> {
+    ) -> Option<(Response<Bytes>, &'static str)> {
         let target = format!("http://{}{}", self.address, request.uri.path_and_query()?)
             .parse::<Uri>()
             .ok()?;
@@ -182,7 +188,7 @@ impl DevAssetProxy {
                 .ok()?
                 .to_bytes()
         };
-        Some((Response::from_parts(parts, Full::new(bytes)), mime))
+        Some((Response::from_parts(parts, bytes), mime))
     }
 }
 

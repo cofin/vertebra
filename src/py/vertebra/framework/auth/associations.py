@@ -1,14 +1,16 @@
 """Apple associated domains and Android Digital Asset Links."""
 
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vertebra.server._discovery import DiscoveryDocument
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
+    from vertebra._vertebra import Request
     from vertebra.framework import App
 
 __all__ = (
@@ -21,6 +23,7 @@ __all__ = (
 _TEAM_ID = re.compile(r"[A-Z0-9]{10}")
 _BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 _ANDROID_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
+_ASSOCIATION_HEADERS = (("Cache-Control", "public, max-age=300"),)
 _FINGERPRINT = re.compile(r"(?:[\dA-Fa-f]{2}:){31}[\dA-Fa-f]{2}|[\dA-Fa-f]{64}", re.ASCII)
 
 
@@ -116,22 +119,31 @@ class AppAssociations(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 def mount_app_associations(app: "App", associations: AppAssociations) -> None:
-    """Publish the configured well-known JSON documents on a Vertebra App."""
-    documents: dict[str, bytes] = {}
+    """Publish the configured well-known JSON documents on a Vertebra App.
+
+    Each document is registered as a sync route and published on the app, so the ingress serves
+    it with its ETag when it runs.
+
+    Raises:
+        ValueError: If a GET route already serves one of the association paths.
+    """
+    bodies: dict[str, bytes] = {}
     if associations.apple:
-        documents["/.well-known/apple-app-site-association"] = encode_json_bytes(associations.apple_document())
+        bodies["/.well-known/apple-app-site-association"] = encode_json_bytes(associations.apple_document())
     if associations.android:
-        documents["/.well-known/assetlinks.json"] = encode_json_bytes(associations.android_document())
+        bodies["/.well-known/assetlinks.json"] = encode_json_bytes(associations.android_document())
     for route in app.handler_index.values():
-        if route.method in {"GET", "ANY"} and route.path in documents:
+        if route.method in {"GET", "ANY"} and route.path in bodies:
             raise ValueError(f"Application association path already registered: {route.path}")
-    for path, body in documents.items():
-        app.get(path)(_document_handler(body))
+    for path, body in bodies.items():
+        document = DiscoveryDocument(path=path, body=body, headers=_ASSOCIATION_HEADERS)
+        app.get(path)(_document_handler(document))
+        app.publish_discovery_document(document)
 
 
-def _document_handler(body: bytes) -> Callable[[], Awaitable[tuple[int, dict[str, str], bytes]]]:
-    async def serve() -> tuple[int, dict[str, str], bytes]:
-        return 200, {"Content-Type": "application/json"}, body
+def _document_handler(document: DiscoveryDocument) -> Callable[["Request"], tuple[int, dict[str, str], bytes]]:
+    def serve(request: "Request") -> tuple[int, dict[str, str], bytes]:
+        return document.response(request.method, request.headers.get("if-none-match") or "")
 
     return serve
 

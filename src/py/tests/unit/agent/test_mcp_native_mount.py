@@ -1,5 +1,6 @@
 """Native MCP route and static Server Card contracts."""
 
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import MCPBindingsConfig
 from vertebra.agent.mcp.server_card import MCPServerCard
-from vertebra.agent.mcp.skills import MCPSkillsConfig
+from vertebra.agent.mcp.skills import MCPSkillsConfig, Skill
 from vertebra.agent.mcp.webmcp import WebMCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework import App
@@ -29,6 +30,7 @@ class NativeRoutes:
     def __init__(self, plugin: AgentPlugin) -> None:
         app = App()
         plugin.mount_native(app)
+        self.app = app
         self.table = RouterTable()
         for entry in app.handler_index.values():
             self.table.add_route(entry.method, entry.path, app._handlers[entry.handler_id], handler_id=entry.handler_id)
@@ -41,7 +43,9 @@ class NativeRoutes:
             return 404, {}, b""
         pairs = headers if isinstance(headers, list) else list((headers or {}).items())
         request = Request.from_parts(method, path, body, handler_id=entry.handler_id, headers=pairs)
-        result = await compile_handler_spec(entry.handler).invoker(request)
+        result = compile_handler_spec(entry.handler).invoker(request)
+        if inspect.isawaitable(result):
+            result = await result
         if isinstance(result, dict):
             return 200, {"content-type": "application/json"}, encode_json_bytes(result)
         status, response_headers, content = result
@@ -231,3 +235,166 @@ async def test_public_manifests_do_not_disclose_guarded_tools_or_protected_skill
         status, _, body = await routes.request("GET", config.webmcp.manifest_path, request_headers)
         assert status == 200
         assert [entry["name"] for entry in decode_json(body)["tools"]] == ["public_tool"]
+
+
+def _published(routes: NativeRoutes) -> dict[str, Any]:
+    return {document.path: document for document in routes.app.discovery_documents}
+
+
+@pytest.mark.anyio
+async def test_mcp_documents_are_published_on_the_app() -> None:
+    card = MCPServerCard(
+        name="com.example/weather",
+        version="1.2.3",
+        description="Weather information for cities.",
+        public_url="https://mcp.example.com/weather",
+        catalog_identifier="urn:air:example.com:mcp:weather",
+    )
+    config = MCPConfig(server_name=card.name, server_version=card.version, webmcp=WebMCPConfig())
+    routes = NativeRoutes(AgentPlugin(AgentPluginConfig(mcp=config, mcp_bindings=MCPBindingsConfig(server_card=card))))
+    assert config.webmcp is not None
+    published = _published(routes)
+    assert set(published) == {
+        "/mcp/server-card",
+        "/.well-known/ai-catalog.json",
+        "/.well-known/mcp.json",
+        "/" + config.webmcp.manifest_path.strip("/"),
+    }
+    for path, document in published.items():
+        status, headers, body = await routes.request("GET", path)
+        assert status == 200 and body == document.body
+        assert headers["content-type"] == document.content_type
+        assert headers["etag"] == document.etag
+        assert {name.lower(): value for name, value in document.headers} == {
+            name: value for name, value in headers.items() if name not in {"content-type", "etag"}
+        }
+    assert dict(published["/mcp/server-card"].headers)["Access-Control-Allow-Origin"] == "*"
+    assert published["/.well-known/ai-catalog.json"].preflight_headers
+
+
+@pytest.mark.anyio
+async def test_well_known_manifest_is_memoized_and_conditional() -> None:
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig()))
+    routes = NativeRoutes(plugin)
+    handler = plugin.mcp_http_handler
+    assert handler is not None
+    assert handler.well_known_document() is handler.well_known_document()
+    _, headers, first = await routes.request("GET", "/.well-known/mcp.json")
+    _, _, second = await routes.request("GET", "/.well-known/mcp.json")
+    assert first is second
+    assert headers["cache-control"] == "public, max-age=60"
+    status, revalidated, empty = await routes.request(
+        "GET", "/.well-known/mcp.json", {"If-None-Match": headers["etag"]}
+    )
+    assert (status, revalidated["etag"], empty) == (304, headers["etag"], b"")
+    assert await routes.request("HEAD", "/.well-known/mcp.json") == (200, headers, b"")
+
+
+@pytest.mark.anyio
+async def test_registry_change_republishes_manifest() -> None:
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig()))
+    routes = NativeRoutes(plugin)
+    before = _published(routes)["/.well-known/mcp.json"]
+
+    def added_tool() -> str:
+        return "added"
+
+    plugin.mcp_registry.register_tool(added_tool)
+    after = _published(routes)["/.well-known/mcp.json"]
+    assert after.etag != before.etag
+    assert "added_tool" in decode_json(after.body)["tools"]
+    _, headers, body = await routes.request("GET", "/.well-known/mcp.json")
+    assert (headers["etag"], body) == (after.etag, after.body)
+
+
+def test_skill_change_republishes_manifest(tmp_path: Path) -> None:
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(), skills=MCPSkillsConfig(paths=(tmp_path,))))
+    routes = NativeRoutes(plugin)
+    assert plugin.skill_catalog is not None
+    assert decode_json(_published(routes)["/.well-known/mcp.json"].body)["skills"] == []
+    plugin.skill_catalog.register_skill(Skill(name="weather-report", description="Report weather", body="# Weather"))
+    assert decode_json(_published(routes)["/.well-known/mcp.json"].body)["skills"] == ["weather-report"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "extra", "expected_status", "expected_allow"),
+    [
+        ("POST", {"Origin": "https://forbidden.example"}, 403, None),
+        ("GET", {}, 405, "POST, OPTIONS"),
+        ("DELETE", {}, 405, "POST, OPTIONS"),
+    ],
+    ids=["disallowed-origin", "stateless-get", "stateless-delete"],
+)
+async def test_native_mount_rejects_early_without_entering_a_task(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    extra: dict[str, str],
+    expected_status: int,
+    expected_allow: str | None,
+) -> None:
+    """Origin and stateless-method rejections answer before the task yield and context build."""
+    import vertebra.agent.mcp.routes as routes_mod
+
+    entered: list[None] = []
+    built: list[None] = []
+
+    async def counting_enter() -> None:
+        entered.append(None)
+
+    original_init = AgentContext.__init__
+
+    def counting_init(self: AgentContext, *args: Any, **kwargs: Any) -> None:
+        built.append(None)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(routes_mod, "enter_request_task", counting_enter)
+    routes = NativeRoutes(AgentPlugin(AgentPluginConfig(mcp=MCPConfig())))
+    monkeypatch.setattr(AgentContext, "__init__", counting_init)
+    headers, body = stateless("tools/list", **extra)
+    status, response_headers, _ = await routes.request(method, "/mcp", headers, body if method == "POST" else b"")
+    assert status == expected_status
+    if expected_allow is not None:
+        assert response_headers["allow"] == expected_allow
+    assert entered == []
+    assert built == []
+
+
+@pytest.mark.anyio
+async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dispatched tools/call constructs exactly one AgentContext and yields once into a task."""
+    import vertebra.agent.mcp.routes as routes_mod
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(), identity_source=HeaderIdentity()))
+
+    async def who() -> str:
+        context = AgentContext.current()
+        assert context is not None
+        return str(context.identity.user_id)
+
+    plugin.mcp_registry.register_tool(who)
+    routes = NativeRoutes(plugin)
+    entered: list[None] = []
+    original_enter = routes_mod.enter_request_task
+
+    async def counting_enter() -> None:
+        entered.append(None)
+        await original_enter()
+
+    built: list[None] = []
+    original_init = AgentContext.__init__
+
+    def counting_init(self: AgentContext, *args: Any, **kwargs: Any) -> None:
+        built.append(None)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(routes_mod, "enter_request_task", counting_enter)
+    monkeypatch.setattr(AgentContext, "__init__", counting_init)
+    headers, body = stateless(
+        "tools/call", {"name": "who", "arguments": {}}, **{"Mcp-Name": "who", "X-Test-Identity": "carol"}
+    )
+    status, _, raw = await routes.request("POST", "/mcp", headers, body)
+    assert status == 200
+    assert "carol" in raw.decode()
+    assert len(built) == 1
+    assert len(entered) == 1

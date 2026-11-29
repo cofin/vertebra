@@ -135,4 +135,14 @@ PY
 
 - With `vtb run` on an `AgentPlugin` app, `curl -i /.well-known/mcp.json` and `curl -i <mcp path>/server-card` return without entering Python. Record the check here.
 
+## Notes & Discoveries
+
+- Done: `discovery_document(path, document, media_type, max_age)` replaces `_DiscoveryDocument`; `_DISCOVERY_CORS` is a tuple of pairs. `MCPHttpHandler` gains `well_known_path`, `webmcp_path`, `well_known_document`, `webmcp_document`, `_invalidate_manifests`, and publication in `mount`; manifest routes are sync `GET` and `HEAD` routes. The Litestar metadata, well-known, and WebMCP handlers are sync with `sync_to_thread=False` and serve the memoized documents.
+- `metadata_response` keeps its signature and wraps `DiscoveryDocument.response` in `MCPHttpResponse`.
+- `test_mcp_core_and_plugin.py` called the old async manifest handlers directly; its two call sites now pass a native `Request` and decode the returned bytes. The file is named in this worksheet's Verification section.
+- Verified: `uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_native_mount.py src/py/tests/unit/agent/test_mcp_core_and_plugin.py src/py/tests/unit/extensions/test_litestar_ecosystem_mcp.py -q` (84 passed); ruff, mypy, pyright clean on the three sources and two test files. Related suites (`test_runtime_and_workflows`, `test_mcp_auth_extensions`, `test_mcp_skills_and_ui_extensions`, `test_vite_and_docs_portal`, `test_starlette_plugin`) pass (194).
+- Measurement, 200 public tools, minimum of 5 repeats, load average 21: `well_known()` 84.05 µs per call, memoized `well_known_document()` 0.031 µs per call.
+- End-to-end check: `vtb run` on an app mounting associations, an `AgentPlugin` with an MCP server card, and A2A with `base_url`, served by a debug `vertebra-server` built with `PYO3_PYTHON=.venv/bin/python` in a scratch target directory (the shared `src/rs/target` binary links the system Python 3.13 framework and cannot start this venv). `DiscoveryDocument.response` was patched in the app module to log each call. `/.well-known/assetlinks.json`, `/mcp/server-card`, `/.well-known/mcp.json`, and `/.well-known/agent-card.json` returned 200 with the Python-computed ETags; `If-None-Match` on the association document returned 304; the patched method logged zero calls across those requests and 40,000 load requests. `oha -n 20000 -c 16 --no-tui` on `/.well-known/mcp.json`: 38,948 requests/s, p50 0.365 ms, p99 1.31 ms (debug build, load average 11).
+- Not done: `docs/reference/mcp.md` and `docs/usage/agent-protocols.md` (chapter spec section 3) are not in this worksheet's file list and were not edited.
+
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

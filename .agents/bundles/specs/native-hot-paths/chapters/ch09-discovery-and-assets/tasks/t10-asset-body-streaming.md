@@ -165,4 +165,21 @@ oha -n 400 -c 16 http://127.0.0.1:8000/module.wasm & sleep 1; ps -o rss= -p "$(p
 - `ResponseBody` is `Either<Full<Bytes>, FrameReceiver>`, so streaming needs no new body type.
 - ch06 and ch08 also edit `response.rs`. This task touches `static_asset_response` and its two call sites.
 
+- Done: `AssetBody`, `StaticAssetResponse { response: Response<AssetBody>, mime }`, `STREAM_THRESHOLD_BYTES`, `STREAM_FRAME_BYTES`, `body_cache_bytes`, `body_cache_file_bytes`, the `head_only` argument at both `response.rs` call sites, `stream_file`, the per-entry and per-sidecar `OnceLock<Bytes>` slots, the `cache_remaining` budget with refund on a lost `OnceLock` race, explicit `Content-Length` on every response, and `AssetBody::Bytes` in `dev_proxy.rs`. The public wrappers read a `File` body fully (`StaticAssetResponse::into_full`).
+- Design change: only fingerprinted files are cached, not `index.html`. A cached body is served with no filesystem call, so a cached `index.html` replaced in place would be served stale until restart, which breaks the t09 rule that an in-place replacement is detected on the next read. `index.html` is read per request; with the precomputed headers `spa_navigation` still drops to about 25 percent of t01.
+- Design change: `stream_file` is a plain function returning `ResponseBody`, and `static_asset_response` stays sync. `stream_file` reads up to 1 MiB per `spawn_blocking` hop (`STREAM_READ_BYTES`) and slices 64 KiB frames from that buffer with `Bytes::slice`. A first version read each 64 KiB frame through `tokio::fs::File` and measured 1.96 ms for `asset_wasm_200`; the 1 MiB hop measures 0.96 ms against a t01 range of 0.52 to 1.14 ms, with no 4 MiB allocation per request.
+- Design change: `static_asset_response` keeps a `Method::HEAD` guard that maps any body to empty, because the dev proxy path does not pass `head_only`.
+- `replaced: AtomicBool` on `IndexedAsset` is the uncacheable flag; it is set whenever a read finds length or mtime changed. A cached body is served without opening the file, so the change is detected by the next uncached read of that entry (a range request or a sidecar miss); `cached_body_is_dropped_after_in_place_replace` covers that sequence.
+- Verified: the six assets tests and two response tests in the blueprint pass with the commands listed in the t09 note; `tests/it/assets_and_observability.rs` passes unchanged.
+
+| Scenario id | t01 baseline | After t10, run 1 | After t10, run 2 |
+| --- | --- | --- | --- |
+| `asset_fingerprinted_200` | 159.09 / 183.56 µs | 1.5490 µs | 2.2613 µs |
+| `asset_wasm_200` | 1.1446 ms / 524.66 µs | 1.9608 ms (64 KiB hops) | 960.48 µs |
+| `asset_wasm_head` | 605.08 / 698.06 µs | 1.2641 µs | 1.4235 µs |
+
+Load average 46 at the start of run 1 and 26 at the start of run 2. `asset_wasm_head` is 0.2 percent and `asset_fingerprinted_200` about 1 percent of t01, both met.
+
+- Not done: the peak RSS check under 16 concurrent `asset_wasm_200` requests against `vtb run`. Next step: serve a 4 MiB `module.wasm` from an isolated frontend directory with the venv-linked server binary and run the `oha -n 400 -c 16` command in this worksheet.
+
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

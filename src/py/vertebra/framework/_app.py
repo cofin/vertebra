@@ -14,7 +14,7 @@ from typing import Any, Literal, cast
 
 import msgspec
 
-from vertebra._vertebra import Response
+from vertebra._vertebra import Response, discovery_publish
 from vertebra.framework._router import (
     Controller,
     Route,
@@ -28,6 +28,7 @@ from vertebra.framework._welcome import WelcomePageRenderer
 from vertebra.framework.di import Container, DependencyGraph
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.procedures import Procedure, ProcedureRouter
+from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._mounts import resolve_mount_target, validate_mount_target_spec
 from vertebra.typing import LifecycleHook
 from vertebra.utils.serializers import encode_grpc_frame_into
@@ -104,6 +105,7 @@ class App:
         "_databases",
         "_debug",
         "_dependencies",
+        "_discovery_documents",
         "_guards",
         "_handler_index",
         "_handlers",
@@ -150,6 +152,7 @@ class App:
         self._handler_index: dict[int, HandlerInfo] = {}
         self._handlers: dict[int, Callable[..., Any]] = {}
         self._mounts: list[tuple[str, Any, str]] = []
+        self._discovery_documents: dict[str, DiscoveryDocument] = {}
         self._openapi_config: Any = None
         self._openapi_builder: Any = None
         self._dependencies: dict[str, Any] = dict(dependencies) if dependencies else {}
@@ -231,6 +234,33 @@ class App:
     def mounts(self) -> tuple[tuple[str, Any, str], ...]:
         """All mounted sub-applications as (prefix, app, protocol) tuples."""
         return tuple(self._mounts)
+
+    @property
+    def discovery_documents(self) -> tuple[DiscoveryDocument, ...]:
+        """Published discovery documents in first-publication order, one per path."""
+        return tuple(self._discovery_documents.values())
+
+    def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
+        """Store a discovery document and hand it to the ingress when one is running.
+
+        A later document at the same path replaces the earlier one. Mounts register their own
+        Python route for the path, which answers whenever the ingress does not hold the document.
+
+        Args:
+            document: The document to publish.
+
+        Returns:
+            Whether the ingress holds the document after the call.
+        """
+        self._discovery_documents[document.path] = document
+        return discovery_publish(
+            document.path,
+            document.body,
+            document.content_type,
+            document.etag,
+            document.headers,
+            document.preflight_headers,
+        )
 
     @property
     def databases(self) -> tuple[Any, ...]:

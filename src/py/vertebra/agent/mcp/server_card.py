@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections.abc import Mapping
 from typing import Any, Final
@@ -10,7 +9,8 @@ from urllib.parse import urlsplit
 
 import msgspec
 
-from vertebra.agent.mcp.models import SUPPORTED_PROTOCOL_VERSIONS, MCPHttpResponse
+from vertebra.agent.mcp.models import SUPPORTED_PROTOCOL_VERSIONS
+from vertebra.server._discovery import DiscoveryDocument
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = ["MCPServerCard"]
@@ -23,12 +23,12 @@ SERVER_CARD_SCHEMA: Final = "https://static.modelcontextprotocol.io/schemas/v1/s
 _SERVER_NAME = re.compile(r"[A-Za-z0-9.-]+/[A-Za-z0-9._-]+")
 _VERSION_RANGE = re.compile(r"^[~^=<>]|[\s,*|]|(?:^|\.)[xX](?:\.|$)")
 _CATALOG_IDENTIFIER = re.compile(r"urn:air:[A-Za-z0-9.-]+:mcp:[A-Za-z0-9._-]+")
-_DISCOVERY_CORS = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-    "Access-Control-Allow-Headers": "If-None-Match, Accept",
-    "Access-Control-Expose-Headers": "ETag",
-}
+_DISCOVERY_CORS = (
+    ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
+    ("Access-Control-Allow-Headers", "If-None-Match, Accept"),
+    ("Access-Control-Expose-Headers", "ETag"),
+)
 
 
 class MCPServerCard(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -100,30 +100,25 @@ class MCPServerCard(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         }
 
 
-class _DiscoveryDocument:
-    """Immutable serialized representation shared by metadata routes."""
+def discovery_document(path: str, document: Mapping[str, Any], media_type: str, max_age: int) -> DiscoveryDocument:
+    """Serialize a public MCP metadata document with discovery CORS headers.
 
-    def __init__(self, document: Mapping[str, Any], media_type: str, max_age: int) -> None:
-        self._body = encode_json_bytes(document)
-        self._headers = {
-            **_DISCOVERY_CORS,
-            "Content-Type": media_type,
-            "Cache-Control": f"public, max-age={max_age}",
-            "ETag": '"' + hashlib.sha256(self._body).hexdigest() + '"',
-        }
+    Args:
+        path: Absolute request path of the document.
+        document: JSON-serializable document.
+        media_type: `Content-Type` of the document.
+        max_age: `Cache-Control` max-age in seconds.
 
-    def response(self, method: str, if_none_match: str = "") -> MCPHttpResponse:
-        """Serve a cached representation with weak ETag comparison for GET and HEAD."""
-        if method == "OPTIONS":
-            return MCPHttpResponse(status=204, headers={**_DISCOVERY_CORS, "Allow": "GET, HEAD, OPTIONS"})
-        matches = any(
-            value.strip().removeprefix("W/") in {"*", self._headers["ETag"]} for value in if_none_match.split(",")
-        )
-        return MCPHttpResponse(
-            status=304 if matches else 200,
-            headers=dict(self._headers),
-            body=b"" if matches or method == "HEAD" else self._body,
-        )
+    Returns:
+        A document whose preflight reply allows cross-origin `GET` and `HEAD`.
+    """
+    return DiscoveryDocument(
+        path=path,
+        body=encode_json_bytes(document),
+        content_type=media_type,
+        headers=(*_DISCOVERY_CORS, ("Cache-Control", f"public, max-age={max_age}")),
+        preflight_headers=(*_DISCOVERY_CORS, ("Allow", "GET, HEAD, OPTIONS")),
+    )
 
 
 def _validate_public_url(value: str) -> None:

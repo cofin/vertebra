@@ -27,6 +27,7 @@ use vertebra_http::{
     batcher::{BatchLimit, RequestBatcher},
     config::{ServerConfig, Topology},
     dispatcher::Dispatcher,
+    realtime::{GrantStore, LocalGrantTable, RealtimeIngress},
     routing::{RouteTable, Router},
     server,
 };
@@ -488,6 +489,16 @@ fn extract_offload_json_from_app(app_obj: &Bound<'_, PyAny>) -> Option<String> {
     val.extract::<String>().ok()
 }
 
+const REALTIME_SINGLE_INGRESS_ERROR: &str =
+    "authorized realtime mounts need one ingress process; use --topology shm or --workers 1";
+
+/// Return `true` when realtime mounts would be split across `SO_REUSEPORT` embedded processes.
+fn realtime_needs_single_ingress(config: &ServerConfig) -> bool {
+    !config.realtime_mounts.is_empty()
+        && config.topology == Topology::Embedded
+        && config.workers.count > 1
+}
+
 async fn run_server(
     #[allow(unused_mut)] mut config: ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -538,7 +549,14 @@ async fn run_server(
         (table, app_path)
     };
 
+    if realtime_needs_single_ingress(&config) {
+        error!("{REALTIME_SINGLE_INGRESS_ERROR}");
+        return Err(REALTIME_SINGLE_INGRESS_ERROR.into());
+    }
+
     let config = Arc::new(config);
+    let realtime_capacity = RealtimeIngress::capacity(&config.realtime_mounts);
+    let mut realtime_grants: Option<Arc<GrantStore>> = None;
 
     #[cfg(not(feature = "python"))]
     let table = {
@@ -608,6 +626,16 @@ async fn run_server(
                     Arc::clone(&dispatcher),
                     server_shutdown_token.clone(),
                 );
+
+                if !config.realtime_mounts.is_empty() {
+                    let table = vertebra_core::realtime::SharedGrantTable::create(
+                        &format!("vertebra-rtg-{}", std::process::id()),
+                        realtime_capacity,
+                    )
+                    .map_err(|err| format!("failed to create realtime grant region: {err}"))?;
+                    factory.set_realtime_grants_env(Some(table.env_value()));
+                    realtime_grants = Some(Arc::new(GrantStore::Shared(table)));
+                }
 
                 let children = factory
                     .spawn_all(&app_path, &config.workers.python_bin)
@@ -684,6 +712,20 @@ async fn run_server(
         info!(bind = %config.bind, "vertebra-server starting (no python)");
     }
 
+    if realtime_grants.is_none() && !config.realtime_mounts.is_empty() {
+        let store = Arc::new(GrantStore::Local(LocalGrantTable::new(realtime_capacity)));
+        if let Some(bridge) = BatchBridge::get() {
+            let sink_store = Arc::downgrade(&store);
+            bridge.set_realtime_grant_sink(Arc::new(move |record| {
+                sink_store.upgrade().map_or(
+                    vertebra_core::realtime::GrantPut::Full,
+                    |store| store.put(record, vertebra_core::realtime::unix_now_ms()),
+                )
+            }));
+        }
+        realtime_grants = Some(store);
+    }
+
     #[cfg(feature = "python")]
     let embedded_consumers = embedded_workers
         .as_ref()
@@ -703,7 +745,14 @@ async fn run_server(
         16384,
     );
 
-    let state = server::ServerState::new(router, dispatcher, Arc::clone(&config), collector_shards);
+    let mut state =
+        server::ServerState::new(router, dispatcher, Arc::clone(&config), collector_shards);
+    if let Some(grants) = realtime_grants.as_ref() {
+        state = state.with_realtime(Arc::new(RealtimeIngress::new(
+            &config.realtime_mounts,
+            Arc::clone(grants),
+        )));
+    }
 
     #[cfg(all(feature = "python", unix))]
     if let Some(shm) = state.dispatcher.shm_dispatcher() {
@@ -751,6 +800,14 @@ async fn run_server(
     {
         bridge.clear_webtransport_sink();
         bridge.clear_discovery_sink();
+    }
+    if let Some(bridge) = BatchBridge::get() {
+        bridge.clear_realtime_grant_sink();
+    }
+    if let Some(grants) = realtime_grants
+        && let GrantStore::Shared(table) = &*grants
+    {
+        table.unlink();
     }
 
     #[cfg(all(feature = "python", unix))]
@@ -821,6 +878,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     config
         .validate_http3()
         .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+
+    #[cfg(all(feature = "python", unix))]
+    if realtime_needs_single_ingress(&config) && !is_embedded_child {
+        error!("{REALTIME_SINGLE_INGRESS_ERROR}");
+        return Err(REALTIME_SINGLE_INGRESS_ERROR.into());
+    }
 
     #[cfg(all(feature = "python", unix))]
     if config.topology == Topology::Embedded && config.workers.count > 1 && !is_embedded_child {

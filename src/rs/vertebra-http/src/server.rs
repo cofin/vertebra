@@ -30,7 +30,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::access_log::AccessLogger;
-use crate::assets::{AssetManager, StaticAssetServeConfig};
+use crate::assets::{AssetDirectoryMode, AssetManager, StaticAssetServeConfig};
 use crate::batcher::PendingRequest;
 use crate::compression::CompressionOffloadConfig;
 use crate::config::{OpenApiCacheConfig, ServerConfig, StaticMountConfig};
@@ -38,6 +38,7 @@ use crate::cors::CompiledCorsOffload;
 use crate::dev_proxy::DevAssetProxy;
 use crate::discovery::{DiscoveryDocument, WellKnownDiscoveryCache};
 use crate::dispatcher::Dispatcher;
+use crate::realtime::RealtimeIngress;
 use crate::h2c::{CleartextProtocol, detect_cleartext_protocol};
 use crate::health::HealthEndpoint;
 use crate::hmr::HmrState;
@@ -61,7 +62,8 @@ pub struct StaticAssetMount {
 }
 
 impl StaticAssetMount {
-    pub fn from_config(cfg: &StaticMountConfig) -> Self {
+    /// Compile a static mount; outside dev mode a directory with a Vite manifest is indexed.
+    pub fn from_config(cfg: &StaticMountConfig, dev_mode: bool) -> Self {
         let trimmed = cfg.path_prefix.trim_matches('/');
         let path_prefix = if trimmed.is_empty() {
             "/".to_string()
@@ -70,6 +72,11 @@ impl StaticAssetMount {
         };
         let serve_cfg = StaticAssetServeConfig {
             spa_fallback: cfg.html_mode,
+            directory_mode: if dev_mode {
+                AssetDirectoryMode::Live
+            } else {
+                AssetDirectoryMode::IndexedWhenManifest
+            },
             ..StaticAssetServeConfig::default()
         };
         let managers = cfg
@@ -230,6 +237,8 @@ pub struct ServerState {
     pub ws_allowed_origins: Vec<String>,
     pub ws_supported_subprotocols: Vec<String>,
     pub ws_mounts: Vec<WsMount>,
+    /// Authorized realtime mounts and their grant store (`None` without a realtime mount).
+    pub realtime: Option<Arc<RealtimeIngress>>,
     /// Bound UDP port of the active HTTP/3 QUIC listener (`None` when inactive).
     pub http3_port: Option<u16>,
 }
@@ -247,7 +256,7 @@ impl ServerState {
         let static_mounts = config
             .static_mounts
             .iter()
-            .map(StaticAssetMount::from_config)
+            .map(|mount| StaticAssetMount::from_config(mount, config.dev_mode))
             .collect();
         let frontend_assets = config
             .frontend_asset_dir
@@ -255,7 +264,21 @@ impl ServerState {
             .filter(|directory| {
                 config.cross_origin_isolation.enabled() && std::path::Path::new(directory).is_dir()
             })
-            .map(|directory| AssetManager::new(Some(directory), None));
+            .map(|directory| {
+                let directory_mode = if config.dev_mode {
+                    AssetDirectoryMode::Live
+                } else {
+                    AssetDirectoryMode::Indexed
+                };
+                AssetManager::with_config(
+                    Some(directory),
+                    None,
+                    StaticAssetServeConfig {
+                        directory_mode,
+                        ..StaticAssetServeConfig::default()
+                    },
+                )
+            });
         let frontend_dev_proxy = config
             .frontend_dev_proxy
             .filter(|address| {
@@ -338,8 +361,15 @@ impl ServerState {
             ws_allowed_origins: Vec::new(),
             ws_supported_subprotocols: Vec::new(),
             ws_mounts: Vec::new(),
+            realtime: None,
             http3_port: None,
         }
+    }
+
+    /// Serve authorized realtime upgrades for the mounts in `realtime`.
+    pub fn with_realtime(mut self, realtime: Arc<RealtimeIngress>) -> Self {
+        self.realtime = Some(realtime);
+        self
     }
 
     /// Set the bound UDP HTTP/3 QUIC port on this `ServerState`.
