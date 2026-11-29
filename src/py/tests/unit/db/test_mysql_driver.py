@@ -47,6 +47,7 @@ from vertebra.db import (
     InterfaceError,
     NotFoundError,
     OperationalError,
+    PoolExhaustedError,
     ProgrammingError,
     QueryCancelledError,
     SerializationFailure,
@@ -2796,13 +2797,12 @@ class _RecordingBroker:
         self.release_calls = 0
         self.events: list[str] = []
 
-    def acquire(self, pid: int, *, timeout_ms: int = 5000) -> _RecordingLease:
+    def acquire(self, pid: int, *, timeout_ms: int = 5000) -> _RecordingLease | None:
         _ = (pid, timeout_ms)
         self.acquire_calls += 1
         self.events.append("acquire")
         if self.refuse:
-            msg = "broker lease refused"
-            raise RuntimeError(msg)
+            return None
         return _RecordingLease(self)
 
 
@@ -2813,14 +2813,13 @@ class _AsyncRecordingBroker:
         self.release_calls = 0
         self.events: list[str] = []
 
-    async def acquire(self, pid: int, *, timeout_ms: int = 5000) -> _RecordingLease:
+    async def acquire(self, pid: int, *, timeout_ms: int = 5000) -> _RecordingLease | None:
         _ = (pid, timeout_ms)
         await asyncio.sleep(0)
         self.acquire_calls += 1
         self.events.append("acquire")
         if self.refuse:
-            msg = "broker lease refused"
-            raise RuntimeError(msg)
+            return None
         return _RecordingLease(self)
 
 
@@ -2993,7 +2992,7 @@ async def test_mysql_driver_broker_lease_lifecycle(
     mysql_server: MySQLWireTestServer,
     mode: str,
 ) -> None:
-    """Verify broker leases are acquired once per client, released on close or drop, and skipped when refused or absent."""
+    """Verify broker leases are acquired once per client, released on close or drop, skipped when absent; refusals raise."""
     cfg = MySQLConfig.from_url(mysql_server.dsn)
     unused_broker = _RecordingBroker()
 
@@ -3022,13 +3021,15 @@ async def test_mysql_driver_broker_lease_lifecycle(
         refused_broker = _RecordingBroker(refuse=True)
         refused_drv = SyncMySQLDriver(cfg, broker=refused_broker)
         try:
-            refused_drv.connect()
-            assert refused_drv.select("SELECT 1 AS a") == [{"a": 1}]
+            with pytest.raises(PoolExhaustedError):
+                refused_drv.connect()
             assert refused_broker.acquire_calls == 1
-            assert refused_broker.release_calls == 0
+            refused_broker.refuse = False
+            assert refused_drv.select("SELECT 1 AS a") == [{"a": 1}]
+            assert refused_broker.acquire_calls == 2
         finally:
             refused_drv.close()
-        assert refused_broker.release_calls == 0
+        assert refused_broker.release_calls == 1
 
         drop_broker = _RecordingBroker()
         ephemeral = SyncMySQLDriver(cfg, broker=drop_broker)
@@ -3064,13 +3065,16 @@ async def test_mysql_driver_broker_lease_lifecycle(
         refused_async_broker = _AsyncRecordingBroker(refuse=True)
         refused_async_drv = AsyncMySQLDriver(cfg, broker=refused_async_broker)
         try:
+            with pytest.raises(PoolExhaustedError):
+                await refused_async_drv.connect()
+            assert refused_async_broker.acquire_calls == 1
+            refused_async_broker.refuse = False
             await refused_async_drv.connect()
             assert await refused_async_drv.select("SELECT 1 AS a") == [{"a": 1}]
-            assert refused_async_broker.acquire_calls == 1
-            assert refused_async_broker.release_calls == 0
+            assert refused_async_broker.acquire_calls == 2
         finally:
             await refused_async_drv.close()
-        assert refused_async_broker.release_calls == 0
+        assert refused_async_broker.release_calls == 1
 
         drop_async_broker = _AsyncRecordingBroker()
         ephemeral_async = AsyncMySQLDriver(cfg, broker=drop_async_broker)

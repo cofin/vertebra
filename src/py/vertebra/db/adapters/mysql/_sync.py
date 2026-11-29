@@ -568,7 +568,12 @@ class SyncMySQLDriver(SyncDatabaseDriver[MySQLConfig]):
         connect_kwargs = build_mysql_client_kwargs(self.config, token)
         client = mod.SyncMySQLClient(**connect_kwargs)
         if self._has_broker:
-            self._attach_checkout_lease(client)
+            try:
+                self._attach_checkout_lease(client)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    client.close()
+                raise
         self._client = client
         self._client_token = token
         self._owns_client = True

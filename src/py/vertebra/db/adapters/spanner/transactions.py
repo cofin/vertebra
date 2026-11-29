@@ -624,7 +624,7 @@ class AsyncSpannerTransaction:
         if not statements:
             return []
         batch_json = SpannerCore.encode_batch_dml_json(statements, dialect=self._driver.dialect)
-        lease = self._driver._acquire_pid_lease()
+        lease = await self._driver._acquire_pid_lease_async()
         try:
             res = await self._handle.execute_batch_dml(batch_json, request_tag)
             return [int(c) for c in res]

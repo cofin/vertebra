@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
+import logging
+import os
+import secrets
+import sys
 import threading
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, overload
 from urllib.parse import urlparse
 
 from vertebra._vertebra import LeaseBroker
@@ -48,6 +53,7 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.valkey.driver import AsyncValkeyDriver, SyncValkeyDriver
 
 __all__ = (
+    "BROKER_NAME_ENV",
     "REGISTERED_CONFIG_TYPES",
     "SCHEME_REGISTRY",
     "AnyDatabaseConfig",
@@ -126,6 +132,14 @@ SCHEME_REGISTRY: dict[str, type[AnyDatabaseConfig]] = {
 }
 
 
+BROKER_NAME_ENV: Final = "VERTEBRA_BROKER_SHM_NAME"
+"""Environment variable naming the shared-memory broker segment a process tree shares."""
+
+_BROKER_ATTACH_ERRORS: Final = (OSError, RuntimeError, TimeoutError, ValueError)
+
+_logger = logging.getLogger(__name__)
+
+
 class DatabaseRegistry:
     """Named registry of configured database, cache, analytics, and cloud dialer instances."""
 
@@ -167,17 +181,17 @@ class DatabaseRegistry:
 
     @classmethod
     def default_broker(cls, *, pool_size: int = 32, max_overflow: int = 16) -> Any:
-        """Return the process-wide shared Rust SHM LeaseBroker."""
+        """Return the process-wide shared-memory LeaseBroker.
+
+        Processes started by ``vtb run``, and processes that share ``VERTEBRA_BROKER_SHM_NAME``
+        (which a standalone script exports to the processes it starts), draw on one connection
+        budget. ``_resolve_default_broker`` documents the order.
+        """
         broker = cls._DEFAULT_BROKER
         if broker is None:
             with cls._CLASS_LOCK:
                 if cls._DEFAULT_BROKER is None:
-                    env_broker = LeaseBroker.from_env()
-                    cls._DEFAULT_BROKER = (
-                        env_broker
-                        if env_broker is not None
-                        else LeaseBroker(pool_size=pool_size, max_overflow=max_overflow)
-                    )
+                    cls._DEFAULT_BROKER = cls._resolve_default_broker(pool_size, max_overflow)
                 broker = cls._DEFAULT_BROKER
         return broker
 
@@ -399,6 +413,57 @@ class DatabaseRegistry:
             return cast("AnySyncDatabaseDriver", config.build_sync_driver(self))
         msg = f"Unsupported config type: {type(config)!r}"
         raise TypeError(msg)
+
+    @staticmethod
+    def _resolve_default_broker(pool_size: int, max_overflow: int) -> LeaseBroker:
+        """Return the broker this process shares pools through.
+
+        Under ``vtb run`` the supervisor's segment arrives as ``VERTEBRA_BROKER_SHM_FD``. Otherwise a
+        process attaches to the segment named by ``VERTEBRA_BROKER_SHM_NAME``, creating it when absent,
+        so every process that inherits or sets the name shares one connection budget. A process with
+        neither creates a segment named ``/vtb-pool-<pid>-<random>``, exports its name for the
+        processes it starts, and unlinks it at exit. Platforms without named shared memory keep an
+        in-process broker.
+
+        ``VERTEBRA_BROKER_POOL_SIZE`` and ``VERTEBRA_BROKER_MAX_OVERFLOW`` override the sizes, as they
+        do for ``vtb run`` workers.
+
+        Args:
+            pool_size: Primary lease slots for a segment this process creates.
+            max_overflow: Burst lease slots for a segment this process creates.
+
+        Returns:
+            The process-wide broker.
+        """
+        inherited = LeaseBroker.from_env()
+        if inherited is not None:
+            return inherited
+        pool_size = int(os.environ.get("VERTEBRA_BROKER_POOL_SIZE", pool_size))
+        max_overflow = int(os.environ.get("VERTEBRA_BROKER_MAX_OVERFLOW", max_overflow))
+        if sys.platform == "win32":
+            return LeaseBroker(pool_size=pool_size, max_overflow=max_overflow)
+        name = os.environ.get(BROKER_NAME_ENV)
+        if name:
+            try:
+                return LeaseBroker.open_named(name)
+            except _BROKER_ATTACH_ERRORS:
+                broker, _ = LeaseBroker.open_or_create_named(name, pool_size, max_overflow)
+                return broker
+        name = f"/vtb-pool-{os.getpid()}-{secrets.token_hex(3)}"
+        try:
+            broker, _ = LeaseBroker.open_or_create_named(name, pool_size, max_overflow)
+        except _BROKER_ATTACH_ERRORS as exc:
+            _logger.warning("shared-memory broker %s unavailable, pools stay per process: %s", name, exc)
+            return LeaseBroker(pool_size=pool_size, max_overflow=max_overflow)
+        os.environ[BROKER_NAME_ENV] = name
+        atexit.register(DatabaseRegistry._unlink_owned_broker, broker, os.getpid())
+        return broker
+
+    @staticmethod
+    def _unlink_owned_broker(broker: LeaseBroker, owner_pid: int) -> None:
+        """Unlink the named broker segment at exit, only in the process that created it."""
+        if os.getpid() == owner_pid:
+            broker.unlink()
 
 
 @overload

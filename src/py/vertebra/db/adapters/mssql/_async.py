@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
@@ -19,7 +18,6 @@ from vertebra.db.arrow import (
     ArrowCursor,
 )
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._common import _lease_releaser
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
@@ -101,7 +99,8 @@ class AsyncMSSQLDriver(AsyncDatabaseDriver[MSSQLConfig]):
 
     async def connect(self) -> Self:
         """Ensure the underlying native `AsyncMSSQLClient` is ready with a fresh Entra token if configured."""
-        if self._client is None or getattr(self._client, "closed", False):
+        created = self._client is None or getattr(self._client, "closed", False)
+        if created:
             token = await self.config.resolve_aad_token_async()
             self._client = MSSQLCore.create_async_rust_client(
                 self.config,
@@ -113,7 +112,15 @@ class AsyncMSSQLDriver(AsyncDatabaseDriver[MSSQLConfig]):
         else:
             await self._refresh_aad_token_async()
         if self._broker is not None:
-            await self._attach_checkout_lease_async(self._client)
+            try:
+                await self._attach_checkout_lease_async(self._client)
+            except BaseException:
+                opened = self._client
+                if created and opened is not None:
+                    with contextlib.suppress(Exception):
+                        await opened.close()
+                    self._client = None
+                raise
         self._closed = False
         return self
 
@@ -181,31 +188,6 @@ class AsyncMSSQLDriver(AsyncDatabaseDriver[MSSQLConfig]):
         if self._closed or self._client is None or bool(getattr(self._client, "closed", False)):
             msg = "AsyncMSSQLDriver is closed"
             raise OperationalError(msg)
-
-    async def _acquire_broker_lease_async(self, timeout_ms: int = 5000, bind_key_hash: int = 0) -> Any:
-        broker = self._broker
-        if broker is None:
-            return None
-        plan = self._lease_plan()
-        if plan.has_acquire:
-            try:
-                if plan.acquire_is_coroutine:
-                    return await broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-                return broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-            except RuntimeError:
-                return None
-        lease_table = getattr(broker, "lease_table", None)
-        if lease_table is not None:
-            with contextlib.suppress(RuntimeError):
-                return lease_table.acquire(os.getpid())
-        return None
-
-    async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int = 5000) -> bool:
-        lease = await self._acquire_broker_lease_async(timeout_ms)
-        if lease is None:
-            return False
-        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
-        return True
 
     async def _execute_cursor(
         self,

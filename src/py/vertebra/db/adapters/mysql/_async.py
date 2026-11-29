@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Self
@@ -28,7 +27,7 @@ from vertebra.db.driver import (
     NotFoundError,
     OperationalError,
 )
-from vertebra.db.driver._common import MYSQL_DIALECT_TAG, _lease_releaser
+from vertebra.db.driver._common import MYSQL_DIALECT_TAG
 
 if TYPE_CHECKING:
     from vertebra._mysql import AsyncMySQLCursor
@@ -544,30 +543,11 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             msg = "AsyncMySQLDriver is closed"
             raise OperationalError(msg)
 
-    async def _acquire_broker_lease_async(self, timeout_ms: int = 5000, bind_key_hash: int = 0) -> Any:
-        broker = self._broker
-        if broker is None:
-            return None
-        plan = self._lease_plan()
-        if plan.has_acquire:
-            try:
-                if plan.acquire_is_coroutine:
-                    return await broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-                return broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-            except RuntimeError:
-                return None
-        lease_table = getattr(broker, "lease_table", None)
-        if lease_table is not None:
-            with contextlib.suppress(RuntimeError):
-                return lease_table.acquire(os.getpid())
-        return None
-
-    async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int = 5000) -> bool:
-        lease = await self._acquire_broker_lease_async(timeout_ms)
-        if lease is None:
-            return False
-        client.attach_lease(_lease_releaser(self._broker, self._lease_plan(), lease))
-        return True
+    def _discard_unleased_client(self, client: Any) -> None:
+        """Forget a client whose checkout lease was refused so the next ``connect`` opens a fresh one."""
+        if self._client is client:
+            self._client = None
+            self._client_token = None
 
     def _create_native_client(self, token: str | None, *, skip_iam_sync: bool = False) -> Any:
         mod = MySQLCore.require_native_module()
@@ -607,7 +587,11 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             token = self.config.resolve_iam_password_sync(force_refresh=force_refresh)
         client = self._create_native_client(token)
         if self._has_broker:
-            self._attach_checkout_lease(client)
+            try:
+                self._attach_checkout_lease(client)
+            except BaseException:
+                self._discard_unleased_client(client)
+                raise
         return client
 
     async def _close_owned_client_async(self) -> None:
@@ -643,7 +627,13 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             token = await self.config.resolve_iam_password_async(force_refresh=force_refresh)
         client = self._create_native_client(token, skip_iam_sync=True)
         if self._has_broker:
-            await self._attach_checkout_lease_async(client)
+            try:
+                await self._attach_checkout_lease_async(client)
+            except BaseException:
+                self._discard_unleased_client(client)
+                with contextlib.suppress(Exception):
+                    await client.close()
+                raise
         return client
 
     async def _refresh_client_after_auth_error(self) -> None:

@@ -131,7 +131,7 @@ class OpenAPIGenerator(SchemaEmitter):
             )
 
         if isinstance(node, PrimitiveType):
-            return self._primitive_schema(node.kind)
+            return self._primitive_schema(node)
 
         if isinstance(node, ArrayType):
             return {"type": "array", "items": self._type_to_schema(node.item)}
@@ -176,7 +176,11 @@ class OpenAPIGenerator(SchemaEmitter):
         return {}
 
     @staticmethod
-    def _primitive_schema(kind: str) -> dict[str, Any]:
+    def _primitive_schema(node: PrimitiveType) -> dict[str, Any]:
+        if node.kind == "number" and node.format == "integer":
+            return {"type": "integer"}
+        if node.kind == "string" and node.format:
+            return {"type": "string", "format": node.format}
         mapping = {
             "string": {"type": "string"},
             "number": {"type": "number"},
@@ -184,7 +188,7 @@ class OpenAPIGenerator(SchemaEmitter):
             "null": {"type": "null"},
             "Uint8Array": {"type": "string", "format": "binary"},
         }
-        return mapping.get(kind, {})
+        return mapping.get(node.kind, {})
 
     @staticmethod
     def _apply_constraints(

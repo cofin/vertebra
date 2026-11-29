@@ -493,7 +493,7 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         )
         if table_parts is not None and not parameters and hasattr(client, "read_table_arrow"):
             project_id, dataset_id, table_id = table_parts
-            lease = self._acquire_pid_lease()
+            lease = await self._acquire_pid_lease_async()
             try:
                 raw_cursor = await client.read_table_arrow(
                     project_id,
@@ -545,7 +545,7 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
             default_project=self.project_id,
             default_dataset=self.dataset_id,
         )
-        lease = self._acquire_pid_lease()
+        lease = await self._acquire_pid_lease_async()
         try:
             res = await client.append_arrow(parent_table, ipc_bytes, mode)
             return int(res.get("appended_rows", 0))

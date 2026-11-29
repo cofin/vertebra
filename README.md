@@ -14,7 +14,7 @@
 </div>
 
 > [!WARNING]
-> Vertebra is experimental software. APIs and behavior may change without notice, and this project may be archived at any time.
+> Vertebra is experimental software. APIs and behavior may change without notice.
 
 Vertebra combines a Rust HTTP server, a typed Python web framework, database and object storage drivers, a frontend bundler, and a TypeScript client in one package. Serve existing ASGI, WSGI, or RSGI apps (Litestar, FastAPI, Starlette, Flask, Django) directly and adopt compiled routing, Rust middleware offload, native drivers, and shared-memory worker pools gradually.
 
@@ -84,7 +84,7 @@ vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
 
 ### Databases & Caching
 - **Sync & async drivers**: PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, Redis, and Valkey.
-- **Shared-memory connection broker**: Share bounded connection pools, compiled statement caches, and crash-safe lease reclamation across worker processes (`vtb broker serve`, `?broker=true`, and SQLSpec `Proxy*Config`).
+- **Shared connection pools**: Processes share bounded connection budgets, compiled statement caches, and crash-safe lease reclamation over shared memory: workers under `vtb run`, and the processes a standalone script starts, with no server running (`?broker=true` and SQLSpec `Proxy*Config`).
 - **Pipelines & analytics**: Statement pipelining, Arrow results, DataFusion queries, change feeds, and Cloud SQL, AlloyDB, AWS RDS, and Azure Entra dialers.
 - **ORM & SQL integrations**: Drop-in support for SQLSpec, SQLAlchemy, Advanced Alchemy, and Django database backends.
 
@@ -111,7 +111,6 @@ vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
 vtb init my-project          # Scaffold a new project
 vtb dev app:app              # Run with live reload
 vtb run app:app --workers 4  # Run a native or ASGI/WSGI/RSGI app
-vtb broker serve             # Run the shared-memory DB connection broker
 vtb workers run              # Run background queue workers
 vtb js build                 # Bundle frontend assets
 vtb js generate-types        # Generate TypeScript/Zod types from routes

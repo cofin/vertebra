@@ -24,6 +24,7 @@ from vertebra._vertebra import (
     InterfaceError,
     NotFoundError,
     OperationalError,
+    PoolExhaustedError,
     ProgrammingError,
     QueryCancelledError,
     SerializationFailure,
@@ -1852,13 +1853,12 @@ class _RecordingBroker:
         self.release_calls: int = 0
         self._generation: int = 0
 
-    def acquire(self, pid: int, *, timeout_ms: int = 5000, bind_key_hash: int = 0) -> _RecordingLeaseGrant:
-        """Record an acquire attempt and either raise `RuntimeError` or return a grant."""
+    def acquire(self, pid: int, *, timeout_ms: int = 5000, bind_key_hash: int = 0) -> _RecordingLeaseGrant | None:
+        """Record an acquire attempt and return ``None`` on refusal, as the native broker does at its timeout."""
         _ = (pid, timeout_ms, bind_key_hash)
         self.acquire_calls += 1
         if self.refuse:
-            msg = "broker slot pool exhausted"
-            raise RuntimeError(msg)
+            return None
         self._generation += 1
         return _RecordingLeaseGrant(slot_index=0, generation=self._generation)
 
@@ -1885,8 +1885,8 @@ class _AsyncRecordingBroker:
         """Return the number of recorded release calls."""
         return self._inner.release_calls
 
-    async def acquire(self, pid: int, *, timeout_ms: int = 5000, bind_key_hash: int = 0) -> _RecordingLeaseGrant:
-        """Record an async acquire attempt and either raise `RuntimeError` or return a grant."""
+    async def acquire(self, pid: int, *, timeout_ms: int = 5000, bind_key_hash: int = 0) -> _RecordingLeaseGrant | None:
+        """Record an async acquire attempt and return ``None`` on refusal or a grant."""
         await asyncio.sleep(0)
         return self._inner.acquire(pid, timeout_ms=timeout_ms, bind_key_hash=bind_key_hash)
 
@@ -2020,11 +2020,15 @@ def test_sync_mssql_driver_checkout_lease_lifecycle(scenario: str) -> None:
         elif scenario == "refused":
             broker = _RecordingBroker(refuse=True)
             driver = SyncMSSQLDriver(server.dsn, broker=broker)
-            driver.connect()
+            with pytest.raises(PoolExhaustedError):
+                driver.connect()
             assert broker.acquire_calls == 1
+            assert broker.release_calls == 0
+            broker.refuse = False
+            driver.connect()
             assert driver.select("SELECT 1 AS a") == [{"a": 1}]
             driver.close()
-            assert broker.release_calls == 0
+            assert broker.release_calls == 1
         else:
             broker = _RecordingBroker()
             dropped_driver: Any = SyncMSSQLDriver(server.dsn, broker=broker)
@@ -2073,11 +2077,15 @@ async def test_async_mssql_driver_checkout_lease_lifecycle(
         elif scenario == "refused":
             broker = broker_cls(refuse=True)
             driver = AsyncMSSQLDriver(server.dsn, broker=broker)
-            await driver.connect()
+            with pytest.raises(PoolExhaustedError):
+                await driver.connect()
             assert broker.acquire_calls == 1
+            assert broker.release_calls == 0
+            _set_refuse(broker, refuse=False)
+            await driver.connect()
             assert await driver.select("SELECT 1 AS a") == [{"a": 1}]
             await driver.close()
-            assert broker.release_calls == 0
+            assert broker.release_calls == 1
         else:
             broker = broker_cls()
             dropped_driver: Any = AsyncMSSQLDriver(server.dsn, broker=broker)
@@ -2089,3 +2097,9 @@ async def test_async_mssql_driver_checkout_lease_lifecycle(
             assert broker.release_calls == 1
     finally:
         server.close()
+
+
+def _set_refuse(broker: Any, *, refuse: bool) -> None:
+    """Toggle refusal on a sync or async recording broker double."""
+    target = getattr(broker, "_inner", broker)
+    target.refuse = refuse

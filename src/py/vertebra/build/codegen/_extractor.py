@@ -1,9 +1,13 @@
 """Runtime type extraction from route handler annotations."""
 
 import dataclasses
+import datetime
+import decimal
+import enum
 import inspect
 import types
 import typing
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable, Iterator
 from typing import Any, get_args, get_origin
 
@@ -24,10 +28,24 @@ from vertebra.build.codegen._ir import (
     UnionType,
     UnknownType,
 )
+from vertebra.build.codegen.markers import ParameterMarker
 
 __all__ = ("TypeExtractor",)
 
 _NODEFAULT = msgspec.NODEFAULT
+
+_OPTIONAL_PARAMETER = ParameterMarker(required=False)
+"""Marker attached to a handler parameter that has a default, so validators treat it as optional."""
+
+_STRING_FORMATS: tuple[tuple[type[Any], str], ...] = (
+    (uuid.UUID, "uuid"),
+    (datetime.datetime, "date-time"),
+    (datetime.date, "date"),
+    (datetime.time, "time"),
+    (datetime.timedelta, "duration"),
+    (decimal.Decimal, "decimal"),
+)
+"""Python types msgspec encodes as strings, with their JSON Schema format, most specific first."""
 
 
 class TypeExtractor:
@@ -41,7 +59,9 @@ class TypeExtractor:
         """Convert a single Python type annotation into a TypeNode."""
         if annotation is None or annotation is type(None):
             return PrimitiveType("null")
-        if annotation is int or annotation is float:
+        if annotation is int:
+            return PrimitiveType("number", format="integer")
+        if annotation is float:
             return PrimitiveType("number")
         if annotation is str:
             return PrimitiveType("string")
@@ -86,6 +106,11 @@ class TypeExtractor:
             return self._from_literal(args)
 
         if inspect.isclass(annotation):
+            if issubclass(annotation, enum.Enum):
+                return self._from_literal(tuple(member.value for member in annotation))
+            for python_type, string_format in _STRING_FORMATS:
+                if issubclass(annotation, python_type):
+                    return PrimitiveType("string", format=string_format)
             if self._is_msgspec_struct(annotation):
                 return self._from_msgspec_struct(annotation)
             if dataclasses.is_dataclass(annotation):
@@ -109,7 +134,10 @@ class TypeExtractor:
             if name in {"self", "cls"}:
                 continue
             annotation = hints.get(name, parameter.annotation)
-            params[name] = self.from_hint(annotation)
+            node = self.from_hint(annotation)
+            if parameter.default is not inspect.Parameter.empty:
+                node = AnnotatedType(base=node, metadata=(_OPTIONAL_PARAMETER,))
+            params[name] = node
 
         return_annotation = hints.get("return", signature.return_annotation)
         return_type = self.from_hint(return_annotation)

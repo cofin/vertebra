@@ -25,6 +25,7 @@ from vertebra.db import (
     IntegrityError,
     NotFoundError,
     OperationalError,
+    PoolExhaustedError,
     ProgrammingError,
     SyncDatabaseDriver,
 )
@@ -1286,8 +1287,7 @@ class _RecordingBroker:
     def acquire(self, pid: int, timeout_ms: int = 5000) -> Any:
         self.acquired.append((pid, timeout_ms))
         if self.fail_acquire:
-            msg = "broker saturated"
-            raise RuntimeError(msg)
+            return None
         return self.lease
 
     def release(self, slot_index: int, generation: int) -> None:
@@ -1389,21 +1389,14 @@ def test_lease_releaser_holds_no_driver_reference() -> None:
 @pytest.mark.parametrize(
     ("broker_mode", "expected_attached"),
     [
-        ("refused", False),
         ("none", False),
         ("granted", True),
     ],
 )
 def test_attach_checkout_lease_behavior(broker_mode: str, expected_attached: bool) -> None:
-    """_attach_checkout_lease attaches a callable on granted acquire and skips on refusal or no broker."""
+    """_attach_checkout_lease attaches a callable on granted acquire and skips when no broker is attached."""
     client = _RecordingLeaseClient()
-    broker: _RecordingBroker | None
-    if broker_mode == "refused":
-        broker = _RecordingBroker(fail_acquire=True)
-    elif broker_mode == "none":
-        broker = None
-    else:
-        broker = _RecordingBroker(lease=_RecordingSlotLease(slot_index=8, generation=6))
+    broker = None if broker_mode == "none" else _RecordingBroker(lease=_RecordingSlotLease(slot_index=8, generation=6))
 
     driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
     attached = driver._attach_checkout_lease(client, timeout_ms=250)
@@ -1419,6 +1412,29 @@ def test_attach_checkout_lease_behavior(broker_mode: str, expected_attached: boo
         assert broker.released == [(8, 6)]
     else:
         assert client.attached == []
+
+
+def test_attach_checkout_lease_raises_when_the_broker_refuses() -> None:
+    """A refused checkout lease raises ``PoolExhaustedError`` and attaches nothing."""
+    client = _RecordingLeaseClient()
+    broker = _RecordingBroker(fail_acquire=True)
+    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
+
+    with pytest.raises(PoolExhaustedError, match=r"within 0\.25s"):
+        driver._attach_checkout_lease(client, timeout_ms=250)
+
+    assert broker.acquired[0][1] == 250
+    assert client.attached == []
+
+
+def test_lease_wait_defaults_to_thirty_seconds_without_an_acquire_timeout() -> None:
+    """A config without ``acquire_timeout`` waits 30 seconds for a lease, matching the native pools."""
+    broker = _RecordingBroker(lease=_RecordingSlotLease(slot_index=1, generation=1))
+    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
+
+    driver._acquire_broker_lease()
+
+    assert broker.acquired[0][1] == 30_000
 
 
 def test_acquire_broker_lease_calls_recording_broker() -> None:

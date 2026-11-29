@@ -211,19 +211,13 @@ class _BaseValidatorEmitter(SchemaEmitter):
         elif isinstance(node, ObjectType):
             base = self._render_inline_object(node)
         elif isinstance(node, PrimitiveType):
-            base = {
-                "string": f"{p}.string()",
-                "number": f"{p}.number()",
-                "boolean": f"{p}.boolean()",
-                "null": f"{p}.null()",
-                "Uint8Array": self._uint8_expr,
-            }.get(node.kind, f"{p}.unknown()")
+            base = self._primitive_expr(node)
         elif isinstance(node, ArrayType):
             base = f"{p}.array({self._node_to_expr(node.item)})"
         elif isinstance(node, TupleType):
             base = f"{p}.tuple([{', '.join(self._node_to_expr(item) for item in node.items)}])"
         elif isinstance(node, UnionType):
-            base = f"{p}.union([{', '.join(self._node_to_expr(variant) for variant in node.variants)}])"
+            base = self._render_union(node)
         elif isinstance(node, LiteralType):
             base = f"{p}.literal({encode_json(node.value)})"
         elif isinstance(node, GenericType):
@@ -236,6 +230,21 @@ class _BaseValidatorEmitter(SchemaEmitter):
         else:
             base = f"{p}.unknown()"
         return self._apply_constraints(base, extra_constraints)
+
+    def _primitive_expr(self, node: PrimitiveType) -> str:
+        """Render a scalar validator from its kind, ignoring ``format``."""
+        p = self._prefix
+        return {
+            "string": f"{p}.string()",
+            "number": f"{p}.number()",
+            "boolean": f"{p}.boolean()",
+            "null": f"{p}.null()",
+            "Uint8Array": self._uint8_expr,
+        }.get(node.kind, f"{p}.unknown()")
+
+    def _render_union(self, node: UnionType) -> str:
+        """Render a union validator over every variant."""
+        return f"{self._prefix}.union([{', '.join(self._node_to_expr(variant) for variant in node.variants)}])"
 
     def _wrap_optional(self, expr: str) -> str:
         raise NotImplementedError

@@ -575,8 +575,8 @@ def render_shm_broker(p: DiagramPalette) -> str:
             72,
             160,
             58,
-            "BrokerHost",
-            "vtb broker serve",
+            "Broker",
+            "created by vtb run",
             p,
             subtitle_mono=True,
         )

@@ -47,60 +47,6 @@ def prefix() -> str:
     return f"live{time.monotonic_ns()}:"
 
 
-async def _await_subscription(store: AsyncCacheStore, prefix: str, receive: Any) -> None:
-    """Publish a probe on a ``relay:`` channel under ``prefix`` until ``receive()`` yields it.
-
-    Args:
-        store: Store used to publish the probe.
-        prefix: Key prefix whose ``relay:*`` pattern the subscriber listens on.
-        receive: Zero-argument coroutine function returning the subscriber's next ``(channel, payload)``.
-    """
-    probe = f"{prefix}relay:probe"
-    async with asyncio.timeout(5):
-        while True:
-            await store.append_capped(f"{prefix}log:probe", b"p", maxlen=1, ttl=60, channel=probe)
-            try:
-                channel, _ = await asyncio.wait_for(receive(), 0.05)
-            except TimeoutError:
-                continue
-            if channel == probe:
-                return
-
-
-async def _events(hub: HubCapture, count: int, *, timeout: float = 5.0) -> list[dict[str, Any]]:
-    """Collect captured hub ``event`` frames until ``count`` distinct ``(topic, id, seq)`` triples arrive."""
-    seen: dict[tuple[str, str, int], dict[str, Any]] = {}
-    async with asyncio.timeout(timeout):
-        while len(seen) < count:
-            for frame in hub.frames():
-                if frame["op"] == "event":
-                    seen.setdefault((frame["topic"], frame["id"], frame["seq"]), frame)
-            await asyncio.sleep(0.01)
-    return list(seen.values())
-
-
-async def _await_relay(hub: HubCapture, store: AsyncCacheStore, prefix: str) -> None:
-    """Append probe entries to the ``rel:probe`` topic until one reaches the hub through the relay, then clear the capture.
-
-    Args:
-        hub: Capture recording hub control frames.
-        store: Store on another connection used to append the probes.
-        prefix: Key prefix of the broker under test.
-    """
-    async with asyncio.timeout(5):
-        while True:
-            await store.append_capped(
-                f"{prefix}log:rel:probe",
-                _encode_entry(_LogEntry("probe", "", 0, b"")),
-                maxlen=1,
-                ttl=60,
-                channel=f"{prefix}relay:rel:probe",
-            )
-            await asyncio.sleep(0.05)
-            if any(f["op"] == "event" and f["topic"] == "rel:probe" for f in hub.frames()):
-                return
-
-
 async def test_capped_log_round_trip_and_relay_listener(
     shared_stores: tuple[AsyncCacheStore, AsyncCacheStore], prefix: str
 ) -> None:
@@ -188,3 +134,57 @@ async def test_shared_attach_with_a_cursor_outside_the_live_log_is_exceeded(
     assert marker.prelude == b"event: resync\ndata:\n\n"
     assert marker.topic.startswith("exc:s~")
     assert ("end", marker.topic) in ops
+
+
+async def _await_subscription(store: AsyncCacheStore, prefix: str, receive: Any) -> None:
+    """Publish a probe on a ``relay:`` channel under ``prefix`` until ``receive()`` yields it.
+
+    Args:
+        store: Store used to publish the probe.
+        prefix: Key prefix whose ``relay:*`` pattern the subscriber listens on.
+        receive: Zero-argument coroutine function returning the subscriber's next ``(channel, payload)``.
+    """
+    probe = f"{prefix}relay:probe"
+    async with asyncio.timeout(5):
+        while True:
+            await store.append_capped(f"{prefix}log:probe", b"p", maxlen=1, ttl=60, channel=probe)
+            try:
+                channel, _ = await asyncio.wait_for(receive(), 0.05)
+            except TimeoutError:
+                continue
+            if channel == probe:
+                return
+
+
+async def _events(hub: HubCapture, count: int, *, timeout: float = 5.0) -> list[dict[str, Any]]:
+    """Collect captured hub ``event`` frames until ``count`` distinct ``(topic, id, seq)`` triples arrive."""
+    seen: dict[tuple[str, str, int], dict[str, Any]] = {}
+    async with asyncio.timeout(timeout):
+        while len(seen) < count:
+            for frame in hub.frames():
+                if frame["op"] == "event":
+                    seen.setdefault((frame["topic"], frame["id"], frame["seq"]), frame)
+            await asyncio.sleep(0.01)
+    return list(seen.values())
+
+
+async def _await_relay(hub: HubCapture, store: AsyncCacheStore, prefix: str) -> None:
+    """Append probe entries to the ``rel:probe`` topic until one reaches the hub through the relay, then clear the capture.
+
+    Args:
+        hub: Capture recording hub control frames.
+        store: Store on another connection used to append the probes.
+        prefix: Key prefix of the broker under test.
+    """
+    async with asyncio.timeout(5):
+        while True:
+            await store.append_capped(
+                f"{prefix}log:rel:probe",
+                _encode_entry(_LogEntry("probe", "", 0, b"")),
+                maxlen=1,
+                ttl=60,
+                channel=f"{prefix}relay:rel:probe",
+            )
+            await asyncio.sleep(0.05)
+            if any(f["op"] == "event" and f["topic"] == "rel:probe" for f in hub.frames()):
+                return

@@ -1,8 +1,9 @@
-"""Zod TypeScript validation schema generator with Litestar v2/v3 marker and JSON Schema support."""
+"""Zod 4 TypeScript validation schema generator with Litestar v2/v3 marker and JSON Schema support."""
 
 from collections.abc import Sequence
 
 from vertebra.build.codegen._emitter import _BaseValidatorEmitter
+from vertebra.build.codegen._ir import LiteralType, PrimitiveType, UnionType
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("ZodGenerator",)
@@ -17,9 +18,19 @@ _ZOD_CONSTRAINTS: dict[str, str] = {
     "max_length": "max",
 }
 
+_ZOD_FORMATS: dict[tuple[str, str], str] = {
+    ("number", "integer"): "z.int()",
+    ("string", "uuid"): "z.uuid()",
+    ("string", "date-time"): "z.iso.datetime({ offset: true, local: true })",
+    ("string", "date"): "z.iso.date()",
+    ("string", "time"): "z.iso.time()",
+    ("string", "duration"): "z.iso.duration()",
+}
+"""Zod 4 validators for formatted scalars; aware and naive msgspec datetimes both validate."""
+
 
 class ZodGenerator(_BaseValidatorEmitter):
-    """Generate Zod schemas from RouteMetadata, TypeNode IR, or JSON Schema dictionaries."""
+    """Generate Zod 4 schemas from RouteMetadata, TypeNode IR, or JSON Schema dictionaries."""
 
     __slots__ = ()
 
@@ -32,7 +43,16 @@ class ZodGenerator(_BaseValidatorEmitter):
         return f"{expr}.optional()"
 
     def _render_record(self, value_expr: str) -> str:
-        return f"z.record({value_expr})"
+        return f"z.record(z.string(), {value_expr})"
+
+    def _primitive_expr(self, node: PrimitiveType) -> str:
+        return _ZOD_FORMATS.get((node.kind, node.format)) or super()._primitive_expr(node)
+
+    def _render_union(self, node: UnionType) -> str:
+        values = [variant.value for variant in node.variants if isinstance(variant, LiteralType)]
+        if len(values) == len(node.variants) and all(isinstance(value, str) for value in values):
+            return f"z.enum({encode_json(values)})"
+        return super()._render_union(node)
 
     def _apply_constraints(self, base: str, constraints: Sequence[tuple[str, object]]) -> str:
         result = base

@@ -20,6 +20,8 @@ All notable changes to Vertebra are documented on this page.
 
 ### Changed
 
+- Generated Zod schemas use the Zod 4 API and require `zod` 4 or later: integers render as `z.int()`, UUIDs as `z.uuid()`, dates and datetimes as `z.iso.date()` and `z.iso.datetime()`, string enums as `z.enum()`, and records as `z.record(z.string(), value)`. Handler parameters with defaults are optional in generated schemas and types, and OpenAPI output carries `integer` and string formats.
+- Processes a standalone script starts share one shared-memory connection broker without `vtb run`: the first process creates a named segment and exports `VERTEBRA_BROKER_SHM_NAME`, and child processes attach to it. `VERTEBRA_BROKER_POOL_SIZE` and `VERTEBRA_BROKER_MAX_OVERFLOW` size it.
 - The `MCPTaskStore` and `CacheMCPTaskStore` state methods (`create`, `get`, `list_for_owner`, `require_input`, `submit_input`, `submit_input_responses`, `cancel`, `cancel_if_active`, `complete`, `fail`, `prune_expired`) are coroutines. Await them from tool code. `CacheMCPTaskStore` takes an `AsyncCacheStore`, and `close()` is `async def aclose()`.
 - MCP, A2A, and `AgentChatController` turn streams on native routes attach to the ingress SSE hub. `MCPCore.log` reaches every live session, including streams held through another worker. On the hub transport, the counts returned by `MCPCore.log` and `notify_resource_updated` are the streams published to, not the clients that received the frame.
 - Renamed the MCP session-revision constants exported from `vertebra.agent.mcp`: `MCP_FALLBACK_SESSION_VERSION` is `MCP_SESSION_PROTOCOL_VERSION`, `LEGACY_PROTOCOL_VERSIONS` is `SESSION_PROTOCOL_VERSIONS`, and `LEGACY_ONLY_METHODS` is `SESSION_ONLY_METHODS`. `NegotiatedProtocol.modern` is `NegotiatedProtocol.stateless`. The old names are removed.
@@ -28,11 +30,14 @@ All notable changes to Vertebra are documented on this page.
 
 ### Fixed
 
+- A shared-memory broker lease that timed out no longer lets the query run without a lease. The checkout waits up to the driver's `acquire_timeout` (30 seconds by default, previously a fixed 5) and raises `PoolExhaustedError`, closing any connection it opened, so the database never sees more connections than the budget allows.
+- Async drivers no longer block the event loop while waiting for a shared-memory broker lease. A wait used to stall the whole loop, including the tasks holding leases, until the 5-second timeout. The four async adapters now share one lease path.
 - SSE streams from `SseStreamBroker.open_stream` on native routes keep running past their first frame; the keepalive wait no longer needs a current asyncio task.
 - Documentation diagrams display the image for the selected light or dark palette.
 
 ### Removed
 
+- Removed the `vtb broker` command (`serve` and `status`). `vtb run` creates the shared-memory broker and hands it to its workers, and pooled drivers work in any Python process without a server. `BrokerHost` remains available as a library class.
 - Removed the extras for frameworks and libraries an application installs itself: `litestar`, `starlette`, `fastapi`, `flask`, `django`, `django-spanner`, `sqlspec`, `adk`, `alchemy`, `sqlalchemy-duckdb`, `sqlalchemy-gcp`, `pydantic`, `attrs`, `polars`, `pandas`, and the Litestar plugin extras `queues`, `security`, `autowire`, `email`, `mcp`, `vite`, `asyncapi`, and `htmx`. Install the package itself (for example `uv add litestar-mcp`); using an integration without it raises `MissingDependencyError` naming that package. `pyyaml` is a core dependency, and the `a2a` extra installs `grpcio` without `grpcio-tools`.
 - Removed the built-in `vertebra.agent.okf` and `vertebra.agent.knowledge_catalog` modules and their agent package exports. Use the [Open Knowledge Format tooling](https://github.com/open-knowledge-format/open-knowledge-format) for bundles and [Google Cloud Data Agent Kit](https://docs.cloud.google.com/knowledge-catalog/docs/curate-context-sets-data-agent-kit) for publishing context sets.
 - Removed the `httpx` and `google-genai` extras. `GoogleGenAIProvider(client=<genai.Client>)` no longer accepts an SDK client; pass an `AsyncHttpClient` or nothing. `UrllibBridgeTransport` is removed; the stdio bridge uses `PooledBridgeTransport`. `PushNotificationDispatcher(transport=...)` is removed; deliveries go to the configured URL on one native client that enforces the public address policy at connect time (the private policy, which still refuses link-local addresses, when `allow_insecure_webhooks` is set), and `http_client` must be an `AsyncHttpClient` with `address_policy="public"` unless `allow_insecure_webhooks` is set, which accepts any `AsyncHttpRequester`.

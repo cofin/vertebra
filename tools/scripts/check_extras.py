@@ -82,6 +82,116 @@ _APP_PROVIDED_DISTS: frozenset[str] = frozenset(
 _APP_PROVIDED_DIST_PREFIX = "litestar-"
 
 
+_DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
+
+
+def find_extras_mismatches(repo_root: Path) -> list[str]:
+    """Compare optional imports under ``src/py/vertebra`` against ``pyproject.toml`` extras.
+
+    Args:
+        repo_root: Repository root containing ``pyproject.toml`` and ``src/py/vertebra``.
+
+    Returns:
+        Sorted list of human-readable parity mismatch descriptions.
+    """
+    pyproject_path = repo_root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return [f"Missing pyproject.toml at {pyproject_path}"]
+
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    project = data.get("project", {})
+    core_deps: set[str] = {
+        _normalize_dist_name(dep) for dep in project.get("dependencies", []) if isinstance(dep, str) and dep.strip()
+    }
+    raw_optional = project.get("optional-dependencies", {})
+    declared_extras: dict[str, set[str]] = {}
+    package_to_extras: dict[str, set[str]] = {}
+    for extra_name, deps in raw_optional.items():
+        if not isinstance(deps, list):
+            continue
+        pkg_set = {_normalize_dist_name(dep) for dep in deps if isinstance(dep, str) and dep.strip()}
+        declared_extras[extra_name] = pkg_set
+        for pkg in pkg_set:
+            package_to_extras.setdefault(pkg, set()).add(extra_name)
+
+    source_root = repo_root / "src" / "py" / "vertebra"
+    if not source_root.is_dir():
+        return [f"Missing source directory at {source_root}"]
+
+    mismatches: list[str] = []
+    used_extras: set[str] = set()
+
+    for py_path in sorted(source_root.rglob("*.py")):
+        rel_path = py_path.relative_to(repo_root).as_posix()
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        visitor = _OptionalImportVisitor(rel_path)
+        visitor.visit(tree)
+
+        for usage in visitor.usages:
+            if usage.explicit_extra is not None:
+                if usage.explicit_extra not in declared_extras:
+                    mismatches.append(f"{usage.rel_path}:{usage.lineno}: undeclared extra {usage.explicit_extra!r}")
+                else:
+                    used_extras.add(usage.explicit_extra)
+                continue
+
+            resolved: tuple[str | None, str | None] | None = None
+            label = ""
+            if usage.module_name is not None:
+                resolved = _resolve_module_target(usage.module_name)
+                label = usage.module_name
+            elif usage.explicit_package is not None:
+                resolved = _resolve_package_target(usage.explicit_package)
+                label = usage.explicit_package
+
+            if resolved is None:
+                continue
+
+            mapped_extra, dist_name = resolved
+            if mapped_extra is not None:
+                if mapped_extra not in declared_extras:
+                    mismatches.append(
+                        f"{usage.rel_path}:{usage.lineno}: optional import {label!r} requires undeclared extra {mapped_extra!r}"
+                    )
+                else:
+                    used_extras.add(mapped_extra)
+                continue
+
+            if dist_name is not None:
+                if dist_name in core_deps:
+                    continue
+                if dist_name in package_to_extras:
+                    used_extras.update(package_to_extras[dist_name])
+                else:
+                    mismatches.append(
+                        f"{usage.rel_path}:{usage.lineno}: optional import {label!r} (package {dist_name!r}) is missing from pyproject.toml"
+                    )
+
+    for extra_name in sorted(declared_extras):
+        if extra_name not in used_extras:
+            mismatches.append(f"pyproject.toml: optional extra {extra_name!r} has no importers under src/py/vertebra")
+
+    return sorted(set(mismatches))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint verifying bidirectional pyproject extras parity."""
+    parser = argparse.ArgumentParser(description="Verify bidirectional pyproject.toml optional extras parity.")
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parents[2],
+        help="Repository root containing pyproject.toml and src/py/vertebra",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    mismatches = find_extras_mismatches(args.repo_root.resolve())
+    if mismatches:
+        for item in mismatches:
+            sys.stderr.write(f"{item}\n")
+        return 1
+    return 0
+
+
 def _is_app_provided_module(module_name: str) -> bool:
     """Return whether ``module_name`` belongs to a package the user's app installs."""
     if module_name.split(".", 1)[0].startswith(_APP_PROVIDED_MODULE_PREFIX):
@@ -92,9 +202,6 @@ def _is_app_provided_module(module_name: str) -> bool:
 def _is_app_provided_dist(dist_name: str) -> bool:
     """Return whether the normalized distribution ``dist_name`` is one the user's app installs."""
     return dist_name in _APP_PROVIDED_DISTS or dist_name.startswith(_APP_PROVIDED_DIST_PREFIX)
-
-
-_DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
 
 
 @dataclass(frozen=True)
@@ -312,113 +419,6 @@ def _resolve_package_target(package_name: str) -> tuple[str | None, str | None] 
         slug = sub.lstrip("_")
         return slug, f"vertebra-{slug}"
     return None, _normalize_dist_name(package_name)
-
-
-def find_extras_mismatches(repo_root: Path) -> list[str]:
-    """Compare optional imports under ``src/py/vertebra`` against ``pyproject.toml`` extras.
-
-    Args:
-        repo_root: Repository root containing ``pyproject.toml`` and ``src/py/vertebra``.
-
-    Returns:
-        Sorted list of human-readable parity mismatch descriptions.
-    """
-    pyproject_path = repo_root / "pyproject.toml"
-    if not pyproject_path.is_file():
-        return [f"Missing pyproject.toml at {pyproject_path}"]
-
-    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    project = data.get("project", {})
-    core_deps: set[str] = {
-        _normalize_dist_name(dep) for dep in project.get("dependencies", []) if isinstance(dep, str) and dep.strip()
-    }
-    raw_optional = project.get("optional-dependencies", {})
-    declared_extras: dict[str, set[str]] = {}
-    package_to_extras: dict[str, set[str]] = {}
-    for extra_name, deps in raw_optional.items():
-        if not isinstance(deps, list):
-            continue
-        pkg_set = {_normalize_dist_name(dep) for dep in deps if isinstance(dep, str) and dep.strip()}
-        declared_extras[extra_name] = pkg_set
-        for pkg in pkg_set:
-            package_to_extras.setdefault(pkg, set()).add(extra_name)
-
-    source_root = repo_root / "src" / "py" / "vertebra"
-    if not source_root.is_dir():
-        return [f"Missing source directory at {source_root}"]
-
-    mismatches: list[str] = []
-    used_extras: set[str] = set()
-
-    for py_path in sorted(source_root.rglob("*.py")):
-        rel_path = py_path.relative_to(repo_root).as_posix()
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        visitor = _OptionalImportVisitor(rel_path)
-        visitor.visit(tree)
-
-        for usage in visitor.usages:
-            if usage.explicit_extra is not None:
-                if usage.explicit_extra not in declared_extras:
-                    mismatches.append(f"{usage.rel_path}:{usage.lineno}: undeclared extra {usage.explicit_extra!r}")
-                else:
-                    used_extras.add(usage.explicit_extra)
-                continue
-
-            resolved: tuple[str | None, str | None] | None = None
-            label = ""
-            if usage.module_name is not None:
-                resolved = _resolve_module_target(usage.module_name)
-                label = usage.module_name
-            elif usage.explicit_package is not None:
-                resolved = _resolve_package_target(usage.explicit_package)
-                label = usage.explicit_package
-
-            if resolved is None:
-                continue
-
-            mapped_extra, dist_name = resolved
-            if mapped_extra is not None:
-                if mapped_extra not in declared_extras:
-                    mismatches.append(
-                        f"{usage.rel_path}:{usage.lineno}: optional import {label!r} requires undeclared extra {mapped_extra!r}"
-                    )
-                else:
-                    used_extras.add(mapped_extra)
-                continue
-
-            if dist_name is not None:
-                if dist_name in core_deps:
-                    continue
-                if dist_name in package_to_extras:
-                    used_extras.update(package_to_extras[dist_name])
-                else:
-                    mismatches.append(
-                        f"{usage.rel_path}:{usage.lineno}: optional import {label!r} (package {dist_name!r}) is missing from pyproject.toml"
-                    )
-
-    for extra_name in sorted(declared_extras):
-        if extra_name not in used_extras:
-            mismatches.append(f"pyproject.toml: optional extra {extra_name!r} has no importers under src/py/vertebra")
-
-    return sorted(set(mismatches))
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint verifying bidirectional pyproject extras parity."""
-    parser = argparse.ArgumentParser(description="Verify bidirectional pyproject.toml optional extras parity.")
-    parser.add_argument(
-        "--repo-root",
-        type=Path,
-        default=Path(__file__).resolve().parents[2],
-        help="Repository root containing pyproject.toml and src/py/vertebra",
-    )
-    args = parser.parse_args(list(argv) if argv is not None else None)
-    mismatches = find_extras_mismatches(args.repo_root.resolve())
-    if mismatches:
-        for item in mismatches:
-            sys.stderr.write(f"{item}\n")
-        return 1
-    return 0
 
 
 if __name__ == "__main__":
