@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from tests.unit.conftest import Resp3FakeServer
+
 
 @contextmanager
 def _shm_segment(prefix: str = "vtb-test-cache") -> Iterator[str]:
@@ -156,6 +158,25 @@ async def test_cache_store_exposes_scheme(backend_kind: str, expected: str, tmp_
         finally:
             sync_store.close()
             await async_store.aclose()
+
+
+@pytest.mark.parametrize("scheme", ["redis", "valkey"])
+def test_get_many_pipelines_gets_on_resp_store(scheme: str, resp3_server: Resp3FakeServer) -> None:
+    """A Valkey or Redis store answers ``get_many`` with one pipelined ``GET`` per distinct key."""
+    url = resp3_server.redis_url if scheme == "redis" else resp3_server.valkey_url
+    store = SyncCacheStore(url, key_prefix="vtb:many:")
+    try:
+        store.set("alpha", b"one")
+        store.set("beta", b"two")
+        sent = len(resp3_server.commands)
+
+        assert store.get_many(["alpha", "missing", "beta", "alpha"]) == {"alpha": b"one", "beta": b"two"}
+        assert store.get_many([]) == {}
+
+        gets = [command for command in resp3_server.commands[sent:] if command[0].upper() == b"GET"]
+        assert [command[1] for command in gets] == [b"vtb:many:alpha", b"vtb:many:missing", b"vtb:many:beta"]
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file", "memory+shm"])

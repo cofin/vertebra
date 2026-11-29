@@ -198,6 +198,13 @@ for capacity in (10, 1024):
 - The private read helper is `_read_shared(session_id, last_event_id) -> tuple[bool, list[_StoredFrame] | None]`, where the flag reports whether a head exists. `replay_after_checked` returns the base result when it is false. `_read_window` returns every readable record for gap replays.
 - A gap with an empty cursor stays a gap even when pending frames exist; pending frames are consulted only for a non-empty cursor.
 - Measurement (load average 7.7, debug build): before 8.2 µs at capacity 10 and 385.1 µs at 1024; after 4.4 µs and 4.2 µs. Capacity 1024 is 92 times faster, and the 1024 to 10 ratio is 0.95.
+- Security review of a0ec13b2: a stale or unknown `Last-Event-ID` made `_scan_for` walk from `top` to `floor` with one blocking `get` per slot, up to `replay_capacity` round trips per request. Cursor resolution is now bounded:
+  - A stored record with an id also writes `i:{session_id}:{epoch}:{event_id}` holding its sequence, with the slot's TTL. `close_session` deletes these keys, and with `ttl_seconds=None` the eviction step reads the evicted slot and deletes its index key.
+  - `_locate` tries the in-memory hint, then the index key (one `get`). Only an index miss scans, and the scan reads at most `_SCAN_LIMIT = 64` of the newest slots in one `get_many`. A cursor not found there is a gap.
+  - `_find_top` probes forward at most `_SLOT_PROBES` slots. Slot ranges are read with `get_many` in batches of `_FETCH_BATCH = 128`.
+  - An unknown cursor at capacity 1024 now costs at most 4 store calls: head, forward probe, index, and one batched scan. `test_cache_sse_cursor_resolution_costs_bounded_store_calls` covers four cases: unknown, index miss beyond the scan, an indexed deep cursor, and an index miss near the top.
+- Steady-state publish is now 5 store calls (`get`, `add`, index `set`, head `set`, `delete`), not 4; with `ttl_seconds=None` it is 6. Measurement (load average 13, debug build): 5.5 µs at capacity 10 and 5.4 µs at 1024.
+- `SyncCacheStore.get_many` on a Valkey or Redis store without L1 sends all its `GET`s in one `execute_pipeline` round trip. `test_get_many_pipelines_gets_on_resp_store` checks the wire result against the in-repo RESP fake server. It cannot observe that the `GET`s share one round trip.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 3.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4 and 2.5.

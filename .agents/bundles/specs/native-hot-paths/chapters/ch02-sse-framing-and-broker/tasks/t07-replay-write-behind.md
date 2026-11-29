@@ -206,6 +206,8 @@ Before this task the script needs the `scheme` line removed.
 - `close` takes an optional `timeout: float = 5.0`.
 - The two knowledge chapters are updated. Their `verified` lists gain the entry for this work when the coordinator commits it, because this worker does not commit.
 - Measurement (load average 7.7, debug build): 7591 µs per publish on the caller thread before (script without the `scheme` line), 4 µs after.
+- `SseStreamBroker.areplay_after_checked` and `areplay_after` are async forms of the sync reads. `CacheSseStreamBroker` runs them through `asyncio.to_thread` when the store is not `memory` or `shm`. Follower and byte-stream resume already load their prefix with `asyncio.to_thread` for those stores. `test_cache_sse_async_replay_reads_network_store_off_loop` checks that no store call lands on the loop thread.
+- The sync `replay_after_checked`, `replay_after`, and `replay_subscription` keep their signatures (contract C8), so a caller on an event loop still blocks for their bounded store calls. Moving the A2A shared-broker poll (`A2AService._poll_updates`, `stream_resubscribe`) and `AgentController.get_turn_stream` to the async forms is a ch04 edit.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 3.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2, 2.4, and 3.

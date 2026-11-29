@@ -34,6 +34,8 @@ _QUEUE_SLOTS: Final = 128
 _KEEPALIVE: Final = b": keepalive\n\n"
 _TOMBSTONE: Final = b"\x00"
 _SLOT_PROBES: Final = 64
+_SCAN_LIMIT: Final = 64
+_FETCH_BATCH: Final = 128
 _HEAD_ATTEMPTS: Final = 8
 _MAX_HINTS: Final = 4096
 _INLINE_SCHEMES: Final = frozenset({"memory", "shm"})
@@ -390,6 +392,14 @@ class SseStreamBroker:
             if buffer is None:
                 return [] if not last_event_id else None
             return buffer.replay_since_checked(last_event_id)
+
+    async def areplay_after_checked(self, session_id: str, last_event_id: str) -> list[SseFrame] | None:
+        """Return ``replay_after_checked`` for a caller on an event loop without blocking it."""
+        return self.replay_after_checked(session_id, last_event_id)
+
+    async def areplay_after(self, session_id: str, last_event_id: str) -> SseReplay:
+        """Return ``replay_after`` for a caller on an event loop without blocking it."""
+        return self.replay_after(session_id, last_event_id)
 
     def follow(self, session_id: str, last_event_id: str | None = None) -> "SseSubscription":
         """Follow a session's frames through a lossless replay-log cursor.
@@ -1061,6 +1071,10 @@ class CacheSseStreamBroker(SseStreamBroker):
 
         Frames this broker published that the writer thread has not stored yet
         are included. ``None`` means the cursor is unknown or no longer retained.
+        The read costs a bounded number of store calls: a cursor that neither
+        the hint nor the id index resolves is looked for only among the newest
+        ``_SCAN_LIMIT`` slots. On a network store these calls block, so event-loop
+        callers use ``areplay_after_checked``.
         """
         with self._lock:
             pending = list(self._pending.get(session_id, {}).items())
@@ -1082,6 +1096,18 @@ class CacheSseStreamBroker(SseStreamBroker):
         if window is None:
             return super().replay_after(session_id, last_event_id)
         return SseReplay(self._merge(window, pending, ""), gap=True)
+
+    async def areplay_after_checked(self, session_id: str, last_event_id: str) -> list[SseFrame] | None:
+        """Return ``replay_after_checked``, reading a network store on a worker thread."""
+        if self._write_behind:
+            return await asyncio.to_thread(self.replay_after_checked, session_id, last_event_id)
+        return self.replay_after_checked(session_id, last_event_id)
+
+    async def areplay_after(self, session_id: str, last_event_id: str) -> SseReplay:
+        """Return ``replay_after``, reading a network store on a worker thread."""
+        if self._write_behind:
+            return await asyncio.to_thread(self.replay_after, session_id, last_event_id)
+        return self.replay_after(session_id, last_event_id)
 
     def close_session(self, session_id: str) -> None:
         """Close active SSE streams and delete the session's shared replay log."""
@@ -1280,12 +1306,14 @@ class CacheSseStreamBroker(SseStreamBroker):
                 del self._torn[session_id]
         if torn:
             seq = self._claim(session_id, epoch, seq, _TOMBSTONE) or seq
-        self._claim(session_id, epoch, seq, record)
+        self._claim(session_id, epoch, seq, record, frame.id)
 
-    def _claim(self, session_id: str, epoch: str, after: int, value: bytes) -> int | None:
+    def _claim(self, session_id: str, epoch: str, after: int, value: bytes, event_id: str = "") -> int | None:
         """Claim the first free slot after ``after``, store ``value`` there, and advance the head.
 
-        A value the store refuses becomes a tombstone in the same slot.
+        A value the store refuses becomes a tombstone in the same slot. A stored
+        record with an ``event_id`` also writes the id index key, so a cursor
+        resolves to its slot with one ``get``.
 
         Returns:
             The claimed sequence, or ``None`` when every probe found a taken slot.
@@ -1311,9 +1339,16 @@ class CacheSseStreamBroker(SseStreamBroker):
         else:
             logger.error("SSE replay log for session %r found no free slot after %d probes", session_id, _SLOT_PROBES)
             return None
+        if event_id and value != _TOMBSTONE:
+            store.set(self._index_key(session_id, epoch, event_id), b"%d" % seq, ttl=ttl)
         store.set(self._head_key(session_id), f"{epoch}:{seq}".encode("ascii"), ttl=ttl)
         if seq > self.replay_capacity:
-            store.delete(self._slot_key(session_id, epoch, seq - self.replay_capacity))
+            evicted = self._slot_key(session_id, epoch, seq - self.replay_capacity)
+            if ttl is None:
+                old = _decode_slot(store.get(evicted))
+                if old is not None and old.id:
+                    store.delete(self._index_key(session_id, epoch, old.id))
+            store.delete(evicted)
         return seq
 
     def _head_key(self, session_id: str) -> str:
@@ -1321,6 +1356,9 @@ class CacheSseStreamBroker(SseStreamBroker):
 
     def _slot_key(self, session_id: str, epoch: str, seq: int) -> str:
         return f"{self.key_prefix}f:{session_id}:{epoch}:{seq}"
+
+    def _index_key(self, session_id: str, epoch: str, event_id: str) -> str:
+        return f"{self.key_prefix}i:{session_id}:{epoch}:{event_id}"
 
     def _read_head(self, session_id: str) -> tuple[str, int] | None:
         raw = self._store.get(self._head_key(session_id))
@@ -1341,13 +1379,57 @@ class CacheSseStreamBroker(SseStreamBroker):
         return None
 
     def _find_top(self, session_id: str, epoch: str, head_seq: int) -> tuple[int, dict[int, bytes]]:
-        """Probe forward from the head, which out-of-order writers can leave behind the newest slot."""
+        """Probe forward from the head, which out-of-order writers can leave behind the newest slot.
+
+        Writers give up after ``_SLOT_PROBES`` taken slots, so the probe stops there too.
+        """
         top = head_seq
         seen: dict[int, bytes] = {}
-        while (raw := self._store.get(self._slot_key(session_id, epoch, top + 1))) is not None:
+        for _ in range(_SLOT_PROBES):
+            raw = self._store.get(self._slot_key(session_id, epoch, top + 1))
+            if raw is None:
+                break
             top += 1
             seen[top] = raw
         return top, seen
+
+    def _fetch(self, session_id: str, epoch: str, seqs: Iterable[int], seen: dict[int, bytes]) -> None:
+        """Load the slots in ``seqs`` missing from ``seen`` with batched ``get_many`` calls."""
+        missing = [seq for seq in seqs if seq not in seen]
+        store = self._store
+        for offset in range(0, len(missing), _FETCH_BATCH):
+            batch = {self._slot_key(session_id, epoch, seq): seq for seq in missing[offset : offset + _FETCH_BATCH]}
+            for key, raw in store.get_many(list(batch)).items():
+                seen[batch[key]] = raw
+
+    def _locate(
+        self, session_id: str, epoch: str, event_id: str, top: int, floor: int, seen: dict[int, bytes]
+    ) -> int | None:
+        """Return the slot holding ``event_id``, or ``None`` when it is unknown or evicted.
+
+        The per-session hint and the id index key answer in memory or with one
+        ``get``. Only an index miss scans, and the scan reads at most
+        ``_SCAN_LIMIT`` of the newest slots in one batch; a cursor not found
+        there reads as a gap.
+        """
+        with self._lock:
+            hint = self._hints.get(session_id)
+        if hint is not None and hint[0] == event_id and hint[1] == epoch and floor <= hint[2] <= top:
+            return hint[2]
+        raw = self._store.get(self._index_key(session_id, epoch, event_id))
+        if raw is not None and raw.isdigit():
+            seq = int(raw)
+            if seq < floor:
+                return None
+            if seq <= top:
+                return seq
+        low = max(floor, top - _SCAN_LIMIT)
+        self._fetch(session_id, epoch, range(top, low, -1), seen)
+        for seq in range(top, low, -1):
+            record = _decode_slot(seen.get(seq))
+            if record is not None and record.id == event_id:
+                return seq
+        return None
 
     def _read_shared(self, session_id: str, last_event_id: str) -> tuple[bool, list[_StoredFrame] | None]:
         """Read the shared records after a cursor.
@@ -1367,42 +1449,19 @@ class CacheSseStreamBroker(SseStreamBroker):
                 return True, None
             start = 1
         else:
-            with self._lock:
-                hint = self._hints.get(session_id)
-            if hint is not None and hint[0] == last_event_id and hint[1] == epoch and floor <= hint[2] <= top:
-                start = hint[2] + 1
-            else:
-                found = self._scan_for(session_id, epoch, last_event_id, top, floor, seen)
-                if found is None:
-                    return True, None
-                start = found + 1
+            found = self._locate(session_id, epoch, last_event_id, top, floor, seen)
+            if found is None:
+                return True, None
+            start = found + 1
+        self._fetch(session_id, epoch, range(start, top + 1), seen)
         records: list[_StoredFrame] = []
         for seq in range(start, top + 1):
-            raw = seen.get(seq)
-            if raw is None:
-                raw = self._store.get(self._slot_key(session_id, epoch, seq))
-            record = _decode_slot(raw)
+            record = _decode_slot(seen.get(seq))
             if record is None:
                 return True, None
             records.append(record)
         self._remember(session_id, epoch, start - 1, records)
         return True, records
-
-    def _scan_for(
-        self, session_id: str, epoch: str, event_id: str, top: int, floor: int, seen: dict[int, bytes]
-    ) -> int | None:
-        """Return the slot holding ``event_id``, scanning from the top down to the floor."""
-        for seq in range(top, floor, -1):
-            raw = seen.get(seq)
-            if raw is None:
-                raw = self._store.get(self._slot_key(session_id, epoch, seq))
-                if raw is None:
-                    return None
-                seen[seq] = raw
-            record = _decode_slot(raw)
-            if record is not None and record.id == event_id:
-                return seq
-        return None
 
     def _remember(self, session_id: str, epoch: str, start_seq: int, records: Sequence[_StoredFrame]) -> None:
         """Store the cursor hint for the newest returned record that has an id."""
@@ -1421,27 +1480,25 @@ class CacheSseStreamBroker(SseStreamBroker):
             return None
         epoch, head_seq = head
         top, seen = self._find_top(session_id, epoch, head_seq)
-        records: list[_StoredFrame] = []
-        for seq in range(max(0, top - self.replay_capacity) + 1, top + 1):
-            raw = seen.get(seq)
-            if raw is None:
-                raw = self._store.get(self._slot_key(session_id, epoch, seq))
-            record = _decode_slot(raw)
-            if record is not None:
-                records.append(record)
-        return records
+        seqs = range(max(0, top - self.replay_capacity) + 1, top + 1)
+        self._fetch(session_id, epoch, seqs, seen)
+        return [record for seq in seqs if (record := _decode_slot(seen.get(seq))) is not None]
 
     def _delete_shared(self, session_id: str) -> None:
-        """Delete the session head and every retained slot in one ``delete_many`` call."""
+        """Delete the session head, every retained slot, and their id index keys in one ``delete_many`` call."""
         head = self._read_head(session_id)
         if head is None:
             return
         epoch, head_seq = head
-        top, _ = self._find_top(session_id, epoch, head_seq)
+        top, seen = self._find_top(session_id, epoch, head_seq)
+        seqs = range(max(0, top - self.replay_capacity) + 1, top + 1)
+        self._fetch(session_id, epoch, seqs, seen)
         keys = [self._head_key(session_id)]
-        keys.extend(
-            self._slot_key(session_id, epoch, seq) for seq in range(max(0, top - self.replay_capacity) + 1, top + 1)
-        )
+        for seq in seqs:
+            keys.append(self._slot_key(session_id, epoch, seq))
+            record = _decode_slot(seen.get(seq))
+            if record is not None and record.id:
+                keys.append(self._index_key(session_id, epoch, record.id))
         self._store.delete_many(keys)
 
 

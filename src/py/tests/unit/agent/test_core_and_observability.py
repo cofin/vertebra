@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import urllib.error
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, TypedDict, cast
@@ -32,8 +32,10 @@ import vertebra.agent.core.schema as schema_mod
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
+    LoweredHeaders,
     bind_agent_context,
     current_agent_context,
+    enter_request_task,
     reset_agent_context,
 )
 from vertebra.agent.core.cursor import (
@@ -976,6 +978,10 @@ class _CountingStore(SyncCacheStore):
         self.calls += 1
         return super().delete(key)
 
+    def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+        self.calls += 1
+        return {key: value for key in keys if (value := SyncCacheStore.get(self, key)) is not None}
+
 
 class _SmallValueStore(SyncCacheStore):
     """Memory store that refuses values over 64 bytes, as an SHM tier refuses oversized records."""
@@ -993,7 +999,7 @@ def _shared_ids(broker: CacheSseStreamBroker, session_id: str, cursor: str) -> l
 
 
 def test_cache_sse_publish_uses_constant_store_calls() -> None:
-    """Each publish costs at most four small store calls however long the retained log is."""
+    """Each publish costs at most five small store calls however long the retained log is."""
     store = _CountingStore()
     broker = CacheSseStreamBroker(store, replay_capacity=1024)
     frame = SseFrame(id="e", data=b'{"jsonrpc":"2.0","method":"notifications/progress"}')
@@ -1005,7 +1011,7 @@ def test_cache_sse_publish_uses_constant_store_calls() -> None:
         broker.publish("s", frame)
         per_publish.append(store.calls - before)
 
-    assert max(per_publish) <= 4
+    assert max(per_publish) <= 5
     assert store.largest_write <= 2 * len(frame.encode())
 
 
@@ -1074,6 +1080,67 @@ async def test_cache_sse_gap_when_cursor_evicted_or_unknown(cursor: str) -> None
     await stream.aclose()
     assert chunks[0].startswith(b"event: resync\n")
     assert chunks[1:] == [b"id: %d\ndata: x\n\n" % n for n in range(7, 11)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cursor", "drop_index", "expected", "max_calls"),
+    [
+        ("never-published", False, None, 4),
+        ("10", True, None, 4),
+        ("10", False, 1013, 11),
+        ("1020", True, 3, 4),
+    ],
+    ids=["unknown", "index-miss-beyond-scan", "indexed-deep", "index-miss-near-top"],
+)
+async def test_cache_sse_cursor_resolution_costs_bounded_store_calls(
+    cursor: str, drop_index: bool, expected: int | None, max_calls: int
+) -> None:
+    """A cursor resolves through the id index or a capped scan, and an unresolved cursor is a gap after a few calls."""
+    store = _CountingStore()
+    writer = CacheSseStreamBroker(store)
+    reader = CacheSseStreamBroker(store)
+    for n in range(1024):
+        writer.publish("s", SseFrame(id=str(n), data=b"x"))
+    if drop_index:
+        head = store.get("vtb:sse:h:s")
+        assert head is not None
+        assert store.delete(f"vtb:sse:i:s:{head.decode('ascii').partition(':')[0]}:{cursor}") is True
+
+    before = store.calls
+    frames = reader.replay_after_checked("s", cursor)
+    assert store.calls - before <= max_calls
+    if expected is None:
+        assert frames is None
+        with pytest.raises(SseReplayGapError):
+            await _take(reader.follow("s", cursor), 1)
+    else:
+        assert frames is not None
+        assert [f.id for f in frames] == [str(n) for n in range(1024 - expected, 1024)]
+
+
+@pytest.mark.anyio
+async def test_cache_sse_async_replay_reads_network_store_off_loop() -> None:
+    """The async replay reads run every store call of a network-scheme store on a worker thread."""
+    store = _RemoteStore(delay=0.0005)
+    writer = CacheSseStreamBroker(store)
+    for n in range(30):
+        writer.publish("s", SseFrame(id=str(n), data=b"x"))
+    assert writer.flush() is True
+    store.threads.clear()
+    reader = CacheSseStreamBroker(store)
+
+    checked = await reader.areplay_after_checked("s", "0")
+    unknown = await reader.areplay_after("s", "never-published")
+
+    assert checked is not None
+    assert [f.id for f in checked] == [str(n) for n in range(1, 30)]
+    assert unknown.gap is True
+    assert [f.id for f in unknown] == [str(n) for n in range(30)]
+    assert store.threads
+    assert threading.get_ident() not in store.threads
+    writer.close()
+    reader.close()
 
 
 def test_cache_sse_tombstone_signals_gap() -> None:
@@ -2709,3 +2776,38 @@ def test_schema_builder_nested_structs_preserves_defs_via_serializer() -> None:
     assert output_schema is not None
     assert output_schema["properties"]["lead"]["$ref"] == "#/$defs/UserRecord"
     assert "UserRecord" in output_schema["$defs"]
+
+
+@pytest.mark.parametrize(
+    ("pairs", "lowered", "expected", "duplicates"),
+    [
+        ([("Host", "a"), ("X-Mixed", "1")], False, {"host": "a", "x-mixed": "1"}, frozenset()),
+        ([("MCP-Method", "a"), ("mcp-method", "b")], False, {"mcp-method": "b"}, frozenset({"mcp-method"})),
+        ([("host", "a"), ("host", "b")], True, {"host": "b"}, frozenset({"host"})),
+    ],
+    ids=["lowers", "keeps-last", "already-lowered"],
+)
+def test_lowered_headers_lowers_once_and_reports_duplicates(
+    pairs: list[tuple[str, str]], lowered: bool, expected: dict[str, str], duplicates: frozenset[str]
+) -> None:
+    """``LoweredHeaders.from_pairs`` lowers names, keeps the last value, and records repeated names."""
+    headers = LoweredHeaders.from_pairs(pairs, lowered=lowered)
+    assert dict(headers) == expected
+    assert headers.duplicates == duplicates
+    assert headers.without("host").duplicates == duplicates
+
+
+def test_agent_context_from_headers_accepts_lowered_headers_and_metadata() -> None:
+    """``AgentContext.from_headers`` reads LoweredHeaders as given and keeps the passed metadata."""
+    headers = LoweredHeaders.from_pairs([("Authorization", "Bearer token")])
+    context = AgentContext.from_headers(headers, metadata={"mcp_http_scheme": "https"})
+    assert context.identity.auth_scheme == "jwt"
+    assert context.metadata == {"mcp_http_scheme": "https"}
+
+
+@pytest.mark.anyio
+async def test_enter_request_task_returns_at_once_inside_a_task() -> None:
+    """Inside a running task the helper completes without suspending."""
+    coroutine = enter_request_task()
+    with pytest.raises(StopIteration):
+        coroutine.send(None)

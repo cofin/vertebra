@@ -706,8 +706,29 @@ class SyncCacheStore(_BaseCacheStore):
         return new_val
 
     def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
-        """Retrieve all live entries among ``keys`` as a key-to-bytes dictionary."""
+        """Retrieve all live entries among ``keys`` as a key-to-bytes dictionary.
+
+        A Valkey or Redis store without an L1 tier sends every ``GET`` in one
+        pipelined round trip.
+
+        Raises:
+            Exception: The error a ``GET`` reply carries.
+        """
         result: dict[str, bytes] = {}
+        if self._l1 is None and self._driver is not None:
+            unique_keys = list(dict.fromkeys(keys))
+            if not unique_keys:
+                return result
+            replies = self._driver.execute_pipeline([("GET", self._driver_key(key)) for key in unique_keys])
+            for key, reply in zip(unique_keys, replies, strict=True):
+                if isinstance(reply, Exception):
+                    raise reply
+                if reply is None:
+                    self._misses += 1
+                else:
+                    self._hits += 1
+                    result[key] = bytes(reply)
+            return result
         for key in keys:
             val = self.get(key)
             if val is not None:
