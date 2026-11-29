@@ -15,12 +15,15 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, UI_EXTENSION, UI_MIME_TYPE
 
 if TYPE_CHECKING:
+    from vertebra.agent.mcp.protocol import MCPParameterHeaders
     from vertebra.agent.mcp.tasks import TaskRecord
 
 __all__ = (
     "ExtensionBinding",
+    "ExtensionCatalogScope",
     "ExtensionMethod",
     "ExtensionToolHook",
+    "ExtensionToolStep",
     "MCPExtensionRegistry",
 )
 
@@ -33,6 +36,16 @@ type ExtensionToolHook = Callable[
     Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None],
 ]
 type ExtensionPeerValidator = Callable[[Mapping[str, Any]], bool]
+type ExtensionToolProjector = Callable[[dict[str, Any], AgentContext], dict[str, Any]]
+type ExtensionResultProjector = Callable[
+    [str, dict[str, Any], AgentContext],
+    dict[str, Any] | Awaitable[dict[str, Any]],
+]
+type ExtensionToolPrerequisite = Callable[
+    [str, Mapping[str, Any], Mapping[str, Any], AgentContext, bool],
+    ExtensionToolStep | None | Awaitable[ExtensionToolStep | None],
+]
+type ExtensionCatalogSelector = Callable[[Mapping[str, Any], AgentContext, bool], ExtensionCatalogScope | None]
 
 _EXTENSION_NAME = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)+/[A-Za-z0-9][A-Za-z0-9._/-]*")
 _METHOD_NAME = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
@@ -70,6 +83,22 @@ _CORE_METHODS = frozenset(
 _UNPINNED_REVISIONS = frozenset({"beta", "draft", "head", "latest", "main", "master", "stable"})
 
 
+class ExtensionToolStep(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Report an extension prerequisite or admit a verified continuation."""
+
+    result: dict[str, Any] | None = None
+    consumed_request_state: bool = False
+    allow_background: bool = True
+    allow_continuation: bool = True
+
+
+class ExtensionCatalogScope(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Narrow an existing catalog and optionally describe its selected tools."""
+
+    tools: Mapping[str, str | None]
+    resources: frozenset[str]
+
+
 class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Bind one pinned extension to explicit server-owned operations and policy.
 
@@ -88,7 +117,12 @@ class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     require_peer_opt_in: bool = True
     peer_validator: ExtensionPeerValidator | None = None
     routing_targets: Mapping[str, str] = msgspec.field(default_factory=dict)
+    parameter_headers: Callable[[str, str], MCPParameterHeaders] | None = None
     before_tool_call: ExtensionToolHook | None = None
+    prepare_tool_call: ExtensionToolPrerequisite | None = None
+    project_tool: ExtensionToolProjector | None = None
+    project_tool_result: ExtensionResultProjector | None = None
+    catalog_scope: ExtensionCatalogSelector | None = None
     format_task: Callable[[TaskRecord], dict[str, Any]] | None = None
     capability_only: bool = False
     experimental: bool = False
@@ -128,9 +162,17 @@ class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             if name not in methods or not isinstance(field, str) or not field.strip():
                 msg = f"MCP extension {self.identifier!r} has invalid routing target for {name!r}"
                 raise ValueError(msg)
+        if self.parameter_headers is not None and (not routing or not callable(self.parameter_headers)):
+            msg = f"MCP extension {self.identifier!r} requires routing targets for parameter headers"
+            raise ValueError(msg)
         if self.before_tool_call is not None and not callable(self.before_tool_call):
             msg = f"MCP extension {self.identifier!r} before_tool_call must be callable"
             raise ValueError(msg)
+        hooks = (self.prepare_tool_call, self.project_tool, self.project_tool_result, self.catalog_scope)
+        if any(hook is not None and not callable(hook) for hook in hooks):
+            msg = f"MCP extension {self.identifier!r} has an invalid projection or prerequisite"
+            raise ValueError(msg)
+        implemented = bool(methods or self.before_tool_call or any(hooks))
         if self.format_task is not None and (
             self.identifier != "io.modelcontextprotocol/tasks" or not callable(self.format_task)
         ):
@@ -139,13 +181,13 @@ class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if self.peer_validator is not None and not callable(self.peer_validator):
             msg = f"MCP extension {self.identifier!r} peer_validator must be callable"
             raise ValueError(msg)
-        if not (methods or self.before_tool_call or self.capability_only):
+        if not (implemented or self.capability_only):
             msg = f"MCP extension {self.identifier!r} requires an implementation"
             raise ValueError(msg)
 
         settings = dict(self.advertised_settings)
         if self.experimental:
-            if not (methods or self.before_tool_call):
+            if not implemented:
                 msg = f"Experimental MCP extension {self.identifier!r} requires an implementation"
                 raise ValueError(msg)
             if not self.require_peer_opt_in or settings.get("revision", self.revision) != self.revision:

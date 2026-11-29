@@ -46,7 +46,7 @@ from vertebra.agent.core.jsonrpc import (
 )
 from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolExposure, ToolSpec
 from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame, SseStreamBroker, StreamLimitExceededError
-from vertebra.agent.mcp.extensions import ExtensionBinding, MCPExtensionRegistry
+from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,
     LEGACY_ONLY_METHODS,
@@ -61,6 +61,8 @@ from vertebra.agent.mcp.models import (
     UI_MIME_TYPE,
     UNSUPPORTED_PROTOCOL_VERSION,
     BlobContent,
+    ContentBlock,
+    EmbeddedResourceContent,
     MCPConfig,
     MCPHttpRequest,
     MCPHttpResponse,
@@ -313,6 +315,8 @@ class MCPCore:
             raise ValueError("Configure MCP Apps through the tool registry and ui_mime_types")
         if binding.identifier == _TASKS_EXTENSION and not self.config.tasks_enabled:
             raise ValueError("Enable tasks before registering the MCP Tasks binding")
+        if any(not self._is_method_enabled(method) for method in binding.methods):
+            raise ValueError("Enable the MCP capability family before registering its extension")
         if any(
             method == "subscriptions/listen"
             or (self.router.has_method(method) and method not in _EXTENSION_COMPAT_METHODS)
@@ -717,6 +721,8 @@ class MCPCore:
             finally:
                 context.progress_reporter = prior_reporter
         result = await router.dispatch(req, context)
+        if modern and result is not None and result.get("error", {}).get("code") == -32021:
+            context.metadata["mcp_http_status"] = 400
         if modern and result is not None and isinstance(result.get("result"), dict):
             payload = self._with_meta(req.method, result["result"], context=context)
             result["result"] = payload
@@ -1157,14 +1163,20 @@ class MCPCore:
     def _validate_modern_parameter_headers(
         self, headers: Mapping[str, str], method: str | None, params: Mapping[str, Any]
     ) -> str | None:
-        if method != "tools/call" or not isinstance(name := params.get("name"), str):
-            return None
-        spec = self.registry.get_spec(name)
-        if spec is None or "mcp" not in spec.exposure:
+        if method is None or not isinstance(target := params.get("name"), str):
             return None
         arguments = params.get("arguments")
         try:
-            declarations = self._tool_parameter_headers(spec)
+            if method == "tools/call":
+                spec = self.registry.get_spec(target)
+                if spec is None or "mcp" not in spec.exposure:
+                    return None
+                declarations = self._tool_parameter_headers(spec)
+            else:
+                binding = self._bindings.binding_for_method(method, MCP_PROTOCOL_VERSION)
+                if binding is None or binding.parameter_headers is None:
+                    return None
+                declarations = binding.parameter_headers(method, target)
             expected = mcp_parameter_headers(declarations, arguments if isinstance(arguments, Mapping) else {})
             for name, _, _ in declarations:
                 provided = headers.get(name.lower())
@@ -1178,7 +1190,7 @@ class MCPCore:
                 ):
                     return f"Missing or mismatched {name}"
         except ValueError:
-            return "Invalid MCP tool parameter header or schema"
+            return "Invalid MCP parameter header or schema"
         return None
 
     @staticmethod
@@ -1477,6 +1489,16 @@ class MCPCore:
                 message="resourceSubscriptions must be a list of URI strings",
                 req_id=frame_id,
             )
+        try:
+            scopes = self._catalog_scopes(params, context)
+        except JSONRPCException as exc:
+            return self._jsonrpc_http_error(
+                status=400 if exc.error.code == -32021 else 200,
+                code=exc.error.code,
+                message=exc.error.message,
+                data=exc.error.data,
+                req_id=frame_id,
+            )
 
         acknowledged: dict[str, Any] = {}
         for key, kind in _LISTEN_FILTERS.items():
@@ -1485,6 +1507,8 @@ class MCPCore:
         resource_uris: list[str] = []
         if self.config.resources_enabled and self.config.resource_subscriptions:
             for uri in dict.fromkeys(raw_uris):
+                if any(uri not in scope.resources for scope in scopes):
+                    continue
                 if not uri.startswith("skill://") and not self._is_resolvable_resource_uri(uri):
                     continue
                 try:
@@ -1847,6 +1871,35 @@ class MCPCore:
             audience=audience if audience in ("host", "model", "app") else "host",
         )
 
+    def _active_tool_bindings(self, context: AgentContext | None) -> tuple[ExtensionBinding, ...]:
+        if context is None or not context.metadata.get("mcp_modern_mode"):
+            return ()
+        return self._bindings.active_bindings(MCP_PROTOCOL_VERSION, self._client_capabilities(context))
+
+    def _catalog_scopes(self, params: Any, context: AgentContext | None) -> tuple[ExtensionCatalogScope, ...]:
+        if context is None or not context.metadata.get("mcp_modern_mode"):
+            return ()
+        capabilities = self._client_capabilities(context)
+        fields = params if isinstance(params, Mapping) else {}
+        return tuple(
+            scope
+            for binding in self._bindings.bindings
+            if binding.catalog_scope is not None
+            and MCP_PROTOCOL_VERSION in binding.protocol_versions
+            and (scope := binding.catalog_scope(fields, context, binding.accepts(MCP_PROTOCOL_VERSION, capabilities)))
+            is not None
+        )
+
+    @staticmethod
+    async def _project_tool_result(
+        bindings: tuple[ExtensionBinding, ...], name: str, result: dict[str, Any], caller: AgentContext
+    ) -> dict[str, Any]:
+        for binding in bindings:
+            if binding.project_tool_result is not None:
+                projection = binding.project_tool_result(name, result, caller)
+                result = await projection if inspect.isawaitable(projection) else projection
+        return result
+
     @property
     def _has_protected_skills(self) -> bool:
         return self._skills_binding is not None and self._skills_binding.has_authorization
@@ -1991,10 +2044,26 @@ class MCPCore:
         resolved_ctx = context if isinstance(context, AgentContext) else current_agent_context()
         cursor = params.get("cursor") if isinstance(params, Mapping) else None
         specs = self.registry.list_specs(exposure="mcp")
-        specs = [spec for spec in specs if self._mcp_tool_visible(spec, resolved_ctx)]
+        scopes = self._catalog_scopes(params, resolved_ctx)
+        specs = [
+            spec
+            for spec in specs
+            if self._mcp_tool_visible(spec, resolved_ctx) and all(spec.name in scope.tools for scope in scopes)
+        ]
         page = paginate_sequence(specs, cursor=cursor, page_size=50)
         supported_ui = self._client_supports_ui(resolved_ctx)
-        tool_dicts = [self.registry.project_mcp_tool(spec, apps_enabled=supported_ui) for spec in page.items]
+        bindings = self._active_tool_bindings(resolved_ctx)
+        tool_dicts: list[dict[str, Any]] = []
+        for spec in page.items:
+            item = self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
+            for scoped in scopes:
+                if (description := scoped.tools.get(spec.name)) is not None:
+                    item["description"] = description
+            if resolved_ctx is not None:
+                for binding in bindings:
+                    if binding.project_tool is not None:
+                        item = binding.project_tool(item, resolved_ctx)
+            tool_dicts.append(item)
 
         res: dict[str, Any] = {"tools": tool_dicts}
         if page.next_cursor is not None:
@@ -2017,11 +2086,13 @@ class MCPCore:
         target_tool = self.registry.get_tool(tool_name)
         spec = self.registry.get_spec(tool_name)
         caller = context if isinstance(context, AgentContext) else current_agent_context()
+        scopes = self._catalog_scopes(params, caller) if exposure == "mcp" else ()
         if (
             target_tool is None
             or spec is None
             or exposure not in spec.exposure
             or (exposure == "mcp" and not self._mcp_tool_visible(spec, caller))
+            or any(tool_name not in scope.tools for scope in scopes)
         ):
             msg = f"Unknown tool: {tool_name}"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
@@ -2032,11 +2103,7 @@ class MCPCore:
             self._raise_guard_error(tool_name, exc)
 
         modern = caller is not None and bool(caller.metadata.get("mcp_modern_mode"))
-        active_bindings = (
-            self._bindings.active_bindings(MCP_PROTOCOL_VERSION, self._client_capabilities(caller))
-            if modern and caller is not None
-            else ()
-        )
+        active_bindings = self._active_tool_bindings(caller) if exposure == "mcp" else ()
         for binding in active_bindings:
             if binding.before_tool_call is not None and caller is not None:
                 updated = binding.before_tool_call(tool_name, arguments, caller)
@@ -2049,9 +2116,30 @@ class MCPCore:
         if target_tool.requires_confirmation:
             self._require_confirmation(tool_name, call_id, arguments, meta, context)
 
-        if (continuation := self._consume_continuation("tools/call", params, caller)) is not None:
+        consumed_request_state = False
+        allow_background = True
+        allow_continuation = True
+        if caller is not None and exposure == "mcp":
+            for binding in self._bindings.bindings:
+                if binding.prepare_tool_call is None or MCP_PROTOCOL_VERSION not in binding.protocol_versions:
+                    continue
+                preparation = binding.prepare_tool_call(
+                    tool_name, arguments, params, caller, binding in active_bindings
+                )
+                step = await preparation if inspect.isawaitable(preparation) else preparation
+                if step is None:
+                    continue
+                if step.result is not None:
+                    return step.result
+                consumed_request_state |= step.consumed_request_state
+                allow_background &= step.allow_background
+                allow_continuation &= step.allow_continuation
+        if (
+            not consumed_request_state
+            and (continuation := self._consume_continuation("tools/call", params, caller)) is not None
+        ):
             return continuation
-        if modern and caller is not None and self.config.task_promoter is not None:
+        if modern and caller is not None and allow_background and self.config.task_promoter is not None:
             for binding in active_bindings:
                 if binding.format_task is not None:
                     promote = self.config.task_promoter(spec, arguments, caller)
@@ -2076,8 +2164,15 @@ class MCPCore:
             try:
                 raw_result = await target_tool.call(arguments, context=caller)
                 if isinstance(raw_result, MCPInputRequired):
+                    if not allow_continuation:
+                        raise JSONRPCException(
+                            JSONRPCError(code=INVALID_PARAMS, message="This tool cannot issue a follow-up request")
+                        )
                     return self._issue_continuation("tools/call", params, caller, raw_result)
-                return self._with_meta("tools/call", self._format_tool_output(raw_result, is_error=False))
+                result = self._format_tool_output(raw_result, is_error=False)
+                if caller is not None and active_bindings:
+                    result = await self._project_tool_result(active_bindings, tool_name, result, caller)
+                return self._with_meta("tools/call", result)
             except JSONRPCException:
                 raise
             except ToolArgumentError as exc:
@@ -2158,6 +2253,10 @@ class MCPCore:
             with contextlib.suppress(TaskLookupError):
                 try:
                     result = await tool.call(arguments, context=context)
+                    output = self._format_tool_output(result)
+                    bindings = self._active_tool_bindings(context)
+                    if bindings:
+                        output = await self._project_tool_result(bindings, tool.name, output, context)
                 except JSONRPCException as exc:
                     self.task_store.fail(task_id, exc.error.to_dict())
                 except ToolArgumentError:
@@ -2169,7 +2268,7 @@ class MCPCore:
                     output = self._format_tool_output("Tool execution failed", is_error=True)
                     self.task_store.complete(task_id, output)
                 else:
-                    self.task_store.complete(task_id, self._format_tool_output(result))
+                    self.task_store.complete(task_id, output)
         finally:
             reset_agent_context(token)
 
@@ -2203,33 +2302,35 @@ class MCPCore:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
         return manager.issue(method, params, context, self._client_capabilities(context), requested)
 
+    @staticmethod
+    def _format_content(content: ContentBlock) -> dict[str, Any]:
+        if isinstance(content, TextContent):
+            return {"type": "text", "text": content.text}
+        if isinstance(content, BlobContent):
+            return {"type": content.type, "data": content.data, "mimeType": content.mimeType}
+        if isinstance(content, EmbeddedResourceContent):
+            return content.to_mcp_dict()
+        link = {"type": "resource_link", "uri": content.uri, "name": content.name or content.uri}
+        if content.description is not None:
+            link["description"] = content.description
+        return link
+
     def _format_tool_output(self, raw_result: Any, is_error: bool = False) -> dict[str, Any]:
         """Format arbitrary Python tool return values into MCP ToolCallOutput dictionaries."""
         content: list[dict[str, Any]] = []
         structured: dict[str, Any] | None = None
 
         if isinstance(raw_result, ToolCallOutput):
-            for c in raw_result.content:
-                if isinstance(c, TextContent):
-                    content.append({"type": "text", "text": c.text})
-                elif isinstance(c, BlobContent):
-                    content.append({"type": c.type, "data": c.data, "mimeType": c.mimeType})
-                elif isinstance(c, ResourceLinkContent):
-                    content.append({"type": "resource_link", "uri": c.uri, "name": c.name})
-            return {
-                "content": content,
-                "structuredContent": raw_result.structuredContent,
+            output = {
+                "content": [self._format_content(entry) for entry in raw_result.content],
                 "isError": raw_result.isError,
             }
+            if raw_result.structuredContent is not None:
+                output["structuredContent"] = raw_result.structuredContent
+            return output
 
-        if isinstance(raw_result, (TextContent, BlobContent, ResourceLinkContent)):
-            if isinstance(raw_result, TextContent):
-                content.append({"type": "text", "text": raw_result.text})
-            elif isinstance(raw_result, BlobContent):
-                content.append({"type": raw_result.type, "data": raw_result.data, "mimeType": raw_result.mimeType})
-            elif isinstance(raw_result, ResourceLinkContent):
-                content.append({"type": "resource_link", "uri": raw_result.uri, "name": raw_result.name})
-            return {"content": content, "isError": is_error}
+        if isinstance(raw_result, (TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent)):
+            return {"content": [self._format_content(raw_result)], "isError": is_error}
 
         if isinstance(raw_result, msgspec.Struct):
             structured = decode_json(encode_json_bytes(raw_result))
@@ -2267,6 +2368,9 @@ class MCPCore:
             resources = [combined[uri] for uri in sorted(combined)]
         else:
             resources = await self._combined_resources(caller)
+        scopes = self._catalog_scopes(params, caller)
+        if scopes:
+            resources = [entry for entry in resources if all(entry.uri in scope.resources for scope in scopes)]
         page = paginate_sequence(resources, cursor=cursor, page_size=50)
 
         res_dicts = [self._serialize_resource_entry(r) for r in page.items]
@@ -2284,6 +2388,8 @@ class MCPCore:
 
         uri = str(params["uri"])
         caller = context if isinstance(context, AgentContext) else current_agent_context()
+        if any(uri not in scope.resources for scope in self._catalog_scopes(params, caller)):
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Resource is unavailable"))
         if uri.startswith("skill://") and caller is not None and caller.metadata.get("mcp_modern_mode"):
             if self._skills_binding is None:
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill resources are not available"))
@@ -2460,6 +2566,10 @@ class MCPCore:
         """List registered resource URI templates and skill templates with cursor pagination."""
         cursor = params.get("cursor") if isinstance(params, Mapping) else None
         templates = self._combined_resource_templates()
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        scopes = self._catalog_scopes(params, caller)
+        if scopes:
+            templates = [entry for entry in templates if all(entry.uriTemplate in scope.resources for scope in scopes)]
         page = paginate_sequence(templates, cursor=cursor, page_size=50)
 
         tmpl_dicts = [self._serialize_template_entry(t) for t in page.items]
@@ -2522,8 +2632,7 @@ class MCPCore:
                     return self._issue_continuation("prompts/get", params, caller, raw_messages)
                 for m in raw_messages:
                     if isinstance(m, PromptMessage):
-                        content_dict = {"type": m.content.type, "text": getattr(m.content, "text", "")}
-                        messages.append({"role": m.role, "content": content_dict})
+                        messages.append({"role": m.role, "content": self._format_content(m.content)})
                     elif isinstance(m, dict):
                         messages.append(m)
 

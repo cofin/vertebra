@@ -35,6 +35,7 @@ __all__ = [
     "UNSUPPORTED_PROTOCOL_VERSION",
     "BlobContent",
     "ContentBlock",
+    "EmbeddedResourceContent",
     "MCPConfig",
     "MCPHttpRequest",
     "MCPHttpResponse",
@@ -271,7 +272,32 @@ class ResourceLinkContent(FrozenBaseStruct, frozen=True, kw_only=True, cache_has
     """Optional summary of the linked resource contents."""
 
 
-type ContentBlock = TextContent | BlobContent | ResourceLinkContent
+class EmbeddedResourceContent(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=True):
+    """Text or base64 resource content embedded directly in an MCP message."""
+
+    uri: str
+    mime_type: str | None = None
+    text: str | None = None
+    blob: str | None = None
+
+    def __post_init__(self) -> None:
+        """Require exactly one resource representation."""
+        if not self.uri or (self.text is None) == (self.blob is None):
+            raise ValueError("An embedded MCP resource requires a URI and exactly one content representation")
+
+    def to_mcp_dict(self) -> dict[str, Any]:
+        """Project the resource to the published MCP content block."""
+        resource = {"uri": self.uri}
+        if self.mime_type is not None:
+            resource["mimeType"] = self.mime_type
+        if self.text is not None:
+            resource["text"] = self.text
+        elif self.blob is not None:
+            resource["blob"] = self.blob
+        return {"type": "resource", "resource": resource}
+
+
+type ContentBlock = TextContent | BlobContent | ResourceLinkContent | EmbeddedResourceContent
 
 
 class ToolCallOutput(FrozenBaseStruct, frozen=True, kw_only=True):
@@ -385,8 +411,8 @@ class PromptMessage(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=True
 
     role: Literal["user", "assistant"] = "user"
     """Conversational speaker role (`"user"` or `"assistant"`)."""
-    content: TextContent | BlobContent = msgspec.field(default_factory=TextContent)
-    """Text or binary content block for the prompt message."""
+    content: ContentBlock = msgspec.field(default_factory=TextContent)
+    """Text, binary, or resource content block for the prompt message."""
 
 
 class PromptEntry(FrozenBaseStruct, frozen=True, kw_only=True):
