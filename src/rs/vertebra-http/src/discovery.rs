@@ -4,7 +4,7 @@
 //! Each document carries its own content type, `ETag`, response headers, and optional
 //! preflight reply. The full `HeaderMap` is built once at registration.
 
-use std::hash::Hasher;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -106,7 +106,9 @@ pub struct DiscoveryResponse {
 }
 
 pub struct WellKnownDiscoveryCache {
-    entries: DashMap<String, CachedDiscoveryDoc>,
+    entries: DashMap<String, CachedDiscoveryDoc, BuildHasherDefault<FnvHasher>>,
+    /// Count of entries under `/.well-known/`.
+    well_known_paths: AtomicUsize,
     /// Count of entries outside `/.well-known/`.
     other_paths: AtomicUsize,
 }
@@ -120,7 +122,8 @@ impl Default for WellKnownDiscoveryCache {
 impl WellKnownDiscoveryCache {
     pub fn new() -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: DashMap::default(),
+            well_known_paths: AtomicUsize::new(0),
             other_paths: AtomicUsize::new(0),
         }
     }
@@ -180,7 +183,7 @@ impl WellKnownDiscoveryCache {
             Some(map)
         };
 
-        let counted = !path.starts_with(WELL_KNOWN_PREFIX);
+        let counter = self.path_counter(&path);
         let replaced = self.entries.insert(
             path,
             CachedDiscoveryDoc {
@@ -190,10 +193,19 @@ impl WellKnownDiscoveryCache {
                 body,
             },
         );
-        if counted && replaced.is_none() {
-            self.other_paths.fetch_add(1, Ordering::Relaxed);
+        if replaced.is_none() {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Entry counter that `path` belongs to.
+    fn path_counter(&self, path: &str) -> &AtomicUsize {
+        if path.starts_with(WELL_KNOWN_PREFIX) {
+            &self.well_known_paths
+        } else {
+            &self.other_paths
+        }
     }
 
     /// Remove the entry at `path` unless its stored `ETag` equals `etag`.
@@ -204,8 +216,8 @@ impl WellKnownDiscoveryCache {
             .entries
             .remove_if(path, |_, doc| doc.etag != etag)
             .is_some();
-        if removed && !path.starts_with(WELL_KNOWN_PREFIX) {
-            self.other_paths.fetch_sub(1, Ordering::Relaxed);
+        if removed {
+            self.path_counter(path).fetch_sub(1, Ordering::Relaxed);
         }
         removed
     }
@@ -213,13 +225,14 @@ impl WellKnownDiscoveryCache {
     /// Cheap gate for the request path: `false` means [`Self::serve`] cannot answer `path`.
     ///
     /// With no entry outside `/.well-known/` this costs one atomic load for other paths,
-    /// plus one `DashMap::is_empty` for `/.well-known/` paths.
+    /// plus a prefix test and a second atomic load for `/.well-known/` paths. No shard lock is
+    /// taken.
     #[inline]
     pub fn may_serve(&self, path: &str) -> bool {
         if self.other_paths.load(Ordering::Relaxed) != 0 {
             return true;
         }
-        path.starts_with(WELL_KNOWN_PREFIX) && !self.entries.is_empty()
+        path.starts_with(WELL_KNOWN_PREFIX) && self.well_known_paths.load(Ordering::Relaxed) != 0
     }
 
     /// Answer `GET`, `HEAD`, and `OPTIONS` for a registered path.

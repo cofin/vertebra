@@ -210,6 +210,7 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 - Startup walk on the bench fixture (debug build, `index_build_on_bench_fixture_records_startup_cost --nocapture`, load average about 10): 480 µs, 433 µs, and 463 µs on three runs after a first cold run of 6.36 ms. Under the 5 ms target once the directory is in the page cache.
 - Documented the restart rule for indexed directories in `docs/usage/native-webview.md`.
 
-- Remaining: `frontend_miss` is 38 percent of the t01 baseline on a quiet host against the 10 percent bound, which sits below the 0.25 µs router-miss floor, and `isolation_off_route_miss` reads +9 percent against the 5 percent bound (shared with t02). Restate both through `/flow:revise ch09-discovery-and-assets`. The index code is in `766d0986`.
+- `isolation_off_route_miss` after the allocation-free router miss (`Router::resolve_method`, see t02): 225.28 / 219.89 ns against 226.95 / 229.50 ns for `dd43135e` in the same session (-2.5 percent, bound 5 percent, met). `frontend_miss` in the same runs: 782.88 / 761.79 ns against 2.0789 / 2.1279 µs (37 percent of baseline).
+- Remaining: `frontend_miss` is 37 percent of the t01 baseline against the 10 percent bound, which sits below the 0.22 µs router-miss floor. Restate that bound through `/flow:revise ch09-discovery-and-assets`. The index code is in `766d0986`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

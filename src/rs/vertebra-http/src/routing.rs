@@ -148,6 +148,17 @@ pub enum RouterError {
     MethodNotAllowed { path: String, allowed: Vec<String> },
 }
 
+/// Outcome of [`Router::resolve_method`].
+#[derive(Debug)]
+pub enum RouteResolution<'a> {
+    /// A route serves the method and path.
+    Matched(RouteMatch<'a>),
+    /// No route serves the path under any method.
+    NotFound,
+    /// Other methods serve the path; holds them sorted.
+    MethodNotAllowed(Vec<String>),
+}
+
 /// Result of a successful route match.
 #[derive(Debug)]
 pub struct RouteMatch<'a> {
@@ -231,19 +242,21 @@ impl Router {
         methods
     }
 
-    /// Look up a route using an `http::Method` directly.
+    /// Resolve a route using an `http::Method` without allocating on a miss.
+    ///
+    /// The ingress hot path calls this so a 404 builds no error strings.
     #[inline]
-    pub fn lookup_method<'r>(
+    pub fn resolve_method<'r>(
         &'r self,
         method: &http::Method,
         path: &'r str,
-    ) -> Result<RouteMatch<'r>, RouterError> {
+    ) -> RouteResolution<'r> {
         let tag = standard_method_tag(method.as_str());
         if (tag as usize) < 9 {
             if let Some(router) = &self.standard[tag as usize]
                 && let Ok(matched) = router.at(path)
             {
-                return Ok(RouteMatch {
+                return RouteResolution::Matched(RouteMatch {
                     handler_id: *matched.value,
                     params: matched.params,
                 });
@@ -254,7 +267,7 @@ impl Router {
                 if custom_m.eq_ignore_ascii_case(m_str)
                     && let Ok(matched) = router.at(path)
                 {
-                    return Ok(RouteMatch {
+                    return RouteResolution::Matched(RouteMatch {
                         handler_id: *matched.value,
                         params: matched.params,
                     });
@@ -263,17 +276,31 @@ impl Router {
         }
 
         let allowed = self.allowed_methods(path);
-        if !allowed.is_empty() {
-            return Err(RouterError::MethodNotAllowed {
+        if allowed.is_empty() {
+            RouteResolution::NotFound
+        } else {
+            RouteResolution::MethodNotAllowed(allowed)
+        }
+    }
+
+    /// Look up a route using an `http::Method` directly.
+    #[inline]
+    pub fn lookup_method<'r>(
+        &'r self,
+        method: &http::Method,
+        path: &'r str,
+    ) -> Result<RouteMatch<'r>, RouterError> {
+        match self.resolve_method(method, path) {
+            RouteResolution::Matched(matched) => Ok(matched),
+            RouteResolution::NotFound => Err(RouterError::NotFound {
+                method: method.as_str().to_owned(),
+                path: path.to_owned(),
+            }),
+            RouteResolution::MethodNotAllowed(allowed) => Err(RouterError::MethodNotAllowed {
                 path: path.to_owned(),
                 allowed,
-            });
+            }),
         }
-
-        Err(RouterError::NotFound {
-            method: method.as_str().to_owned(),
-            path: path.to_owned(),
-        })
     }
 
     /// Look up a route by method string and path.
@@ -338,6 +365,28 @@ mod tests {
         assert_eq!(handler_id("GET", "/users/{id}"), 12798828550840791120);
         assert_eq!(handler_id("POST", "/api/v1/items"), 1576413124061346619);
         assert_eq!(handler_id("DELETE", "/healthz"), 17830759806517673951);
+    }
+
+    #[test]
+    fn resolve_method_distinguishes_miss_and_wrong_method() {
+        let router = Router::from_entries(vec![RouteEntry {
+            method: "GET".to_owned(),
+            path: "/items/{id}".to_owned(),
+            handler_id: 7,
+        }])
+        .unwrap();
+        assert!(matches!(
+            router.resolve_method(&http::Method::GET, "/items/3"),
+            RouteResolution::Matched(RouteMatch { handler_id: 7, .. })
+        ));
+        assert!(matches!(
+            router.resolve_method(&http::Method::GET, "/nothing"),
+            RouteResolution::NotFound
+        ));
+        match router.resolve_method(&http::Method::POST, "/items/3") {
+            RouteResolution::MethodNotAllowed(allowed) => assert_eq!(allowed, ["GET"]),
+            other => panic!("expected MethodNotAllowed, got {other:?}"),
+        }
     }
 
     #[test]

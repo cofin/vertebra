@@ -124,6 +124,7 @@ cargo build --manifest-path src/rs/Cargo.toml -p vertebra-http --bin vertebra-se
 - `discovery_get` on the current tree (quiet host, release-derived bench profile, two interleaved runs, method in t02): 485.88 ns and 483.53 ns. No separate after-t02 build exists, so the t04 check compares against the t01 baseline (351.34 and 347.28 ns): +38 percent, the same rise t02 records. The bench state starts no withdraw forwarder, so the figure measures the t02 `serve` path.
 - End-to-end check: `vtb run` on an app mounting associations, an `AgentPlugin` with an MCP server card, and A2A with `base_url`, served by a debug `vertebra-server` built with `PYO3_PYTHON=.venv/bin/python` in a scratch target directory (the shared `src/rs/target` binary links the system Python 3.13 framework and cannot start this venv). `DiscoveryDocument.response` was patched in the app module to log each call. `/.well-known/assetlinks.json`, `/mcp/server-card`, `/.well-known/mcp.json`, and `/.well-known/agent-card.json` returned 200 with the Python-computed ETags; `If-None-Match` on the association document returned 304; the patched method logged zero calls across those requests and 40,000 load requests.
 
-- Remaining: closes with t02, whose `serve` change sets the `discovery_get` figure. The wiring code and tests are in `766d0986`.
+- `discovery_get` after the t02 gate fix: 347.76 / 349.86 ns against 342.12 / 344.56 ns for `dd43135e` in the same session (+1.6 percent, bound 15 percent); method and table in t02.
+- Remaining: none.
 
 [^topologies]: [Runtime topologies and Python embedding](../../../../../knowledge/architecture/runtime/topologies-and-embedding.md).

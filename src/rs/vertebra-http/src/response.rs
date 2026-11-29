@@ -42,7 +42,7 @@ use crate::payload::{
 };
 use crate::pubsub::is_private_topic;
 use crate::realtime::handle_realtime_upgrade;
-use crate::routing::{RouterError, ZPAGES_HANDLER_ID};
+use crate::routing::{RouteResolution, ZPAGES_HANDLER_ID};
 use crate::server::{ServerState, StaticAssetMount};
 use crate::ws_mount::{
     WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_handshake_response,
@@ -352,9 +352,9 @@ async fn dispatch_request_inner(
         if let Some(realtime) = state.realtime.as_ref()
             && let Some((mount, topic)) = realtime.match_mount(req_path)
         {
-            return handle_realtime_upgrade(
+            return Box::pin(handle_realtime_upgrade(
                 &parts, on_upgrade, peer_ip, secure, mount, topic, state,
-            )
+            ))
             .await;
         }
         if let Some(ws_mount) = match_ws_mount(req_path, state) {
@@ -507,9 +507,9 @@ async fn dispatch_request_inner(
     let path = parts.uri.path();
 
     // 1. Route lookup.
-    let route_match = match state.router.lookup_method(method, path) {
-        Ok(m) => m,
-        Err(RouterError::NotFound { .. }) => {
+    let route_match = match state.router.resolve_method(method, path) {
+        RouteResolution::Matched(m) => m,
+        RouteResolution::NotFound => {
             let policy = &state.config.cross_origin_isolation;
             if let Some(proxy) = state.frontend_dev_proxy.as_ref()
                 && let Some(relative) = policy.relative_path(path)
@@ -544,7 +544,7 @@ async fn dispatch_request_inner(
                 .body(full_body(Bytes::from_static(b"Not Found")))
                 .unwrap();
         }
-        Err(RouterError::MethodNotAllowed { allowed, .. }) => {
+        RouteResolution::MethodNotAllowed(allowed) => {
             return Response::builder()
                 .status(StatusCode::METHOD_NOT_ALLOWED)
                 .header("allow", allowed.join(", "))

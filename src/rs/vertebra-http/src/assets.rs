@@ -1,17 +1,19 @@
 //! Asset serving, Vite manifest resolution, pre-compressed sidecars (`.zst`/`.br`/`.gz`), `ETag`/`304`, and HTTP `Range` (`206`).
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::{Bytes, Frame};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::mpsc::error::TrySendError;
 use tracing::warn;
 
 use crate::body::{ResponseBody, stream_body};
@@ -311,63 +313,171 @@ impl StaticAssetResponse {
 /// Bodies above this length stream from disk unless they are cached.
 pub(crate) const STREAM_THRESHOLD_BYTES: u64 = 256 * 1024;
 /// Largest data frame of a streamed body.
-pub(crate) const STREAM_FRAME_BYTES: usize = 64 * 1024;
-/// Bytes a streamed body reads per blocking hop.
-const STREAM_READ_BYTES: u64 = 16 * STREAM_FRAME_BYTES as u64;
+pub(crate) const STREAM_FRAME_BYTES: usize = 128 * 1024;
+/// Frames a streamed body queues ahead of the connection.
+const STREAM_QUEUE_FRAMES: usize = 2;
+/// Longest a blocking read waits for queue space before it hands the stream back to the runtime.
+const STREAM_STALL_WAIT: Duration = Duration::from_millis(2);
+/// Streamed bodies reading from disk at once; the others wait their turn on the runtime, so a
+/// burst of downloads occupies a few blocking threads instead of one per connection.
+const STREAM_READ_CONCURRENCY: usize = 2;
+/// Frames one blocking hop queues before it yields its reader slot to a waiting stream.
+const STREAM_HOP_FRAMES: usize = 32;
+/// Reader slots shared by every streamed body.
+static STREAM_READERS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(STREAM_READ_CONCURRENCY);
+/// Idle read buffers kept for reuse across streamed bodies.
+const STREAM_POOL_BUFFERS: usize = 32;
 /// Directories with more regular files than this stay live.
 const MAX_INDEXED_FILES: usize = 50_000;
 /// Precompressed sidecar extensions in negotiation preference order.
 const SIDECARS: [(&str, &str); 3] = [(".zst", "zstd"), (".br", "br"), (".gz", "gzip")];
 
+type FrameSender = tokio::sync::mpsc::Sender<Result<Frame<Bytes>, Infallible>>;
+
 /// Stream `len` bytes of `path` from `start` in frames of at most [`STREAM_FRAME_BYTES`].
 ///
-/// Each blocking hop reads up to [`STREAM_READ_BYTES`] and the frames are sliced from that
-/// buffer without copying, so no blocking thread is held while the client applies
-/// backpressure. A read error or a file that shrinks ends the stream early, so the connection
-/// closes short of `Content-Length`. The task exits when the client stops reading.
+/// A blocking thread reads one frame per queue slot and keeps reading while the connection
+/// drains the queue, so a fast client needs few blocking hops. When the queue stays full for
+/// [`STREAM_STALL_WAIT`], the thread returns and the stream task waits for space on the runtime,
+/// so a slow client holds no blocking thread. At most [`STREAM_READ_CONCURRENCY`] streams read
+/// at once and each queues at most [`STREAM_QUEUE_FRAMES`] frames, which bounds the memory a
+/// burst of downloads holds. A read error or a file that shrinks ends the stream early, so the
+/// connection closes short of `Content-Length`. The task exits when the client stops reading.
 pub(crate) fn stream_file(path: PathBuf, start: u64, len: u64) -> ResponseBody {
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE_FRAMES);
     tokio::spawn(async move {
-        let mut file: Option<std::fs::File> = None;
-        let mut offset = start;
-        let mut remaining = len;
-        while remaining > 0 {
-            let want = remaining.min(STREAM_READ_BYTES);
-            let path = path.clone();
-            let opened = file.take();
-            let read = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-                let mut file = match opened {
-                    Some(file) => file,
-                    None => {
-                        let mut file = std::fs::File::open(&path)?;
-                        file.seek(SeekFrom::Start(offset))?;
-                        file
-                    }
-                };
-                let mut buf = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
-                (&mut file).take(want).read_to_end(&mut buf)?;
-                Ok((file, Bytes::from(buf)))
-            })
-            .await;
-            let Ok(Ok((reopened, chunk))) = read else {
+        let mut stream = FileStream {
+            cursor: FileCursor {
+                path,
+                file: None,
+                offset: start,
+                remaining: len,
+            },
+            tx,
+        };
+        loop {
+            let Ok(reader) = STREAM_READERS.acquire().await else {
                 return;
             };
-            if chunk.is_empty() {
+            let hop = tokio::task::spawn_blocking(move || {
+                let more = stream.pump();
+                (stream, more)
+            })
+            .await;
+            drop(reader);
+            let Ok((returned, true)) = hop else {
                 return;
-            }
-            file = Some(reopened);
-            offset += chunk.len() as u64;
-            remaining -= chunk.len() as u64;
-            for frame_start in (0..chunk.len()).step_by(STREAM_FRAME_BYTES) {
-                let frame_end = (frame_start + STREAM_FRAME_BYTES).min(chunk.len());
-                let frame = Frame::data(chunk.slice(frame_start..frame_end));
-                if tx.send(Ok(frame)).await.is_err() {
-                    return;
-                }
+            };
+            stream = returned;
+            if stream.tx.reserve().await.is_err() {
+                return;
             }
         }
     });
     stream_body(rx)
+}
+
+/// Idle streamed-body read buffers kept for reuse; at most [`STREAM_POOL_BUFFERS`].
+static FRAME_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// A frame read into a pooled buffer; dropping the last `Bytes` view returns the buffer.
+struct PooledFrame(Vec<u8>);
+
+impl AsRef<[u8]> for PooledFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for PooledFrame {
+    fn drop(&mut self) {
+        let mut pool = FRAME_POOL.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < STREAM_POOL_BUFFERS {
+            pool.push(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+/// Read position of a streamed file body.
+///
+/// Frames are read into buffers recycled through [`FRAME_POOL`], so concurrent streams allocate
+/// only the buffers in flight at once and freed buffers do not pile up in allocator caches.
+struct FileCursor {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    offset: u64,
+    remaining: u64,
+}
+
+impl FileCursor {
+    /// Read the next frame, opening the file on first use. An empty frame means end of file.
+    fn read_frame(&mut self) -> std::io::Result<Bytes> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let mut file = std::fs::File::open(&self.path)?;
+                file.seek(SeekFrom::Start(self.offset))?;
+                self.file.insert(file)
+            }
+        };
+        let recycled = FRAME_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let mut buf = recycled.unwrap_or_else(|| Vec::with_capacity(STREAM_FRAME_BYTES));
+        buf.clear();
+        let want = self.remaining.min(STREAM_FRAME_BYTES as u64);
+        let read = file.take(want).read_to_end(&mut buf)? as u64;
+        self.offset += read;
+        self.remaining -= read;
+        Ok(if read == 0 {
+            Bytes::new()
+        } else {
+            Bytes::from_owner(PooledFrame(buf))
+        })
+    }
+}
+
+/// A streamed file body and the queue its frames go to.
+struct FileStream {
+    cursor: FileCursor,
+    tx: FrameSender,
+}
+
+impl FileStream {
+    /// Queue frames until the body ends or fails, the queue stays full for
+    /// [`STREAM_STALL_WAIT`], or [`STREAM_HOP_FRAMES`] frames have been queued.
+    ///
+    /// Runs on a blocking thread. Returns `true` when frames remain.
+    fn pump(&mut self) -> bool {
+        let handle = tokio::runtime::Handle::current();
+        let mut queued = 0;
+        while self.cursor.remaining > 0 {
+            if queued >= STREAM_HOP_FRAMES {
+                return true;
+            }
+            let permit = match self.tx.try_reserve() {
+                Ok(permit) => permit,
+                Err(TrySendError::Closed(())) => return false,
+                Err(TrySendError::Full(())) => {
+                    match handle
+                        .block_on(tokio::time::timeout(STREAM_STALL_WAIT, self.tx.reserve()))
+                    {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) => return false,
+                        Err(_) => return true,
+                    }
+                }
+            };
+            match self.cursor.read_frame() {
+                Ok(frame) if !frame.is_empty() => permit.send(Ok(Frame::data(frame))),
+                _ => return false,
+            }
+            queued += 1;
+        }
+        false
+    }
 }
 
 /// Fingerprint status and the two `Cache-Control` values a manager emits.
@@ -2051,6 +2161,25 @@ mod tests {
             let data = frame.unwrap().into_data().unwrap();
             assert!(data.len() <= STREAM_FRAME_BYTES);
             collected.extend_from_slice(&data);
+        }
+        assert_eq!(collected, payload);
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_resumes_after_reader_returns() {
+        use http_body_util::BodyExt;
+
+        let dir = tempdir().unwrap();
+        let payload: Vec<u8> = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
+        let path = dir.path().join("module.wasm");
+        fs::write(&path, &payload).unwrap();
+        let mut body = stream_file(path, 0, payload.len() as u64);
+        let mut collected = Vec::new();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        collected.extend_from_slice(&first);
+        tokio::time::sleep(STREAM_STALL_WAIT * 5).await;
+        while let Some(frame) = body.frame().await {
+            collected.extend_from_slice(&frame.unwrap().into_data().unwrap());
         }
         assert_eq!(collected, payload);
     }
