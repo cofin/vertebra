@@ -17,10 +17,10 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 arrow-array = { version = "=60.1.0", default-features = false }
-arrow-buffer = { version = "=60.1.0", default-features = false }
+arrow-buffer = { version = "=60.2.0", default-features = false }
 arrow-ipc = { version = "=60.1.0", default-features = false }
-arrow-schema = { version = "=60.1.0", default-features = false }
-duckdb = { version = "=1.20000.2", default-features = false, features = ["bundled", "appender-arrow"] }
+arrow-schema = { version = "=60.2.0", default-features = false }
+duckdb = { version = "=1.20001.0", default-features = false, features = ["bundled", "appender-arrow"] }
 pyo3 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
