@@ -32,6 +32,9 @@ __all__ = (
     "resolve_parameter_node",
 )
 
+_STRING_FORMATS: frozenset[str] = frozenset({"uuid", "date-time", "date", "time", "duration", "decimal"})
+"""JSON Schema string formats the codegen IR carries on ``PrimitiveType.format``."""
+
 
 class ParameterResolution(msgspec.Struct, frozen=True, gc=False):
     """Normalized parameter metadata extracted from Litestar v2 and v3 Annotated markers."""
@@ -95,8 +98,16 @@ def json_schema_to_type_node(schema: dict[str, Any], *, name: str | None = None)
 
     base_node: TypeNode
     if schema_type == "string":
-        base_node = PrimitiveType("Uint8Array") if schema.get("format") == "binary" else PrimitiveType("string")
-    elif schema_type in {"number", "integer"}:
+        string_format = schema.get("format")
+        if string_format == "binary":
+            base_node = PrimitiveType("Uint8Array")
+        elif string_format in _STRING_FORMATS:
+            base_node = PrimitiveType("string", format=string_format)
+        else:
+            base_node = PrimitiveType("string")
+    elif schema_type == "integer":
+        base_node = PrimitiveType("number", format="integer")
+    elif schema_type == "number":
         base_node = PrimitiveType("number")
     elif schema_type == "boolean":
         base_node = PrimitiveType("boolean")

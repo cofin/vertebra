@@ -32,11 +32,15 @@ onefile = OnefileBuilder(dist_dir=dist_dir, target=target)
 
 ## TypeScript, Zod, OpenAPI & Protobuf Codegen
 
-Generate TypeScript route types, Zod or Valibot validation schemas, RPC clients, OpenAPI 3.1 specs, and `.proto` definitions from your Python routes and `msgspec.Struct` models:
+Generate TypeScript route types and Zod validation schemas from your Python routes and `msgspec.Struct` models:
 
 ```bash
 vtb js generate-types
 ```
+
+The command writes `types.d.ts`, `schemas.zod.ts`, `routes.ts`, and `manifest.json` to `.vertebra/generated` (or `--output`). The Zod schemas use the Zod 4 API (`z.int()`, `z.uuid()`, `z.iso.datetime()`, two-argument `z.record()`), so install `zod` 4 or later. UUIDs, dates, datetimes, and enums validate the strings msgspec encodes, and handler parameters with defaults are optional.
+
+`CodegenPlugin.emit_all` in `vertebra.build.codegen` also writes OpenAPI 3.1, `.proto`, and RPC client output from Python.
 
 ## Release Wheels & Shared Python
 

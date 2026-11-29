@@ -136,7 +136,7 @@ def test_valibot_and_zod_generators_respect_litestar_v2_and_v3_markers() -> None
     zod_code = ZodGenerator().generate(routes)
     assert 'import { z } from "zod";' in zod_code
     assert "export const CreateOrderInputSchema = z.object({" in zod_code
-    assert "z.number().gte(1).lte(500)" in zod_code
+    assert "z.int().gte(1).lte(500)" in zod_code
     assert "filter: z.string().min(2).max(32).regex(/^[a-z]+$/)" in zod_code
     assert "db_service" not in zod_code
     assert "hidden_token" not in zod_code

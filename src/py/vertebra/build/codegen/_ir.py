@@ -39,9 +39,16 @@ class TypeNode(msgspec.Struct, frozen=True, gc=False, tag_field="_type", tag=Tru
 
 
 class PrimitiveType(TypeNode, frozen=True, cache_hash=True, tag="primitive"):
-    """Primitive scalar TypeScript type node."""
+    """Primitive scalar TypeScript type node.
+
+    ``format`` narrows the scalar the way JSON Schema does: ``"integer"`` for a ``number``, and
+    ``"uuid"``, ``"date-time"``, ``"date"``, ``"time"``, ``"duration"``, or ``"decimal"`` for a
+    ``string`` that msgspec encodes from the matching Python type. It never changes the TypeScript
+    type; validator and OpenAPI generators read it.
+    """
 
     kind: str
+    format: str = ""
 
     def to_typescript(self) -> str:
         """Return the scalar TypeScript type string."""
