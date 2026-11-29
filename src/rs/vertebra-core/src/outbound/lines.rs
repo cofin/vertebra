@@ -59,6 +59,9 @@ impl LineSplitter {
         chunk: &[u8],
         sink: &mut impl FnMut(&[u8]) -> Result<(), FrameError>,
     ) -> Result<(), FrameError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
         let mut offset = 0;
         if self.saw_cr {
             self.saw_cr = false;
@@ -283,6 +286,21 @@ mod tests {
                 (None, "[DONE]".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn empty_chunk_keeps_a_pending_carriage_return() {
+        let mut splitter = LineSplitter::new(64);
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut sink = |line: &[u8]| {
+            lines.push(line.to_vec());
+            Ok(())
+        };
+        for chunk in [&b"a\r"[..], b"", b"\nb\n"] {
+            splitter.feed(chunk, &mut sink).unwrap();
+        }
+        splitter.finish(&mut sink).unwrap();
+        assert_eq!(lines, vec![b"a".to_vec(), b"b".to_vec()]);
     }
 
     #[test]
