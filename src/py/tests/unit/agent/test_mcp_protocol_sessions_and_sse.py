@@ -689,7 +689,7 @@ async def test_mcp_legacy_initialize_ping_and_client_capabilities(requested: str
     init_result = decode_json(init_resp.body)["result"]
     assert init_result["protocolVersion"] == expected
     assert init_result["instructions"] == "Be concise."
-    assert "tasks" in init_result["capabilities"]
+    assert "tasks" not in init_result["capabilities"]
     assert "logging" in init_result["capabilities"]
 
     notif_resp = await core.handle(

@@ -125,7 +125,9 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     skills_enabled: bool = True
     """Expose progressive `skill://` resource catalogs and discovery tools."""
     tasks_enabled: bool = True
-    """Enable `io.modelcontextprotocol/tasks` durable async task execution."""
+    """Enable task operations when the corresponding wire binding is configured."""
+    legacy_task_dialect: bool = False
+    """Allow Vertebra's older tasks/get, tasks/list, tasks/cancel, and tasks/update on an established 2025-11-25 session."""
     path: str = "/mcp"
     """HTTP path where the Streamable HTTP MCP endpoint is mounted."""
     expose_well_known: bool = True

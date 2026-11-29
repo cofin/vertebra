@@ -34,6 +34,7 @@ from vertebra.agent.core.context import (
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
 from vertebra.agent.core.jsonrpc import (
+    INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
@@ -334,6 +335,7 @@ class MCPCore:
                 trace_context=context.trace_context,
                 metadata=dict(context.metadata),
             )
+        context.metadata["mcp_http_transport"] = True
         token = bind_agent_context(context)
         try:
             return await self._handle_http(request, context)
@@ -511,12 +513,6 @@ class MCPCore:
             }
         if self.config.prompts_enabled:
             capabilities["prompts"] = {"listChanged": True}
-        if self.config.tasks_enabled and not modern:
-            capabilities["tasks"] = {
-                "list": {},
-                "cancel": {},
-                "requests": {"tools": {"call": {}}},
-            }
         if self.config.logging:
             capabilities["logging"] = {}
         capabilities["completions"] = {}
@@ -535,6 +531,17 @@ class MCPCore:
             capabilities["extensions"] = extensions
         return capabilities
 
+    def _legacy_tasks_admitted(self, context: AgentContext | None) -> bool:
+        if not self.config.tasks_enabled or not self.task_store.config.enabled:
+            return False
+        if context is None or not context.metadata.get("mcp_http_transport"):
+            return True
+        return (
+            self.config.legacy_task_dialect
+            and context.metadata.get("mcp_protocol_version") == MCP_FALLBACK_SESSION_VERSION
+            and bool(context.metadata.get("mcp_session_id"))
+        )
+
     def _is_method_enabled(self, method: str) -> bool:
         """Return True when configuration enables the capability family owning method."""
         if method == "resources/directory/read":
@@ -550,7 +557,7 @@ class MCPCore:
         if method.startswith("prompts/"):
             return self.config.prompts_enabled
         if method.startswith("tasks/"):
-            return self.config.tasks_enabled
+            return self.config.tasks_enabled and self.task_store.config.enabled
         if method.startswith("skills/"):
             return self.config.skills_enabled
         if method.startswith("logging/"):
@@ -662,6 +669,7 @@ class MCPCore:
                 and (req.method in LEGACY_ONLY_METHODS or (binding is None and req.method in _EXTENSION_COMPAT_METHODS))
             )
             or (not modern and req.method == "subscriptions/listen")
+            or (not modern and req.method.startswith("tasks/") and not self._legacy_tasks_admitted(context))
             or not self._is_method_enabled(req.method)
         ):
             if req.is_notification:
@@ -1438,6 +1446,25 @@ class MCPCore:
                 message="Missing subscriptions/listen notifications filter",
                 req_id=frame_id,
             )
+        task_ids = notifications.get("taskIds")
+        if task_ids is not None and (
+            not isinstance(task_ids, list) or any(not isinstance(task_id, str) or not task_id for task_id in task_ids)
+        ):
+            return self._jsonrpc_http_error(
+                status=200, code=INVALID_PARAMS, message="taskIds must be a list of task identifiers", req_id=frame_id
+            )
+        if task_ids:
+            task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
+            if task_binding is not None and not task_binding.accepts(
+                MCP_PROTOCOL_VERSION, self._client_capabilities(context)
+            ):
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=-32021,
+                    message="Missing required client capability",
+                    req_id=frame_id,
+                    data={"requiredCapabilities": {"extensions": {_TASKS_EXTENSION: {}}}},
+                )
         if any(key in notifications and not isinstance(notifications[key], bool) for key in _LISTEN_FILTERS):
             return self._jsonrpc_http_error(
                 status=200, code=INVALID_PARAMS, message="Invalid list change notification filter", req_id=frame_id
@@ -2035,7 +2062,7 @@ class MCPCore:
                     break
         elif (
             not modern
-            and self.config.tasks_enabled
+            and self._legacy_tasks_admitted(caller)
             and isinstance(meta, dict)
             and meta.get("io.modelcontextprotocol/task")
         ):
@@ -2078,35 +2105,73 @@ class MCPCore:
     ) -> TaskRecord:
         """Schedule a tool that the calling operation has already authorized."""
         owner_id = self._caller_owner(context)
-        task = self.task_store.create(tool_name=tool.name, owner_id=owner_id)
         task_context = (context or AgentContext()).fork()
+        session_id = task_context.metadata.get("mcp_session_id")
+        task = self.task_store.create(
+            tool_name=tool.name,
+            owner_id=owner_id,
+            notification_session=session_id if isinstance(session_id, str) else None,
+        )
+        if task_context.metadata.get("mcp_modern_mode"):
+            task_context.metadata["mcp.task_id"] = task.task_id
         if self.task_store.queue_service is not None:
             self._task_contexts[task.task_id] = task_context
-            await self.task_store.enqueue_execution(
-                task.task_id,
-                self._execute_queued_tool_task,
-                tool_name=tool.name,
-                arguments=arguments,
-                owner_id=owner_id,
-            )
+            try:
+                await self.task_store.enqueue_execution(
+                    task.task_id,
+                    self._execute_queued_tool_task,
+                    tool_name=tool.name,
+                    arguments=arguments,
+                    owner_id=owner_id,
+                )
+            except BaseException:
+                self._task_contexts.pop(task.task_id, None)
+                self.task_store.fail(task.task_id, {"code": INTERNAL_ERROR, "message": "Task could not be scheduled"})
+                raise
         else:
-
-            async def run() -> None:
-                token = bind_agent_context(task_context)
-                try:
-                    result = await tool.call(arguments, context=task_context)
-                    self.task_store.complete(task.task_id, self._format_tool_output(result))
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self.task_store.fail(task.task_id, {"message": str(exc)})
-                finally:
-                    reset_agent_context(token)
-
-            background = asyncio.create_task(run())
+            background = asyncio.create_task(self._run_task_tool(task.task_id, tool, arguments, task_context))
             self._task_runs[task.task_id] = (background, task_context)
             background.add_done_callback(lambda _: self._task_runs.pop(task.task_id, None))
         return task
+
+    def cancel_task_execution(self, task_id: str, reason: str | None = None) -> None:
+        """Signal cancellation for a task whose owned record has already been cancelled."""
+        detail = reason or "Task cancelled by client"
+        queued = self._task_contexts.pop(task_id, None)
+        if queued is not None:
+            queued.cancellation_token.cancel(detail)
+        running = self._task_runs.get(task_id)
+        if running is not None:
+            run, context = running
+            context.cancellation_token.cancel(detail)
+            run.cancel()
+
+    async def _run_task_tool(
+        self,
+        task_id: str,
+        tool: Tool,
+        arguments: dict[str, Any],
+        context: AgentContext,
+    ) -> None:
+        token = bind_agent_context(context)
+        try:
+            with contextlib.suppress(TaskLookupError):
+                try:
+                    result = await tool.call(arguments, context=context)
+                except JSONRPCException as exc:
+                    self.task_store.fail(task_id, exc.error.to_dict())
+                except ToolArgumentError:
+                    self.task_store.fail(task_id, {"code": INVALID_PARAMS, "message": "Invalid tool arguments"})
+                except (asyncio.CancelledError, TaskLookupError):
+                    raise
+                except Exception as exc:
+                    logger.warning("MCP task tool execution failed: %s", type(exc).__name__)
+                    output = self._format_tool_output("Tool execution failed", is_error=True)
+                    self.task_store.complete(task_id, output)
+                else:
+                    self.task_store.complete(task_id, self._format_tool_output(result))
+        finally:
+            reset_agent_context(token)
 
     def _consume_continuation(
         self,
@@ -2681,15 +2746,9 @@ class MCPCore:
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
         try:
-            task = self.task_store.cancel(str(task_id), self._caller_owner(context), reason)
-            if task.status == "cancelled":
-                queued_ctx = self._task_contexts.pop(str(task_id), None)
-                if queued_ctx is not None:
-                    queued_ctx.cancellation_token.cancel(reason or "Task cancelled by client")
-                if str(task_id) in self._task_runs:
-                    run, task_context = self._task_runs[str(task_id)]
-                    task_context.cancellation_token.cancel(reason or "Task cancelled by client")
-                    run.cancel()
+            task, changed = self.task_store.cancel_if_active(str(task_id), self._caller_owner(context), reason)
+            if changed:
+                self.cancel_task_execution(str(task_id), reason)
             return self._with_meta("tasks/cancel", {"task": self._task_to_dict(task)})
         except TaskLookupError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -2712,22 +2771,16 @@ class MCPCore:
         target_tool = self.registry.get_tool(tool_name)
         if target_tool is None:
             self._task_contexts.pop(task_id, None)
-            self.task_store.fail(task_id, {"message": f"Tool not found: {tool_name}"})
+            self.task_store.fail(task_id, {"code": INVALID_PARAMS, "message": f"Tool not found: {tool_name}"})
             return
-        task_context = self._task_contexts.pop(task_id, None) or AgentContext()
-        if task_context.cancellation_token.is_cancelled:
-            return
-        token = bind_agent_context(task_context)
+        task_context = self._task_contexts.get(task_id) or AgentContext()
+        if task_context.metadata.get("mcp_modern_mode"):
+            task_context.metadata["mcp.task_id"] = task_id
         try:
-            res = await target_tool.call(arguments, context=task_context)
-            formatted = self._format_tool_output(res, is_error=False)
-            self.task_store.complete(task_id, formatted)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self.task_store.fail(task_id, {"message": str(exc)})
+            if not task_context.cancellation_token.is_cancelled:
+                await self._run_task_tool(task_id, target_tool, arguments, task_context)
         finally:
-            reset_agent_context(token)
+            self._task_contexts.pop(task_id, None)
 
     async def _handle_tasks_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
         """List tasks owned by caller."""
