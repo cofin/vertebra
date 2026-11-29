@@ -263,8 +263,8 @@ async def test_enterprise_exchange_isolates_issuer_credentials_and_subjects() ->
         assert request.headers["Authorization"] == "Basic bWNwLWNsaWVudDptY3Atc2VjcmV0"
         assert form["grant_type"] == [JWT_GRANT] and "client_secret" not in form
         assert form["resource"] == [RESOURCE] and form["scope"] == ["mcp:read"]
-        grant = idp_verify(form["assertion"][0])
-        access = form["assertion"][0] if passthrough else signed(subject=grant.sub)
+        verified_grant = idp_verify(form["assertion"][0])
+        access = form["assertion"][0] if passthrough else signed(subject=verified_grant.sub)
         return httpx.Response(200, json={"access_token": access, "token_type": "Bearer", "expires_in": 30})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
@@ -438,7 +438,11 @@ async def test_litestar_fallback_serves_the_same_oauth_challenge_and_metadata() 
         )
     )
     app = Litestar(plugins=[plugin])
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://mcp.example") as client:
+
+    async def asgi(scope: Any, receive: Any, send: Any) -> None:
+        await app(scope, receive, send)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://mcp.example") as client:
         headers, body = modern("tools/list")
         rejected = await client.post("/mcp", headers=headers, content=body)
         assert rejected.status_code == 401

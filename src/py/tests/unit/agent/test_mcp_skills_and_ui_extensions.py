@@ -1161,7 +1161,7 @@ async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellatio
     core = MCPCore(MCPConfig(task_promoter=lambda *_: True), task_store=store)
     core.register_binding(TasksBinding(store, cancel_execution=core.cancel_task_execution).binding())
     modern_headers = {"MCP-Protocol-Version": "2026-07-28"}
-    declared_tasks = {CLIENT_CAPABILITIES_META: {"extensions": {MCP_TASKS_EXTENSION: {}}}}
+    declared_tasks: dict[str, Any] = {CLIENT_CAPABILITIES_META: {"extensions": {MCP_TASKS_EXTENSION: {}}}}
     executed: list[str] = []
 
     @tool(name="queued_job", description="Run via QueueService")

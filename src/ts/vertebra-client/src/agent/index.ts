@@ -286,6 +286,7 @@ export class McpClient {
   private connecting?: Promise<JsonObject>;
   private serverCapabilities?: JsonObject;
   private readonly toolHeaders = new Map<string, ParameterHeader[]>();
+  private readonly invalidTools = new Set<string>();
 
   constructor(options: McpClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
@@ -382,6 +383,8 @@ export class McpClient {
         },
       };
       if (method === "tools/call" && typeof name === "string") {
+        if (this.invalidTools.has(name))
+          throw new McpClientError("Cannot call a tool with invalid MCP tool header annotations");
         setMcpParameterHeaders(headers, this.toolHeaders.get(name) ?? [], params.arguments);
       }
     }
@@ -597,9 +600,11 @@ export class McpClient {
       if (!rpcObject(tool) || typeof tool.name !== "string" || !rpcObject(tool.inputSchema)) return false;
       try {
         this.toolHeaders.set(tool.name, this.legacy ? [] : mcpParameterHeaders(tool.inputSchema));
+        this.invalidTools.delete(tool.name);
         return true;
       } catch {
         this.toolHeaders.delete(tool.name);
+        this.invalidTools.add(tool.name);
         return false;
       }
     });
@@ -653,7 +658,9 @@ export class McpClient {
     const headers = await this.requestHeaders();
     headers.set("mcp-protocol-version", this.version);
     headers.set("mcp-session-id", this.sessionId);
-    const response = await this.transport(new Request(this.endpoint, { method: "DELETE", redirect: "manual", headers }));
+    const response = await this.transport(
+      new Request(this.endpoint, { method: "DELETE", redirect: "manual", headers }),
+    );
     if (!response.ok && response.status !== 404 && response.status !== 405) {
       throw new McpClientError("MCP session termination failed", { status: response.status });
     }

@@ -148,7 +148,7 @@ async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> Non
         {"jsonrpc": "2.0", "id": 99, "method": removed_method, "params": {}},
         headers={"MCP-Protocol-Version": "2026-07-28"},
     )
-    assert resp.status == 200
+    assert resp.status == 404
     assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
 
 
@@ -164,7 +164,7 @@ async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_ve
         {"jsonrpc": "2.0", "id": 100, "method": "tasks/result", "params": {"taskId": "t1"}},
         headers={"MCP-Protocol-Version": protocol_version},
     )
-    assert resp.status == 200
+    assert resp.status == (404 if protocol_version == "2026-07-28" else 200)
     assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
 
 
@@ -329,7 +329,7 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
         headers={"Origin": "https://app.example.com"},
     )
     assert meta_proto_resp.status == 400
-    assert decode_json(meta_proto_resp.body)["error"]["code"] == UNSUPPORTED_PROTOCOL_VERSION
+    assert decode_json(meta_proto_resp.body)["error"]["code"] == HEADER_MISMATCH
 
     method_status, _, method_body = await _hpost(
         {"Origin": "https://app.example.com", "Mcp-Method": "tools/list"},

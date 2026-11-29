@@ -29,7 +29,7 @@ async def request(
     parameter_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Send a modern request with optional Events negotiation and routing override."""
-    capabilities = {"extensions": {MCP_EVENTS_EXTENSION: {}}} if opted_in else {}
+    capabilities: dict[str, Any] = {"extensions": {MCP_EVENTS_EXTENSION: {}}} if opted_in else {}
     headers = {"Accept": MCP_HTTP_ACCEPT, "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": method}
     if "name" in params:
         headers["Mcp-Name"] = route_name if route_name is not None else params["name"]

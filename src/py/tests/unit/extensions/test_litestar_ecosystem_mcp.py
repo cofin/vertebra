@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import litestar_mcp
@@ -526,7 +526,11 @@ async def test_object_store_skills_bound_aggregate_and_publish_live_catalog() ->
             return self.blobs[key][offset : offset + length]
 
     def manifest(
-        name: str, content: bytes, *, tags: tuple[str, ...] = ("public",), additional: tuple = ()
+        name: str,
+        content: bytes,
+        *,
+        tags: tuple[str, ...] = ("public",),
+        additional: tuple[litestar_mcp.SkillFile, ...] = (),
     ) -> litestar_mcp.Skill:
         main = replace(litestar_mcp.SkillFile.from_content(name, "SKILL.md", content), content=None)
         return litestar_mcp.Skill(
@@ -565,7 +569,7 @@ async def test_object_store_skills_bound_aggregate_and_publish_live_catalog() ->
             response = await client.post(
                 "/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
             )
-            return response.json()
+            return cast(dict[str, Any], response.json())
 
         assert (await client.get("/.well-known/mcp.json")).json()["skills"] == ["guide"]
         uri = "skill://guide/SKILL.md"

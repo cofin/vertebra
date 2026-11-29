@@ -24,7 +24,9 @@ class OpenAIReasoning(TypedDict, total=False):
     """Responses reasoning settings supported by the selected model."""
 
     effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    """Reasoning effort supported by the selected model."""
     summary: Literal["auto", "concise", "detailed"]
+    """Level of detail for the reasoning summary."""
 
 
 class OpenAIProvider:

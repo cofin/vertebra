@@ -99,6 +99,21 @@ Spanner's adapter exports `SpannerToolProvider` with optional read-only snapshot
       heading_level: 4
       members: false
 
+::: vertebra.agent.mcp.client.MCPStreamableHttpClient
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.agent.mcp.routes.MCPBindingsConfig
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.agent.mcp.mrtr.MRTRManager
+    options:
+      heading_level: 4
+      members: false
+
 ::: vertebra.agent.core.identity.IapIdentitySource
     options:
       heading_level: 4

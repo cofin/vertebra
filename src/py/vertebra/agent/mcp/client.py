@@ -59,10 +59,15 @@ class MCPTask(TypedDict):
     """Validated wire snapshot returned by an MCP task poll."""
 
     taskId: str
+    """Opaque identifier for the task."""
     status: Literal["working", "input_required", "completed", "failed", "cancelled"]
+    """Current task lifecycle state."""
     pollIntervalMs: NotRequired[int]
+    """Minimum time between poll requests in milliseconds."""
     inputRequests: NotRequired[dict[str, Any]]
+    """Outstanding input requests keyed by server-assigned IDs."""
     result: NotRequired[dict[str, Any]]
+    """Terminal operation result, when the task completes successfully."""
 
 
 class MCPClientError(RuntimeError):
@@ -257,7 +262,12 @@ class MCPStreamableHttpClient:
         self._connected = mode == "modern" or self.session_id is not None
         self._start_lock = anyio.Lock()
         self._tool_headers: dict[str, MCPParameterHeaders] = {}
+        self._invalid_tools: set[str] = set()
         self._server_capabilities: dict[str, Any] | None = None
+
+    async def _current_bearer_token(self) -> str | None:
+        token = self._token_provider() if self._token_provider is not None else self.bearer_token
+        return await token if inspect.isawaitable(token) else token
 
     async def _exchange(
         self,
@@ -271,9 +281,7 @@ class MCPStreamableHttpClient:
         if req_id is not None:
             payload["id"] = req_id
         version = None if handshake else self.protocol_version
-        token = self._token_provider() if self._token_provider is not None else self.bearer_token
-        if inspect.isawaitable(token):
-            token = await token
+        token = await self._current_bearer_token()
         headers = mcp_request_headers(payload, protocol_version=version, session_id=self.session_id, bearer_token=token)
         if not self._legacy:
             if "_meta" in params and not isinstance(params["_meta"], dict):
@@ -288,6 +296,8 @@ class MCPStreamableHttpClient:
                 params["_meta"]["traceparent"] = headers["traceparent"]
             payload["params"] = params
             if method == "tools/call" and isinstance(name := params.get("name"), str):
+                if name in self._invalid_tools:
+                    raise MCPClientError("Cannot call a tool with invalid MCP tool header annotations")
                 headers.update(mcp_parameter_headers(self._tool_headers.get(name, ()), params.get("arguments") or {}))
         headers = self._wire_headers(headers)
         body = encode_json_bytes(payload)
@@ -502,7 +512,9 @@ class MCPStreamableHttpClient:
                 self._tool_headers[name] = compile_mcp_parameter_headers(tool.get("inputSchema") or {})
             except (ValueError, AttributeError):
                 self._tool_headers.pop(name, None)
+                self._invalid_tools.add(name)
                 continue
+            self._invalid_tools.discard(name)
             valid.append(tool)
         result["tools"] = valid
 
@@ -549,10 +561,9 @@ class MCPStreamableHttpClient:
         session = self.session_id if self._legacy else None
         if session is None:
             return
+        token = await self._current_bearer_token() if self._client is not None or self.transport is None else None
         headers = self._wire_headers(
-            mcp_request_headers(
-                {}, protocol_version=self.protocol_version, session_id=session, bearer_token=self.bearer_token
-            )
+            mcp_request_headers({}, protocol_version=self.protocol_version, session_id=session, bearer_token=token)
         )
         if self._client is not None:
             response = await self._client.delete(self.base_url, headers=headers, follow_redirects=False)

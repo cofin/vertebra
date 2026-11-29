@@ -597,10 +597,6 @@ class MCPCore:
         req_id: Any = None,
     ) -> NegotiatedProtocol | MCPHttpResponse:
         """Validate protocol version headers and metadata and resolve modern vs legacy mode."""
-        if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
-            return self._unsupported_version_response(header_version, req_id=req_id)
-        if meta_version is not None and meta_version not in SUPPORTED_PROTOCOL_VERSIONS:
-            return self._unsupported_version_response(meta_version, req_id=req_id)
         if header_version is not None and meta_version is not None and header_version != meta_version:
             return self._jsonrpc_http_error(
                 status=400,
@@ -611,6 +607,10 @@ class MCPCore:
                 ),
                 req_id=req_id,
             )
+        if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            return self._unsupported_version_response(header_version, req_id=req_id)
+        if meta_version is not None and meta_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            return self._unsupported_version_response(meta_version, req_id=req_id)
 
         explicit_version = header_version or meta_version
         if explicit_version == MCP_PROTOCOL_VERSION:
@@ -678,6 +678,8 @@ class MCPCore:
         ):
             if req.is_notification:
                 return None
+            if modern:
+                context.metadata["mcp_http_status"] = 404
             return {
                 "jsonrpc": "2.0",
                 "id": req.id,
@@ -721,8 +723,12 @@ class MCPCore:
             finally:
                 context.progress_reporter = prior_reporter
         result = await router.dispatch(req, context)
-        if modern and result is not None and result.get("error", {}).get("code") == -32021:
-            context.metadata["mcp_http_status"] = 400
+        if modern and result is not None:
+            code = result.get("error", {}).get("code")
+            if code == -32021:
+                context.metadata["mcp_http_status"] = 400
+            elif code == METHOD_NOT_FOUND:
+                context.metadata["mcp_http_status"] = 404
         if modern and result is not None and isinstance(result.get("result"), dict):
             payload = self._with_meta(req.method, result["result"], context=context)
             result["result"] = payload
@@ -817,6 +823,14 @@ class MCPCore:
         origin = lower_headers.get("origin")
         host = lower_headers.get("host")
 
+        if self.config.allowed_hosts and (
+            not host or host.lower() not in self.config.allowed_hosts or "host" in duplicated_headers
+        ):
+            return MCPHttpResponse(
+                status=403,
+                headers={"Content-Type": "text/plain"},
+                body=b"Forbidden: Disallowed Host",
+            )
         if not self._is_origin_allowed(origin, host):
             return MCPHttpResponse(
                 status=403,
@@ -1709,7 +1723,10 @@ class MCPCore:
         if resolved is not None and resolved.metadata.get("mcp_modern_mode"):
             meta.setdefault(SERVER_INFO_META, {"name": self.config.server_name, "version": self.config.server_version})
             payload.setdefault("resultType", "complete")
-            if cacheable:
+            if method == "resources/read":
+                payload.setdefault("ttlMs", 0)
+                payload.setdefault("cacheScope", "private")
+            elif cacheable:
                 capabilities = resolved.metadata.get("mcp_client_capabilities", {})
                 private = resolved.identity.is_authenticated or bool(capabilities) or self._has_protected_skills
                 payload.setdefault("ttlMs", 0 if private else 60_000)
@@ -2140,14 +2157,21 @@ class MCPCore:
         ):
             return continuation
         if modern and caller is not None and allow_background and self.config.task_promoter is not None:
-            for binding in active_bindings:
-                if binding.format_task is not None:
-                    promote = self.config.task_promoter(spec, arguments, caller)
-                    selected = await promote if inspect.isawaitable(promote) else promote
-                    if selected:
-                        task = await self.start_tool_task(target_tool, arguments, caller)
-                        return binding.format_task(task)
-                    break
+            task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
+            if task_binding is not None and task_binding.format_task is not None:
+                promote = self.config.task_promoter(spec, arguments, caller)
+                selected = await promote if inspect.isawaitable(promote) else promote
+                if selected and task_binding in active_bindings:
+                    task = await self.start_tool_task(target_tool, arguments, caller)
+                    return task_binding.format_task(task)
+                if selected == "required":
+                    raise JSONRPCException(
+                        JSONRPCError(
+                            code=-32021,
+                            message="Tool requires MCP Tasks support",
+                            data={"requiredCapabilities": {"extensions": {task_binding.identifier: {}}}},
+                        )
+                    )
         elif (
             not modern
             and self._legacy_tasks_admitted(caller)
@@ -2439,18 +2463,17 @@ class MCPCore:
             if res_entry is not None:
                 if (next_round := self._consume_continuation("resources/read", params, caller)) is not None:
                     return next_round
-                content_text = ""
+                res_val: Any = ""
                 if res_entry.reader is not None:
                     res_val = res_entry.reader()
                     if inspect.isawaitable(res_val):
                         res_val = await res_val
                     if isinstance(res_val, MCPInputRequired):
                         return self._issue_continuation("resources/read", params, caller, res_val)
-                    content_text = res_val if isinstance(res_val, str) else str(res_val)
                 item: dict[str, Any] = {
                     "uri": res_entry.uri,
                     "mimeType": res_entry.mimeType,
-                    "text": content_text,
+                    **self._encode_resource_value(res_val),
                 }
                 if res_entry.meta:
                     item["_meta"] = dict(res_entry.meta)
@@ -2461,25 +2484,35 @@ class MCPCore:
                 if (next_round := self._consume_continuation("resources/read", params, caller)) is not None:
                     return next_round
                 tmpl, variables = matched
-                content_text = ""
+                res_val = ""
                 if tmpl.reader is not None:
                     res_val = tmpl.reader(**variables)
                     if inspect.isawaitable(res_val):
                         res_val = await res_val
                     if isinstance(res_val, MCPInputRequired):
                         return self._issue_continuation("resources/read", params, caller, res_val)
-                    content_text = res_val if isinstance(res_val, str) else str(res_val)
                 tmpl_item: dict[str, Any] = {
                     "uri": uri,
                     "mimeType": tmpl.mimeType,
-                    "text": content_text,
+                    **self._encode_resource_value(res_val),
                 }
                 if tmpl.meta:
                     tmpl_item["_meta"] = dict(tmpl.meta)
                 return self._with_meta("resources/read", {"contents": [tmpl_item]}, context=context)
 
         msg = f"Resource not found: {uri}"
-        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
+        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg, data={"uri": uri}))
+
+    def _encode_resource_value(self, value: Any) -> dict[str, str]:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            size = value.nbytes if isinstance(value, memoryview) else len(value)
+            if size > self.config.max_blob_bytes:
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Resource binary payload is too large")
+                )
+            content = value.tobytes() if isinstance(value, memoryview) and not value.contiguous else value
+            return {"blob": base64.b64encode(content).decode("ascii")}
+        return {"text": value if isinstance(value, str) else str(value)}
 
     async def _require_legacy_session(self, context: Any) -> tuple[MCPSession, str | None]:
         owner_id = self._caller_owner(context)

@@ -63,7 +63,7 @@ class HeaderIdentity:
         return CallerIdentity(user_id=request.headers["x-test-identity"], auth_scheme="connection")
 
 
-def modern(method: str, params: dict[str, Any] | None = None, **headers: str) -> tuple[dict[str, str], bytes]:
+def modern(method: str, params: dict[str, Any] | None = None, /, **headers: str) -> tuple[dict[str, str], bytes]:
     metadata = {"_meta": modern_request_meta(), **(params or {})}
     return {
         "Accept": MCP_HTTP_ACCEPT,
@@ -227,6 +227,7 @@ async def test_public_manifests_do_not_disclose_guarded_tools_or_protected_skill
         assert status == 200
         manifest = decode_json(body)
         assert (manifest["tools"], manifest["skills"]) == (["public_tool"], [])
+        assert config.webmcp is not None
         status, _, body = await routes.request("GET", config.webmcp.manifest_path, request_headers)
         assert status == 200
         assert [entry["name"] for entry in decode_json(body)["tools"]] == ["public_tool"]

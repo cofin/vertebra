@@ -41,6 +41,7 @@ __all__ = [
     "MCPHttpResponse",
     "MCPIcon",
     "MCPLogLevel",
+    "MCPTaskPromotion",
     "NegotiatedProtocol",
     "PromptArgument",
     "PromptEntry",
@@ -72,6 +73,8 @@ LEGACY_ONLY_METHODS: frozenset[str] = frozenset(
 SESSION_CAPACITY_EXHAUSTED: int = -32000
 HEADER_MISMATCH: int = -32020
 UNSUPPORTED_PROTOCOL_VERSION: int = -32022
+
+type MCPTaskPromotion = bool | Literal["required"]
 
 type MCPLogLevel = Literal[
     "debug",
@@ -115,6 +118,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """System-level usage instructions provided to connecting MCP clients."""
     allowed_origins: tuple[str, ...] = ()
     """Allowed HTTP `Origin` header patterns for Streamable HTTP requests; empty enforces same-origin."""
+    allowed_hosts: tuple[str, ...] = ()
+    """Exact HTTP host authorities accepted by this MCP endpoint when configured."""
     max_blob_bytes: int = 16_777_216
     """Maximum decoded payload size in bytes for binary resource and tool blobs."""
     tools_enabled: bool = True
@@ -168,8 +173,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Explicitly installed MCP protocol extension bindings."""
     continuation: "MRTRManager | None" = None
     """Continuation manager for stateless multi-round-trip tool, prompt, and resource operations."""
-    task_promoter: "Callable[[ToolSpec, Mapping[str, Any], AgentContext], bool | Awaitable[bool]] | None" = None
-    """Application policy choosing which authorized tool calls return an asynchronous task."""
+    task_promoter: "Callable[[ToolSpec, Mapping[str, Any], AgentContext], MCPTaskPromotion | Awaitable[MCPTaskPromotion]] | None" = None
+    """Select background task execution and optionally require peer Tasks support."""
     skill_resource_authorizer: "Callable[[AgentContext, str], bool | Awaitable[bool]] | None" = None
     """Optional caller policy for the modern Skills resource and manifest projection."""
     hide_app_only_tools: bool = True

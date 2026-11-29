@@ -26,8 +26,11 @@ class AnthropicThinking(TypedDict, total=False):
     """Thinking configuration accepted by the selected Claude model."""
 
     type: Required[Literal["adaptive", "enabled", "disabled"]]
+    """Control whether and how the model reasons before responding."""
     budget_tokens: int
+    """Token budget for explicit thinking mode."""
     display: Literal["summarized", "omitted"]
+    """Display mode for any reasoning summary returned by the API."""
 
 
 class _OutputFormat(TypedDict):
@@ -39,7 +42,9 @@ class AnthropicOutputConfig(TypedDict, total=False):
     """Provider-specific effort and JSON output options."""
 
     effort: Literal["low", "medium", "high", "xhigh", "max"]
+    """Reasoning effort supported by the selected model."""
     format: _OutputFormat
+    """JSON Schema for structured output."""
 
 
 class AnthropicProvider:

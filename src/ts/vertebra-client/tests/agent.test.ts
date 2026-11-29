@@ -117,6 +117,32 @@ describe("@vertebra/client/agent SDK", () => {
     expect(ids.size).toBe(2);
   });
 
+  it("McpClient rejects a named call to an excluded tool until its header annotation is repaired", async () => {
+    let schemaType = "array";
+    const called: string[] = [];
+    const client = new McpClient({
+      baseUrl: "https://mcp.example",
+      transport: async (req) => {
+        const frame = await req.json();
+        if (frame.method === "tools/list") {
+          const inputSchema = { properties: { query: { type: schemaType, "x-mcp-header": "Query" } } };
+          return Response.json({ jsonrpc: "2.0", id: frame.id, result: { tools: [{ name: "lookup", inputSchema }] } });
+        }
+        called.push(frame.params.name);
+        return Response.json({ jsonrpc: "2.0", id: frame.id, result: { content: [] } });
+      },
+    });
+    expect((await client.listTools()).tools).toEqual([]);
+    await expect(client.callTool("lookup", { query: ["value"] })).rejects.toThrow(
+      "invalid MCP tool header annotations",
+    );
+    expect(called).toEqual([]);
+    schemaType = "string";
+    expect((await client.listTools()).tools).toMatchObject([{ name: "lookup" }]);
+    await client.callTool("lookup", { query: "value" });
+    expect(called).toEqual(["lookup"]);
+  });
+
   it.each(["legacy", "auto"] as const)(
     "McpClient initializes and terminates a legacy session in %s mode",
     async (mode) => {

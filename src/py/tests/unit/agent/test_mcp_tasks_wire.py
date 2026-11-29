@@ -60,6 +60,29 @@ async def request(
 
 
 @pytest.mark.anyio
+async def test_required_background_tasks_are_not_executed_for_an_unnegotiated_peer() -> None:
+    """A synchronous fallback cannot execute work whose policy requires a durable task."""
+    core = MCPCore(MCPConfig(task_promoter=lambda *_: "required"))
+    core.register_binding(TasksBinding(core.task_store, cancel_execution=core.cancel_task_execution).binding())
+    executed = False
+
+    @tool(name="required_job")
+    def required_job() -> str:
+        nonlocal executed
+        executed = True
+        return "finished"
+
+    core.registry.register_tool(required_job)
+    try:
+        status, result = await request(core, "tools/call", {"name": "required_job"}, opted_in=False)
+        assert status == 400 and result["error"]["code"] == -32021
+        assert result["error"]["data"]["requiredCapabilities"] == {"extensions": {MCP_TASKS_EXTENSION: {}}}
+        assert not executed
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.anyio
 async def test_task_promotion_polling_and_cancel_wire_contract() -> None:
     """Install the optional binding, choose promotion on the server, and cancel owned work."""
     core = MCPCore(MCPConfig(task_promoter=lambda spec, args, _: bool(args.get("background"))))

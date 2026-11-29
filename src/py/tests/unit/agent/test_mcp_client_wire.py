@@ -15,6 +15,40 @@ CAPS = "io.modelcontextprotocol/clientCapabilities"
 
 
 @pytest.mark.anyio
+async def test_mcp_client_rejects_named_call_to_known_malformed_tool_until_repaired() -> None:
+    """Only a newly listed valid descriptor makes an excluded tool callable again."""
+    schema_type = "array"
+    called: list[str] = []
+
+    def request(req: httpx.Request) -> httpx.Response:
+        frame = decode_json(req.content)
+        if frame["method"] == "tools/list":
+            result: dict[str, Any] = {
+                "tools": [
+                    {
+                        "name": "lookup",
+                        "inputSchema": {"properties": {"query": {"type": schema_type, "x-mcp-header": "Query"}}},
+                    }
+                ],
+            }
+        else:
+            called.append(frame["params"]["name"])
+            result = {"content": []}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": frame["id"], "result": result})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(request)) as http:
+        client = MCPStreamableHttpClient("https://mcp.example/rpc", client=http)
+        assert (await client.list_tools())["tools"] == []
+        with pytest.raises(MCPClientError, match="invalid MCP tool header annotations"):
+            await client.call_tool("lookup", {"query": ["value"]})
+        assert called == []
+        schema_type = "string"
+        assert [tool["name"] for tool in (await client.list_tools())["tools"]] == ["lookup"]
+        await client.call_tool("lookup", {"query": "value"})
+    assert called == ["lookup"]
+
+
+@pytest.mark.anyio
 async def test_mcp_bearer_does_not_follow_even_same_origin_redirects() -> None:
     """An injected client's redirect defaults cannot send the token to another MCP resource."""
     requests: list[str] = []
@@ -97,12 +131,18 @@ async def test_mcp_client_drives_sse_mrtr_with_fresh_id_and_routing_headers() ->
 async def test_mcp_client_legacy_handshake_and_shutdown(mode: Any) -> None:
     """A legacy connection negotiates a revision and terminates its session explicitly."""
     methods: list[str] = []
+    token = "initial-token"
+
+    async def token_provider() -> str:
+        return token
 
     def request(req: httpx.Request) -> httpx.Response:
         if req.method == "DELETE":
             methods.append("DELETE")
             assert req.headers["mcp-session-id"] == "session"
+            assert req.headers["authorization"] == "Bearer refreshed-token"
             return httpx.Response(204)
+        assert req.headers["authorization"] == "Bearer initial-token"
         body = decode_json(req.content)
         methods.append(body["method"])
         if body["method"] == "server/discover":
@@ -124,8 +164,11 @@ async def test_mcp_client_legacy_handshake_and_shutdown(mode: Any) -> None:
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(request)) as http:
-        client = MCPStreamableHttpClient("https://mcp.example/rpc", mode=mode, client=http)
+        client = MCPStreamableHttpClient(
+            "https://mcp.example/rpc", mode=mode, client=http, token_provider=token_provider
+        )
         assert await client.list_tools() == {"tools": []}
+        token = "refreshed-token"
         await client.aclose()
         assert not http.is_closed
 

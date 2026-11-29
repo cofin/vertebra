@@ -106,6 +106,16 @@ def _invalid(message: str) -> JSONRPCException:
     return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=message))
 
 
+def _missing_capability(capability: str, settings: dict[str, Any] | None = None) -> JSONRPCException:
+    return JSONRPCException(
+        JSONRPCError(
+            code=-32021,
+            message=f"MCP client did not declare {capability} capability",
+            data={"requiredCapabilities": {capability: settings or {}}},
+        )
+    )
+
+
 def _ordered(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {key: _ordered(value[key]) for key in sorted(value)}
@@ -145,7 +155,7 @@ def _check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) ->
         raise _invalid("Unsupported MCP input request")
     support = capabilities.get(capability)
     if not isinstance(support, Mapping):
-        raise _invalid(f"MCP client did not declare {capability} capability")
+        raise _missing_capability(capability)
     if request.method == "roots/list":
         return
 
@@ -156,14 +166,14 @@ def _check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) ->
         if type(params.get("maxTokens")) is not int or params["maxTokens"] < 1:
             raise _invalid("MCP sampling requires a positive maxTokens")
         if ("tools" in params or "toolChoice" in params) and "tools" not in support:
-            raise _invalid("MCP client did not declare sampling tools capability")
+            raise _missing_capability("sampling", {"tools": {}})
         return
 
     mode = params.get("mode", "form")
     if mode not in ("form", "url") or not isinstance(params.get("message"), str):
         raise _invalid("Invalid MCP elicitation request")
     if mode not in support and (mode != "form" or support):
-        raise _invalid(f"MCP client did not declare elicitation {mode} capability")
+        raise _missing_capability("elicitation", {mode: {}})
     if mode == "url":
         if not _valid_url(params.get("url")):
             raise _invalid("MCP URL elicitation requires an absolute HTTP URL")

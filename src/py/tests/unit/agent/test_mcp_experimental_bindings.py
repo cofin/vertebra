@@ -1,7 +1,7 @@
 """Verify pinned experimental MCP subsets on the modern native dispatch path."""
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -56,7 +56,7 @@ async def request(
             ),
         )
     )
-    return decode_json(response.body)
+    return cast(dict[str, Any], decode_json(response.body))
 
 
 @pytest.mark.anyio
@@ -341,7 +341,7 @@ async def test_interceptor_provider_and_ordered_native_request_pipeline() -> Non
         extensions=extensions,
     )
     assert invoked["result"]["type"] == "validation" and not invoked["result"]["valid"]
-    params = {"name": "transform", "arguments": {"text": "denied"}}
+    params: dict[str, Any] = {"name": "transform", "arguments": {"text": "denied"}}
     blocked = await request(core, "tools/call", params, extensions=extensions)
     assert blocked["error"]["code"] == -32602 and executed == []
     params["arguments"]["text"] = "allowed"
