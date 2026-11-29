@@ -11,13 +11,14 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
-from urllib.parse import quote_plus, urlsplit, urlunsplit
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import anyio
 import msgspec
 
+from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPHttpResponse
@@ -26,6 +27,7 @@ from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.agent.core.context import CallerIdentity
+    from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = [
     "ENTERPRISE_MANAGED_AUTHORIZATION",
@@ -470,36 +472,24 @@ class MCPAuthPreview(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     extension: str
 
 
-class _OAuthResponse(Protocol):
-    status_code: int
-
-    @property
-    def url(self) -> object: ...
-
-    def json(self) -> Any: ...
-
-
-class _OAuthTransport(Protocol):
-    async def post(
-        self, url: str, *, data: dict[str, str], headers: dict[str, str], follow_redirects: bool
-    ) -> _OAuthResponse: ...
+def _requester(client: AsyncHttpRequester | None) -> AsyncHttpRequester:
+    """Return ``client`` or a new native client, refusing one that follows redirects."""
+    if client is None:
+        return AsyncHttpClient(follow_redirects=False)
+    if isinstance(client, AsyncHttpClient) and client.follow_redirects:
+        raise MCPAuthError("OAuth requests require an HTTP client that does not follow redirects")
+    return client
 
 
-class _OAuthDiscoveryTransport(Protocol):
-    async def get(self, url: str, *, headers: dict[str, str], follow_redirects: bool) -> _OAuthResponse: ...
-
-
-async def _get_metadata(client: _OAuthDiscoveryTransport, *urls: str) -> Mapping[str, Any]:
+async def _get_metadata(client: AsyncHttpRequester, *urls: str) -> Mapping[str, Any]:
     for url in dict.fromkeys(urls):
         try:
-            response = await client.get(url, headers={"Accept": "application/json"}, follow_redirects=False)
-            if str(response.url) != url:
-                raise ValueError
-            if response.status_code in (404, 410):
+            response = await client.request("GET", url, headers={"Accept": "application/json"})
+            if response.status in (404, 410):
                 continue
-            if response.status_code != 200:
+            if response.status != 200:
                 raise ValueError
-            document = response.json()
+            document = decode_json(response.content)
             if not isinstance(document, Mapping):
                 raise ValueError
             return document
@@ -513,13 +503,14 @@ async def discover_mcp_oauth_metadata(
     *,
     issuer: str,
     token_endpoint: str,
-    client: _OAuthDiscoveryTransport,
+    client: AsyncHttpRequester | None = None,
     resource_metadata_url: str | None = None,
 ) -> OAuthServerMetadata:
     """Discover authorization metadata without changing the preregistered credential destination.
 
     Pass the resource metadata URL from a Bearer challenge when the resource
-    supplies one. The discovery client must be configured without credentials.
+    supplies one. The discovery client must be configured without credentials and must not
+    follow redirects; without one, a native client is used for the call.
     """
     for url in (resource, issuer, token_endpoint):
         _https_url(url)
@@ -531,7 +522,8 @@ async def discover_mcp_oauth_metadata(
         if urlsplit(resource_metadata_url).netloc != resource_parts.netloc:
             raise MCPAuthError("OAuth resource metadata must match the registered resource origin")
         urls = (resource_metadata_url,)
-    protected = await _get_metadata(client, *urls)
+    requester = _requester(client)
+    protected = await _get_metadata(requester, *urls)
     authorization_servers = protected.get("authorization_servers")
     if (
         protected.get("resource") != resource
@@ -540,7 +532,7 @@ async def discover_mcp_oauth_metadata(
     ):
         raise MCPAuthError("OAuth metadata does not match the registered resource and issuer")
     document = await _get_metadata(
-        client,
+        requester,
         _well_known(issuer, _METADATA_SERVER),
         _well_known(issuer, _METADATA_OIDC),
         issuer.rstrip("/") + _METADATA_OIDC,
@@ -562,7 +554,7 @@ class MCPTokenProvider:
         resource: str,
         registration: OAuthClientRegistration,
         verify_access: _VerifyToken,
-        client: _OAuthTransport,
+        client: AsyncHttpRequester | None = None,
         scopes: tuple[str, ...] = (),
         enterprise: EnterpriseIdentity | None = None,
         max_cache_seconds: float = 60,
@@ -581,7 +573,7 @@ class MCPTokenProvider:
         )
         self._registration = registration
         self._verify_access = verify_access
-        self._client = client
+        self._client = _requester(client)
         self._enterprise = enterprise
         self._ttl = max_cache_seconds
         self._clock = clock
@@ -746,11 +738,12 @@ class MCPTokenProvider:
         endpoint = registration.metadata.token_endpoint
         headers = {"Accept": "application/json"}
         await registration.authenticate(data, headers, self._clock())
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
         try:
-            response = await self._client.post(endpoint, data=data, headers=headers, follow_redirects=False)
-            if response.status_code != 200 or str(response.url) != endpoint:
+            response = await self._client.request("POST", endpoint, headers=headers, body=urlencode(data).encode())
+            if response.status != 200:
                 raise ValueError
-            document = response.json()
+            document = decode_json(response.content)
             if not isinstance(document, Mapping):
                 raise ValueError
         except Exception:

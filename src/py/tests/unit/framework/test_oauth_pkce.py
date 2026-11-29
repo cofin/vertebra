@@ -17,6 +17,7 @@ import jwt
 import msgspec
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 from vertebra._vertebra import HttpResponse
 from vertebra.framework.auth import oauth
@@ -48,7 +49,7 @@ _NATIVE = "com.example.app:/oauth/result"
 _CONTEXT = OAuthContext(binding="server-verified-browser-session", tenant_id="tenant")
 _VERIFIER = "a" * 43
 _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-_JWK = decode_json(jwt.algorithms.RSAAlgorithm.to_jwk(_KEY.public_key()))
+_JWK = decode_json(RSAAlgorithm.to_jwk(_KEY.public_key()))
 
 
 def _s256(verifier: str) -> str:

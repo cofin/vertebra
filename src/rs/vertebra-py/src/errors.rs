@@ -378,7 +378,7 @@ class ProviderStreamError(HttpClientError, ValueError):
     """Raised when a model provider stream violates its protocol or framing bounds."""
 "#;
 
-fn build_http_exception_types(
+pub(crate) fn build_http_exception_types(
     py: Python<'_>,
     base: &Bound<'_, PyType>,
 ) -> PyResult<HttpExceptionTypes> {

@@ -6,7 +6,6 @@ through :class:`~vertebra._vertebra.GrpcResponseStream`. Metadata, identity, and
 rules match :func:`vertebra.agent.a2a.grpc.register_a2a_grpc`.
 """
 
-import importlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
@@ -29,6 +28,7 @@ from vertebra.agent.core.identity import IdentityRequest, IdentitySource
 from vertebra.extensions.grpc import GrpcError, GrpcStatus
 from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
 from vertebra.framework._router import Route
+from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from vertebra.framework import App
@@ -39,8 +39,8 @@ SERVICE_PATH = "/lf.a2a.v1.A2AService/"
 """Path prefix shared by every A2A gRPC method."""
 
 _ERROR_DOMAIN = "a2a-protocol.org"
-_status_pb2 = importlib.import_module("google.rpc.status_pb2")
-_error_details_pb2 = importlib.import_module("google.rpc.error_details_pb2")
+_status_pb2 = ensure_module("google.rpc.status_pb2", package="a2a-sdk", extra="a2a")
+_error_details_pb2 = ensure_module("google.rpc.error_details_pb2", package="a2a-sdk", extra="a2a")
 _STREAM_CLOSE_POLL_SECONDS = 0.5
 _STATUS_CODES: dict[type[A2AError], GrpcStatus] = {
     errors.InvalidRequestError: GrpcStatus.INVALID_ARGUMENT,
@@ -63,19 +63,16 @@ type _StreamInvoke = Callable[[Any, ServerCallContext], AsyncIterator[WireEvent]
 
 
 class CallMetadata(msgspec.Struct, frozen=True, gc=False):
-    """A2A facts read from gRPC metadata, shared by both gRPC bindings.
-
-    Attributes:
-        headers: Metadata keys mapped to their value, or ``""`` for a key sent more than once.
-        version: The single ``a2a-version`` value, or ``""`` when absent or repeated.
-        traceparent: The W3C ``traceparent`` value, or ``""``.
-        extensions: Every ``a2a-extensions`` value in arrival order.
-    """
+    """A2A facts read from gRPC metadata, shared by both gRPC bindings."""
 
     headers: dict[str, str]
+    """Metadata keys mapped to their value, or ``""`` for a key sent more than once."""
     version: str
+    """The single ``a2a-version`` value, or ``""`` when absent or repeated."""
     traceparent: str
+    """The W3C ``traceparent`` value, or ``""``."""
     extensions: tuple[str, ...]
+    """Every ``a2a-extensions`` value in arrival order."""
 
 
 def call_metadata(pairs: Iterable[tuple[str, str | bytes]]) -> CallMetadata:

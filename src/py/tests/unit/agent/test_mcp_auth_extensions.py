@@ -1,21 +1,22 @@
 """Signed and isolated wire contracts for the stable MCP HTTP auth extensions."""
 
 from collections import Counter
-from collections.abc import Callable, Mapping
-from typing import Any
+from collections.abc import Buffer, Callable, Mapping, Sequence
+from typing import Any, Self
 from urllib.parse import parse_qs
 
 import anyio
-import httpx2
 import jwt
+import msgspec
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from litestar import Litestar
+from litestar.testing import AsyncTestClient
 
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
 from tests.unit.agent.test_mcp_native_mount import NativeRoutes, stateless
-from vertebra._vertebra import HttpResponse
+from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.core.context import CallerIdentity
 from vertebra.agent.mcp.auth import (
     ENTERPRISE_MANAGED_AUTHORIZATION,
@@ -34,6 +35,60 @@ from vertebra.agent.mcp.routes import MCPBindingsConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSConfig, JWKSVerifier
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+
+class _Request(msgspec.Struct, frozen=True, gc=False):
+    """One request captured by `_Transport`."""
+
+    method: str
+    url: str
+    headers: dict[str, str]
+    content: bytes
+
+
+def _reply(
+    status: int, *, json: Any = None, text: str | None = None, headers: Mapping[str, str] | None = None
+) -> HttpResponse:
+    content = encode_json_bytes(json) if json is not None else (text or "").encode()
+    return HttpResponse(status, list((headers or {}).items()), content)
+
+
+class _Transport:
+    """In-process `AsyncHttpRequester` that hands each request to ``handler``."""
+
+    def __init__(self, handler: Callable[[_Request], HttpResponse]) -> None:
+        self._handler = handler
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        body: Buffer | None = None,
+        timeout_s: float | None = None,
+    ) -> HttpResponse:
+        pairs = headers.items() if isinstance(headers, Mapping) else (headers or ())
+        captured = _CaseInsensitive({name: value for name, value in pairs})
+        return self._handler(_Request(method, url, captured, bytes(body) if body is not None else b""))
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
+
+class _CaseInsensitive(dict[str, str]):
+    """Header mapping with case-insensitive lookup."""
+
+    def __getitem__(self, key: str) -> str:
+        lowered = key.lower()
+        return next(value for name, value in self.items() if name.lower() == lowered)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and any(name.lower() == key.lower() for name in self)
+
 
 ISSUER = "https://mcp.example/auth"
 TOKEN_URL = ISSUER + "/token"
@@ -168,13 +223,13 @@ async def test_mcp_native_bearer_challenge_metadata_and_scope_step_up(caplog: py
 @pytest.mark.anyio
 async def test_client_credentials_assertion_and_cache_use_pinned_endpoint() -> None:
     current = NOW
-    transit: list[httpx2.Request] = []
+    transit: list[_Request] = []
     signer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     def signer(claims: Mapping[str, Any]) -> str:
         return jwt.encode(dict(claims), signer_key, algorithm="RS256", headers={"typ": "client-authentication+jwt"})
 
-    def response(request: httpx2.Request) -> httpx2.Response:
+    def response(request: _Request) -> HttpResponse:
         transit.append(request)
         form = parse_qs(request.content.decode())
         assert request.url == TOKEN_URL
@@ -190,9 +245,9 @@ async def test_client_credentials_assertion_and_cache_use_pinned_endpoint() -> N
         )
         assert claims["sub"] == claims["iss"] == "registered-agent"
         assert 0 < claims["exp"] - claims["iat"] <= 60
-        return httpx2.Response(200, json={"access_token": signed(), "token_type": "Bearer", "expires_in": 900})
+        return _reply(200, json={"access_token": signed(), "token_type": "Bearer", "expires_in": 900})
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(response), follow_redirects=True) as client:
+    async with _Transport(response) as client:
         provider = MCPTokenProvider(
             resource=RESOURCE,
             scopes=("mcp:read",),
@@ -244,7 +299,7 @@ async def test_enterprise_exchange_isolates_issuer_credentials_and_subjects() ->
     def access_verify(token: str) -> AuthenticatedPrincipal:
         return verify_signature(ACCESS_KEY, token)
 
-    def response(request: httpx2.Request) -> httpx2.Response:
+    def response(request: _Request) -> HttpResponse:
         form = parse_qs(request.content.decode())
         transit.append(str(request.url))
         if request.url == IDP_URL:
@@ -267,16 +322,16 @@ async def test_enterprise_exchange_isolates_issuer_credentials_and_subjects() ->
                 "jti": "test-id-jag",
             }
             grant = signed(**{**grant_fields, **grant_changes})
-            return httpx2.Response(200, json={"access_token": grant, "issued_token_type": ID_JAG, "token_type": "N_A"})
+            return _reply(200, json={"access_token": grant, "issued_token_type": ID_JAG, "token_type": "N_A"})
         assert request.url == TOKEN_URL
         assert request.headers["Authorization"] == "Basic bWNwLWNsaWVudDptY3Atc2VjcmV0"
         assert form["grant_type"] == [JWT_GRANT] and "client_secret" not in form
         assert form["resource"] == [RESOURCE] and form["scope"] == ["mcp:read"]
         verified_grant = idp_verify(form["assertion"][0])
         access = form["assertion"][0] if passthrough else signed(subject=verified_grant.sub)
-        return httpx2.Response(200, json={"access_token": access, "token_type": "Bearer", "expires_in": 30})
+        return _reply(200, json={"access_token": access, "token_type": "Bearer", "expires_in": 30})
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(response)) as client:
+    async with _Transport(response) as client:
         provider = MCPTokenProvider(
             resource=RESOURCE,
             scopes=("mcp:read",),
@@ -361,9 +416,9 @@ async def test_auth_metadata_redirect_and_credential_failures_are_redacted() -> 
 
     seen: list[str] = []
 
-    def response(request: httpx2.Request) -> httpx2.Response:
+    def response(request: _Request) -> HttpResponse:
         seen.append(str(request.url))
-        return httpx2.Response(307, headers={"Location": IDP_URL}, text="do-not-return-provider-response")
+        return _reply(307, headers={"Location": IDP_URL}, text="do-not-return-provider-response")
 
     registration = OAuthClientRegistration(
         metadata=expected,
@@ -371,7 +426,7 @@ async def test_auth_metadata_redirect_and_credential_failures_are_redacted() -> 
         auth_method="client_secret_post",
         secret_provider=lambda: "do-not-return-client-secret",
     )
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(response), follow_redirects=True) as client:
+    async with _Transport(response) as client:
         provider = MCPTokenProvider(
             resource=RESOURCE,
             registration=registration,
@@ -392,19 +447,19 @@ async def test_oauth_discovery_falls_back_to_oidc_and_rejects_wrong_or_redirecte
     document = server_metadata().document()
     resource_metadata = "https://mcp.example/.well-known/oauth-protected-resource"
 
-    def service(request: httpx2.Request) -> httpx2.Response:
+    def service(request: _Request) -> HttpResponse:
         url = str(request.url)
         visits.append(url)
         assert request.method == "GET" and "Authorization" not in request.headers
         if url == resource_metadata:
-            return httpx2.Response(200, json={"resource": RESOURCE, "authorization_servers": [IDP, ISSUER]})
+            return _reply(200, json={"resource": RESOURCE, "authorization_servers": [IDP, ISSUER]})
         if url == ISSUER + "/.well-known/openid-configuration":
             if status == 302:
-                return httpx2.Response(302, headers={"Location": IDP + "/.well-known/openid-configuration"})
-            return httpx2.Response(status, json=document)
-        return httpx2.Response(404)
+                return _reply(302, headers={"Location": IDP + "/.well-known/openid-configuration"})
+            return _reply(status, json=document)
+        return _reply(404)
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(service), follow_redirects=True) as client:
+    async with _Transport(service) as client:
         discovered = await discover_mcp_oauth_metadata(RESOURCE, issuer=ISSUER, token_endpoint=TOKEN_URL, client=client)
         assert discovered == server_metadata()
         assert visits == [
@@ -448,10 +503,7 @@ async def test_litestar_fallback_serves_the_same_oauth_challenge_and_metadata() 
     )
     app = Litestar(plugins=[plugin])
 
-    async def asgi(scope: Any, receive: Any, send: Any) -> None:
-        await app(scope, receive, send)
-
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), base_url="https://mcp.example") as client:
+    async with AsyncTestClient(app=app, base_url="https://mcp.example") as client:
         headers, body = stateless("tools/list")
         rejected = await client.post("/mcp", headers=headers, content=body)
         assert rejected.status_code == 401
@@ -578,7 +630,7 @@ def test_verification_cache_lifetime_outside_zero_to_300_seconds_is_rejected(cac
 
 
 def counting_provider(
-    client: httpx2.AsyncClient,
+    client: _Transport,
     calls: Counter[str],
     *,
     assertion: Callable[[], str] | None,
@@ -625,8 +677,8 @@ def counting_provider(
     )
 
 
-def token_service(calls: Counter[str]) -> httpx2.MockTransport:
-    def respond(request: httpx2.Request) -> httpx2.Response:
+def token_service(calls: Counter[str]) -> _Transport:
+    def respond(request: _Request) -> HttpResponse:
         form = parse_qs(request.content.decode())
         calls[str(request.url)] += 1
         if request.url == IDP_URL:
@@ -641,12 +693,12 @@ def token_service(calls: Counter[str]) -> httpx2.MockTransport:
                 iat=NOW - 1,
                 jti="test-id-jag",
             )
-            return httpx2.Response(200, json={"access_token": grant, "issued_token_type": ID_JAG, "token_type": "N_A"})
+            return _reply(200, json={"access_token": grant, "issued_token_type": ID_JAG, "token_type": "N_A"})
         subject = verify_signature(IDENTITY_KEY, form["assertion"][0]).sub if "assertion" in form else "service"
         access = signed(subject=subject, nonce=calls[TOKEN_URL])
-        return httpx2.Response(200, json={"access_token": access, "token_type": "Bearer", "expires_in": 30})
+        return _reply(200, json={"access_token": access, "token_type": "Bearer", "expires_in": 30})
 
-    return httpx2.MockTransport(respond)
+    return _Transport(respond)
 
 
 @pytest.mark.anyio
@@ -657,7 +709,7 @@ async def test_enterprise_provider_verifies_identity_only_when_the_assertion_or_
     def assertion() -> str:
         return signed(issuer=IDP, audience="sso-client", key=IDENTITY_KEY, subject=subject)
 
-    async with httpx2.AsyncClient(transport=token_service(calls)) as client:
+    async with token_service(calls) as client:
         provider = counting_provider(client, calls, assertion=assertion, clock=Clock())
         first = await provider()
         assert await provider() == first
@@ -681,7 +733,7 @@ async def test_concurrent_provider_calls_on_a_cold_cache_exchange_once(enterpris
     async def acquire(provider: MCPTokenProvider) -> None:
         tokens.append(await provider())
 
-    async with httpx2.AsyncClient(transport=token_service(calls)) as client:
+    async with token_service(calls) as client:
         provider = counting_provider(
             client,
             calls,
@@ -694,3 +746,11 @@ async def test_concurrent_provider_calls_on_a_cold_cache_exchange_once(enterpris
     assert len(tokens) == 10 and len(set(tokens)) == 1
     assert calls[TOKEN_URL] == 1
     assert calls == ({"verify_identity": 1, IDP_URL: 1, TOKEN_URL: 1} if enterprise else {TOKEN_URL: 1})
+
+
+@pytest.mark.anyio
+async def test_oauth_requests_refuse_a_redirect_following_client() -> None:
+    with pytest.raises(MCPAuthError, match="does not follow redirects"):
+        await discover_mcp_oauth_metadata(
+            RESOURCE, issuer=ISSUER, token_endpoint=TOKEN_URL, client=AsyncHttpClient(follow_redirects=True)
+        )

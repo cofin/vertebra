@@ -22,7 +22,7 @@ use vertebra_core::outbound::{
 use crate::async_bridge::{
     block_on_db, db_runtime_handle, ready_err, ready_ok, spawn_rust_db_task,
 };
-use crate::errors::http_exception_types;
+use crate::errors::{HttpExceptionTypes, http_exception_types};
 use crate::provider_stream::PyProviderStream;
 
 const STREAM_BUFFER_BYTES: usize = 1024 * 1024;
@@ -30,10 +30,13 @@ const SSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Map an [`OutboundError`] to its Python exception.
 pub fn outbound_error_to_py(py: Python<'_>, err: OutboundError) -> PyErr {
-    let types = match http_exception_types(py) {
-        Ok(types) => types,
-        Err(err) => return err,
-    };
+    match http_exception_types(py) {
+        Ok(types) => outbound_error_with(py, types, err),
+        Err(err) => err,
+    }
+}
+
+fn outbound_error_with(py: Python<'_>, types: &HttpExceptionTypes, err: OutboundError) -> PyErr {
     let message = err.to_string();
     let ty = match &err {
         OutboundError::InvalidRequest(_) => return PyValueError::new_err(message),
@@ -856,14 +859,24 @@ mod tests {
     use pyo3::types::PyType;
     use vertebra_core::outbound::{OutboundError, TimeoutPhase};
 
-    use super::outbound_error_to_py;
+    use super::outbound_error_with;
+    use crate::errors::build_http_exception_types;
 
     #[test]
     fn outbound_error_mapping_table() {
         Python::attach(|py| {
-            if py.import("vertebra._typing").is_err() {
-                return;
-            }
+            let exception = py.get_type::<pyo3::exceptions::PyException>();
+            let base = py
+                .get_type::<PyType>()
+                .call1((
+                    "VertebraError",
+                    pyo3::types::PyTuple::new(py, [exception]).unwrap(),
+                    pyo3::types::PyDict::new(py),
+                ))
+                .unwrap()
+                .cast_into::<PyType>()
+                .unwrap();
+            let types = build_http_exception_types(py, &base).unwrap();
             let builtins = py.import("builtins").unwrap();
             let base = |name: &str| {
                 builtins
@@ -897,7 +910,7 @@ mod tests {
                 (OutboundError::Closed, "HttpClientError", None),
             ];
             for (err, name, extra) in cases {
-                let value = outbound_error_to_py(py, err).into_value(py);
+                let value = outbound_error_with(py, &types, err).into_value(py);
                 let ty = value.bind(py).get_type();
                 assert_eq!(ty.name().unwrap().to_string(), name);
                 if let Some(extra) = extra {

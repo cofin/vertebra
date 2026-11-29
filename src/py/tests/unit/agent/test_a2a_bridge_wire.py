@@ -65,7 +65,8 @@ async def test_remote_a2a_bridge_uses_generated_protobuf_message(variant: str) -
     trace = TraceContext.generate()
     task = proto.Task(id="task-1", context_id="ctx-1", status=proto.TaskStatus(state=proto.TASK_STATE_COMPLETED))
     message = proto.Message(role=proto.ROLE_AGENT, message_id="reply", parts=[proto.Part(text="In stock")])
-    wire = MessageToDict(proto.SendMessageResponse(**{variant: task if variant == "task" else message}))
+    response = proto.SendMessageResponse(task=task) if variant == "task" else proto.SendMessageResponse(message=message)
+    wire = MessageToDict(response)
 
     def handle(method: str, url: str, headers: list[tuple[str, str]], content: bytes) -> HttpResponse:
         received = {name.lower(): value for name, value in headers}
