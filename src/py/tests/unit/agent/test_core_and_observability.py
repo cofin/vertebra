@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import urllib.error
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, TypedDict, cast
@@ -29,7 +29,7 @@ from starlette.requests import Request
 import vertebra.agent as agent_pkg
 import vertebra.agent.core.schema as schema_mod
 from tests.unit._wire import StubRequester, SyncStubRequester
-from tests.unit.agent._sse import FakeSharedStore, HubCapture
+from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
 from vertebra._vertebra import HttpResponse
 from vertebra.agent.core.context import (
     AgentContext,
@@ -3160,13 +3160,10 @@ async def _settle(hub: HubCapture, count: int) -> list[dict[str, Any]]:
 
 
 @pytest.fixture
-def shared_relay_reset() -> Any:
-    from vertebra.agent.core import sse_hub
-
+def shared_relay_reset() -> Iterator[None]:
+    """Stop the shared-mode relay tasks a test started."""
     yield
-    for task in sse_hub._RELAY.tasks.values():
-        task.cancel()
-    sse_hub._RELAY.tasks.clear()
+    reset_shared_relay()
 
 
 @pytest.mark.anyio

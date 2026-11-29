@@ -15,7 +15,7 @@ from vertebra._vertebra import (
     sse_drain_detached,
 )
 
-__all__ = ("FakeSharedStore", "HubCapture", "generator_stream", "python_stream")
+__all__ = ("FakeSharedStore", "HubCapture", "generator_stream", "python_stream", "reset_shared_relay")
 
 
 def python_stream(body: bytes | AsyncIterable[bytes] | TopicSubscription | None) -> AsyncIterator[bytes]:
@@ -51,6 +51,33 @@ def generator_stream(body: object) -> AsyncGenerator[bytes]:
     return cast("AsyncGenerator[bytes]", body)
 
 
+def reset_shared_relay() -> list[asyncio.Task[None]]:
+    """Cancel every shared-mode relay task and forget them so the next test starts its own listener.
+
+    Tasks whose loop is already closed are dropped without a cancel, which would raise on a closed loop.
+
+    Returns:
+        The cancelled tasks that belong to the running loop, for an async caller to await before closing
+        the stores they listen on; empty when no loop is running.
+    """
+    from vertebra.agent.core import sse_hub
+
+    try:
+        running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    owned: list[asyncio.Task[None]] = []
+    for task in sse_hub._RELAY.tasks.values():
+        loop = task.get_loop()
+        if loop.is_closed():
+            continue
+        task.cancel()
+        if loop is running:
+            owned.append(task)
+    sse_hub._RELAY.tasks.clear()
+    return owned
+
+
 class HubCapture:
     """Embedded transport whose stream sink records hub control frames.
 
@@ -76,7 +103,7 @@ class HubCapture:
         _sse_capture(False)
 
     def frames(self) -> list[dict[str, Any]]:
-        """Return the control frames captured since the transport was initialized."""
+        """Return and clear the control frames captured since the previous call."""
         return _sse_captured()
 
 
@@ -111,7 +138,7 @@ class FakeSharedStore:
     async def delete_capped(self, key: str) -> bool:
         return self.logs.pop(key, None) is not None
 
-    async def relay_listener(self, pattern: str) -> AsyncIterator[tuple[str, bytes]]:
+    async def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
         queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue()
         self.listeners.append(queue)
         while True:

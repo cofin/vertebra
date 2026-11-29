@@ -7,8 +7,7 @@ from typing import Any
 
 import pytest
 
-from tests.unit.agent._sse import HubCapture
-from vertebra.agent.core import sse_hub
+from tests.unit.agent._sse import HubCapture, reset_shared_relay
 from vertebra.agent.core.sse import SseFrame
 from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
 from vertebra.cache import AsyncCacheStore
@@ -37,11 +36,35 @@ async def shared_stores(shared_url: str) -> AsyncIterator[tuple[AsyncCacheStore,
     try:
         yield first, second
     finally:
-        for task in sse_hub._RELAY.tasks.values():
-            task.cancel()
-        sse_hub._RELAY.tasks.clear()
+        await asyncio.gather(*reset_shared_relay(), return_exceptions=True)
         await first.aclose()
         await second.aclose()
+
+
+@pytest.fixture
+def prefix() -> str:
+    """Return a key prefix unique to the test, so tests sharing one server never see each other's logs."""
+    return f"live{time.monotonic_ns()}:"
+
+
+async def _await_subscription(store: AsyncCacheStore, prefix: str, receive: Any) -> None:
+    """Publish a probe on a ``relay:`` channel under ``prefix`` until ``receive()`` yields it.
+
+    Args:
+        store: Store used to publish the probe.
+        prefix: Key prefix whose ``relay:*`` pattern the subscriber listens on.
+        receive: Zero-argument coroutine function returning the subscriber's next ``(channel, payload)``.
+    """
+    probe = f"{prefix}relay:probe"
+    async with asyncio.timeout(5):
+        while True:
+            await store.append_capped(f"{prefix}log:probe", b"p", maxlen=1, ttl=60, channel=probe)
+            try:
+                channel, _ = await asyncio.wait_for(receive(), 0.05)
+            except TimeoutError:
+                continue
+            if channel == probe:
+                return
 
 
 async def _events(hub: HubCapture, count: int, *, timeout: float = 5.0) -> list[dict[str, Any]]:
@@ -56,16 +79,53 @@ async def _events(hub: HubCapture, count: int, *, timeout: float = 5.0) -> list[
     return list(seen.values())
 
 
-async def test_capped_log_round_trip_and_relay_listener(shared_stores: tuple[AsyncCacheStore, AsyncCacheStore]) -> None:
+async def _await_relay(hub: HubCapture, store: AsyncCacheStore, prefix: str) -> None:
+    """Append probe entries to the ``rel:probe`` topic until one reaches the hub through the relay, then clear the capture.
+
+    Args:
+        hub: Capture recording hub control frames.
+        store: Store on another connection used to append the probes.
+        prefix: Key prefix of the broker under test.
+    """
+    async with asyncio.timeout(5):
+        while True:
+            await store.append_capped(
+                f"{prefix}log:rel:probe",
+                _encode_entry(_LogEntry("probe", "", 0, b"")),
+                maxlen=1,
+                ttl=60,
+                channel=f"{prefix}relay:rel:probe",
+            )
+            await asyncio.sleep(0.05)
+            if any(f["op"] == "event" and f["topic"] == "rel:probe" for f in hub.frames()):
+                return
+
+
+async def test_capped_log_round_trip_and_relay_listener(
+    shared_stores: tuple[AsyncCacheStore, AsyncCacheStore], prefix: str
+) -> None:
     """``append_capped`` trims and sequences the log and publishes ``seq LF entry`` to the relay subscribers."""
     writer, reader = shared_stores
-    prefix = f"live{time.monotonic_ns()}:"
     listener = reader.relay_listener(f"{prefix}relay:*")
-    received = asyncio.ensure_future(anext(listener))
-    await asyncio.sleep(0.2)
+    pending: asyncio.Future[tuple[str, bytes]] | None = None
+
+    async def receive() -> tuple[str, bytes]:
+        nonlocal pending
+        if pending is None:
+            pending = asyncio.ensure_future(anext(listener))
+        item = await asyncio.shield(pending)
+        pending = None
+        return item
+
+    await _await_subscription(writer, prefix, receive)
     for index in range(4):
         await writer.append_capped(f"{prefix}log:t", b"e%d" % index, maxlen=3, ttl=60, channel=f"{prefix}relay:t")
-    channel, payload = await asyncio.wait_for(received, 5)
+    async with asyncio.timeout(5):
+        channel, payload = await receive()
+        while channel != f"{prefix}relay:t":
+            channel, payload = await receive()
+    if pending is not None:
+        pending.cancel()
     await listener.aclose()
     assert channel == f"{prefix}relay:t" and payload == b"1\ne0"
     assert await reader.read_capped(f"{prefix}log:t") == (4, [b"e1", b"e2", b"e3"])
@@ -74,11 +134,10 @@ async def test_capped_log_round_trip_and_relay_listener(shared_stores: tuple[Asy
 
 
 async def test_shared_publish_reaches_the_log_and_a_second_ingress_resumes_from_it(
-    shared_stores: tuple[AsyncCacheStore, AsyncCacheStore],
+    shared_stores: tuple[AsyncCacheStore, AsyncCacheStore], prefix: str
 ) -> None:
     """Events published on one ingress carry the server's sequence and replay on another ingress after a cursor."""
     first_store, second_store = shared_stores
-    prefix = f"live{time.monotonic_ns()}:"
     with HubCapture() as hub:
         origin = HubStreamBroker(namespace="ing", shared_store=first_store, key_prefix=prefix)
         for index in range(1, 4):
@@ -94,16 +153,14 @@ async def test_shared_publish_reaches_the_log_and_a_second_ingress_resumes_from_
 
 
 async def test_shared_relay_delivers_another_ingress_entry_with_its_sequence(
-    shared_stores: tuple[AsyncCacheStore, AsyncCacheStore],
+    shared_stores: tuple[AsyncCacheStore, AsyncCacheStore], prefix: str
 ) -> None:
     """An entry appended through another connection reaches this hub through the live pattern subscription."""
     local_store, remote_store = shared_stores
-    prefix = f"live{time.monotonic_ns()}:"
     with HubCapture() as hub:
         broker = HubStreamBroker(namespace="rel", shared_store=local_store, key_prefix=prefix)
         await broker.attach_async("s")
-        await asyncio.sleep(0.3)
-        hub.frames()
+        await _await_relay(hub, remote_store, prefix)
         for index in range(1, 3):
             await remote_store.append_capped(
                 f"{prefix}log:rel:s",
@@ -118,11 +175,10 @@ async def test_shared_relay_delivers_another_ingress_entry_with_its_sequence(
 
 
 async def test_shared_attach_with_a_cursor_outside_the_live_log_is_exceeded(
-    shared_stores: tuple[AsyncCacheStore, AsyncCacheStore],
+    shared_stores: tuple[AsyncCacheStore, AsyncCacheStore], prefix: str
 ) -> None:
     """A cursor the server's log no longer holds returns the exceeded frame on a stream that ends at once."""
     store, _ = shared_stores
-    prefix = f"live{time.monotonic_ns()}:"
     await store.append_capped(f"{prefix}log:exc:s", _encode_entry(_LogEntry("e9", "", 0, b"v")), maxlen=8, ttl=60)
     with HubCapture() as hub:
         broker = HubStreamBroker(namespace="exc", shared_store=store, key_prefix=prefix)
@@ -130,4 +186,5 @@ async def test_shared_attach_with_a_cursor_outside_the_live_log_is_exceeded(
         ops = [(f["op"], f["topic"]) for f in hub.frames()]
         await broker.aclose()
     assert marker.prelude == b"event: resync\ndata:\n\n"
+    assert marker.topic.startswith("exc:s~")
     assert ("end", marker.topic) in ops

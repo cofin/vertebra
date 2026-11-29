@@ -9,7 +9,7 @@ from typing import Any, cast
 import anyio
 import pytest
 
-from tests.unit.agent._sse import FakeSharedStore, HubCapture
+from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
 from vertebra._vertebra import Request
 from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
@@ -455,15 +455,12 @@ async def test_native_core_resolves_hub_broker_and_python_hosts_keep_python(hub:
 
 @pytest.fixture
 def shared_log(hub: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    from vertebra.agent.core import sse_hub
     from vertebra.cache import AsyncCacheStore
 
     store = FakeSharedStore()
     monkeypatch.setattr(AsyncCacheStore, "from_sync", staticmethod(lambda _sync: store))
     yield store
-    for task in sse_hub._RELAY.tasks.values():
-        task.cancel()
-    sse_hub._RELAY.tasks.clear()
+    reset_shared_relay()
 
 
 @pytest.mark.anyio

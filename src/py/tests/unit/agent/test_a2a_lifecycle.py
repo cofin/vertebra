@@ -9,7 +9,7 @@ import anyio
 import pytest
 
 from tests.unit._wire import StubRequester, WireResponse, WireServer
-from tests.unit.agent._sse import FakeSharedStore, HubCapture
+from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.a2a import service as service_module
 from vertebra.agent.a2a.models import (
@@ -1063,7 +1063,6 @@ async def test_native_service_with_redis_cache_shares_its_hub_stream_log(
     a2a_hub: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A native A2A service with a Redis ``cache_url`` appends hub stream events to the shared log."""
-    from vertebra.agent.core import sse_hub
     from vertebra.cache import AsyncCacheStore
 
     store = FakeSharedStore()
@@ -1082,9 +1081,7 @@ async def test_native_service_with_redis_cache_shares_its_hub_stream_log(
         assert list(store.logs) == [f"vtb:sse:log:a2a:{stream_id}"]
     finally:
         await service.aclose()
-        for task in sse_hub._RELAY.tasks.values():
-            task.cancel()
-        sse_hub._RELAY.tasks.clear()
+        reset_shared_relay()
 
 
 @pytest.mark.anyio
