@@ -68,9 +68,9 @@ Delete the Python provider framing, remove every remaining `httpx` reference fro
 - `test_realtime_auth.py`: `import httpx2` and `httpx2.ASGITransport`, `httpx2.AsyncClient`. If ch08 has rewritten these tests without an ASGI transport, leave them as ch08 wrote them.
 - `test_passkey_browser.py`: `AsyncHttpClient().request(...)` in place of `httpx.AsyncClient()`.
 - Repo-wide check: `grep -rnE "\bhttpx\b" src/py tools docs pyproject.toml --include='*.py' --include='*.md' --include='*.toml'` returns only `httpx2` matches under `src/py/tests`, the dev-group line in `pyproject.toml`, and the `Literal` of upstream transport names in `extensions/litestar/email/backend.py`. `grep -rn "httpx2" src/py/vertebra` returns nothing.
-- `pyproject.toml`: remove the `httpx`, `bedrock`, and `google-genai` extras, the `httpx2` extra ch03 added, and their entries in any aggregate extra. Add `httpx2>=2.16` to `[dependency-groups].dev`. No `httpx2` extra remains: no runtime import uses it, and `check_extras` requires each extra to have one.
+- `pyproject.toml`: remove the `httpx`, `bedrock`, and `google-genai` extras and their entries in any aggregate extra. The `httpx2` extra stays while `agent/a2a/service.py` (ch04) imports it; it goes when t13's dispatcher step lands. Add `httpx2>=2.16` to the `test` dependency group, and an `aws = ["botocore>=1.35"]` extra for the Bedrock botocore credential chain.
 - `tools/scripts/check_extras.py`: remove the `("google.genai", "google-genai")` row.
-- `uv.lock`: regenerate with `uv lock`, the command the `Makefile` uses. No version upgrades (`--upgrade` is not passed).
+- `uv.lock`: regenerate with `uv lock` using the current uv release (the repo pins none), then `uv lock --check`. No version upgrades (`--upgrade` is not passed).
 - Docs: the adapter install line reads that HTTP model adapters, Bedrock, and Gemini need no extra; document Bedrock credential sources from spec section 2.10, the Gemini API-key and Vertex credential paths, and `client=AsyncHttpClient(...)` injection. `native-webview-identity.md` asks for `vertebra-core[iap]` only. `native-stubs.md` lists the new `_vertebra` classes. User docs contain no `make` commands.
 - Symbol names with `Native*` or `Vertebra*` prefixes, and aliases for removed names, are not introduced.
 
@@ -104,5 +104,14 @@ grep -rnE "\bhttpx\b" src/py tools docs pyproject.toml --include='*.py' --includ
 - `check_extras` passes.
 - The import check shows no HTTP client package loaded by Vertebra modules.
 - Docs describe the native client and the removed extras in present tense.
+
+## Notes & Discoveries
+
+- Python framing deleted; `_http.py` exports `ProviderDialect`, `ProviderHTTPError`, `ProviderTransport`, `stream_batches`.
+- Extras: `httpx`, `bedrock`, `google-genai` removed; `httpx2` extra kept because ch04's `agent/a2a/service.py` still imports it (see t13); new `aws` extra for the botocore default chain (t10); `httpx2>=2.16` added to the `test` dependency group (tests use `httpx2.ASGITransport` and the MCP OAuth transport protocol). `check_extras.py` drops the `google.genai` row.
+- `uv.lock` relocked with `uvx uv@0.13.10 lock` (current uv; the repo pins none and local 0.10.10 rewrites markers); `uv lock --check` passes; diff is 12 lines; ch08's `websockets` entry kept. `uv sync` not run per coordinator.
+- `check_extras.py` reports only ch04's `grpc_routes.py` `google.rpc` imports.
+- `test_realtime_auth.py` and `test_mcp_auth_extensions.py` switched `httpx` to `httpx2` (`MCPTokenProvider` in `agent/mcp/auth.py` takes an httpx-shaped transport protocol; moving it is follow-up scope). `test_passkey_browser.py` uses `AsyncHttpClient`.
+- Grep: remaining `httpx` matches are the `sys.modules` blocking strings in two tests, the email transport `Literal`, and ch04's A2A webhook docs.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.1, 2.9, and 3.

@@ -88,4 +88,10 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-storage sigv4
 - `vertebra-storage` holds no second copy of the header-signing algorithm.
 - `_storage.pyi` is unchanged.
 
+## Notes & Discoveries
+
+- `sign_headers` returns lowercase names including `host`; `OutboundClient` drops `host` (reqwest sets it from the URL) and replaces same-named headers.
+- Reference vectors were computed with botocore 1.x `SigV4Auth` (run through `uvx --with botocore`), not from memory: SES `b942fe70…`, Bedrock colon model id `547e19b3…`, inference-profile ARN `74e134f3…`. The existing storage SES test now also asserts the exact signature.
+- `vertebra-storage` enables `vertebra-core/outbound-http` and delegates; `_storage.pyi` unchanged.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.4, 2.2, and 2.10.

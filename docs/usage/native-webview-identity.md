@@ -62,8 +62,8 @@ read and delete leaves a replay window across workers.
 
 ## OAuth and OpenID Connect
 
-Install `vertebra-core[httpx,iap]` for the HTTP client and OIDC signature
-verification. Register the allowed callback addresses with both the provider
+Install `vertebra-core[iap]` for OIDC signature verification. Requests use the
+native HTTP client, and `OAuthClient(client=...)` accepts any `AsyncHttpRequester`. Register the allowed callback addresses with both the provider
 and `OAuthProvider`. Google and custom OIDC use issuer discovery and JWKS.
 GitHub and Discord read the authenticated provider profile. The Apple native
 profile uses the provider's confidential HTTPS `form_post` callback.

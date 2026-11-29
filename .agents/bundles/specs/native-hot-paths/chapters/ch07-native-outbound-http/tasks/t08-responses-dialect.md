@@ -96,4 +96,8 @@ The Anthropic tests in the same file still run on the Python transport until t09
 - `responses.py` decodes JSON only for the summary replay and tool-call arguments.
 - Measurement: `python -m tools.benchmarks.provider_stream --tokens 20000 --mode blast --seam provider --dialect responses` is run before and after the adapter change; both figures are recorded and the after figure meets the provider-seam target on a release build.
 
+## Notes & Discoveries
+
+- `responses` dialect and adapters migrated; 14 tests in `test_provider_responses.py` pass with no httpx import. Measurement (debug): blast 1.02 µs/token loop CPU (before 11.7). Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.6, 2.7, and 2.9.

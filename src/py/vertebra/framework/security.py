@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import msgspec
 
+from vertebra._vertebra import AsyncHttpClient, HttpClientError, SyncHttpClient
 from vertebra._vertebra import JWTGuard as NativeJWTGuard
 from vertebra._vertebra import RateLimiter as NativeRateLimiter
 from vertebra.utils.module_loader import ensure_module
@@ -19,7 +20,7 @@ from vertebra.utils.serializers import decode_json
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
-    import httpx
+    from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
 __all__ = (
     "AuthenticatedPrincipal",
@@ -418,7 +419,6 @@ class JWKSVerifier:
         "_clock",
         "_config",
         "_fetched_at",
-        "_httpx_mod",
         "_jwk_set",
         "_jwt_mod",
         "_last_refresh_attempt",
@@ -432,12 +432,11 @@ class JWKSVerifier:
         self,
         config: JWKSConfig,
         *,
-        async_client: httpx.AsyncClient | None = None,
-        sync_client: httpx.Client | None = None,
+        async_client: AsyncHttpRequester | None = None,
+        sync_client: SyncHttpRequester | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         """Initialize the JWKS verifier with configuration, optional HTTP clients, and clock."""
-        self._httpx_mod = ensure_module("httpx")
         self._jwt_mod = ensure_module("jwt", install_package="pyjwt[crypto]")
         allowed_algs = tuple(alg for alg in config.algorithms if alg.strip().lower() != "none")
         if not allowed_algs:
@@ -527,14 +526,16 @@ class JWKSVerifier:
     async def aclose(self) -> None:
         """Close the internally managed async HTTP client if present."""
         if self._owns_async_client and self._async_client is not None:
-            await self._async_client.aclose()
-            self._async_client = None
+            client, self._async_client = self._async_client, None
+            if isinstance(client, AsyncHttpClient):
+                client.close()
 
     def close(self) -> None:
         """Close the internally managed sync HTTP client if present."""
         if self._owns_sync_client and self._sync_client is not None:
-            self._sync_client.close()
-            self._sync_client = None
+            client, self._sync_client = self._sync_client, None
+            if isinstance(client, SyncHttpClient):
+                client.close()
 
     def _is_cache_valid(self, now: float) -> bool:
         if self._jwk_set is None or self._fetched_at is None:
@@ -585,11 +586,13 @@ class JWKSVerifier:
     async def _fetch_jwks_async(self, now: float) -> None:
         self._last_refresh_attempt = now
         if self._async_client is None:
-            self._async_client = self._httpx_mod.AsyncClient(timeout=self._config.request_timeout_seconds)
+            self._async_client = AsyncHttpClient(timeout_s=self._config.request_timeout_seconds)
         try:
-            response = await self._async_client.get(self._config.jwks_url)
+            response = await self._async_client.request(
+                "GET", self._config.jwks_url, headers={"Accept": "application/json"}
+            )
             response.raise_for_status()
-        except self._httpx_mod.HTTPError as exc:
+        except HttpClientError as exc:
             msg = f"Failed to fetch JWKS from {self._config.jwks_url}: {exc}"
             raise RuntimeError(msg) from exc
         self._update_jwk_set(response.content, now)
@@ -597,11 +600,11 @@ class JWKSVerifier:
     def _fetch_jwks_sync(self, now: float) -> None:
         self._last_refresh_attempt = now
         if self._sync_client is None:
-            self._sync_client = self._httpx_mod.Client(timeout=self._config.request_timeout_seconds)
+            self._sync_client = SyncHttpClient(timeout_s=self._config.request_timeout_seconds)
         try:
-            response = self._sync_client.get(self._config.jwks_url)
+            response = self._sync_client.request("GET", self._config.jwks_url, headers={"Accept": "application/json"})
             response.raise_for_status()
-        except self._httpx_mod.HTTPError as exc:
+        except HttpClientError as exc:
             msg = f"Failed to fetch JWKS from {self._config.jwks_url}: {exc}"
             raise RuntimeError(msg) from exc
         self._update_jwk_set(response.content, now)

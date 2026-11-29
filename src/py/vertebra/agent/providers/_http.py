@@ -1,105 +1,171 @@
-"""Optional async HTTP transport and SSE framing for model provider adapters."""
+"""Native provider stream transport shared by the model provider adapters.
 
-import re
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
-from typing import Any
+Each request opens one `ProviderStream` on a pooled `AsyncHttpClient`. Rust owns the connection,
+framing, and typed extraction; adapters await one `ProviderDeltaBatch` per wake and convert the
+terminal `ProviderStreamSummary` into a usage delta and tool calls.
+"""
 
-from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import encode_json_bytes
+from __future__ import annotations
 
-_MAX_FRAME_BYTES = 16 * 1024 * 1024
-_LINE_END = re.compile(rb"\r\n|[\r\n]")
+from collections.abc import AsyncGenerator, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Literal
+
+from vertebra._vertebra import AsyncHttpClient, AwsSigV4, ProviderHTTPError, ProviderStream, ProviderStreamSummary
+from vertebra.telemetry.genai import GenAiUsage
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.agent.runtime import ModelDelta
+
+__all__ = ("ProviderDialect", "ProviderHTTPError", "ProviderTransport", "stream_batches")
+
+type ProviderDialect = Literal[
+    "openai_chat",
+    "responses",
+    "anthropic",
+    "ollama_ndjson",
+    "bedrock_eventstream",
+    "gemini_generate_content",
+    "gemini_interactions",
+]
 
 
-class ProviderHTTPError(Exception):
-    """Provider HTTP failure with an observable retry status and redacted message."""
+class ProviderTransport:
+    """Open native provider streams and keep injected clients under caller ownership."""
 
-    def __init__(self, status_code: int) -> None:
-        self.status_code = status_code
-        super().__init__(f"Model provider returned HTTP {status_code}")
-
-
-class HttpProviderTransport:
-    """Reuse an HTTPX client and keep injected clients under caller ownership."""
-
-    def __init__(self, client: Any | None = None) -> None:
+    def __init__(self, client: AsyncHttpClient | None = None) -> None:
         self._client = client
         self._owns_client = client is None
 
-    @asynccontextmanager
-    async def post(self, url: str, *, headers: Mapping[str, str], payload: Mapping[str, Any]) -> AsyncIterator[Any]:
-        """POST a JSON model request and close its response when the consumer leaves."""
-        httpx = ensure_module("httpx", package="httpx", extra="httpx")
+    def open(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        payload: Mapping[str, Any],
+        dialect: ProviderDialect,
+        variant: str | None = None,
+        aws_sigv4: AwsSigV4 | None = None,
+    ) -> ProviderStream:
+        """POST a JSON model request and return its native stream."""
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0))
-        try:
-            async with self._client.stream(
-                "POST",
-                url,
-                headers={"Content-Type": "application/json", **headers},
-                content=encode_json_bytes(payload),
-            ) as response:
-                if not 200 <= response.status_code < 300:
-                    raise ProviderHTTPError(response.status_code)
-                yield response
-        except httpx.TimeoutException:
-            raise TimeoutError("Model provider transport timed out") from None
-        except httpx.TransportError:
-            raise ConnectionError("Model provider connection failed") from None
+            self._client = AsyncHttpClient()
+        return self._client.provider_stream(
+            url,
+            headers={"Content-Type": "application/json", **headers},
+            body=encode_json_bytes(payload),
+            dialect=dialect,
+            variant=variant,
+            aws_sigv4=aws_sigv4,
+        )
 
     async def aclose(self) -> None:
-        """Close and release an internally created client."""
+        """Close an internally created client."""
         if self._client is not None and self._owns_client:
             client, self._client = self._client, None
-            await client.aclose()
+            client.close()
 
 
-async def iter_provider_lines(response: Any) -> AsyncIterator[str]:
-    """Decode UTF-8 lines with a limit that also applies to unterminated lines."""
-    pending = bytearray()
-    split_crlf = False
-    first_line = True
-    async for chunk in response.aiter_bytes():
-        if not chunk:
-            continue
-        offset = int(split_crlf and chunk.startswith(b"\n"))
-        for delimiter in _LINE_END.finditer(chunk, offset):
-            end = delimiter.start()
-            if len(pending) + end - offset > _MAX_FRAME_BYTES:
-                raise ValueError("Model provider stream line exceeds the size limit")
-            pending.extend(chunk[offset:end])
-            yield pending.decode("utf-8-sig" if first_line else "utf-8", errors="replace")
-            first_line = False
-            pending.clear()
-            offset = delimiter.end()
-        split_crlf = chunk.endswith(b"\r")
-        if len(pending) + len(chunk) - offset > _MAX_FRAME_BYTES:
-            raise ValueError("Model provider stream line exceeds the size limit")
-        pending.extend(chunk[offset:])
-    if pending:
-        yield pending.decode("utf-8-sig" if first_line else "utf-8", errors="replace")
+type _UsageTuple = tuple[int, int, int, int, int | None]
 
 
-async def iter_sse(response: Any) -> AsyncIterator[tuple[str | None, str]]:
-    """Decode complete SSE events, keeping event names and multiline data."""
-    event: str | None = None
-    parts: list[str] = []
-    size = 0
-    async for line in iter_provider_lines(response):
-        if not line:
-            if parts:
-                yield event, "\n".join(parts)
-            event = None
-            parts.clear()
-            size = 0
-            continue
-        field, _, value = line.partition(":")
-        value = value.removeprefix(" ")
-        if field == "event":
-            event = value
-        elif field == "data":
-            size += len(value.encode()) + 1
-            if size > _MAX_FRAME_BYTES:
-                raise ValueError("Model provider SSE event exceeds the size limit")
-            parts.append(value)
+def _sum_usage(hops: list[_UsageTuple | None]) -> _UsageTuple | None:
+    if any(usage is None for usage in hops):
+        return None
+    totals = [usage for usage in hops if usage is not None]
+    writes = [usage[4] for usage in totals if usage[4] is not None]
+    return (
+        sum(usage[0] for usage in totals),
+        sum(usage[1] for usage in totals),
+        sum(usage[2] for usage in totals),
+        sum(usage[3] for usage in totals),
+        sum(writes) if writes else None,
+    )
+
+
+def _usage_delta(
+    delta: type[ModelDelta], summary: ProviderStreamSummary, usage: _UsageTuple | None, replay: dict[str, Any] | None
+) -> ModelDelta:
+    return delta(
+        event_type="usage",
+        usage=GenAiUsage(
+            input_tokens=usage[0],
+            output_tokens=usage[1],
+            thought_tokens=usage[2],
+            cached_input_tokens=usage[3],
+            cache_write_input_tokens=usage[4],
+        )
+        if usage is not None
+        else None,
+        response_model=summary.response_model,
+        finish_reason=summary.finish_reason,
+        cost_usd=summary.cost_usd,
+        provider_metadata=replay,
+    )
+
+
+async def stream_batches(
+    stream: ProviderStream,
+    incomplete: str,
+    delta: type[ModelDelta],
+    *,
+    next_hop: Callable[[str], ProviderStream] | None = None,
+    merge_replay: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+) -> AsyncGenerator[list[ModelDelta]]:
+    """Yield one non-empty delta list per native batch and close the stream on exit.
+
+    The first list starts with the `raw_started` marker. The last list holds the usage delta and
+    then the tool calls. An incomplete summary yields the usage delta and raises
+    `ValueError(incomplete)`. When `next_hop` is given, a summary that carries a continuation
+    token opens the next request through it; usage is summed across hops and `merge_replay`
+    joins the replay objects. `delta` is the `ModelDelta` class, passed in because the runtime
+    module imports this one.
+    """
+    hop_usage: list[_UsageTuple | None] = []
+    hop_replays: list[dict[str, Any]] = []
+    hop_calls: list[ModelDelta] = []
+    started = False
+    try:
+        while True:
+            batch = await stream.next_batch()
+            deltas = [delta(event_type=kind, text=text) for kind, text in batch.deltas]
+            if batch.first and not started:
+                started = True
+                deltas.insert(0, delta(event_type="usage", raw_started=True))
+            summary = batch.summary
+            if summary is None:
+                if deltas:
+                    yield deltas
+                continue
+            replay = decode_json(summary.replay) if summary.replay is not None else None
+            calls = [
+                delta(
+                    event_type="tool_call",
+                    call_id=call.call_id,
+                    tool_name=call.name,
+                    arguments=decode_json(call.arguments),
+                )
+                for call in summary.tool_calls
+            ]
+            hop_usage.append(summary.usage)
+            if (token := summary.continuation_token) is not None and next_hop is not None:
+                if replay is not None:
+                    hop_replays.append(replay)
+                hop_calls.extend(calls)
+                if deltas:
+                    yield deltas
+                stream.close()
+                stream = next_hop(token)
+                continue
+            if hop_replays and merge_replay is not None:
+                replay = merge_replay([*hop_replays, *([replay] if replay is not None else [])])
+            deltas.append(_usage_delta(delta, summary, _sum_usage(hop_usage), replay))
+            if not summary.complete:
+                yield deltas
+                raise ValueError(incomplete)
+            deltas.extend(hop_calls)
+            deltas.extend(calls)
+            yield deltas
+            return
+    finally:
+        stream.close()

@@ -79,4 +79,9 @@ The module imports `vertebra._storage`; run `make dev` first when that extension
 - The listed tests pass.
 - The word `httpx` appears in the module only inside the `Literal` of upstream transport names.
 
+## Notes & Discoveries
+
+- Native `_NativeTransport`/`_NativeResponse` landed; `http_transport` defaults to `"native"`. A `_endpoint()` method is the URL builder tests patch. The signed `host` header is dropped before sending. 12 tests pass.
+- `email` extra no longer lists `httpx2`.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3 and 2.7.

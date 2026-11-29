@@ -1,50 +1,65 @@
 """Wire-level Responses and Anthropic Messages adapter coverage."""
 
 from collections.abc import AsyncIterator, Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from contextlib import asynccontextmanager
+from typing import Any
 
-import anyio
+import msgspec
 import pytest
 
+from tests.unit._wire import WireRequest, WireResponse, WireServer
+from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnRequest
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.schema import ToolCall, ToolResult
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
-if TYPE_CHECKING:
-    import httpx
-else:
-    httpx = pytest.importorskip("httpx")
 
-
-def _sse(events: list[dict[str, Any]]) -> httpx.Response:
-    class WireStream(httpx.AsyncByteStream):
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            for offset in range(0, len(wire), 13):
-                yield wire[offset : offset + 13]
-
+def _sse(events: list[dict[str, Any]]) -> WireResponse:
     wire = b"".join(
         b"event: " + item["type"].encode() + b"\r\ndata: " + encode_json_bytes(item) + b"\r\n\r\n" for item in events
     )
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=WireStream())
+    return WireResponse(
+        headers=(("content-type", "text/event-stream"),),
+        chunks=tuple(wire[offset : offset + 13] for offset in range(0, len(wire), 13)),
+    )
+
+
+class _Served(msgspec.Struct, gc=False):
+    server: WireServer
+    url: str
+    client: AsyncHttpClient
+
+
+@asynccontextmanager
+async def _served(
+    handle: Callable[[WireRequest], WireResponse], client: AsyncHttpClient | None = None
+) -> AsyncIterator[_Served]:
+    async with WireServer(handle) as server:
+        yield _Served(server=server, url=server.url, client=client or AsyncHttpClient(trust_env=False))
 
 
 async def _fresh_payload(
-    make_provider: Callable[[httpx.AsyncClient], Any],
+    make_provider: Callable[[AsyncHttpClient, str], Any],
+    served: _Served,
     transcript: Sequence[AgentMessage],
     events: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Return the request a new provider instance sends for a transcript."""
     bodies: list[dict[str, Any]] = []
+    previous = served.server.handler
 
-    async def handle(request: httpx.Request) -> httpx.Response:
-        bodies.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
         return _sse(events)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        async for _ in make_provider(client).stream_chat(transcript, (), ""):
+    served.server.handler = handle
+    try:
+        async for _ in make_provider(served.client, served.url).stream_chat(transcript, (), ""):
             pass
+    finally:
+        served.server.handler = previous
     return bodies[0]
 
 
@@ -73,14 +88,14 @@ async def test_responses_replays_reasoning_and_native_tool_output(auth: str) -> 
     output = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Found."}]}
     requests: list[dict[str, Any]] = []
 
-    async def handle(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == ("/openai/v1/responses" if azure else "/v1/responses")
+    def handle(request: WireRequest) -> WireResponse:
+        assert request.target == ("/openai/v1/responses" if azure else "/v1/responses")
         if auth == "azure_key":
-            assert request.headers["api-key"] == "fixture-token"
-            assert "authorization" not in request.headers
+            assert request.header("api-key") == "fixture-token"
+            assert request.header("authorization") is None
         else:
-            assert request.headers["authorization"] == "Bearer fixture-token"
-        payload = decode_json(request.content)
+            assert request.header("authorization") == "Bearer fixture-token"
+        payload = decode_json(request.body)
         requests.append(payload)
         assert payload["model"] == model
         first = len(requests) == 1
@@ -117,24 +132,30 @@ async def test_responses_replays_reasoning_and_native_tool_output(auth: str) -> 
     async def access_token() -> str:
         return "fixture-token"
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+    async with _served(handle) as served:
         provider: OpenAIProvider
         if azure:
             provider = AzureOpenAIProvider(
                 model,
-                endpoint="https://fixture.openai.azure.com",
+                endpoint=served.url,
                 api_key="fixture-token" if auth == "azure_key" else None,
                 token_provider=access_token if auth == "azure_token" else None,
                 reasoning={"effort": "high"},
-                client=client,
+                client=served.client,
             )
         else:
-            provider = OpenAIProvider(model, api_key="fixture-token", reasoning={"effort": "high"}, client=client)
+            provider = OpenAIProvider(
+                model,
+                api_key="fixture-token",
+                base_url=f"{served.url}/v1",
+                reasoning={"effort": "high"},
+                client=served.client,
+            )
         agent = Agent(name="lookup", system_instruction="Use the catalog.", tools=(Tool(lookup),))
         runtime = AgentRuntime(agent=agent, model_provider=provider)
         result = await runtime.run_turn(TurnRequest(message="Lookup x"))
         await provider.aclose()
-        assert not client.is_closed
+        assert not served.client.closed
 
     assert result.status == "completed"
     assert result.text == "Found."
@@ -169,7 +190,7 @@ async def test_responses_failure_does_not_dispatch_completed_wire_item() -> None
         executed = True
         return "unexpected"
 
-    async def handle(_request: httpx.Request) -> httpx.Response:
+    def handle(_request: WireRequest) -> WireResponse:
         call = {"type": "function_call", "call_id": "call_one", "name": "lookup", "arguments": "{}"}
         return _sse(
             [
@@ -178,8 +199,8 @@ async def test_responses_failure_does_not_dispatch_completed_wire_item() -> None
             ],
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAIProvider("model", api_key="fixture-token", client=client)
+    async with _served(handle) as served:
+        provider = OpenAIProvider("model", api_key="fixture-token", base_url=served.url, client=served.client)
         result = await AgentRuntime(
             agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=provider
         ).run_turn(TurnRequest(message="Lookup x"))
@@ -202,11 +223,11 @@ async def test_anthropic_keeps_signed_blocks_and_replays_tool_errors() -> None:
         {"type": "tool_use", "id": "tool_two", "name": "lookup", "input": {"key": "y"}},
     ]
 
-    async def handle(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/v1/messages"
-        assert request.headers["x-api-key"] == "fixture-token"
-        assert request.headers["anthropic-version"] == "2023-06-01"
-        requests.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        assert request.target == "/v1/messages"
+        assert request.header("x-api-key") == "fixture-token"
+        assert request.header("anthropic-version") == "2023-06-01"
+        requests.append(decode_json(request.body))
         usage = {"input_tokens": 6, "cache_read_input_tokens": 4, "cache_creation_input_tokens": 2}
         events: list[dict[str, Any]] = [{"type": "message_start", "message": {"model": "resolved", "usage": usage}}]
         if len(requests) == 1:
@@ -280,14 +301,15 @@ async def test_anthropic_keeps_signed_blocks_and_replays_tool_errors() -> None:
             raise ValueError("Missing")
         return {"id": key}
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+    async with _served(handle) as served:
         provider = AnthropicProvider(
             "model",
             api_key="fixture-token",
             max_tokens=100,
             thinking={"type": "adaptive"},
             output_config={"effort": "high"},
-            client=client,
+            base_url=f"{served.url}/v1",
+            client=served.client,
         )
         runtime = AgentRuntime(agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=provider)
         result = await runtime.run_turn(TurnRequest(message="Lookup x and y"))
@@ -332,8 +354,8 @@ async def test_anthropic_joins_fragmented_blocks_once() -> None:
             for value in values
         ]
 
-    async def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        requests.append(decode_json(request.body))
         events: list[dict[str, Any]] = [{"type": "message_start", "message": {"model": "resolved"}}]
         if len(requests) == 1:
             events.append(
@@ -370,8 +392,8 @@ async def test_anthropic_joins_fragmented_blocks_once() -> None:
     def lookup(key: str) -> dict[str, str]:
         return {"id": key}
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = AnthropicProvider("model", api_key="fixture-token", client=client)
+    async with _served(handle) as served:
+        provider = AnthropicProvider("model", api_key="fixture-token", base_url=served.url, client=served.client)
         runtime = AgentRuntime(agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=provider)
         frames = [frame async for frame in runtime.stream_turn(TurnRequest(message="Lookup x"))]
 
@@ -402,26 +424,25 @@ async def test_custom_endpoint_uses_injected_auth_instead_of_environment_keys(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "main-anthropic-key")
     requests: list[str] = []
 
-    async def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(request.url.path)
-        assert request.headers["authorization"] == "Bearer proxy-token"
-        assert "api-key" not in request.headers and "x-api-key" not in request.headers
+    def handle(request: WireRequest) -> WireResponse:
+        requests.append(request.target)
+        assert request.header("authorization") == "Bearer proxy-token"
+        assert request.header("api-key") is None and request.header("x-api-key") is None
         if provider_name == "anthropic":
             return _sse([{"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"}])
         return _sse([{"type": "response.completed", "response": {"status": "completed", "output": []}}])
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handle),
-        headers={"Authorization": "Bearer proxy-token"},
-    ) as client:
+    proxy_client = AsyncHttpClient(trust_env=False, default_headers={"Authorization": "Bearer proxy-token"})
+    async with _served(handle, proxy_client) as served:
+        client = served.client
         provider: ModelProvider
         match provider_name:
             case "openai":
-                provider = OpenAIProvider("model", base_url="https://proxy.example/v1", client=client)
+                provider = OpenAIProvider("model", base_url=f"{served.url}/v1", client=client)
             case "azure":
-                provider = AzureOpenAIProvider("model", endpoint="https://proxy.example", client=client)
+                provider = AzureOpenAIProvider("model", endpoint=served.url, client=client)
             case _:
-                provider = AnthropicProvider("model", base_url="https://proxy.example/v1", client=client)
+                provider = AnthropicProvider("model", base_url=f"{served.url}/v1", client=client)
         result = await AgentRuntime(model_provider=provider).run_turn(TurnRequest(message="Hello"))
 
     assert result.status == "completed"
@@ -436,7 +457,7 @@ async def test_anthropic_overload_retries_only_before_visible_output(has_visible
 
     attempts = 0
 
-    async def handle(_request: httpx.Request) -> httpx.Response:
+    def handle(_request: WireRequest) -> WireResponse:
         nonlocal attempts
         attempts += 1
         events: list[dict[str, Any]] = [{"type": "message_start", "message": {"model": "resolved"}}]
@@ -453,9 +474,11 @@ async def test_anthropic_overload_retries_only_before_visible_output(has_visible
             events.extend([{"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"}])
         return _sse(events)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+    async with _served(handle) as served:
         runtime = AgentRuntime(
-            model_provider=AnthropicProvider("model", api_key="fixture-token", client=client),
+            model_provider=AnthropicProvider(
+                "model", api_key="fixture-token", base_url=served.url, client=served.client
+            ),
             retry_policy=RetryPolicy(base_delay_seconds=0),
         )
         result = await runtime.run_turn(TurnRequest(message="Lookup x"))
@@ -470,25 +493,15 @@ async def test_responses_turn_close_closes_http_stream() -> None:
     """The wire is closed when a caller abandons a partial turn."""
     from vertebra.agent.providers.responses import OpenAIProvider
 
-    closed = anyio.Event()
-
-    class SlowStream(httpx.AsyncByteStream):
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            yield b'data: {"type":"response.output_text.delta","delta":"start"}\n\n'
-            await anyio.sleep_forever()
-
-        async def aclose(self) -> None:
-            closed.set()
-
-    async def handle(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=SlowStream())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        runtime = AgentRuntime(model_provider=OpenAIProvider("model", api_key="fixture-token", client=client))
+    start = b'data: {"type":"response.output_text.delta","delta":"start"}\n\n'
+    async with _served(lambda _: WireResponse(chunks=(start,), hold_open=True)) as served:
+        runtime = AgentRuntime(
+            model_provider=OpenAIProvider("model", api_key="fixture-token", base_url=served.url, client=served.client)
+        )
         stream = runtime.stream_turn(TurnRequest(message="Lookup x"))
         assert (await anext(stream)).text == "start"
         await stream.aclose()
-        assert closed.is_set()
+        await served.server.wait_disconnect(1.0)
 
 
 @pytest.mark.anyio
@@ -504,11 +517,13 @@ async def test_anthropic_history_reuse_keeps_merged_content_stable() -> None:
         {"type": "message_stop"},
     ]
 
-    def make_provider(client: httpx.AsyncClient) -> AnthropicProvider:
-        return AnthropicProvider("model", api_key="fixture-token", client=client, replay_scope="fixture")
+    def make_provider(client: AsyncHttpClient, base_url: str) -> AnthropicProvider:
+        return AnthropicProvider(
+            "model", api_key="fixture-token", base_url=base_url, client=client, replay_scope="fixture"
+        )
 
-    async def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        requests.append(decode_json(request.body))
         events: list[dict[str, Any]] = [{"type": "message_start", "message": {"model": "resolved"}}]
         if len(requests) > len(rounds):
             events.extend(
@@ -541,16 +556,19 @@ async def test_anthropic_history_reuse_keeps_merged_content_stable() -> None:
     def lookup(key: str) -> dict[str, str]:
         return {"id": key}
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        runtime = AgentRuntime(agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=make_provider(client))
+    async with _served(handle) as served:
+        runtime = AgentRuntime(
+            agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=make_provider(served.client, served.url)
+        )
         response = await runtime.run_turn(TurnRequest(message="Lookup x, y, then z"))
+        transcripts = _step_transcripts(response.messages)
+        fresh = [await _fresh_payload(make_provider, served, transcript, stop) for transcript in transcripts]
 
     assert response.status == "completed"
     assert response.text == "Done."
-    transcripts = _step_transcripts(response.messages)
     assert len(requests) == len(transcripts) == 3
-    for request, transcript in zip(requests, transcripts, strict=True):
-        assert request["messages"] == (await _fresh_payload(make_provider, transcript, stop))["messages"]
+    for request, payload in zip(requests, fresh, strict=True):
+        assert request["messages"] == payload["messages"]
     second, third = requests[1]["messages"], requests[2]["messages"]
     assert third[: len(second)] == second
     assert [message["role"] for message in third] == ["user", "assistant", "user", "assistant", "user"]
@@ -583,14 +601,16 @@ async def test_responses_history_encodes_each_tool_output_once_per_turn(monkeypa
         encoded.append(value)
         return encode_json(value)
 
-    def make_provider(client: httpx.AsyncClient) -> OpenAIProvider:
-        return OpenAIProvider("model", api_key="fixture-token", client=client, replay_scope="fixture")
+    def make_provider(client: AsyncHttpClient, base_url: str) -> OpenAIProvider:
+        return OpenAIProvider(
+            "model", api_key="fixture-token", base_url=base_url, client=client, replay_scope="fixture"
+        )
 
     def lookup(order: str) -> dict[str, Any]:
         return {"order": order, "rows": rows}
 
-    async def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        requests.append(decode_json(request.body))
         step = len(requests)
         if step == 3:
             return _sse(stop)
@@ -604,17 +624,21 @@ async def test_responses_history_encodes_each_tool_output_once_per_turn(monkeypa
         return _sse([{"type": "response.completed", "response": {"status": "completed", "output": [call]}}])
 
     monkeypatch.setattr("vertebra.agent.providers.responses.encode_json", counting_encode)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        runtime = AgentRuntime(agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=make_provider(client))
+    async with _served(handle) as served:
+        runtime = AgentRuntime(
+            agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=make_provider(served.client, served.url)
+        )
         response = await runtime.run_turn(TurnRequest(prompt="Then A-1 and A-2", messages=history))
+        turn_encoded = list(encoded)
+        transcripts = _step_transcripts(response.messages, len(history))
+        fresh = [await _fresh_payload(make_provider, served, transcript, stop) for transcript in transcripts]
 
     assert response.status == "completed"
     assert [len(request["input"]) for request in requests] == [4, 6, 8]
-    assert sorted(value["order"] for value in encoded if "rows" in value) == ["A-0", "A-1", "A-2"]
-    assert [value for value in encoded if "rows" not in value] == [{"order": "A-0"}]
+    assert sorted(value["order"] for value in turn_encoded if "rows" in value) == ["A-0", "A-1", "A-2"]
+    assert [value for value in turn_encoded if "rows" not in value] == [{"order": "A-0"}]
     outputs = [item for item in requests[2]["input"] if item.get("type") == "function_call_output"]
     assert [decode_json(item["output"])["order"] for item in outputs] == ["A-0", "A-1", "A-2"]
-    transcripts = _step_transcripts(response.messages, len(history))
     assert len(transcripts) == 3
-    for request, transcript in zip(requests, transcripts, strict=True):
-        assert request["input"] == (await _fresh_payload(make_provider, transcript, stop))["input"]
+    for request, payload in zip(requests, fresh, strict=True):
+        assert request["input"] == payload["input"]

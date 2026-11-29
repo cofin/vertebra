@@ -2,25 +2,22 @@
 
 import os
 import secrets
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import aclosing
 from typing import Any, Literal, Required, TypedDict
 
+from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
-from vertebra.agent.providers._http import HttpProviderTransport, ProviderHTTPError, iter_sse
+from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.runtime import ModelDelta
-from vertebra.telemetry.genai import GenAiUsage
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.serializers import encode_json
 
 __all__ = ("AnthropicOutputConfig", "AnthropicProvider", "AnthropicThinking")
 
 _ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
-_SUCCESSFUL_STOPS = frozenset({"end_turn", "stop_sequence", "tool_use"})
-_BLOCK_TYPES = frozenset({"text", "thinking", "redacted_thinking", "tool_use"})
-_BLOCK_DELTAS = {"text_delta": "text", "thinking_delta": "thinking", "signature_delta": "signature"}
-_RETRYABLE_ERRORS = {"rate_limit_error": 429, "api_error": 500, "timeout_error": 504, "overloaded_error": 529}
 
 
 class AnthropicThinking(TypedDict, total=False):
@@ -63,7 +60,7 @@ class AnthropicProvider:
         base_url: str = _ANTHROPIC_BASE_URL,
         thinking: AnthropicThinking | None = None,
         output_config: AnthropicOutputConfig | None = None,
-        client: Any | None = None,
+        client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
     ) -> None:
         if max_tokens <= 0:
@@ -82,19 +79,19 @@ class AnthropicProvider:
         self.url = f"{base_url}/messages"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"{self.provider_name}:{self.url}:{scope}"
-        self._transport = HttpProviderTransport(client)
+        self._transport = ProviderTransport(client)
         self._client_supplies_auth = client is not None
         self._history_memo = WireHistoryMemo()
 
-    async def stream_chat(
+    async def stream_chat_batches(
         self,
         messages: Sequence[AgentMessage],
         tools: Sequence[Tool],
         system_instruction: str,
         *,
         context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream one Messages request and release calls only after message_stop."""
+    ) -> AsyncGenerator[Sequence[ModelDelta]]:
+        """Stream every ready delta per wake and release calls only after message_stop."""
         if not self.api_key and not self._client_supplies_auth:
             raise ValueError("Anthropic requires an API key")
         system = [message.content for message in messages if message.role == "system" and message.content]
@@ -121,97 +118,25 @@ class AnthropicProvider:
         headers = {"anthropic-version": self.anthropic_version}
         if self.api_key:
             headers["x-api-key"] = self.api_key
-        blocks: dict[int, dict[str, Any]] = {}
-        fragments: dict[int, dict[str, list[str]]] = {}
-        open_blocks: set[int] = set()
-        arguments: dict[int, list[str]] = {}
-        usage: dict[str, Any] = {}
-        model: str | None = None
-        stop_reason: str | None = None
-        first_chunk = True
-        async with self._transport.post(self.url, headers=headers, payload=payload) as response:
-            async for event_name, data in iter_sse(response):
-                if first_chunk:
-                    first_chunk = False
-                    yield ModelDelta(event_type="usage", raw_started=True)
-                event = decode_json(data)
-                match event.get("type", event_name):
-                    case "message_start":
-                        message = event["message"]
-                        model = message.get("model")
-                        usage.update(message.get("usage") or {})
-                        for index, block in enumerate(message.get("content") or ()):
-                            blocks[index] = block
-                            if block.get("type") == "text" and block.get("text"):
-                                yield ModelDelta(event_type="delta", text=block["text"])
-                    case "content_block_start":
-                        index, block = event["index"], event["content_block"]
-                        if index in blocks or block.get("type") not in _BLOCK_TYPES:
-                            raise ValueError("Anthropic returned an invalid or unsupported content block")
-                        blocks[index] = block
-                        open_blocks.add(index)
-                        if block["type"] == "text" and block.get("text"):
-                            yield ModelDelta(event_type="delta", text=block["text"])
-                    case "content_block_delta":
-                        index, delta = event["index"], event["delta"]
-                        if index not in open_blocks:
-                            raise ValueError("Anthropic returned a delta for a closed or unknown block")
-                        delta_type = delta["type"]
-                        if delta_type == "input_json_delta":
-                            if blocks[index]["type"] != "tool_use":
-                                raise ValueError("Anthropic returned arguments for a non-tool block")
-                            if delta["partial_json"]:
-                                arguments.setdefault(index, []).append(delta["partial_json"])
-                        elif field := _BLOCK_DELTAS.get(delta_type):
-                            value = delta[field]
-                            fields = fragments.setdefault(index, {})
-                            parts = fields.get(field)
-                            if parts is None:
-                                seed = blocks[index].get(field)
-                                parts = fields[field] = [seed] if seed else []
-                            parts.append(value)
-                            if value and field == "text":
-                                yield ModelDelta(event_type="delta", text=value)
-                            elif value and field == "thinking":
-                                yield ModelDelta(event_type="thought", text=value)
-                    case "content_block_stop":
-                        index = event["index"]
-                        if index not in open_blocks:
-                            raise ValueError("Anthropic returned a stop for a closed or unknown block")
-                        open_blocks.remove(index)
-                        for field, parts in fragments.pop(index, {}).items():
-                            blocks[index][field] = "".join(parts)
-                        if partial_json := arguments.pop(index, None):
-                            blocks[index]["input"] = decode_json("".join(partial_json))
-                    case "message_delta":
-                        stop_reason = event["delta"].get("stop_reason") or stop_reason
-                        usage.update(event.get("usage") or {})
-                    case "message_stop":
-                        ordered = [blocks[index] for index in sorted(blocks)]
-                        calls = [self._tool_call(block) for block in ordered if block["type"] == "tool_use"]
-                        complete = (
-                            not open_blocks
-                            and stop_reason in _SUCCESSFUL_STOPS
-                            and bool(calls) == (stop_reason == "tool_use")
-                        )
-                        yield ModelDelta(
-                            event_type="usage",
-                            usage=self._usage(usage),
-                            response_model=model,
-                            finish_reason=stop_reason,
-                            provider_metadata={"content": ordered} if complete and ordered else None,
-                        )
-                        if not complete:
-                            raise ValueError("Anthropic did not complete successfully")
-                        for call in calls:
-                            yield call
-                        return
-                    case "error":
-                        error = event.get("error") or {}
-                        if status := _RETRYABLE_ERRORS.get(error.get("type", "")):
-                            raise ProviderHTTPError(status)
-                        raise ValueError("Anthropic returned a stream error")
-        raise ValueError("Anthropic stream ended without message_stop")
+        stream = self._transport.open(self.url, headers=headers, payload=payload, dialect="anthropic")
+        async with aclosing(stream_batches(stream, "Anthropic did not complete successfully", ModelDelta)) as batches:
+            async for batch in batches:
+                yield batch
+
+    async def stream_chat(
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        system_instruction: str,
+        *,
+        context: AgentContext | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        """Stream one Messages request and release calls only after message_stop."""
+        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
+        async with aclosing(batches):
+            async for batch in batches:
+                for delta in batch:
+                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
@@ -267,24 +192,3 @@ class AnthropicProvider:
                 return {**block, "content": result.error or "Tool failed", "is_error": True}
             block["content"] = encode_json(result.output)
         return block
-
-    @staticmethod
-    def _tool_call(block: dict[str, Any]) -> ModelDelta:
-        call_id, name, arguments = block.get("id"), block.get("name"), block.get("input")
-        if not call_id or not name or not isinstance(arguments, dict):
-            raise ValueError("Anthropic returned an invalid or incomplete tool call")
-        return ModelDelta(event_type="tool_call", call_id=call_id, tool_name=name, arguments=arguments)
-
-    @staticmethod
-    def _usage(usage: dict[str, Any]) -> GenAiUsage | None:
-        input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
-        if type(input_tokens) is not int or type(output_tokens) is not int:
-            return None
-        cached = usage.get("cache_read_input_tokens") or 0
-        created = usage.get("cache_creation_input_tokens")
-        return GenAiUsage(
-            input_tokens=input_tokens + cached + (created or 0),
-            output_tokens=output_tokens,
-            cached_input_tokens=cached,
-            cache_write_input_tokens=created,
-        )

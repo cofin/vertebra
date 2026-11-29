@@ -97,4 +97,10 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_lifecycle.py src/py/tes
 - Measurement: 1,000 sequential deliveries to `WireServer` through the owned client record microseconds per delivery before (ch04's pooled client) and after; both figures go in the worksheet.
 - The listed tests pass.
 
+## Notes & Discoveries
+
+- `agent/bridges/mcp.py` moved to the native client (one owned `AsyncHttpClient` per bridge, `AsyncHttpRequester` parameters); `test_a2a_bridge_wire.py` runs on `WireServer`/`StubRequester`.
+- Blocked: `agent/a2a/service.py::PushNotificationDispatcher` is still being edited by ch04 and was not touched. It still imports `httpx2` through `ensure_module(extra="httpx2")`, so the `httpx2` extra stays. Remaining work: replace `_client(scheme, host, port)` with one `AsyncHttpClient(timeout_s=10.0, follow_redirects=False, address_policy="public" unless allow_insecure_webhooks)`, send to the original URL, catch `HttpClientError`, and migrate `test_a2a_lifecycle.py`, `test_a2a_protocol.py`, and `a2a_conformance_app.py`.
+- Delivery measurement not taken (dispatcher unchanged).
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3, 2.7, and 2.13.

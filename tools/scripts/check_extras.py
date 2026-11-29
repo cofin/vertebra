@@ -23,7 +23,6 @@ _IMPORT_HELPER_CALLEES: frozenset[str] = frozenset(
 _MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = (
     ("google.cloud.sqlalchemy_spanner", "sqlalchemy-gcp"),
     ("sqlalchemy_bigquery", "sqlalchemy-gcp"),
-    ("google.genai", "google-genai"),
     ("google.adk", "adk"),
     ("duckdb_engine", "sqlalchemy-duckdb"),
     ("django_spanner", "django-spanner"),

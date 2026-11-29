@@ -142,6 +142,10 @@ Run `make dev` after every Rust edit and before any Python test.
 
 ## Notes & Discoveries
 
-None yet.
+- `ProviderTransport` and a shared `stream_batches(stream, incomplete, delta_type, *, next_hop=None, merge_replay=None)` helper live in `providers/_http.py`. Every adapter's `stream_chat_batches` is one call to it; `stream_chat` flattens. `ModelDelta` is passed as `delta_type` because `runtime.py` imports `_http.py` at module level and the chapter-module rule bans function-scoped imports.
+- `ProviderHTTPError` now comes from `_vertebra`. Framing helpers were deleted in the same pass (t16) once every caller moved.
+- `tools/benchmarks/provider_stream.py` covers six dialects (`gemini_interactions` has no fixture generator).
+- "Before" figures could not be re-run: the httpx adapters were replaced in the same session. Baselines are the recorded spec 2.12 values (11.7 µs/token provider seam, 45 µs turn seam at `dd43135e`).
+- After (debug build, 20,000 tokens): `ollama_ndjson` provider blast 1.16 µs/token loop CPU (2.10 wall). Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3, 2.5, 2.8, 2.9, and 2.12.

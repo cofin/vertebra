@@ -95,4 +95,10 @@ Run `make dev` after the Rust edit and before the Python tests.
 - Measurement: the Rust linearity test records its elapsed time for 64,000 deltas, against 266 ms for the Python concatenation in the research brief.
 - `python -m tools.benchmarks.provider_stream --tokens 20000 --mode blast --seam provider --dialect anthropic` before and after figures are recorded.
 
+## Notes & Discoveries
+
+- Block members are kept in an `OrderedObject` (ordered raw-JSON members) so replayed content blocks keep upstream key order; `serde_json::Map` sorted keys and broke the byte-equality test.
+- 64,000 text deltas: 265 ms in the debug-build unit test (assertion bound 1 s for debug; brief baseline 266 ms for the Python concatenation; release not measured).
+- Measurement (debug): blast 1.08 µs/token loop CPU (before 11.7). Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.6, 2.7, and 2.9.

@@ -88,4 +88,11 @@ The release-build measurement itself needs `make build`, which takes longer than
 - The new knowledge chapter exists, is indexed, and its sources resolve.
 - `make review-check` passes.
 
+## Notes & Discoveries
+
+- `provider_stream_openai_chat` registered in `tools/benchmarks/micro.py` (three 20,000-token blast runs; 200 tokens below 100 iterations); `test_benchmarks_cli.py` expects it. `test_bench_infrastructure.py` no longer special-cases the removed `bedrock` extra.
+- Knowledge: new `architecture/http/outbound-http-client.md`, indexed; ready-or-spawn and single-consumer rules in `patterns/rust/ffi-and-gil-discipline.md`; outbound-client paragraph in `domains/agent/mcp-and-a2a-protocol-harness.md` (the webhook paragraph stays ch04's).
+- Measured rows (debug build, not `make build`): provider blast `openai_chat` 1.11 µs/token (before 11.7, target ≤ 1.5); provider paced 7.65 (before 11.7, ≤ 12); turn blast 1.72 (before 45, ≤ 4); Bedrock 1.07 µs/event (before 72, ≤ 2); Gemini 1.03 µs/chunk (before ~17, ≤ 2). A release-build run was not taken on the shared machine. Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
+- `make review-check` errors are all outside this chapter (ch12 worksheet privacy line, ch04 `grpc_routes.py` importlib).
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.12 and 3.

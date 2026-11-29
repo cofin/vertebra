@@ -1,10 +1,7 @@
 """Model Context Protocol Streamable HTTP client and routing header helpers."""
 
-import asyncio
 import inspect
 import secrets
-import urllib.error
-import urllib.request
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, Literal, NotRequired, Self, TypedDict, cast
 
@@ -28,9 +25,8 @@ from vertebra.agent.mcp.protocol import (
 from vertebra.agent.mcp.protocol import (
     MCP_NAME_FIELDS as CORE_NAME_FIELDS,
 )
-from vertebra.agent.providers._http import iter_sse
 from vertebra.telemetry.genai import inject_w3c_trace_context
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.http_client import AsyncHttpClient, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = [
@@ -132,17 +128,41 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return next((value for key, value in headers.items() if key.lower() == name), None)
 
 
-class _BufferedStream:
-    def __init__(self, body: bytes) -> None:
-        self.body = body
+def _sse_events(body: bytes) -> list[tuple[str | None, str]]:
+    """Split a buffered SSE body into ``(event, data)`` pairs with the WHATWG field rules."""
+    text = body.decode("utf-8", errors="replace").removeprefix("\ufeff")
+    events: list[tuple[str | None, str]] = []
+    event: str | None = None
+    data: list[str] = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not line:
+            if data:
+                events.append((event, "\n".join(data)))
+            event, data = None, []
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if field == "event":
+            event = value
+        elif field == "data":
+            data.append(value)
+    return events
 
-    async def aiter_bytes(self) -> AsyncIterator[bytes]:
-        if self.body:
-            yield self.body
+
+async def _events(response: bytes | HttpResponseStream) -> AsyncIterator[tuple[str | None, str]]:
+    if isinstance(response, bytes):
+        for item in _sse_events(response):
+            yield item
+        return
+    while (batch := await response.next_events()) is not None:
+        for item in batch:
+            yield item
 
 
 async def _result(
-    response: Any,
+    response: bytes | HttpResponseStream,
     *,
     status: int,
     headers: Mapping[str, str],
@@ -153,8 +173,7 @@ async def _result(
     if req_id is None and 200 <= status < 300:
         return {}
     if "text/event-stream" in (_header(headers, "content-type") or "").lower():
-        stream = _BufferedStream(response) if isinstance(response, bytes) else response
-        async for _, event in iter_sse(stream):
+        async for _, event in _events(response):
             frame = decode_json(event)
             if isinstance(frame, dict) and "method" in frame:
                 if (
@@ -170,7 +189,7 @@ async def _result(
                 continue
             return _response_envelope(frame, status, req_id)
         raise MCPClientError("MCP event stream ended without a response", status=status)
-    body = response if isinstance(response, bytes) else await response.aread()
+    body = response if isinstance(response, bytes) else await response.read()
     try:
         envelope = decode_json(body)
     except ValueError:
@@ -203,38 +222,12 @@ def _response_envelope(frame: Any, status: int, req_id: str | int | None) -> dic
     return result
 
 
-async def _close_owned_clients(owned: dict[asyncio.AbstractEventLoop, Any]) -> None:
-    """Close every pooled client in ``owned`` on the event loop that created it.
-
-    The mapping is emptied before the first close, so a concurrent call creates a new client.
-    A client whose loop has stopped is dropped, because its connections ended with that loop.
-    """
-    running = asyncio.get_running_loop()
-    clients = list(owned.items())
-    owned.clear()
-    for loop, client in clients:
-        if loop is running:
-            await client.aclose()
-        elif loop.is_running():
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(client.aclose(), loop))
-
-
-def _owned_client(owned: dict[asyncio.AbstractEventLoop, Any], create: Callable[[], Any]) -> Any:
-    """Return the pooled client of the running event loop, calling ``create`` on first use."""
-    loop = asyncio.get_running_loop()
-    client = owned.get(loop)
-    if client is None:
-        for stale in [candidate for candidate in owned if candidate.is_closed()]:
-            del owned[stale]
-        client = owned[loop] = create()
-    return client
-
-
 class MCPStreamableHttpClient:
     """Call stateless MCP by default and negotiate session revisions explicitly.
 
-    Without ``transport`` or ``client`` the instance owns one pooled HTTP client per event loop.
-    Call ``aclose`` or use the instance as an asynchronous context manager to release it.
+    Without ``transport`` or ``client`` the instance owns one native pooled HTTP client shared by
+    every event loop. Call ``aclose`` or use the instance as an asynchronous context manager to
+    release it.
     """
 
     def __init__(
@@ -247,7 +240,7 @@ class MCPStreamableHttpClient:
         *,
         mode: MCPMode | None = None,
         session_id: str | None = None,
-        client: Any | None = None,
+        client: AsyncHttpClient | None = None,
         client_info: Mapping[str, Any] | None = None,
         client_capabilities: Mapping[str, Any] | None = None,
         input_handlers: Mapping[str, _InputHandler] | None = None,
@@ -258,6 +251,8 @@ class MCPStreamableHttpClient:
     ) -> None:
         if protocol_version not in (MCP_PROTOCOL_VERSION, *SESSION_PROTOCOL_VERSIONS):
             raise ValueError("Unsupported MCP client protocol version")
+        if client is not None and client.follow_redirects:
+            raise ValueError("MCP client requires an HTTP client that does not follow redirects")
         if max_input_rounds < 0 or timeout_s <= 0:
             raise ValueError("MCP client requires a positive timeout and nonnegative input round limit")
         self.base_url = base_url
@@ -278,7 +273,7 @@ class MCPStreamableHttpClient:
         self.transport = transport
         self.session_id = session_id if self._session_mode else None
         self._client = client
-        self._owned_clients: dict[asyncio.AbstractEventLoop, Any] = {}
+        self._owned_client: AsyncHttpClient | None = None
         self._client_info = (
             dict(client_info) if client_info is not None else {"name": "vertebra", "version": __version__}
         )
@@ -304,15 +299,15 @@ class MCPStreamableHttpClient:
     async def __aexit__(self, *exc_info: object) -> None:
         await self.aclose()
 
-    def _http_client(self) -> Any | None:
-        """Return the injected client, the pooled client of the running loop, or None without ``httpx2``."""
+    def _http_client(self) -> AsyncHttpClient:
+        """Return the injected client or the one native client this instance owns."""
         if self._client is not None:
             return self._client
-        if (httpx2 := import_optional("httpx2")) is None:
-            return None
-        return _owned_client(
-            self._owned_clients, lambda: httpx2.AsyncClient(timeout=self.timeout_s, follow_redirects=False)
-        )
+        if self._owned_client is None:
+            self._owned_client = AsyncHttpClient(
+                connect_timeout_s=self.timeout_s, read_timeout_s=self.timeout_s, follow_redirects=False
+            )
+        return self._owned_client
 
     async def _current_bearer_token(self) -> str | None:
         token = self._token_provider() if self._token_provider is not None else self.bearer_token
@@ -357,17 +352,7 @@ class MCPStreamableHttpClient:
             status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
             result = await self._read(content, status, response_headers, req_id)
             return result, _header(response_headers, "mcp-session-id")
-        if (client := self._http_client()) is not None:
-            return await self._request_pooled(client, headers, body, req_id)
-        status, response_headers, content = await anyio.to_thread.run_sync(
-            _default_http_request,
-            "POST",
-            self.base_url,
-            headers,
-            body,
-            self.timeout_s,
-        )
-        return await self._read(content, status, response_headers, req_id), _header(response_headers, "mcp-session-id")
+        return await self._request_stream(self._http_client(), headers, body, req_id)
 
     def _wire_headers(self, protocol_headers: dict[str, str]) -> dict[str, str]:
         names = {key.lower() for key in protocol_headers}
@@ -382,22 +367,21 @@ class MCPStreamableHttpClient:
             **protocol_headers,
         }
 
-    async def _request_pooled(
+    async def _request_stream(
         self,
-        client: Any,
+        client: AsyncHttpClient,
         headers: dict[str, str],
         body: bytes,
         req_id: str | int | None,
     ) -> tuple[dict[str, Any], str | None]:
-        async with client.stream(
-            "POST", self.base_url, headers=headers, content=body, follow_redirects=False
-        ) as response:
-            result = await self._read(response, response.status_code, response.headers, req_id)
-            return result, _header(response.headers, "mcp-session-id")
+        async with await client.stream("POST", self.base_url, headers=headers, body=body) as response:
+            response_headers = dict(response.headers)
+            result = await self._read(response, response.status, response_headers, req_id)
+            return result, _header(response_headers, "mcp-session-id")
 
     async def _read(
         self,
-        response: Any,
+        response: bytes | HttpResponseStream,
         status: int,
         headers: Mapping[str, str],
         req_id: str | int | None,
@@ -603,43 +587,31 @@ class MCPStreamableHttpClient:
         return await self.discover()
 
     async def aclose(self) -> None:
-        """Terminate an initialized session, then close the pooled clients this instance created.
+        """Terminate an initialized session, then close the native client this instance created.
 
-        The client of the running loop is awaited. A client created on another loop that is still
-        running is closed on that loop. An injected client is never closed. A later call creates a
-        new pooled client, and a second ``aclose`` does nothing.
+        An injected client is never closed. A later call creates a new owned client, and a second
+        ``aclose`` does nothing.
         """
         try:
             await self._end_session()
         finally:
-            await _close_owned_clients(self._owned_clients)
+            owned, self._owned_client = self._owned_client, None
+            if owned is not None:
+                owned.close()
 
     async def _end_session(self) -> None:
         session = self.session_id if self._session_mode else None
         if session is None:
             return
-        client = self._client
-        if client is None and self.transport is None:
-            client = self._http_client()
-        token = await self._current_bearer_token() if client is not None or self.transport is None else None
+        client = None if self.transport is not None and self._client is None else self._http_client()
+        token = await self._current_bearer_token() if client is not None else None
         headers = self._wire_headers(
             mcp_request_headers({}, protocol_version=self.protocol_version, session_id=session, bearer_token=token)
         )
         if client is not None:
-            response = await client.delete(self.base_url, headers=headers, follow_redirects=False)
-            if response.status_code not in (404, 405):
+            response = await client.request("DELETE", self.base_url, headers=headers)
+            if response.status not in (404, 405):
                 response.raise_for_status()
-        elif self.transport is None:
-            status, _, _ = await anyio.to_thread.run_sync(
-                _default_http_request,
-                "DELETE",
-                self.base_url,
-                headers,
-                b"",
-                self.timeout_s,
-            )
-            if not 200 <= status < 300 and status not in (404, 405):
-                raise MCPClientError("MCP session termination failed", status=status)
         self.session_id = None
         self._connected = False
         self._initial_result = None
@@ -754,25 +726,3 @@ class MCPStreamableHttpClient:
                         submitted.update(outstanding)
                 interval = task.get("pollIntervalMs")
                 await anyio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)
-
-
-class _MCPRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        """Leave redirect handling to explicit endpoint configuration."""
-        return None
-
-
-def _default_http_request(
-    method: str,
-    url: str,
-    headers: dict[str, str],
-    body: bytes,
-    timeout_s: float,
-) -> tuple[int, dict[str, str], bytes]:
-    req = urllib.request.Request(url, data=body if method == "POST" else None, headers=headers, method=method)
-    try:
-        with urllib.request.build_opener(_MCPRedirectHandler()).open(req, timeout=timeout_s) as resp:
-            return resp.status, dict(resp.headers), resp.read()
-    except urllib.error.HTTPError as exc:
-        with exc:
-            return exc.code, dict(exc.headers), exc.read()

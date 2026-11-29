@@ -89,4 +89,9 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --features outboun
 - No regex and no per-line heap allocation for lines contained in one chunk.
 - Every bound is checked before the buffer grows past it.
 
+## Notes & Discoveries
+
+- Implemented as specified. The proptest compares against a whole-buffer reference splitter. `FrameError` lives in `lines.rs` and is re-exported from `outbound`.
+- Event-stream fixtures (`event_stream_message`, `event_message`, `exception_message`) live in `outbound::testing` from the start, so t10 reuses them.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2, 2.8, and 2.11.

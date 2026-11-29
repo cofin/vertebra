@@ -114,6 +114,10 @@ cargo check --manifest-path src/rs/Cargo.toml -p vertebra-core --no-default-feat
 
 ## Notes & Discoveries
 
-None yet.
+- Implemented `vertebra_core::outbound::{client,resolve,testing}` as specified, plus `BodyChunks` (bounded background body reader) in `client.rs`, which `HttpResponseStream` uses. `OutboundRequest::new`/`get` constructors and `OutboundClient::{address_policy,max_response_bytes,follow_redirects,is_closed}` accessors added.
+- Public policy also checks literal-IP redirect targets through a custom redirect policy; resolver failures surface as `AddressDenied` by walking the error source chain.
+- `testing::serve` returns a `TestServer` (addr, accepts, disconnects, requests) instead of a bare `SocketAddr`; steps are shared across connections.
+- reqwest 0.13 `dns_resolver`, `read_timeout`, `http2_keep_alive_*` used as planned; `ca_certificates` reject an empty PEM bundle.
+- Verification: rustfmt `--check` on the outbound files passes (workspace `cargo fmt --all --check` is not run because other workers' files are mid-edit); `cargo clippy -p vertebra-core --features outbound-http --all-targets -D warnings` clean; `cargo test ... outbound::` 76 passed; `cargo check -p vertebra-core --no-default-features` clean.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2, 2.4, and 2.7.

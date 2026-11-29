@@ -1,77 +1,119 @@
-"""Bedrock ConverseStream provider contract using SDK-shaped event streams."""
+"""Bedrock ConverseStream provider contract over REST event streams."""
 
-from base64 import b64decode, b64encode
-from collections.abc import Iterator
-from threading import Event
+import struct
+import zlib
+from base64 import b64encode
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 import anyio
 import pytest
 
+from tests.unit._wire import WireRequest, WireResponse, WireServer
+from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnBudget, TurnRequest
 from vertebra.agent.agents import AgentMessage, ProviderReplay
 from vertebra.agent.core.schema import ToolCall, ToolResult
-from vertebra.agent.providers.bedrock import BedrockProvider
-from vertebra.utils.serializers import encode_json
+from vertebra.agent.providers.bedrock import AwsCredentials, BedrockProvider
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+
+type Event = tuple[str, dict[str, Any]]
 
 
-class EventStream:
-    """Synchronous Bedrock SDK event iterator."""
-
-    def __init__(self, events: list[dict[str, Any]]) -> None:
-        self.events = events
-        self.closed = False
-
-    def __iter__(self) -> Iterator[dict[str, Any]]:
-        return iter(self.events)
-
-    def close(self) -> None:
-        self.closed = True
+def _message(headers: dict[str, str], payload: bytes) -> bytes:
+    encoded = b"".join(
+        bytes([len(name)]) + name.encode() + b"\x07" + struct.pack(">H", len(value)) + value.encode()
+        for name, value in headers.items()
+    )
+    total = 12 + len(encoded) + len(payload) + 4
+    prelude = struct.pack(">II", total, len(encoded))
+    prelude += struct.pack(">I", zlib.crc32(prelude))
+    body = prelude + encoded + payload
+    return body + struct.pack(">I", zlib.crc32(body))
 
 
-class BedrockClient:
-    """Capture the exact ConverseStream requests made at the SDK boundary."""
+def _event(name: str, payload: dict[str, Any]) -> bytes:
+    return _message(
+        {":message-type": "event", ":event-type": name, ":content-type": "application/json"},
+        encode_json_bytes(payload),
+    )
 
-    def __init__(self, streams: list[EventStream]) -> None:
-        self.streams = streams
+
+def _exception(name: str) -> bytes:
+    return _message({":message-type": "exception", ":exception-type": name}, b'{"message":"retry"}')
+
+
+def _stream(events: Sequence[Event | bytes], *, hold_open: bool = False) -> WireResponse:
+    wire = b"".join(item if isinstance(item, bytes) else _event(*item) for item in events)
+    return WireResponse(
+        headers=(("content-type", "application/vnd.amazon.eventstream"),),
+        chunks=tuple(wire[offset : offset + 17] for offset in range(0, len(wire), 17)) if wire else (),
+        hold_open=hold_open,
+    )
+
+
+class _Bedrock:
+    """Scripted Bedrock endpoint that records decoded request bodies."""
+
+    def __init__(self, responses: Sequence[WireResponse]) -> None:
+        self.responses = list(responses)
         self.requests: list[dict[str, Any]] = []
+        self.wire: list[WireRequest] = []
 
-    def converse_stream(self, **payload: Any) -> dict[str, Any]:
-        stream = self.streams[len(self.requests)]
-        self.requests.append(payload)
-        return {"stream": stream}
+    def __call__(self, request: WireRequest) -> WireResponse:
+        self.wire.append(request)
+        self.requests.append(decode_json(request.body))
+        return self.responses[len(self.requests) - 1]
+
+
+@asynccontextmanager
+async def _endpoint(responses: Sequence[WireResponse]) -> AsyncIterator[tuple[_Bedrock, WireServer]]:
+    bedrock = _Bedrock(responses)
+    async with WireServer(bedrock) as server:
+        yield bedrock, server
+
+
+def _provider(server: WireServer, **options: Any) -> BedrockProvider:
+    credentials = options.pop("credentials", {"access_key_id": "AKIDEXAMPLE", "secret_access_key": "secret"})
+    return BedrockProvider(
+        "test-model",
+        region="us-east-1",
+        endpoint_url=server.url,
+        client=AsyncHttpClient(trust_env=False),
+        **credentials,
+        **options,
+    )
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("successful", [True, False], ids=["tool-replay", "incomplete"])
 async def test_bedrock_uses_terminal_reason_and_replays_signed_content(successful: bool) -> None:
     """Assemble one complete tool call and return its result with the signed reasoning."""
-    first = EventStream(
+    first = _stream(
         [
-            {"messageStart": {"role": "assistant"}},
-            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "encoded thought"}}}},
-            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "signed"}}}},
-            {"contentBlockStop": {"contentBlockIndex": 0}},
-            {
-                "contentBlockStart": {
-                    "contentBlockIndex": 1,
-                    "start": {"toolUse": {"toolUseId": "id-1", "name": "lookup"}},
-                }
-            },
-            {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": '{"sku":'}}}},
-            {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": '"A"}'}}}},
-            {"contentBlockStop": {"contentBlockIndex": 1}},
-            {"messageStop": {"stopReason": "tool_use" if successful else "max_tokens"}},
-            {"metadata": {"usage": {"inputTokens": 9, "outputTokens": 2, "cacheReadInputTokens": 2}}},
+            ("messageStart", {"role": "assistant"}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "encoded thought"}}}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "signed"}}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            (
+                "contentBlockStart",
+                {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "id-1", "name": "lookup"}}},
+            ),
+            ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"toolUse": {"input": '{"sku":'}}}),
+            ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"toolUse": {"input": '"A"}'}}}),
+            ("contentBlockStop", {"contentBlockIndex": 1}),
+            ("messageStop", {"stopReason": "tool_use" if successful else "max_tokens"}),
+            ("metadata", {"usage": {"inputTokens": 9, "outputTokens": 2, "cacheReadInputTokens": 2}}),
         ]
     )
-    final = EventStream(
+    final = _stream(
         [
-            {"messageStart": {"role": "assistant"}},
-            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Found"}}},
-            {"contentBlockStop": {"contentBlockIndex": 0}},
-            {"messageStop": {"stopReason": "end_turn"}},
-            {"metadata": {"usage": {"inputTokens": 12, "outputTokens": 1}}},
+            ("messageStart", {"role": "assistant"}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "Found"}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "end_turn"}),
+            ("metadata", {"usage": {"inputTokens": 12, "outputTokens": 1}}),
         ]
     )
     observed: list[str] = []
@@ -80,25 +122,25 @@ async def test_bedrock_uses_terminal_reason_and_replays_signed_content(successfu
         observed.append(sku)
         return {"quantity": 1}
 
-    client = BedrockClient([first, final])
-    provider = BedrockProvider("test-model", client=client)
-    runtime = AgentRuntime(
-        agent=Agent(name="test", system_instruction="Inspect stock", tools=(Tool(lookup),)), model_provider=provider
-    )
-    result = await runtime.run_turn(TurnRequest(prompt="Check stock for A"))
+    async with _endpoint([first, final]) as (bedrock, server):
+        runtime = AgentRuntime(
+            agent=Agent(name="test", system_instruction="Inspect stock", tools=(Tool(lookup),)),
+            model_provider=_provider(server),
+        )
+        result = await runtime.run_turn(TurnRequest(prompt="Check stock for A"))
 
-    initial = client.requests[0]
-    assert initial["modelId"] == "test-model"
+    initial = bedrock.requests[0]
+    assert "modelId" not in initial
+    assert bedrock.wire[0].target == "/model/test-model/converse-stream"
     assert initial["system"] == [{"text": "Inspect stock"}]
     assert initial["toolConfig"]["tools"][0]["toolSpec"]["name"] == "lookup"
-    assert first.closed
     assert result.usage is not None
     if successful:
         assert result.status == "completed"
         assert result.text == "Found"
-        assert observed == ["A"] and final.closed
+        assert observed == ["A"]
         assert result.usage.input_tokens == 21 and result.usage.output_tokens == 3
-        transcript = client.requests[1]["messages"]
+        transcript = bedrock.requests[1]["messages"]
         assert transcript[1]["content"] == [
             {"reasoningContent": {"reasoningText": {"text": "encoded thought", "signature": "signed"}}},
             {"toolUse": {"toolUseId": "id-1", "name": "lookup", "input": {"sku": "A"}}},
@@ -109,132 +151,122 @@ async def test_bedrock_uses_terminal_reason_and_replays_signed_content(successfu
     else:
         assert result.status == "error"
         assert result.usage.input_tokens == 9
-        assert not observed and len(client.requests) == 1
+        assert not observed and len(bedrock.requests) == 1
 
 
 @pytest.mark.anyio
 async def test_bedrock_deadline_closes_late_stream() -> None:
-    """Return from a cancelled turn while its SDK connection is still opening."""
-    release = Event()
-    closed = Event()
-
-    class DelayedStream(EventStream):
-        def close(self) -> None:
-            super().close()
-            closed.set()
-
-    class DelayedClient(BedrockClient):
-        def converse_stream(self, **payload: Any) -> dict[str, Any]:
-            assert release.wait(3)
-            return super().converse_stream(**payload)
-
-    provider = BedrockProvider("test-model", client=DelayedClient([DelayedStream([])]))
-    runtime = AgentRuntime(agent=Agent(name="test"), model_provider=provider)
-    try:
+    """A turn deadline drops the stalled connection at once."""
+    async with _endpoint([_stream([], hold_open=True)]) as (_, server):
+        runtime = AgentRuntime(agent=Agent(name="test"), model_provider=_provider(server))
         with anyio.fail_after(1):
             result = await runtime.run_turn(TurnRequest(prompt="Hi", budget=TurnBudget(timeout_seconds=0.05)))
         assert result.status == "budget_exceeded"
-    finally:
-        release.set()
-    with anyio.fail_after(1):
-        while not closed.is_set():
-            await anyio.sleep(0.01)
+        await server.wait_disconnect(1.0)
+    assert anyio.to_thread.current_default_thread_limiter().borrowed_tokens == 0
 
 
 @pytest.mark.anyio
 async def test_bedrock_retries_sdk_event_error_before_output() -> None:
-    """Treat Botocore's modeled stream error code as authoritative over its synthetic HTTP 400."""
-
-    class EventStreamError(Exception):
-        response = {"Error": {"Code": "throttlingException"}, "ResponseMetadata": {"HTTPStatusCode": 400}}
-
-    class ThrottledStream(EventStream):
-        def __iter__(self) -> Iterator[dict[str, Any]]:
-            yield {"messageStart": {"role": "assistant"}}
-            raise EventStreamError
-
-    throttled = ThrottledStream([])
-    final = EventStream([{"messageStart": {"role": "assistant"}}, {"messageStop": {"stopReason": "end_turn"}}])
-    client = BedrockClient([throttled, final])
-    runtime = AgentRuntime(
-        agent=Agent(name="test"),
-        model_provider=BedrockProvider("test-model", client=client),
-        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0),
-    )
-
-    result = await runtime.run_turn(TurnRequest(prompt="Hi"))
+    """A modeled throttling exception before any output retries as HTTP 429."""
+    throttled = _stream([("messageStart", {"role": "assistant"}), _exception("throttlingException")])
+    final = _stream([("messageStart", {"role": "assistant"}), ("messageStop", {"stopReason": "end_turn"})])
+    async with _endpoint([throttled, final]) as (bedrock, server):
+        runtime = AgentRuntime(
+            agent=Agent(name="test"),
+            model_provider=_provider(server),
+            retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0),
+        )
+        result = await runtime.run_turn(TurnRequest(prompt="Hi"))
 
     assert result.status == "completed"
-    assert len(client.requests) == 2 and throttled.closed and final.closed
+    assert len(bedrock.requests) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "error_type", "attempts"),
+    [(403, "AccessDeniedException", 1), (400, "ThrottlingException:http://internal.amazon.com/", 2)],
+)
+async def test_bedrock_http_error_type_maps_retry_status(status: int, error_type: str, attempts: int) -> None:
+    """The modeled error type overrides the HTTP status for retry decisions."""
+    error = WireResponse(status=status, headers=(("x-amzn-errortype", error_type),), chunks=(b"{}",))
+    final = _stream([("messageStart", {"role": "assistant"}), ("messageStop", {"stopReason": "end_turn"})])
+    async with _endpoint([error, final]) as (bedrock, server):
+        runtime = AgentRuntime(
+            agent=Agent(name="test"),
+            model_provider=_provider(server),
+            retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0),
+        )
+        result = await runtime.run_turn(TurnRequest(prompt="Hi"))
+    assert len(bedrock.requests) == attempts
+    assert result.status == ("error" if attempts == 1 else "completed")
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("late_input", [False, True], ids=["missing-input", "post-terminal-input"])
 async def test_bedrock_rejects_missing_or_late_tool_arguments(late_input: bool) -> None:
     """Require a valid tool input within a block completed before the terminal event."""
-    events: list[dict[str, Any]] = [
-        {"messageStart": {"role": "assistant"}},
-        {"contentBlockStart": {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "id", "name": "lookup"}}}},
+    events: list[Event] = [
+        ("messageStart", {"role": "assistant"}),
+        ("contentBlockStart", {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "id", "name": "lookup"}}}),
     ]
-    terminal = {"messageStop": {"stopReason": "tool_use"}}
+    terminal: Event = ("messageStop", {"stopReason": "tool_use"})
     if late_input:
         events.extend(
-            [terminal, {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{}"}}}}]
+            [terminal, ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{}"}}})]
         )
-    events.append({"contentBlockStop": {"contentBlockIndex": 0}})
+    events.append(("contentBlockStop", {"contentBlockIndex": 0}))
     if not late_input:
         events.append(terminal)
-
     called = False
 
     async def lookup() -> None:
         nonlocal called
         called = True
 
-    stream = EventStream(events)
-    runtime = AgentRuntime(
-        agent=Agent(name="test", tools=(Tool(lookup),)),
-        model_provider=BedrockProvider("test-model", client=BedrockClient([stream])),
-    )
-    result = await runtime.run_turn(TurnRequest(prompt="Hi"))
+    async with _endpoint([_stream(events)]) as (_, server):
+        runtime = AgentRuntime(agent=Agent(name="test", tools=(Tool(lookup),)), model_provider=_provider(server))
+        result = await runtime.run_turn(TurnRequest(prompt="Hi"))
 
     assert result.status == "error"
-    assert stream.closed and not called
+    assert not called
+
+
+def _final() -> WireResponse:
+    return _stream(
+        [
+            ("messageStart", {"role": "assistant"}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "Done"}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "end_turn"}),
+        ]
+    )
 
 
 @pytest.mark.anyio
 async def test_bedrock_transcript_reuse_does_not_mutate_cached_blocks() -> None:
     """Merged tool results keep their size on every step and match a new provider's transcript."""
-    redacted = {"reasoningContent": {"redactedContent": b"opaque"}}
+    redacted = {"reasoningContent": {"redactedContent": b64encode(b"opaque").decode("ascii")}}
 
-    def tool_round(*skus: str) -> EventStream:
-        events: list[dict[str, Any]] = [
-            {"messageStart": {"role": "assistant"}},
-            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": redacted}},
-            {"contentBlockStop": {"contentBlockIndex": 0}},
+    def tool_round(*skus: str) -> WireResponse:
+        events: list[Event] = [
+            ("messageStart", {"role": "assistant"}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": redacted}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
         ]
         for index, sku in enumerate(skus, start=1):
             start = {"toolUse": {"toolUseId": f"id-{sku}", "name": "lookup"}}
             arguments = {"toolUse": {"input": encode_json({"sku": sku})}}
             events.extend(
                 [
-                    {"contentBlockStart": {"contentBlockIndex": index, "start": start}},
-                    {"contentBlockDelta": {"contentBlockIndex": index, "delta": arguments}},
-                    {"contentBlockStop": {"contentBlockIndex": index}},
+                    ("contentBlockStart", {"contentBlockIndex": index, "start": start}),
+                    ("contentBlockDelta", {"contentBlockIndex": index, "delta": arguments}),
+                    ("contentBlockStop", {"contentBlockIndex": index}),
                 ]
             )
-        events.append({"messageStop": {"stopReason": "tool_use"}})
-        return EventStream(events)
-
-    def final() -> EventStream:
-        return EventStream(
-            [
-                {"messageStart": {"role": "assistant"}},
-                {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Done"}}},
-                {"contentBlockStop": {"contentBlockIndex": 0}},
-                {"messageStop": {"stopReason": "end_turn"}},
-            ]
-        )
+        events.append(("messageStop", {"stopReason": "tool_use"}))
+        return _stream(events)
 
     async def lookup(sku: str) -> dict[str, str]:
         return {"sku": sku}
@@ -255,94 +287,135 @@ async def test_bedrock_transcript_reuse_does_not_mutate_cached_blocks() -> None:
         ),
         AgentMessage(role="assistant", content="Both are stocked."),
     )
-    client = BedrockClient([tool_round("C", "D"), tool_round("E", "F"), final()])
-    runtime = AgentRuntime(
-        agent=Agent(name="test", tools=(Tool(lookup),)),
-        model_provider=BedrockProvider("test-model", client=client, replay_scope="fixture"),
-    )
-    result = await runtime.run_turn(TurnRequest(prompt="Check C through F", messages=history))
+    responses = [tool_round("C", "D"), tool_round("E", "F"), _final(), _final(), _final(), _final()]
+    async with _endpoint(responses) as (bedrock, server):
+        runtime = AgentRuntime(
+            agent=Agent(name="test", tools=(Tool(lookup),)),
+            model_provider=_provider(server, replay_scope="fixture"),
+        )
+        result = await runtime.run_turn(TurnRequest(prompt="Check C through F", messages=history))
+        transcripts = [
+            result.messages[:index]
+            for index in range(len(history), len(result.messages))
+            if result.messages[index].role == "assistant"
+        ]
+        for transcript in transcripts:
+            async for _ in _provider(server, replay_scope="fixture").stream_chat(transcript, (), ""):
+                pass
 
     assert result.status == "completed"
-    assert len(client.requests) == 3
+    assert len(transcripts) == 3
+    turn, fresh = bedrock.requests[:3], bedrock.requests[3:]
     rounds = [["id-A", "id-B"], ["id-C", "id-D"], ["id-E", "id-F"]]
-    for step, request in enumerate(client.requests, start=1):
+    for step, request in enumerate(turn, start=1):
         merged = [
             [block["toolResult"]["toolUseId"] for block in message["content"]]
             for message in request["messages"]
             if "toolResult" in message["content"][0]
         ]
         assert merged == rounds[:step]
-    replayed = [message["content"][0] for message in client.requests[2]["messages"][5::2]]
-    assert replayed == [redacted, redacted]
-    transcripts = [
-        result.messages[:index]
-        for index in range(len(history), len(result.messages))
-        if result.messages[index].role == "assistant"
-    ]
-    assert len(transcripts) == 3
-    for request, transcript in zip(client.requests, transcripts, strict=True):
-        fresh = BedrockClient([final()])
-        async for _ in BedrockProvider("test-model", client=fresh, replay_scope="fixture").stream_chat(
-            transcript, (), ""
-        ):
-            pass
-        assert request["messages"] == fresh.requests[0]["messages"]
+    assert [message["content"][0] for message in turn[2]["messages"][5::2]] == [redacted, redacted]
+    for request, rebuilt in zip(turn, fresh, strict=True):
+        assert request["messages"] == rebuilt["messages"]
 
 
 @pytest.mark.anyio
-async def test_bedrock_replayed_reasoning_is_decoded_once_and_never_extended() -> None:
+async def test_bedrock_replay_sends_redacted_content_unchanged() -> None:
     """A replayed assistant message merged with its neighbour sends the same blocks on every step."""
-    opaque = b"opaque reasoning"
-    replay = ProviderReplay(
-        provider_key="aws.bedrock:::fixture",
-        model="test-model",
-        state={
-            "content": [
-                {"reasoningContent": {"redactedContent": b64encode(opaque).decode("ascii")}},
-                {"text": "Checking."},
-            ]
-        },
-    )
-    history = (
-        AgentMessage(role="user", content="Check A"),
-        AgentMessage(role="assistant", content="Checking.", provider_replay=replay),
-        AgentMessage(role="assistant", content="A is stocked."),
-        AgentMessage(role="user", content="Thanks"),
-    )
-    streams = [
-        EventStream(
-            [
-                {"messageStart": {"role": "assistant"}},
-                {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Done"}}},
-                {"contentBlockStop": {"contentBlockIndex": 0}},
-                {"messageStop": {"stopReason": "end_turn"}},
-            ]
+    encoded = b64encode(b"opaque reasoning").decode("ascii")
+    state = {"content": [{"reasoningContent": {"redactedContent": encoded}}, {"text": "Checking."}]}
+    async with _endpoint([_final() for _ in range(3)]) as (bedrock, server):
+        provider = _provider(server, replay_scope="fixture")
+        history = (
+            AgentMessage(role="user", content="Check A"),
+            AgentMessage(
+                role="assistant",
+                content="Checking.",
+                provider_replay=ProviderReplay(provider_key=provider.replay_key, model="test-model", state=state),
+            ),
+            AgentMessage(role="assistant", content="A is stocked."),
+            AgentMessage(role="user", content="Thanks"),
         )
-        for _ in range(4)
-    ]
-    client = BedrockClient(streams[:3])
-    provider = BedrockProvider("test-model", client=client, replay_scope="fixture")
-    decoded: list[bytes] = []
-
-    def counting_decode(value: str, *, validate: bool = False) -> bytes:
-        decoded.append(b64decode(value, validate=validate))
-        return decoded[-1]
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("vertebra.agent.providers.bedrock.b64decode", counting_decode)
         for _ in range(3):
             async for _ in provider.stream_chat(history, (), ""):
                 pass
-
-    fresh = BedrockClient(streams[3:])
-    async for _ in BedrockProvider("test-model", client=fresh, replay_scope="fixture").stream_chat(history, (), ""):
-        pass
-    merged = [
-        {"reasoningContent": {"redactedContent": opaque}},
-        {"text": "Checking."},
-        {"text": "A is stocked."},
-    ]
-    assert decoded == [opaque]
-    for request in client.requests:
-        assert request["messages"] == fresh.requests[0]["messages"]
+    merged = [{"reasoningContent": {"redactedContent": encoded}}, {"text": "Checking."}, {"text": "A is stocked."}]
+    for request in bedrock.requests:
         assert request["messages"][1] == {"role": "assistant", "content": merged}
+
+
+@pytest.mark.anyio
+async def test_bedrock_signs_requests_with_sigv4() -> None:
+    """Constructor keys sign each request with SigV4 for the bedrock service."""
+    async with _endpoint([_final()]) as (bedrock, server):
+        provider = _provider(
+            server,
+            credentials={"access_key_id": "AKIDEXAMPLE", "secret_access_key": "secret", "session_token": "token"},
+        )
+        async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):
+            pass
+    request = bedrock.wire[0]
+    authorization = request.header("authorization") or ""
+    assert authorization.startswith("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/")
+    assert "/us-east-1/bedrock/aws4_request" in authorization
+    assert request.header("x-amz-date") is not None
+    assert request.header("x-amz-security-token") == "token"
+    assert request.target == "/model/test-model/converse-stream"
+
+
+@pytest.mark.anyio
+async def test_bedrock_bearer_api_key_skips_signature() -> None:
+    """A Bedrock API key is sent as a bearer token without a signature."""
+    async with _endpoint([_final()]) as (bedrock, server):
+        provider = _provider(server, credentials={"api_key": "bedrock-key"})
+        async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):
+            pass
+    assert bedrock.wire[0].header("authorization") == "Bearer bedrock-key"
+    assert bedrock.wire[0].header("x-amz-date") is None
+
+
+@pytest.mark.anyio
+async def test_bedrock_credentials_provider_is_awaited_per_request() -> None:
+    """An async credentials provider runs before each request."""
+    calls: list[int] = []
+
+    async def credentials() -> AwsCredentials:
+        calls.append(len(calls))
+        return AwsCredentials(access_key_id=f"AKID{len(calls)}", secret_access_key="secret")
+
+    async with _endpoint([_final(), _final()]) as (bedrock, server):
+        provider = _provider(server, credentials={"credentials_provider": credentials})
+        for _ in range(2):
+            async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):
+                pass
+    assert calls == [0, 1]
+    assert [request.header("authorization") or "" for request in bedrock.wire][1].startswith(
+        "AWS4-HMAC-SHA256 Credential=AKID2/"
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"api_key": "key", "access_key_id": "AKID", "secret_access_key": "secret"},
+        {"api_key": "key", "credentials_provider": lambda: AwsCredentials(access_key_id="a", secret_access_key="b")},
+    ],
+)
+def test_bedrock_requires_one_credential_source(options: dict[str, Any]) -> None:
+    """Explicit credential sources are mutually exclusive."""
+    with pytest.raises(ValueError, match="Use one Bedrock credential source"):
+        BedrockProvider("test-model", region="us-east-1", **options)
+
+
+@pytest.mark.anyio
+async def test_bedrock_without_credentials_raises_before_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No credential source fails before any request is sent."""
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_BEARER_TOKEN_BEDROCK"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("vertebra.agent.providers.bedrock.import_optional", lambda name: None)
+    async with _endpoint([_final()]) as (bedrock, server):
+        provider = _provider(server, credentials={})
+        with pytest.raises(ValueError, match="requires AWS credentials"):
+            async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):
+                pass
+    assert bedrock.requests == []

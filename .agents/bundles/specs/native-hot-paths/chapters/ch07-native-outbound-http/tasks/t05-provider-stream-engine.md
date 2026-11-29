@@ -124,6 +124,9 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --features outboun
 
 ## Notes & Discoveries
 
-None yet.
+- Implemented the driver and `ollama_ndjson`. `DialectState` gains two default methods, `reads_error_body` and `error_status`, so the Bedrock dialect reads a non-2xx body without special cases in the driver.
+- `try_take` delivers queued deltas before a terminal error (the error stays queued for the next take) so Python never loses visible text that preceded a stream error.
+- `Summary` gains `continuation_token: Option<String>` (used by the Gemini dialects, t11).
+- All seven dialect state machines were written in this pass; their files are owned by t07-t11.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2, 2.6, 2.7, and 2.8.

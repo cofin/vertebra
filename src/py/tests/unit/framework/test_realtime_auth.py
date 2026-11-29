@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import anyio
-import httpx
+import httpx2
 import pytest
 
 from vertebra.framework import realtime_auth
@@ -109,8 +109,8 @@ async def _open(
 @pytest.mark.anyio
 async def test_native_origin_preflight_and_protected_ticket_exchange(mount: LiveStateTicketMount) -> None:
     """The ticket route authenticates bearer use and emits a non-cacheable response."""
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=mount, root_path="/live"), base_url="https://api.test"
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=mount, root_path="/live"), base_url="https://api.test"
     ) as http:
         preflight = {
             "Origin": ORIGIN,
@@ -170,8 +170,8 @@ async def test_denied_session_cannot_redeem_and_room_rechecks_authority() -> Non
         resolve_room=resolve,
         clock=lambda: now,
     )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=mount, root_path="/live"), base_url="https://api.test"
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=mount, root_path="/live"), base_url="https://api.test"
     ) as http:
         headers = {"Origin": ORIGIN, "Authorization": "Bearer verified"}
         first = await http.post("/ticket", headers=headers, json={"topic": "document"})
@@ -457,9 +457,9 @@ class _GrantRecorder:
         raise self.outcome("refused")
 
 
-async def _post_ticket(mount: LiveStateTicketMount) -> httpx.Response:
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=mount, root_path="/live"), base_url="https://api.test"
+async def _post_ticket(mount: LiveStateTicketMount) -> httpx2.Response:
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=mount, root_path="/live"), base_url="https://api.test"
     ) as http:
         return await http.post(
             "/ticket", headers={"Origin": ORIGIN, "Authorization": "Bearer verified"}, json={"topic": "document"}

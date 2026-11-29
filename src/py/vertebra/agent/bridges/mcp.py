@@ -1,6 +1,5 @@
 """Expose local and remote A2A skills as callable MCP tools."""
 
-import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, Self, cast
@@ -20,9 +19,9 @@ from vertebra.agent.a2a.models import (
 from vertebra.agent.a2a.service import A2AService, _serialize_struct
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
-from vertebra.agent.mcp.client import _close_owned_clients, _owned_client
 from vertebra.telemetry.genai import inject_w3c_trace_context
 from vertebra.telemetry.otel import TraceContext
+from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -64,16 +63,17 @@ def _select_interface(
     )
 
 
-def _http_transport(url: str | None, get_client: Callable[[], Any]) -> _Transport:
+def _http_transport(url: str | None, get_client: Callable[[], AsyncHttpRequester]) -> _Transport:
     target = urlsplit(url or "")
     if target.scheme not in ("http", "https") or target.hostname is None or url is None:
         raise ValueError("An absolute HTTP JSON-RPC endpoint is required for the A2A bridge")
 
     async def request(payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
-        response = await get_client().post(
+        response = await get_client().request(
+            "POST",
             url,
-            content=encode_json_bytes(payload),
             headers={"Content-Type": "application/json", "Accept": "application/json", **headers},
+            body=encode_json_bytes(payload),
         )
         response.raise_for_status()
         envelope = decode_json(response.content)
@@ -146,7 +146,7 @@ def _tool_for_skill(skill: AgentSkill, send: _SendSkill, prefix: str | None) -> 
 def _remote_tools(
     card: AgentCard,
     transport: _Transport | None,
-    get_client: Callable[[], Any],
+    get_client: Callable[[], AsyncHttpRequester],
     prefix: str | None,
     endpoint: str | None,
     dialect: _Dialect,
@@ -197,7 +197,8 @@ class MCPToolBridge:
     """Translate local or remote A2A skills into callable MCP tools.
 
     An instance exposes the remote skills of ``card`` as ``tools``. Without ``transport`` or
-    ``client`` it owns one pooled HTTP client per event loop, created on the first tool call.
+    ``client`` it owns one native pooled HTTP client, created on the first tool call and shared by
+    every event loop.
     Call ``aclose`` or use the instance as an asynchronous context manager to release it.
     """
 
@@ -208,28 +209,31 @@ class MCPToolBridge:
         transport: _Transport | None = None,
         prefix: str | None = None,
         endpoint: str | None = None,
-        client: Any | None = None,
+        client: AsyncHttpRequester | None = None,
         dialect: _Dialect = "1.0",
         tenant: str = "",
     ) -> None:
         self._client = client
-        self._owned_clients: dict[asyncio.AbstractEventLoop, Any] = {}
+        self._owned_client: AsyncHttpClient | None = None
         self.tools: list[Tool] = _remote_tools(card, transport, self._http_client, prefix, endpoint, dialect, tenant)
 
-    def _http_client(self) -> Any:
-        """Return the injected client or the pooled client of the running event loop."""
+    def _http_client(self) -> AsyncHttpRequester:
+        """Return the injected client or the one native client this bridge owns."""
         if self._client is not None:
             return self._client
-        httpx2 = ensure_module("httpx2", package="httpx2", extra="httpx2")
-        return _owned_client(self._owned_clients, httpx2.AsyncClient)
+        if self._owned_client is None:
+            self._owned_client = AsyncHttpClient(follow_redirects=False)
+        return self._owned_client
 
     async def aclose(self) -> None:
-        """Close the pooled clients this bridge created.
+        """Close the native client this bridge created.
 
-        An injected client is never closed. A later tool call creates a new pooled client, and a
+        An injected client is never closed. A later tool call creates a new owned client, and a
         second ``aclose`` does nothing.
         """
-        await _close_owned_clients(self._owned_clients)
+        owned, self._owned_client = self._owned_client, None
+        if owned is not None:
+            owned.close()
 
     async def __aenter__(self) -> Self:
         return self
@@ -259,7 +263,7 @@ class MCPToolBridge:
         *,
         prefix: str | None = None,
         endpoint: str | None = None,
-        client: Any | None = None,
+        client: AsyncHttpRequester | None = None,
         dialect: _Dialect = "1.0",
         tenant: str = "",
     ) -> list[Tool]:
@@ -271,7 +275,9 @@ class MCPToolBridge:
         """
         if transport is None and client is None:
             raise ValueError("Pass transport= or client=, or use MCPToolBridge(card) to own a pooled client")
-        return _remote_tools(card, transport, lambda: client, prefix, endpoint, dialect, tenant)
+        return _remote_tools(
+            card, transport, lambda: cast("AsyncHttpRequester", client), prefix, endpoint, dialect, tenant
+        )
 
 
 def a2a_card_to_mcp_tools(
@@ -280,7 +286,7 @@ def a2a_card_to_mcp_tools(
     *,
     prefix: str | None = None,
     endpoint: str | None = None,
-    client: Any | None = None,
+    client: AsyncHttpRequester | None = None,
     dialect: _Dialect = "1.0",
     tenant: str = "",
 ) -> list[Tool]:

@@ -82,7 +82,7 @@ def __init__(
 - `vertexai` resolution from arguments and `GOOGLE_GENAI_USE_ENTERPRISE` / `GOOGLE_GENAI_USE_VERTEXAI`, the location rule for `interactions` and default models, and the key-with-project error are unchanged.
 - Developer API key: argument, else the environment variables the SDK reads, in the SDK's order; sent as `x-goog-api-key`.
 - Vertex auth: `token_cache or AsyncGcpTokenCache()` created on first use; `snapshot = await cache.get_token()`; headers `Authorization: Bearer <token>` and `x-goog-user-project` when a quota project exists. A 401 calls `cache.invalidate(snapshot.generation)` before the error propagates.
-- URLs. Developer: `{base}/v1beta/models/{model}:streamGenerateContent?alt=sse` and `{base}/v1beta/interactions`, base `https://generativelanguage.googleapis.com`. Vertex: host `https://aiplatform.googleapis.com` for `global`, else `https://{location}-aiplatform.googleapis.com`; paths `/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse` and `/v1beta1/projects/{project}/locations/{location}/interactions`. `base_url` replaces the scheme and host.
+- URLs follow the installed SDK. Developer: `{base}/v1beta/models/{model}:streamGenerateContent?alt=sse` and `{base}/v1beta/interactions`, base `https://generativelanguage.googleapis.com`. Vertex: host `https://aiplatform.googleapis.com` for `global`, `https://aiplatform.{location}.rep.googleapis.com` for `us` and `eu`, else `https://{location}-aiplatform.googleapis.com`; paths `/v1beta1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse` and `/v1beta1/projects/{project}/locations/{location}/interactions`. Interactions requests send `Accept: text/event-stream`. `base_url` replaces the scheme and host. A summary `continuation_token` opens the next request with `continuationToken` (GenerateContent) or `continuation_token` (Interactions); usage is summed across hops.
 - GenerateContent body in wire camelCase: `contents`, `systemInstruction: {"parts": [{"text": ...}]}`, `tools: [{"functionDeclarations": [{"name", "description", "parametersJsonSchema"}]}]`, `generationConfig: {"thinkingConfig": {"thinkingLevel": ...}}`. History parts use `functionCall` and `functionResponse`; replayed parts are sent unchanged.
 - Interactions body: `model`, `input`, `tools`, `system_instruction`, `store: false`, `stream: true`, and `generation_config.thinking_level` as today.
 - `replay_key` becomes `f"{self.provider_name}:{api_mode}:rest:{project or ''}:{location or ''}:{scope}"`.
@@ -139,6 +139,10 @@ Run `make dev` after the Rust edit and before the Python tests.
 
 ## Notes & Discoveries
 
-None yet.
+- REST paths follow the installed google-genai SDK, which differs from the worksheet list: Vertex uses API version `v1beta1` for both modes; `us`/`eu` use `https://aiplatform.{location}.rep.googleapis.com`; Interactions requests send `Accept: text/event-stream`. Developer API keys come from `api_key`, then `GOOGLE_API_KEY`, then `GEMINI_API_KEY`.
+- The SDK followed continuation tokens automatically; the dialects now report `continuation_token` (GenerateContent `CONTINUATION` finish with `continuationToken`; Interactions `requires_continuation` with `continuation_token`) and `stream_batches` opens the next hop with the token in the body, sums usage, and merges replay. `test_google_continuation_joins_output_and_counts_each_hop_once` passes for both modes.
+- `system_instruction` is omitted from Interactions bodies when empty.
+- 21 Google tests pass (renamed merge test to `..._coalesces_unsigned_text_parts`, added `test_google_ignores_sdk_era_replay_state` and `test_google_unauthorized_invalidates_token_generation`).
+- Measurement (debug): `gemini_generate_content` blast 1.03 µs/chunk loop CPU (before ~17 µs SDK validation, target ≤ 2). Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.6, 2.7, 2.9, 2.11, and 2.12.

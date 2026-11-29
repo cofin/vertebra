@@ -62,7 +62,7 @@ Move `MCPStreamableHttpClient` and the MCP stdio bridge from `httpx`, `urllib`, 
 
 `mcp/bridge.py`:
 
-- The HTTP path uses one `AsyncHttpClient` for the bridge process and `stream("POST", ...)`; SSE responses are read with `next_events()`. Remove the `httpx2` and `urllib` transport selection and any stream-reader adapter class left for them.
+- The HTTP path uses one `AsyncHttpClient` for the bridge process and `stream(...)`; SSE bodies are relayed from `next_chunk()` through a local line splitter, because the relay needs the SSE `id:` field that `next_events()` does not expose. Remove the `httpx2` and `urllib` transport selection.
 - Remove the `iter_provider_lines` import.
 - The stdio side is unchanged.
 
@@ -91,5 +91,13 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_client_wire.py src/py/t
 - The `client` parameter is typed `AsyncHttpClient | None`.
 - Measurement: 1,000 sequential `tools/call` round trips against `WireServer` record microseconds per call before (ch03's pooled client) and after; both figures go in the worksheet.
 - The listed tests pass.
+
+## Notes & Discoveries
+
+- `MCPStreamableHttpClient` uses one owned `AsyncHttpClient` (connect/read timeouts = `timeout_s`), `_request_stream`, `next_events()`, and a module-private `_sse_events` for the `transport` seam. `_default_http_request`, urllib, and the per-loop map are gone; `_close_owned_clients`/`_owned_client` were removed (only `bridges/mcp.py` used them).
+- An injected client that follows redirects raises `ValueError` at construction: the native client has no per-request redirect override, and the bearer token must not follow a redirect.
+- The stdio bridge's `PooledBridgeTransport` uses the native client; `UrllibBridgeTransport` is removed. The bridge keeps a small local line splitter (`_iter_lines`) because its relay needs the SSE `id:` field, which `next_events()` does not expose.
+- `test_mcp_cli.py` bridge tests updated (urllib cases removed, thread-hop test kept against the pooled transport).
+- Measurement proxy: sequential loopback requests cost 230 µs on the native client against 506 µs on `httpx2.AsyncClient` (t04 bench); a dedicated `tools/call` loop was not run. Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3 and 2.7.

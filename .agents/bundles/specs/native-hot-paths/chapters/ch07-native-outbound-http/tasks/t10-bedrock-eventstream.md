@@ -95,7 +95,7 @@ class BedrockProvider:
 - Region: argument, else `AWS_REGION`, else `AWS_DEFAULT_REGION`, else `ValueError("Bedrock requires a region")` unless `endpoint_url` is set with an explicit region.
 - URL: `{endpoint_url or f"https://bedrock-runtime.{region}.amazonaws.com"}/model/{quote(model, safe="")}/converse-stream`.
 - Body: the Converse payload without `modelId`. Replayed `redactedContent` stays a base64 string; the `b64decode` step is removed.
-- Auth per request, first match: `api_key` or `AWS_BEARER_TOKEN_BEDROCK` → `Authorization: Bearer`; `credentials_provider` → awaited when awaitable; constructor keys; environment keys. No source → `ValueError("Bedrock requires AWS credentials")`.
+- Auth per request, first match: `api_key`, or `AWS_BEARER_TOKEN_BEDROCK` when no other explicit source is configured → `Authorization: Bearer`; `credentials_provider` → awaited when awaitable; constructor keys; environment keys; the botocore credential chain off-loop when `botocore` is installed (`vertebra-core[aws]`). No source → `ValueError("Bedrock requires AWS credentials")`.
 - More than one explicit source in the constructor raises `ValueError("Use one Bedrock credential source")`.
 - `stream_chat_batches` with `dialect="bedrock_eventstream"` and `aws_sigv4=AwsSigV4("bedrock", region, ...)`. When `summary.complete` is false, yield the usage delta and raise `ValueError("Bedrock did not complete generation successfully")`.
 - Delete `_sdk_call`, `_next_event`, `_Block`, `_open_stream`, `_request`, `_close_client`, the `threading` and `anyio.to_thread` use, and the `boto3` import. `aclose` awaits `ProviderTransport.aclose`.
@@ -155,6 +155,10 @@ Run `make dev` after the Rust edits and before the Python tests.
 
 ## Notes & Discoveries
 
-None yet.
+- `AwsSigV4`, the `aws_sigv4` keyword, `bedrock_eventstream`, and the REST adapter landed; 16 Bedrock tests pass on `WireServer` with a Python event-stream encoder.
+- Credential order: `api_key` (or `AWS_BEARER_TOKEN_BEDROCK` when no other explicit source is set), `credentials_provider`, constructor keys, `AWS_*` env vars, then the botocore chain via `import_optional("botocore.session")` resolved off-loop with `asyncio.to_thread` (coordinator default). `check_extras` requires an extra for that optional import, so a new `aws = ["botocore>=1.35"]` extra exists.
+- Region is resolved at construction and enforced at the first request (`ValueError("Bedrock requires a region")`) so construction without AWS env still works.
+- `test_bedrock_replayed_reasoning_is_decoded_once…` became `test_bedrock_replay_sends_redacted_content_unchanged` because the decode step is gone.
+- Measurement (debug): blast 1.07 µs/event loop CPU (before 72 µs, target ≤ 2). Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.6, 2.7, 2.9, 2.10, and 2.12.

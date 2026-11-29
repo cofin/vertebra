@@ -7,17 +7,18 @@ import base64
 import hashlib
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import anyio
-import httpx2
 import jwt
 import msgspec
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from vertebra._vertebra import HttpResponse
 from vertebra.framework.auth import oauth
 from vertebra.framework.auth.oauth import (
     MemoryOAuthTransactionStore,
@@ -33,7 +34,7 @@ from vertebra.framework.auth.oauth import (
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Buffer, Iterator, Sequence
 
     from vertebra.framework.auth.oauth import OAuthIdentity
 
@@ -94,13 +95,28 @@ def _signed_token(*, issuer: str = _ISSUER, key: rsa.RSAPrivateKey = _KEY, **ove
     return jwt.encode(claims, key, algorithm="RS256", headers={"kid": "trusted"})
 
 
-class _LoopRecordingTransport(httpx2.MockTransport):
-    def __init__(self, handler: Any) -> None:
-        super().__init__(handler)
-        self.closed_on: list[asyncio.AbstractEventLoop] = []
+def _json_response(status: int, document: Any) -> HttpResponse:
+    return HttpResponse(status, [("content-type", "application/json")], encode_json_bytes(document))
 
-    async def aclose(self) -> None:
-        self.closed_on.append(asyncio.get_running_loop())
+
+class _FixtureRequester:
+    """In-process `AsyncHttpRequester` that routes requests to an issuer fixture."""
+
+    def __init__(self, fixture: _IssuerFixture) -> None:
+        self.fixture = fixture
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        body: Buffer | None = None,
+        timeout_s: float | None = None,
+    ) -> HttpResponse:
+        pairs = headers.items() if isinstance(headers, Mapping) else (headers or ())
+        lowered = {name.lower(): value for name, value in pairs}
+        return await self.fixture.request(method, url, lowered, bytes(body) if body is not None else b"")
 
 
 @contextmanager
@@ -131,36 +147,38 @@ class _IssuerFixture:
         self.discovery_status = 200
         self.discovery_gates: dict[str, anyio.Event] = {}
         self.requests: list[str] = []
-        self.transport = _LoopRecordingTransport(self.request)
+        self.token_headers: list[dict[str, str]] = []
+        self.transport = _FixtureRequester(self)
 
     def discovery_requests(self, issuer: str = _ISSUER) -> int:
         return self.requests.count(f"{issuer}{_DISCOVERY_PATH}")
 
-    async def request(self, request: httpx2.Request) -> httpx2.Response:
-        host = request.url.host
-        self.requests.append(f"https://{host}{request.url.path}")
-        if request.url.path == _DISCOVERY_PATH:
-            gate = self.discovery_gates.get(host)
+    async def request(self, method: str, url: str, headers: dict[str, str], body: bytes) -> HttpResponse:
+        location = urlsplit(url)
+        host, path = location.hostname, location.path
+        self.requests.append(f"https://{host}{path}")
+        if path == _DISCOVERY_PATH:
+            gate = self.discovery_gates.get(host or "")
             if gate is not None:
                 await gate.wait()
-            return httpx2.Response(self.discovery_status, json=self.documents.get(host, self.discovery))
-        if request.url.path.endswith("/keys") or request.url.path.endswith("/certs"):
-            return httpx2.Response(200, json={"keys": [dict(_JWK, kid="trusted")]})
-        if request.url.path.endswith("/token") or request.url.path.endswith("/access_token"):
-            assert request.method == "POST" and not request.url.query
-            form = {name: values[0] for name, values in parse_qs(request.content.decode()).items()}
+            return _json_response(self.discovery_status, self.documents.get(host or "", self.discovery))
+        if path.endswith("/keys") or path.endswith("/certs"):
+            return _json_response(200, {"keys": [dict(_JWK, kid="trusted")]})
+        if path.endswith("/token") or path.endswith("/access_token"):
+            assert method == "POST" and not location.query
+            assert headers["content-type"] == "application/x-www-form-urlencoded"
+            form = {name: values[0] for name, values in parse_qs(body.decode()).items()}
             self.exchanges.append(form)
+            self.token_headers.append(headers)
             if self.token_status != 200:
-                return httpx2.Response(self.token_status, json={"error_description": "private-provider-message"})
+                return _json_response(self.token_status, {"error_description": "private-provider-message"})
             claims = {"nonce": self.nonce, **self.token_overrides}
             token_issuer = claims.pop("iss", self.issuer)
             token = _signed_token(issuer=token_issuer, key=self.signing_key, **claims)
-            return httpx2.Response(
-                200, json={"id_token": token, "access_token": "provider-access", "token_type": "Bearer"}
-            )
-        assert request.headers["authorization"] == "Bearer provider-access"
-        assert request.url.path in {"/user", "/api/users/@me"}
-        return httpx2.Response(200, json=self.user_info)
+            return _json_response(200, {"id_token": token, "access_token": "provider-access", "token_type": "Bearer"})
+        assert headers["authorization"] == "Bearer provider-access"
+        assert path in {"/user", "/api/users/@me"}
+        return _json_response(200, self.user_info)
 
     async def issue(self, identity: OAuthIdentity, context: OAuthContext) -> str:
         assert context == _CONTEXT
@@ -172,7 +190,7 @@ class _IssuerFixture:
             {"test": provider, **settings.pop("providers", {})},
             MemoryOAuthTransactionStore(),
             self.issue,
-            transport=self.transport,
+            client=self.transport,
             **settings,
         )
 
@@ -181,6 +199,18 @@ class _IssuerFixture:
         self.nonce = query["nonce"]
         callback = _query_callback(_REDIRECT, code="code", state=query["state"], iss=_ISSUER)
         return (await client.complete("test", callback, _CONTEXT)).session
+
+
+async def test_client_secret_basic_sends_form_body_and_basic_header() -> None:
+    fixture = _IssuerFixture()
+    provider = msgspec.structs.replace(_issuer(), client_secret="s3cret", client_auth="client_secret_basic")
+    async with fixture.client(provider) as client:
+        assert await fixture.sign_in(client) == "app-session"
+    (headers,) = fixture.token_headers
+    expected = base64.b64encode(b"app:s3cret").decode("ascii")
+    assert headers["authorization"] == f"Basic {expected}"
+    assert "client_id" not in fixture.exchanges[0]
+    assert "client_secret" not in fixture.exchanges[0]
 
 
 async def test_discovered_oidc_binds_redirect_context_and_s256_to_one_exchange() -> None:
@@ -600,46 +630,19 @@ async def test_cancelled_discovery_releases_waiters_and_allows_a_new_fetch() -> 
     assert fixture.discovery_requests() == 2
 
 
-async def test_clients_are_owned_per_event_loop() -> None:
+async def test_one_client_serves_every_event_loop() -> None:
     fixture = _IssuerFixture()
     client = fixture.client(_issuer("discovery"))
-
-    async def sign_in(*, close: bool) -> str | None:
-        session = await fixture.sign_in(client)
-        if close:
-            await client.aclose()
-        return session
-
     for _ in range(2):
-        assert await asyncio.to_thread(asyncio.run, sign_in(close=True)) == "app-session"
-    assert len(set(fixture.transport.closed_on)) == 2
-    assert all(loop.is_closed() for loop in fixture.transport.closed_on)
-    assert fixture.discovery_requests() == 1
-    assert fixture.requests.count(f"{_ISSUER}/keys") == 2
-    assert await asyncio.to_thread(asyncio.run, sign_in(close=False)) == "app-session"
-    with anyio.fail_after(1):
-        await client.aclose()
-    assert len(fixture.transport.closed_on) == 2
-
-
-@pytest.mark.parametrize("local_request", [True, False])
-async def test_aclose_closes_every_loop_client(local_request: bool) -> None:
-    fixture = _IssuerFixture()
-    client = fixture.client(_issuer("discovery"))
-    expected = set()
+        assert await asyncio.to_thread(asyncio.run, fixture.sign_in(client)) == "app-session"
     with _background_loop() as other:
-        expected.add(other)
         signed_in = asyncio.run_coroutine_threadsafe(fixture.sign_in(client), other)
         assert await asyncio.wrap_future(signed_in) == "app-session"
-        if local_request:
-            assert await fixture.sign_in(client) == "app-session"
-            expected.add(asyncio.get_running_loop())
-        with anyio.fail_after(5):
-            await client.aclose()
-        assert set(fixture.transport.closed_on) == expected
-        assert len(fixture.transport.closed_on) == len(expected)
+    assert await fixture.sign_in(client) == "app-session"
+    with anyio.fail_after(1):
         await client.aclose()
-        assert len(fixture.transport.closed_on) == len(expected)
+        await client.aclose()
+    assert fixture.discovery_requests() == 1
 
 
 @pytest.mark.parametrize(
@@ -698,9 +701,7 @@ async def test_auth_store_can_serialize_state_and_metric_labels_are_bounded(
             return await super().put(key, decoded, now=now)
 
     monkeypatch.setattr(oauth, "import_optional", lambda name: _MetricsModule())
-    async with OAuthClient(
-        {"test": _issuer()}, _SerializingStore(), fixture.issue, transport=fixture.transport
-    ) as client:
+    async with OAuthClient({"test": _issuer()}, _SerializingStore(), fixture.issue, client=fixture.transport) as client:
         start = await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
         query = _params(start.authorization_url)
         fixture.nonce = query["nonce"]

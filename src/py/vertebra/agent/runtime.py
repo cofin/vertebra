@@ -22,6 +22,7 @@ from typing import Any, Literal, Protocol, cast, runtime_checkable
 import anyio
 import msgspec
 
+from vertebra._vertebra import AsyncGcpTokenCache, AsyncHttpClient, GcpTokenSnapshot, ProviderStream
 from vertebra.agent.agents import (
     DEFAULT_AGENT_MODEL,
     TRANSFER_TOOL_NAME,
@@ -34,10 +35,10 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.guards import TurnBudget
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult, execute_tool_calls
 from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.providers._http import ProviderHTTPError, ProviderTransport, stream_batches
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.typing import VertebraError
-from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 __all__ = [
@@ -116,48 +117,33 @@ class BatchedModelProvider(Protocol):
 
 
 class GoogleGenAIProvider:
-    """Stream Gemini responses through the Developer or Vertex AI API."""
+    """Stream Gemini responses from the Developer or Vertex AI REST API on the native provider stream."""
 
     def __init__(
         self,
         model: str | None = None,
         api_key: str | None = None,
-        client: Any | None = None,
+        client: AsyncHttpClient | None = None,
         *,
         vertexai: bool | None = None,
         project: str | None = None,
         location: str | None = None,
         api_mode: Literal["generate_content", "interactions"] = "generate_content",
         thinking: bool = False,
+        base_url: str | None = None,
+        token_cache: AsyncGcpTokenCache | None = None,
         replay_scope: str | None = None,
     ) -> None:
         if api_mode not in ("generate_content", "interactions"):
             raise ValueError("Unknown Gemini API mode")
         self.model = model if model is not None else ("gemini-4-neon" if thinking else DEFAULT_AGENT_MODEL)
         self._thinking_level = ("HIGH" if thinking else "LOW") if model is None else None
-        sdk_config = getattr(client, "_api_client", None)
-        sdk_vertex = getattr(client, "vertexai", getattr(sdk_config, "vertexai", None))
-        sdk_project = getattr(sdk_config, "project", None)
-        sdk_location = getattr(sdk_config, "location", None)
-        if (
-            (vertexai is not None and sdk_vertex is not None and vertexai != sdk_vertex)
-            or (project and sdk_project and project != sdk_project)
-            or (location and sdk_location and location != sdk_location)
-        ):
-            raise ValueError("Google provider configuration does not match the injected SDK client")
-        unknown_backend = (
-            client is not None and sdk_vertex is None and not (vertexai is not None or project or location)
-        )
         if vertexai is None:
             env_vertex = os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", os.getenv("GOOGLE_GENAI_USE_VERTEXAI", ""))
-            vertexai = (
-                bool(sdk_vertex)
-                if sdk_vertex is not None
-                else bool(project or location or env_vertex.lower() in ("true", "1"))
-            )
+            vertexai = bool(project or location or env_vertex.lower() in ("true", "1"))
         if vertexai:
-            project = project or sdk_project or os.getenv("GOOGLE_CLOUD_PROJECT")
-            location = location or sdk_location or os.getenv("GOOGLE_CLOUD_LOCATION")
+            project = project or os.getenv("GOOGLE_CLOUD_PROJECT")
+            location = location or os.getenv("GOOGLE_CLOUD_LOCATION")
             if (
                 api_mode == "interactions" or self.model in (DEFAULT_AGENT_MODEL, "gemini-4-neon")
             ) and location not in ("global", "us", "eu"):
@@ -171,12 +157,62 @@ class GoogleGenAIProvider:
         self.project = project
         self.location = location
         self.api_mode = api_mode
-        self.provider_name = "gcp.vertex_ai" if vertexai else "gcp.gen_ai" if unknown_backend else "gcp.gemini"
+        self.base_url = base_url.rstrip("/") if base_url else None
+        self.provider_name = "gcp.vertex_ai" if vertexai else "gcp.gemini"
         self.operation = "generate_content"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
-        self.replay_key = f"{self.provider_name}:{api_mode}:{project or ''}:{location or ''}:{scope}"
-        self._client = client
-        self._owns_client = client is None
+        self.replay_key = f"{self.provider_name}:{api_mode}:rest:{project or ''}:{location or ''}:{scope}"
+        self._token_cache = token_cache
+        self._transport = ProviderTransport(client)
+
+    async def stream_chat_batches(
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        system_instruction: str,
+        *,
+        context: AgentContext | None = None,
+    ) -> AsyncGenerator[Sequence[ModelDelta]]:
+        """Stream every ready delta per wake, complete tool calls, and measured usage with opaque replay."""
+        instruction = "\n\n".join(
+            part for part in (system_instruction, *(msg.content for msg in messages if msg.role == "system")) if part
+        )
+        interactions = self.api_mode == "interactions"
+        payload = (
+            self._interactions_payload(messages, tools, instruction)
+            if interactions
+            else self._generate_content_payload(messages, tools, instruction)
+        )
+        headers, snapshot = await self._auth_headers()
+        if interactions:
+            headers["Accept"] = "text/event-stream"
+        url = self._url()
+        dialect: Literal["gemini_interactions", "gemini_generate_content"] = (
+            "gemini_interactions" if interactions else "gemini_generate_content"
+        )
+        token_field = "continuation_token" if interactions else "continuationToken"
+
+        def next_hop(token: str) -> ProviderStream:
+            return self._transport.open(url, headers=headers, payload={**payload, token_field: token}, dialect=dialect)
+
+        stream = self._transport.open(url, headers=headers, payload=payload, dialect=dialect)
+        batches = stream_batches(
+            stream,
+            "Gemini Interactions did not complete successfully"
+            if interactions
+            else "Gemini GenerateContent did not complete successfully",
+            ModelDelta,
+            next_hop=next_hop,
+            merge_replay=self._merge_interactions_replay if interactions else self._merge_generate_content_replay,
+        )
+        try:
+            async with aclosing(batches):
+                async for batch in batches:
+                    yield batch
+        except ProviderHTTPError as error:
+            if error.status_code == 401 and snapshot is not None and self._token_cache is not None:
+                self._token_cache.invalidate(snapshot.generation)
+            raise
 
     async def stream_chat(
         self,
@@ -187,142 +223,107 @@ class GoogleGenAIProvider:
         context: AgentContext | None = None,
     ) -> AsyncIterator[ModelDelta]:
         """Stream text, complete tool calls, and measured usage with opaque replay."""
-        client = self._get_client()
-        aio = getattr(client, "aio", client)
-        instruction = "\n\n".join(
-            part for part in (system_instruction, *(msg.content for msg in messages if msg.role == "system")) if part
-        )
-        stream = (
-            self._stream_interactions(aio, messages, tools, instruction)
-            if self.api_mode == "interactions"
-            else self._stream_generate_content(aio, messages, tools, instruction)
-        )
-        async with aclosing(stream):
-            async for delta in stream:
-                yield delta
+        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
+        async with aclosing(batches):
+            async for batch in batches:
+                for delta in batch:
+                    yield delta
 
     async def aclose(self) -> None:
-        """Close an internally constructed SDK client."""
-        if self._owns_client and self._client is not None:
-            client, self._client = self._client, None
-            try:
-                await client.aio.aclose()
-            finally:
-                client.close()
+        """Release the internally owned HTTP client."""
+        await self._transport.aclose()
 
-    def _get_client(self) -> Any:
-        if self._client is not None:
-            return self._client
-        genai_module = ensure_module("google.genai", package="google-genai", extra="google-genai")
-        self._client = genai_module.Client(
-            api_key=self.api_key,
-            enterprise=self.vertexai,
-            project=self.project,
-            location=self.location,
-            http_options={"retry_options": {"attempts": 1}},
+    def _url(self) -> str:
+        if not self.vertexai:
+            base = self.base_url or "https://generativelanguage.googleapis.com"
+            if self.api_mode == "interactions":
+                return f"{base}/v1beta/interactions"
+            return f"{base}/v1beta/models/{self.model}:streamGenerateContent?alt=sse"
+        location = self.location or "global"
+        if self.base_url:
+            base = self.base_url
+        elif location == "global":
+            base = "https://aiplatform.googleapis.com"
+        elif location in ("us", "eu"):
+            base = f"https://aiplatform.{location}.rep.googleapis.com"
+        else:
+            base = f"https://{location}-aiplatform.googleapis.com"
+        scope = f"/v1beta1/projects/{self.project}/locations/{location}" if self.project else "/v1beta1"
+        if self.api_mode == "interactions":
+            return f"{base}{scope}/interactions"
+        return f"{base}{scope}/publishers/google/models/{self.model}:streamGenerateContent?alt=sse"
+
+    async def _auth_headers(self) -> tuple[dict[str, str], GcpTokenSnapshot | None]:
+        api_key = self.api_key or (
+            None if self.vertexai else os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
         )
-        return self._client
+        if api_key:
+            return {"x-goog-api-key": api_key}, None
+        if not self.vertexai:
+            raise ValueError("Gemini requires an API key")
+        if self._token_cache is None:
+            self._token_cache = AsyncGcpTokenCache()
+        snapshot = await self._token_cache.get_token()
+        headers = {"Authorization": f"Bearer {snapshot.access_token}"}
+        if snapshot.quota_project_id:
+            headers["x-goog-user-project"] = snapshot.quota_project_id
+        return headers, snapshot
 
-    async def _stream_generate_content(
-        self, aio: Any, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
-    ) -> AsyncGenerator[ModelDelta]:
-        declarations = [
-            {"name": tool.name, "description": tool.description, "parameters_json_schema": tool.input_schema}
-            for tool in tools
-        ]
-        config: dict[str, Any] = {"automatic_function_calling": {"disable": True}}
-        if self._thinking_level is not None:
-            config["thinking_config"] = {"thinking_level": self._thinking_level}
-        if declarations:
-            config["tools"] = [{"function_declarations": declarations}]
+    def _generate_content_payload(
+        self, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"contents": self._generate_content_history(messages)}
         if instruction:
-            config["system_instruction"] = instruction
-        stream = await aio.models.generate_content_stream(
-            model=self.model, contents=self._generate_content_history(messages), config=config
-        )
-        usage = None
-        finish_reason = None
-        response_model = None
-        first_chunk = True
-        parts: list[dict[str, Any]] = []
-        pending_text: list[str] = []
-        pending_thought: bool | None = None
-        calls: list[ModelDelta] = []
-        call_ids: dict[str, str | None] = {}
-        async with aclosing(stream):
-            async for chunk in stream:
-                if first_chunk:
-                    first_chunk = False
-                    yield ModelDelta(event_type="usage", raw_started=True)
-                usage = chunk.usage_metadata if chunk.usage_metadata is not None else usage
-                response_model = chunk.model_version or response_model
-                if chunk.prompt_feedback is not None and chunk.prompt_feedback.block_reason is not None:
-                    finish_reason = chunk.prompt_feedback.block_reason.value
-                for candidate in (chunk.candidates or ())[:1]:
-                    if candidate.finish_reason is not None:
-                        finish_reason = candidate.finish_reason.value
-                    for part in (candidate.content.parts or ()) if candidate.content is not None else ():
-                        dumped = part.model_dump(mode="json", exclude_none=True)
-                        thought: bool | None = (
-                            bool(dumped.get("thought"))
-                            if "text" in dumped and dumped.keys() <= {"text", "thought"}
-                            else None
-                        )
-                        if thought != pending_thought:
-                            if pending_thought is not None:
-                                parts.append(self._text_run_part(pending_text, pending_thought))
-                                pending_text = []
-                            pending_thought = thought
-                        if thought is None:
-                            parts.append(dumped)
-                        else:
-                            pending_text.append(dumped["text"])
-                        if part.text:
-                            yield ModelDelta(event_type="thought" if part.thought else "delta", text=part.text)
-                        call = part.function_call
-                        if call is not None:
-                            if not call.name or call.partial_args or call.will_continue:
-                                raise ValueError("Gemini returned an incomplete function call")
-                            call_id = call.id or f"google-{secrets.token_hex(8)}"
-                            call_ids[call_id] = call.id
-                            calls.append(
-                                ModelDelta(
-                                    event_type="tool_call",
-                                    tool_name=call.name,
-                                    call_id=call_id,
-                                    arguments=call.args or {},
-                                )
-                            )
+            payload["systemInstruction"] = {"parts": [{"text": instruction}]}
+        if tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {"name": tool.name, "description": tool.description, "parametersJsonSchema": tool.input_schema}
+                        for tool in tools
+                    ]
+                }
+            ]
+        config: dict[str, Any] = {}
+        if self._thinking_level is not None:
+            config["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
+        payload["generationConfig"] = config
+        return payload
 
-        if pending_thought is not None:
-            parts.append(self._text_run_part(pending_text, pending_thought))
-        measured = None
-        if usage is not None:
-            input_tokens = usage.prompt_token_count
-            if input_tokens is not None:
-                input_tokens += usage.tool_use_prompt_token_count or 0
-            measured = self._usage(
-                input_tokens, usage.candidates_token_count, usage.thoughts_token_count, usage.cached_content_token_count
-            )
-        yield ModelDelta(
-            event_type="usage",
-            usage=measured,
-            response_model=response_model,
-            finish_reason=finish_reason,
-            provider_metadata={"parts": parts, "call_ids": call_ids} if finish_reason == "STOP" and parts else None,
-        )
-        if finish_reason != "STOP":
-            raise ValueError("Gemini GenerateContent did not complete successfully")
-        for call in calls:
-            yield call
+    def _interactions_payload(
+        self, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "input": self._interaction_history(messages),
+            "tools": [
+                {
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                }
+                for tool in tools
+            ],
+            "store": False,
+            "stream": True,
+        }
+        if instruction:
+            payload["system_instruction"] = instruction
+        if self._thinking_level:
+            payload["generation_config"] = {"thinking_level": self._thinking_level.lower()}
+        return payload
 
     @staticmethod
-    def _text_run_part(fragments: list[str], thought: bool) -> dict[str, Any]:
-        """Build one replay part from a run of adjacent unsigned text fragments."""
-        part: dict[str, Any] = {"text": "".join(fragments)}
-        if thought:
-            part["thought"] = True
-        return part
+    def _merge_generate_content_replay(replays: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "parts": [part for replay in replays for part in replay.get("parts", ())],
+            "call_ids": {key: value for replay in replays for key, value in replay.get("call_ids", {}).items()},
+        }
+
+    @staticmethod
+    def _merge_interactions_replay(replays: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"steps": [step for replay in replays for step in replay.get("steps", ())]}
 
     def _generate_content_history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
         contents: list[dict[str, Any]] = []
@@ -341,7 +342,7 @@ class GoogleGenAIProvider:
                 native_id = call_ids.get(call_id, call_id)
                 if native_id:
                     response["id"] = native_id
-                part = {"function_response": response}
+                part = {"functionResponse": response}
                 if previous_role == "tool":
                     contents[-1]["parts"].append(part)
                 else:
@@ -349,179 +350,13 @@ class GoogleGenAIProvider:
             else:
                 parts: list[dict[str, Any]] = [{"text": message.content}] if message.content else []
                 parts.extend(
-                    {"function_call": {"id": call.id, "name": call.name, "args": call.arguments}}
+                    {"functionCall": {"id": call.id, "name": call.name, "args": call.arguments}}
                     for call in message.tool_calls
                 )
                 if parts:
                     contents.append({"role": "model" if message.role == "assistant" else "user", "parts": parts})
             previous_role = message.role
         return contents
-
-    async def _stream_interactions(
-        self, aio: Any, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
-    ) -> AsyncGenerator[ModelDelta]:
-        config = {"generation_config": {"thinking_level": self._thinking_level.lower()}} if self._thinking_level else {}
-        stream = await aio.interactions.create(
-            model=self.model,
-            input=self._interaction_history(messages),
-            tools=[
-                {
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.input_schema,
-                }
-                for tool in tools
-            ],
-            system_instruction=instruction,
-            store=False,
-            stream=True,
-            **config,
-        )
-        steps: dict[int, dict[str, Any]] = {}
-        arguments: dict[int, list[str]] = {}
-        text_fragments: dict[int, list[str]] = {}
-        open_steps: set[int] = set()
-        ordered_steps: list[dict[str, Any]] = []
-        usage_snapshots: list[GenAiUsage | None] = []
-        streamed_text: list[str] = []
-        terminal = None
-        response_model = None
-        first_chunk = True
-        async with stream:
-            async for event in stream:
-                if first_chunk:
-                    first_chunk = False
-                    yield ModelDelta(event_type="usage", raw_started=True)
-                match event.event_type:
-                    case "step.start":
-                        step = event.step.model_dump(mode="json", exclude_none=True)
-                        steps[event.index] = step
-                        text_fragments.pop(event.index, None)
-                        open_steps.add(event.index)
-                        if initial_text := self._interaction_text([step]):
-                            streamed_text.append(initial_text)
-                            yield ModelDelta(event_type="delta", text=initial_text)
-                    case "step.delta":
-                        part = event.delta
-                        step = steps[event.index]
-                        match part.type:
-                            case "text":
-                                if part.text:
-                                    fragments = text_fragments.get(event.index)
-                                    if fragments is None:
-                                        content = step.setdefault("content", [])
-                                        if content and content[-1]["type"] == "text":
-                                            fragments = [content[-1]["text"]]
-                                        else:
-                                            content.append({"type": "text", "text": ""})
-                                            fragments = []
-                                        text_fragments[event.index] = fragments
-                                    fragments.append(part.text)
-                                    streamed_text.append(part.text)
-                                    yield ModelDelta(event_type="delta", text=part.text)
-                            case "thought_signature":
-                                step["signature"] = part.signature
-                            case "thought_summary":
-                                if part.content is not None:
-                                    step.setdefault("summary", []).append(
-                                        part.content.model_dump(mode="json", exclude_none=True)
-                                    )
-                                    if part.content.type == "text" and part.content.text:
-                                        yield ModelDelta(event_type="thought", text=part.content.text)
-                            case "arguments_delta":
-                                arguments.setdefault(event.index, []).append(part.arguments or "")
-                    case "step.stop":
-                        open_steps.remove(event.index)
-                        if (fragments := text_fragments.pop(event.index, None)) is not None:
-                            steps[event.index]["content"][-1]["text"] = "".join(fragments)
-                        if event.index in arguments:
-                            decoded = decode_json("".join(arguments.pop(event.index)) or "{}")
-                            if not isinstance(decoded, dict):
-                                raise ValueError("Gemini Interactions function arguments must be a JSON object")
-                            steps[event.index]["arguments"] = decoded
-                    case "interaction.created":
-                        response_model = event.interaction.model
-                    case "interaction.completed":
-                        terminal = event.interaction
-                        if open_steps and terminal.steps is None:
-                            raise ValueError("Gemini Interactions completed with unfinished steps")
-                        hop_steps = (
-                            [
-                                item.model_dump(mode="json", exclude_none=True)
-                                for item in terminal.steps
-                                if item.type != "user_input"
-                            ]
-                            if terminal.steps is not None
-                            else [steps[index] for index in sorted(steps)]
-                        )
-                        if terminal.steps is not None:
-                            complete_text = self._interaction_text(hop_steps)
-                            published_text = "".join(streamed_text)
-                            if not complete_text.startswith(published_text):
-                                raise ValueError("Gemini Interactions terminal text differs from streamed text")
-                            if missing_text := complete_text[len(published_text) :]:
-                                yield ModelDelta(event_type="delta", text=missing_text)
-                        ordered_steps.extend(hop_steps)
-                        usage = terminal.usage
-                        usage_snapshots.append(
-                            self._usage(
-                                usage.total_input_tokens,
-                                usage.total_output_tokens,
-                                usage.total_thought_tokens,
-                                usage.total_cached_tokens,
-                            )
-                            if usage is not None
-                            else None
-                        )
-                        steps.clear()
-                        arguments.clear()
-                        text_fragments.clear()
-                        open_steps.clear()
-                        streamed_text.clear()
-                    case "error":
-                        raise ValueError("Gemini Interactions returned a stream error")
-        if terminal is None:
-            raise ValueError("Gemini Interactions stream ended before completion")
-        calls = [step for step in ordered_steps if step["type"] == "function_call"]
-        success = not open_steps and terminal.status == ("requires_action" if calls else "completed")
-        reports = [usage for usage in usage_snapshots if usage is not None]
-        measured = (
-            GenAiUsage(
-                input_tokens=sum(usage.input_tokens for usage in reports),
-                output_tokens=sum(usage.output_tokens for usage in reports),
-                thought_tokens=sum(usage.thought_tokens for usage in reports),
-                cached_input_tokens=sum(usage.cached_input_tokens for usage in reports),
-            )
-            if len(reports) == len(usage_snapshots)
-            else None
-        )
-        yield ModelDelta(
-            event_type="usage",
-            response_model=terminal.model or response_model,
-            finish_reason=terminal.status,
-            usage=measured,
-            provider_metadata={"steps": ordered_steps} if success and ordered_steps else None,
-        )
-        if not success:
-            raise ValueError("Gemini Interactions did not complete successfully")
-        for call in calls:
-            yield ModelDelta(
-                event_type="tool_call",
-                tool_name=call["name"],
-                call_id=call["id"],
-                arguments=call["arguments"],
-            )
-
-    @staticmethod
-    def _interaction_text(steps: Sequence[dict[str, Any]]) -> str:
-        return "".join(
-            part["text"]
-            for step in steps
-            if step["type"] == "model_output"
-            for part in step.get("content", ())
-            if part["type"] == "text"
-        )
 
     def _interaction_history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
         steps: list[dict[str, Any]] = []
@@ -562,19 +397,6 @@ class GoogleGenAIProvider:
         if result is not None:
             return result.name, result.call_id, result.error if result.is_error else result.output, result.is_error
         return message.name or "", message.tool_call_id or "", message.content, False
-
-    @staticmethod
-    def _usage(
-        input_tokens: int | None, output_tokens: int | None, thought_tokens: int | None, cached_tokens: int | None
-    ) -> GenAiUsage | None:
-        if input_tokens is None or output_tokens is None:
-            return None
-        return GenAiUsage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            thought_tokens=thought_tokens or 0,
-            cached_input_tokens=cached_tokens or 0,
-        )
 
 
 class AgentStreamFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):

@@ -11,8 +11,6 @@ import contextlib
 import inspect
 import os
 import sys
-import urllib.error
-import urllib.request
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import Any, Protocol, TextIO, cast, runtime_checkable
 
@@ -31,8 +29,7 @@ from vertebra.agent.mcp.protocol import (
     mcp_parameter_headers,
     stateless_request_meta,
 )
-from vertebra.agent.providers._http import iter_provider_lines
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.http_client import AsyncHttpClient, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = [
@@ -43,7 +40,6 @@ __all__ = [
     "OidcTokenSource",
     "PooledBridgeTransport",
     "StaticTokenSource",
-    "UrllibBridgeTransport",
     "run_stdio_http_bridge",
 ]
 
@@ -65,7 +61,6 @@ class IdTokenCachePort(Protocol):
 
 
 _MAX_SSE_RECONNECTS = 5
-_URLLIB_STREAM_CHUNK_BYTES = 65536
 _PRE_NEGOTIATION_HEADERLESS_METHODS = frozenset({"notifications/initialized"})
 
 
@@ -151,10 +146,10 @@ class BridgeTransport(Protocol):
 
 
 class PooledBridgeTransport:
-    """BridgeTransport that keeps one pooled ``httpx2`` connection for a bridge session."""
+    """BridgeTransport that keeps one native pooled HTTP client for a bridge session."""
 
-    def __init__(self, *, client: Any | None = None) -> None:
-        """Use an injected client, or create one ``httpx2.AsyncClient`` on first use."""
+    def __init__(self, *, client: AsyncHttpClient | None = None) -> None:
+        """Use an injected client, or create one `AsyncHttpClient` on first use."""
         self._client = client
         self._owns_client = client is None
 
@@ -167,25 +162,19 @@ class PooledBridgeTransport:
         timeout_s: float,
     ) -> BridgeResponse:
         """Execute an HTTP request on the pooled client and stream SSE responses as bytes."""
-        client = self._http_client()
+        client = self._http_client(timeout_s)
         upper_method = method.upper()
-        request = client.build_request(
-            upper_method,
-            url,
-            headers=dict(headers),
-            content=body if upper_method == "POST" else None,
-            timeout=timeout_s,
+        response = await client.stream(
+            upper_method, url, headers=dict(headers), body=body if upper_method == "POST" else None
         )
-        response = await client.send(request, stream=True, follow_redirects=False)
-        status = int(response.status_code)
+        status = response.status
         resp_headers = dict(response.headers)
         if status < 400 and _streams_sse(upper_method, headers, _header_ci(resp_headers, "content-type") or ""):
-            return BridgeResponse(status=status, headers=resp_headers, body=b"", stream=_PooledStream(response))
+            return BridgeResponse(status=status, headers=resp_headers, body=b"", stream=_NativeStream(response))
         try:
-            resp_bytes = await response.aread()
+            resp_bytes = await response.read()
         finally:
-            with anyio.CancelScope(shield=True):
-                await response.aclose()
+            response.close()
         return BridgeResponse(status=status, headers=resp_headers, body=resp_bytes)
 
     async def aclose(self) -> None:
@@ -193,51 +182,14 @@ class PooledBridgeTransport:
         if not self._owns_client or self._client is None:
             return
         client, self._client = self._client, None
-        await client.aclose()
+        client.close()
 
-    def _http_client(self) -> Any:
+    def _http_client(self, timeout_s: float) -> AsyncHttpClient:
         if self._client is None:
-            httpx2 = ensure_module("httpx2", package="httpx2", extra="httpx2")
-            self._client = httpx2.AsyncClient(follow_redirects=False)
-        return self._client
-
-
-class UrllibBridgeTransport:
-    """Dependency-free urllib-backed BridgeTransport with incremental SSE byte streaming."""
-
-    def request(
-        self,
-        method: str,
-        url: str,
-        headers: Mapping[str, str],
-        body: bytes,
-        timeout_s: float,
-    ) -> BridgeResponse:
-        """Execute an HTTP request synchronously or open an SSE byte stream."""
-        upper_method = method.upper()
-        req_data = body if upper_method == "POST" else None
-        req = urllib.request.Request(url, data=req_data, headers=dict(headers), method=upper_method)
-        try:
-            resp = urllib.request.urlopen(req, timeout=timeout_s)
-        except urllib.error.HTTPError as exc:
-            resp_headers = dict(exc.headers)
-            resp_bytes = exc.read()
-            exc.close()
-            return BridgeResponse(status=int(exc.code), headers=resp_headers, body=resp_bytes)
-
-        resp_headers = dict(resp.headers)
-        if _streams_sse(upper_method, headers, _header_ci(resp_headers, "content-type") or ""):
-            return BridgeResponse(
-                status=int(resp.status),
-                headers=resp_headers,
-                body=b"",
-                stream=_iter_urllib_stream(resp),
+            self._client = AsyncHttpClient(
+                connect_timeout_s=timeout_s, read_timeout_s=timeout_s, follow_redirects=False
             )
-        try:
-            resp_bytes = resp.read()
-        finally:
-            resp.close()
-        return BridgeResponse(status=int(resp.status), headers=resp_headers, body=resp_bytes)
+        return self._client
 
 
 def run_stdio_http_bridge(
@@ -294,33 +246,33 @@ class _CallableTokenSource:
         return None
 
 
-class _PooledStream:
-    """SSE byte stream that closes its pooled response when it ends or is closed."""
+class _NativeStream:
+    """SSE byte stream that closes its native response when it ends or is closed."""
 
-    def __init__(self, response: Any) -> None:
+    def __init__(self, response: HttpResponseStream) -> None:
         self._response = response
-        self._chunks: AsyncIterator[bytes] = response.aiter_bytes()
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         return self
 
     async def __anext__(self) -> bytes:
         try:
-            return bytes(await anext(self._chunks))
+            chunk = await self._response.next_chunk()
         except BaseException:
-            await self.aclose()
+            self._response.close()
             raise
+        if chunk is None:
+            self._response.close()
+            raise StopAsyncIteration
+        return chunk
 
     async def aclose(self) -> None:
-        with anyio.CancelScope(shield=True):
-            await self._response.aclose()
+        self._response.close()
 
 
 def _default_transport() -> BridgeTransport:
-    """Return the pooled transport when ``httpx2`` is installed and the urllib transport otherwise."""
-    if import_optional("httpx2") is not None:
-        return PooledBridgeTransport()
-    return UrllibBridgeTransport()
+    """Return the native pooled transport."""
+    return PooledBridgeTransport()
 
 
 def _streams_sse(upper_method: str, headers: Mapping[str, str], content_type: str) -> bool:
@@ -330,18 +282,6 @@ def _streams_sse(upper_method: str, headers: Mapping[str, str], content_type: st
         and "text/event-stream" in (_header_ci(headers, "accept") or "").lower()
         and "text/event-stream" in content_type
     )
-
-
-async def _iter_urllib_stream(resp: Any) -> AsyncIterator[bytes]:
-    try:
-        while True:
-            chunk = await anyio.to_thread.run_sync(resp.read1, _URLLIB_STREAM_CHUNK_BYTES)
-            if not chunk:
-                break
-            yield bytes(chunk)
-    finally:
-        with contextlib.suppress(Exception):
-            resp.close()
 
 
 def _header_ci(headers: Mapping[str, str], target: str) -> str | None:
@@ -451,7 +391,7 @@ async def _consume_sse_stream(
                 await emit_payload(payload)
 
     try:
-        async for line in iter_provider_lines(_BridgeStreamReader(resp)):
+        async for line in _iter_lines(_BridgeStreamReader(resp).aiter_bytes(), limit):
             if not line:
                 await _flush_event()
             elif line.startswith("id:"):
@@ -469,6 +409,37 @@ async def _consume_sse_stream(
                 await closer()
 
     return current_id, received_any
+
+
+async def _iter_lines(chunks: AsyncIterator[bytes], limit: int) -> AsyncIterator[str]:
+    """Decode UTF-8 lines split on CR, LF, or CRLF, rejecting a line longer than `limit` while it arrives."""
+    pending = bytearray()
+    skip_lf = False
+    first = True
+    async for chunk in chunks:
+        start = 1 if skip_lf and chunk[:1] == b"\n" else 0
+        skip_lf = False
+        index = start
+        while index < len(chunk):
+            byte = chunk[index]
+            if byte in (10, 13):
+                pending.extend(chunk[start:index])
+                line = pending.decode("utf-8-sig" if first else "utf-8", errors="replace")
+                first = False
+                pending.clear()
+                yield line
+                if byte == 13:
+                    if index + 1 == len(chunk):
+                        skip_lf = True
+                    elif chunk[index + 1] == 10:
+                        index += 1
+                start = index + 1
+            index += 1
+        pending.extend(chunk[start:])
+        if len(pending) > limit:
+            raise ValueError("MCP SSE event exceeds the bridge size limit")
+    if pending:
+        yield pending.decode("utf-8-sig" if first else "utf-8", errors="replace")
 
 
 class _BridgeStreamReader:
@@ -555,8 +526,6 @@ async def _relay_stdio_session(
                 out_target.flush()
 
     async def _send_http(method: str, headers: Mapping[str, str], body: bytes) -> BridgeResponse:
-        if isinstance(resolved_transport, UrllibBridgeTransport):
-            return await anyio.to_thread.run_sync(resolved_transport.request, method, url, headers, body, timeout_s)
         if isinstance(resolved_transport, BridgeTransport):
             return cast(
                 BridgeResponse,

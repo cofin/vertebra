@@ -99,4 +99,9 @@ uv run --no-sync python -m tools.benchmarks.provider_stream --tokens 20000 --mod
 - `chat.py` contains no per-frame JSON decode.
 - Measurement: both benchmark modes are recorded next to the t06 before figures. `blast` meets the provider-seam target in spec section 2.12 on a release build (`make build`) and `paced` does not exceed its before figure.
 
+## Notes & Discoveries
+
+- `openai_chat` dialect and both chat adapters migrated; all 21 `test_provider_chat.py` tests run on `WireServer`. Default-endpoint assertions now check `provider.url` and send traffic to `base_url=server.url + path`; `_fresh_wire` reuses the same server so replay keys match.
+- Measurement (debug): blast 1.11 µs/token loop CPU (before 11.7); paced 7.65 µs/token (before 11.7, target ≤ 12). Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.6, 2.7, 2.9, and 2.12.

@@ -96,4 +96,10 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_core_and_observability.py -
 - Public signatures name `AsyncHttpRequester` and `SyncHttpRequester`.
 - The listed tests pass with no `httpx` import in the edited test functions.
 
+## Notes & Discoveries
+
+- `JWKSVerifier` (also the coordinator's named item) and `OAuthClient` use the native client. ch09's per-loop `_LoopState` keeps its discovery flights and verifiers; the HTTP client is one shared requester. `OAuthClient.aclose` drains loop state and closes only an owned client.
+- `test_oauth_pkce.py` uses an in-process `_FixtureRequester`; the two per-loop pool tests became `test_one_client_serves_every_event_loop`; added `test_client_secret_basic_sends_form_body_and_basic_header`. `test_oauth_client_owned_client_ignores_proxy_env` is not added: `OAuthProvider` URLs must be HTTPS, which a loopback `WireServer` cannot serve.
+- JWKS doubles in `test_app.py`, `test_grpc_service.py`, `test_core_and_observability.py`, and `test_mcp_auth_extensions.py` are `StubRequester`/`SyncStubRequester`; added `test_jwks_verifier_fetches_over_native_client`.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3 and 2.7.

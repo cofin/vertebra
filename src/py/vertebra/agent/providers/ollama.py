@@ -1,19 +1,19 @@
 """Streaming Ollama adapter using the native NDJSON chat API."""
 
 import secrets
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import aclosing
 from functools import partial
 from typing import Any, Literal
 
+from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
-from vertebra.agent.providers._http import HttpProviderTransport, iter_provider_lines
-from vertebra.agent.providers.chat import _scoped_replay, _token_count, _tool_result_content, _tool_schema
+from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers.chat import _scoped_replay, _tool_result_content, _tool_schema
 from vertebra.agent.runtime import ModelDelta
-from vertebra.telemetry.genai import GenAiUsage
-from vertebra.utils.serializers import decode_json
 
 __all__ = ("OllamaProvider",)
 
@@ -30,7 +30,7 @@ class OllamaProvider:
         *,
         base_url: str = "http://localhost:11434",
         api_key: str | None = None,
-        client: Any | None = None,
+        client: AsyncHttpClient | None = None,
         think: bool | Literal["low", "medium", "high"] | None = None,
         replay_scope: str | None = None,
     ) -> None:
@@ -41,18 +41,18 @@ class OllamaProvider:
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"ollama:chat:{self.url}:{scope}"
         self._think = think
-        self._transport = HttpProviderTransport(client)
+        self._transport = ProviderTransport(client)
         self._history_memo = WireHistoryMemo()
 
-    async def stream_chat(
+    async def stream_chat_batches(
         self,
         messages: Sequence[AgentMessage],
         tools: Sequence[Tool],
         system_instruction: str,
         *,
         context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream text and hold tool calls until the native done frame arrives."""
+    ) -> AsyncGenerator[Sequence[ModelDelta]]:
+        """Stream every ready delta per wake and release tool calls after the done frame."""
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": self._history(messages, system_instruction),
@@ -63,68 +63,25 @@ class OllamaProvider:
         if tools:
             payload["tools"] = [_tool_schema(tool) for tool in tools]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        first_chunk = True
-        thinking: list[str] = []
-        native_calls: list[dict[str, Any]] = []
-        response_model: str | None = None
-        terminal: dict[str, Any] | None = None
-        async with self._transport.post(self.url, headers=headers, payload=payload) as response:
-            async for line in iter_provider_lines(response):
-                if not line.strip():
-                    continue
-                if first_chunk:
-                    first_chunk = False
-                    yield ModelDelta(event_type="usage", raw_started=True)
-                event = decode_json(line)
-                if not isinstance(event, dict) or event.get("error") is not None:
-                    raise ValueError("Ollama returned a stream error")
-                if isinstance(model := event.get("model"), str) and model:
-                    response_model = model
-                message = event.get("message") or {}
-                if isinstance(reasoning := message.get("thinking"), str) and reasoning:
-                    thinking.append(reasoning)
-                native_calls.extend(message.get("tool_calls") or ())
-                if isinstance(text := message.get("content"), str) and text:
-                    yield ModelDelta(event_type="delta", text=text)
-                if event.get("done") is True:
-                    terminal = event
-                    break
+        stream = self._transport.open(self.url, headers=headers, payload=payload, dialect="ollama_ndjson")
+        async with aclosing(stream_batches(stream, "Ollama did not complete successfully", ModelDelta)) as batches:
+            async for batch in batches:
+                yield batch
 
-        if terminal is None:
-            raise ValueError("Ollama stream ended without a done frame")
-        finish_reason = terminal.get("done_reason")
-        success = finish_reason in (None, "stop", "tool_calls")
-        calls = [self._tool_call(call) for call in native_calls] if success else []
-        if len({call.call_id for call in calls}) != len(calls):
-            raise ValueError("Ollama returned duplicate tool call IDs")
-        metadata: dict[str, Any] = {}
-        if success and thinking:
-            metadata["thinking"] = "".join(thinking)
-        if success and native_calls:
-            metadata["tool_calls"] = native_calls
-        input_tokens = _token_count(terminal.get("prompt_eval_count"))
-        output_tokens = _token_count(terminal.get("eval_count"))
-        cached_tokens = _token_count(terminal.get("prompt_eval_cached_count")) or 0
-        usage = (
-            GenAiUsage(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cached_input_tokens=cached_tokens if cached_tokens <= input_tokens else 0,
-            )
-            if input_tokens is not None and output_tokens is not None
-            else None
-        )
-        yield ModelDelta(
-            event_type="usage",
-            usage=usage,
-            response_model=response_model,
-            finish_reason=finish_reason if isinstance(finish_reason, str) else None,
-            provider_metadata=metadata or None,
-        )
-        if not success:
-            raise ValueError("Ollama did not complete successfully")
-        for call in calls:
-            yield call
+    async def stream_chat(
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        system_instruction: str,
+        *,
+        context: AgentContext | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        """Stream text and hold tool calls until the native done frame arrives."""
+        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
+        async with aclosing(batches):
+            async for batch in batches:
+                for delta in batch:
+                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
@@ -168,13 +125,3 @@ class OllamaProvider:
             wire["tool_name"] = tool_name
             wire["content"] = _tool_result_content(message)
         return wire
-
-    @staticmethod
-    def _tool_call(call: dict[str, Any]) -> ModelDelta:
-        function = call.get("function") or {}
-        name = function.get("name")
-        arguments = function.get("arguments")
-        call_id = call.get("id") or f"ollama-{secrets.token_hex(8)}"
-        if not isinstance(name, str) or not name or not isinstance(arguments, dict) or not isinstance(call_id, str):
-            raise ValueError("Ollama returned an invalid tool call")
-        return ModelDelta(event_type="tool_call", call_id=call_id, tool_name=name, arguments=arguments)

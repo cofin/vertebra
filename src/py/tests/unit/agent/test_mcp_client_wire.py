@@ -1,147 +1,165 @@
 """Exercise the public MCP client against dated Streamable HTTP wire fixtures."""
 
 import asyncio
+import sys
 import threading
-from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import anyio
-import httpx2
 import pytest
 
+from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra.agent.mcp.client import MCPClientError, MCPStreamableHttpClient
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.http_client import AsyncHttpClient
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 VERSION = "io.modelcontextprotocol/protocolVersion"
 CAPS = "io.modelcontextprotocol/clientCapabilities"
 
 
-def _pool_recorder(
-    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx2.Request], httpx2.Response]
-) -> list[httpx2.AsyncClient]:
-    """Route every client the code under test constructs to ``handler`` and record each one."""
-    created: list[httpx2.AsyncClient] = []
-    construct = httpx2.AsyncClient
-
-    def build(**options: Any) -> httpx2.AsyncClient:
-        client = construct(transport=httpx2.MockTransport(handler), **options)
-        created.append(client)
-        return client
-
-    monkeypatch.setattr(httpx2, "AsyncClient", build)
-    return created
+def _json(status: int, body: Any = None, headers: dict[str, str] | None = None) -> WireResponse:
+    pairs = (
+        (("Content-Type", "application/json"), *(headers or {}).items())
+        if body is not None
+        else tuple((headers or {}).items())
+    )
+    return WireResponse(status=status, headers=pairs, chunks=(encode_json_bytes(body),) if body is not None else ())
 
 
-def _complete(req: httpx2.Request) -> httpx2.Response:
-    frame = decode_json(req.content)
-    return httpx2.Response(200, json={"jsonrpc": "2.0", "id": frame["id"], "result": {"content": []}})
+def _text(status: int, text: str, headers: dict[str, str] | None = None) -> WireResponse:
+    return WireResponse(status=status, headers=tuple((headers or {}).items()), chunks=(text.encode(),))
+
+
+def _complete(req: WireRequest) -> WireResponse:
+    frame = decode_json(req.body)
+    return _json(200, {"jsonrpc": "2.0", "id": frame["id"], "result": {"content": []}})
 
 
 @pytest.mark.anyio
-async def test_mcp_client_pools_one_owned_client_until_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sequential calls share one pooled client, and a call after ``aclose`` opens a new one."""
-    created = _pool_recorder(monkeypatch, _complete)
-    client = MCPStreamableHttpClient("https://mcp.example/rpc", timeout_s=7.0)
-    assert created == []
-    for _ in range(10):
-        assert await client.call_tool("lookup") == {"content": []}
-    (pooled,) = created
-    assert pooled.follow_redirects is False
-    assert pooled.timeout == httpx2.Timeout(7.0)
-    assert not pooled.is_closed
-
-    await client.aclose()
-    assert pooled.is_closed
-    await client.aclose()
-    assert len(created) == 1
-
-    await client.call_tool("lookup")
-    assert len(created) == 2 and not created[1].is_closed
-    await client.aclose()
-    assert created[1].is_closed
+async def test_mcp_client_reuses_one_connection_until_closed() -> None:
+    """Sequential calls share one native connection, and a call after ``aclose`` opens a new one."""
+    async with WireServer(_complete) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", timeout_s=7.0)
+        for _ in range(3):
+            assert await client.call_tool("lookup") == {"content": []}
+        assert server.connections == 1
+        await client.aclose()
+        await server.wait_disconnect()
+        await client.aclose()
+        await client.call_tool("lookup")
+        assert server.connections == 2
+        await client.aclose()
+    assert all(request.target == "/rpc" for request in server.requests)
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("fails", [False, True])
-async def test_mcp_client_context_manager_closes_owned_client(monkeypatch: pytest.MonkeyPatch, fails: bool) -> None:
-    """Leaving the context closes the pooled client on success and on error."""
-    created = _pool_recorder(monkeypatch, _complete)
-    try:
-        async with MCPStreamableHttpClient("https://mcp.example/rpc") as client:
-            await client.call_tool("lookup")
-            assert not created[0].is_closed
-            if fails:
-                raise LookupError("caller failure")
-    except LookupError:
-        assert fails
-    assert len(created) == 1 and created[0].is_closed
+async def test_mcp_client_context_manager_closes_owned_client(fails: bool) -> None:
+    """Leaving the context closes the owned client on success and on error."""
+    async with WireServer(_complete) as server:
+        try:
+            async with MCPStreamableHttpClient(f"{server.url}/rpc") as client:
+                await client.call_tool("lookup")
+                if fails:
+                    raise LookupError("caller failure")
+        except LookupError:
+            assert fails
+        await server.wait_disconnect()
 
 
 @pytest.mark.anyio
-async def test_mcp_client_never_closes_or_replaces_an_injected_client(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_mcp_client_never_closes_an_injected_client() -> None:
     """An injected client carries every call and stays open after ``aclose``."""
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_complete)) as injected:
-        created = _pool_recorder(monkeypatch, _complete)
-        async with MCPStreamableHttpClient("https://mcp.example/rpc", client=injected) as client:
+    async with WireServer(_complete) as server:
+        injected = AsyncHttpClient(trust_env=False)
+        async with MCPStreamableHttpClient(f"{server.url}/rpc", client=injected) as client:
             await client.call_tool("lookup")
             await client.call_tool("lookup")
-        assert created == []
-        assert not injected.is_closed
+        assert not injected.closed
+        assert server.connections == 1
 
 
 @pytest.mark.anyio
-async def test_mcp_client_ends_session_on_pooled_client_before_closing_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A session-mode client sends ``DELETE`` through its pool and then closes the pool."""
+async def test_mcp_client_ends_session_before_closing_owned_client() -> None:
+    """A session-mode client sends ``DELETE`` on its owned client and then closes it."""
     methods: list[str] = []
-    created: list[httpx2.AsyncClient] = []
 
-    def request(req: httpx2.Request) -> httpx2.Response:
+    def request(req: WireRequest) -> WireResponse:
         if req.method == "DELETE":
             methods.append("DELETE")
-            assert req.headers["mcp-session-id"] == "session"
-            assert not created[0].is_closed
-            return httpx2.Response(204)
-        body = decode_json(req.content)
+            assert req.header("mcp-session-id") == "session"
+            return _json(204)
+        body = decode_json(req.body)
         methods.append(body["method"])
         if body["method"] == "initialize":
-            return httpx2.Response(
+            return _json(
                 200,
-                json={"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}},
-                headers={"Mcp-Session-Id": "session"},
+                {"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}},
+                {"Mcp-Session-Id": "session"},
             )
         if body["method"] == "notifications/initialized":
-            return httpx2.Response(202)
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
+            return _json(202)
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
 
-    created = _pool_recorder(monkeypatch, request)
-    client = MCPStreamableHttpClient("https://mcp.example/rpc", mode="session")
-    assert await client.list_tools() == {"tools": []}
-    await client.aclose()
+    async with WireServer(request) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", mode="session")
+        assert await client.list_tools() == {"tools": []}
+        await client.aclose()
+        await server.wait_disconnect()
 
     assert methods == ["initialize", "notifications/initialized", "tools/list", "DELETE"]
-    assert len(created) == 1 and created[0].is_closed
     assert client.session_id is None
 
 
 @pytest.mark.anyio
-async def test_mcp_client_keeps_one_pooled_client_per_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A second event loop gets its own pooled client, and ``aclose`` closes both."""
-    created = _pool_recorder(monkeypatch, _complete)
-    client = MCPStreamableHttpClient("https://mcp.example/rpc")
-    other = asyncio.new_event_loop()
-    thread = threading.Thread(target=other.run_forever, daemon=True)
-    thread.start()
-    try:
-        await client.call_tool("lookup")
-        for _ in range(2):
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(client.call_tool("lookup"), other))
-        assert len(created) == 2
-        await client.aclose()
-        assert [pooled.is_closed for pooled in created] == [True, True]
-    finally:
-        other.call_soon_threadsafe(other.stop)
-        thread.join(timeout=5)
-        other.close()
+async def test_mcp_client_shares_one_owned_client_across_event_loops() -> None:
+    """A second event loop reuses the same native client and pool."""
+    async with WireServer(_complete) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc")
+        other = asyncio.new_event_loop()
+        thread = threading.Thread(target=other.run_forever, daemon=True)
+        thread.start()
+        try:
+            await client.call_tool("lookup")
+            for _ in range(2):
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(client.call_tool("lookup"), other))
+            assert server.connections == 1
+            await client.aclose()
+        finally:
+            other.call_soon_threadsafe(other.stop)
+            thread.join(timeout=5)
+            other.close()
+
+
+@pytest.mark.anyio
+async def test_mcp_client_reads_sse_response_split_across_chunks() -> None:
+    """A notification split across chunks is observed before the final result."""
+    observed: list[str] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        frame = decode_json(req.body)
+        result = encode_json({"jsonrpc": "2.0", "id": frame["id"], "result": {"content": []}})
+        wire = (
+            'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n'
+            f"event: message\r\ndata: {result}\r\n\r\n"
+        ).encode()
+        chunks = tuple(wire[offset : offset + 7] for offset in range(0, len(wire), 7))
+        return WireResponse(headers=(("Content-Type", "text/event-stream"),), chunks=chunks, delay_s=0.001)
+
+    async with WireServer(request) as server, MCPStreamableHttpClient(
+        f"{server.url}/rpc", on_notification=lambda frame: observed.append(frame["method"])
+    ) as client:
+        assert await client.call_tool("lookup") == {"content": []}
+    assert observed == ["notifications/progress"]
+
+
+@pytest.mark.anyio
+async def test_mcp_client_default_transport_needs_no_optional_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The owned transport works with ``httpx`` and ``httpx2`` blocked."""
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    monkeypatch.setitem(sys.modules, "httpx2", None)
+    async with WireServer(_complete) as server, MCPStreamableHttpClient(f"{server.url}/rpc") as client:
+        assert await client.call_tool("lookup") == {"content": []}
 
 
 @pytest.mark.anyio
@@ -150,8 +168,8 @@ async def test_mcp_client_rejects_named_call_to_known_malformed_tool_until_repai
     schema_type = "array"
     called: list[str] = []
 
-    def request(req: httpx2.Request) -> httpx2.Response:
-        frame = decode_json(req.content)
+    def request(req: WireRequest) -> WireResponse:
+        frame = decode_json(req.body)
         if frame["method"] == "tools/list":
             result: dict[str, Any] = {
                 "tools": [
@@ -164,10 +182,11 @@ async def test_mcp_client_rejects_named_call_to_known_malformed_tool_until_repai
         else:
             called.append(frame["params"]["name"])
             result = {"content": []}
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": frame["id"], "result": result})
+        return _json(200, {"jsonrpc": "2.0", "id": frame["id"], "result": result})
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as http:
-        client = MCPStreamableHttpClient("https://mcp.example/rpc", client=http)
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", client=http)
         assert (await client.list_tools())["tools"] == []
         with pytest.raises(MCPClientError, match="invalid MCP tool header annotations"):
             await client.call_tool("lookup", {"query": ["value"]})
@@ -180,19 +199,22 @@ async def test_mcp_client_rejects_named_call_to_known_malformed_tool_until_repai
 
 @pytest.mark.anyio
 async def test_mcp_bearer_does_not_follow_even_same_origin_redirects() -> None:
-    """An injected client's redirect defaults cannot send the token to another MCP resource."""
+    """A redirect reaches the caller as a status, and a redirect-following client is refused."""
     requests: list[str] = []
 
-    def request(req: httpx2.Request) -> httpx2.Response:
-        requests.append(str(req.url))
-        assert req.headers["authorization"] == "Bearer resource-token"
-        return httpx2.Response(307, headers={"location": "/other-resource"})
+    def request(req: WireRequest) -> WireResponse:
+        requests.append(req.target)
+        assert req.header("authorization") == "Bearer resource-token"
+        return _json(307, None, {"location": "/other-resource"})
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request), follow_redirects=True) as http:
-        client = MCPStreamableHttpClient("https://mcp.example/rpc", client=http, bearer_token="resource-token")
+    with pytest.raises(ValueError, match="does not follow redirects"):
+        MCPStreamableHttpClient("https://mcp.example/rpc", client=AsyncHttpClient(follow_redirects=True))
+    async with WireServer(request) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", bearer_token="resource-token")
         with pytest.raises(MCPClientError) as error:
             await client.discover()
-    assert error.value.status == 307 and requests == ["https://mcp.example/rpc"]
+        await client.aclose()
+    assert error.value.status == 307 and requests == ["/rpc"]
 
 
 @pytest.mark.anyio
@@ -205,13 +227,13 @@ async def test_mcp_client_drives_sse_mrtr_with_fresh_id_and_routing_headers() ->
         seen.append(params)
         return {"roots": [{"uri": "file:///root"}]}
 
-    def request(req: httpx2.Request) -> httpx2.Response:
-        body = decode_json(req.content)
+    def request(req: WireRequest) -> WireResponse:
+        body = decode_json(req.body)
         calls.append(body)
         params = body["params"]
-        assert req.headers["mcp-protocol-version"] == params["_meta"][VERSION] == "2026-07-28"
-        assert "mcp-session-id" not in req.headers
-        assert req.headers["mcp-method"] == body["method"]
+        assert req.header("mcp-protocol-version") == params["_meta"][VERSION] == "2026-07-28"
+        assert req.header("mcp-session-id") is None
+        assert req.header("mcp-method") == body["method"]
         if body["method"] == "tools/list":
             result = {
                 "resultType": "complete",
@@ -226,8 +248,8 @@ async def test_mcp_client_drives_sse_mrtr_with_fresh_id_and_routing_headers() ->
                 ],
             }
         else:
-            assert req.headers["mcp-name"] == "lookup"
-            assert req.headers["mcp-param-query"] == "=?base64?IHBhZGRlZCA=?="
+            assert req.header("mcp-name") == "lookup"
+            assert req.header("mcp-param-query") == "=?base64?IHBhZGRlZCA=?="
             assert params["_meta"][CAPS] == {"roots": {}}
             assert params["arguments"] == {"text": " padded "}
             if "inputResponses" not in params:
@@ -237,16 +259,15 @@ async def test_mcp_client_drives_sse_mrtr_with_fresh_id_and_routing_headers() ->
                     + ',\r\ndata: "result":{"resultType":"input_required","requestState":"opaque/",'
                     '"inputRequests":{"root":{"method":"roots/list"}}}}\r\n\r\n'
                 )
-                return httpx2.Response(
-                    200, text=reply, headers={"Content-Type": "text/event-stream", "Mcp-Session-Id": "bad"}
-                )
+                return _text(200, reply, {"Content-Type": "text/event-stream", "Mcp-Session-Id": "bad"})
             assert params["inputResponses"] == {"root": {"roots": [{"uri": "file:///root"}]}}
             assert params["requestState"] == "opaque/"
             result = {"resultType": "complete", "content": [{"type": "text", "text": "ok"}]}
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": result})
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as http:
-        client = MCPStreamableHttpClient("https://mcp.example/rpc", client=http, input_handlers={"roots/list": roots})
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", client=http, input_handlers={"roots/list": roots})
         await client.list_tools()
         actual = await client.call_tool("lookup", {"text": " padded "}, {VERSION: "wrong"})
         assert client.session_id is None
@@ -273,41 +294,40 @@ async def test_mcp_client_session_handshake_and_shutdown(mode: Any) -> None:
     async def token_provider() -> str:
         return token
 
-    def request(req: httpx2.Request) -> httpx2.Response:
+    def request(req: WireRequest) -> WireResponse:
         if req.method == "DELETE":
             methods.append("DELETE")
-            assert req.headers["mcp-session-id"] == "session"
-            assert req.headers["authorization"] == "Bearer refreshed-token"
-            return httpx2.Response(204)
-        assert req.headers["authorization"] == "Bearer initial-token"
-        body = decode_json(req.content)
+            assert req.header("mcp-session-id") == "session"
+            assert req.header("authorization") == "Bearer refreshed-token"
+            return _json(204)
+        assert req.header("authorization") == "Bearer initial-token"
+        body = decode_json(req.body)
         methods.append(body["method"])
         if body["method"] == "server/discover":
             assert mode == "auto"
-            return httpx2.Response(400, text="Missing session")
+            return _text(400, "Missing session")
         if body["method"] == "initialize":
-            assert "mcp-session-id" not in req.headers
+            assert req.header("mcp-session-id") is None
             assert body["params"]["protocolVersion"] == "2025-11-25"
-            return httpx2.Response(
+            return _json(
                 200,
-                json={"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}},
-                headers={"Mcp-Session-Id": "session"},
+                {"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}},
+                {"Mcp-Session-Id": "session"},
             )
-        assert req.headers["mcp-session-id"] == "session"
-        assert req.headers["mcp-protocol-version"] == "2025-06-18"
+        assert req.header("mcp-session-id") == "session"
+        assert req.header("mcp-protocol-version") == "2025-06-18"
         if body["method"] == "notifications/initialized":
             assert "id" not in body
-            return httpx2.Response(202)
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
+            return _json(202)
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as http:
-        client = MCPStreamableHttpClient(
-            "https://mcp.example/rpc", mode=mode, client=http, token_provider=token_provider
-        )
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", mode=mode, client=http, token_provider=token_provider)
         assert await client.list_tools() == {"tools": []}
         token = "refreshed-token"
         await client.aclose()
-        assert not http.is_closed
+        assert not http.closed
 
     assert methods == (["server/discover"] if mode == "auto" else []) + [
         "initialize",
@@ -322,20 +342,21 @@ async def test_mcp_client_auto_does_not_downgrade_on_stateless_header_error() ->
     """A recognized stateless response is surfaced with its protocol code and error data."""
     calls: list[str] = []
 
-    def request(req: httpx2.Request) -> httpx2.Response:
-        body = decode_json(req.content)
+    def request(req: WireRequest) -> WireResponse:
+        body = decode_json(req.body)
         calls.append(body["method"])
-        return httpx2.Response(
+        return _json(
             400,
-            json={
+            {
                 "jsonrpc": "2.0",
                 "id": body["id"],
                 "error": {"code": -32020, "message": "Header mismatch", "data": {"header": "Mcp-Method"}},
             },
         )
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as http:
-        client = MCPStreamableHttpClient("https://mcp.example/rpc", mode="auto", client=http)
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", mode="auto", client=http)
         with pytest.raises(MCPClientError) as raised:
             await client.call_tool("example")
 
@@ -349,34 +370,28 @@ async def test_mcp_client_auto_does_not_downgrade_on_stateless_header_error() ->
 async def test_mcp_client_cancellation_closes_live_response() -> None:
     """Abandoning a stateless call closes its HTTP stream without a second request."""
     notified = anyio.Event()
-    closed = anyio.Event()
     methods: list[str] = []
 
-    class LiveStream(httpx2.AsyncByteStream):
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            yield b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r'
-            yield b"\n\r\n"
-            await anyio.sleep_forever()
-
-        async def aclose(self) -> None:
-            closed.set()
-
-    def request(req: httpx2.Request) -> httpx2.Response:
-        methods.append(decode_json(req.content)["method"])
-        return httpx2.Response(200, stream=LiveStream(), headers={"Content-Type": "text/event-stream"})
+    def request(req: WireRequest) -> WireResponse:
+        methods.append(decode_json(req.body)["method"])
+        return WireResponse(
+            headers=(("Content-Type", "text/event-stream"),),
+            chunks=(b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r', b"\n\r\n"),
+            hold_open=True,
+        )
 
     def notify(frame: dict[str, Any]) -> None:
         assert frame["method"] == "notifications/progress"
         notified.set()
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as http:
-        client = MCPStreamableHttpClient("https://mcp.example/rpc", client=http, on_notification=notify)
+    async with WireServer(request) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", client=AsyncHttpClient(), on_notification=notify)
         async with anyio.create_task_group() as group:
             group.start_soon(client.call_tool, "pending")
             with anyio.fail_after(2):
                 await notified.wait()
             group.cancel_scope.cancel()
-        assert closed.is_set()
+        await server.wait_disconnect()
     assert methods == ["tools/call"]
 
 
@@ -391,15 +406,15 @@ async def test_mcp_client_tasks_flat_results_and_deduplicated_input() -> None:
         inputs.append(params)
         return {"roots": [{"uri": "file:///root"}]}
 
-    def request(req: httpx2.Request) -> httpx2.Response:
-        body = decode_json(req.content)
+    def request(req: WireRequest) -> WireResponse:
+        body = decode_json(req.body)
         method = body["method"]
         methods.append(method)
         result: dict[str, Any] = {"resultType": "complete"}
         if method == "tools/call":
             result = {"resultType": "task", "taskId": "task", "status": "working"}
         else:
-            assert req.headers["mcp-name"] == body["params"]["taskId"] == "task"
+            assert req.header("mcp-name") == body["params"]["taskId"] == "task"
         if method == "tasks/get":
             result.update(taskId="task", pollIntervalMs=0, status="input_required")
             if methods.count(method) == 3:
@@ -410,11 +425,12 @@ async def test_mcp_client_tasks_flat_results_and_deduplicated_input() -> None:
         if method == "tasks/update":
             assert body["params"]["inputResponses"] == {"root": {"roots": [{"uri": "file:///root"}]}}
             assert "inputs" not in body["params"]
-        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": result})
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as http:
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
         client = MCPStreamableHttpClient(
-            "https://mcp.example/rpc",
+            f"{server.url}/rpc",
             client=http,
             input_handlers={"roots/list": roots},
             client_capabilities={"extensions": {"io.modelcontextprotocol/tasks": {}}},

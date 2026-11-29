@@ -1,11 +1,16 @@
 """Wire tests for Chat Completions and native Ollama model adapters."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from hashlib import sha256
 from typing import Any
+from urllib.parse import urlsplit
 
+import msgspec
 import pytest
 
+from tests.unit._wire import WireRequest, WireResponse, WireServer
+from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.agents import Agent, AgentMessage, ProviderReplay
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult
 from vertebra.agent.providers._history import WireHistoryMemo
@@ -36,20 +41,42 @@ def _chat_tool_step(call_id: str, order: str) -> str:
     return _sse(_choice({"tool_calls": [call]}, "tool_calls"), "[DONE]")
 
 
+def _reply(status: int, *, text: str, headers: dict[str, str]) -> WireResponse:
+    return WireResponse(status=status, headers=tuple(headers.items()), chunks=(text.encode(),))
+
+
+class _Served(msgspec.Struct, gc=False):
+    server: WireServer
+    url: str
+    client: AsyncHttpClient
+
+
+@asynccontextmanager
+async def _served(handle: Callable[[WireRequest], WireResponse]) -> AsyncIterator[_Served]:
+    async with WireServer(handle) as server:
+        yield _Served(server=server, url=server.url, client=AsyncHttpClient(trust_env=False))
+
+
 async def _fresh_wire(
-    make_provider: Callable[[Any], Any], transcript: Sequence[AgentMessage], reply: tuple[str, str]
+    make_provider: Callable[[AsyncHttpClient, str], Any],
+    served: _Served,
+    transcript: Sequence[AgentMessage],
+    reply: tuple[str, str],
 ) -> list[dict[str, Any]]:
     """Return the wire history a new provider instance sends for a transcript."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
+    previous = served.server.handler
 
-    def handle(request: Any) -> Any:
-        bodies.append(decode_json(request.content))
-        return httpx.Response(200, text=reply[0], headers={"Content-Type": reply[1]})
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
+        return _reply(200, text=reply[0], headers={"Content-Type": reply[1]})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        async for _ in make_provider(client).stream_chat(transcript, (), ""):
+    served.server.handler = handle
+    try:
+        async for _ in make_provider(served.client, served.url).stream_chat(transcript, (), ""):
             pass
+    finally:
+        served.server.handler = previous
     messages: list[dict[str, Any]] = bodies[0]["messages"]
     return messages
 
@@ -57,7 +84,6 @@ async def _fresh_wire(
 @pytest.mark.anyio
 async def test_openrouter_replays_streamed_reasoning_and_reports_gateway_usage() -> None:
     """Tool follow-ups replay opaque blocks and count an accounting frame exactly once."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
     invocations: list[str] = []
     reasoning = {"type": "reasoning.encrypted", "data": "opaque", "format": "anthropic-claude-v1", "index": 0}
@@ -67,10 +93,10 @@ async def test_openrouter_replays_streamed_reasoning_and_reports_gateway_usage()
         invocations.append(order)
         return {"order": order, "state": "shipped"}
 
-    def handle(request: Any) -> Any:
-        assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
-        assert request.headers["authorization"] == "Bearer fixture-key"
-        body = decode_json(request.content)
+    def handle(request: WireRequest) -> WireResponse:
+        assert request.target == "/api/v1/chat/completions"
+        assert request.header("authorization") == "Bearer fixture-key"
+        body = decode_json(request.body)
         bodies.append(body)
         assert body["provider"] == {"only": ["anthropic"], "allow_fallbacks": False, "require_parameters": True}
         assert body["tools"][0]["function"]["name"] == "lookup"
@@ -110,11 +136,15 @@ async def test_openrouter_replays_streamed_reasoning_and_reports_gateway_usage()
                 _choice({}, "stop", usage={"prompt_tokens": 30, "completion_tokens": 2, "cost": 0.2}),
                 "[DONE]",
             )
-        return httpx.Response(200, text=": processing\r\n\r\n" + frames, headers={"Content-Type": "text/event-stream"})
+        return _reply(200, text=": processing\r\n\r\n" + frames, headers={"Content-Type": "text/event-stream"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+    async with _served(handle) as served:
         provider = OpenRouterProvider(
-            "anthropic/claude", api_key="fixture-key", client=client, provider_policy={"only": ["anthropic"]}
+            "anthropic/claude",
+            api_key="fixture-key",
+            base_url=f"{served.url}/api/v1",
+            client=served.client,
+            provider_policy={"only": ["anthropic"]},
         )
         runtime = AgentRuntime(Agent(name="router", tools=(Tool(lookup),)), model_provider=provider)
         response = await runtime.run_turn(TurnRequest(prompt="Look up A-1"))
@@ -136,24 +166,24 @@ async def test_openrouter_replays_streamed_reasoning_and_reports_gateway_usage()
 @pytest.mark.anyio
 async def test_openrouter_reasoning_replay_requires_matching_routing_policy() -> None:
     """Equivalent policies replay reasoning while a changed route receives visible history."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
     reasoning = {"type": "reasoning.encrypted", "data": "opaque", "format": "anthropic-claude-v1", "index": 0}
 
-    def handle(request: Any) -> Any:
-        bodies.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
         delta = {"reasoning_details": [reasoning], "content": "Answer"} if len(bodies) == 1 else {"content": "Next"}
-        return httpx.Response(
+        return _reply(
             200,
             text=_sse(_choice(delta, "stop"), "[DONE]"),
             headers={"Content-Type": "text/event-stream"},
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+    async with _served(handle) as served:
         agent = Agent(name="router")
         original = OpenRouterProvider(
             "fixture",
-            client=client,
+            base_url=served.url,
+            client=served.client,
             replay_scope="routing",
             provider_policy={"order": ["anthropic", "google-vertex"], "data_collection": "deny"},
         )
@@ -162,19 +192,22 @@ async def test_openrouter_reasoning_replay_requires_matching_routing_policy() ->
         followup = TurnRequest(prompt="Follow up", messages=response.messages)
         equivalent = OpenRouterProvider(
             "fixture",
-            client=client,
+            base_url=served.url,
+            client=served.client,
             replay_scope="routing",
             provider_policy={"data_collection": "deny", "order": ["anthropic", "google-vertex"]},
         )
         reordered = OpenRouterProvider(
             "fixture",
-            client=client,
+            base_url=served.url,
+            client=served.client,
             replay_scope="routing",
             provider_policy={"data_collection": "deny", "order": ["google-vertex", "anthropic"]},
         )
         fallback = OpenRouterProvider(
             "fixture",
-            client=client,
+            base_url=served.url,
+            client=served.client,
             replay_scope="routing",
             provider_policy={"data_collection": "deny", "order": ["anthropic", "google-vertex"]},
             request_options={"models": ["fixture", "backup"]},
@@ -191,14 +224,13 @@ async def test_openrouter_reasoning_replay_requires_matching_routing_policy() ->
 @pytest.mark.parametrize("failure", ["truncated", "provider_error", "length", "missing_args"])
 async def test_chat_stream_failure_never_dispatches_a_buffered_tool(failure: str) -> None:
     """A complete-looking function call is provisional until the stream completes successfully."""
-    httpx = pytest.importorskip("httpx")
     invocations: list[str] = []
 
     def lookup() -> str:
         invocations.append("run")
         return "done"
 
-    def handle(request: Any) -> Any:
+    def handle(request: WireRequest) -> WireResponse:
         call = {
             "index": 0,
             "id": "call_1",
@@ -211,10 +243,10 @@ async def test_chat_stream_failure_never_dispatches_a_buffered_tool(failure: str
             frames.append({"error": {"code": "upstream", "message": "unavailable"}})
         if failure != "truncated":
             frames.append("[DONE]")
-        return httpx.Response(200, text=_sse(*frames), headers={"Content-Type": "text/event-stream"})
+        return _reply(200, text=_sse(*frames), headers={"Content-Type": "text/event-stream"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatibleProvider("fixture-model", profile="vllm", client=client)
+    async with _served(handle) as served:
+        provider = OpenAICompatibleProvider("fixture-model", profile="vllm", base_url=served.url, client=served.client)
         runtime = AgentRuntime(
             Agent(name="chat", tools=(Tool(lookup),)), model_provider=provider, retry_policy=RetryPolicy(max_attempts=1)
         )
@@ -237,22 +269,25 @@ async def test_chat_stream_failure_never_dispatches_a_buffered_tool(failure: str
 )
 async def test_compatible_profiles_use_provider_endpoint(profile: ChatProfile, endpoint: str) -> None:
     """Each advertised profile makes an authenticated request with the shared framing."""
-    httpx = pytest.importorskip("httpx")
 
-    def handle(request: Any) -> Any:
-        assert str(request.url) == endpoint
-        assert request.headers["authorization"] == "Bearer fixture"
-        payload = decode_json(request.content)
+    def handle(request: WireRequest) -> WireResponse:
+        assert request.target == urlsplit(endpoint).path
+        assert request.header("authorization") == "Bearer fixture"
+        payload = decode_json(request.body)
         assert payload["messages"] == [{"role": "user", "content": "Hello"}]
         assert payload["stream"] is True
-        return httpx.Response(
+        return _reply(
             200,
             text=_sse(_choice({"content": "World"}, "stop"), "[DONE]"),
             headers={"Content-Type": "text/event-stream"},
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatibleProvider("fixture", profile=profile, api_key="fixture", client=client)
+    async with _served(handle) as served:
+        assert OpenAICompatibleProvider("fixture", profile=profile).url == endpoint
+        prefix = urlsplit(endpoint).path.removesuffix("/chat/completions")
+        provider = OpenAICompatibleProvider(
+            "fixture", profile=profile, api_key="fixture", base_url=served.url + prefix, client=served.client
+        )
         response = await AgentRuntime(Agent(name="compatible"), model_provider=provider).run_turn(
             TurnRequest(prompt="Hello")
         )
@@ -289,11 +324,10 @@ async def test_compatible_reasoning_replays_only_to_originating_endpoint(
     profile: ChatProfile, reasoning_deltas: list[dict[str, Any]], history_field: str, replayed: Any
 ) -> None:
     """Native reasoning remains opaque to callers and scoped to its issuing endpoint."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
 
-    def handle(request: Any) -> Any:
-        body = decode_json(request.content)
+    def handle(request: WireRequest) -> WireResponse:
+        body = decode_json(request.body)
         bodies.append(body)
         if len(bodies) == 1:
             frames = _sse(
@@ -303,13 +337,19 @@ async def test_compatible_reasoning_replays_only_to_originating_endpoint(
             )
         else:
             frames = _sse(_choice({"content": "Follow-up"}, "stop"), "[DONE]")
-        return httpx.Response(200, text=frames, headers={"Content-Type": "text/event-stream"})
+        return _reply(200, text=frames, headers={"Content-Type": "text/event-stream"})
 
     agent = Agent(name="compatible")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        origin = OpenAICompatibleProvider("fixture", profile=profile, client=client, replay_scope="fixture")
+    async with _served(handle) as served:
+        origin = OpenAICompatibleProvider(
+            "fixture", profile=profile, base_url=f"{served.url}/v1", client=served.client, replay_scope="fixture"
+        )
         other = OpenAICompatibleProvider(
-            "fixture", profile=profile, base_url="https://elsewhere.example/v1", client=client, replay_scope="fixture"
+            "fixture",
+            profile=profile,
+            base_url=f"{served.url}/elsewhere/v1",
+            client=served.client,
+            replay_scope="fixture",
         )
         runtime = AgentRuntime(agent, model_provider=origin)
         first = await runtime.run_turn(TurnRequest(prompt="Hello"))
@@ -325,7 +365,6 @@ async def test_compatible_reasoning_replays_only_to_originating_endpoint(
 @pytest.mark.anyio
 async def test_mistral_handoff_aliases_foreign_tool_ids_and_preserves_native_replay() -> None:
     """Cross-provider history keeps ID correlation and leaves signed native replay intact."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
     incoming_ids = ("call_from_openai", "4eda23cab", "é12345678")
     native_call_id = "native_mistral_call"
@@ -346,18 +385,18 @@ async def test_mistral_handoff_aliases_foreign_tool_ids_and_preserves_native_rep
     def lookup(query: str) -> str:
         return query
 
-    def handle(request: Any) -> Any:
-        bodies.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
         if len(bodies) == 1:
             call = {"id": native_call_id, "index": 0, "function": {"name": "lookup", "arguments": '{"query":"local"}'}}
             delta = {"content": [thinking], "tool_calls": [call]}
             stream = _sse(_choice(delta, "tool_calls"), "[DONE]")
         else:
             stream = _sse(_choice({"content": "Complete"}, "stop"), "[DONE]")
-        return httpx.Response(200, text=stream, headers={"Content-Type": "text/event-stream"})
+        return _reply(200, text=stream, headers={"Content-Type": "text/event-stream"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatibleProvider("fixture", profile="mistral", client=client)
+    async with _served(handle) as served:
+        provider = OpenAICompatibleProvider("fixture", profile="mistral", base_url=served.url, client=served.client)
         runtime = AgentRuntime(Agent(name="mistral", tools=(Tool(lookup),)), model_provider=provider)
         response = await runtime.run_turn(TurnRequest(prompt="Continue", messages=history))
 
@@ -378,7 +417,6 @@ async def test_mistral_handoff_aliases_foreign_tool_ids_and_preserves_native_rep
 @pytest.mark.parametrize("truncate", [False, True])
 async def test_ollama_ndjson_preserves_thinking_and_native_tool_result(truncate: bool) -> None:
     """Ollama results refer to the called function name and keep native thinking in replay."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
     invocations: list[str] = []
 
@@ -386,9 +424,9 @@ async def test_ollama_ndjson_preserves_thinking_and_native_tool_result(truncate:
         invocations.append(city)
         return {"city": city}
 
-    def handle(request: Any) -> Any:
-        assert str(request.url) == "http://localhost:11434/api/chat"
-        payload = decode_json(request.content)
+    def handle(request: WireRequest) -> WireResponse:
+        assert request.target == "/api/chat"
+        payload = decode_json(request.body)
         assert payload["think"] is True
         bodies.append(payload)
         call = {"function": {"index": 0, "name": "lookup", "arguments": {"city": "Paris"}}}
@@ -405,12 +443,12 @@ async def test_ollama_ndjson_preserves_thinking_and_native_tool_result(truncate:
             if len(bodies) == 2:
                 terminal["prompt_eval_cached_count"] = 4
             frames.append(terminal)
-        return httpx.Response(
+        return _reply(
             200, text="\n".join(map(encode_json, frames)) + "\n", headers={"Content-Type": "application/x-ndjson"}
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OllamaProvider("qwen3", client=client, think=True)
+    async with _served(handle) as served:
+        provider = OllamaProvider("qwen3", base_url=served.url, client=served.client, think=True)
         runtime = AgentRuntime(
             Agent(name="local", tools=(Tool(lookup),)),
             model_provider=provider,
@@ -434,34 +472,37 @@ async def test_ollama_ndjson_preserves_thinking_and_native_tool_result(truncate:
 @pytest.mark.anyio
 async def test_chat_history_is_identical_with_and_without_reuse() -> None:
     """A provider that reuses fragments sends the history a new provider builds."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
 
     def lookup(order: str) -> dict[str, Any]:
         return {"order": order, "rows": _ROWS}
 
-    def make_provider(client: Any) -> OpenAICompatibleProvider:
-        return OpenAICompatibleProvider("fixture", profile="vllm", client=client, replay_scope="fixture")
+    def make_provider(client: AsyncHttpClient, base_url: str) -> OpenAICompatibleProvider:
+        return OpenAICompatibleProvider(
+            "fixture", profile="vllm", base_url=base_url, client=client, replay_scope="fixture"
+        )
 
-    def handle(request: Any) -> Any:
-        bodies.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
         stream = _chat_tool_step("call_1", "A-1") if len(bodies) == 1 else _CHAT_STOP[0]
-        return httpx.Response(200, text=stream, headers={"Content-Type": "text/event-stream"})
+        return _reply(200, text=stream, headers={"Content-Type": "text/event-stream"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        runtime = AgentRuntime(Agent(name="chat", tools=(Tool(lookup),)), model_provider=make_provider(client))
+    async with _served(handle) as served:
+        runtime = AgentRuntime(
+            Agent(name="chat", tools=(Tool(lookup),)), model_provider=make_provider(served.client, served.url)
+        )
         response = await runtime.run_turn(TurnRequest(prompt="Look up A-1"))
+        fresh = await _fresh_wire(make_provider, served, response.messages[:-1], _CHAT_STOP)
 
     assert response.status == "completed"
     assert len(bodies) == 2
     assert len(bodies[1]["messages"][-1]["content"]) >= 16 * 1024
-    assert bodies[1]["messages"] == await _fresh_wire(make_provider, response.messages[:-1], _CHAT_STOP)
+    assert bodies[1]["messages"] == fresh
 
 
 @pytest.mark.anyio
 async def test_chat_history_encodes_each_tool_result_once_per_turn(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unchanged tool results and call arguments are serialized on their first step only."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
     encoded: list[Any] = []
     history = (
@@ -481,15 +522,15 @@ async def test_chat_history_encodes_each_tool_result_once_per_turn(monkeypatch: 
     def lookup(order: str) -> dict[str, Any]:
         return {"order": order, "rows": _ROWS}
 
-    def handle(request: Any) -> Any:
-        bodies.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
         step = len(bodies)
         stream = _chat_tool_step(f"call_{step}", f"A-{step}") if step < 3 else _CHAT_STOP[0]
-        return httpx.Response(200, text=stream, headers={"Content-Type": "text/event-stream"})
+        return _reply(200, text=stream, headers={"Content-Type": "text/event-stream"})
 
     monkeypatch.setattr("vertebra.agent.providers.chat.encode_json", counting_encode)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatibleProvider("fixture", profile="vllm", client=client)
+    async with _served(handle) as served:
+        provider = OpenAICompatibleProvider("fixture", profile="vllm", base_url=served.url, client=served.client)
         runtime = AgentRuntime(Agent(name="chat", tools=(Tool(lookup),)), model_provider=provider)
         response = await runtime.run_turn(TurnRequest(prompt="Then A-1 and A-2", messages=history))
 
@@ -504,7 +545,6 @@ async def test_chat_history_encodes_each_tool_result_once_per_turn(monkeypatch: 
 @pytest.mark.anyio
 async def test_mistral_aliases_stay_correct_when_reused() -> None:
     """A later call ID that takes an alias moves that alias on every affected message."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
     incoming_ids = ("call_from_openai", "4eda23cab", "é12345678")
     colliding_id = sha256(f"{incoming_ids[0]}:1".encode()).hexdigest()[:9]
@@ -524,20 +564,22 @@ async def test_mistral_aliases_stay_correct_when_reused() -> None:
     def lookup(query: str) -> str:
         return query
 
-    def make_provider(client: Any) -> OpenAICompatibleProvider:
-        return OpenAICompatibleProvider("fixture", profile="mistral", client=client, replay_scope="fixture")
+    def make_provider(client: AsyncHttpClient, base_url: str) -> OpenAICompatibleProvider:
+        return OpenAICompatibleProvider(
+            "fixture", profile="mistral", base_url=base_url, client=client, replay_scope="fixture"
+        )
 
-    def handle(request: Any) -> Any:
-        bodies.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
         if len(bodies) == 1:
             call = {"id": "native_mistral_call", "index": 0, "function": {"name": "lookup", "arguments": "{}"}}
             stream = _sse(_choice({"tool_calls": [call]}, "tool_calls"), "[DONE]")
         else:
             stream = _CHAT_STOP[0]
-        return httpx.Response(200, text=stream, headers={"Content-Type": "text/event-stream"})
+        return _reply(200, text=stream, headers={"Content-Type": "text/event-stream"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = make_provider(client)
+    async with _served(handle) as served:
+        provider = make_provider(served.client, served.url)
         runtime = AgentRuntime(Agent(name="mistral", tools=(Tool(lookup),)), model_provider=provider)
         first = await runtime.run_turn(TurnRequest(prompt="Continue", messages=history))
         extended = (
@@ -548,11 +590,13 @@ async def test_mistral_aliases_stay_correct_when_reused() -> None:
             AgentMessage(role="tool", tool_call_id=colliding_id, content="late"),
         )
         second = await runtime.run_turn(TurnRequest(prompt="Again", messages=extended))
+        fresh_first = await _fresh_wire(make_provider, served, first.messages[:-1], _CHAT_STOP)
+        fresh_second = await _fresh_wire(make_provider, served, second.messages[:-1], _CHAT_STOP)
 
     assert first.status == second.status == "completed"
     reused, moved = bodies[1]["messages"], bodies[2]["messages"]
-    assert reused == await _fresh_wire(make_provider, first.messages[:-1], _CHAT_STOP)
-    assert moved == await _fresh_wire(make_provider, second.messages[:-1], _CHAT_STOP)
+    assert reused == fresh_first
+    assert moved == fresh_second
     assert reused[2]["tool_call_id"] == colliding_id
     assert moved[2]["tool_call_id"] == moved[1]["tool_calls"][0]["id"] != colliding_id
     assert moved[3:5] == reused[3:5]
@@ -564,37 +608,40 @@ async def test_mistral_aliases_stay_correct_when_reused() -> None:
 @pytest.mark.anyio
 async def test_ollama_history_reuses_fragments_and_keeps_tool_names() -> None:
     """Reused Ollama fragments keep each result paired with its called function name."""
-    httpx = pytest.importorskip("httpx")
     bodies: list[dict[str, Any]] = []
     cities = ("Paris", "Rome")
 
     def lookup(city: str) -> dict[str, Any]:
         return {"city": city, "rows": _ROWS}
 
-    def make_provider(client: Any) -> OllamaProvider:
-        return OllamaProvider("qwen3", client=client, replay_scope="fixture")
+    def make_provider(client: AsyncHttpClient, base_url: str) -> OllamaProvider:
+        return OllamaProvider("qwen3", base_url=base_url, client=client, replay_scope="fixture")
 
-    def handle(request: Any) -> Any:
-        bodies.append(decode_json(request.content))
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
         if len(bodies) > len(cities):
-            return httpx.Response(200, text=_OLLAMA_STOP[0], headers={"Content-Type": _OLLAMA_STOP[1]})
+            return _reply(200, text=_OLLAMA_STOP[0], headers={"Content-Type": _OLLAMA_STOP[1]})
         call = {"function": {"index": 0, "name": "lookup", "arguments": {"city": cities[len(bodies) - 1]}}}
         frames = [
             {"message": {"role": "assistant", "tool_calls": [call]}, "done": False},
             {"done": True, "done_reason": "stop"},
         ]
-        return httpx.Response(
+        return _reply(
             200, text="\n".join(map(encode_json, frames)) + "\n", headers={"Content-Type": "application/x-ndjson"}
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        runtime = AgentRuntime(Agent(name="local", tools=(Tool(lookup),)), model_provider=make_provider(client))
+    async with _served(handle) as served:
+        runtime = AgentRuntime(
+            Agent(name="local", tools=(Tool(lookup),)), model_provider=make_provider(served.client, served.url)
+        )
         response = await runtime.run_turn(TurnRequest(prompt="Look up two cities"))
+        fresh_partial = await _fresh_wire(make_provider, served, response.messages[:3], _OLLAMA_STOP)
+        fresh_full = await _fresh_wire(make_provider, served, response.messages[:-1], _OLLAMA_STOP)
 
     assert response.status == "completed"
     assert len(bodies) == 3
-    assert bodies[1]["messages"] == await _fresh_wire(make_provider, response.messages[:3], _OLLAMA_STOP)
-    assert bodies[2]["messages"] == await _fresh_wire(make_provider, response.messages[:-1], _OLLAMA_STOP)
+    assert bodies[1]["messages"] == fresh_partial
+    assert bodies[2]["messages"] == fresh_full
     results = [message for message in bodies[2]["messages"] if message["role"] == "tool"]
     assert [message["tool_name"] for message in results] == ["lookup", "lookup"]
     assert [decode_json(message["content"])["city"] for message in results] == list(cities)

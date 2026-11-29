@@ -150,6 +150,10 @@ uv run --no-sync pytest src/py/tests/unit/utils/test_http_client.py -q
 
 ## Notes & Discoveries
 
-None yet.
+- Classes, exceptions, stub, facade, `_wire.py` helpers, and 21 tests landed. The HTTP exception hierarchy is defined once from a small Python source executed with `__name__ = "vertebra._vertebra"` (`errors.rs::http_exception_types`), because `ProviderHTTPError.__init__(status_code)` needs a Python-level `__init__`. `HttpStatusError.__init__(message, status_code)` is declared in the stub.
+- `StubRequester` is async only; `SyncStubRequester` covers `SyncHttpRequester`. `WireServer.handler` is a public attribute so tests can swap handlers without restarting.
+- Added a `follow_redirects` getter on both clients (t14 needs it). The constructor carries an explicit `text_signature` because PyO3 renders `Some(30.0)` as `...`, which stubtest rejected.
+- `vertebra-py` clippy with `-D warnings` fails only on a pre-existing `telemetry.rs:413` `chunks_exact` lint outside this chapter; `http_client.rs`, `provider_stream.rs`, and `errors.rs` produce no warnings. stubtest reports no errors for chapter symbols (remaining stubtest errors are other chapters' `SpanRing`, SSE hub, and `TopicSubscription` symbols).
+- Measurement, 2,000 sequential loopback GETs, server on the same loop: `AsyncHttpClient` 230 µs/request, `httpx.AsyncClient` 531 µs, `httpx2.AsyncClient` 506 µs. Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3, 2.5, and 2.7.

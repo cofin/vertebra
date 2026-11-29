@@ -2,19 +2,20 @@
 
 import os
 import secrets
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing
 from inspect import isawaitable
 from typing import Any, Literal, TypedDict
 from urllib.parse import urlsplit
 
+from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
-from vertebra.agent.providers._http import HttpProviderTransport, iter_sse
+from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.runtime import ModelDelta
-from vertebra.telemetry.genai import GenAiUsage
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.serializers import encode_json
 
 __all__ = ("AzureOpenAIProvider", "OpenAIProvider", "OpenAIReasoning")
 
@@ -42,7 +43,7 @@ class OpenAIProvider:
         api_key: str | None = None,
         base_url: str = _OPENAI_BASE_URL,
         reasoning: OpenAIReasoning | None = None,
-        client: Any | None = None,
+        client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
     ) -> None:
         self.model = model
@@ -54,19 +55,19 @@ class OpenAIProvider:
         self.url = f"{base_url}/responses"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
         self.replay_key = f"{self.provider_name}:{self.url}:{scope}"
-        self._transport = HttpProviderTransport(client)
+        self._transport = ProviderTransport(client)
         self._client_supplies_auth = client is not None
         self._history_memo = WireHistoryMemo()
 
-    async def stream_chat(
+    async def stream_chat_batches(
         self,
         messages: Sequence[AgentMessage],
         tools: Sequence[Tool],
         system_instruction: str,
         *,
         context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream text and completed tool calls from one Responses request."""
+    ) -> AsyncGenerator[Sequence[ModelDelta]]:
+        """Stream every ready delta per wake and completed tool calls from one Responses request."""
         payload: dict[str, Any] = {
             "model": self.model,
             "input": self._history(messages),
@@ -90,58 +91,27 @@ class OpenAIProvider:
                 for tool in tools
             ]
 
-        items: dict[int, dict[str, Any]] = {}
-        streamed_text: list[str] = []
-        first_chunk = True
-        async with self._transport.post(self.url, headers=await self._auth_headers(), payload=payload) as response:
-            async for event_name, data in iter_sse(response):
-                if first_chunk:
-                    first_chunk = False
-                    yield ModelDelta(event_type="usage", raw_started=True)
-                if data == "[DONE]":
-                    break
-                event = decode_json(data)
-                event_type = event.get("type", event_name)
-                if event_type in ("response.output_text.delta", "response.refusal.delta") and event.get("delta"):
-                    streamed_text.append(event["delta"])
-                    yield ModelDelta(event_type="delta", text=event["delta"])
-                elif event_type == "response.output_item.done":
-                    items[event["output_index"]] = event["item"]
-                elif event_type == "response.reasoning_summary_text.delta" and event.get("delta"):
-                    yield ModelDelta(event_type="thought", text=event["delta"])
-                elif event_type == "error":
-                    raise ValueError("Responses returned a stream error")
-                elif event_type in ("response.completed", "response.failed", "response.incomplete"):
-                    terminal = event.get("response") or {}
-                    status = terminal.get("status") or event_type.rsplit(".", 1)[-1]
-                    usage = self._usage(terminal.get("usage") or {})
-                    model = terminal.get("model")
-                    if event_type != "response.completed" or status != "completed":
-                        yield ModelDelta(event_type="usage", usage=usage, response_model=model, finish_reason=status)
-                        raise ValueError("Responses did not complete successfully")
-                    output = terminal.get("output")
-                    if output is None:
-                        output = [items[index] for index in sorted(items)]
-                    else:
-                        output = self._restore_reasoning(output, items)
-                    calls = [self._tool_call(item) for item in output if item.get("type") == "function_call"]
-                    confirmed = self._output_text(output)
-                    published = "".join(streamed_text)
-                    if confirmed and not confirmed.startswith(published):
-                        raise ValueError("Responses terminal text differs from streamed text")
-                    if suffix := confirmed[len(published) :]:
-                        yield ModelDelta(event_type="delta", text=suffix)
-                    yield ModelDelta(
-                        event_type="usage",
-                        usage=usage,
-                        response_model=model,
-                        finish_reason="tool_calls" if calls else status,
-                        provider_metadata={"output": output} if output else None,
-                    )
-                    for call in calls:
-                        yield call
-                    return
-        raise ValueError("Responses stream ended without a terminal event")
+        stream = self._transport.open(
+            self.url, headers=await self._auth_headers(), payload=payload, dialect="responses"
+        )
+        async with aclosing(stream_batches(stream, "Responses did not complete successfully", ModelDelta)) as batches:
+            async for batch in batches:
+                yield batch
+
+    async def stream_chat(
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        system_instruction: str,
+        *,
+        context: AgentContext | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        """Stream text and completed tool calls from one Responses request."""
+        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
+        async with aclosing(batches):
+            async for batch in batches:
+                for delta in batch:
+                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
@@ -195,60 +165,6 @@ class OpenAIProvider:
         )
         return items
 
-    @staticmethod
-    def _tool_call(item: dict[str, Any]) -> ModelDelta:
-        if item.get("status", "completed") != "completed":
-            raise ValueError("Responses returned an incomplete function call")
-        call_id, name, arguments = item.get("call_id"), item.get("name"), item.get("arguments")
-        if not call_id or not name or not isinstance(arguments, str):
-            raise ValueError("Responses returned an invalid function call")
-        decoded = decode_json(arguments)
-        if not isinstance(decoded, dict):
-            raise ValueError("Responses function arguments must be a JSON object")
-        return ModelDelta(event_type="tool_call", call_id=call_id, tool_name=name, arguments=decoded)
-
-    @staticmethod
-    def _restore_reasoning(
-        output: list[dict[str, Any]],
-        completed_items: dict[int, dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        merged: list[dict[str, Any]] = []
-        for index, item in enumerate(output):
-            completed = completed_items.get(index, {})
-            if (
-                item.get("type") == completed.get("type") == "reasoning"
-                and item.get("id") == completed.get("id")
-                and not item.get("encrypted_content")
-                and completed.get("encrypted_content")
-            ):
-                item = {**item, "encrypted_content": completed["encrypted_content"]}
-            merged.append(item)
-        return merged
-
-    @staticmethod
-    def _output_text(items: list[dict[str, Any]]) -> str:
-        return "".join(
-            content.get("text", "") if content["type"] == "output_text" else content.get("refusal", "")
-            for item in items
-            if item.get("type") == "message"
-            for content in item.get("content", ())
-            if content.get("type") in ("output_text", "refusal")
-        )
-
-    @staticmethod
-    def _usage(usage: dict[str, Any]) -> GenAiUsage | None:
-        input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
-        if type(input_tokens) is not int or type(output_tokens) is not int:
-            return None
-        reasoning = (usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0
-        cached = (usage.get("input_tokens_details") or {}).get("cached_tokens") or 0
-        return GenAiUsage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens - reasoning,
-            thought_tokens=reasoning,
-            cached_input_tokens=cached,
-        )
-
 
 class AzureOpenAIProvider(OpenAIProvider):
     """Stream Azure OpenAI v1 Responses using a deployment and Azure credentials."""
@@ -263,7 +179,7 @@ class AzureOpenAIProvider(OpenAIProvider):
         api_key: str | None = None,
         token_provider: Callable[[], str | Awaitable[str]] | None = None,
         reasoning: OpenAIReasoning | None = None,
-        client: Any | None = None,
+        client: AsyncHttpClient | None = None,
         replay_scope: str | None = None,
     ) -> None:
         configured_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")

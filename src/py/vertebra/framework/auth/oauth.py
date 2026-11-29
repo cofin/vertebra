@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import ipaddress
@@ -17,9 +16,10 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
 import anyio
 import msgspec
 
+from vertebra._vertebra import AsyncHttpClient, HttpClientError
 from vertebra.framework._expiry import ExpiringStore
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json
 from vertebra.utils.sync_tools import AsyncLoopShardedResource
 
@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from types import TracebackType
     from urllib.parse import SplitResult
+
+    from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = (
     "MemoryOAuthTransactionStore",
@@ -453,10 +455,9 @@ class _DiscoveryFailure(msgspec.Struct, frozen=True, gc=False):
 
 
 class _LoopState:
-    __slots__ = ("flights", "http", "verifiers")
+    __slots__ = ("flights", "verifiers")
 
-    def __init__(self, http: Any) -> None:
-        self.http: Any = http
+    def __init__(self) -> None:
         self.flights: dict[str, anyio.Event] = {}
         self.verifiers: dict[tuple[str, str, str, tuple[str, ...]], JWKSVerifier] = {}
 
@@ -481,13 +482,14 @@ class OAuthClient[T]:
         "_discovery",
         "_failures",
         "_handoff_ttl",
+        "_http",
         "_issue_session",
         "_loops",
         "_monotonic",
+        "_owns_http",
         "_providers",
         "_state_ttl",
         "_store",
-        "_transport",
     )
 
     def __init__(
@@ -496,7 +498,7 @@ class OAuthClient[T]:
         store: OAuthTransactionStore,
         issue_session: Callable[[OAuthIdentity, OAuthContext], Awaitable[T]],
         *,
-        transport: Any = None,
+        client: AsyncHttpRequester | None = None,
         state_ttl: float = 300,
         handoff_ttl: float = 60,
         clock: Callable[[], float] = time.time,
@@ -514,11 +516,11 @@ class OAuthClient[T]:
         self._handoff_ttl = handoff_ttl
         self._clock = clock
         self._monotonic = monotonic
-        self._transport = transport
+        self._http = client
+        self._owns_http = client is None
         self._discovery: dict[str, _DiscoveryEntry] = {}
         self._failures: dict[str, _DiscoveryFailure] = {}
         self._loops: AsyncLoopShardedResource[_LoopState] = AsyncLoopShardedResource(self._open_loop_state)
-        self._http_module()
         metrics = import_optional("opentelemetry.metrics")
         self._ceremonies = (
             metrics.get_meter(__name__).create_counter("vertebra.auth.oauth.ceremonies", unit="{ceremony}")
@@ -535,23 +537,15 @@ class OAuthClient[T]:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close every event loop's HTTP connection pool at application shutdown.
+        """Drop per-loop discovery state and close the HTTP client this instance created.
 
-        The pool of the calling loop is closed directly. A pool owned by another running loop is
-        closed on that loop, and a pool whose loop has stopped is dropped.
+        An injected client stays open. A later request creates a new owned client.
         """
-        current = asyncio.get_running_loop()
-        for loop, state in self._loops.drain():
-            if loop is current:
-                await state.http.aclose()
-            elif loop.is_running():
-                closing = state.http.aclose()
-                try:
-                    closed = asyncio.run_coroutine_threadsafe(closing, loop)
-                except RuntimeError:
-                    closing.close()
-                    continue
-                await asyncio.wrap_future(closed)
+        self._loops.drain()
+        if self._owns_http and self._http is not None:
+            client, self._http = self._http, None
+            if isinstance(client, AsyncHttpClient):
+                client.close()
 
     async def begin(
         self,
@@ -710,19 +704,13 @@ class OAuthClient[T]:
                 with suppress(Exception):
                     self._ceremonies.add(1, {"ceremony": ceremony, "outcome": outcome})
 
-    @staticmethod
-    def _http_module() -> Any:
-        return ensure_module("httpx2", package="httpx2", extra="httpx2")
+    def _client(self) -> AsyncHttpRequester:
+        if self._http is None:
+            self._http = AsyncHttpClient(timeout_s=10.0, follow_redirects=False, trust_env=False)
+        return self._http
 
     async def _open_loop_state(self) -> _LoopState:
-        return _LoopState(
-            self._http_module().AsyncClient(
-                transport=self._transport,
-                timeout=10.0,
-                follow_redirects=False,
-                trust_env=False,
-            )
-        )
+        return _LoopState()
 
     async def _resolve_endpoints(self, config: OAuthProvider) -> OAuthEndpoints:
         if config.endpoints is not None:
@@ -858,12 +846,12 @@ class OAuthClient[T]:
         if verifier is None:
             verifier = JWKSVerifier(
                 JWKSConfig(jwks, issuer=config.issuer, audience=config.client_id, algorithms=config.algorithms),
-                async_client=loop_state.http,
+                async_client=self._client(),
             )
             loop_state.verifiers[key] = verifier
         try:
             claims = (await verifier.verify_token(token)).claims
-        except (RuntimeError, ValueError, self._http_module().HTTPError):
+        except (RuntimeError, ValueError, HttpClientError):
             raise OAuthError from None
         nonce, audiences, azp = claims.get("nonce"), claims.get("aud"), claims.get("azp")
         if isinstance(audiences, str):
@@ -892,14 +880,19 @@ class OAuthClient[T]:
         auth: tuple[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        loop_state = await self._loops.get()
+        request_headers = {"Accept": "application/json", **(headers or {})}
+        body: bytes | None = None
+        if data is not None:
+            body = urlencode(data).encode()
+            request_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if auth is not None:
+            credentials = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
+            request_headers["Authorization"] = f"Basic {credentials}"
         try:
-            response = await loop_state.http.request(
-                method, url, headers={"Accept": "application/json", **(headers or {})}, data=data, auth=auth
-            )
+            response = await self._client().request(method, url, headers=request_headers, body=body)
             response.raise_for_status()
             parsed = decode_json(response.content)
-        except (self._http_module().HTTPError, msgspec.DecodeError, UnicodeError):
+        except (HttpClientError, msgspec.DecodeError, UnicodeError):
             raise OAuthError from None
         if not isinstance(parsed, dict) or "error" in parsed:
             raise OAuthError

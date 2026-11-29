@@ -5630,9 +5630,9 @@ attrs = [
 autowire = [
     { name = "litestar-autowire" },
 ]
-bedrock = [
-    { name = "boto3", version = "1.43.117", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
-    { name = "boto3", version = "1.44.13", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+aws = [
+    { name = "botocore", version = "1.43.117", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "botocore", version = "1.44.13", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
 ]
 bigquery = [
     { name = "vertebra-bigquery" },
@@ -5669,14 +5669,11 @@ flask = [
     { name = "flask" },
     { name = "flask-caching" },
 ]
-google-genai = [
-    { name = "google-genai" },
-]
 htmx = [
     { name = "litestar-htmx" },
 ]
-httpx = [
-    { name = "httpx" },
+httpx2 = [
+    { name = "httpx2" },
 ]
 iap = [
     { name = "pyjwt", extra = ["crypto"] },
@@ -5823,6 +5820,7 @@ dev = [
     { name = "flask" },
     { name = "flask-caching" },
     { name = "google-adk" },
+    { name = "httpx2" },
     { name = "litestar" },
     { name = "litestar-asyncapi" },
     { name = "litestar-autowire" },
@@ -5889,6 +5887,7 @@ test = [
     { name = "flask" },
     { name = "flask-caching" },
     { name = "google-adk" },
+    { name = "httpx2" },
     { name = "litestar" },
     { name = "litestar-asyncapi" },
     { name = "litestar-autowire" },
@@ -5924,7 +5923,7 @@ requires-dist = [
     { name = "alembic", marker = "extra == 'alchemy'", specifier = ">=1.18.0" },
     { name = "anyio", specifier = ">=4.0" },
     { name = "attrs", marker = "extra == 'attrs'", specifier = ">=24.0.0" },
-    { name = "boto3", marker = "extra == 'bedrock'", specifier = ">=1.35" },
+    { name = "botocore", marker = "extra == 'aws'", specifier = ">=1.35" },
     { name = "cryptography", marker = "extra == 'cryptography'", specifier = ">=42.0" },
     { name = "datafusion", marker = "extra == 'datafusion'", specifier = ">=40.0" },
     { name = "django", marker = "extra == 'django'", specifier = ">=6.0" },
@@ -5935,8 +5934,7 @@ requires-dist = [
     { name = "flask", marker = "extra == 'flask'", specifier = ">=3.0.0" },
     { name = "flask-caching", marker = "extra == 'flask'", specifier = ">=2.3.0" },
     { name = "google-adk", marker = "extra == 'adk'", specifier = ">=2.14.1" },
-    { name = "google-genai", marker = "extra == 'google-genai'", specifier = ">=2.34.0" },
-    { name = "httpx", marker = "extra == 'httpx'", specifier = ">=0.27" },
+    { name = "httpx2", marker = "extra == 'httpx2'", specifier = ">=2.16" },
     { name = "litestar", marker = "extra == 'litestar'", specifier = ">=2.15.0" },
     { name = "litestar-asyncapi", marker = "extra == 'asyncapi'", specifier = ">=0.2.0" },
     { name = "litestar-autowire", marker = "extra == 'autowire'", specifier = ">=0.2.0" },
@@ -5984,7 +5982,7 @@ requires-dist = [
     { name = "zstandard", marker = "extra == 'zstandard'", specifier = ">=0.23" },
     { name = "zuvloop", marker = "python_full_version >= '3.14' and extra == 'zuvloop'", specifier = ">=0.0.17" },
 ]
-provides-extras = ["sqlspec", "adk", "alchemy", "arrow", "pydantic", "attrs", "polars", "litestar", "starlette", "fastapi", "flask", "django", "django-spanner", "sqlalchemy-duckdb", "sqlalchemy-gcp", "queues", "security", "autowire", "email", "mcp", "a2a", "vite", "asyncapi", "htmx", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "google-genai", "bedrock", "httpx", "numpy", "opentelemetry", "pandas", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
+provides-extras = ["sqlspec", "adk", "alchemy", "arrow", "pydantic", "attrs", "polars", "litestar", "starlette", "fastapi", "flask", "django", "django-spanner", "sqlalchemy-duckdb", "sqlalchemy-gcp", "queues", "security", "aws", "autowire", "email", "mcp", "a2a", "vite", "asyncapi", "htmx", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "httpx2", "numpy", "opentelemetry", "pandas", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
 
 [package.metadata.requires-dev]
 bench = [
@@ -6031,6 +6029,7 @@ dev = [
     { name = "flask", specifier = ">=3.0.0" },
     { name = "flask-caching", specifier = ">=2.3.0" },
     { name = "google-adk", specifier = ">=2.14.1" },
+    { name = "httpx2", specifier = ">=2.16" },
     { name = "litestar", specifier = ">=2.15.0" },
     { name = "litestar-asyncapi", specifier = ">=0.2.0" },
     { name = "litestar-autowire", specifier = ">=0.2.0" },
@@ -6095,6 +6094,7 @@ test = [
     { name = "flask", specifier = ">=3.0.0" },
     { name = "flask-caching", specifier = ">=2.3.0" },
     { name = "google-adk", specifier = ">=2.14.1" },
+    { name = "httpx2", specifier = ">=2.16" },
     { name = "litestar", specifier = ">=2.15.0" },
     { name = "litestar-asyncapi", specifier = ">=0.2.0" },
     { name = "litestar-autowire", specifier = ">=0.2.0" },

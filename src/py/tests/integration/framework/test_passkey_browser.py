@@ -7,12 +7,12 @@ import socket
 from pathlib import Path
 from typing import Any, cast
 
-import httpx
 import msgspec
 import pytest
 import uvicorn
 from websockets.asyncio.client import connect
 
+from vertebra._vertebra import AsyncHttpClient
 from vertebra.framework.auth.passkeys import (
     PasskeyAssertion,
     PasskeyConfig,
@@ -21,6 +21,7 @@ from vertebra.framework.auth.passkeys import (
     PasskeyService,
 )
 from vertebra.framework.security import Principal
+from vertebra.utils.serializers import decode_json
 
 _SCRIPT = """
 (async () => {
@@ -117,10 +118,11 @@ async def test_browser_virtual_authenticator_signs_in(tmp_path: Path) -> None:
                     assert process.returncode is None
                     await asyncio.sleep(0.05)
                 debugger_port = int(endpoint.read_text().splitlines()[0])
-                async with httpx.AsyncClient() as http:
-                    target = await http.put(f"http://127.0.0.1:{debugger_port}/json/new?{origin}")
-                    target.raise_for_status()
-                async with connect(target.json()["webSocketDebuggerUrl"]) as ws:
+                target = await AsyncHttpClient(trust_env=False).request(
+                    "PUT", f"http://127.0.0.1:{debugger_port}/json/new?{origin}"
+                )
+                target.raise_for_status()
+                async with connect(decode_json(target.content)["webSocketDebuggerUrl"]) as ws:
                     await _command(ws, 1, "WebAuthn.enable")
                     await _command(
                         ws,
