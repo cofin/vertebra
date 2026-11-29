@@ -1,6 +1,0 @@
-# Plain `cargo` runs in this workspace build PyO3 crates and `vertebra-server` against the
-# repository virtualenv, as `make` does. Without this, pyo3-build-config picks the first
-# `python3` on PATH and the embedded server fails to import `encodings` under the venv's
-# PYTHONHOME. An exported PYO3_PYTHON (CI, release builds, maturin) takes precedence.
-[env]
-PYO3_PYTHON = { value = "../../.venv/bin/python", relative = true }

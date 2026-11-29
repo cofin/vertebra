@@ -8,7 +8,7 @@ import pytest
 
 from vertebra import App
 from vertebra.cli.plugin_registry import enter_app_server_lifespan
-from vertebra.framework.live import LiveStateRoom
+from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
     LiveStateTicketMount,
@@ -29,6 +29,12 @@ REALTIME_MOUNT_FIELDS = {
     "max_pending",
     "allow_insecure_loopback",
 }
+
+
+class _Doc(LiveState):
+    """A room state for the root-mount ticket grant."""
+
+    title: str = "Draft"
 
 
 async def _authenticate(_headers: Mapping[str, str]) -> RealtimeSession | None:
@@ -124,3 +130,40 @@ def test_duplicate_prefix_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     app.mount("/api", inner)
     with pytest.raises(ValueError, match="/api/live"), enter_app_server_lifespan(app):
         pass
+
+
+@pytest.mark.anyio
+async def test_root_mount_stays_on_asgi(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """A LiveState mount at ``/`` does not abort startup; it skips the ingress and grants tickets over ASGI."""
+    import httpx2
+
+    from vertebra.framework.realtime_auth import MemoryRealtimeTicketStore
+
+    monkeypatch.delenv("VERTEBRA_OFFLOAD_CONFIG", raising=False)
+    store = MemoryRealtimeTicketStore()
+    room = LiveStateRoom("root:doc", _Doc())
+
+    async def resolve(_context: SecurityContext, topic: str) -> LiveStateRoom | None:
+        return room if topic == "doc" else None
+
+    root_mount = LiveStateTicketMount(
+        audience="it",
+        origins=WebViewOriginPolicy(tauri=True),
+        store=store,
+        authenticate=_authenticate,
+        resolve_room=resolve,
+    )
+    app = App()
+    app.mount("/", root_mount)
+    app.mount("/live", _mount())
+    with caplog.at_level("INFO", logger="vertebra"), enter_app_server_lifespan(app) as offload:
+        assert offload is not None
+        assert [entry["path_prefix"] for entry in decode_json(offload)["realtime_mounts"]] == ["/live"]
+    assert any("root" in record.getMessage() and "ASGI" in record.getMessage() for record in caplog.records)
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=root_mount), base_url="https://api.test") as http:
+        response = await http.post(
+            "/ticket", headers={"Origin": "tauri://localhost", "Authorization": "Bearer x"}, json={"topic": "doc"}
+        )
+    assert response.status_code == 200
+    assert response.json()["ticket"]

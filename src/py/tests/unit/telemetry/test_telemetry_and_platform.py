@@ -1429,7 +1429,8 @@ def _require_binary_for_this_interpreter(binary_path: str) -> None:
     if versions and expected not in versions:
         pytest.fail(
             f"{binary_path} embeds Python {', '.join(sorted(versions))} but the tests run on {expected}; "
-            "rebuild it with `make dev` (or any cargo command under src/rs, which pins PYO3_PYTHON to .venv)"
+            "rebuild it with `make dev`, which exports PYO3_PYTHON from .venv, or export "
+            f"PYO3_PYTHON={sys.executable} before running cargo under src/rs"
         )
 
 

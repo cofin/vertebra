@@ -26,7 +26,9 @@ __all__ = (
     "RealtimeRequest",
     "collect_realtime_mounts",
     "encode_reply",
+    "ingress_eligible_mounts",
     "ingress_realtime_prefixes",
+    "served_realtime_mounts",
     "shared_connections",
 )
 
@@ -91,6 +93,29 @@ def collect_realtime_mounts(
         elif isinstance(target, App):
             found.extend(collect_realtime_mounts(target.mounts, parent=joined))
     return sorted(found, key=lambda pair: len(pair[0]), reverse=True)
+
+
+def ingress_eligible_mounts(
+    found: Sequence[tuple[str, LiveStateTicketMount]],
+) -> list[tuple[str, LiveStateTicketMount]]:
+    """Drop root-prefixed mounts, which the ingress cannot route, so they keep serving over ASGI.
+
+    Args:
+        found: ``(prefix, mount)`` pairs, as ``collect_realtime_mounts`` returns them.
+    """
+    return [pair for pair in found if pair[0] != "/"]
+
+
+def served_realtime_mounts(
+    mounts: Iterable[tuple[str, Any, str]], served: frozenset[str]
+) -> list[tuple[str, LiveStateTicketMount]]:
+    """Return the LiveState mounts under ``mounts`` that the ingress serves at one of ``served``.
+
+    Args:
+        mounts: ``(prefix, target, protocol)`` tuples as ``App.mounts`` holds them.
+        served: Prefixes from ``ingress_realtime_prefixes``.
+    """
+    return [pair for pair in ingress_eligible_mounts(collect_realtime_mounts(mounts)) if pair[0] in served]
 
 
 def ingress_realtime_prefixes() -> frozenset[str]:

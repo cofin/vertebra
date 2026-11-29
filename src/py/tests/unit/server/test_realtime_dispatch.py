@@ -13,7 +13,13 @@ from vertebra.framework._app import App
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
-from vertebra.server._realtime import RealtimeConnections, RealtimeRequest, collect_realtime_mounts, encode_reply
+from vertebra.server._realtime import (
+    RealtimeConnections,
+    RealtimeRequest,
+    collect_realtime_mounts,
+    encode_reply,
+    served_realtime_mounts,
+)
 from vertebra.utils.serializers import encode_msgpack_bytes
 
 ORIGIN = "tauri://localhost"
@@ -324,6 +330,17 @@ def test_collect_realtime_mounts_recurses_into_nested_app() -> None:
     app.mount("/api/", inner)
     app.mount("/lazy", "tests.missing:app")
     assert collect_realtime_mounts(app.mounts) == [("/api/live", nested), ("/rt", top)]
+
+
+def test_served_realtime_mounts_skip_root_prefix() -> None:
+    """A mount at ``/`` is never attached to the ingress, even when ``/`` is listed as served."""
+    root = _mount(_fixed(None))
+    live = _mount(_fixed(None))
+    app = App()
+    app.mount("/", root)
+    app.mount("/live", live)
+    assert served_realtime_mounts(app.mounts, frozenset({"/", "/live"})) == [("/live", live)]
+    assert getattr(root, "_ingress_prefix", None) is None
 
 
 def test_encode_reply_orders_topic_expiry_sends_and_publications() -> None:

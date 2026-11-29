@@ -6,6 +6,7 @@ import contextlib
 import functools
 import importlib.metadata
 import inspect
+import logging
 import os
 import sys
 import tomllib
@@ -17,7 +18,7 @@ import msgspec
 
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.framework._app import App
-from vertebra.server._realtime import collect_realtime_mounts
+from vertebra.server._realtime import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.utils.module_loader import import_app
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -37,6 +38,8 @@ __all__ = (
     "register_app_cli_plugins",
     "resolve_cli_app_path",
 )
+
+logger = logging.getLogger(__name__)
 
 AUTODISCOVER_PATHS: tuple[str, ...] = (
     "app.py",
@@ -630,10 +633,18 @@ def _attach_frontend_policy(app: App, raw: str | None) -> str | None:
 def _attach_realtime_mounts(app: App, raw: str | None) -> str | None:
     """Add one ``realtime_mounts`` entry per mounted ``LiveStateTicketMount`` to the offload JSON.
 
+    A mount at the root prefix ``/`` gets no entry and keeps serving its tickets and sockets over ASGI.
+
     Raises:
         ValueError: When the offload configuration is not a JSON object or two mounts share a prefix.
     """
-    found = collect_realtime_mounts(app.mounts)
+    collected = collect_realtime_mounts(app.mounts)
+    found = ingress_eligible_mounts(collected)
+    if len(found) < len(collected):
+        logger.info(
+            "LiveState mount at the root prefix '/' is served over ASGI, not the Vertebra ingress, "
+            "because the ingress routes realtime sockets by a non-root path prefix"
+        )
     if not found:
         return raw
     prefixes = [prefix for prefix, _mount in found]

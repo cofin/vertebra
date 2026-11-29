@@ -12,7 +12,7 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
-from typing import Any, Final, cast
+from typing import Any, cast
 
 import msgspec
 
@@ -30,8 +30,6 @@ __all__ = (
 )
 
 BackendInferenceCallable = Callable[[list[str], int], list[list[float]]]
-
-_POSIXSHMEM: Final[Any] = importlib.import_module("_posixshmem")
 
 
 class EmbeddingBrokerConfig(msgspec.Struct, frozen=True, gc=False):
@@ -573,7 +571,9 @@ def _unlink_shm_segment(shm_name: str) -> None:
     """Best-effort `shm_unlink` of a POSIX named embedding slab segment.
 
     Unlinks by segment name rather than through a `/dev/shm` path so cleanup also works on macOS,
-    which keeps POSIX shared memory in a kernel namespace with no filesystem mount.
+    which keeps POSIX shared memory in a kernel namespace with no filesystem mount. `_posixshmem`
+    is imported here rather than at module import because it does not exist on Windows, where
+    named mappings vanish with their last handle and there is nothing to unlink.
 
     Args:
         shm_name: Segment name with or without the leading `/`.
@@ -581,8 +581,12 @@ def _unlink_shm_segment(shm_name: str) -> None:
     clean_name = shm_name.lstrip("/")
     if not clean_name:
         return
+    try:
+        posixshmem = importlib.import_module("_posixshmem")
+    except ImportError:
+        return
     with contextlib.suppress(OSError):
-        _POSIXSHMEM.shm_unlink(f"/{clean_name}")
+        posixshmem.shm_unlink(f"/{clean_name}")
 
 
 def _run_sidecar_worker_main() -> None:

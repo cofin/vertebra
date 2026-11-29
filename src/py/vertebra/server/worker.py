@@ -71,8 +71,8 @@ from vertebra.server._protocol import InterfaceMode, detect_interface
 from vertebra.server._realtime import (
     RealtimeConnections,
     RealtimeRequest,
-    collect_realtime_mounts,
     ingress_realtime_prefixes,
+    served_realtime_mounts,
     shared_connections,
 )
 from vertebra.server._rsgi._adapter import RsgiAdapter
@@ -540,11 +540,7 @@ class Worker:
             for _prefix, app_obj, protocol in resolved_mounts
         ]
         served_realtime = ingress_realtime_prefixes()
-        realtime_mounts = (
-            [pair for pair in collect_realtime_mounts(resolved_mounts) if pair[0] in served_realtime]
-            if served_realtime
-            else []
-        )
+        realtime_mounts = served_realtime_mounts(resolved_mounts, served_realtime) if served_realtime else []
         self._realtime = shared_connections(realtime_mounts) if realtime_mounts else None
         has_async_handlers = any(spec.is_async for spec in compiled_handlers.values())
         has_sync_thread = any(spec.sync_to_thread for spec in compiled_handlers.values())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Self
 
+from vertebra._typing import PreconditionError
 from vertebra.cache._sync import (
     _APPEND_CAPPED_SCRIPT,
     _CAPPED_PROBES,
@@ -590,18 +591,28 @@ class AsyncCacheStore(_BaseCacheStore):
         return new_val, remaining
 
     async def _store_get(self, key: str) -> tuple[float | None, bytes] | None:
-        assert self._store is not None
-        store_key = _object_store_key(self._ns_dir, key)
-        try:
-            raw = await self._store.get(store_key)
-        except FileNotFoundError:
+        """Return ``(deadline, payload)`` for a live object, treating an expired one as missing.
+
+        The read path never deletes: an expired object stays until a conditional create
+        reclaims it, so a concurrent writer's fresh object is never removed.
+        """
+        found = await self._store_get_any(key)
+        if found is None:
             return None
-        deadline, payload = _decode_envelope(raw)
+        deadline, payload = found
         if deadline is not None and self._clock() >= deadline:
-            await self._store.delete(store_key)
             self._expirations += 1
             return None
         return deadline, payload
+
+    async def _store_get_any(self, key: str) -> tuple[float | None, bytes] | None:
+        """Return ``(deadline, payload)`` for ``key`` whether or not its deadline has passed."""
+        assert self._store is not None
+        try:
+            raw = await self._store.get(_object_store_key(self._ns_dir, key))
+        except FileNotFoundError:
+            return None
+        return _decode_envelope(raw)
 
     async def _store_put(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
@@ -613,16 +624,33 @@ class AsyncCacheStore(_BaseCacheStore):
         await self._store.put(store_key, _encode_envelope(value, deadline))
 
     async def _store_create(self, key: str, envelope: bytes) -> bool:
-        """Create ``key`` only when absent with a conditional put, replacing an expired object once."""
+        """Create ``key`` only when absent or expired, returning whether this call created it.
+
+        An existing object is replaced only through an ``if_match`` put against the ETag of
+        the expired version that was read, so of two writers reclaiming one expired object
+        exactly one succeeds and the other's fresh object is never overwritten or deleted.
+        """
         assert self._store is not None
         store_key = _object_store_key(self._ns_dir, key)
         for _ in range(2):
             try:
                 await self._store.put(store_key, envelope, if_not_exists=True)
             except FileExistsError:
-                if await self._store_get(key) is not None:
-                    return False
+                pass
+            else:
+                return True
+            try:
+                etag = (await self._store.head(store_key)).etag
+                raw = await self._store.get(store_key)
+            except FileNotFoundError:
                 continue
+            deadline, _ = _decode_envelope(raw)
+            if etag is None or deadline is None or self._clock() < deadline:
+                return False
+            try:
+                await self._store.put(store_key, envelope, if_match=etag)
+            except (PreconditionError, FileNotFoundError, FileExistsError):
+                return False
             return True
         return False
 
@@ -651,7 +679,7 @@ class AsyncCacheStore(_BaseCacheStore):
             raise RuntimeError(f"capped log {key!r} found no free slot after {_CAPPED_PROBES} probes")
         await self._store_put_deadline(_capped_head_key(key), f"{seq}:{maxlen}".encode("ascii"), deadline)
         if seq > maxlen:
-            await self._delete_l2(_capped_slot_key(key, seq - maxlen))
+            await self._store_delete(_capped_slot_key(key, seq - maxlen))
         return seq
 
     async def _store_read_capped(self, key: str) -> tuple[int, list[bytes]]:
@@ -661,7 +689,7 @@ class AsyncCacheStore(_BaseCacheStore):
         last = await self._store_capped_top(key, head[0])
         entries: list[bytes] = []
         for seq in range(last, max(0, last - head[1]), -1):
-            found = await self._store_get(_capped_slot_key(key, seq))
+            found = await self._store_get_any(_capped_slot_key(key, seq))
             if found is None:
                 break
             entries.append(found[1])
@@ -674,9 +702,14 @@ class AsyncCacheStore(_BaseCacheStore):
             return False
         last = await self._store_capped_top(key, head[0])
         for seq in range(max(1, last - head[1] + 1), last + 1):
-            await self._delete_l2(_capped_slot_key(key, seq))
-        await self._delete_l2(_capped_head_key(key))
+            await self._store_delete(_capped_slot_key(key, seq))
+        await self._store_delete(_capped_head_key(key))
         return True
+
+    async def _store_delete(self, key: str) -> None:
+        """Delete the object behind ``key`` regardless of its deadline."""
+        assert self._store is not None
+        await self._store.delete(_object_store_key(self._ns_dir, key))
 
     async def _store_delete_prefix(self, prefix: str) -> int:
         assert self._store is not None

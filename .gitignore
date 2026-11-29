@@ -56,9 +56,7 @@ docs/requirements/inputs/*
 .geminiignore
 src/rs/target
 .cargo/
-!src/rs/.cargo/
-src/rs/.cargo/*
-!src/rs/.cargo/config.toml
+src/rs/.cargo/
 .npmrc
 src/ts/vertebra-client/.npmrc
 **/*/bun.lockb

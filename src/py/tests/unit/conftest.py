@@ -7,7 +7,7 @@ import socket
 import socketserver
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import pytest
@@ -141,6 +141,8 @@ class Resp3FakeServer:
         self._scripts: dict[str, str] = {}
         self._subscriptions: dict[socket.socket, set[tuple[str, bytes]]] = {}
         self._commands: list[list[bytes]] = []
+        self._lists: dict[bytes, list[bytes]] = {}
+        self.clock: Callable[[], float] = time.monotonic
         self._server = _Server(("127.0.0.1", 0), _Handler)
         self._server.owner = self
         self._thread = threading.Thread(
@@ -187,18 +189,36 @@ class Resp3FakeServer:
     def _purge_expired(self, key: bytes) -> None:
         """Evict key if its monotonic deadline has passed."""
         exp = self._expiries.get(key)
-        if exp is not None and time.monotonic() >= exp:
+        if exp is not None and self.clock() >= exp:
             self._values.pop(key, None)
             self._expiries.pop(key, None)
+            self._lists.pop(key, None)
         if key in self._hashes:
             fields = list(self._hashes[key])
             for f in fields:
                 f_exp = self._field_expiries.get((key, f))
-                if f_exp is not None and time.monotonic() >= f_exp:
+                if f_exp is not None and self.clock() >= f_exp:
                     self._hashes[key].pop(f, None)
                     self._field_expiries.pop((key, f), None)
             if not self._hashes[key]:
                 self._hashes.pop(key, None)
+
+    def _capped_script(self, script: str, keys: list[bytes], args: list[bytes]) -> object:
+        """Run the cache capped-log append or read script against the in-process list and counter."""
+        log_key, seq_key = keys[0], keys[1]
+        if "LRANGE" in script:
+            return [self._values.get(seq_key, b"0"), list(self._lists.get(log_key, []))]
+        seq = int(self._values.get(seq_key, b"0")) + 1
+        self._values[seq_key] = str(seq).encode("ascii")
+        entries = self._lists.setdefault(log_key, [])
+        entries.append(args[0])
+        del entries[: max(0, len(entries) - int(args[1]))]
+        ttl_ms = int(args[2])
+        if ttl_ms > 0:
+            deadline = self.clock() + ttl_ms / 1000.0
+            self._expiries[log_key] = deadline
+            self._expiries[seq_key] = deadline
+        return seq
 
     def _extract_hash_fields(self, args: list[bytes], start_idx: int) -> list[bytes]:
         """Extract hash field names, skipping conditions and FIELDS count if present."""
@@ -232,9 +252,9 @@ class Resp3FakeServer:
                 while idx + 1 < len(args):
                     opt = args[idx].decode("ascii", errors="replace").upper()
                     if opt == "EX":
-                        self._expiries[key] = time.monotonic() + float(int(args[idx + 1]))
+                        self._expiries[key] = self.clock() + float(int(args[idx + 1]))
                     elif opt == "PX":
-                        self._expiries[key] = time.monotonic() + int(args[idx + 1]) / 1000.0
+                        self._expiries[key] = self.clock() + int(args[idx + 1]) / 1000.0
                     idx += 2
                 return _encode("OK")
             case "DEL" | "UNLINK":
@@ -242,7 +262,7 @@ class Resp3FakeServer:
                 for key in args[1:]:
                     self._purge_expired(key)
                     self._expiries.pop(key, None)
-                    if self._values.pop(key, None) is not None:
+                    if self._values.pop(key, None) is not None or self._lists.pop(key, None) is not None:
                         removed += 1
                 return _encode(removed)
             case "PTTL":
@@ -253,7 +273,7 @@ class Resp3FakeServer:
                 exp = self._expiries.get(key)
                 if exp is None:
                     return _encode(-1)
-                return _encode(max(1, int((exp - time.monotonic()) * 1000)))
+                return _encode(max(1, int((exp - self.clock()) * 1000)))
             case "HSET":
                 key = args[1]
                 h = self._hashes.setdefault(key, {})
@@ -291,7 +311,7 @@ class Resp3FakeServer:
                 res: list[int] = []
                 for f in self._extract_hash_fields(args, 3):
                     if f in h:
-                        self._field_expiries[(key, f)] = time.monotonic() + ttl
+                        self._field_expiries[(key, f)] = self.clock() + ttl
                         res.append(1)
                     else:
                         res.append(-2)
@@ -304,7 +324,7 @@ class Resp3FakeServer:
                 res = []
                 for f in self._extract_hash_fields(args, 3):
                     if f in h:
-                        self._field_expiries[(key, f)] = time.monotonic() + ttl_ms / 1000.0
+                        self._field_expiries[(key, f)] = self.clock() + ttl_ms / 1000.0
                         res.append(1)
                     else:
                         res.append(-2)
@@ -317,7 +337,7 @@ class Resp3FakeServer:
                 res = []
                 for f in self._extract_hash_fields(args, 3):
                     if f in h:
-                        self._field_expiries[(key, f)] = time.monotonic() + max(0.0, unix_sec - time.time())
+                        self._field_expiries[(key, f)] = self.clock() + max(0.0, unix_sec - time.time())
                         res.append(1)
                     else:
                         res.append(-2)
@@ -330,7 +350,7 @@ class Resp3FakeServer:
                 res = []
                 for f in self._extract_hash_fields(args, 3):
                     if f in h:
-                        self._field_expiries[(key, f)] = time.monotonic() + max(0.0, unix_ms / 1000.0 - time.time())
+                        self._field_expiries[(key, f)] = self.clock() + max(0.0, unix_ms / 1000.0 - time.time())
                         res.append(1)
                     else:
                         res.append(-2)
@@ -344,7 +364,7 @@ class Resp3FakeServer:
                     if f not in h:
                         res.append(-2)
                     elif (key, f) in self._field_expiries:
-                        res.append(max(1, int(self._field_expiries[(key, f)] - time.monotonic())))
+                        res.append(max(1, int(self._field_expiries[(key, f)] - self.clock())))
                     else:
                         res.append(-1)
                 return _encode(res)
@@ -357,7 +377,7 @@ class Resp3FakeServer:
                     if f not in h:
                         res.append(-2)
                     elif (key, f) in self._field_expiries:
-                        res.append(max(1, int((self._field_expiries[(key, f)] - time.monotonic()) * 1000)))
+                        res.append(max(1, int((self._field_expiries[(key, f)] - self.clock()) * 1000)))
                     else:
                         res.append(-1)
                 return _encode(res)
@@ -393,6 +413,7 @@ class Resp3FakeServer:
                 self._expiries.clear()
                 self._hashes.clear()
                 self._field_expiries.clear()
+                self._lists.clear()
                 return _encode("OK")
             case "EVALSHA":
                 sha = args[1].decode("ascii")
@@ -404,6 +425,8 @@ class Resp3FakeServer:
                 script_args = args[3 + numkeys :]
                 for key in keys:
                     self._purge_expired(key)
+                if "RPUSH" in script or "LRANGE" in script:
+                    return _encode(self._capped_script(script, keys, script_args))
                 return _encode(_script_result(script, keys, script_args, self._values))
             case "EVAL":
                 script = args[1].decode("utf-8")
@@ -414,6 +437,8 @@ class Resp3FakeServer:
                 script_args = args[3 + numkeys :]
                 for key in keys:
                     self._purge_expired(key)
+                if "RPUSH" in script or "LRANGE" in script:
+                    return _encode(self._capped_script(script, keys, script_args))
                 return _encode(_script_result(script, keys, script_args, self._values))
             case "SCRIPT":
                 subcmd = args[1].decode("ascii", errors="replace").upper() if len(args) > 1 else ""

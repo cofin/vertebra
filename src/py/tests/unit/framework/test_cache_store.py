@@ -7,7 +7,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -586,8 +586,7 @@ def test_append_capped_refreshes_ttl_and_expired_log_restarts(backend_kind: str,
         now[0] += 8.0
         sync_store.append_capped("log", b"b", maxlen=4, ttl=10.0)
         now[0] += 8.0
-        retained = [b"b"] if backend_kind == "file" else [b"a", b"b"]
-        assert sync_store.read_capped("log") == (2, retained)
+        assert sync_store.read_capped("log") == (2, [b"a", b"b"])
         now[0] += 20.0
         assert sync_store.read_capped("log") == (0, [])
         assert sync_store.append_capped("log", b"c", maxlen=4, ttl=10.0) == 1
@@ -724,3 +723,189 @@ async def test_relay_listener_rejects_non_driver_schemes(tmp_path: Path) -> None
         store = AsyncCacheStore(url)
         with pytest.raises(ValueError, match="relay_listener"):
             await anext(store.relay_listener("vtb:*"))
+
+
+class _RacingSyncObjectStore:
+    """Object-store proxy forcing two threads to reclaim one expired object in the losing order.
+
+    Both threads read the expired object before either writes; every write by the ``loser``
+    thread except its first ``if_not_exists`` attempt waits until the ``winner`` has returned.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        import threading
+
+        self._inner = inner
+        self._reads = threading.Barrier(2, timeout=5.0)
+        self._seen: set[str] = set()
+        self.winner_done = threading.Event()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _thread(self) -> str:
+        import threading
+
+        return threading.current_thread().name
+
+    def get(self, path: str, **kwargs: Any) -> bytes:
+        name = self._thread()
+        if name in {"winner", "loser"} and name not in self._seen:
+            self._seen.add(name)
+            self._reads.wait()
+        return cast("bytes", self._inner.get(path, **kwargs))
+
+    def put(self, path: str, data: bytes, **kwargs: Any) -> Any:
+        if self._thread() == "loser" and not kwargs.get("if_not_exists"):
+            self.winner_done.wait(timeout=5.0)
+        return self._inner.put(path, data, **kwargs)
+
+    def delete(self, path: str) -> None:
+        if self._thread() == "loser":
+            self.winner_done.wait(timeout=5.0)
+        self._inner.delete(path)
+
+
+class _RacingAsyncObjectStore:
+    """Async counterpart of ``_RacingSyncObjectStore`` keyed by task name."""
+
+    def __init__(self, inner: Any) -> None:
+        import asyncio
+
+        self._inner = inner
+        self._reads = asyncio.Barrier(2)
+        self._seen: set[str] = set()
+        self.winner_done = asyncio.Event()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _task(self) -> str:
+        import asyncio
+
+        task = asyncio.current_task()
+        return task.get_name() if task is not None else ""
+
+    async def get(self, path: str, **kwargs: Any) -> bytes:
+        import asyncio
+
+        name = self._task()
+        if name in {"winner", "loser"} and name not in self._seen:
+            self._seen.add(name)
+            await asyncio.wait_for(self._reads.wait(), 5.0)
+        return cast("bytes", await self._inner.get(path, **kwargs))
+
+    async def put(self, path: str, data: bytes, **kwargs: Any) -> Any:
+        import asyncio
+
+        if self._task() == "loser" and not kwargs.get("if_not_exists"):
+            await asyncio.wait_for(self.winner_done.wait(), 5.0)
+        return await self._inner.put(path, data, **kwargs)
+
+    async def delete(self, path: str) -> None:
+        import asyncio
+
+        if self._task() == "loser":
+            await asyncio.wait_for(self.winner_done.wait(), 5.0)
+        await self._inner.delete(path)
+
+
+@pytest.mark.parametrize("object_backend", ["file", "memory"])
+def test_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: Path) -> None:
+    """Two threads reclaiming one expired key: exactly one ``add`` wins and its value survives."""
+    import threading
+
+    from vertebra.storage import SyncObjectStore
+
+    root = tmp_path / "store"
+    root.mkdir()
+    now = [100.0]
+    store = SyncCacheStore(f"file://{root}", _clock=lambda: now[0])
+    if object_backend == "memory":
+        store._store = SyncObjectStore(f"memory://race-{uuid.uuid4().hex[:8]}")
+    assert store.add("slot", b"old", ttl=5.0) is True
+    now[0] += 10.0
+    racing = _RacingSyncObjectStore(store._store)
+    store._store = racing  # type: ignore[assignment]
+    results: dict[str, bool] = {}
+
+    def claim(name: str) -> None:
+        results[name] = store.add("slot", name.encode(), ttl=60.0)
+        if name == "winner":
+            racing.winner_done.set()
+
+    threads = [threading.Thread(target=claim, args=(name,), name=name) for name in ("loser", "winner")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert results == {"winner": True, "loser": False}
+    assert store.get("slot") == b"winner"
+    store.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("object_backend", ["file", "memory"])
+async def test_async_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: Path) -> None:
+    """Two tasks reclaiming one expired key: exactly one ``add`` wins and its value survives."""
+    import asyncio
+
+    from vertebra.storage import AsyncObjectStore
+
+    root = tmp_path / "store"
+    root.mkdir()
+    now = [100.0]
+    store = AsyncCacheStore(f"file://{root}", _clock=lambda: now[0])
+    if object_backend == "memory":
+        store._store = AsyncObjectStore(f"memory://race-{uuid.uuid4().hex[:8]}")
+    assert await store.add("slot", b"old", ttl=5.0) is True
+    now[0] += 10.0
+    racing = _RacingAsyncObjectStore(store._store)
+    store._store = racing  # type: ignore[assignment]
+
+    async def claim(name: str) -> bool:
+        added = await store.add("slot", name.encode(), ttl=60.0)
+        if name == "winner":
+            racing.winner_done.set()
+        return added
+
+    loser = asyncio.create_task(claim("loser"), name="loser")
+    winner = asyncio.create_task(claim("winner"), name="winner")
+    assert list(await asyncio.wait_for(asyncio.gather(winner, loser), 10.0)) == [True, False]
+    assert await store.get("slot") == b"winner"
+    await store.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flavor", ["sync", "async"])
+@pytest.mark.parametrize("backend_kind", ["memory", "resp", "file"])
+async def test_append_capped_keeps_retained_entries_while_log_ttl_is_refreshed(
+    backend_kind: str, flavor: str, tmp_path: Path, resp3_server: Resp3FakeServer
+) -> None:
+    """Appends at t=0 and t=50 with ``ttl=60`` both read back at t=70 and expire together at t=111."""
+    now = [1000.0]
+    resp3_server.clock = lambda: now[0]
+    with ExitStack() as stack:
+        if backend_kind == "resp":
+            sync_store = SyncCacheStore(resp3_server.redis_url, key_prefix="vtb:capped:")
+            async_store = AsyncCacheStore(resp3_server.redis_url, key_prefix="vtb:capped:")
+        else:
+            sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack, clock=lambda: now[0])
+        if flavor == "sync":
+            sync_store.append_capped("log", b"a", maxlen=4, ttl=60.0)
+            now[0] += 50.0
+            sync_store.append_capped("log", b"b", maxlen=4, ttl=60.0)
+            now[0] += 20.0
+            assert sync_store.read_capped("log") == (2, [b"a", b"b"])
+            now[0] += 41.0
+            assert sync_store.read_capped("log") == (0, [])
+        else:
+            await async_store.append_capped("log", b"a", maxlen=4, ttl=60.0)
+            now[0] += 50.0
+            await async_store.append_capped("log", b"b", maxlen=4, ttl=60.0)
+            now[0] += 20.0
+            assert await async_store.read_capped("log") == (2, [b"a", b"b"])
+            now[0] += 41.0
+            assert await async_store.read_capped("log") == (0, [])
+        sync_store.close()
+        await async_store.aclose()

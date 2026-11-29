@@ -753,3 +753,20 @@ async def test_embedding_broker_sidecar_cancellation_kills_stale_pipe_and_recove
         assert [name for name in generated_names if shm_exists(name)] == []
     finally:
         await broker.close()
+
+
+def test_embeddings_import_without_posixshmem() -> None:
+    """``vertebra.embeddings`` imports and segment cleanup is a no-op where ``_posixshmem`` is absent (Windows)."""
+    import subprocess
+
+    script = (
+        "import sys; "
+        "sys.modules['_posixshmem'] = None; "
+        "from vertebra.embeddings import StaticEmbedder; "
+        "from vertebra.embeddings._broker import _unlink_shm_segment; "
+        "_unlink_shm_segment('/vtb-missing-segment'); "
+        "print(StaticEmbedder.__name__)"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "StaticEmbedder"
