@@ -76,7 +76,7 @@ records, cursor = await core.task_store.list_for_owner(owner_id)
 
 Stateless list methods (`server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`, `skills/list`) serve encoded result pages from a bounded cache and answer `If-None-Match` with `304` before dispatch. Requests with a catalog scope, a tool-projecting binding, protected skills, or parameters other than `cursor` and `_meta` are built per request.
 
-`MCPToolBridge.from_agent_card` and `a2a_card_to_mcp_tools` require a `transport` or `client`; use `MCPToolBridge(card)` as an async context manager to let the bridge own a pooled client. See the [Agent Runtime reference](agent.md#agent-to-agent-protocol-bridges).
+`MCPToolBridge.from_agent_card` and `a2a_card_to_mcp_tools` require a `transport` or `client`; use `MCPToolBridge(card)` as an async context manager to let the bridge own a pooled client. See the [Agent Runtime reference](agent/a2a.md#protocol-bridges).
 
 ::: vertebra.agent.mcp.sessions.CacheMCPSessionStore
     options:

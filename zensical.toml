@@ -90,9 +90,20 @@ nav = [
       { "@vertebra/client (TypeScript)" = "reference/typescript-client.md" },
     ] },
     { "Agents & Native SDKs" = [
-      { "Agent Runtime (MCP & A2A)" = "reference/agent.md" },
+      { "Agent Runtime (MCP & A2A)" = [
+        { "Overview" = "reference/agent/index.md" },
+        { "Runtime, Providers & Tools" = "reference/agent/runtime.md" },
+        { "A2A Protocol & Bridges" = "reference/agent/a2a.md" },
+        { "Workflows, Checkpoints & Sessions" = "reference/agent/workflows.md" },
+      ] },
       { "Model Context Protocol" = "reference/mcp.md" },
-      { "PyO3 Native Stubs" = "reference/native-stubs.md" },
+      { "PyO3 Native Stubs" = [
+        { "Overview" = "reference/native-stubs/index.md" },
+        { "Core Runtime & Protocol Views" = "reference/native-stubs/core.md" },
+        { "Outbound HTTP & Provider Streams" = "reference/native-stubs/http.md" },
+        { "Bundler & QuickJS SSR" = "reference/native-stubs/bundler.md" },
+        { "Storage & Database Drivers" = "reference/native-stubs/data.md" },
+      ] },
     ] },
   ] },
 ]

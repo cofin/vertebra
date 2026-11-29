@@ -1,6 +1,6 @@
 # Model Context Protocol (MCP, Skills & Stdio)
 
-Expose typed Python functions, prompt templates, resources, and `SKILL.md` bundles over the Model Context Protocol, covering both stateless HTTP (2026-07-28) and Streamable HTTP sessions (2025-11-25, 2025-06-18, 2025-03-26). See [A2A, WebMCP & Workflows](a2a-and-workflows.md), [Vector Embeddings & Slabs](embeddings-and-vectors.md), and the [Agent API Reference](../reference/agent.md) for companion AI subsystems.
+Expose typed Python functions, prompt templates, resources, and `SKILL.md` bundles over the Model Context Protocol, covering both stateless HTTP (2026-07-28) and Streamable HTTP sessions (2025-11-25, 2025-06-18, 2025-03-26). See [A2A, WebMCP & Workflows](a2a-and-workflows.md), [Vector Embeddings & Slabs](embeddings-and-vectors.md), and the [Agent API Reference](../reference/agent/index.md) for companion AI subsystems.
 
 ## Subsystem Overview
 

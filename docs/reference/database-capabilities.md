@@ -4,7 +4,7 @@ Database adapters own their notification, change-stream, queue-store, and agent 
 
 ## Agent Tool Providers
 
-Pass a provider to [`build_tools`](agent.md) to expose typed database operations to an agent. Constructing providers and registering tools opens no database connection.
+Pass a provider to [`build_tools`](agent/runtime.md#provider-tools) to expose typed database operations to an agent. Constructing providers and registering tools opens no database connection.
 
 ::: vertebra.db.adapters.bigquery.tools.BigQueryToolProvider
     options:
