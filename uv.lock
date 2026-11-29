@@ -5665,7 +5665,6 @@ dev = [
     { name = "maturin" },
     { name = "mypy" },
     { name = "pandas" },
-    { name = "polars" },
     { name = "protobuf" },
     { name = "pyarrow" },
     { name = "pydantic" },
@@ -5704,6 +5703,9 @@ lint = [
     { name = "pyright" },
     { name = "ruff" },
 ]
+polars = [
+    { name = "polars" },
+]
 postgres-bench = [
     { name = "asyncpg", marker = "python_full_version < '3.14'" },
     { name = "psycopg", extra = ["binary"], marker = "python_full_version < '3.14'" },
@@ -5732,7 +5734,6 @@ test = [
     { name = "litestar-security" },
     { name = "litestar-vite" },
     { name = "pandas" },
-    { name = "polars" },
     { name = "protobuf" },
     { name = "pyarrow" },
     { name = "pydantic" },
@@ -5850,7 +5851,6 @@ dev = [
     { name = "maturin", specifier = ">=1.5,<2" },
     { name = "mypy" },
     { name = "pandas", specifier = ">=2.2" },
-    { name = "polars", specifier = ">=1.0.0" },
     { name = "protobuf", specifier = ">=5.0" },
     { name = "pyarrow", specifier = ">=18.0.0" },
     { name = "pydantic", specifier = ">=2.9.0" },
@@ -5887,6 +5887,7 @@ lint = [
     { name = "pyright", specifier = "==1.1.414" },
     { name = "ruff" },
 ]
+polars = [{ name = "polars", specifier = ">=1.0.0" }]
 postgres-bench = [
     { name = "asyncpg", marker = "python_full_version < '3.14'", specifier = ">=0.30" },
     { name = "psycopg", extras = ["binary"], marker = "python_full_version < '3.14'", specifier = ">=3.2,<3.4" },
@@ -5915,7 +5916,6 @@ test = [
     { name = "litestar-security", specifier = ">=0.6.0" },
     { name = "litestar-vite", specifier = ">=0.32.0" },
     { name = "pandas", specifier = ">=2.2" },
-    { name = "polars", specifier = ">=1.0.0" },
     { name = "protobuf", specifier = ">=5.0" },
     { name = "pyarrow", specifier = ">=18.0.0" },
     { name = "pydantic", specifier = ">=2.9.0" },
