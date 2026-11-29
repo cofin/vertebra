@@ -21,7 +21,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 ### Removed
 
 - Removed the built-in `vertebra.agent.okf` and `vertebra.agent.knowledge_catalog` modules and their agent package exports. Use the [Open Knowledge Format tooling](https://github.com/open-knowledge-format/open-knowledge-format) for bundles and [Google Cloud Data Agent Kit](https://docs.cloud.google.com/knowledge-catalog/docs/curate-context-sets-data-agent-kit) for publishing context sets.
-- Removed the `httpx`, `bedrock`, and `google-genai` extras. `BedrockProvider(client=<boto3 client>)` and `GoogleGenAIProvider(client=<genai.Client>)` no longer accept SDK clients; pass an `AsyncHttpClient` or nothing. `UrllibBridgeTransport` is removed; the stdio bridge uses `PooledBridgeTransport`.
+- Removed the `httpx`, `bedrock`, and `google-genai` extras. `BedrockProvider(client=<boto3 client>)` and `GoogleGenAIProvider(client=<genai.Client>)` no longer accept SDK clients; pass an `AsyncHttpClient` or nothing. `UrllibBridgeTransport` is removed; the stdio bridge uses `PooledBridgeTransport`. Removed the `httpx2` extra. `PushNotificationDispatcher(transport=...)` is removed; `http_client` takes any `AsyncHttpRequester`, deliveries go to the configured URL on one native client that enforces the public address policy at connect time, and an injected `AsyncHttpClient` must use `address_policy="public"` unless `allow_insecure_webhooks` is set. `MCPTokenProvider(client=...)` and `discover_mcp_oauth_metadata(client=...)` take an `AsyncHttpRequester` and default to a native client.
 
 ## 0.5.0
 

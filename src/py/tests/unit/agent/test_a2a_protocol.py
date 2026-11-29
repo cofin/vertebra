@@ -5,9 +5,10 @@ from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any, cast
 
 import anyio
-import httpx2
 import pytest
 
+from tests.unit._wire import StubRequester
+from vertebra._vertebra import HttpResponse
 from vertebra.agent.a2a import (
     A2AConfig,
     A2AHttpHandler,
@@ -805,10 +806,10 @@ def test_a2a_push_dispatcher_rejects_internal_and_mixed_dns_records(
 
 
 @pytest.mark.anyio
-async def test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding(
+async def test_a2a_push_dispatcher_sends_to_validated_url_and_blocks_dns_rebinding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify dispatch pins outbound requests to the resolved IP with Host/SNI and, with no DNS cache, blocks swaps."""
+    """Verify dispatch posts to the validated hostname URL and, with no DNS cache, rejects a swap to a private IP."""
     current_ips = ["93.184.216.34"]
     monkeypatch.setattr(
         socket,
@@ -817,14 +818,8 @@ async def test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding(
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443)) for ip in current_ips
         ],
     )
-    recorded_requests: list[httpx2.Request] = []
-
-    def _mock_handler(request: httpx2.Request) -> httpx2.Response:
-        recorded_requests.append(request)
-        return httpx2.Response(202, json={"ok": True})
-
-    transport = httpx2.MockTransport(_mock_handler)
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=False, transport=transport, dns_ttl_seconds=0)
+    webhook = StubRequester(lambda *_: HttpResponse(202, content=b'{"ok": true}'))
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=False, http_client=webhook, dns_ttl_seconds=0)
     dispatcher.set_config(
         "task-pin-1",
         PushNotificationConfig(url="https://webhook.example.com/hooks/a2a", token="test-token-placeholder"),
@@ -838,18 +833,16 @@ async def test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding(
     )
     await dispatcher.dispatch("task-pin-1", event)
 
-    assert len(recorded_requests) == 1
-    sent_req = recorded_requests[0]
-    assert sent_req.url.host == "93.184.216.34"
-    assert sent_req.url.path == "/hooks/a2a"
-    assert sent_req.headers["Host"] == "webhook.example.com"
-    assert sent_req.headers["Authorization"] == "Bearer test-token-placeholder"
-    assert sent_req.extensions.get("sni_hostname") == "webhook.example.com"
+    assert len(webhook.calls) == 1
+    method, url, headers, _ = webhook.calls[0]
+    assert (method, url) == ("POST", "https://webhook.example.com/hooks/a2a")
+    assert dict(headers)["Authorization"] == "Bearer test-token-placeholder"
+    assert "Host" not in dict(headers)
 
     current_ips[:] = ["169.254.169.254"]
     with pytest.raises(ValueError, match="disallowed IP"):
         await dispatcher.dispatch("task-pin-1", event)
-    assert len(recorded_requests) == 1
+    assert len(webhook.calls) == 1
 
 
 def _sample_card(route_path: str = "/a2a") -> AgentCard:

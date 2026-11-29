@@ -5672,9 +5672,6 @@ flask = [
 htmx = [
     { name = "litestar-htmx" },
 ]
-httpx2 = [
-    { name = "httpx2" },
-]
 iap = [
     { name = "pyjwt", extra = ["crypto"] },
 ]
@@ -5934,7 +5931,6 @@ requires-dist = [
     { name = "flask", marker = "extra == 'flask'", specifier = ">=3.0.0" },
     { name = "flask-caching", marker = "extra == 'flask'", specifier = ">=2.3.0" },
     { name = "google-adk", marker = "extra == 'adk'", specifier = ">=2.14.1" },
-    { name = "httpx2", marker = "extra == 'httpx2'", specifier = ">=2.16" },
     { name = "litestar", marker = "extra == 'litestar'", specifier = ">=2.15.0" },
     { name = "litestar-asyncapi", marker = "extra == 'asyncapi'", specifier = ">=0.2.0" },
     { name = "litestar-autowire", marker = "extra == 'autowire'", specifier = ">=0.2.0" },
@@ -5982,7 +5978,7 @@ requires-dist = [
     { name = "zstandard", marker = "extra == 'zstandard'", specifier = ">=0.23" },
     { name = "zuvloop", marker = "python_full_version >= '3.14' and extra == 'zuvloop'", specifier = ">=0.0.17" },
 ]
-provides-extras = ["sqlspec", "adk", "alchemy", "arrow", "pydantic", "attrs", "polars", "litestar", "starlette", "fastapi", "flask", "django", "django-spanner", "sqlalchemy-duckdb", "sqlalchemy-gcp", "queues", "security", "aws", "autowire", "email", "mcp", "a2a", "vite", "asyncapi", "htmx", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "httpx2", "numpy", "opentelemetry", "pandas", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
+provides-extras = ["sqlspec", "adk", "alchemy", "arrow", "pydantic", "attrs", "polars", "litestar", "starlette", "fastapi", "flask", "django", "django-spanner", "sqlalchemy-duckdb", "sqlalchemy-gcp", "queues", "security", "aws", "autowire", "email", "mcp", "a2a", "vite", "asyncapi", "htmx", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "opentelemetry", "pandas", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
 
 [package.metadata.requires-dev]
 bench = [

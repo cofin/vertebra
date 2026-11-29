@@ -97,16 +97,18 @@ signing key and its key ID come from the application. Supply an explicit public 
 
 Task updates reach webhooks through a background queue, so `send_message` and `cancel_task` return without waiting
 for delivery. Delivery is best-effort: events of one task arrive in order, a full queue drops new events, and
-`PushNotificationDispatcher.dropped` counts them. Each webhook host gets its own pooled `httpx2` client, and a
-validated DNS answer is reused for `dns_ttl_seconds`.
+`PushNotificationDispatcher.dropped` counts them. Deliveries share one native `AsyncHttpClient` across hosts and event
+loops and go to the configured URL, so TLS verifies the webhook hostname. Each URL is validated when it is registered
+and again before delivery, with a validated DNS answer reused for `dns_ttl_seconds`. The client then refuses to
+connect to a private, loopback, or link-local address and does not follow redirects, so a DNS answer that changes
+after validation cannot reach an internal service. `allow_insecure_webhooks=True` lifts the address checks for local
+development. An injected `http_client` may be any `AsyncHttpRequester`; an injected `AsyncHttpClient` must use
+`address_policy="public"` unless insecure webhooks are allowed.
 
 ```python
-import httpx2
-
 from vertebra.agent.a2a import A2AConfig, A2AService, PushNotificationDispatcher
 
 dispatcher = PushNotificationDispatcher(
-    transport=httpx2.AsyncHTTPTransport(retries=1),
     max_pending=1024,
     delivery_shards=4,
     dns_ttl_seconds=60.0,
@@ -119,7 +121,7 @@ await dispatcher.aclose()
 ```
 
 `drain()` waits for the events queued on the running loop. `aclose()` stops intake, drains for up to five seconds,
-and closes the clients the dispatcher built. `A2AService.aclose` closes a dispatcher the service built itself, and
+and closes the client the dispatcher built. `A2AService.aclose` closes a dispatcher the service built itself, and
 `AgentPlugin.mount_native` registers `aclose` as an app shutdown hook. Close a dispatcher you pass in yourself.
 
 ## Browser WebMCP & Protocol Bridges

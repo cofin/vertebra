@@ -21,10 +21,11 @@ import socket
 import time
 import urllib.parse
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from threading import Lock, RLock
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import msgspec
@@ -89,11 +90,11 @@ from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_transpo
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import SyncCacheStore
 from vertebra.cache._sync import _parse_url_scheme
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.http_client import AsyncHttpClient, HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
 if TYPE_CHECKING:
-    import httpx2
+    from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = (
     "CONTENT_TYPE_NOT_SUPPORTED",
@@ -118,7 +119,7 @@ EXTENDED_CARD_NOT_CONFIGURED: int = -32006
 _EVENT_MEMO_SIZE = 1024
 _TARGET_CACHE_SIZE = 1024
 _TARGET_FAILURE_SECONDS = 10.0
-_MAX_WEBHOOK_CLIENTS = 64
+_WEBHOOK_TIMEOUT_S = 10.0
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -316,8 +317,7 @@ class PushNotificationDispatcher:
         self,
         allow_insecure_webhooks: bool = False,
         *,
-        http_client: httpx2.AsyncClient | None = None,
-        transport: httpx2.AsyncBaseTransport | None = None,
+        http_client: AsyncHttpRequester | None = None,
         store: SyncCacheStore | None = None,
         cache_url: str | None = None,
         key_prefix: str = "vtb:a2a:push:",
@@ -329,12 +329,19 @@ class PushNotificationDispatcher:
         if max_pending < 1 or delivery_shards < 1 or dns_ttl_seconds < 0:
             msg = "max_pending and delivery_shards must be positive and dns_ttl_seconds non-negative"
             raise ValueError(msg)
+        if (
+            not allow_insecure_webhooks
+            and isinstance(http_client, AsyncHttpClient)
+            and http_client.address_policy != "public"
+        ):
+            msg = "Webhook client must use the public address policy"
+            raise ValueError(msg)
         self.allow_insecure_webhooks = allow_insecure_webhooks
         self.max_pending = max_pending
         self.delivery_shards = delivery_shards
         self.dns_ttl_seconds = dns_ttl_seconds
         self._http_client = http_client
-        self._transport = transport
+        self._owned_client: AsyncHttpClient | None = None
         self.key_prefix = key_prefix
         self.ttl_seconds = ttl_seconds
         self._owns_store = store is None and cache_url is not None
@@ -644,6 +651,7 @@ class PushNotificationDispatcher:
         loop = asyncio.get_running_loop()
         warn = False
         queued = start = False
+        index = 0
         with self._delivery_lock:
             if not self._accepting:
                 return False
@@ -683,7 +691,7 @@ class PushNotificationDispatcher:
             await asyncio.wait(running)
 
     async def aclose(self, *, timeout: float = 5.0) -> None:
-        """Stop intake, drain until `timeout`, cancel what remains, and close the clients built here.
+        """Stop intake, drain until `timeout`, cancel what remains, and close the client built here.
 
         Events still queued at the timeout are counted in `dropped`. An injected `http_client` is never
         closed.
@@ -700,7 +708,6 @@ class PushNotificationDispatcher:
             if not running or remaining <= 0:
                 break
             await asyncio.wait(running, timeout=remaining)
-        closing: list[Any] = []
         cancelled: list[asyncio.Task[None]] = []
         with self._delivery_lock:
             states, self._deliveries = self._deliveries, {}
@@ -711,19 +718,13 @@ class PushNotificationDispatcher:
                         queue.clear()
                     state.pending = 0
                     cancelled.extend(task for task in state.drainers if task is not None and not task.done())
-                    closing.extend(state.clients.values())
-                elif not state.loop.is_closed():
-                    for client in state.clients.values():
-                        with contextlib.suppress(RuntimeError):
-                            asyncio.run_coroutine_threadsafe(client.aclose(), state.loop)
-                state.clients.clear()
+            owned, self._owned_client = self._owned_client, None
         for task in cancelled:
             task.cancel()
         if cancelled:
             await asyncio.gather(*cancelled, return_exceptions=True)
-        for client in closing:
-            with contextlib.suppress(Exception):
-                await client.aclose()
+        if owned is not None:
+            owned.close()
 
     async def dispatch(self, task_id: str, event: A2ATaskUpdate, *, owner_id: str | None = None) -> None:
         """Deliver one event to the caller's registered webhooks and wait for the deliveries."""
@@ -771,67 +772,41 @@ class PushNotificationDispatcher:
             except Exception:
                 _LOGGER.exception("A2A webhook delivery failed for task %s", task_id)
 
-    def _client(self, scheme: str, host: str, port: int) -> httpx2.AsyncClient:
-        """Return the pooled client for one webhook host on the running loop.
+    def _client(self) -> AsyncHttpRequester:
+        """Return the injected requester, or the one pooled client this dispatcher owns.
 
-        Each `(scheme, host, port)` has its own client, so a pooled TLS connection never serves another
-        SNI host that resolves to the same address. At most 64 clients are kept per loop, in LRU order.
+        The owned client refuses redirects, ignores proxy environment variables, and, unless insecure
+        webhooks are allowed, connects only to public addresses: every address a webhook host resolves
+        to is checked at connect time, so a host that re-resolves to a private address is refused.
         """
         if self._http_client is not None:
             return self._http_client
-        httpx2_module = ensure_module("httpx2", package="httpx2", extra="httpx2")
-        loop = asyncio.get_running_loop()
-        key = (scheme, host, port)
-        evicted = None
         with self._delivery_lock:
-            state = self._delivery_state(loop)
-            client = state.clients.get(key)
-            if client is not None:
-                state.clients.move_to_end(key)
-                return cast("httpx2.AsyncClient", client)
-            client = httpx2_module.AsyncClient(transport=self._transport, timeout=10.0, follow_redirects=False)
-            state.clients[key] = client
-            if len(state.clients) > _MAX_WEBHOOK_CLIENTS:
-                _, evicted = state.clients.popitem(last=False)
-        if evicted is not None:
-            closing = loop.create_task(evicted.aclose())
-            self._background.add(closing)
-            closing.add_done_callback(self._background.discard)
-        return cast("httpx2.AsyncClient", client)
+            client = self._owned_client
+            if client is None:
+                client = self._owned_client = AsyncHttpClient(
+                    timeout_s=_WEBHOOK_TIMEOUT_S,
+                    follow_redirects=False,
+                    trust_env=False,
+                    address_policy="any" if self.allow_insecure_webhooks else "public",
+                )
+        return client
 
     async def _deliver(self, config: PushNotificationConfig, event: A2ATaskUpdate, *, v1: bool) -> None:
-        target = self._cached_target(config.url)
-        if target is None:
-            target = await anyio.to_thread.run_sync(self._resolve_target, config.url)
-        scheme, host, port, address = target.scheme, target.host, target.port, target.address
-        connect_host = f"[{address}]" if ":" in address else address
-        default_port = 443 if scheme == "https" else 80
-        target_url = (
-            f"{scheme}://{connect_host}:{port}{target.path}"
-            if port != default_port
-            else f"{scheme}://{connect_host}{target.path}"
-        )
-        host_header = f"{host}:{port}" if port != default_port else host
+        if self._cached_target(config.url) is None:
+            await anyio.to_thread.run_sync(self._resolve_target, config.url)
         serializer = self.event_serializer if v1 else None
         payload, media_type = (
             serializer(event) if serializer is not None else (encode_json_bytes(event), "application/json")
         )
-        headers: dict[str, str] = {"Content-Type": media_type, "Host": host_header}
+        headers: dict[str, str] = {"Content-Type": media_type}
         if v1 and config.authentication is not None and config.authentication.credentials:
             headers["Authorization"] = f"{config.authentication.schemes[0]} {config.authentication.credentials}"
         elif config.token:
             headers["Authorization"] = f"Bearer {config.token}"
-        extensions = {"sni_hostname": host} if scheme == "https" else {}
-        client = self._client(scheme, host, port)
-        httpx2_module = ensure_module("httpx2", package="httpx2", extra="httpx2")
-        with contextlib.suppress(httpx2_module.HTTPError):
-            await client.post(
-                target_url,
-                content=payload,
-                headers=headers,
-                extensions=extensions,
-                follow_redirects=False,
-                timeout=10.0,
+        with contextlib.suppress(HttpClientError):
+            await self._client().request(
+                "POST", config.url, headers=headers, body=payload, timeout_s=_WEBHOOK_TIMEOUT_S
             )
 
 
@@ -846,15 +821,14 @@ class _WebhookTarget(msgspec.Struct, frozen=True, gc=False):
 
 
 class _LoopDelivery:
-    """Webhook queue shards, drain tasks, and pooled clients of one event loop."""
+    """Webhook queue shards and drain tasks of one event loop."""
 
-    __slots__ = ("clients", "drainers", "loop", "pending", "shards")
+    __slots__ = ("drainers", "loop", "pending", "shards")
 
     def __init__(self, loop: asyncio.AbstractEventLoop, shards: int) -> None:
         self.loop = loop
         self.shards: list[deque[tuple[str, A2ATaskUpdate, str]]] = [deque() for _ in range(shards)]
         self.drainers: list[asyncio.Task[None] | None] = [None] * shards
-        self.clients: OrderedDict[tuple[str, str, int], Any] = OrderedDict()
         self.pending = 0
 
 
@@ -955,7 +929,8 @@ class A2AService:
         self._python_streams = False
         self._hub_broker: HubStreamBroker | None = None
         self._hub_checked = False
-        self._wire_streams: dict[str, frozenset[str]] = {}
+        self._wire_streams: dict[str, dict[str, str]] = {}
+        self._wire_encoders: dict[str, Callable[[A2ATaskUpdate], bytes]] = {"0.3": encode_json_bytes}
         self.task_store.add_eviction_listener(self._close_stream)
         self._register_routes()
 
@@ -980,59 +955,90 @@ class A2AService:
                 )
         return self._hub_broker
 
-    def attach_task_stream(
-        self,
-        task_id: str,
-        owner_id: str,
-        *,
-        version: Literal["0.3"] = "0.3",
-        replay: Literal["live", "cursor", "retained"] = "retained",
-        cursor: str = "",
-        end_on_pause: bool = False,
-    ) -> StreamBody:
-        """Register a wire stream for ``task_id`` and return its hub subscription.
+    def set_wire_encoder(self, version: str, encode: Callable[[A2ATaskUpdate], bytes]) -> None:
+        """Register how one protocol version encodes a task event for hub streams."""
+        self._wire_encoders[version] = encode
 
-        From here on ``_publish_event`` encodes each event of the task once for
-        ``version`` and publishes it to the hub topic ``a2a:{task_id}:{version}``.
-        The caller authorizes and loads the task first.
+    def open_wire_stream(self, task_id: str, owner_id: str, version: str) -> str:
+        """Open a fresh hub topic for one SSE stream of ``task_id`` and return its stream id.
+
+        From here on ``_publish_event`` encodes each event of the task once per open
+        version and publishes it to every open stream of that version. Opening the
+        stream before the task's next publish makes retained replay start exactly there.
         """
         hub = self.hub_broker
         if hub is None:
             raise RuntimeError("A2A hub streams require a native mount with the hub transport ready")
-        stream_id = f"{task_id}:{version}"
+        stream_id = f"{task_id}:{version}:{secrets.token_hex(6)}"
+        hub.open_topic(stream_id, owner_id=owner_id)
         with self._events_lock:
-            self._wire_streams[task_id] = self._wire_streams.get(task_id, frozenset()) | {version}
-        return hub.attach(stream_id, owner_id=owner_id, replay=replay, cursor=cursor, end_on_pause=end_on_pause)
+            streams = self._wire_streams.get(task_id)
+            self._wire_streams[task_id] = {**streams, stream_id: version} if streams else {stream_id: version}
+        return stream_id
+
+    def close_wire_stream(self, stream_id: str) -> None:
+        """Stop publishing to one hub stream and drop its topic."""
+        task_id = stream_id.split(":", 1)[0]
+        with self._events_lock:
+            streams = self._wire_streams.get(task_id)
+            if streams is not None and stream_id in streams:
+                remaining = {key: value for key, value in streams.items() if key != stream_id}
+                if remaining:
+                    self._wire_streams[task_id] = remaining
+                else:
+                    del self._wire_streams[task_id]
+        hub = self._hub_broker
+        if hub is not None:
+            hub.close_session(stream_id)
+
+    def attach_wire_stream(
+        self,
+        stream_id: str,
+        owner_id: str,
+        *,
+        prelude: Sequence[SseFrame] = (),
+        resume_seq: int = 0,
+        envelope: tuple[bytes, bytes] | None = None,
+        end_on_pause: bool = False,
+    ) -> StreamBody:
+        """Return the hub subscription for a stream opened with ``open_wire_stream``; it closes on detach."""
+        hub = self.hub_broker
+        if hub is None:
+            raise RuntimeError("A2A hub streams require a native mount with the hub transport ready")
+        return hub.attach(
+            stream_id,
+            owner_id=owner_id,
+            replay="retained",
+            prelude=prelude,
+            resume_seq=resume_seq,
+            envelope=envelope,
+            end_on_pause=end_on_pause,
+            on_detach=self.close_wire_stream,
+            evict_on_detach=True,
+        )
 
     async def stream_message_hub(self, params: dict[str, Any], context: AgentContext | None = None) -> StreamBody:
         """Start a 0.3 message stream whose events the ingress hub delivers.
 
-        The executor task starts during ``_begin_message`` but runs only after this
-        coroutine yields, so the wire stream is registered before its first event.
-        A message whose reservation already settled falls back to the Python stream.
+        The hub stream opens as soon as the task id is reserved, before the initial
+        status publish and before the executor starts, so an eager task factory cannot
+        publish an event the stream misses. A settled reservation falls back to the
+        Python stream.
         """
         message = self._v03_message(params)
         owner_id = get_owner_key(context)
-        reservation, initial_frame = await self._begin_message(message, owner_id, context, A2ASendOptions(), v03=True)
-        task_id = reservation.task.task_id
-        hub = self.hub_broker
-        if hub is None or reservation.settled or initial_frame is None:
+        opened: list[str] = []
+        reservation, initial_frame = await self._begin_message(
+            message,
+            owner_id,
+            context,
+            A2ASendOptions(),
+            v03=True,
+            on_task=lambda task_id: opened.append(self.open_wire_stream(task_id, owner_id, "0.3")),
+        )
+        if not opened:
             return self._frames_as_bytes(self._message_frames(reservation, owner_id, initial_frame))
-        body = self.attach_task_stream(task_id, owner_id, end_on_pause=True)
-        hub.publish_event(f"{task_id}:0.3", initial_frame.event, initial_frame.data)
-        return body
-
-    async def stream_resubscribe_hub(self, params: dict[str, Any], context: AgentContext | None = None) -> StreamBody:
-        """Attach a 0.3 resubscribe stream to the ingress hub, or the Python stream for a finished task."""
-        task_id = params.get("taskId") or params.get("id")
-        if not task_id:
-            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
-        owner_id = get_owner_key(context)
-        task = await self._store(self.task_store.get, task_id, owner_id)
-        if self.hub_broker is None or _ends_stream(_status_update(task), stop_on_interrupt=True):
-            return self._frames_as_bytes(self.stream_resubscribe(params, context))
-        cursor = params.get("lastEventId") or ""
-        return self.attach_task_stream(task_id, owner_id, replay="cursor" if cursor else "retained", cursor=cursor)
+        return self.attach_wire_stream(opened[0], owner_id, end_on_pause=True)
 
     async def _message_frames(
         self, reservation: TaskReservation, owner_id: str, initial_frame: SseFrame | None
@@ -1269,7 +1275,10 @@ class A2AService:
         self.require_atomic_task_store()
         self._require_streaming()
         owner_id = _scoped_owner(context, tenant)
-        task = _task_view(await self._store(self.task_store.get, task_id, owner_id))
+        stored = await self._store(self.task_store.get, task_id, owner_id)
+        if (request := _HUB_WIRE.get()) is not None and self.hub_broker is not None:
+            request.open_for(self, owner_id)(task_id)
+        task = _task_view(stored)
         if task.status.state in TERMINAL_A2A_STATES:
             raise JSONRPCException(
                 JSONRPCError(code=UNSUPPORTED_OPERATION, message="Cannot subscribe to a terminal task")
@@ -1559,6 +1568,7 @@ class A2AService:
         tenant: str = "",
         v03: bool = False,
         launch: bool = True,
+        on_task: Callable[[str], None] | None = None,
     ) -> tuple[TaskReservation, SseFrame | None]:
         self._validate_incoming_message(message)
 
@@ -1589,6 +1599,10 @@ class A2AService:
                     failed = TaskStatus(state="failed", timestamp=datetime.now(UTC).isoformat())
                     await self._store(self.task_store.finish, reservation, msgspec.structs.replace(task, status=failed))
                     raise
+            if on_task is None and (request := _HUB_WIRE.get()) is not None and self.hub_broker is not None:
+                on_task = request.open_for(self, owner_id)
+            if on_task is not None:
+                on_task(task.task_id)
             initial_event = TaskStatusUpdateEvent(task_id=task.task_id, context_id=task.context_id, status=task.status)
             frame = self._publish_event(task.task_id, initial_event)
             if launch:
@@ -2098,16 +2112,22 @@ class A2AService:
         return frame
 
     def _publish_wire(self, task_id: str, event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent) -> None:
-        """Publish ``event`` once per wire version open on ``task_id``; the hub assigns the event id."""
-        versions = self._wire_streams.get(task_id)
+        """Encode ``event`` once per open wire version and publish it to every open hub stream of the task."""
+        streams = self._wire_streams.get(task_id)
         hub = self._hub_broker
-        if not versions or hub is None:
+        if not streams or hub is None:
             return
         terminal = _ends_stream(event, stop_on_interrupt=False)
         pause = not terminal and _ends_stream(event, stop_on_interrupt=True)
-        payload = encode_json_bytes(event)
-        for version in versions:
-            hub.publish_event(f"{task_id}:{version}", event.kind, payload, terminal=terminal, pause=pause)
+        payloads: dict[str, bytes] = {}
+        for stream_id, version in streams.items():
+            payload = payloads.get(version)
+            if payload is None:
+                payload = payloads[version] = self._wire_encoders[version](event)
+            if version == "0.3":
+                hub.publish_event(stream_id, event.kind, payload, terminal=terminal, pause=pause)
+            else:
+                hub.publish_event(stream_id, "", payload, terminal=terminal, pause=pause, assign_id=False)
 
     def _track_topic(self, task_id: str) -> str | None:
         """Track a task's replay topic.
@@ -2136,12 +2156,12 @@ class A2AService:
         """Release an evicted task's replay buffer and its hub topics."""
         with self._events_lock:
             self._stream_topics.pop(task_id, None)
-            versions = self._wire_streams.pop(task_id, ())
+            streams = self._wire_streams.pop(task_id, {})
         self.stream_broker.close_session(task_id)
         hub = self._hub_broker
         if hub is not None:
-            for version in versions:
-                hub.close_session(f"{task_id}:{version}")
+            for stream_id in streams:
+                hub.close_session(stream_id)
 
     def _dispatch_update(self, owner_id: str, event: A2ATaskUpdate) -> None:
         if self.config.enable_push_notifications:
@@ -2280,6 +2300,34 @@ def _status_update(task: Task) -> TaskStatusUpdateEvent:
         status=task.status,
         final=task.status.state in TERMINAL_A2A_STATES,
     )
+
+
+class HubWireRequest:
+    """Request from an SSE binding that the next task stream it opens also opens a hub stream.
+
+    ``A2AHttpHandler`` sets one in ``_HUB_WIRE`` around a v1.0 streaming call; the
+    service opens the hub stream before the task's next publish and records it here.
+    """
+
+    __slots__ = ("owner_id", "stream_id", "version")
+
+    def __init__(self, version: str) -> None:
+        self.version = version
+        self.stream_id: str | None = None
+        self.owner_id = ""
+
+    def open_for(self, service: A2AService, owner_id: str) -> Callable[[str], None]:
+        """Return the hook that opens this request's hub stream for a task id, once."""
+
+        def open_stream(task_id: str) -> None:
+            if self.stream_id is None:
+                self.owner_id = owner_id
+                self.stream_id = service.open_wire_stream(task_id, owner_id, self.version)
+
+        return open_stream
+
+
+_HUB_WIRE: ContextVar[HubWireRequest | None] = ContextVar("vertebra_a2a_hub_wire", default=None)
 
 
 def _ends_stream(update: A2ATaskUpdate, *, stop_on_interrupt: bool) -> bool:

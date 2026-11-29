@@ -7,8 +7,8 @@ from typing import Any
 
 import anyio
 import grpc
-import httpx2
 
+from vertebra._vertebra import HttpResponse
 from vertebra.agent.a2a.grpc import register_a2a_grpc
 from vertebra.agent.a2a.models import (
     AgentCard,
@@ -26,6 +26,14 @@ from vertebra.agent.a2a.sdk import A2ABindingsConfig
 from vertebra.agent.a2a.service import A2AConfig, A2AService, PushNotificationDispatcher
 from vertebra.agent.core.context import AgentContext
 from vertebra.framework import App
+
+
+class _AcceptingWebhooks:
+    """In-process webhook requester that accepts every delivery without network I/O."""
+
+    async def request(self, method: str, url: str, **_: Any) -> HttpResponse:
+        """Return ``204 No Content``."""
+        return HttpResponse(204)
 
 
 async def execute(message: Message, context_id: str | None, task_id: str) -> tuple[TaskStatus, tuple[Artifact, ...]]:
@@ -91,7 +99,7 @@ service = A2AService(
     ),
     executor=execute,
     message_responder=respond,
-    push_dispatcher=PushNotificationDispatcher(transport=httpx2.MockTransport(lambda request: httpx2.Response(204))),
+    push_dispatcher=PushNotificationDispatcher(http_client=_AcceptingWebhooks()),
 )
 http = A2AHttpHandler(
     service,

@@ -178,9 +178,6 @@ cryptography = [
 datafusion = [
     "datafusion>=40.0",
 ]
-httpx2 = [
-    "httpx2>=2.16",
-]
 numpy = [
     "numpy>=1.26",
 ]

@@ -6,9 +6,10 @@ import threading
 from typing import Any
 
 import anyio
-import httpx2
 import pytest
 
+from tests.unit._wire import StubRequester, WireResponse, WireServer
+from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.a2a import service as service_module
 from vertebra.agent.a2a.models import (
     A2ASendOptions,
@@ -341,13 +342,8 @@ async def test_executor_exception_settles_as_a_failed_task() -> None:
 @pytest.mark.anyio
 async def test_named_push_configs_keep_credentials_in_delivery_only() -> None:
     """Deliver with configured credentials while paging owner-scoped public views."""
-    captured: list[httpx2.Request] = []
-
-    def webhook(request: httpx2.Request) -> httpx2.Response:
-        captured.append(request)
-        return httpx2.Response(204)
-
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, transport=httpx2.MockTransport(webhook))
+    webhook = StubRequester(lambda *_: HttpResponse(204))
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=webhook)
     dispatcher.event_serializer = lambda event: (
         (event.status.state.encode(), "application/a2a+json")
         if isinstance(event, TaskStatusUpdateEvent)
@@ -363,9 +359,10 @@ async def test_named_push_configs_keep_credentials_in_delivery_only() -> None:
     )
     task = await service.send_message(message("notify"), who, options=A2ASendOptions(push_notification_config=config))
     await dispatcher.drain()
-    assert [request.content for request in captured] == [b"working", b"completed"]
-    assert all(request.headers["Authorization"] == "Basic dXNlcjpwYXNz" for request in captured)
-    assert all(request.headers["Content-Type"] == "application/a2a+json" for request in captured)
+    assert [body for *_, body in webhook.calls] == [b"working", b"completed"]
+    assert all(url == "http://127.0.0.1/hook" for _, url, _, _ in webhook.calls)
+    assert all(dict(headers)["Authorization"] == "Basic dXNlcjpwYXNz" for _, _, headers, _ in webhook.calls)
+    assert all(dict(headers)["Content-Type"] == "application/a2a+json" for _, _, headers, _ in webhook.calls)
     stored = service.get_push_notification_config(task.task_id, "initial", who).config
     assert stored.token is None and stored.authentication and stored.authentication.credentials is None
     created = await service.create_push_notification_config(
@@ -706,25 +703,6 @@ async def test_stream_event_is_encoded_once_per_publish(monkeypatch: pytest.Monk
     await service.aclose()
 
 
-class _CountingClient(httpx2.AsyncClient):
-    """Pooled client that records every construction."""
-
-    built: list["_CountingClient"] = []
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        type(self).built.append(self)
-
-
-@pytest.fixture
-def counting_clients(monkeypatch: pytest.MonkeyPatch) -> list[_CountingClient]:
-    """Record the webhook clients the dispatcher builds."""
-    built: list[_CountingClient] = []
-    monkeypatch.setattr(_CountingClient, "built", built)
-    monkeypatch.setattr(httpx2, "AsyncClient", _CountingClient)
-    return built
-
-
 def _resolve_all_to(monkeypatch: pytest.MonkeyPatch, address: str) -> list[str]:
     """Answer every DNS lookup with one public address and record the looked-up hosts."""
     lookups: list[str] = []
@@ -749,12 +727,12 @@ async def test_send_message_returns_before_a_slow_webhook_completes() -> None:
     release = asyncio.Event()
     delivered: list[bytes] = []
 
-    async def webhook(request: httpx2.Request) -> httpx2.Response:
+    async def webhook(method: str, url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
         await release.wait()
-        delivered.append(request.content)
-        return httpx2.Response(204)
+        delivered.append(body)
+        return HttpResponse(204)
 
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, transport=httpx2.MockTransport(webhook))
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=StubRequester(webhook))
     service = A2AService(push_dispatcher=dispatcher)
     config = PushNotificationConfig(url="http://127.0.0.1/hook")
     with anyio.fail_after(2):
@@ -776,13 +754,13 @@ async def test_webhook_events_for_one_task_arrive_in_order() -> None:
     """Deliver each task's events in publish order while other tasks use other shards."""
     received: dict[str, list[str]] = {}
 
-    async def webhook(request: httpx2.Request) -> httpx2.Response:
-        body = decode_json(request.content)
+    async def webhook(method: str, url: str, headers: list[tuple[str, str]], content: bytes) -> HttpResponse:
+        body = decode_json(content)
         await asyncio.sleep(0.001 * (int(body["artifact"]["artifactId"]) % 3))
         received.setdefault(body["taskId"], []).append(body["artifact"]["artifactId"])
-        return httpx2.Response(204)
+        return HttpResponse(204)
 
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, transport=httpx2.MockTransport(webhook))
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=StubRequester(webhook))
     for task_id in ("task-a", "task-b", "task-c"):
         dispatcher.add_config(task_id, PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
     for index in range(20):
@@ -795,46 +773,92 @@ async def test_webhook_events_for_one_task_arrive_in_order() -> None:
 
 
 @pytest.mark.anyio
-async def test_one_client_is_reused_across_deliveries_to_a_host(counting_clients: list[_CountingClient]) -> None:
-    """Build one pooled client for fifty deliveries to one webhook host."""
-    dispatcher = PushNotificationDispatcher(
-        allow_insecure_webhooks=True, transport=httpx2.MockTransport(lambda request: httpx2.Response(204))
-    )
-    dispatcher.add_config("task", PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
-    for index in range(50):
-        dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
-    with anyio.fail_after(5):
-        await dispatcher.drain()
-    assert len(counting_clients) == 1
-    await dispatcher.aclose()
+async def test_one_owned_client_serves_every_delivery() -> None:
+    """Fifty deliveries go out on one keep-alive connection of the dispatcher's own client."""
+    async with WireServer(lambda _: WireResponse(status=204)) as server:
+        dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
+        dispatcher.add_config("task", PushNotificationConfig(url=f"{server.url}/hook"), "owner")
+        for index in range(50):
+            dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
+        with anyio.fail_after(5):
+            await dispatcher.drain()
+        await dispatcher.aclose()
+        await server.wait_disconnect()
+    assert len(server.requests) == 50
+    assert server.connections == 1
+    assert {request.target for request in server.requests} == {"/hook"}
 
 
 @pytest.mark.anyio
-async def test_hosts_sharing_an_address_do_not_share_a_client(
-    monkeypatch: pytest.MonkeyPatch, counting_clients: list[_CountingClient]
-) -> None:
-    """Keep separate pooled clients, and SNI names, for two hosts behind one address."""
+async def test_delivery_targets_the_configured_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send to the configured URL, so the HTTP host and TLS name follow the hostname, not a resolved address."""
     _resolve_all_to(monkeypatch, "93.184.216.34")
-    requests: list[httpx2.Request] = []
-
-    def webhook(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(204)
-
-    dispatcher = PushNotificationDispatcher(transport=httpx2.MockTransport(webhook))
+    webhook = StubRequester(lambda *_: HttpResponse(204))
+    dispatcher = PushNotificationDispatcher(http_client=webhook)
     for host in ("a.example.test", "b.example.test"):
         dispatcher.add_config("task", PushNotificationConfig(id=host, url=f"https://{host}/hook"), "owner")
     for index in range(3):
         dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
     with anyio.fail_after(5):
         await dispatcher.drain()
-    assert len(counting_clients) == 2
-    assert {request.url.host for request in requests} == {"93.184.216.34"}
     assert (
-        sorted(request.extensions["sni_hostname"] for request in requests)
-        == ["a.example.test"] * 3 + ["b.example.test"] * 3
+        sorted(url for _, url, _, _ in webhook.calls)
+        == ["https://a.example.test/hook"] * 3 + ["https://b.example.test/hook"] * 3
     )
+    assert all("Host" not in dict(headers) for _, _, headers, _ in webhook.calls)
     await dispatcher.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("allow_insecure", "delivered"), [(False, 0), (True, 1)])
+async def test_push_delivery_refuses_private_address_at_connect(
+    monkeypatch: pytest.MonkeyPatch, allow_insecure: bool, delivered: int
+) -> None:
+    """A DNS answer that turns private after validation never reaches the target with insecure webhooks off."""
+    async with WireServer(lambda _: WireResponse(status=204)) as server:
+        dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=allow_insecure)
+        hook = f"http://127.0.0.1:{server.port}/hook"
+        monkeypatch.setattr(
+            dispatcher,
+            "validate_webhook_url",
+            lambda url, **_: ("http", "127.0.0.1", server.port, "/hook", "93.184.216.34"),
+        )
+        dispatcher.add_config("task", PushNotificationConfig(url=hook), "owner")
+        dispatcher.enqueue("task", _artifact_event("task", 0), owner_id="owner")
+        with anyio.fail_after(5):
+            await dispatcher.drain()
+        await dispatcher.aclose()
+    assert len(server.requests) == delivered
+
+
+@pytest.mark.anyio
+async def test_push_delivery_does_not_follow_redirects() -> None:
+    """A webhook redirect is not followed, so the payload and credentials reach only the configured URL."""
+    async with WireServer(
+        lambda request: (
+            WireResponse(status=307, headers=(("Location", "/elsewhere"),))
+            if request.target == "/hook"
+            else WireResponse(status=204)
+        )
+    ) as server:
+        dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
+        dispatcher.add_config("task", PushNotificationConfig(url=f"{server.url}/hook", token="secret"), "owner")
+        dispatcher.enqueue("task", _artifact_event("task", 0), owner_id="owner")
+        with anyio.fail_after(5):
+            await dispatcher.drain()
+        await dispatcher.aclose()
+    assert [request.target for request in server.requests] == ["/hook"]
+
+
+@pytest.mark.parametrize("allow_insecure", [False, True])
+def test_dispatcher_rejects_injected_client_without_public_policy(allow_insecure: bool) -> None:
+    """An injected native client must enforce the public address policy unless insecure webhooks are allowed."""
+    if allow_insecure:
+        PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=AsyncHttpClient())
+        return
+    with pytest.raises(ValueError, match="public address policy"):
+        PushNotificationDispatcher(http_client=AsyncHttpClient())
+    PushNotificationDispatcher(http_client=AsyncHttpClient(address_policy="public"))
 
 
 @pytest.mark.anyio
@@ -842,7 +866,7 @@ async def test_dns_validation_is_cached_for_the_ttl(monkeypatch: pytest.MonkeyPa
     """Resolve a webhook host once per DNS TTL however many events are delivered."""
     lookups = _resolve_all_to(monkeypatch, "93.184.216.34")
     dispatcher = PushNotificationDispatcher(
-        transport=httpx2.MockTransport(lambda request: httpx2.Response(204)), dns_ttl_seconds=0.2
+        http_client=StubRequester(lambda *_: HttpResponse(204)), dns_ttl_seconds=0.2
     )
     dispatcher.add_config("task", PushNotificationConfig(url="https://hooks.example.test/a2a"), "owner")
     for index in range(50):
@@ -864,12 +888,12 @@ async def test_full_queue_drops_and_counts() -> None:
     """Drop events beyond max_pending without suspending and count every drop."""
     release = asyncio.Event()
 
-    async def webhook(request: httpx2.Request) -> httpx2.Response:
+    async def webhook(*_: Any) -> HttpResponse:
         await release.wait()
-        return httpx2.Response(204)
+        return HttpResponse(204)
 
     dispatcher = PushNotificationDispatcher(
-        allow_insecure_webhooks=True, transport=httpx2.MockTransport(webhook), max_pending=2
+        allow_insecure_webhooks=True, http_client=StubRequester(webhook), max_pending=2
     )
     dispatcher.add_config("task", PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
     accepted = [dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner") for index in range(5)]
@@ -882,36 +906,31 @@ async def test_full_queue_drops_and_counts() -> None:
 
 
 @pytest.mark.anyio
-async def test_aclose_drains_then_closes_built_clients_only(counting_clients: list[_CountingClient]) -> None:
-    """Deliver queued events, close built clients, keep an injected client open, and count abandoned events."""
-    delivered: list[bytes] = []
+async def test_aclose_drains_then_closes_the_owned_client_only() -> None:
+    """Deliver queued events, close the owned client, keep an injected client open, and count abandoned events."""
+    async with WireServer(lambda _: WireResponse(status=204)) as server:
+        built = PushNotificationDispatcher(allow_insecure_webhooks=True)
+        built.add_config("task", PushNotificationConfig(url=f"{server.url}/hook"), "owner")
+        built.enqueue("task", _artifact_event("task", 0), owner_id="owner")
+        await built.aclose()
+        await server.wait_disconnect()
+        assert len(server.requests) == 1
+        assert not built.enqueue("task", _artifact_event("task", 1), owner_id="owner")
 
-    def webhook(request: httpx2.Request) -> httpx2.Response:
-        delivered.append(request.content)
-        return httpx2.Response(204)
+        injected = AsyncHttpClient(trust_env=False)
+        shared = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=injected)
+        shared.add_config("task", PushNotificationConfig(url=f"{server.url}/hook"), "owner")
+        shared.enqueue("task", _artifact_event("task", 2), owner_id="owner")
+        await shared.aclose()
+        assert len(server.requests) == 2
+        assert not injected.closed
+        injected.close()
 
-    built = PushNotificationDispatcher(allow_insecure_webhooks=True, transport=httpx2.MockTransport(webhook))
-    built.add_config("task", PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
-    built.enqueue("task", _artifact_event("task", 0), owner_id="owner")
-    await built.aclose()
-    assert len(delivered) == 1
-    assert [client.is_closed for client in counting_clients] == [True]
-    assert not built.enqueue("task", _artifact_event("task", 1), owner_id="owner")
-
-    injected = httpx2.AsyncClient(transport=httpx2.MockTransport(webhook))
-    shared = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=injected)
-    shared.add_config("task", PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
-    shared.enqueue("task", _artifact_event("task", 2), owner_id="owner")
-    await shared.aclose()
-    assert len(delivered) == 2
-    assert not injected.is_closed
-    await injected.aclose()
-
-    async def hang(request: httpx2.Request) -> httpx2.Response:
+    async def hang(*_: Any) -> HttpResponse:
         await asyncio.Event().wait()
-        return httpx2.Response(204)
+        return HttpResponse(204)
 
-    stuck = PushNotificationDispatcher(allow_insecure_webhooks=True, transport=httpx2.MockTransport(hang))
+    stuck = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=StubRequester(hang))
     stuck.add_config("task", PushNotificationConfig(url="http://127.0.0.1/hook"), "owner")
     for index in range(3):
         stuck.enqueue("task", _artifact_event("task", index), owner_id="owner")
@@ -1018,7 +1037,8 @@ async def test_v03_message_stream_on_hub_publishes_each_event_once_with_hub_ids(
         {"message": {"messageId": "m1", "role": "user", "parts": [{"kind": "text", "text": "go"}]}}, caller("alice")
     )
     assert type(body) is TopicSubscription
-    assert body.topic.startswith("a2a:") and body.topic.endswith(":0.3")
+    assert body.topic.startswith("a2a:") and ":0.3:" in body.topic
+    assert body.replay == "retained"
     frames: list[dict[str, Any]] = []
     async with asyncio.timeout(5):
         while not any(frame["op"] == "terminal" for frame in frames):
@@ -1034,17 +1054,17 @@ async def test_v03_message_stream_on_hub_publishes_each_event_once_with_hub_ids(
 
 
 @pytest.mark.anyio
-async def test_v03_resubscribe_on_hub_returns_cursor_marker_and_eviction_closes_topic(a2a_hub: Any) -> None:
-    """Resubscribe attaches with the cursor; the pause mark ends message streams at input-required; eviction closes it."""
+async def test_wire_stream_pause_publish_and_eviction_close_its_topic(a2a_hub: Any) -> None:
+    """An open wire stream receives a pause publish at input-required, and task eviction closes its topic."""
     service = A2AService()
     service.mark_native_mount()
     owner = "team:alice"
     service.task_store.save(Task(task_id="t1", status=TaskStatus(state="working"), owner_id=owner), owner)
-    body = await service.stream_resubscribe_hub({"taskId": "t1", "lastEventId": "3"}, caller("alice"))
-    assert (body.topic, body.replay, body.cursor) == ("a2a:t1:0.3", "cursor", "3")
+    stream_id = service.open_wire_stream("t1", owner, "0.3")
     a2a_hub.frames()
     service._publish_event("t1", TaskStatusUpdateEvent(task_id="t1", status=TaskStatus(state="input-required")))
     (published,) = [frame for frame in a2a_hub.frames() if frame["op"] == "event"]
+    assert published["topic"] == f"a2a:{stream_id}"
     assert published["pause"] is True
     service._close_stream("t1")
     assert [frame["op"] for frame in a2a_hub.frames()] == ["close"]

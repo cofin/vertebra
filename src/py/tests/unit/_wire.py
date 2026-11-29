@@ -111,9 +111,13 @@ class WireServer:
     async def _write(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, response: WireResponse) -> bool:
         head = [f"HTTP/1.1 {response.status} X"]
         head.extend(f"{name}: {value}" for name, value in response.headers)
-        head.append("transfer-encoding: chunked")
+        bodiless = response.status in (204, 304)
+        if not bodiless:
+            head.append("transfer-encoding: chunked")
         writer.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
         await writer.drain()
+        if bodiless and not response.hold_open:
+            return True
         for chunk in response.chunks:
             if response.delay_s:
                 await asyncio.sleep(response.delay_s)
@@ -129,6 +133,7 @@ class WireServer:
 
 
 type RequestHandler = Callable[[str, str, list[tuple[str, str]], bytes], HttpResponse]
+type AsyncRequestHandler = Callable[[str, str, list[tuple[str, str]], bytes], HttpResponse | Awaitable[HttpResponse]]
 
 
 def _pairs(headers: Headers | None) -> list[tuple[str, str]]:
@@ -140,9 +145,12 @@ def _pairs(headers: Headers | None) -> list[tuple[str, str]]:
 
 
 class StubRequester:
-    """In-process `AsyncHttpRequester` that answers through `handler` and records calls."""
+    """In-process `AsyncHttpRequester` that answers through `handler` and records calls.
 
-    def __init__(self, handler: RequestHandler) -> None:
+    The handler may return an `HttpResponse` or an awaitable of one.
+    """
+
+    def __init__(self, handler: AsyncRequestHandler) -> None:
         self._handler = handler
         self.calls: list[tuple[str, str, list[tuple[str, str]], bytes]] = []
 
@@ -158,7 +166,10 @@ class StubRequester:
         """Record the call and return the handler's response."""
         call = (method, url, _pairs(headers), bytes(body) if body is not None else b"")
         self.calls.append(call)
-        return self._handler(*call)
+        response = self._handler(*call)
+        if inspect.isawaitable(response):
+            return await response
+        return response
 
 
 class SyncStubRequester:

@@ -941,40 +941,26 @@ async def test_dynamic_origin_cards_differ_per_host() -> None:
 
 
 @pytest.mark.anyio
-async def test_native_app_shutdown_closes_the_a2a_service(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Deliver queued webhooks, close built clients, and release replay buffers on app shutdown."""
-    import httpx2
-
+async def test_native_app_shutdown_closes_the_a2a_service() -> None:
+    """Deliver queued webhooks, close the owned client, and release replay buffers on app shutdown."""
+    from tests.unit._wire import WireResponse, WireServer
     from vertebra.agent.a2a.models import A2ASendOptions, PushNotificationConfig
     from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
-    delivered: list[bytes] = []
-    built: list[httpx2.AsyncClient] = []
-
-    async def webhook(request: httpx2.Request) -> httpx2.Response:
-        await asyncio.sleep(0.001)
-        delivered.append(request.content)
-        return httpx2.Response(204)
-
-    class MockedClient(httpx2.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**{**kwargs, "transport": httpx2.MockTransport(webhook)})
-            built.append(self)
-
-    monkeypatch.setattr(httpx2, "AsyncClient", MockedClient)
-    app = App()
-    plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(allow_insecure_webhooks=True)))
-    plugin.mount_native(app)
-    service = plugin.a2a_service
-    assert service is not None
-    config = PushNotificationConfig(url="http://127.0.0.1/hook")
-    task = await service.send_message(
-        Message(message_id="hooked", role="user", parts=(TextPart(text="x"),)),
-        options=A2ASendOptions(push_notification_config=config),
-    )
-    await app.shutdown()
-    assert len(delivered) == 2
-    assert built and all(client.is_closed for client in built)
+    async with WireServer(lambda _: WireResponse(status=204)) as server:
+        app = App()
+        plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(allow_insecure_webhooks=True)))
+        plugin.mount_native(app)
+        service = plugin.a2a_service
+        assert service is not None
+        config = PushNotificationConfig(url=f"{server.url}/hook")
+        task = await service.send_message(
+            Message(message_id="hooked", role="user", parts=(TextPart(text="x"),)),
+            options=A2ASendOptions(push_notification_config=config),
+        )
+        await app.shutdown()
+        await server.wait_disconnect()
+    assert len(server.requests) == 2
     assert service.stream_broker.replay_after_checked(task.task_id, "evt-1") is None
 
 
@@ -1144,3 +1130,60 @@ async def test_grpc_require_auth_needs_identity_source() -> None:
             plugin.mount_native(app)
     finally:
         await app.shutdown()
+
+
+@pytest.mark.anyio
+async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a native mount with the hub ready, v1.0 streams return a marker and each event is one hub publish."""
+    from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured, init_transport
+    from vertebra.agent.a2a import service as service_module
+    from vertebra.agent.a2a.models import Artifact
+
+    init_transport()
+    _sse_capture()
+    monkeypatch.setattr(service_module, "hub_transport_ready", lambda: True)
+    gate = asyncio.Event()
+
+    async def execute(
+        _message: Message, _context_id: str | None, _task_id: str
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        await gate.wait()
+        return TaskStatus(state="completed"), ()
+
+    service = A2AService(A2AConfig(path="/rpc"), executor=execute)
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
+        service.mark_native_mount()
+        service.set_wire_encoder("1.0", handler._stream_payload)
+        alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
+        status, _, body = await handler.handle_request(
+            "POST", "/rpc", headers, rpc("SendStreamingMessage", message), alice
+        )
+        assert status == 200 and type(body) is TopicSubscription
+        assert body.replay == "retained" and body.resume_seq == 1
+        prelude = decode_json(body.prelude.removeprefix(b"data: ").strip())
+        assert prelude["id"] == "req" and prelude["result"]["task"]["status"]["state"] == "TASK_STATE_WORKING"
+        task_id = prelude["result"]["task"]["id"]
+
+        status, _, sub = await handler.handle_request(
+            "POST", "/rpc", headers, rpc("SubscribeToTask", {"id": task_id}), alice
+        )
+        assert type(sub) is TopicSubscription and sub.resume_seq == 0 and sub.topic != body.topic
+        _sse_captured()
+        gate.set()
+        frames: list[dict[str, Any]] = []
+        async with asyncio.timeout(5):
+            while sum(frame["op"] == "terminal" for frame in frames) < 2:
+                frames += _sse_captured()
+                await asyncio.sleep(0.01)
+        terminals = [frame for frame in frames if frame["op"] == "terminal"]
+        assert {frame["topic"] for frame in terminals} == {body.topic, sub.topic}
+        assert all(not frame["assign_id"] and frame["event"] == "" for frame in terminals)
+        assert terminals[0]["data"] == terminals[1]["data"]
+        assert b"jsonrpc" not in terminals[0]["data"]
+        assert decode_json(terminals[0]["data"])["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    finally:
+        _sse_capture(False)
+        await service.aclose()
