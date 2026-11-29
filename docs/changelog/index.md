@@ -20,6 +20,7 @@ All notable changes to Vertebra are documented on this page.
 
 ### Changed
 
+- Processes a standalone script starts share one shared-memory connection broker without `vtb run`: the first process creates a named segment and exports `VERTEBRA_BROKER_SHM_NAME`, and child processes attach to it. `VERTEBRA_BROKER_POOL_SIZE` and `VERTEBRA_BROKER_MAX_OVERFLOW` size it.
 - The `MCPTaskStore` and `CacheMCPTaskStore` state methods (`create`, `get`, `list_for_owner`, `require_input`, `submit_input`, `submit_input_responses`, `cancel`, `cancel_if_active`, `complete`, `fail`, `prune_expired`) are coroutines. Await them from tool code. `CacheMCPTaskStore` takes an `AsyncCacheStore`, and `close()` is `async def aclose()`.
 - MCP, A2A, and `AgentChatController` turn streams on native routes attach to the ingress SSE hub. `MCPCore.log` reaches every live session, including streams held through another worker. On the hub transport, the counts returned by `MCPCore.log` and `notify_resource_updated` are the streams published to, not the clients that received the frame.
 - Renamed the MCP session-revision constants exported from `vertebra.agent.mcp`: `MCP_FALLBACK_SESSION_VERSION` is `MCP_SESSION_PROTOCOL_VERSION`, `LEGACY_PROTOCOL_VERSIONS` is `SESSION_PROTOCOL_VERSIONS`, and `LEGACY_ONLY_METHODS` is `SESSION_ONLY_METHODS`. `NegotiatedProtocol.modern` is `NegotiatedProtocol.stateless`. The old names are removed.
@@ -28,6 +29,7 @@ All notable changes to Vertebra are documented on this page.
 
 ### Fixed
 
+- Async drivers no longer block the event loop while waiting for a shared-memory broker lease. A wait used to stall the whole loop, including the tasks holding leases, until the 5-second timeout. The four async adapters now share one lease path.
 - SSE streams from `SseStreamBroker.open_stream` on native routes keep running past their first frame; the keepalive wait no longer needs a current asyncio task.
 - Documentation diagrams display the image for the selected light or dark palette.
 

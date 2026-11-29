@@ -46,6 +46,45 @@ supports_pipelining = isinstance(db, SyncPipelineCapable)
 db.close()
 ```
 
+### Sharing pools across processes
+
+Drivers resolved through a registry, whether `DatabaseRegistry.default()`, `provide_driver`, or a framework plugin, take a connection lease from one shared-memory broker at checkout. Every process attached to that broker draws on one connection budget and one compiled statement cache, and leases held by a crashed process are reclaimed.
+
+- **`vtb run`**: the supervisor creates the broker and hands it to every worker.
+- **Standalone scripts**: the first process to resolve the default broker creates a segment named `/vtb-pool-<pid>-<random>`, exports it as `VERTEBRA_BROKER_SHM_NAME`, and removes it at exit. Processes it starts with `multiprocessing` or `subprocess` inherit the name and attach. Unrelated processes share a budget by setting the same `VERTEBRA_BROKER_SHM_NAME`.
+- **Sizing**: `VERTEBRA_BROKER_POOL_SIZE` and `VERTEBRA_BROKER_MAX_OVERFLOW` set the budget (32 and 16 by default).
+- **Windows**: named shared memory is unavailable, so each process keeps its own broker.
+
+An async driver waiting for a lease awaits the broker's wake signal, so the event loop keeps running the tasks that hold leases.
+
+```python
+import asyncio
+import multiprocessing
+
+from vertebra.db import DatabaseRegistry, provide_driver
+
+DSN = "postgresql://app:secret@db.internal:5432/app"
+
+
+def worker(batch: int) -> None:
+    registry = DatabaseRegistry.default()
+    registry.register("app", DSN)
+
+    async def run() -> None:
+        db = provide_driver("app", registry=registry)
+        await db.execute("UPDATE jobs SET done = true WHERE batch = $1", (batch,))
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    DatabaseRegistry.default_broker()
+    with multiprocessing.Pool(8) as pool:
+        pool.map(worker, range(100))
+```
+
+A driver constructed directly, such as `AsyncPostgreSQLDriver(config)`, keeps its own per-process pool unless you pass `broker=DatabaseRegistry.default_broker()`.
+
 ### DB-API 2.0
 
 `vertebra.db.dbapi` exposes PEP 249 sync and async connections backed by Vertebra's native drivers without importing SQLAlchemy or extension modules. Calling `cursor()` returns the engine's native cursor, where a None description indicates the statement returned no rows.

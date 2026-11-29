@@ -84,7 +84,7 @@ vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
 
 ### Databases & Caching
 - **Sync & async drivers**: PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, Redis, and Valkey.
-- **Connection pools anywhere**: Pooled drivers work in any Python process, including one-off scripts with no `vtb` server. Under `vtb run`, worker processes share bounded pools, compiled statement caches, and crash-safe lease reclamation over shared memory automatically (`?broker=true` and SQLSpec `Proxy*Config`).
+- **Shared connection pools**: Processes share bounded connection budgets, compiled statement caches, and crash-safe lease reclamation over shared memory: workers under `vtb run`, and the processes a standalone script starts, with no server running (`?broker=true` and SQLSpec `Proxy*Config`).
 - **Pipelines & analytics**: Statement pipelining, Arrow results, DataFusion queries, change feeds, and Cloud SQL, AlloyDB, AWS RDS, and Azure Entra dialers.
 - **ORM & SQL integrations**: Drop-in support for SQLSpec, SQLAlchemy, Advanced Alchemy, and Django database backends.
 
