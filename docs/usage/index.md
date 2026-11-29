@@ -8,6 +8,7 @@ Practical guides for building, scaling, testing, and deploying applications with
 | --- | --- |
 | **[Routing, Controllers & Procedures](routing-and-handlers.md)** | Apps, controllers, routers, parameter extractors, msgspec models, RPC procedures, lifecycle hooks, and auto-wiring. |
 | **[DI, Security & OpenAPI](framework-features.md)** | Scoped dependency injection, security guards, CSRF and rate limiting, OpenAPI 3.1 with Scalar UI, and AsyncAPI 3.0. |
+| **[Passkeys and OAuth for native webviews](native-webview-identity.md)** | WebAuthn, OAuth/OIDC, app-owned sessions, and Apple and Android associations. |
 | **[Queues, LiveState, Email & Telemetry](queues-and-realtime.md)** | Background job queues, cron schedules, real-time state sync and pub/sub channels, key-value stores, email delivery, and OpenTelemetry metrics. |
 
 ## Server & Runtime
@@ -49,3 +50,4 @@ Practical guides for building, scaling, testing, and deploying applications with
 | --- | --- |
 | **[Bundler, Inertia v3 & QuickJS SSR](frontend-and-ssr.md)** | Built-in Rust JavaScript bundler, Inertia v3 deferred and merge props, embedded QuickJS server rendering, and HTMX helpers. |
 | **[TypeScript SDK & Framework Adapters](typescript-sdk.md)** | Bundled TypeScript client distribution, CLI installation, and adapters for React, Vue, Svelte, Angular, HTMX, and Vite. |
+| **[Static SPAs and Tauri sidecars](native-webview.md)** | Browser exports, offline target runtimes, and native Tauri packaging. |

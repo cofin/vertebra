@@ -154,9 +154,9 @@ class TypeExtractor:
             fields: dict[str, TypeNode] = {}
             optional_fields: set[str] = set()
             for field in msgspec.structs.fields(model):
-                fields[field.name] = self.from_hint(field.type)
+                fields[field.encode_name] = self.from_hint(field.type)
                 if field.default is not _NODEFAULT or field.default_factory is not _NODEFAULT:
-                    optional_fields.add(field.name)
+                    optional_fields.add(field.encode_name)
             result = ObjectType(fields=fields, name=model.__name__, optional_fields=optional_fields)
             self._model_cache[model] = result
             return result

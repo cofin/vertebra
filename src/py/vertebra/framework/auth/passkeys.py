@@ -7,16 +7,17 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Callable
-from functools import partial
-from typing import Annotated, Literal, Protocol
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from functools import partial, wraps
+from typing import Annotated, Concatenate, Literal, Protocol
 from urllib.parse import urlsplit
 
 import msgspec
 from anyio import to_thread
 
 from vertebra.framework.security import Principal
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
 
 __all__ = (
@@ -40,8 +41,8 @@ _ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 
 type _Operation = Literal["registration", "authentication"]
-type _ClientData = Annotated[str, msgspec.Meta(min_length=2, max_length=8192)]
-type _CredentialID = Annotated[str, msgspec.Meta(min_length=2, max_length=1364)]
+_ClientData = Annotated[str, msgspec.Meta(min_length=2, max_length=8192)]
+_CredentialID = Annotated[str, msgspec.Meta(min_length=2, max_length=1364)]
 
 
 class PasskeyError(ValueError):
@@ -314,6 +315,33 @@ class PasskeyMemoryStore:
             return True
 
 
+def _record_ceremony[**P, T](
+    name: str,
+) -> Callable[
+    [Callable[Concatenate["PasskeyService", P], Awaitable[T]]],
+    Callable[Concatenate["PasskeyService", P], Awaitable[T]],
+]:
+    def decorate(
+        operation: Callable[Concatenate["PasskeyService", P], Awaitable[T]],
+    ) -> Callable[Concatenate["PasskeyService", P], Awaitable[T]]:
+        @wraps(operation)
+        async def measured(service: "PasskeyService", /, *args: P.args, **kwargs: P.kwargs) -> T:
+            try:
+                result = await operation(service, *args, **kwargs)
+            except PasskeyError:
+                service._count(name, "rejected")
+                raise
+            except Exception:
+                service._count(name, "error")
+                raise
+            service._count(name, "success")
+            return result
+
+        return measured
+
+    return decorate
+
+
 class PasskeyService:
     """Generate discoverable passkeys and verify one-time registration and sign-in proofs."""
 
@@ -323,7 +351,15 @@ class PasskeyService:
         self._config = config
         self._store = store
         self._clock = clock
+        metrics = import_optional("opentelemetry.metrics")
+        self._counter = None
+        if metrics is not None:
+            with suppress(Exception):
+                self._counter = metrics.get_meter("vertebra.auth").create_counter(
+                    "vertebra.auth.passkeys.ceremonies", unit="{ceremony}"
+                )
 
+    @_record_ceremony("registration_options")
     async def begin_registration(
         self, principal: Principal, origin: str, *, binding: str, user_name: str, display_name: str | None = None
     ) -> PasskeyRegistrationStart:
@@ -357,6 +393,7 @@ class PasskeyService:
         await self._store.put_challenge(grant, now=self._clock())
         return PasskeyRegistrationStart(grant.challenge_id, result)
 
+    @_record_ceremony("registration_verify")
     async def finish_registration(
         self, challenge_id: str, credential: PasskeyRegistrationCredential, principal: Principal, *, binding: str
     ) -> PasskeyCredential:
@@ -398,6 +435,7 @@ class PasskeyService:
             raise PasskeyError("Passkey registration proof is invalid")
         return saved
 
+    @_record_ceremony("authentication_options")
     async def begin_authentication(
         self, origin: str, *, binding: str, tenant_id: str | None = None, subject: str | None = None
     ) -> PasskeyAuthenticationStart:
@@ -415,6 +453,7 @@ class PasskeyService:
         await self._store.put_challenge(grant, now=self._clock())
         return PasskeyAuthenticationStart(grant.challenge_id, result)
 
+    @_record_ceremony("authentication_verify")
     async def finish_authentication(
         self,
         challenge_id: str,
@@ -468,6 +507,11 @@ class PasskeyService:
         if not await self._store.update_credential(saved, updated):
             raise PasskeyError("Passkey assertion is invalid")
         return Principal(subject=saved.subject, tenant_id=saved.tenant_id)
+
+    def _count(self, ceremony: str, outcome: str) -> None:
+        if self._counter is not None:
+            with suppress(Exception):
+                self._counter.add(1, {"ceremony": ceremony, "outcome": outcome})
 
     def _challenge(
         self, operation: _Operation, origin: str, binding: str, tenant_id: str | None, subject: str | None

@@ -27,6 +27,7 @@ nav = [
     { "Framework & Routing" = [
       { "Routing, Controllers & Procedures" = "usage/routing-and-handlers.md" },
       { "DI, Security & OpenAPI" = "usage/framework-features.md" },
+      { "Passkeys and OAuth for native webviews" = "usage/native-webview-identity.md" },
       { "Queues, LiveState, Email & Telemetry" = "usage/queues-and-realtime.md" },
     ] },
     { "Server & Runtime" = [
@@ -53,6 +54,7 @@ nav = [
     { "Frontend & Client SDK" = [
       { "Bundler, Inertia v3 & QuickJS SSR" = "usage/frontend-and-ssr.md" },
       { "TypeScript SDK & Framework Adapters" = "usage/typescript-sdk.md" },
+      { "Static SPAs and Tauri sidecars" = "usage/native-webview.md" },
     ] },
   ] },
   { "Architecture" = [

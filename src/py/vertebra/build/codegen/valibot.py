@@ -37,7 +37,8 @@ class ValibotGenerator(_BaseValidatorEmitter):
             expr = self._node_to_expr(res.base_type, res.constraints)
             if field_name in obj.optional_fields:
                 expr = f"v.optional({expr})"
-            fields.append(f"  {field_name}: {expr},")
+            key = field_name if field_name.isidentifier() else encode_json(field_name)
+            fields.append(f"  {key}: {expr},")
         inner = "\n".join(fields)
         return [f"export const {name}Schema = v.object({{\n{inner}\n}});"]
 

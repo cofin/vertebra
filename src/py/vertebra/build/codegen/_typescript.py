@@ -52,7 +52,8 @@ class TypeScriptGenerator(SchemaEmitter):
             optional = "?" if field_name in obj.optional_fields else ""
             if isinstance(field_type, AnnotatedType):
                 field_type = field_type.base
-            lines.append(f"  {field_name}{optional}: {self._type_ref(field_type)};")
+            key = field_name if field_name.isidentifier() else encode_json(field_name)
+            lines.append(f"  {key}{optional}: {self._type_ref(field_type)};")
         lines.append("}")
         return "\n".join(lines)
 

@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
+from vertebra.utils.serializers import encode_json
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
@@ -72,7 +74,8 @@ class ObjectType(TypeNode, frozen=True, tag="object"):
         parts = ["{"]
         for field_name, field_type in self.fields.items():
             optional = "?" if field_name in self.optional_fields else ""
-            parts.append(f"{field_name}{optional}: {field_type.to_typescript()};")
+            key = field_name if field_name.isidentifier() else encode_json(field_name)
+            parts.append(f"{key}{optional}: {field_type.to_typescript()};")
         parts.append("}")
         return " ".join(parts)
 
