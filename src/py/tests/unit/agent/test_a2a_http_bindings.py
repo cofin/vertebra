@@ -420,17 +420,25 @@ class _NativeRequest:
 
 
 class _EndpointCapture:
-    """App double that keeps the endpoint `A2AHttpHandler.mount` registers."""
+    """App double that routes requests to the endpoints `A2AHttpHandler.mount` registers."""
 
     def __init__(self) -> None:
-        self.endpoint: Any = None
+        from vertebra.server._routing import RouterTable
+
+        self.table = RouterTable()
 
     def _route(self, method: str, path: str) -> Any:
         def register(handler: Any) -> Any:
-            self.endpoint = handler
+            self.table.add_route(method, path, handler)
             return handler
 
         return register
+
+    def endpoint(self, request: Any) -> Any:
+        """Return the coroutine of the endpoint registered for the request's method and path."""
+        binding = self.table.match(request.method, request.path.partition("?")[0])
+        assert binding is not None, (request.method, request.path)
+        return binding.handler(request)
 
     def add_route(self, route: Any) -> None:
         """Accept the trailing-slash JSON-RPC routes."""
@@ -1032,3 +1040,107 @@ async def test_malformed_rpc_body_returns_a_parse_error_response(body: bytes) ->
         }
     finally:
         await service.aclose()
+
+
+_GRPC_PREFIX = "/lf.a2a.v1.A2AService/"
+
+
+def _grpc_plugin(**bindings: Any) -> Any:
+    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+
+    return AgentPlugin(
+        AgentPluginConfig(
+            mcp=None, a2a=A2AConfig(agent_card=AgentCard(name="Grpc")), a2a_bindings=A2ABindingsConfig(**bindings)
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_grpc_ingress_mounts_service_routes() -> None:
+    """``grpc_ingress`` mounts all eleven A2A gRPC methods as native ``POST`` routes."""
+    plugin = _grpc_plugin(grpc_ingress=True)
+    app = App()
+    plugin.mount_native(app)
+    try:
+        grpc_routes = [route for route in app.routes if route.path.startswith(_GRPC_PREFIX)]
+        assert len(grpc_routes) == 11
+        assert {route.method for route in grpc_routes} == {"POST"}
+        assert _GRPC_PREFIX + "SubscribeToTask" in {route.path for route in grpc_routes}
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.anyio
+async def test_grpc_ingress_off_registers_no_grpc_routes() -> None:
+    """Without ``grpc_ingress`` no gRPC route exists and the route module is never imported."""
+    import subprocess
+    import sys
+
+    plugin = _grpc_plugin()
+    app = App()
+    plugin.mount_native(app)
+    try:
+        assert not any(route.path.startswith(_GRPC_PREFIX) for route in app.routes)
+    finally:
+        await app.shutdown()
+    script = (
+        "import sys\n"
+        "from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard\n"
+        "from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig\n"
+        "from vertebra.framework import App\n"
+        "plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(agent_card=AgentCard(name='x')),"
+        " a2a_bindings=A2ABindingsConfig()))\n"
+        "plugin.mount_native(App())\n"
+        "print('vertebra.agent.a2a.grpc_routes' in sys.modules)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, timeout=60)
+    assert result.stdout.strip().splitlines()[-1] == "False"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("bindings", "expected"),
+    [
+        ({"grpc_ingress": True}, "agent.test:8443"),
+        ({"grpc_ingress": True, "grpc_target": "grpc.example.com:443"}, "grpc.example.com:443"),
+        ({"grpc_target": "grpc.example.com:443"}, "grpc.example.com:443"),
+        ({}, None),
+    ],
+    ids=["ingress-authority", "ingress-configured-target", "external-target", "no-grpc"],
+)
+async def test_card_advertises_grpc_interface(bindings: dict[str, Any], expected: str | None) -> None:
+    """The GRPC interface uses ``grpc_target`` when set, else the request authority with ``grpc_ingress``."""
+    service = A2AService(A2AConfig(agent_card=AgentCard(name="Grpc")))
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(**bindings))
+        request_headers = {"host": "agent.test:8443", "x-forwarded-proto": "https", "a2a-version": "1.0"}
+        status, _, payload = await handler.handle_request("GET", "/.well-known/agent-card.json", request_headers, b"")
+        assert status == 200 and isinstance(payload, bytes)
+        card = ParseDict(decode_json(payload), proto.AgentCard(), ignore_unknown_fields=True)
+        grpc_urls = [item.url for item in card.supported_interfaces if item.protocol_binding == "GRPC"]
+        assert grpc_urls == ([] if expected is None else [expected])
+    finally:
+        await service.aclose()
+
+
+def test_litestar_mount_rejects_grpc_ingress() -> None:
+    """The Litestar mount has no native route table, so ``grpc_ingress`` fails and names the alternative."""
+    testing = pytest.importorskip("litestar.testing")
+    plugin = _grpc_plugin(grpc_ingress=True)
+    with (
+        pytest.raises(ValueError, match="register_a2a_grpc"),
+        testing.create_test_client(route_handlers=[], plugins=[plugin]),
+    ):
+        pass
+
+
+@pytest.mark.anyio
+async def test_grpc_require_auth_needs_identity_source() -> None:
+    """``grpc_require_auth`` without an identity source fails at mount."""
+    plugin = _grpc_plugin(grpc_ingress=True, grpc_require_auth=True)
+    app = App()
+    try:
+        with pytest.raises(ValueError, match="identity source"):
+            plugin.mount_native(app)
+    finally:
+        await app.shutdown()

@@ -98,4 +98,18 @@ uv run --no-sync mypy src/py/vertebra/agent/a2a src/py/vertebra/agent/plugin.py
 - Measurement: `python -X importtime -c "import vertebra.agent.plugin"` before and after shows no added module when `grpc_ingress` is false. Record both totals in the commit message body.
 - The card for an app with `grpc_ingress=True` validates against the SDK `AgentCard` type.
 
+## Notes & Discoveries
+
+Done. `A2ABindingsConfig` has `grpc_ingress` and `grpc_require_auth`; `A2AHttpHandler.mount` imports `grpc_routes` only when `grpc_ingress` is set; `_interfaces` advertises `grpc_target`, or the request authority under `grpc_ingress`; `_mount_litestar_a2a` rejects `grpc_ingress` naming `register_a2a_grpc`; `__init__.py` exports `mount_a2a_grpc` lazily.
+
+Request plumbing (ch04 t09 follow-up, coordinator requirement):
+
+- `Request.from_parts` lowercases header names (`vertebra-py/src/request.rs`), so `Request.headers` keys are lowercase on every path; the HTTP/1.1, HTTP/2, and HTTP/3 ingress already delivers lowercase names. The native A2A endpoint no longer checks or lowercases keys.
+- `mount` registers one endpoint per HTTP+JSON route template. Each endpoint closes over `_rest_resolver(method, template)`, which reads path fields at fixed segment positions, and calls `_handle_rest` directly, skipping `_resolve_rest`, path normalization, and `_route`. Bound-context inline reads skip the shared `resolve` coroutine. Discovery, JSON-RPC, 0.3, and `OPTIONS` keep the shared endpoint. The test double `_EndpointCapture` routes through `RouterTable` to the registered endpoints.
+- Not done: router-matched path parameters on `Request`. matchit captures them in `vertebra-http/src/routing.rs`, but carrying them to SHM workers needs a slab wire-format change through `server.rs`, the batcher, and the dispatcher, which ch06 and ch08 are editing; the per-template resolver gets the same fields in Python.
+
+Measured (`scratchpad/ch12/plumbing_bench.py`, `GET /a2a/http/tenant-a/tasks/{id}` to `_handle_rest` entry, 50,000 calls, best of 7, load average 12–16): Python plumbing with a plain-attribute request 1.11 µs (ch04 t09 recorded 1.67 µs for `handle_request`; target 1.0 µs); with a real debug-build `Request` 3.93–4.12 µs, where `Request.headers.as_dict()` alone costs 1.9 µs in the debug extension; `handle_request` with lowercase headers 1.43–1.49 µs.
+
+Verification: `pytest test_a2a_http_bindings.py test_a2a_grpc_binding.py` (63 pass with the six new tests; the card test is parametrized over four rows), ruff clean, mypy clean on the files this task changes. `mypy src/py/vertebra/agent/plugin.py` now reports four `TopicSubscription` errors from ch06's in-progress `HttpResponse` change. The importtime check could not run at the end: `vertebra.agent.plugin` fails to import (`NameError: ModelDelta`) during ch07's in-progress edits; `test_grpc_ingress_off_registers_no_grpc_routes` covers the no-import contract in a subprocess.
+
 [^chapter-spec]: [Chapter spec](../spec.md).

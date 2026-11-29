@@ -85,4 +85,10 @@ Run `make docs` at `/flow:finish`; it exceeds the 60 second budget.
 - Root spec section 3 counts these files as documented.
 - This task changes no hot path and has no timing measurement.
 
+## Notes & Discoveries
+
+Done. `docs/usage/a2a-and-workflows.md` gains a gRPC bindings section (`grpc_ingress` example with no `grpc.aio.Server`, HTTP/2 through TLS or `VERTEBRA_H2C=1`, `grpc_require_auth`, the choice table, Litestar rejection, no reflection or health service). `docs/usage/extensions.md` gains "Native gRPC routes" with a protobuf example and the trailer table. `knowledge/domains/extensions/grpc.md`, `knowledge/domains/agent/mcp-and-a2a-protocol-harness.md`, and `knowledge/architecture/http/protocol-and-offload-modules.md` describe the core codec, `GrpcResponseStream`, the route helpers, both A2A bindings, and the close sink and closed-stream ring, each with new `sources`, footnotes, and a `verified` entry.
+
+Verification: Flow `validate.py` passes. `pytest src/py/tests/unit/docs/test_examples.py`: 1 failure, in `docs/reference/agent.md`, from ch07's in-progress `agent/mcp/client.py` (`_close_owned_clients` import); no failure names a file this task changed. Root spec section 3 counts are left to the coordinator, since this worker does not edit chapter or root specs.
+
 [^chapter-spec]: [Chapter spec](../spec.md).

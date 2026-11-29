@@ -120,4 +120,23 @@ The pytest command finishes in under 60 seconds on a built tree; it starts two s
 - The benchmark JSON for a release build (`make build`) is pasted into this worksheet under a `Measured` heading, with the grpcio binding as before and the ingress as after.
 - Ingress `stream_event_us` is lower than the grpcio binding's. If ingress `send_message_p50_us` is higher, the worksheet says so and names the largest cost from a `py-spy` or `cProfile` capture.
 
+## Notes & Discoveries
+
+Partial.
+
+- `conftest.py` has `launch_vertebra_server(module_source, topology, tmp_path_factory, *, extra_env)`; `live_vertebra_server` calls it. ch06's hub tests already use it.
+- `test_a2a_grpc_ingress.py` defines `live_a2a_grpc_server` (the A2A app module and fixture live in the test module, next to the tests that read them) and the nine A2A tests. `GET /subscriptions` counts live `on_subscribe_to_task` generators through a wrapper the fixture app installs.
+- The module also runs three native-route tests against a second fixture app (`live_grpc_routes_server`): unary OK and `GrpcError` trailers with `grpc-status-details-bin`, streaming OK trailers, deadline, and client cancel. They pass in both topologies (6 passed), which proves trailers, deadlines, and the close notice end to end.
+- Blocker: every A2A call hangs the single worker in both topologies, so the nine A2A tests fail on their first `SendMessage`. The hang is not in this chapter's code: a JSON-RPC `SendMessage` to `/a2a` on the same live server hangs the same way with `grpc_ingress` off, while the same app module served in process through `drive_native_batch` (main thread or a second loop thread) replies with OK trailers. ch06 is rewriting `SseStreamBroker` publish in `agent/core/sse.py` and the hub binding; the A2A send path publishes stream frames through it. Rerun once ch06 lands.
+- `test_vertebra_server.py`: the 12 existing tests pass with the refactored fixture; ch06's 8 new hub tests fail on ch06's in-progress work.
+- `tools/benchmarks/a2a_grpc.py` runs both bindings, or one with `--binding grpcio|ingress`. Ingress numbers are blocked by the hang above.
+
+Measured (grpcio binding, embedded host Python 3.12.13, load average 8.1):
+
+```json
+{"grpcio":{"send_message_p50_us":881.0,"send_message_p99_us":1941.1,"stream_event_us":64.05},"ingress":null,"topology":"embedded","python":"3.12.13","build":"auto"}
+```
+
+The release-build run (`make build`) was not done; it rebuilds every extension on the shared machine.
+
 [^chapter-spec]: [Chapter spec](../spec.md).

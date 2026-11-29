@@ -9,13 +9,14 @@ from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
 import jwt as pyjwt
 import msgspec
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 import vertebra.wasm as wasm_mod
+from tests.unit._wire import StubRequester
+from vertebra._vertebra import HttpResponse
 from vertebra.agent.core.context import AgentContext
 from vertebra.extensions.grpc import (
     GrpcContext,
@@ -31,7 +32,7 @@ from vertebra.extensions.grpc import (
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
+from vertebra.utils.serializers import decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 from vertebra.wasm import (
     WASM_MAGIC_HEADER,
     WASMExecutionError,
@@ -542,9 +543,7 @@ async def test_grpc_jwks_bearer_enforcement_and_agent_context_propagation(
     jwk_doc["alg"] = "RS256"
     jwk_doc["use"] = "sig"
 
-    async_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"keys": [jwk_doc]}))
-    )
+    async_client = StubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]})))
     verifier = JWKSVerifier(
         JWKSConfig(
             jwks_url="https://idp.example.com/.well-known/jwks.json",
@@ -611,7 +610,6 @@ async def test_grpc_jwks_bearer_enforcement_and_agent_context_propagation(
             assert observed_identities == []
     finally:
         await verifier.aclose()
-        await async_client.aclose()
 
 
 async def _invoke_asgi(
@@ -651,3 +649,274 @@ async def _invoke_asgi(
 
     await registry.handle_asgi(scope, receive, send)
     return sent
+
+
+class _FrameCapture:
+    """Embedded stream sink recording ``(flags, headers, body)`` per frame."""
+
+    def __init__(self) -> None:
+        self.frames: list[tuple[int, dict[bytes, bytes], bytes]] = []
+        self.accept = True
+
+    def __call__(self, _req_id: int, _status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
+        self.frames.append((flags, dict(headers), body))
+        return self.accept
+
+    @property
+    def messages(self) -> list[bytes]:
+        return [frame[2][5:] for frame in self.frames if frame[2]]
+
+    @property
+    def trailers(self) -> dict[bytes, bytes] | None:
+        from vertebra._vertebra import STREAM_FLAG_TRAILERS
+
+        ends = [frame[1] for frame in self.frames if frame[0] & STREAM_FLAG_TRAILERS]
+        return ends[-1] if ends else None
+
+
+@pytest.fixture
+def frame_capture() -> Any:
+    """Install a recording embedded stream sink."""
+    from vertebra._vertebra import _set_stream_sink, init_transport
+
+    init_transport()
+    capture = _FrameCapture()
+    _set_stream_sink(capture)
+    yield capture
+    _set_stream_sink(None)
+
+
+def _grpc_request(body: bytes | None, *, timeout: str | None = None, request_id: int = 31) -> Any:
+    from vertebra._vertebra import Request
+
+    headers = [("content-type", "application/grpc"), ("te", "trailers")]
+    if timeout is not None:
+        headers.append(("grpc-timeout", timeout))
+    framed = None if body is None else b"\x00" + struct.pack(">I", len(body)) + body
+    return Request.from_parts("POST", "/echo.Echo/Say", framed, request_id, 1, headers)
+
+
+def _string_value(text: str) -> bytes:
+    from google.protobuf import wrappers_pb2
+
+    return wrappers_pb2.StringValue(value=text).SerializeToString()
+
+
+@pytest.mark.anyio
+async def test_grpc_unary_route_replies_with_ok_trailers(frame_capture: _FrameCapture) -> None:
+    """A unary route decodes the request, replies with one message, and sends OK trailers."""
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_unary_route
+
+    async def say(message: wrappers_pb2.StringValue, _request: Any) -> bytes:
+        return wrappers_pb2.StringValue(value=message.value.upper()).SerializeToString()
+
+    route = grpc_unary_route("/echo.Echo/Say", wrappers_pb2.StringValue, say)
+    assert (route.method, route.path, route.tags) == ("POST", "/echo.Echo/Say", ("grpc",))
+    stream = await route.handler(_grpc_request(_string_value("hi")))
+    assert stream.finished
+    assert [wrappers_pb2.StringValue.FromString(m).value for m in frame_capture.messages] == ["HI"]
+    assert frame_capture.frames[0][1] == {b"content-type": b"application/grpc+proto"}
+    assert frame_capture.trailers == {b"grpc-status": b"0"}
+
+
+@pytest.mark.anyio
+async def test_grpc_unary_route_maps_grpc_error_with_details(frame_capture: _FrameCapture) -> None:
+    """``GrpcError`` becomes status, percent-encoded message, and status details trailers."""
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_unary_route
+
+    async def fail(_message: Any, _request: Any) -> bytes:
+        raise GrpcError(GrpcStatus.NOT_FOUND, "no such task", status_details=b"\x08\x05")
+
+    route = grpc_unary_route("/echo.Echo/Say", wrappers_pb2.StringValue, fail)
+    await route.handler(_grpc_request(_string_value("x")))
+    assert frame_capture.messages == []
+    assert frame_capture.trailers == {
+        b"grpc-status": b"5",
+        b"grpc-message": b"no%20such%20task",
+        b"grpc-status-details-bin": b"CAU",
+    }
+
+
+@pytest.mark.anyio
+async def test_grpc_unary_route_reports_unknown_for_unexpected_error(frame_capture: _FrameCapture) -> None:
+    """Unexpected exceptions end with status 2 and the exception type name only."""
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_unary_route
+
+    async def boom(_message: Any, _request: Any) -> bytes:
+        raise KeyError("secret-internal-detail")
+
+    route = grpc_unary_route("/echo.Echo/Say", wrappers_pb2.StringValue, boom)
+    await route.handler(_grpc_request(_string_value("x")))
+    assert frame_capture.trailers == {b"grpc-status": b"2", b"grpc-message": b"KeyError"}
+    assert b"secret" not in b"".join(frame[2] for frame in frame_capture.frames)
+
+
+@pytest.mark.anyio
+async def test_grpc_unary_route_enforces_grpc_timeout(frame_capture: _FrameCapture) -> None:
+    """A call that outlives ``grpc-timeout`` ends with status 4."""
+    import asyncio
+
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_unary_route
+
+    async def slow(_message: Any, _request: Any) -> bytes:
+        await asyncio.sleep(5)
+        return b""
+
+    route = grpc_unary_route("/echo.Echo/Say", wrappers_pb2.StringValue, slow)
+    await asyncio.wait_for(route.handler(_grpc_request(_string_value("x"), timeout="50m")), 2)
+    assert frame_capture.trailers == {b"grpc-status": b"4", b"grpc-message": b"deadline%20exceeded"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [None, b"\xff\xff\xff"])
+async def test_grpc_unary_route_rejects_undecodable_request(frame_capture: _FrameCapture, body: bytes | None) -> None:
+    """A missing or malformed request message ends with status 3."""
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_unary_route
+
+    async def never(_message: Any, _request: Any) -> bytes:
+        raise AssertionError
+
+    route = grpc_unary_route("/echo.Echo/Say", wrappers_pb2.StringValue, never)
+    await route.handler(_grpc_request(body))
+    assert frame_capture.trailers is not None
+    assert frame_capture.trailers[b"grpc-status"] == b"3"
+
+
+@pytest.mark.anyio
+async def test_grpc_unary_route_maps_oversize_reply_to_resource_exhausted(frame_capture: _FrameCapture) -> None:
+    """A reply over ``max_message_bytes`` ends with status 8 and sends no message."""
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_unary_route
+
+    async def big(_message: Any, _request: Any) -> bytes:
+        return b"x" * 32
+
+    route = grpc_unary_route("/echo.Echo/Say", wrappers_pb2.StringValue, big, max_message_bytes=8)
+    await route.handler(_grpc_request(_string_value("x")))
+    assert frame_capture.messages == []
+    assert frame_capture.trailers is not None
+    assert frame_capture.trailers[b"grpc-status"] == b"8"
+
+
+@pytest.mark.anyio
+async def test_grpc_stream_route_sends_each_item_then_ok(frame_capture: _FrameCapture) -> None:
+    """A streaming route sends one headers frame, one frame per item, and OK trailers."""
+    from google.protobuf import wrappers_pb2
+
+    from vertebra._vertebra import STREAM_FLAG_HEADERS_SENT
+    from vertebra.extensions.grpc.routes import grpc_stream_route
+
+    async def count(message: wrappers_pb2.StringValue, _request: Any) -> AsyncIterator[bytes]:
+        for index in range(3):
+            yield _string_value(f"{message.value}-{index}")
+
+    route = grpc_stream_route("/echo.Echo/Count", wrappers_pb2.StringValue, count)
+    await route.handler(_grpc_request(_string_value("n")))
+    assert [wrappers_pb2.StringValue.FromString(m).value for m in frame_capture.messages] == ["n-0", "n-1", "n-2"]
+    assert sum(1 for frame in frame_capture.frames if frame[0] & STREAM_FLAG_HEADERS_SENT) == 1
+    assert frame_capture.trailers == {b"grpc-status": b"0"}
+
+
+@pytest.mark.anyio
+async def test_grpc_stream_route_error_after_items_sets_trailers(frame_capture: _FrameCapture) -> None:
+    """Items sent before a ``GrpcError`` are delivered, then the trailers carry its status."""
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_stream_route
+
+    async def partial(_message: Any, _request: Any) -> AsyncIterator[bytes]:
+        yield _string_value("one")
+        raise GrpcError(GrpcStatus.FAILED_PRECONDITION, "stopped")
+
+    route = grpc_stream_route("/echo.Echo/Count", wrappers_pb2.StringValue, partial)
+    await route.handler(_grpc_request(_string_value("n")))
+    assert len(frame_capture.messages) == 1
+    assert frame_capture.trailers == {b"grpc-status": b"9", b"grpc-message": b"stopped"}
+
+
+@pytest.mark.anyio
+async def test_grpc_stream_route_stops_when_peer_closes(frame_capture: _FrameCapture) -> None:
+    """A closed delivery closes the source iterator and writes no trailers."""
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_stream_route
+
+    finalized: list[bool] = []
+
+    async def endless(_message: Any, _request: Any) -> AsyncIterator[bytes]:
+        try:
+            while True:
+                yield b"tick"
+                frame_capture.accept = False
+        finally:
+            finalized.append(True)
+
+    route = grpc_stream_route("/echo.Echo/Count", wrappers_pb2.StringValue, endless)
+    stream = await route.handler(_grpc_request(_string_value("n")))
+    assert finalized == [True]
+    assert stream.closed
+    assert frame_capture.trailers is None
+
+
+@pytest.mark.anyio
+async def test_grpc_stream_route_polls_close_while_idle(frame_capture: _FrameCapture) -> None:
+    """An idle source is cancelled once the close poll sees the peer gone."""
+    import asyncio
+
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_stream_route
+
+    finalized: list[bool] = []
+
+    async def idle(_message: Any, _request: Any) -> AsyncIterator[bytes]:
+        try:
+            yield b"first"
+            frame_capture.accept = False
+            await asyncio.sleep(30)
+            yield b"never"
+        finally:
+            finalized.append(True)
+
+    route = grpc_stream_route("/echo.Echo/Count", wrappers_pb2.StringValue, idle, close_poll_seconds=0.01)
+    task = asyncio.ensure_future(route.handler(_grpc_request(_string_value("n"))))
+    stream = await asyncio.wait_for(task, 2)
+    assert not task.cancelled()
+    assert finalized == [True]
+    assert stream.closed
+    assert frame_capture.trailers is None
+
+
+@pytest.mark.anyio
+async def test_grpc_stream_route_deadline_mid_stream_sets_deadline_status(frame_capture: _FrameCapture) -> None:
+    """A deadline that passes while the source waits ends with status 4 and closes the source."""
+    import asyncio
+
+    from google.protobuf import wrappers_pb2
+
+    from vertebra.extensions.grpc.routes import grpc_stream_route
+
+    finalized: list[bool] = []
+
+    async def slow(_message: Any, _request: Any) -> AsyncIterator[bytes]:
+        try:
+            yield b"first"
+            await asyncio.sleep(30)
+        finally:
+            finalized.append(True)
+
+    route = grpc_stream_route("/echo.Echo/Count", wrappers_pb2.StringValue, slow)
+    await asyncio.wait_for(route.handler(_grpc_request(_string_value("n"), timeout="50m")), 2)
+    assert finalized == [True]
+    assert frame_capture.trailers == {b"grpc-status": b"4", b"grpc-message": b"deadline%20exceeded"}

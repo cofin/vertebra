@@ -58,7 +58,7 @@ Each helper returns `Route(method="POST", path=path, handler=endpoint, tags=("gr
 1. Yield once with `await asyncio.sleep(0)` when `asyncio.current_task()` is `None`, so timeouts and context variables have a task.
 2. Create `GrpcResponseStream(request.request_id, "application/grpc+proto", max_message_bytes)`.
 3. Read `grpc-timeout` with `request.headers.get`. When present, convert with `grpc_timeout_seconds` and run the rest under `asyncio.timeout`.
-4. Decode with `request.decode_grpc(request_type, "proto")`. A decode error finishes with status 3.
+4. Decode with `request.decode_grpc_frames(request_type, "proto")` and require exactly one message. Anything else finishes with status 3.
 5. Unary: `payload = await call(message, request)`, then `stream.reply(payload)`.
 6. Streaming: iterate `call(message, request)` and `stream.send(item)` per item, then `stream.finish()`. The iterator is closed with `aclosing`.
 7. Return the stream object.
@@ -129,6 +129,16 @@ These need the extension built by t02 and t03 (`make dev-ext EXT=core`).
 
 ## Notes & Discoveries
 
-Record the two measured per-call times.
+Done. `src/py/vertebra/extensions/grpc/routes.py` exports `grpc_unary_route`, `grpc_stream_route`, `GrpcUnaryCall`, and `GrpcStreamCall`; `GrpcError` takes `status_details`; `_dispatch_special_return` starts with the `type(raw) is GrpcResponseStream` branch.
+
+- Both endpoints yield once when no task is running (step 1). Skipping the yield for unary calls without `grpc-timeout` left A2A handlers that await thread offloads without a task.
+- Decoding uses `Request.decode_grpc_frames(request_type, "proto")` and requires exactly one message. `decode_grpc` accepts an empty or unframed body as one raw payload, so a request with no frame decoded to a default message instead of status `3`.
+- Deadlines use a `asyncio.timeout` scope and `scope.expired()`, so a `TimeoutError` raised by the call itself maps to status `2`, not `4`.
+- The close timer sets `peer_closed` before cancelling; the endpoint then calls `task.uncancel()` and returns without trailers.
+
+Verification: `pytest test_grpc_service.py test_runner.py` (all pass; 12 new route tests and 4 dispatch tests including the Rust native return path), ruff, mypy, and pyright clean on `extensions/grpc` and `_dispatch.py`. `routes.py` imports no `grpc` module. Live: `test_native_route_unary_and_error_trailers` and `test_native_route_stream_ends_with_ok_trailers` pass against vertebra-server over h2c in both topologies.
+
+Measured (debug extension, Python no-op stream sink, 50,000 calls, best of 5, load average 11–12): native `grpc_unary_route` echo 12.1 µs per call; `GrpcServiceRegistry.handle_asgi` 4.9–5.0 µs per call. The acceptance check fails under this harness: the native path pays two Python sink callbacks per call (GIL re-attach and list building), while the ASGI path's `send` is a no-op coroutine. Under the same sink `reply` alone is about 5.4 µs. The production comparison belongs to t07's live benchmark.
+
 
 [^chapter-spec]: [Chapter spec](../spec.md).

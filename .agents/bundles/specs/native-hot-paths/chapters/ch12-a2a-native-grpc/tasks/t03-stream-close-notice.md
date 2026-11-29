@@ -80,7 +80,7 @@ impl RingPair {
 }
 ```
 
-A fixed-capacity single-producer single-consumer ring of `u64` ids lives in the worker's existing shared segment set. It is built with the same layout primitives as the response rings. Capacity is 1,024 ids. `push_closed_stream` returns `false` when full; `shm.rs` keeps the id in a pending list and retries on the next `sweep_expired` pass. `shm.rs` installs the sink at dispatcher construction.
+A fixed-capacity single-producer single-consumer ring of `u64` ids lives in the request ring's shared region, after the request ring layout. It is built with the same layout primitives as the response rings. Capacity is 1,024 ids. `push_closed_stream` returns `false` when full; `shm.rs` keeps the id in a pending list and retries on the next `sweep_expired` pass. `shm.rs` installs the sink at dispatcher construction.
 
 Worker side, in `vertebra-py/src/transport.rs`:
 
@@ -100,7 +100,7 @@ No new name is added to `_vertebra.pyi`; `closed` is declared in t02.
 | Case | Behavior |
 | --- | --- |
 | Close before the first frame | The pending response is dropped by the existing correlation path; `closed` stays false until headers are sent, then the first `send` fails |
-| Ring full | Id stays pending in the supervisor and is retried; no id is lost and no healthy stream is marked closed |
+| Ring full | Id stays in a backlog of at most `CLOSED_STREAM_PENDING_LIMIT` (4,096, oldest dropped) and is retried every sweep; no healthy stream is marked closed |
 | Worker restarts | `close_worker` clears its entries; the new worker starts with an empty set |
 | Request id reuse | `forget_stream` on `finish` and on a closed `send` removes the id from the set |
 | Free-threaded build | The set is behind a `Mutex`; the ring has one consumer because the drain holds that mutex |
@@ -140,6 +140,16 @@ Run targeted `cargo test -p` only. `make rs-test` unlinks SHM segments that para
 
 ## Notes & Discoveries
 
-Record the chosen ring placement inside the shared segment set, the pending-list bound in `shm.rs`, and the measured `closed` cost.
+Done.
+
+- Ring placement: `ClosedStreamRing` lives in the request ring's shared region, after the request ring layout rounded up to 128 bytes. The head counter sits at offset `0`, the tail counter at `64`, and `1,024` `u64` ids follow at `128`. `RingPair::create` sizes the region for both; `from_inherited` maps the same size from the inherited request fd, so no descriptor, environment variable, or spawn change is needed. `reclaim` resets the ring. `RingPair::push_closed_stream` and `drain_closed_streams` are the API; pushes are serialized by the caller.
+- Supervisor: `ResponseStreamRegistry::set_close_sink` reports `(worker, request_id)` from the closed-sender branch of `deliver` and `deliver_blocking`, a failed delivery in `finish`, and `sweep_closed`; never from `close_worker` or a terminal frame. `ShmDispatcher` installs the sink at construction and `sweep_expired` retries the backlog every second.
+- Pending-list bound: `CLOSED_STREAM_PENDING_LIMIT = 4096`, oldest dropped. The worksheet's "no id is lost" cannot hold with a bound: the sink fires for every worker-owned stream (SSE included), and a worker drains its ring only while a gRPC producer polls, so an unbounded backlog grows without limit on servers with no gRPC streams. Dropping the oldest only affects streams nobody is polling for.
+- Worker: `transport.rs::closed_streams` keeps `live`, `closed`, and a drain buffer under one `LazyLock<Mutex<_>>`, plus an atomic live counter that keeps routes without a `GrpcResponseStream` off the lock. SHM `stream_closed` drains the ring and keeps only live ids; embedded `stream_closed` submits a zero-body `STREAMING` frame. `submit_stream_frames_inner` refuses a reported id in SHM mode. `GrpcResponseStream` registers on its first `send` (SHM only) and forgets on `finish`, `reply`, and a closed delivery.
+
+Verification: `cargo test -p vertebra-http --test it streaming_body` (31 pass, including `close_sink_fires_when_receiver_drops`, `close_sink_silent_on_normal_finish`, and `shm_dispatcher_reports_closed_stream_to_its_worker_ring`), `cargo test -p vertebra-core --test it shm_streaming` (5 pass, including `closed_stream_ring_round_trip_and_overflow` and an inherited-view test), `cargo test -p vertebra-py --lib transport` (7 pass), `pytest test_ffi.py -k grpc` (includes `test_grpc_response_stream_closed_after_sink_reports_close`), clippy clean. Live: `test_native_route_deadline_and_client_cancel` in `src/py/tests/integration/server/test_a2a_grpc_ingress.py` cancels a held native stream and sees its source released within two seconds in both topologies.
+
+Measured (debug extension, load average 9–12, 1,000,000 calls): `closed` before headers 151 ns; embedded `closed` after headers with a Python no-op sink 888 ns. The SHM release-build figure is not measured: an in-process SHM transport needs inherited ring descriptors, and release builds of the shared extension were not run on the shared machine.
+
 
 [^chapter-spec]: [Chapter spec](../spec.md).

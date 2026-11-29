@@ -50,6 +50,7 @@ from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.agent.a2a.grpc import register_a2a_grpc
+    from vertebra.agent.a2a.grpc_routes import mount_a2a_grpc
     from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ARequestHandler
 
 __all__ = (
@@ -92,6 +93,7 @@ __all__ = (
     "TextPart",
     "create_a2a_card_signer",
     "get_owner_key",
+    "mount_a2a_grpc",
     "register_a2a_grpc",
 )
 
@@ -102,6 +104,7 @@ __getattr__, __dir__ = lazy_exports(
     {
         "A2ABindingsConfig": ("vertebra.agent.a2a.sdk", "A2ABindingsConfig"),
         "A2ARequestHandler": ("vertebra.agent.a2a.sdk", "A2ARequestHandler"),
+        "mount_a2a_grpc": ("vertebra.agent.a2a.grpc_routes", "mount_a2a_grpc"),
         "register_a2a_grpc": ("vertebra.agent.a2a.grpc", "register_a2a_grpc"),
     },
 )

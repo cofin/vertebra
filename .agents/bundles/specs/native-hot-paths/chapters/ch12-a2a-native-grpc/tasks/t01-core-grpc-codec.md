@@ -81,4 +81,10 @@ Use targeted `cargo test -p` commands, not `make rs-test`, so parallel work keep
 - All three commands above pass.
 - No timing change is expected; this task moves code and has no hot-path measurement.
 
+## Notes & Discoveries
+
+Done. `src/rs/vertebra-core/src/grpc.rs` holds the moved items with unchanged bodies and no `http` or `hyper` import; `vertebra_http::grpc` re-exports them beside `FLAG_TRAILERS`. `src/rs/vertebra-http/tests` is unchanged. A fourth core test, `frames_round_trip_and_keep_partial_tail`, covers framing.
+
+Verification: `cargo test -p vertebra-core grpc` (4 grpc tests pass), `cargo test -p vertebra-http --test it grpc_wire` (7 pass), clippy for `vertebra-core`, `vertebra-http`, `vertebra-py` with `tls,http3,compression` clean.
+
 [^chapter-spec]: [Chapter spec](../spec.md).

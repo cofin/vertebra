@@ -215,6 +215,52 @@ schema_gen = ProtobufSchemaGenerator(package="inventory")
 proto_source = schema_gen.generate_from_registry(registry)
 ```
 
+### Native gRPC routes
+
+`grpc_unary_route` and `grpc_stream_route` serve protobuf methods from native routes. The endpoint decodes one
+Length-Prefixed request message with the protobuf class's `FromString`, calls your coroutine or async iterator,
+and returns a `GrpcResponseStream`. Rust frames each reply message and sends the response headers and the
+`grpc-status` trailers, so Python handles only serialized bytes.
+
+```python
+from collections.abc import AsyncIterator
+
+from google.protobuf.wrappers_pb2 import StringValue
+
+from vertebra._vertebra import Request
+from vertebra.extensions.grpc import GrpcError, GrpcStatus
+from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
+from vertebra.framework import App
+
+
+async def echo(message: StringValue, request: Request) -> bytes:
+    if not message.value:
+        raise GrpcError(GrpcStatus.INVALID_ARGUMENT, "value is required")
+    return StringValue(value=message.value.upper()).SerializeToString()
+
+
+async def count(message: StringValue, request: Request) -> AsyncIterator[bytes]:
+    for index in range(3):
+        yield StringValue(value=f"{message.value}-{index}").SerializeToString()
+
+
+app = App()
+app.add_route(grpc_unary_route("/echo.Echo/Say", StringValue, echo))
+app.add_route(grpc_stream_route("/echo.Echo/Count", StringValue, count))
+```
+
+| Outcome | Trailers |
+| --- | --- |
+| Call returns or the stream ends | `grpc-status: 0` |
+| `GrpcError(status, details, status_details=...)` | `status`, the percent-encoded message, and `grpc-status-details-bin` |
+| `grpc-timeout` elapses | `4`; the source iterator is closed |
+| Request carries no single decodable message | `3` |
+| A reply message exceeds `max_message_bytes` | `8` |
+| Any other exception | `2` with the exception type name; the exception is logged |
+
+A client that closes a streaming call stops the source iterator within `close_poll_seconds` in both runtime
+topologies, and no trailers are written. Serve the routes over HTTP/2 through TLS or `VERTEBRA_H2C=1`.
+
 ## Oracle APEX Gateway
 
 Extend Oracle APEX applications incrementally with `vertebra.extensions.apex` and `@vertebra/client/apex`:

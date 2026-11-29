@@ -10,7 +10,7 @@ import subprocess
 import sys
 import textwrap
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import msgspec
@@ -21,6 +21,7 @@ from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, find_server_b
 
 __all__ = (
     "LiveServerHandle",
+    "launch_vertebra_server",
     "live_vertebra_server",
 )
 
@@ -148,13 +149,26 @@ class LiveServerHandle(msgspec.Struct, frozen=True):
     topology: str
 
 
-@pytest.fixture(scope="module", params=["embedded", "shm"])
-def live_vertebra_server(
-    request: pytest.FixtureRequest,
+@contextlib.contextmanager
+def launch_vertebra_server(
+    module_source: str,
+    topology: str,
     tmp_path_factory: pytest.TempPathFactory,
+    *,
+    extra_env: Mapping[str, str] | None = None,
 ) -> Iterator[LiveServerHandle]:
-    """Start vertebra-server in embedded or SHM mode against the streaming fixture app."""
-    topology = str(request.param)
+    """Run ``module_source:app`` on vertebra-server in ``topology`` until the context exits.
+
+    Args:
+        module_source: Python source of an application module that defines ``app`` and
+            serves ``GET /health`` with ``ok``.
+        topology: ``embedded`` or ``shm``.
+        tmp_path_factory: Factory for the directory that holds the module.
+        extra_env: Variables added to the server environment.
+
+    Yields:
+        The address and topology of the healthy server.
+    """
     repo_root = Path(__file__).resolve().parents[5]
     try:
         binary_path = find_server_binary()
@@ -162,8 +176,8 @@ def live_vertebra_server(
         pytest.skip("vertebra-server binary not built yet (https://github.com/cofin/vertebra/issues/82)")
 
     app_dir = tmp_path_factory.mktemp(f"vtb_srv_{topology}")
-    module_name = f"vtb_live_stream_app_{topology}"
-    (app_dir / f"{module_name}.py").write_text(_STREAMING_FIXTURE_MODULE, encoding="utf-8")
+    module_name = f"vtb_live_app_{app_dir.name}"
+    (app_dir / f"{module_name}.py").write_text(module_source, encoding="utf-8")
 
     port = _reserve_ephemeral_port()
     env = dict(os.environ)
@@ -173,6 +187,8 @@ def live_vertebra_server(
     vtb_pkg_root = str(Path(_vtb_cli.__file__).resolve().parents[2])
     py_paths = [str(app_dir), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "src" / "py")]
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    if extra_env:
+        env.update(extra_env)
 
     cmd = [
         sys.executable,
@@ -212,6 +228,16 @@ def live_vertebra_server(
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=2.0)
+
+
+@pytest.fixture(scope="module", params=["embedded", "shm"])
+def live_vertebra_server(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[LiveServerHandle]:
+    """Start vertebra-server in embedded or SHM mode against the streaming fixture app."""
+    with launch_vertebra_server(_STREAMING_FIXTURE_MODULE, str(request.param), tmp_path_factory) as handle:
+        yield handle
 
 
 def _reserve_ephemeral_port() -> int:

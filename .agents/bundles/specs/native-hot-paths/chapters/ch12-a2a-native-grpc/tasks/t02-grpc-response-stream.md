@@ -134,6 +134,15 @@ Rebuild with `make dev-ext EXT=core` (or `make dev`) before any Python test.
 
 ## Notes & Discoveries
 
-Record the measured per-call times here when the task completes.
+Done. `src/rs/vertebra-py/src/grpc.rs` defines `GrpcResponseStream` and `grpc_timeout_seconds`; `lib.rs` registers both; `_vertebra.pyi` declares them; `base64` is a `vertebra-py` dependency.
+
+- Submits go through `ResponseSubmitter::submit_stream_frames_inner` (new in `transport.rs`, owned by t03), which takes several `StreamFramePart`s for one response and detaches the GIL once, so `reply` and `finish` send headers, message, and trailers in one detached section. `submit_stream_frame_inner` is a one-frame wrapper over it.
+- `__new__` spells the default `max_message_bytes=4_194_304` in the PyO3 signature (stubtest needs a literal); a `const` assertion ties it to `DEFAULT_MAX_GRPC_MESSAGE_SIZE`. `send` and `reply` are positional-only, as the stub says.
+- `GrpcResponseStream.finish_unfinished` ends a stream a route returned unfinished with status `13`. The Rust native return path (`asgi.rs::try_submit_native_special`) checks for `GrpcResponseStream` first and calls it; without that branch an async native route returning the stream fell through to the unary JSON path. `asgi.rs` is outside this worksheet's file list; the edit is one `cast` branch.
+
+Verification: `cargo test -p vertebra-py --lib grpc` (2 pass), `make dev-ext EXT=core`, `pytest src/py/tests/unit/ffi/test_ffi.py -k grpc` (19 pass), stubtest reports no `GrpcResponseStream` or `grpc_timeout_seconds` mismatch (the remaining stubtest errors are ch07's in-progress `Http*Error` classes), clippy clean.
+
+Measured (debug extension, Python no-op stream sink, 512-byte payload, 100,000 iterations, best of 5, load average 9.0–13.0): `pack_grpc_lpm_frame` plus two `submit_stream_frame` calls 7.10 µs per call; `GrpcResponseStream.reply` 5.42 µs per call. Most of both numbers is the test sink, which re-attaches the GIL and builds Python lists per frame.
+
 
 [^chapter-spec]: [Chapter spec](../spec.md).

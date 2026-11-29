@@ -157,6 +157,17 @@ uv run --no-sync mypy src/py/vertebra/agent/a2a/grpc_routes.py src/py/vertebra/a
 
 ## Notes & Discoveries
 
-Record the per-call overhead and the peer accessor ch04 left in `routes.py`.
+Done. `src/py/vertebra/agent/a2a/grpc_routes.py` exports `mount_a2a_grpc`, `call_metadata`, `CallMetadata`, `call_context`, and `resolve_caller`. `grpc.py`'s `_ContextBuilder.build` now calls `call_metadata`, `resolve_caller`, and `call_context`, so both bindings share metadata, identity, and context rules.
+
+- `call_context` builds the `ServerCallContext` with `model_construct` (no pydantic validation per call) and takes the decoded request's `tenant`.
+- `google.rpc` has no type stubs and `pyproject.toml` (ch07) has no override for it, so `status_pb2` and `error_details_pb2` load through `importlib.import_module`.
+- Peer accessor: `request.asgi_scope()["client"]`, read only inside `load_context` when an identity source is set. ch04 left `request.asgi_scope()` in `routes.py` as well.
+- Streaming routes poll for client close every 0.5 s, so a cancelled `SubscribeToTask` is released within the one-second sweep plus one poll.
+- `python -X importtime -c "import vertebra.agent.a2a.grpc_routes"` still lists `grpc`: `sdk.py` imports `a2a.server.request_handlers`, whose package `__init__` imports `grpc_handler` (and `grpc`) whenever grpcio is installed. `grpc_routes.py` itself imports no `grpc` module.
+
+Verification: `pytest test_a2a_grpc_binding.py` (13 pass: the grpcio test plus all nine blueprint tests, with `call_metadata` parametrized), ruff, mypy, pyright clean.
+
+Measured (debug extension, Python no-op stream sink, load average 4.5–8): 5,000 real `SendMessage` calls 233 µs per call with 200 µs inside `on_message_send`; the 33 µs outside includes the service's background tasks that run between calls. With a stub `on_message_send` that resolves the context and returns a fixed task, the native layer costs 23.9 µs per call, of which `reply` with the test sink is the largest part (profile: `reply`, endpoint frame, `decode_grpc_frames`, `model_construct`, `Headers.items`).
+
 
 [^chapter-spec]: [Chapter spec](../spec.md).
