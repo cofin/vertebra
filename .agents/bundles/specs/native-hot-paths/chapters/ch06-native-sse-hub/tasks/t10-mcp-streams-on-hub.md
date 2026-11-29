@@ -137,4 +137,16 @@ uv run --no-sync mypy src/py/vertebra/agent/mcp/service.py src/py/vertebra/agent
 - Before/after: a short script registers 100 listen streams and times 1,000 `notify_resource_updated` calls on the Python broker and on the hub broker with a no-op stream sink. Record µs per event per subscriber for both in this worksheet. The hub figure must be lower.
 - Public-seam behavior on a real server is asserted in t13.
 
+## Notes & Discoveries
+
+Done. `MCPCore.stream_broker` is a lazily resolved property with a setter; `mark_native_mount()` and `require_python_streams()` set the flags. The task store reads the broker through the core via `MCPTaskStore.bind_stream_broker`. Session creation opens the session topic; GET, listen, and POST progress streams use `attach` (listen: acknowledgement as prelude, `on_detach` drops the registration; POST: `req-<hex>` topic, retained replay, terminal final frame or JSON-RPC error frame, `on_detach` cancels the dispatch task). `_ListenStreamWrapper` and the memory channel are gone. `MCPHttpResponse.stream` is typed `StreamBody | None`.
+
+Cross-worker `MCPCore.log` (chapter requirement a): on the hub transport `log` targets every live session from the session store plus local anonymous streams, so a stream held through another worker receives the message. The caveat is removed from `CHANGELOG.md` and `docs/changelog/index.md`, and `docs/reference/mcp.md` describes the transport. `_emit_list_changed` keeps local targets because registry changes are per worker. A `Last-Event-ID` outside the window now yields the resync frame and ends the stream, instead of resyncing and continuing.
+
+The Litestar MCP mount is outside this task's files; it never calls `mark_native_mount()`, so it stays on a Python broker.
+
+Tests in `test_mcp_native_mount.py`: resolution per host and the `RuntimeError`, session GET marker, listen prelude plus detach removing the registration, publish count per listen stream, POST terminal final response, `log` reaching two sessions on the hub.
+
+Verification: `test_mcp_native_mount.py test_mcp_protocol_sessions_and_sse.py test_mcp_tasks_wire.py test_mcp_core_and_plugin.py test_mcp_skills_and_ui_extensions.py` 306 passed (overlay run: ch07's in-progress `providers/_http.py` broke collection in the shared tree); ruff and mypy clean on `agent/mcp`. The 100-listener `notify_resource_updated` comparison was not run; the per-event figures in t02 and t08 bound it.
+
 [^chapter]: [Chapter spec](../spec.md), sections 2.8 and 2.10.

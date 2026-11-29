@@ -34,6 +34,22 @@ _REDIS_SCHEMES = frozenset({"redis", "rediss"})
 _OBJECT_SCHEMES = frozenset({"s3", "gs", "az", "r2", "oci", "file"})
 _SUPPORTED_SCHEMES = frozenset({"memory", "shm"}) | _VALKEY_SCHEMES | _REDIS_SCHEMES | _OBJECT_SCHEMES
 _WILDCARD_CHARS = frozenset({"*", "?", "["})
+_CAPPED_PROBES = 1024
+_CAPPED_SCHEME_ERROR = "capped append requires a memory, redis, valkey, or object-storage cache URL"
+_APPEND_CAPPED_SCRIPT = """
+local seq = redis.call('INCR', KEYS[2])
+redis.call('RPUSH', KEYS[1], ARGV[1])
+redis.call('LTRIM', KEYS[1], -tonumber(ARGV[2]), -1)
+if tonumber(ARGV[3]) > 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[3])
+  redis.call('PEXPIRE', KEYS[2], ARGV[3])
+end
+if ARGV[4] ~= '' then
+  redis.call('PUBLISH', ARGV[4], seq .. '\\n' .. ARGV[1])
+end
+return seq
+"""
+_READ_CAPPED_SCRIPT = "return {redis.call('GET', KEYS[2]) or '0', redis.call('LRANGE', KEYS[1], 0, -1)}"
 
 
 def _parse_url_scheme(url: str) -> str:
@@ -178,6 +194,42 @@ def _decode_envelope(raw: bytes) -> tuple[float | None, bytes]:
     )
 
 
+def _capped_driver_keys(driver_key: str) -> tuple[str, str]:
+    """Return the log and sequence keys of a capped log, sharing one Redis hash tag."""
+    return f"{{{driver_key}}}:log", f"{{{driver_key}}}:seq"
+
+
+def _capped_slot_key(key: str, seq: int) -> str:
+    return f"{key}:capped:{seq}"
+
+
+def _capped_head_key(key: str) -> str:
+    return f"{key}:capped:h"
+
+
+def _decode_capped_head(raw: bytes) -> tuple[int, int] | None:
+    seq, _, maxlen = raw.decode("ascii", "replace").partition(":")
+    return (int(seq), int(maxlen)) if seq.isdigit() and maxlen.isdigit() else None
+
+
+def _decode_capped_reply(reply: Any) -> tuple[int, list[bytes]]:
+    """Decode the ``[last_seq, entries]`` reply of the capped read script."""
+    raw_seq, raw_entries = reply
+    seq = int(raw_seq.decode("ascii") if isinstance(raw_seq, bytes | bytearray) else raw_seq)
+    return seq, [entry.encode("utf-8") if isinstance(entry, str) else bytes(entry) for entry in raw_entries or ()]
+
+
+class _CappedLog:
+    """Bounded append log of one ``memory://`` key."""
+
+    __slots__ = ("entries", "expires_at", "seq")
+
+    def __init__(self, maxlen: int) -> None:
+        self.seq = 0
+        self.entries: collections.deque[bytes] = collections.deque(maxlen=maxlen)
+        self.expires_at: float | None = None
+
+
 class _MemoryEntry:
     """Mutable LRU entry holding cached bytes and optional clock expiration."""
 
@@ -197,6 +249,7 @@ class _MemoryState:
 
     __slots__ = (
         "capacity",
+        "capped",
         "clock",
         "entries",
         "evictions",
@@ -210,6 +263,7 @@ class _MemoryState:
         self.capacity = capacity
         self.clock = clock
         self.entries: collections.OrderedDict[str, _MemoryEntry] = collections.OrderedDict()
+        self.capped: dict[str, _CappedLog] = {}
         self.lock = threading.RLock()
         self.hits = 0
         self.misses = 0
@@ -345,9 +399,10 @@ class _MemoryState:
             return len(to_remove)
 
     def clear(self) -> None:
-        """Remove all entries from this memory store."""
+        """Remove all entries and capped logs from this memory store."""
         with self.lock:
             self.entries.clear()
+            self.capped.clear()
 
     def stats(self) -> CacheStats:
         """Return a snapshot of current memory store counters."""
@@ -361,6 +416,42 @@ class _MemoryState:
                 size=len(self.entries),
                 capacity=self.capacity,
             )
+
+    def append_capped(self, key: str, value: bytes, maxlen: int, effective_ttl: float | None) -> int:
+        """Append to the capped log at ``key`` and return the new entry's sequence."""
+        with self.lock:
+            now = self.clock()
+            log = self._live_capped_locked(key, now)
+            if log is None or log.entries.maxlen != maxlen:
+                fresh = _CappedLog(maxlen)
+                if log is not None:
+                    fresh.seq = log.seq
+                    fresh.entries.extend(log.entries)
+                log = self.capped[key] = fresh
+            log.seq += 1
+            log.entries.append(value)
+            log.expires_at = now + effective_ttl if effective_ttl is not None else None
+            return log.seq
+
+    def read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        """Return the last sequence and retained entries of the capped log at ``key``."""
+        with self.lock:
+            log = self._live_capped_locked(key, self.clock())
+            return (0, []) if log is None else (log.seq, list(log.entries))
+
+    def delete_capped(self, key: str) -> bool:
+        """Delete the capped log at ``key``, returning whether a live log existed."""
+        with self.lock:
+            live = self._live_capped_locked(key, self.clock()) is not None
+            self.capped.pop(key, None)
+            return live
+
+    def _live_capped_locked(self, key: str, now: float) -> _CappedLog | None:
+        log = self.capped.get(key)
+        if log is not None and log.expires_at is not None and now >= log.expires_at:
+            del self.capped[key]
+            return None
+        return log
 
     def _purge_expired_locked(self, now: float) -> None:
         expired = [k for k, entry in self.entries.items() if entry.is_expired(now)]
@@ -488,6 +579,12 @@ class _BaseCacheStore:
 
     def _driver_key(self, key: str) -> str:
         return f"{self._key_prefix}{key}"
+
+    def _check_capped(self, maxlen: int | None = None) -> None:
+        if maxlen is not None and maxlen < 1:
+            raise ValueError("maxlen must be at least 1")
+        if self._shm is not None:
+            raise ValueError(_CAPPED_SCHEME_ERROR)
 
     def _record_hit(self) -> None:
         if self._state is not None:
@@ -798,6 +895,78 @@ class SyncCacheStore(_BaseCacheStore):
         if self._store is not None:
             self._store_delete_prefix("")
 
+    def append_capped(
+        self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
+    ) -> int:
+        """Append ``value`` to the bounded log at ``key`` in one atomic step.
+
+        The log keeps its newest ``maxlen`` entries and its TTL is refreshed. Redis
+        and Valkey run one Lua script that also publishes ``"{seq}\\n" + value`` to
+        ``channel`` when it is set. Object stores claim each sequence with a
+        conditional create, so concurrent writers never share one. Capped calls
+        bypass the L1 tier.
+
+        Args:
+            key: Log key.
+            value: Entry bytes.
+            maxlen: Entries retained.
+            ttl: Log expiry in seconds; ``None`` uses the store default.
+            channel: Relay channel used verbatim; ignored by memory and object stores.
+
+        Returns:
+            The 1-based sequence of the new entry, or ``0`` when the TTL is not positive.
+
+        Raises:
+            ValueError: If ``maxlen`` is less than ``1`` or the store is ``shm://``.
+        """
+        self._check_capped(maxlen)
+        effective_ttl = self._effective_ttl(ttl)
+        if effective_ttl is not None and effective_ttl <= 0:
+            return 0
+        if self._state is not None:
+            return self._state.append_capped(key, value, maxlen, effective_ttl)
+        if self._driver is not None:
+            px = _resolve_px_ms(effective_ttl) if effective_ttl is not None else 0
+            return int(
+                self._driver.eval_script(
+                    _APPEND_CAPPED_SCRIPT,
+                    _capped_driver_keys(self._driver_key(key)),
+                    (value, maxlen, px, channel or ""),
+                )
+            )
+        return self._store_append_capped(key, value, maxlen, effective_ttl)
+
+    def read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        """Return the last sequence of the log at ``key`` and its retained entries, oldest first.
+
+        A missing log returns ``(0, [])``. The first retained sequence is
+        ``last_seq - len(entries) + 1``.
+
+        Raises:
+            ValueError: If the store is ``shm://``.
+        """
+        self._check_capped()
+        if self._state is not None:
+            return self._state.read_capped(key)
+        if self._driver is not None:
+            reply = self._driver.eval_script(_READ_CAPPED_SCRIPT, _capped_driver_keys(self._driver_key(key)), ())
+            return _decode_capped_reply(reply)
+        return self._store_read_capped(key)
+
+    def delete_capped(self, key: str) -> bool:
+        """Delete the log at ``key`` and its sequence, returning whether the log existed.
+
+        Raises:
+            ValueError: If the store is ``shm://``.
+        """
+        self._check_capped()
+        if self._state is not None:
+            return self._state.delete_capped(key)
+        if self._driver is not None:
+            log_key, seq_key = _capped_driver_keys(self._driver_key(key))
+            return bool(self._driver.execute_command("DEL", log_key, seq_key))
+        return self._store_delete_capped(key)
+
     def stats(self) -> CacheStats:
         """Return a snapshot of hit, miss, eviction, expiration, size, and capacity metrics."""
         return self._stats_snapshot()
@@ -864,12 +1033,10 @@ class SyncCacheStore(_BaseCacheStore):
                 res = self._driver.execute_command("SET", dkey, value, "NX")
             return res is not None and res is not False
         if self._store is not None:
-            if self._store_get(key) is not None:
-                return False
             if effective_ttl is not None and effective_ttl <= 0:
-                return True
-            self._store_put(key, value, effective_ttl)
-            return True
+                return self._store_get(key) is None
+            deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
+            return self._store_create(key, _encode_envelope(value, deadline))
         return False
 
     def _delete_l2(self, key: str) -> bool:
@@ -958,6 +1125,72 @@ class SyncCacheStore(_BaseCacheStore):
         assert self._store is not None
         store_key = _object_store_key(self._ns_dir, key)
         self._store.put(store_key, _encode_envelope(value, deadline))
+
+    def _store_create(self, key: str, envelope: bytes) -> bool:
+        """Create ``key`` only when absent with a conditional put, replacing an expired object once."""
+        assert self._store is not None
+        store_key = _object_store_key(self._ns_dir, key)
+        for _ in range(2):
+            try:
+                self._store.put(store_key, envelope, if_not_exists=True)
+            except FileExistsError:
+                if self._store_get(key) is not None:
+                    return False
+                continue
+            return True
+        return False
+
+    def _store_capped_head(self, key: str) -> tuple[int, int] | None:
+        found = self._store_get(_capped_head_key(key))
+        return None if found is None else _decode_capped_head(found[1])
+
+    def _store_capped_top(self, key: str, head_seq: int) -> int:
+        top = head_seq
+        for _ in range(_CAPPED_PROBES):
+            if self._store_get(_capped_slot_key(key, top + 1)) is None:
+                break
+            top += 1
+        return top
+
+    def _store_append_capped(self, key: str, value: bytes, maxlen: int, effective_ttl: float | None) -> int:
+        deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
+        head = self._store_capped_head(key)
+        seq = head[0] + 1 if head is not None else 1
+        envelope = _encode_envelope(value, deadline)
+        for _ in range(_CAPPED_PROBES):
+            if self._store_create(_capped_slot_key(key, seq), envelope):
+                break
+            seq += 1
+        else:
+            raise RuntimeError(f"capped log {key!r} found no free slot after {_CAPPED_PROBES} probes")
+        self._store_put_deadline(_capped_head_key(key), f"{seq}:{maxlen}".encode("ascii"), deadline)
+        if seq > maxlen:
+            self._delete_l2(_capped_slot_key(key, seq - maxlen))
+        return seq
+
+    def _store_read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        head = self._store_capped_head(key)
+        if head is None:
+            return 0, []
+        last = self._store_capped_top(key, head[0])
+        entries: list[bytes] = []
+        for seq in range(last, max(0, last - head[1]), -1):
+            found = self._store_get(_capped_slot_key(key, seq))
+            if found is None:
+                break
+            entries.append(found[1])
+        entries.reverse()
+        return last, entries
+
+    def _store_delete_capped(self, key: str) -> bool:
+        head = self._store_capped_head(key)
+        if head is None:
+            return False
+        last = self._store_capped_top(key, head[0])
+        for seq in range(max(1, last - head[1] + 1), last + 1):
+            self._delete_l2(_capped_slot_key(key, seq))
+        self._delete_l2(_capped_head_key(key))
+        return True
 
     def _store_delete_prefix(self, prefix: str) -> int:
         assert self._store is not None

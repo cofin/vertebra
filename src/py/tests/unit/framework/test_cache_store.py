@@ -513,3 +513,205 @@ async def test_oversize_shm_payloads_evict_stale_l1_and_pure_shm() -> None:
             await tiered_async.aclose()
             tiered_sync.close()
             pure_shm.close()
+
+
+class _RecordingDriver:
+    """Driver stand-in that records capped-log script calls and answers like Redis."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[str, ...], tuple[object, ...]]] = []
+
+    def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[object, ...]) -> object:
+        self.calls.append((script, tuple(keys), tuple(args)))
+        return [b"3", [b"a", b"b"]] if "LRANGE" in script else 7
+
+    def execute_command(self, *parts: object) -> int:
+        self.calls.append(("command", tuple(str(part) for part in parts), ()))
+        return 1
+
+
+class _AsyncRecordingDriver(_RecordingDriver):
+    async def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[object, ...]) -> object:  # type: ignore[override]
+        return _RecordingDriver.eval_script(self, script, keys, args)
+
+    async def execute_command(self, *parts: object) -> int:  # type: ignore[override]
+        return _RecordingDriver.execute_command(self, *parts)
+
+
+def _capped_stores(
+    backend_kind: str, tmp_path: Path, stack: ExitStack, clock: object | None = None
+) -> tuple[SyncCacheStore, AsyncCacheStore]:
+    url, _ = _build_backend_url(backend_kind, tmp_path, stack)
+    sync_store = SyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)  # type: ignore[arg-type]
+    async_store = (
+        AsyncCacheStore.from_sync(sync_store)
+        if backend_kind == "memory"
+        else AsyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)  # type: ignore[arg-type]
+    )
+    return sync_store, async_store
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "file"])
+async def test_append_capped_returns_increasing_sequence_and_trims(backend_kind: str, tmp_path: Path) -> None:
+    """``append_capped`` numbers entries from 1 and keeps the newest ``maxlen``, on both store flavors."""
+    with ExitStack() as stack:
+        sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
+        assert [sync_store.append_capped("log", b"e%d" % n, maxlen=3) for n in range(1, 4)] == [1, 2, 3]
+        assert await async_store.append_capped("log", b"e4", maxlen=3) == 4
+        assert await async_store.append_capped("log", b"line\n\x00", maxlen=3) == 5
+        expected = (5, [b"e3", b"e4", b"line\n\x00"])
+        assert sync_store.read_capped("log") == expected
+        assert await async_store.read_capped("log") == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "file"])
+async def test_read_capped_missing_key_returns_zero_and_empty(backend_kind: str, tmp_path: Path) -> None:
+    """A log that was never appended reads as ``(0, [])``."""
+    with ExitStack() as stack:
+        sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
+        assert sync_store.read_capped("absent") == (0, [])
+        assert await async_store.read_capped("absent") == (0, [])
+        assert sync_store.delete_capped("absent") is False
+
+
+@pytest.mark.parametrize("backend_kind", ["memory", "file"])
+def test_append_capped_refreshes_ttl_and_expired_log_restarts(backend_kind: str, tmp_path: Path) -> None:
+    """Each append refreshes the log TTL; an expired log reads as missing and restarts at 1."""
+    now = [1000.0]
+    with ExitStack() as stack:
+        sync_store, _ = _capped_stores(backend_kind, tmp_path, stack, clock=lambda: now[0])
+        sync_store.append_capped("log", b"a", maxlen=4, ttl=10.0)
+        now[0] += 8.0
+        sync_store.append_capped("log", b"b", maxlen=4, ttl=10.0)
+        now[0] += 8.0
+        retained = [b"b"] if backend_kind == "file" else [b"a", b"b"]
+        assert sync_store.read_capped("log") == (2, retained)
+        now[0] += 20.0
+        assert sync_store.read_capped("log") == (0, [])
+        assert sync_store.append_capped("log", b"c", maxlen=4, ttl=10.0) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "file"])
+async def test_delete_capped_removes_log_and_sequence(backend_kind: str, tmp_path: Path) -> None:
+    """Deleting a log removes its entries and restarts its sequence."""
+    with ExitStack() as stack:
+        sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
+        sync_store.append_capped("log", b"a", maxlen=2)
+        assert sync_store.delete_capped("log") is True
+        assert sync_store.read_capped("log") == (0, [])
+        assert await async_store.append_capped("log", b"b", maxlen=2) == 1
+        assert await async_store.delete_capped("log") is True
+
+
+def test_capped_calls_bypass_l1(tmp_path: Path) -> None:
+    """Capped logs never write the L1 tier."""
+    with ExitStack() as stack:
+        seg = stack.enter_context(_shm_segment("vtb-test-capl1"))
+        store = SyncCacheStore("memory://", l1_url=f"shm://{seg}", key_prefix="vtb:capped:")
+        store.append_capped("log", b"a", maxlen=2)
+        assert store.read_capped("log") == (1, [b"a"])
+        assert store._l1 is not None
+        assert store._l1.stats().hits == 0
+        assert store._l1.get("log") is None
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_append_capped_rejects_shm_and_non_positive_maxlen(tmp_path: Path) -> None:
+    """``shm://`` cannot hold a capped log, and ``maxlen`` must be positive."""
+    with _shm_segment("vtb-test-capshm") as seg:
+        store = SyncCacheStore(f"shm://{seg}")
+        with pytest.raises(ValueError, match="capped append requires"):
+            store.append_capped("log", b"a", maxlen=2)
+        with pytest.raises(ValueError, match="capped append requires"):
+            store.read_capped("log")
+        async_store = AsyncCacheStore(f"shm://{seg}")
+        with pytest.raises(ValueError, match="capped append requires"):
+            await async_store.append_capped("log", b"a", maxlen=2)
+        store.close()
+        await async_store.aclose()
+    memory = SyncCacheStore("memory://")
+    with pytest.raises(ValueError, match="maxlen"):
+        memory.append_capped("log", b"a", maxlen=0)
+
+
+def test_append_capped_with_non_positive_default_ttl_is_noop() -> None:
+    """A store whose default TTL is not positive stores nothing and returns sequence 0."""
+    store = SyncCacheStore("memory://", default_ttl=0)
+    assert store.append_capped("log", b"a", maxlen=2) == 0
+    assert store.read_capped("log") == (0, [])
+
+
+@pytest.mark.anyio
+async def test_append_capped_driver_script_arguments() -> None:
+    """Redis and Valkey stores append with one script call over hash-tagged keys and relay to ``channel``."""
+    sync_store = SyncCacheStore("memory://", key_prefix="vtb:capped:", default_ttl=2.5)
+    driver = _RecordingDriver()
+    sync_store._state = None
+    sync_store._driver = driver  # type: ignore[assignment]
+    assert sync_store.append_capped("log", b"v", maxlen=8, channel="relay:t") == 7
+    script, keys, args = driver.calls[-1]
+    assert "INCR" in script and "PUBLISH" in script
+    assert keys == ("{vtb:capped:log}:log", "{vtb:capped:log}:seq")
+    assert args == (b"v", 8, 2500, "relay:t")
+    assert sync_store.read_capped("log") == (3, [b"a", b"b"])
+    assert len([call for call in driver.calls if call[0] != "command"]) == 2
+    assert sync_store.delete_capped("log") is True
+    assert driver.calls[-1][1] == ("DEL", "{vtb:capped:log}:log", "{vtb:capped:log}:seq")
+
+    async_store = AsyncCacheStore("memory://", key_prefix="vtb:capped:")
+    async_driver = _AsyncRecordingDriver()
+    async_store._state = None
+    async_store._driver = async_driver  # type: ignore[assignment]
+    assert await async_store.append_capped("log", b"v", maxlen=4) == 7
+    assert async_driver.calls[-1][2] == (b"v", 4, 0, "")
+    assert await async_store.read_capped("log") == (3, [b"a", b"b"])
+
+
+def test_append_capped_is_atomic_across_threads() -> None:
+    """Eight threads appending 1,000 entries each get distinct sequences and a correctly trimmed log."""
+    import threading
+
+    store = SyncCacheStore("memory://")
+    seqs: list[list[int]] = [[] for _ in range(8)]
+
+    def worker(index: int) -> None:
+        for n in range(1000):
+            seqs[index].append(store.append_capped("log", b"%d:%d" % (index, n), maxlen=64))
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    flat = sorted(seq for chunk in seqs for seq in chunk)
+    assert flat == list(range(1, 8001))
+    last, entries = store.read_capped("log")
+    assert last == 8000
+    assert len(entries) == 64
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flavor", ["sync", "async"])
+async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: Path) -> None:
+    """Object-store ``add`` uses a conditional create, so a second claim of a live key fails."""
+    root = tmp_path / f"store-{uuid.uuid4().hex[:8]}"
+    root.mkdir()
+    now = [100.0]
+    if flavor == "sync":
+        store = SyncCacheStore(f"file://{root}", _clock=lambda: now[0])
+        assert store.add("slot", b"a", ttl=5.0) is True
+        assert store.add("slot", b"b", ttl=5.0) is False
+        now[0] += 10.0
+        assert store.add("slot", b"c", ttl=5.0) is True
+        assert store.get("slot") == b"c"
+        return
+    async_store = AsyncCacheStore(f"file://{root}", _clock=lambda: now[0])
+    assert await async_store.add("slot", b"a", ttl=5.0) is True
+    assert await async_store.add("slot", b"b", ttl=5.0) is False
+    now[0] += 10.0
+    assert await async_store.add("slot", b"c", ttl=5.0) is True
+    assert await async_store.get("slot") == b"c"

@@ -12,7 +12,6 @@ from typing import Any
 
 import anyio
 import anyio.to_thread
-import httpx2
 import pytest
 from click.testing import CliRunner
 
@@ -26,7 +25,6 @@ from vertebra.agent.mcp.bridge import (
     OidcTokenSource,
     PooledBridgeTransport,
     StaticTokenSource,
-    UrllibBridgeTransport,
     _run_bridge_async,
     run_stdio_http_bridge,
 )
@@ -42,6 +40,7 @@ from vertebra.cli.ai import (
     run_mcp_stdio_bridge,
 )
 from vertebra.framework._app import App
+from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -839,7 +838,7 @@ async def test_bridge_decodes_each_input_line_once(monkeypatch: pytest.MonkeyPat
 async def test_pooled_bridge_transport_keeps_one_connection(injected: bool) -> None:
     """Three requests through PooledBridgeTransport share one TCP connection; only an owned client is closed."""
     lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in (1, 2, 3)]
-    client = httpx2.AsyncClient() if injected else None
+    client = AsyncHttpClient(trust_env=False) if injected else None
     transport = PooledBridgeTransport(client=client)
     with _bridge_peer() as peer:
         try:
@@ -850,14 +849,14 @@ async def test_pooled_bridge_transport_keeps_one_connection(injected: bool) -> N
             await transport.aclose()
             await transport.aclose()
             if client is not None:
-                assert not client.is_closed
+                assert not client.closed
         finally:
             if client is not None:
-                await client.aclose()
+                client.close()
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("delivery", ["whole", "three-byte-chunks", "pooled", "urllib"])
+@pytest.mark.parametrize("delivery", ["whole", "three-byte-chunks", "pooled"])
 async def test_bridge_relays_sse_events_in_order(delivery: str) -> None:
     """Five SSE events reach stdout as five ordered lines however the transport chunks the bytes."""
     line = b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}'
@@ -882,8 +881,6 @@ async def test_bridge_relays_sse_events_in_order(delivery: str) -> None:
         transport: BridgeTransport
         if delivery == "pooled":
             transport = PooledBridgeTransport()
-        elif delivery == "urllib":
-            transport = UrllibBridgeTransport()
         else:
             transport = Chunked(3 if delivery == "three-byte-chunks" else None)
         try:
@@ -898,8 +895,8 @@ async def test_bridge_relays_sse_events_in_order(delivery: str) -> None:
 
 
 @pytest.mark.anyio
-async def test_urllib_bridge_transport_reads_sse_in_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 200-event SSE response costs a handful of thread hops instead of one per line."""
+async def test_pooled_bridge_transport_reads_sse_without_thread_hops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 200-event SSE response is relayed with no worker-thread hop per line."""
     hops = 0
     run_sync = anyio.to_thread.run_sync
 
@@ -909,17 +906,21 @@ async def test_urllib_bridge_transport_reads_sse_in_chunks(monkeypatch: pytest.M
         return await run_sync(*args, **kwargs)
 
     monkeypatch.setattr(anyio.to_thread, "run_sync", counting_run_sync)
+    transport = PooledBridgeTransport()
     with _bridge_peer(events=200) as peer:
-        frames = await _drive_bridge(
-            [b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}'],
-            url=peer.url,
-            transport=UrllibBridgeTransport(),
-            expected=200,
-        )
+        try:
+            frames = await _drive_bridge(
+                [b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}'],
+                url=peer.url,
+                transport=transport,
+                expected=200,
+            )
+        finally:
+            await transport.aclose()
 
     assert len(frames) == 200
     assert _progress_order(frames) == list(range(199))
-    assert 0 < hops < 20
+    assert hops < 5
 
 
 @pytest.mark.anyio
@@ -955,24 +956,14 @@ async def test_pooled_bridge_transport_retries_401_on_same_connection() -> None:
 
 
 @pytest.mark.anyio
-async def test_bridge_selects_and_closes_the_pooled_transport(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without a transport the bridge pools one httpx2 client and closes it on exit."""
-    created: list[httpx2.AsyncClient] = []
-
-    class RecordingClient(httpx2.AsyncClient):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            created.append(self)
-
-    monkeypatch.setattr(httpx2, "AsyncClient", RecordingClient)
+async def test_bridge_selects_and_closes_the_pooled_transport() -> None:
+    """Without a transport the bridge owns one native client and closes it on exit."""
     lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in (1, 2, 3)]
     with _bridge_peer() as peer:
         frames = await _drive_bridge(lines, url=peer.url)
         assert peer.connections == 1
 
     assert [frame["id"] for frame in frames] == [1, 2, 3]
-    assert len(created) == 1
-    assert created[0].is_closed
 
 
 @pytest.mark.anyio

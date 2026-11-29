@@ -25,12 +25,15 @@ from vertebra._vertebra import (
     STREAM_FLAG_FINAL,
     STREAM_FLAG_HEADERS_SENT,
     STREAM_FLAG_STREAMING,
+    GrpcResponseStream,
     Response,
+    TopicSubscription,
     drive_native_batch,
     submit_batch_raw,
     submit_response,
     submit_response_raw,
     submit_stream_frame,
+    submit_topic_subscription,
 )
 from vertebra._vertebra import (
     ArrowCursor as RustArrowCursor,
@@ -2035,7 +2038,25 @@ def _dispatch_special_return(
     status_code: int = 200,
     stream_submitter: Callable[..., None] | None = None,
 ) -> bool | Coroutine[Any, Any, None]:
-    """Handle Arrow, StreamingStorageResponse, unary tuples, or sync/async streaming returns."""
+    """Handle gRPC streams, Arrow, StreamingStorageResponse, unary tuples, or sync/async streaming returns."""
+    if type(raw) is GrpcResponseStream:
+        if not raw.finished:
+            raw.finish(13, "handler returned an unfinished stream")
+        return True
+    raw_type = type(raw)
+    if raw_type is TopicSubscription:
+        submit_topic_subscription(request_id, raw, status_code)
+        return True
+    if raw_type is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+        hub_status, hub_headers, subscription = raw
+        if (
+            isinstance(hub_status, int)
+            and not isinstance(hub_status, bool)
+            and 100 <= hub_status <= 599
+            and _is_valid_response_headers(hub_headers)
+        ):
+            submit_topic_subscription(request_id, subscription, hub_status, _normalize_header_pairs(hub_headers))
+            return True
     if _is_async_storage_response(raw):
         return _submit_async_storage_response(raw, request_id, vr_cls, submit)
 

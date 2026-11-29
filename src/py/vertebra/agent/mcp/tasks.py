@@ -131,6 +131,7 @@ class MCPTaskStore:
         self.queue_service = queue_service
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.stream_broker = stream_broker
+        self._broker_source: Callable[[], SseStreamBroker] | None = None
         self._clock: Callable[[], float] = _clock if _clock is not None else time.time
         self._lock = threading.Lock()
         self._tasks: dict[str, TaskRecord] = {}
@@ -558,8 +559,21 @@ class MCPTaskStore:
     def _now_iso(self) -> str:
         return datetime.fromtimestamp(self._clock(), tz=UTC).isoformat()
 
+    def bind_stream_broker(self, source: Callable[[], SseStreamBroker]) -> None:
+        """Read the status-notification broker from ``source`` when no broker was given.
+
+        ``MCPCore`` binds its lazily resolved broker here, so status frames reach the
+        transport the core selects on first use.
+        """
+        self._broker_source = source
+
     def _emit_status(self, task: TaskRecord) -> None:
-        if self.stream_broker is not None and task.notification_session is not None:
+        if task.notification_session is None:
+            return
+        broker = self.stream_broker
+        if broker is None and self._broker_source is not None:
+            broker = self._broker_source()
+        if broker is not None:
             payload = encode_json_bytes(
                 {
                     "jsonrpc": "2.0",
@@ -572,9 +586,7 @@ class MCPTaskStore:
                     },
                 }
             )
-            self.stream_broker.publish(
-                task.notification_session, SseFrame(event="notifications/tasks/status", data=payload)
-            )
+            broker.publish(task.notification_session, SseFrame(event="notifications/tasks/status", data=payload))
 
 
 class _StoredTask(msgspec.Struct, frozen=True, gc=False):

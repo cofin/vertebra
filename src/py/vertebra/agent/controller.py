@@ -20,6 +20,7 @@ from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall
 from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame, SseStreamBroker
+from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker
 from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.agent.sessions import ANONYMOUS_OWNER, AgentSessionStore, MemorySessionStore
 from vertebra.telemetry.genai import GenAiUsage
@@ -115,13 +116,42 @@ class AgentChatController:
         self.session_store = session_store if session_store is not None else MemorySessionStore()
         self.base_path = base_path.rstrip("/")
         self.queue_service = queue_service
-        self.stream_broker = stream_broker if stream_broker is not None else SseStreamBroker()
-        self._replay_ttl_seconds = (
-            self.stream_broker.ttl_seconds if isinstance(self.stream_broker, CacheSseStreamBroker) else 3600.0
-        )
+        self._configured_broker = stream_broker
+        self._resolved_broker: SseStreamBroker | None = None
+        self._native_mount = False
+        self._python_streams = False
         self._queued_turns: dict[str, _QueuedTurn] = {}
         self._expiring_turns: deque[tuple[float, str]] = deque()
         self._background_tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def stream_broker(self) -> SseStreamBroker:
+        """Broker for queued turn streams, resolved on first use inside a worker.
+
+        A configured broker wins; a controller served only by native routes uses the
+        ingress hub when its transport is ready; otherwise ``SseStreamBroker``.
+        """
+        broker = self._resolved_broker
+        if broker is None:
+            broker = self._resolved_broker = resolve_stream_broker(
+                self._configured_broker,
+                namespace="turn",
+                native_mount=self._native_mount and not self._python_streams,
+            )
+        return broker
+
+    @property
+    def _replay_ttl_seconds(self) -> float | None:
+        broker = self.stream_broker
+        return broker.ttl_seconds if isinstance(broker, CacheSseStreamBroker | HubStreamBroker) else 3600.0
+
+    def mark_native_mount(self) -> None:
+        """Record that native Vertebra routes serve this controller, so turn streams may use the ingress hub."""
+        self._native_mount = True
+
+    def require_python_streams(self) -> None:
+        """Record that a Python host also serves this controller; turn streams stay in Python."""
+        self._python_streams = True
 
     async def chat(
         self,
@@ -182,6 +212,8 @@ class AgentChatController:
         self._prune_streams()
         queued = _QueuedTurn(owner=owner)
         self._queued_turns[turn_id] = queued
+        broker = self.stream_broker
+        broker.open_topic(turn_id, owner_id=owner)
 
         async def _background_task() -> None:
             frame_idx = 0
@@ -191,9 +223,10 @@ class AgentChatController:
                 ) as frames:
                     async for frame in frames:
                         frame_idx += 1
-                        self.stream_broker.publish(turn_id, frame)
-                        if frame.event in _TERMINAL_EVENTS:
+                        terminal = frame.event in _TERMINAL_EVENTS
+                        if terminal:
                             queued.terminal = frame
+                        broker.publish(turn_id, frame, terminal=terminal)
             except (Exception, asyncio.CancelledError) as exc:
                 if queued.terminal is None:
                     queued.terminal = AgentStreamFrame(
@@ -204,7 +237,7 @@ class AgentChatController:
                         if isinstance(exc, asyncio.CancelledError)
                         else "Agent turn failed",
                     ).to_sse_frame(str(frame_idx + 1))
-                    self.stream_broker.publish(turn_id, queued.terminal)
+                    broker.publish(turn_id, queued.terminal, terminal=True)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 _LOGGER.warning("Agent turn %s failed (%s)", turn_id, type(exc).__name__)
@@ -212,7 +245,6 @@ class AgentChatController:
                 if self._replay_ttl_seconds is not None:
                     queued.expires_at = time.monotonic() + self._replay_ttl_seconds
                     self._expiring_turns.append((queued.expires_at, turn_id))
-                self.stream_broker.disconnect(turn_id)
 
         task = asyncio.create_task(_background_task())
         self._background_tasks.add(task)
@@ -230,50 +262,23 @@ class AgentChatController:
         last_event_id: str | None = None,
         *,
         context: AgentContext | None = None,
-    ) -> AsyncIterable[bytes]:
-        """Subscribe to an owner-scoped turn stream with Last-Event-ID replay."""
+    ) -> StreamBody:
+        """Attach an owner-scoped turn stream with Last-Event-ID replay.
+
+        The broker replays the retained frames, or those after ``last_event_id``,
+        and ends after the terminal frame on every transport.
+        """
         self._prune_streams()
+        owner = self._resolve_owner(context)
         queued = self._queued_turns.get(turn_id)
-        if queued is None or queued.owner != self._resolve_owner(context):
+        if queued is None or queued.owner != owner:
             raise SessionNotFoundError(f"Turn '{turn_id}' not found")
-
-        async def _generator() -> AsyncIterator[bytes]:
-            terminal = queued.terminal
-            if terminal is not None and terminal.id == last_event_id:
-                return
-
-            latest_id = 0
-
-            async def _frames() -> AsyncGenerator[SseFrame]:
-                recv_stream, _ = self.stream_broker.subscribe(turn_id)
-                try:
-                    for frame in await self.stream_broker.areplay_after(turn_id, last_event_id or ""):
-                        yield frame
-                    if terminal is None:
-                        async for frame in recv_stream:
-                            if latest_id and int(frame.id) > latest_id + 1:
-                                for retained in await self.stream_broker.areplay_after(turn_id, str(latest_id)):
-                                    yield retained
-                            yield frame
-                finally:
-                    recv_stream.close()
-
-                for frame in await self.stream_broker.areplay_after(turn_id, str(latest_id)):
-                    yield frame
-                if queued.terminal is not None:
-                    yield queued.terminal
-
-            async with aclosing(_frames()) as frames:
-                async for frame in frames:
-                    frame_id = int(frame.id)
-                    if frame_id <= latest_id:
-                        continue
-                    latest_id = frame_id
-                    yield frame.encode()
-                    if frame.event in _TERMINAL_EVENTS:
-                        return
-
-        return _generator()
+        return await self.stream_broker.attach_async(
+            turn_id,
+            owner_id=owner,
+            replay="cursor" if last_event_id else "retained",
+            cursor=last_event_id or "",
+        )
 
     async def decide_confirmation(
         self,
@@ -334,7 +339,7 @@ class AgentChatController:
         headers: Mapping[str, str],
         body: bytes,
         context: AgentContext | None = None,
-    ) -> tuple[int, dict[str, str], bytes | AsyncIterable[bytes]]:
+    ) -> tuple[int, dict[str, str], bytes | AsyncIterable[bytes] | StreamBody]:
         """Dispatch HTTP requests to appropriate chat, turn, or session endpoints."""
         normalized_path = path.rstrip("/")
         prefix = self.base_path
@@ -370,7 +375,7 @@ class AgentChatController:
                 turn_id = parts[0]
                 last_event_id = headers.get("last-event-id") or headers.get("Last-Event-ID")
                 try:
-                    stream_iter = await self.get_turn_stream(turn_id, last_event_id=last_event_id, context=context)
+                    turn_stream = await self.get_turn_stream(turn_id, last_event_id=last_event_id, context=context)
                 except SessionNotFoundError as err:
                     err_payload = {"error": "not_found", "message": str(err)}
                     return 404, {"content-type": "application/json"}, encode_json_bytes(err_payload)
@@ -379,7 +384,7 @@ class AgentChatController:
                     "cache-control": "no-cache",
                     "connection": "keep-alive",
                 }
-                return 200, resp_headers, stream_iter
+                return 200, resp_headers, turn_stream
 
         if method == "POST" and normalized_path.startswith(f"{prefix}/confirmations/"):
             token = normalized_path[len(f"{prefix}/confirmations/") :]

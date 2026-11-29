@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import uuid
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -37,6 +37,7 @@ async def run_stdio_server(
     context: AgentContext | None = None,
 ) -> int:
     """Read newline-delimited JSON-RPC frames incrementally and dispatch concurrently."""
+    service.require_python_streams()
     session_context = context if context is not None else AgentContext(session_id=f"stdio-{uuid.uuid4().hex}")
     write_fn = stdout if stdout is not None else _default_stdout_writer
     write_lock = anyio.Lock()
@@ -52,7 +53,7 @@ async def run_stdio_server(
 
     async def _relay_session_notifications(session_id: str, owner_id: str | None) -> None:
         nonlocal relay_scope
-        stream = service.open_session_stream(session_id, owner_id=owner_id)
+        stream = cast("AsyncIterator[bytes]", service.open_session_stream(session_id, owner_id=owner_id))
         with anyio.CancelScope() as scope:
             relay_scope = scope
             try:

@@ -152,5 +152,17 @@ uv run --no-sync mypy src/py/vertebra/agent/a2a/service.py src/py/vertebra/agent
 - Before/after: a short script publishes 1,000 status events to one task with 1 and with 50 SSE subscribers, on the Python broker and on the hub broker with a no-op stream sink. Record µs per event for the four cases. The research brief measured 33.8 µs per event for the current path. [^research]
 - Public-seam behavior on a real server is asserted in t13.
 
+## Notes & Discoveries
+
+Partly done. On a native mount (`A2AHttpHandler.mount` calls `mark_native_mount()`) with the hub ready, the 0.3 `message/stream` and `tasks/resubscribe` routes return a `TopicSubscription` on `a2a:{task_id}:0.3` (`stream_message_hub`, `stream_resubscribe_hub`, `attach_task_stream`). `_publish_event` encodes each event once per open wire version and calls `HubStreamBroker.publish_event`, which lets the hub assign the event id, build the frame, and wake readers in one call (ch04's request); terminal and pause marks follow `_ends_stream`. Task eviction closes the hub topics. A settled reservation or finished task falls back to the Python byte stream. The executor task does not run before the wire stream is registered, so no event is missed.
+
+Not done: v1.0 `SendStreamingMessage` and `SubscribeToTask` still stream typed events through the Python broker, the per-subscriber JSON-RPC envelope is unused, and `_publish_event` still runs the Python path (event id, memo, broker publish) beside the hub publish because v1.0 and typed consumers read it. ch04's 1.0 µs publish-plus-decode target needs that Python path skipped when only hub streams exist. `stream_message` now delegates to `_message_frames` inside `aclosing`.
+
+Tests in `test_a2a_lifecycle.py`: message stream on the hub publishes id-assigning frames ending with a terminal op and opens the topic with the caller's owner; resubscribe returns a cursor marker, input-required is a pause publish, eviction closes the topic; no hub frame without a wire stream.
+
+Measurements: `publish_event` 2.50 µs (200 B) per wire version on the publishing thread (t08), against ch04's 4.98 µs baseline for publish plus one reader decode.
+
+Verification: `test_a2a_lifecycle.py test_a2a_http_bindings.py test_a2a_protocol.py test_a2a_sdk.py` 132 passed (overlay run); ruff and mypy clean on `agent/a2a`.
+
 [^chapter]: [Chapter spec](../spec.md), sections 2.8 and 2.10.
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 5.

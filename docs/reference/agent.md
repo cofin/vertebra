@@ -168,9 +168,9 @@ implements for event-driven streams, replay buffer cleanup, and indexed listing.
 `encode_json_sorted` from `vertebra.utils.serializers` encodes mapping keys and struct fields in sorted order. The
 A2A idempotency digest and `AgentCardSigner` use it.
 
-`MCPToolBridge(card)` exposes the skills of a remote agent as `tools` and owns one pooled `httpx2` client, which
-requires the `vertebra-core[httpx2]` extra. Release the client with `async with` or `aclose`. `from_agent_card` and
-`a2a_card_to_mcp_tools` return bare tools and require a caller-supplied `transport` or `client`.
+`MCPToolBridge(card)` exposes the skills of a remote agent as `tools` and owns one native `AsyncHttpClient`, shared by
+every event loop. Release the client with `async with` or `aclose`. `from_agent_card` and `a2a_card_to_mcp_tools`
+return bare tools and require a caller-supplied `transport` or `client` (any `AsyncHttpRequester`).
 
 ```python
 from vertebra.agent.bridges import MCPToolBridge

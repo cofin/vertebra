@@ -96,4 +96,14 @@ uv run --no-sync mypy src/py/vertebra/agent/controller.py
 - Before/after: a short script runs a 1,000-frame scripted turn with one stream attached, on the Python broker and on the hub broker with a no-op stream sink. Record µs per frame for both.
 - Public-seam behavior on a real server is asserted in t13.
 
+## Notes & Discoveries
+
+Done in `controller.py`; the canonical test file is `test_runtime_and_workflows.py`. `stream_broker` is a lazy property over `resolve_stream_broker(namespace="turn")`; `mark_native_mount()` and `require_python_streams()` exist. `turns_async` opens the topic and publishes each frame with `terminal` set on the last one (including the synthesized error frame); `disconnect` is gone. `get_turn_stream` checks the owner and returns `attach_async(..., replay="cursor" if last_event_id else "retained")`; the nested generator and id parsing are removed.
+
+`AgentPlugin.mount_native` (`agent/plugin.py`, outside this chapter's files) does not call `chat_controller.mark_native_mount()` yet, so plugin-mounted controllers stay on the Python broker until that one-line call is added.
+
+Tests: reconnect after a cursor and at the terminal id; hub marker with a terminal last publish. Existing turn tests pass.
+
+Verification: `pytest test_runtime_and_workflows.py -k "turn or controller"` 17 passed (overlay run); ruff and mypy clean.
+
 [^chapter]: [Chapter spec](../spec.md), sections 2.8 and 2.10.

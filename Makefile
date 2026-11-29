@@ -695,7 +695,7 @@ bench-diff:                                         ## Compare latest benchmark 
 .PHONY: rs-bench
 rs-bench:                                           ## Run Rust Criterion benchmarks
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cd src/rs && cargo bench -p vertebra-core --features compression && cargo bench -p vertebra-http --bench server_throughput
+	@cd src/rs && cargo bench -p vertebra-core --features compression && cargo bench -p vertebra-http --bench server_throughput && cargo bench -p vertebra-http --bench sse_hub
 
 .PHONY: bench-micro
 bench-micro:                                        ## Run Python micro-benchmarks

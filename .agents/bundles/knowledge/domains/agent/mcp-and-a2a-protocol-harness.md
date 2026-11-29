@@ -16,6 +16,12 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-29T05:45:00Z"
+    commit: ba0cc261
+  - by: agent:flow-executor
+    at: "2026-11-29T05:30:00Z"
+    commit: 1e87eea3
+  - by: agent:flow-executor
     at: "2026-11-29T04:49:28Z"
     commit: dd43135e
   - by: agent:flow-executor
@@ -55,6 +61,9 @@ verified:
     at: "2026-11-12T23:30:00Z"
     commit: 18baadcd
 sources:
+  - id: a2a-grpc-routes
+    resource: src/py/vertebra/agent/a2a/grpc_routes.py::mount_a2a_grpc
+    title: A2A gRPC on the native ingress
   - id: native-a2a-bindings
     resource: src/py/vertebra/agent/a2a/routes.py
     title: Native A2A HTTP and SSE bindings
@@ -171,6 +180,7 @@ sources:
 - Native `MCPCore` registers gated Skills, Apps and other MCP bindings. `litestar-mcp` 0.20.2 or later may own its configured endpoint and enforce its own guard and DI policy. The public descriptor reflects the filtered catalog for the owning endpoint. [^agent-plugin] [^src-agent-mcp-routes-py].
 - `run_stdio_server` dispatches incrementally with `notifications/cancelled` cancellation and `vtb ai mcp serve --app` discovery; `run_stdio_http_bridge` supports dual-mode SSE + `OidcTokenSource` (`AsyncGcpIdTokenCache`, `401` retry); `IapIdentitySource` verifies ES256 `x-goog-iap-jwt-assertion` JWTs and `BearerJWTGuard` delegates to `JWKSVerifier` [^src-agent-mcp-stdio-py] [^src-agent-mcp-bridge-py] [^agent-identity].
 - `A2AService.stream_message` cleans up broker subscriptions in `finally`, `PushNotificationDispatcher.validate_webhook_url` pins DNS-resolved public IPs against SSRF, and the asynchronous `MCPTaskStore` dispatches via `QueueService` and expires records from a deadline heap [^src-agent-a2a-service-py] [^mcp-tasks].
+- `MCPCore`, `A2AService`, and `AgentChatController` resolve their SSE broker on first use: a configured broker, else `HubStreamBroker` for a service mounted only on native routes with the hub transport ready, else the Python brokers; Python hosts call `require_python_streams()` [^src-agent-mcp-service-py].
 - An MCP request does work proportional to the request: the combined schema digest is kept current on `put`, stateless list pages are served from encoded bytes with `304` decided first, skill packages are built once per catalog generation, and session and task stores expire lazily and index owners without scans [^src-vertebra-py-src-agent-rs] [^mcp-catalog-pages] [^mcp-cache-index].
 <!-- truth: end -->
 
@@ -186,6 +196,18 @@ sources:
 | [`AgentPlugin` & WebMCP](../../../../../src/py/vertebra/agent/plugin.py) | Coerces `SkillCatalog` and runs `MCPCore.validate()` at mount across native `App`, Litestar (`litestar-mcp>=0.20.2` with awaitable `ObjectStoreSkillSource` reads), Starlette, FastAPI, Flask, and Django; `build_webmcp_manifest` filters `"webmcp"` tools and omits app-only tools for non-UI clients [^src-agent-mcp-webmcp-py]. |
 | [`run_stdio_server` & `run_stdio_http_bridge`](../../../../../src/py/vertebra/agent/mcp/stdio.py) | Incremental task-group stdio dispatch (`notifications/cancelled`, `notifications/progress` relay, EOF cleanup) wired into `vtb ai mcp serve --app`; dual-mode HTTP/GET SSE bridge (`Last-Event-ID`, `5` reconnects, EOF `DELETE`) + `OidcTokenSource` (`AsyncGcpIdTokenCache`, `401` single retry) for `vtb ai mcp bridge --audience` [^src-agent-mcp-bridge-py]. |
 
+### SSE transport selection
+
+| Service | Native mount | Python hosts | Hub-attached streams |
+| :--- | :--- | :--- | :--- |
+| `MCPCore` | `MCPHttpHandler.mount` calls `mark_native_mount()` | `AsgiMCPApp`, `WsgiMCPApp`, `run_stdio_server` call `require_python_streams()` | Session GET (`mcp:{session_id}`, opened at `initialize`), `subscriptions/listen` (acknowledgement as prelude, `on_detach` drops the registration), POST progress (`req-<hex>`, retained replay, terminal final response, `on_detach` cancels the dispatch task), task status |
+| `A2AService` | `A2AHttpHandler.mount` calls `mark_native_mount()` | default | 0.3 `message/stream` and `tasks/resubscribe` on `a2a:{task_id}:0.3`; `_publish_event` encodes each event once per open wire version and calls `HubStreamBroker.publish_event`, which lets the hub assign the event id; eviction closes the topics. v1.0 streams and typed consumers stay on the Python broker |
+| `AgentChatController` | `mark_native_mount()` (the plugin's native mount does not call it yet) | default | Queued turns on `turn:{turn_id}`; the turn's last frame is published terminal |
+
+`HubStreamBroker` holds only a registration map (stream, owner, attach count, `on_detach` callbacks). Detach notices are drained per process by `sse_drain_detached` and routed by topic namespace; a 1 s loop timer reaps them while any callback is pending. On the hub transport `MCPCore.log` targets every live session in the session store, so a stream held through another worker receives it. Topics are `"{namespace}:{stream_id}"`, so every worker addresses a stream without knowing its owner; the hub records the owner at `Configure` and refuses other owners.
+
+`CacheSseStreamBroker` keeps one shared slot per frame, claimed with `SyncCacheStore.add`; object-store `add` is a conditional create (`put(if_not_exists=True)`), so two workers never claim one slot. `SyncCacheStore.append_capped`, `read_capped`, and `delete_capped` give memory, Redis/Valkey (one Lua script with optional relay `PUBLISH`), and object stores an atomic bounded log; `shm://` refuses them.
+
 ## 2. MCP Request-Path State
 
 - **Combined schema digest.** `SchemaDigestCache` (Rust, with the Python twin `_PySchemaDigestCache`) keeps an order-independent sum: `contribution(key, digest) = fnv1a_64(key_utf8 ++ digest.to_le_bytes())` and `combined` is the wrapping sum over all entries. `put` subtracts the replaced contribution and adds the new one under the write lock, so `combined_etag()` returns a stored `"W/<16 hex>"` string; an empty cache returns `"W/0000000000000000"`. `classify_jsonrpc_frame` reads only `method`, `id`, and the presence of `result`/`error`, skipping other values with `IgnoredAny`, and parses payloads of 64 KiB or more with the GIL released. [^src-vertebra-py-src-agent-rs]
@@ -196,7 +218,7 @@ sources:
 - **Stores.** `MCPSessionStore` pops expired sessions from the front of an `OrderedDict`; `MCPTaskStore` expires from a deadline heap and lists from a per-owner index; both guard state with `threading.Lock` held only across synchronous sections. The task-store API is asynchronous. Local waiters wake on a transition; cross-worker waiters poll with a delay doubling from 20 ms to `poll_interval_ms`. [^mcp-sessions] [^mcp-tasks]
 - **Publish targets.** `MCPCore.open_session_stream` records session-mode `GET` and stdio streams; list-changed frames and `log` reach only those streams that are open on this worker, never other streams on a shared broker. `log` reads levels for open streams with one `log_levels` call. Event ids come from `SseEventIdSequence("mcp-evt")`, unique per worker. [^src-agent-mcp-service-py] [^mcp-sse]
 - **Request plumbing.** The native mount lowers header names once into `LoweredHeaders`, answers host, origin, and stateless `GET`/`DELETE` rejections through `MCPCore.reject_early` before entering a task, builds one `AgentContext`, and hands it to `MCPCore.handle(..., adopt_context=True)`. Requests that reach dispatch await `enter_request_task()` first; see [Hot-Path Caching & Single-Wake Async Dispatch](../../patterns/python/hot-path-and-async-dispatch.md). [^agent-context] [^src-agent-mcp-routes-py]
-- **Outbound clients.** `MCPStreamableHttpClient` and `MCPToolBridge` hold one pooled `httpx2` client per event loop behind `_http_client()`; the stdio bridge decodes each line once and keeps one connection through `PooledBridgeTransport`. [^src-agent-mcp-bridge-py]
+- **Outbound clients.** `MCPStreamableHttpClient`, `MCPToolBridge`, and the stdio bridge's `PooledBridgeTransport` each own one native `AsyncHttpClient` shared by every event loop, or use an injected client they never close. SSE responses are read with `HttpResponseStream.next_events()`. Model provider adapters run on `AsyncHttpClient.provider_stream`. An injected MCP client must not follow redirects. [^src-agent-mcp-bridge-py]
 
 ## 3. Caller Identity, Provider Tools & Task Ownership
 
@@ -207,6 +229,7 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 ## 4. A2A 1.0, Workflows & Native FFI Acceleration
 
 - A2A 1.0.1 uses native JSON-RPC and HTTP+JSON with Vertebra SSE and the official Protobuf gRPC binding. Each transport uses version 1.0 and the same caller, tenant, task lifecycle, idempotency, and webhook configuration checks. Agent Cards use optional detached JWS after the active interface addresses are resolved. The 0.3 endpoint (`v03_path`) serves the slash-method dialect. [^native-a2a-bindings] [^a2a-sdk-binding] [^src-agent-a2a-service-py]
+- **A2A gRPC bindings**: `A2ABindingsConfig(grpc_ingress=True)` serves the eleven `lf.a2a.v1.A2AService` methods as native routes (`agent/a2a/grpc_routes.py::mount_a2a_grpc`) through `grpc_unary_route` and `grpc_stream_route`; `register_a2a_grpc` serves the same handler on a host-run `grpc.aio.Server`. Both read metadata with `call_metadata` and build the `ServerCallContext` with `call_context`, so version, extension, duplicate-key, and `traceparent` rules match. Ingress errors carry `google.rpc.Status` with `ErrorInfo` in the `a2a-protocol.org` domain and the SDK status table (`3`, `5`, `9`, `13`, `2`), unauthenticated calls under `grpc_require_auth` get `16`, and the card advertises `grpc_target` or the request authority. The Litestar mount rejects `grpc_ingress`. [^a2a-grpc-routes]
 - **A2A request path**: JSON-RPC and HTTP+JSON requests decode into the ProtoJSON-shaped structs of `agent/a2a/wire.py` and responses encode from them in one pass. Protobuf serves gRPC, non-canonical JSON input (snake_case keys, numeric enums, string numbers), and any value outside the direct form; an operation never runs twice. Both transports call the model operations of `A2ARequestHandler` (`send`, `open_send_stream`, `task`, ...); `A2AEventStream` owns the RPC span through one `contextvars.Context`, so no producer task runs per stream. [^a2a-wire] [^a2a-sdk-binding] [^native-a2a-bindings]
 - **Task store and streams**: `A2ATaskStore` evicts and pages through ordered indexes and announces settlements and evictions to listeners. A task stream follows the local broker and wakes on settlement; only a `CacheSseStreamBroker`, or a store with `settlement_notifications = False`, keeps the 50 ms replay poll. An evicted task's replay buffer is closed, and `A2AService.close` releases the buffers it published to. Webhooks leave through `PushNotificationDispatcher.enqueue`: a bounded per-loop queue, ordered per task, with one pooled `httpx2` client per webhook host and a DNS validation cache. [^a2a-tasks] [^src-agent-a2a-service-py]
 - **Request task entry**: native ingress steps a handler coroutine once outside any task, so A2A and MCP endpoints await `enter_request_task()` (`agent/core/context.py`) before thread offload, cancel scopes, user awaitables, or a context variable held across a suspension. The A2A endpoint skips it only for the six HTTP+JSON read operations (`GetTask`, `ListTasks`, the push config get, list, and delete, `GetExtendedAgentCard`) when an `AgentContext` is bound or no identity source is configured, no tenant authorizer is set, and the task store has `blocking_io = False`. The public agent card is memoized per origin and answers `If-None-Match` before building. [^native-a2a-bindings]
@@ -277,6 +300,7 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 
 [^workflow-checkpoint-store]: `src/py/vertebra/agent/workflow_store.py` — revisioned workflow checkpoints on the native SQLite client.
 
+[^a2a-grpc-routes]: `src/py/vertebra/agent/a2a/grpc_routes.py::mount_a2a_grpc` — eleven A2A gRPC methods as native routes with shared metadata and status rules.
 [^native-a2a-bindings]: `src/py/vertebra/agent/a2a/routes.py` — native HTTP binding and SSE delivery.
 [^a2a-sdk-binding]: `src/py/vertebra/agent/a2a/sdk.py` — shared Protobuf and Agent Card adapter.
 [^a2a-wire]: `src/py/vertebra/agent/a2a/wire.py` — ProtoJSON-shaped msgspec structs and converters.

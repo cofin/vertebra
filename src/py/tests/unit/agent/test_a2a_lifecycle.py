@@ -974,3 +974,107 @@ async def test_list_tasks_total_counts_filtered_tasks(context_id: str | None, ex
     assert len(page.tasks) == 1
     assert page.total_size == expected
     await service.aclose()
+
+
+class _A2AHub:
+    """Embedded transport with the hub ready and control frames captured."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from vertebra._vertebra import _sse_capture, init_transport, sse_drain_detached
+
+        init_transport()
+        _sse_capture()
+        sse_drain_detached()
+        monkeypatch.setattr(service_module, "hub_transport_ready", lambda: True)
+
+    def frames(self) -> list[dict[str, Any]]:
+        from vertebra._vertebra import _sse_captured
+
+        return _sse_captured()
+
+
+@pytest.fixture
+def a2a_hub(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from vertebra._vertebra import _sse_capture
+
+    capture = _A2AHub(monkeypatch)
+    yield capture
+    _sse_capture(False)
+
+
+@pytest.mark.anyio
+async def test_v03_message_stream_on_hub_publishes_each_event_once_with_hub_ids(a2a_hub: Any) -> None:
+    """A native 0.3 message stream attaches to the hub; each task event is one id-assigning publish, the last terminal."""
+    from vertebra._vertebra import TopicSubscription
+
+    async def execute(
+        _message: Message, _context_id: str | None, _task_id: str
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        return TaskStatus(state="completed"), ()
+
+    service = A2AService(executor=execute)
+    service.mark_native_mount()
+    body = await service.stream_message_hub(
+        {"message": {"messageId": "m1", "role": "user", "parts": [{"kind": "text", "text": "go"}]}}, caller("alice")
+    )
+    assert type(body) is TopicSubscription
+    assert body.topic.startswith("a2a:") and body.topic.endswith(":0.3")
+    frames: list[dict[str, Any]] = []
+    async with asyncio.timeout(5):
+        while not any(frame["op"] == "terminal" for frame in frames):
+            frames += a2a_hub.frames()
+            await asyncio.sleep(0.01)
+    publishes = [frame for frame in frames if frame["op"] in {"event", "terminal"}]
+    assert {frame["topic"] for frame in publishes} == {body.topic}
+    assert all(frame["assign_id"] and frame["id"] == "" for frame in publishes)
+    assert publishes[0]["event"] == "status"
+    assert decode_json(publishes[-1]["data"])["final"] is True
+    attach_ops = [frame for frame in frames if frame["op"] == "configure"]
+    assert attach_ops and attach_ops[0]["owner"] == "team:alice"
+
+
+@pytest.mark.anyio
+async def test_v03_resubscribe_on_hub_returns_cursor_marker_and_eviction_closes_topic(a2a_hub: Any) -> None:
+    """Resubscribe attaches with the cursor; the pause mark ends message streams at input-required; eviction closes it."""
+    service = A2AService()
+    service.mark_native_mount()
+    owner = "team:alice"
+    service.task_store.save(Task(task_id="t1", status=TaskStatus(state="working"), owner_id=owner), owner)
+    body = await service.stream_resubscribe_hub({"taskId": "t1", "lastEventId": "3"}, caller("alice"))
+    assert (body.topic, body.replay, body.cursor) == ("a2a:t1:0.3", "cursor", "3")
+    a2a_hub.frames()
+    service._publish_event("t1", TaskStatusUpdateEvent(task_id="t1", status=TaskStatus(state="input-required")))
+    (published,) = [frame for frame in a2a_hub.frames() if frame["op"] == "event"]
+    assert published["pause"] is True
+    service._close_stream("t1")
+    assert [frame["op"] for frame in a2a_hub.frames()] == ["close"]
+
+
+@pytest.mark.anyio
+async def test_publish_event_without_wire_streams_sends_nothing_to_the_hub(a2a_hub: Any) -> None:
+    """A task with no hub stream attached publishes no hub frame."""
+    service = A2AService()
+    service.mark_native_mount()
+    service._publish_event("t2", TaskStatusUpdateEvent(task_id="t2", status=TaskStatus(state="working")))
+    assert a2a_hub.frames() == []
+
+
+@pytest.mark.anyio
+async def test_send_message_completes_under_an_eager_task_factory() -> None:
+    """Webhook queueing starts its drainer outside the queue lock, so an eager task factory cannot deadlock it."""
+
+    async def execute(
+        _message: Message, _context_id: str | None, _task_id: str
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        return TaskStatus(state="completed"), ()
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        service = A2AService(executor=execute)
+        with anyio.fail_after(5):
+            task = await service.send_message(message("eager-1"), caller("alice"))
+    finally:
+        loop.set_task_factory(previous)
+    assert task.status.state == "completed"

@@ -8,7 +8,7 @@ dispatch to MCPCore.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -40,6 +40,7 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from vertebra.agent.core.context import CallerIdentity
     from vertebra.agent.core.identity import IdentitySource
+    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.auth import MCPAuthPolicy
     from vertebra.framework._app import App
 
@@ -55,7 +56,7 @@ __all__ = [
     "render_well_known_mcp_json",
 ]
 
-type _HttpResponse = tuple[int, dict[str, str], bytes | AsyncIterable[bytes]]
+type _HttpResponse = tuple[int, dict[str, str], bytes | StreamBody]
 
 _MANIFEST_HEADERS = (("Cache-Control", "public, max-age=60"),)
 
@@ -134,6 +135,18 @@ def render_well_known_mcp_json(
             skill_names=skill_names,
         )
     )
+
+
+def _python_stream(response: MCPHttpResponse) -> AsyncIterator[bytes]:
+    """Return a response's SSE byte iterator for a Python host.
+
+    Raises:
+        TypeError: If the stream is a ``TopicSubscription``, which only a native route can serve.
+    """
+    stream = response.stream
+    if stream is None or not hasattr(stream, "__aiter__"):
+        raise TypeError("TopicSubscription requires a native Vertebra route")
+    return cast("AsyncIterator[bytes]", stream)
 
 
 class MCPHttpHandler:
@@ -301,6 +314,7 @@ class MCPHttpHandler:
     def mount(self, app: App, *, identity_source: IdentitySource | None = None) -> None:
         """Mount Streamable HTTP, optional static metadata, and independent public manifests."""
         self.service.validate()
+        self.service.mark_native_mount()
         identity_source = self.config.identity_source or identity_source
 
         async def transport(request: Request) -> _HttpResponse:
@@ -395,10 +409,10 @@ class MCPHttpHandler:
         headers: Mapping[str, str],
         body: bytes,
         context: AgentContext | None = None,
-    ) -> tuple[int, dict[str, str], bytes | AsyncIterable[bytes]]:
+    ) -> tuple[int, dict[str, str], bytes | StreamBody]:
         """Process an incoming HTTP request through MCPCore.handle."""
         response = await self.dispatch(method, path, headers, body, context)
-        payload: bytes | AsyncIterable[bytes] = response.stream if response.stream is not None else response.body
+        payload: bytes | StreamBody = response.stream if response.stream is not None else response.body
         return response.status, response.headers, payload
 
 
@@ -406,6 +420,7 @@ class AsgiMCPApp:
     """Shared ASGI 3.0 application and Starlette/FastAPI endpoint wrapper over MCPCore."""
 
     def __init__(self, core: MCPCore) -> None:
+        core.require_python_streams()
         self.core = core
         self.config: MCPConfig = core.config
 
@@ -437,7 +452,7 @@ class AsgiMCPApp:
         )
         raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in resp.headers.items()]
         if resp.stream is not None:
-            await self._send_streaming_response(resp.status, raw_headers, resp.stream, receive, send)
+            await self._send_streaming_response(resp.status, raw_headers, _python_stream(resp), receive, send)
             return
         raw_sender = getattr(send, "send_raw_response", None)
         if callable(raw_sender):
@@ -489,7 +504,7 @@ class AsgiMCPApp:
         responses_mod = import_optional("starlette.responses")
         if responses_mod is not None:
             if resp.stream is not None and hasattr(responses_mod, "StreamingResponse"):
-                stream = resp.stream
+                stream = _python_stream(resp)
 
                 async def _starlette_stream() -> AsyncIterator[bytes]:
                     try:
@@ -512,7 +527,7 @@ class AsgiMCPApp:
                     headers=resp.headers,
                     media_type=resp.headers.get("Content-Type") or resp.headers.get("content-type", "application/json"),
                 )
-        return resp.stream if resp.stream is not None else resp.body
+        return _python_stream(resp) if resp.stream is not None else resp.body
 
     @staticmethod
     async def _close_async_stream(stream: AsyncIterator[bytes]) -> None:
@@ -609,6 +624,7 @@ class WsgiMCPApp:
     """
 
     def __init__(self, core: MCPCore, *, portal: Portal | None = None) -> None:
+        core.require_python_streams()
         self.core = core
         self.config: MCPConfig = core.config
         self._portal = portal
@@ -678,7 +694,7 @@ class WsgiMCPApp:
             context = AgentContext.from_headers(headers, identity_source=self.config.identity_source)
             resp = self.handle_http(method, path, headers, bytes(request.body or b""), context=context)
             if resp.stream is not None:
-                return self.iter_stream(resp.stream), resp.status, resp.headers
+                return self.iter_stream(_python_stream(resp)), resp.status, resp.headers
             return resp.body, resp.status, resp.headers
 
         flask_mod = import_optional("flask")
@@ -693,7 +709,7 @@ class WsgiMCPApp:
             raise MissingDependencyError("flask", install_package="flask")
         resp = self.handle_http(method, path, headers, raw, context=context)
         if resp.stream is not None:
-            stream_iter = self.iter_stream(resp.stream)
+            stream_iter = self.iter_stream(_python_stream(resp))
             if hasattr(flask_mod, "Response"):
                 return flask_mod.Response(stream_iter, status=resp.status, headers=resp.headers)
             return stream_iter, resp.status, resp.headers
@@ -711,7 +727,7 @@ class WsgiMCPApp:
             status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
             start_response(status_line, hdrs)
             if resp.stream is not None:
-                return self.iter_stream(resp.stream)
+                return self.iter_stream(_python_stream(resp))
             return [resp.body]
 
         method = str(environ.get("REQUEST_METHOD", "POST") or "POST").upper()
@@ -724,7 +740,7 @@ class WsgiMCPApp:
         status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
         start_response(status_line, list(resp.headers.items()))
         if resp.stream is not None:
-            return self.iter_stream(resp.stream)
+            return self.iter_stream(_python_stream(resp))
         return [resp.body]
 
     def _dispatch_vertebra_http(

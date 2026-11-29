@@ -141,6 +141,12 @@ cd src/rs && cargo clippy -p vertebra-http --all-targets --features tls,compress
 
 ## Notes & Discoveries
 
-`SseHub.publish` assigns ids and CRLF line endings for the public route. The scoped path leaves that untouched so `PubSubBroker` output does not change.
+Done. `SseHub` keeps the scoped map in `ScopedState` behind an `Arc` so subscriber tasks and guards outlive the call; `SseHub::new` delegates to `with_config`. `encode_frame` splits lines with `memchr::memchr2_iter` (new `memchr = "2.8"` dependency, already in `Cargo.lock` transitively). The ring stores `last_seq` beside the entries; `End` and `Close` broadcast `HubSignal::End` and `Close` marks the topic `dropped`. The public subscriber task now also ends when its client closes (`tx.closed()`), which the public sweep test needs.
+
+Tests live in `tests/it/sse_hub.rs::scoped` (30 hub tests including t03's). `public_route_cannot_reach_scoped_topic`, Python byte parity (taken from `SseFrame.encode` output), lag recovery, and exceeded cases pass. Bench ids are `sse_hub/scoped_publish_{1,100}_subscriber/{200B,20KiB}` and `sse_hub/public_publish_1_subscriber/*`.
+
+Measurements (`cargo bench -p vertebra-http --bench sse_hub -- --warm-up-time 1 --measurement-time 3`, load average 5–17 (shared machine)): scoped publish 188 ns at 200 B and 1.03 µs at 20 KiB, the same at 1 and 100 subscribers; public publish 546 ns and 12.1 µs. Before `memchr` the scoped figures were 295 ns and 10.7 µs. The Python broker, publish plus one encode per subscriber (scratch script `bench_publish.py`), costs 1.87 µs at 1 subscriber and 117.7 µs at 100 subscribers for 200 B (3.21 µs and 244.2 µs at 20 KiB): the publishing thread's cost at 100 subscribers drops by over 600×. The bench measures the publishing thread; subscriber tasks clone shared `Bytes` on runtime workers.
+
+Verification: `cargo test --test it sse_hub` 30 passed; `--test it pubsub_broker` 6 passed; `cargo bench --bench sse_hub -- --test` passes; clippy clean.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.4.

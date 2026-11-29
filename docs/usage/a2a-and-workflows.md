@@ -41,9 +41,49 @@ app = App()
 handler.mount(app)
 ```
 
-To expose gRPC, set `grpc_target` to the public `host:port` and register the same `handler.request_handler` with
-`register_a2a_grpc` on a caller-managed `grpc.aio.Server`. Pass the same trusted identity policy to HTTP and gRPC so callers can retrieve
-their tasks across bindings. A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant.
+A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant.
+
+### gRPC bindings
+
+Two bindings serve `lf.a2a.v1.A2AService`. They differ in where they listen.
+
+- `grpc_ingress=True` serves all eleven methods as native routes on the Vertebra listener. Rust frames each
+  message and writes the HTTP/2 trailers, so gRPC shares the port, TLS, and worker pool with the HTTP bindings.
+  The listener speaks HTTP/2 through TLS, or in cleartext with `VERTEBRA_H2C=1`.
+- `register_a2a_grpc` registers the same request handler on a `grpc.aio.Server` that the host runs on its own port.
+
+```python
+from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard
+from vertebra.agent.core.identity import CallableIdentitySource
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.framework import App
+
+plugin = AgentPlugin(
+    AgentPluginConfig(
+        mcp=None,
+        a2a=A2AConfig(agent_card=AgentCard(name="OrderSupportAgent")),
+        a2a_bindings=A2ABindingsConfig(grpc_ingress=True, grpc_require_auth=True),
+        identity_source=CallableIdentitySource(resolver=lambda request: None),
+    )
+)
+app = App()
+plugin.mount_native(app)
+```
+
+`grpc_require_auth=True` ends calls without an authenticated identity with status `16` and needs an identity
+source. The card advertises one `GRPC` interface:
+
+| `grpc_ingress` | `grpc_target` | Routes | Advertised `GRPC` URL |
+| --- | --- | --- | --- |
+| false | unset | none | none |
+| false | set | none; the host runs `register_a2a_grpc` | `grpc_target` |
+| true | unset | native routes | the request authority (`host[:port]`) |
+| true | set | native routes | `grpc_target`, for a public name behind a proxy |
+
+The Litestar mount has no native route table and rejects `grpc_ingress`; serve gRPC there with `register_a2a_grpc`.
+Both bindings read metadata through `call_metadata`, map A2A errors to the same status codes with
+`google.rpc.Status` details, and pass the caller's `traceparent` to the RPC span. Neither registers gRPC reflection
+or health services. Pass the same identity source to HTTP and gRPC so callers reach their tasks on every binding.
 
 The service reserves message IDs before starting task execution and returns the existing state or outcome for an identical retry.
 An application can inject an atomic task store for a shared deployment. The built-in memory store is scoped to one process.
@@ -197,7 +237,7 @@ When an MCP tool sets `requires_confirmation=True`, unconfirmed calls fail and r
 
 ### Gemini and Vertex AI
 
-Install `vertebra-core[google-genai]` and give `AgentRuntime` a `GoogleGenAIProvider`. The adapter streams model output, sends structured tool results, and preserves the signed response parts needed for later model calls. Fast mode defaults to `gemini-4-hydrogen` with low thinking. Pass `thinking=True` to default to `gemini-4-neon` with high thinking. An explicit `model` overrides the preset. [Gemini 4 model guide](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4)
+Give `AgentRuntime` a `GoogleGenAIProvider`; it needs no extra. The adapter calls the Gemini REST API on the native provider stream, streams model output, sends structured tool results, and preserves the signed response parts needed for later model calls. Fast mode defaults to `gemini-4-hydrogen` with low thinking. Pass `thinking=True` to default to `gemini-4-neon` with high thinking. An explicit `model` overrides the preset. [Gemini 4 model guide](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4)
 
 ```python
 from vertebra.agent import AgentRuntime, GoogleGenAIProvider
@@ -206,13 +246,13 @@ provider = GoogleGenAIProvider(vertexai=True, project="my-project", location="us
 runtime = AgentRuntime(model_provider=provider)
 ```
 
-For the Gemini Developer API, supply an API key or use the SDK's environment configuration. Vertex AI uses Application Default Credentials when configured with a project and location. Set `api_mode="interactions"` for the stateless Interactions API. On Vertex AI, that mode requires `global`, `us`, or `eu`. With `generate_content`, choose a location that serves your configured model. [Google Cloud model locations](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations)
+For the Gemini Developer API, pass `api_key` or set `GOOGLE_API_KEY` (checked first) or `GEMINI_API_KEY`. Vertex AI uses Application Default Credentials through `AsyncGcpTokenCache` when configured with a project and location; pass `token_cache=` to share a cache. `base_url` replaces the scheme and host for a gateway or emulator. Set `api_mode="interactions"` for the stateless Interactions API. On Vertex AI, that mode requires `global`, `us`, or `eu`. With `generate_content`, choose a location that serves your configured model. [Google Cloud model locations](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations)
 
-Reuse the provider across turns and close its client at application shutdown with `await provider.aclose()`. Applications that inject an SDK client own its lifecycle.
+Reuse the provider across turns and close its client at application shutdown with `await provider.aclose()`. Pass `client=AsyncHttpClient(...)` from `vertebra.utils.http_client` to share one pool; the adapter never closes an injected client. Replay state written by the earlier SDK-based adapter is ignored, and the visible history is sent instead.
 
 ### Other model providers
 
-Pass any of these adapters as the default `model_provider` or in the `model_providers` mapping for individual agents. Install `vertebra-core[httpx]` for the HTTP adapters and `vertebra-core[bedrock]` for Bedrock.
+Pass any of these adapters as the default `model_provider` or in the `model_providers` mapping for individual agents. Every adapter streams on the native provider stream and needs no extra. Each accepts `client=AsyncHttpClient(...)` to share a connection pool, and leaves an injected client open.
 
 | Adapter | Transport and configuration |
 | --- | --- |
@@ -222,7 +262,9 @@ Pass any of these adapters as the default `model_provider` or in the `model_prov
 | `OpenRouterProvider` | OpenRouter Chat Completions with gateway-reported cost and optional provider routing policy. |
 | `OpenAICompatibleProvider` | OpenAI Chat Completions or the `groq`, `deepseek`, `mistral`, `xai`, and `vllm` profiles. Set `base_url` for a self-hosted endpoint. |
 | `OllamaProvider` | Native Ollama NDJSON chat with a configurable server endpoint and thinking setting. |
-| `BedrockProvider` | ConverseStream with an AWS model or inference profile ID and the AWS credential chain. |
+| `BedrockProvider` | ConverseStream over REST with an AWS model or inference profile ID, signed with SigV4 in Rust. |
+
+`BedrockProvider` resolves credentials per request, in this order: `api_key` or `AWS_BEARER_TOKEN_BEDROCK` (sent as a bearer token without a signature); a `credentials_provider` callable that returns `AwsCredentials`, sync or async; constructor `access_key_id`, `secret_access_key`, and `session_token`; the `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` environment variables; then the botocore credential chain (profiles, SSO, web identity, container and instance roles) when `vertebra-core[aws]` is installed. Pass one explicit source at most. The region comes from `region`, `AWS_REGION`, or `AWS_DEFAULT_REGION`.
 
 Run the live smoke test with a model identifier and the endpoint's usual credentials. For example, set
 `VERTEBRA_LIVE_OPENAI_MODEL`, then run:

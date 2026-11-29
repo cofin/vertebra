@@ -5,13 +5,21 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Self
 
 from vertebra.cache._sync import (
+    _APPEND_CAPPED_SCRIPT,
+    _CAPPED_PROBES,
     _OBJECT_SCHEMES,
+    _READ_CAPPED_SCRIPT,
     _REDIS_SCHEMES,
     _SHM_MAX_KEY_BYTES,
     _SHM_MAX_VALUE_BYTES,
     _VALKEY_SCHEMES,
     SyncCacheStore,
     _BaseCacheStore,
+    _capped_driver_keys,
+    _capped_head_key,
+    _capped_slot_key,
+    _decode_capped_head,
+    _decode_capped_reply,
     _decode_envelope,
     _encode_envelope,
     _encode_shm_key,
@@ -315,6 +323,59 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._store is not None:
             await self._store_delete_prefix("")
 
+    async def append_capped(
+        self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
+    ) -> int:
+        """Append ``value`` to the bounded log at ``key``; see ``SyncCacheStore.append_capped``.
+
+        Raises:
+            ValueError: If ``maxlen`` is less than ``1`` or the store is ``shm://``.
+        """
+        self._check_capped(maxlen)
+        effective_ttl = self._effective_ttl(ttl)
+        if effective_ttl is not None and effective_ttl <= 0:
+            return 0
+        if self._state is not None:
+            return self._state.append_capped(key, value, maxlen, effective_ttl)
+        if self._driver is not None:
+            px = _resolve_px_ms(effective_ttl) if effective_ttl is not None else 0
+            return int(
+                await self._driver.eval_script(
+                    _APPEND_CAPPED_SCRIPT,
+                    _capped_driver_keys(self._driver_key(key)),
+                    (value, maxlen, px, channel or ""),
+                )
+            )
+        return await self._store_append_capped(key, value, maxlen, effective_ttl)
+
+    async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        """Return the last sequence and retained entries of the log at ``key``, oldest first.
+
+        Raises:
+            ValueError: If the store is ``shm://``.
+        """
+        self._check_capped()
+        if self._state is not None:
+            return self._state.read_capped(key)
+        if self._driver is not None:
+            reply = await self._driver.eval_script(_READ_CAPPED_SCRIPT, _capped_driver_keys(self._driver_key(key)), ())
+            return _decode_capped_reply(reply)
+        return await self._store_read_capped(key)
+
+    async def delete_capped(self, key: str) -> bool:
+        """Delete the log at ``key`` and its sequence, returning whether the log existed.
+
+        Raises:
+            ValueError: If the store is ``shm://``.
+        """
+        self._check_capped()
+        if self._state is not None:
+            return self._state.delete_capped(key)
+        if self._driver is not None:
+            log_key, seq_key = _capped_driver_keys(self._driver_key(key))
+            return bool(await self._driver.execute_command("DEL", log_key, seq_key))
+        return await self._store_delete_capped(key)
+
     async def stats(self) -> CacheStats:
         """Return a snapshot of hit, miss, eviction, expiration, size, and capacity metrics."""
         return self._stats_snapshot()
@@ -428,12 +489,10 @@ class AsyncCacheStore(_BaseCacheStore):
                 res = await self._driver.execute_command("SET", dkey, value, "NX")
             return res is not None and res is not False
         if self._store is not None:
-            if await self._store_get(key) is not None:
-                return False
             if effective_ttl is not None and effective_ttl <= 0:
-                return True
-            await self._store_put(key, value, effective_ttl)
-            return True
+                return await self._store_get(key) is None
+            deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
+            return await self._store_create(key, _encode_envelope(value, deadline))
         return False
 
     async def _delete_l2(self, key: str) -> bool:
@@ -522,6 +581,72 @@ class AsyncCacheStore(_BaseCacheStore):
         assert self._store is not None
         store_key = _object_store_key(self._ns_dir, key)
         await self._store.put(store_key, _encode_envelope(value, deadline))
+
+    async def _store_create(self, key: str, envelope: bytes) -> bool:
+        """Create ``key`` only when absent with a conditional put, replacing an expired object once."""
+        assert self._store is not None
+        store_key = _object_store_key(self._ns_dir, key)
+        for _ in range(2):
+            try:
+                await self._store.put(store_key, envelope, if_not_exists=True)
+            except FileExistsError:
+                if await self._store_get(key) is not None:
+                    return False
+                continue
+            return True
+        return False
+
+    async def _store_capped_head(self, key: str) -> tuple[int, int] | None:
+        found = await self._store_get(_capped_head_key(key))
+        return None if found is None else _decode_capped_head(found[1])
+
+    async def _store_capped_top(self, key: str, head_seq: int) -> int:
+        top = head_seq
+        for _ in range(_CAPPED_PROBES):
+            if await self._store_get(_capped_slot_key(key, top + 1)) is None:
+                break
+            top += 1
+        return top
+
+    async def _store_append_capped(self, key: str, value: bytes, maxlen: int, effective_ttl: float | None) -> int:
+        deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
+        head = await self._store_capped_head(key)
+        seq = head[0] + 1 if head is not None else 1
+        envelope = _encode_envelope(value, deadline)
+        for _ in range(_CAPPED_PROBES):
+            if await self._store_create(_capped_slot_key(key, seq), envelope):
+                break
+            seq += 1
+        else:
+            raise RuntimeError(f"capped log {key!r} found no free slot after {_CAPPED_PROBES} probes")
+        await self._store_put_deadline(_capped_head_key(key), f"{seq}:{maxlen}".encode("ascii"), deadline)
+        if seq > maxlen:
+            await self._delete_l2(_capped_slot_key(key, seq - maxlen))
+        return seq
+
+    async def _store_read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        head = await self._store_capped_head(key)
+        if head is None:
+            return 0, []
+        last = await self._store_capped_top(key, head[0])
+        entries: list[bytes] = []
+        for seq in range(last, max(0, last - head[1]), -1):
+            found = await self._store_get(_capped_slot_key(key, seq))
+            if found is None:
+                break
+            entries.append(found[1])
+        entries.reverse()
+        return last, entries
+
+    async def _store_delete_capped(self, key: str) -> bool:
+        head = await self._store_capped_head(key)
+        if head is None:
+            return False
+        last = await self._store_capped_top(key, head[0])
+        for seq in range(max(1, last - head[1] + 1), last + 1):
+            await self._delete_l2(_capped_slot_key(key, seq))
+        await self._delete_l2(_capped_head_key(key))
+        return True
 
     async def _store_delete_prefix(self, prefix: str) -> int:
         assert self._store is not None

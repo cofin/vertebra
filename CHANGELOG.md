@@ -8,8 +8,11 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 - The `MCPTaskStore` and `CacheMCPTaskStore` state methods (`create`, `get`, `list_for_owner`, `require_input`, `submit_input`, `submit_input_responses`, `cancel`, `cancel_if_active`, `complete`, `fail`, `prune_expired`) are coroutines. Await them from tool code. `CacheMCPTaskStore` takes an `AsyncCacheStore`, and `close()` is `async def aclose()`.
 - `MCPHttpHandler.dispatch` uses the context it receives without copying it and writes the identity returned by the authorization policy into that context. Pass a context built for the one request, as `MCPHttpHandler.request_context` builds it, and never a shared or ambient context.
-- `MCPCore.log` sends a message only to session streams open on the worker that calls it. A client whose stream is held by another worker does not receive it. This holds until the native SSE hub lands; until then, call `log` on every worker that holds streams.
+- MCP, A2A, and agent-controller turn streams on native routes attach to the ingress SSE hub: the worker publishes each event once and the ingress frames, fans out, replays, and closes it. `MCPCore.log` reaches every live session, including streams held through another worker. On the hub transport, the counts returned by `MCPCore.log` and `notify_resource_updated` are the streams published to, not the clients that received the frame. A `TopicSubscription` returned under an ASGI or WSGI host raises `TypeError`.
 - Renamed the MCP session-revision constants exported from `vertebra.agent.mcp`: `MCP_FALLBACK_SESSION_VERSION` is `MCP_SESSION_PROTOCOL_VERSION`, `LEGACY_PROTOCOL_VERSIONS` is `SESSION_PROTOCOL_VERSIONS`, and `LEGACY_ONLY_METHODS` is `SESSION_ONLY_METHODS`. `NegotiatedProtocol.modern` is `NegotiatedProtocol.stateless`. The old names are removed.
+- Model provider adapters, `JWKSVerifier`, `OAuthClient`, `MCPStreamableHttpClient`, `MCPToolBridge`, the MCP stdio bridge, and `SESEmailBackend` send requests on the native pooled `AsyncHttpClient` from `vertebra.utils.http_client`. Each adapter's `client` parameter takes `AsyncHttpClient`; `JWKSVerifier`, `OAuthClient(client=...)`, and the A2A bridge take any `AsyncHttpRequester` or `SyncHttpRequester`. `OAuthClient(transport=...)` is now `client=`. An injected MCP client must not follow redirects. `SESEmailConfig.http_transport` defaults to `"native"`.
+- `BedrockProvider` streams ConverseStream over REST with SigV4 signing in Rust. Credentials come from `api_key` or `AWS_BEARER_TOKEN_BEDROCK`, a `credentials_provider` returning `AwsCredentials`, constructor keys, the `AWS_*` environment variables, or the botocore chain when `vertebra-core[aws]` is installed. Replayed `redactedContent` stays a base64 string.
+- `GoogleGenAIProvider` streams the Gemini REST API in both API modes and takes `base_url` and `token_cache`. Replay state written by the SDK-based adapter is ignored.
 
 ### Fixed
 
@@ -18,6 +21,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 ### Removed
 
 - Removed the built-in `vertebra.agent.okf` and `vertebra.agent.knowledge_catalog` modules and their agent package exports. Use the [Open Knowledge Format tooling](https://github.com/open-knowledge-format/open-knowledge-format) for bundles and [Google Cloud Data Agent Kit](https://docs.cloud.google.com/knowledge-catalog/docs/curate-context-sets-data-agent-kit) for publishing context sets.
+- Removed the `httpx`, `bedrock`, and `google-genai` extras. `BedrockProvider(client=<boto3 client>)` and `GoogleGenAIProvider(client=<genai.Client>)` no longer accept SDK clients; pass an `AsyncHttpClient` or nothing. `UrllibBridgeTransport` is removed; the stdio bridge uses `PooledBridgeTransport`.
 
 ## 0.5.0
 

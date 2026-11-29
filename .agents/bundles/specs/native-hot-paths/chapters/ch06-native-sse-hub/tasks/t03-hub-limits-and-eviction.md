@@ -108,6 +108,10 @@ cd src/rs && cargo clippy -p vertebra-http --all-targets --features tls,compress
 
 ## Notes & Discoveries
 
-At `dd43135e` every GET to `/__vertebra/sse/<name>` creates a public topic that is never removed. The sweeper closes that leak as an adjacent fix in the touched file.
+Done in `sse.rs`. A `SubscriberGuard` held by each subscriber task releases the owner count, the topic subscriber count, runs `evict_on_detach`, and calls the detach sink (inside `catch_unwind`; refused or panicking notices queue up to 65,536 and retry first in `sweep`). `attach` checks the owner limit with a `DashMap` entry lock before it subscribes. Owner accounting applies only when `max_owner_streams > 0`. Topic idle time counts from the last publish, attach, or detach.
+
+Tests: `owner_limit_rejects_with_caller_status_and_body`, `owner_count_drops_when_client_disconnects`, `detach_sink_receives_channel_and_topic`, `failed_detach_notice_retries_on_sweep`, `evict_on_detach_removes_topic`, `sweep_removes_idle_scoped_topic_and_keeps_subscribed_topic`, `sweep_removes_idle_public_topic`, `topic_cap_evicts_longest_idle_then_drops`, `close_all_ends_scoped_subscribers`, `sweeper_task_exits_on_shutdown` pass. Sweep tests pass a synthetic `Instant` instead of the paused clock.
+
+Before/after: scoped publish stays at 188 ns / 1.03 µs (t02 numbers taken with this task's code in place).
 
 [^chapter]: [Chapter spec](../spec.md), section 2.4.

@@ -14,16 +14,17 @@ import dataclasses
 import sqlite3
 import sys
 import threading
-from base64 import urlsafe_b64decode
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import anyio
 import msgspec
 import pytest
 
+from tests.unit._wire import WireRequest, WireResponse, WireServer
+from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, ProviderHTTPError
 from vertebra.agent import (
     A2AConfig,
     Agent,
@@ -75,13 +76,46 @@ from vertebra.typing import ToolPolicyError, VertebraError
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 
+def _gemini_sse(events: Sequence[Mapping[str, Any]]) -> WireResponse:
+    return WireResponse(
+        headers=(("content-type", "text/event-stream"),),
+        chunks=tuple(f"data: {encode_json(event)}\n\n".encode() for event in events),
+    )
+
+
+class _GoogleCapture:
+    """Record decoded Gemini request bodies and serve scripted SSE events."""
+
+    def __init__(self, reply: Callable[[WireRequest, dict[str, Any], int], Sequence[Mapping[str, Any]]]) -> None:
+        self.reply = reply
+        self.requests: list[dict[str, Any]] = []
+        self.wire: list[WireRequest] = []
+
+    def __call__(self, request: WireRequest) -> WireResponse:
+        body = decode_json(request.body)
+        self.requests.append(body)
+        self.wire.append(request)
+        return _gemini_sse(self.reply(request, body, len(self.requests)))
+
+
+class _FixtureTokenCache:
+    """Async token cache double returning a fixed Vertex access token."""
+
+    def __init__(self) -> None:
+        self.invalidated: list[int] = []
+
+    async def get_token(self) -> GcpTokenSnapshot:
+        return GcpTokenSnapshot(
+            access_token="fixture-access-token", expires_at_unix_ms=2**62, generation=1, quota_project_id=None
+        )
+
+    def invalidate(self, generation: int) -> None:
+        self.invalidated.append(generation)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("vertexai", [False, True])
 async def test_google_generate_content_replays_signed_calls_and_reports_terminal_usage(vertexai: bool) -> None:
-    genai = pytest.importorskip("google.genai")
-    httpx = pytest.importorskip("httpx")
-    credentials = pytest.importorskip("google.oauth2.credentials")
-    requests: list[dict[str, Any]] = []
     model = "gemini-3.8-flash" if vertexai else "gemini-4-hydrogen"
     signed_parts: list[dict[str, Any]] = [
         {"text": "Checking ", "thought": True},
@@ -89,17 +123,15 @@ async def test_google_generate_content_replays_signed_calls_and_reports_terminal
         {"functionCall": {"name": "find_item", "args": {"key": "y"}}},
     ]
 
-    async def handle(request: Any) -> Any:
-        assert request.url.path.endswith(f"/models/{model}:streamGenerateContent")
-        assert request.url.host == (
-            "us-central1-aiplatform.googleapis.com" if vertexai else "generativelanguage.googleapis.com"
-        )
+    def reply(request: WireRequest, body: dict[str, Any], count: int) -> list[dict[str, Any]]:
+        assert request.target.endswith(f"/models/{model}:streamGenerateContent?alt=sse")
         if vertexai:
-            assert request.headers["authorization"] == "Bearer fixture-access-token"
+            assert request.target.startswith("/v1beta1/projects/fixture-project/locations/us-central1/")
+            assert request.header("authorization") == "Bearer fixture-access-token"
         else:
-            assert request.headers["x-goog-api-key"] == "fixture-key"
-        requests.append(decode_json(request.content))
-        if len(requests) == 1:
+            assert request.target.startswith("/v1beta/models/")
+            assert request.header("x-goog-api-key") == "fixture-key"
+        if count == 1:
             chunks: list[dict[str, Any]] = [
                 {
                     "candidates": [{"content": {"role": "model", "parts": [part]}}],
@@ -119,74 +151,58 @@ async def test_google_generate_content_replays_signed_calls_and_reports_terminal
                     "modelVersion": f"{model}-resolved",
                 }
             )
-        else:
-            chunks = [
-                {
-                    "candidates": [{"content": {"role": "model", "parts": [{"text": "Items "}]}}],
-                    "usageMetadata": {"promptTokenCount": 17, "candidatesTokenCount": 1},
-                },
-                {
-                    "candidates": [
-                        {"content": {"role": "model", "parts": [{"text": "found."}]}, "finishReason": "STOP"}
-                    ],
-                    "usageMetadata": {"promptTokenCount": 17, "candidatesTokenCount": 7},
-                },
-            ]
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            text="".join(f"data: {encode_json(chunk)}\n\n" for chunk in chunks),
-        )
+            return chunks
+        return [
+            {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "Items "}]}}],
+                "usageMetadata": {"promptTokenCount": 17, "candidatesTokenCount": 1},
+            },
+            {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "found."}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 17, "candidatesTokenCount": 7},
+            },
+        ]
 
     def find_item(key: str) -> dict[str, str]:
         return {"key": key}
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
-        options = {"httpx_async_client": transport}
+    capture = _GoogleCapture(reply)
+    async with WireServer(capture) as server:
         if vertexai:
-            client = genai.Client(
-                enterprise=True,
+            provider = GoogleGenAIProvider(
+                model=model,
                 project="fixture-project",
                 location="us-central1",
-                credentials=credentials.Credentials("fixture-access-token"),
-                http_options=options,
-            )
-            with pytest.raises(ValueError, match="does not match the injected SDK client"):
-                GoogleGenAIProvider(client=client, location="eu", api_mode="interactions")
-            provider = GoogleGenAIProvider(
-                model=model, client=client, project="fixture-project", location="us-central1"
+                base_url=server.url,
+                client=AsyncHttpClient(),
+                token_cache=cast(Any, _FixtureTokenCache()),
             )
         else:
-            client = genai.Client(api_key="fixture-key", http_options=options)
-            provider = GoogleGenAIProvider(client=client)
-        try:
-            agent = Agent(
-                name="finder",
-                system_instruction="Use the catalog.",
-                tools=(Tool(find_item, description="Find a catalog item."),),
+            provider = GoogleGenAIProvider(api_key="fixture-key", base_url=server.url, client=AsyncHttpClient())
+        agent = Agent(
+            name="finder",
+            system_instruction="Use the catalog.",
+            tools=(Tool(find_item, description="Find a catalog item."),),
+        )
+        assert agent.model == "gemini-4-hydrogen"
+        assert provider.model == model
+        runtime = AgentRuntime(agent=agent, model_provider=provider)
+        response = await runtime.run_turn(
+            TurnRequest(
+                message="Find x and y.",
+                history=(
+                    AgentMessage(role="user", content="Is the catalog available?"),
+                    AgentMessage(role="assistant", content="Yes."),
+                ),
             )
-            assert agent.model == "gemini-4-hydrogen"
-            assert provider.model == model
-            runtime = AgentRuntime(agent=agent, model_provider=provider)
-            response = await runtime.run_turn(
-                TurnRequest(
-                    message="Find x and y.",
-                    history=(
-                        AgentMessage(role="user", content="Is the catalog available?"),
-                        AgentMessage(role="assistant", content="Yes."),
-                    ),
-                )
-            )
-        finally:
-            await client.aio.aclose()
-            client.close()
+        )
 
     assert response.status == "completed"
     assert response.text == "Items found."
     assert response.usage == GenAiUsage(input_tokens=28, output_tokens=12, thought_tokens=3, cached_input_tokens=2)
     assert [item.output for item in response.tool_results] == [{"key": "x"}, {"key": "y"}]
-    assert len(requests) == 2
-    first, second = requests
+    assert len(capture.requests) == 2
+    first, second = capture.requests
     assert first["systemInstruction"]["parts"] == [{"text": "Use the catalog."}]
     assert first["tools"][0]["functionDeclarations"][0]["name"] == "find_item"
     assert first["contents"] == [
@@ -195,11 +211,8 @@ async def test_google_generate_content_replays_signed_calls_and_reports_terminal
         {"role": "user", "parts": [{"text": "Find x and y."}]},
     ]
     replayed = second["contents"][3]
-    assert urlsafe_b64decode(replayed["parts"][1]["thoughtSignature"]) == b"\xff\x00"
     assert replayed["role"] == "model"
-    assert [{key: value for key, value in part.items() if key != "thoughtSignature"} for part in replayed["parts"]] == [
-        {key: value for key, value in part.items() if key != "thoughtSignature"} for part in signed_parts
-    ]
+    assert replayed["parts"] == signed_parts
     assert second["contents"][4]["parts"] == [
         {"functionResponse": {"name": "find_item", "response": {"output": {"key": key}}}} for key in ("x", "y")
     ]
@@ -208,16 +221,13 @@ async def test_google_generate_content_replays_signed_calls_and_reports_terminal
 @pytest.mark.anyio
 @pytest.mark.parametrize("tool_fails", [False, True])
 async def test_google_interactions_replays_stateless_steps_with_fragmented_call_arguments(tool_fails: bool) -> None:
-    genai = pytest.importorskip("google.genai")
-    httpx = pytest.importorskip("httpx")
-    requests: list[dict[str, Any]] = []
     thought = {"type": "thought", "signature": "/wA="}
     call = {"type": "function_call", "id": "provider-call-1", "name": "find_item", "arguments": {"key": "x"}}
 
-    async def handle(request: Any) -> Any:
-        assert request.url.path.endswith("/interactions")
-        requests.append(decode_json(request.content))
-        if len(requests) == 1:
+    def reply(request: WireRequest, body: dict[str, Any], count: int) -> list[dict[str, Any]]:
+        assert request.target == "/v1beta/interactions"
+        assert request.header("accept") == "text/event-stream"
+        if count == 1:
             events: list[dict[str, Any]] = [
                 {"event_type": "step.start", "index": 0, "step": {"type": "thought"}},
                 {"event_type": "step.delta", "index": 0, "delta": {"type": "thought_signature", "signature": "/wA="}},
@@ -239,37 +249,26 @@ async def test_google_interactions_replays_stateless_steps_with_fragmented_call_
                 {"event_type": "step.stop", "index": 0},
             ]
             status, usage = "completed", {"total_input_tokens": 16, "total_output_tokens": 9}
-        events.append(
-            {
-                "event_type": "interaction.completed",
-                "interaction": {"status": status, "model": "gemini-3.8-flash-resolved", "usage": usage},
-            }
-        )
-        if len(requests) == 2:
-            events[-1]["interaction"]["steps"] = [
-                {"type": "model_output", "content": [{"type": "text", "text": "Failed lookup."}]}
-            ]
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            text="".join(f"data: {encode_json(event)}\n\n" for event in events),
-        )
+        interaction: dict[str, Any] = {"status": status, "model": "gemini-3.8-flash-resolved", "usage": usage}
+        if count == 2:
+            interaction["steps"] = [{"type": "model_output", "content": [{"type": "text", "text": "Failed lookup."}]}]
+        events.append({"event_type": "interaction.completed", "interaction": interaction})
+        return events
 
     def find_item(key: str) -> dict[str, list[str]]:
         if tool_fails:
             raise ValueError(f"No item {key}")
         return {"items": [key]}
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
-        client = genai.Client(api_key="fixture-key", http_options={"httpx_async_client": transport})
-        try:
-            provider = GoogleGenAIProvider(client=client, api_mode="interactions")
-            runtime = AgentRuntime(agent=Agent(name="finder", tools=(Tool(find_item),)), model_provider=provider)
-            response = await runtime.run_turn(TurnRequest(message="Find x."))
-        finally:
-            await client.aio.aclose()
-            client.close()
+    capture = _GoogleCapture(reply)
+    async with WireServer(capture) as server:
+        provider = GoogleGenAIProvider(
+            api_key="fixture-key", api_mode="interactions", base_url=server.url, client=AsyncHttpClient()
+        )
+        runtime = AgentRuntime(agent=Agent(name="finder", tools=(Tool(find_item),)), model_provider=provider)
+        response = await runtime.run_turn(TurnRequest(message="Find x."))
 
+    requests = capture.requests
     assert response.status == "completed"
     assert response.text == "Failed lookup."
     assert response.usage == GenAiUsage(input_tokens=30, output_tokens=17)
@@ -307,17 +306,13 @@ async def test_google_model_selection_and_authoritative_terminal_output(
     selected_model: str,
     level: str | None,
 ) -> None:
-    genai = pytest.importorskip("google.genai")
-    httpx = pytest.importorskip("httpx")
-
-    async def handle(request: Any) -> Any:
-        payload = decode_json(request.content)
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
         if api_mode == "generate_content":
-            assert request.url.path.endswith(f"/models/{selected_model}:streamGenerateContent")
+            assert request.target.endswith(f"/models/{selected_model}:streamGenerateContent?alt=sse")
             assert payload["generationConfig"].get("thinkingConfig") == (
-                {"thinking_level": level} if level is not None else None
+                {"thinkingLevel": level} if level is not None else None
             )
-            events = [
+            return [
                 {
                     "candidates": [
                         {"content": {"role": "model", "parts": [{"text": "Ready."}]}, "finishReason": "STOP"}
@@ -325,34 +320,29 @@ async def test_google_model_selection_and_authoritative_terminal_output(
                     "usageMetadata": {"promptTokenCount": 3},
                 }
             ]
-        else:
-            assert payload["model"] == selected_model
-            assert payload.get("generation_config") == ({"thinking_level": level.lower()} if level else None)
-            events = [
-                {
-                    "event_type": "interaction.completed",
-                    "interaction": {
-                        "status": "completed",
-                        "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Ready."}]}],
-                        "usage": {"total_input_tokens": 3},
-                    },
-                }
-            ]
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            text="".join(f"data: {encode_json(event)}\n\n" for event in events),
-        )
+        assert payload["model"] == selected_model
+        assert payload.get("generation_config") == ({"thinking_level": level.lower()} if level else None)
+        return [
+            {
+                "event_type": "interaction.completed",
+                "interaction": {
+                    "status": "completed",
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Ready."}]}],
+                    "usage": {"total_input_tokens": 3},
+                },
+            }
+        ]
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
-        client = genai.Client(api_key="fixture-key", http_options={"httpx_async_client": transport})
-        try:
-            provider = GoogleGenAIProvider(model, client=client, api_mode=api_mode, thinking=thinking)
-            runtime = AgentRuntime(model_provider=provider)
-            response = await runtime.run_turn(TurnRequest(message="Are you ready?"))
-        finally:
-            await client.aio.aclose()
-            client.close()
+    async with WireServer(_GoogleCapture(reply)) as server:
+        provider = GoogleGenAIProvider(
+            model,
+            api_key="fixture-key",
+            api_mode=api_mode,
+            thinking=thinking,
+            base_url=server.url,
+            client=AsyncHttpClient(),
+        )
+        response = await AgentRuntime(model_provider=provider).run_turn(TurnRequest(message="Are you ready?"))
 
     assert response.status == "completed"
     assert response.text == "Ready."
@@ -364,14 +354,8 @@ async def test_google_model_selection_and_authoritative_terminal_output(
 async def test_google_continuation_joins_output_and_counts_each_hop_once(
     api_mode: Literal["generate_content", "interactions"],
 ) -> None:
-    genai = pytest.importorskip("google.genai")
-    httpx = pytest.importorskip("httpx")
-    requests: list[dict[str, Any]] = []
-
-    async def handle(request: Any) -> Any:
-        payload = decode_json(request.content)
-        requests.append(payload)
-        continued = len(requests) == 2
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
+        continued = count == 2
         text = "part two" if continued else "part one "
         input_tokens = 7 if continued else 4
         output_tokens = 5 if continued else 3
@@ -384,48 +368,40 @@ async def test_google_continuation_joins_output_and_counts_each_hop_once(
             }
             if not continued:
                 candidate["continuationToken"] = "aG9w"
-            events: list[dict[str, Any]] = [
+            return [
                 {
                     "candidates": [candidate],
                     "usageMetadata": {"promptTokenCount": input_tokens, "candidatesTokenCount": output_tokens},
                 }
             ]
-        else:
-            if continued:
-                assert payload["continuation_token"] == "hop"
-                assert payload["input"] == requests[0]["input"]
-                assert payload["store"] is False
-            interaction: dict[str, Any] = {
-                "id": f"interaction-{len(requests)}",
-                "status": "completed" if continued else "requires_continuation",
-                "usage": {"total_input_tokens": input_tokens, "total_output_tokens": output_tokens},
-            }
-            if not continued:
-                interaction["continuation_token"] = "hop"
-            events = [
-                {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}},
-                {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": text}},
-                {"event_type": "step.stop", "index": 0},
-                {"event_type": "interaction.completed", "interaction": interaction},
-            ]
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            text="".join(f"data: {encode_json(event)}\n\n" for event in events),
+        if continued:
+            assert payload["continuation_token"] == "hop"
+            assert payload["input"] == capture.requests[0]["input"]
+            assert payload["store"] is False
+        interaction: dict[str, Any] = {
+            "id": f"interaction-{count}",
+            "status": "completed" if continued else "requires_continuation",
+            "usage": {"total_input_tokens": input_tokens, "total_output_tokens": output_tokens},
+        }
+        if not continued:
+            interaction["continuation_token"] = "hop"
+        return [
+            {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}},
+            {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": text}},
+            {"event_type": "step.stop", "index": 0},
+            {"event_type": "interaction.completed", "interaction": interaction},
+        ]
+
+    capture = _GoogleCapture(reply)
+    async with WireServer(capture) as server:
+        provider = GoogleGenAIProvider(
+            api_key="fixture-key", api_mode=api_mode, base_url=server.url, client=AsyncHttpClient()
         )
+        events = [
+            event async for event in provider.stream_chat((AgentMessage(role="user", content="Continue."),), (), "")
+        ]
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
-        client = genai.Client(api_key="fixture-key", http_options={"httpx_async_client": transport})
-        try:
-            provider = GoogleGenAIProvider(client=client, api_mode=api_mode)
-            events = [
-                event async for event in provider.stream_chat((AgentMessage(role="user", content="Continue."),), (), "")
-            ]
-        finally:
-            await client.aio.aclose()
-            client.close()
-
-    assert len(requests) == 2
+    assert len(capture.requests) == 2
     assert "".join(event.text for event in events) == "part one part two"
     observed_usage = [event.usage for event in events if event.usage is not None]
     assert observed_usage == [GenAiUsage(input_tokens=11, output_tokens=8)]
@@ -452,7 +428,7 @@ async def test_google_continuation_joins_output_and_counts_each_hop_once(
             ],
             [
                 {"text": "Looking "},
-                {"text": "plan", "thought": True, "thoughtSignature": b"\xff\x00"},
+                {"text": "plan", "thought": True, "thoughtSignature": "/wA="},
                 {"functionCall": {"name": "find_item", "args": {"key": "x"}}},
                 {"text": "Done."},
             ],
@@ -465,69 +441,75 @@ async def test_google_continuation_joins_output_and_counts_each_hop_once(
         ),
     ],
 )
-async def test_google_generate_content_merges_unsigned_text_parts(
+async def test_google_generate_content_coalesces_unsigned_text_parts(
     chunk_parts: list[dict[str, Any]], replayed_parts: list[dict[str, Any]]
 ) -> None:
-    genai = pytest.importorskip("google.genai")
-    httpx = pytest.importorskip("httpx")
-    requests: list[dict[str, Any]] = []
-
-    async def handle(request: Any) -> Any:
-        requests.append(decode_json(request.content))
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
         chunks: list[dict[str, Any]] = [
             {"candidates": [{"content": {"role": "model", "parts": [part]}}]} for part in chunk_parts
         ]
         chunks[-1]["candidates"][0]["finishReason"] = "STOP"
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            text="".join(f"data: {encode_json(chunk)}\n\n" for chunk in chunks),
-        )
+        return chunks
 
+    capture = _GoogleCapture(reply)
     question = AgentMessage(role="user", content="Find x.")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
-        client = genai.Client(api_key="fixture-key", http_options={"httpx_async_client": transport})
-        try:
-            provider = GoogleGenAIProvider(client=client)
-            events = [event async for event in provider.stream_chat((question,), (), "")]
-            state = next(event.provider_metadata for event in events if event.provider_metadata is not None)
-            answer = AgentMessage(
-                role="assistant",
-                content="".join(event.text for event in events if event.event_type == "delta"),
-                provider_replay=ProviderReplay(provider_key=provider.replay_key, model=provider.model, state=state),
-            )
-            follow_up = AgentMessage(role="user", content="Again.")
-            async for _ in provider.stream_chat((question, answer, follow_up), (), ""):
-                pass
-        finally:
-            await client.aio.aclose()
-            client.close()
+    async with WireServer(capture) as server:
+        provider = GoogleGenAIProvider(api_key="fixture-key", base_url=server.url, client=AsyncHttpClient())
+        events = [event async for event in provider.stream_chat((question,), (), "")]
+        state = next(event.provider_metadata for event in events if event.provider_metadata is not None)
+        answer = AgentMessage(
+            role="assistant",
+            content="".join(event.text for event in events if event.event_type == "delta"),
+            provider_replay=ProviderReplay(provider_key=provider.replay_key, model=provider.model, state=state),
+        )
+        follow_up = AgentMessage(role="user", content="Again.")
+        async for _ in provider.stream_chat((question, answer, follow_up), (), ""):
+            pass
 
     streamed = [part["text"] for part in chunk_parts if part.get("text")]
     assert [event.text for event in events if event.event_type in ("delta", "thought")] == streamed
     assert len(state["parts"]) == len(replayed_parts)
     assert set(state) == {"parts", "call_ids"}
-    assert requests[1]["contents"][1]["role"] == "model"
-    assert [
-        {**part, "thoughtSignature": urlsafe_b64decode(part["thoughtSignature"])}
-        if "thoughtSignature" in part
-        else part
-        for part in requests[1]["contents"][1]["parts"]
-    ] == replayed_parts
+    assert capture.requests[1]["contents"][1]["role"] == "model"
+    assert capture.requests[1]["contents"][1]["parts"] == replayed_parts
+
+
+@pytest.mark.anyio
+async def test_google_ignores_sdk_era_replay_state() -> None:
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
+        return [{"candidates": [{"content": {"parts": [{"text": "Ok."}]}, "finishReason": "STOP"}]}]
+
+    capture = _GoogleCapture(reply)
+    async with WireServer(capture) as server:
+        provider = GoogleGenAIProvider(
+            api_key="fixture-key", base_url=server.url, client=AsyncHttpClient(), replay_scope="fixture"
+        )
+        assert ":rest:" in provider.replay_key
+        stale = ProviderReplay(
+            provider_key=provider.replay_key.replace(":rest", ""),
+            model=provider.model,
+            state={"parts": [{"function_call": {"name": "old"}}], "call_ids": {}},
+        )
+        history = (
+            AgentMessage(role="user", content="Hi"),
+            AgentMessage(role="assistant", content="Hello.", provider_replay=stale),
+            AgentMessage(role="user", content="Again"),
+        )
+        async for _ in provider.stream_chat(history, (), ""):
+            pass
+    assert capture.requests[0]["contents"][1] == {"role": "model", "parts": [{"text": "Hello."}]}
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("initial_text", ["", "Start "])
 async def test_google_interactions_joins_fragmented_text_once(initial_text: str) -> None:
-    genai = pytest.importorskip("google.genai")
-    httpx = pytest.importorskip("httpx")
     fragments = [f"w{index} " for index in range(2000)]
 
-    async def handle(request: Any) -> Any:
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
         step: dict[str, Any] = {"type": "model_output"}
         if initial_text:
             step["content"] = [{"type": "text", "text": initial_text}]
-        events: list[dict[str, Any]] = [
+        return [
             {"event_type": "step.start", "index": 0, "step": step},
             *(
                 {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": fragment}}
@@ -536,22 +518,12 @@ async def test_google_interactions_joins_fragmented_text_once(initial_text: str)
             {"event_type": "step.stop", "index": 0},
             {"event_type": "interaction.completed", "interaction": {"status": "completed"}},
         ]
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            text="".join(f"data: {encode_json(event)}\n\n" for event in events),
-        )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
-        client = genai.Client(api_key="fixture-key", http_options={"httpx_async_client": transport})
-        try:
-            provider = GoogleGenAIProvider(client=client, api_mode="interactions")
-            events = [
-                event async for event in provider.stream_chat((AgentMessage(role="user", content="Count."),), (), "")
-            ]
-        finally:
-            await client.aio.aclose()
-            client.close()
+    async with WireServer(_GoogleCapture(reply)) as server:
+        provider = GoogleGenAIProvider(
+            api_key="fixture-key", api_mode="interactions", base_url=server.url, client=AsyncHttpClient()
+        )
+        events = [event async for event in provider.stream_chat((AgentMessage(role="user", content="Count."),), (), "")]
 
     complete_text = initial_text + "".join(fragments)
     assert [event.text for event in events if event.event_type == "delta"] == [
@@ -564,76 +536,71 @@ async def test_google_interactions_joins_fragmented_text_once(initial_text: str)
 
 
 @pytest.mark.anyio
-async def test_google_owned_vertex_client_uses_adc_and_suppresses_incomplete_calls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    genai = pytest.importorskip("google.genai")
-    auth = pytest.importorskip("google.auth")
-    credentials = pytest.importorskip("google.oauth2.credentials")
-    httpx = pytest.importorskip("httpx")
-    requests: list[str] = []
-
-    async def handle(request: Any) -> Any:
-        assert request.headers["authorization"] == "Bearer fixture-access-token"
-        requests.append(request.url.path)
-        chunk = {
-            "candidates": [
-                {
-                    "content": {
-                        "role": "model",
-                        "parts": [{"functionCall": {"name": "find_item", "args": {"key": "x"}}}],
-                    },
-                    "finishReason": "MAX_TOKENS",
-                }
-            ],
-            "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2},
-        }
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            text=f"data: {encode_json(chunk)}\n\n",
-        )
+async def test_google_owned_vertex_auth_and_suppresses_incomplete_calls() -> None:
+    def reply(request: WireRequest, payload: dict[str, Any], count: int) -> list[dict[str, Any]]:
+        assert request.header("authorization") == "Bearer fixture-access-token"
+        return [
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"functionCall": {"name": "find_item", "args": {"key": "x"}}}],
+                        },
+                        "finishReason": "MAX_TOKENS",
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2},
+            }
+        ]
 
     def find_item(key: str) -> str:
         return key
 
-    transport = httpx.MockTransport(handle)
-    close_transport = transport.aclose
-    transport_closed = False
-    sdk_constructor = genai.Client
+    capture = _GoogleCapture(reply)
+    async with WireServer(capture) as server:
+        provider = GoogleGenAIProvider(
+            "gemini-3.8-flash",
+            vertexai=True,
+            project="fixture-project",
+            location="us-central1",
+            base_url=server.url,
+            token_cache=cast(Any, _FixtureTokenCache()),
+        )
+        observed: list[ModelDelta] = []
+        try:
+            with pytest.raises(ValueError, match="did not complete successfully"):
+                async for event in provider.stream_chat(
+                    (AgentMessage(role="user", content="Find x."),), (Tool(find_item),), ""
+                ):
+                    observed.append(event)
+        finally:
+            await provider.aclose()
 
-    async def track_close() -> None:
-        nonlocal transport_closed
-        transport_closed = True
-        await close_transport()
-
-    def construct_client(**options: Any) -> Any:
-        options["http_options"]["async_client_args"] = {"transport": transport}
-        return sdk_constructor(**options)
-
-    def load_adc(**options: Any) -> Any:
-        return credentials.Credentials("fixture-access-token"), "fixture-project"
-
-    monkeypatch.setattr(genai, "Client", construct_client)
-    monkeypatch.setattr(auth, "default", load_adc)
-    monkeypatch.setattr(transport, "aclose", track_close)
-    provider = GoogleGenAIProvider("gemini-3.8-flash", vertexai=True, project="fixture-project", location="us-central1")
-    observed: list[ModelDelta] = []
-    try:
-        with pytest.raises(ValueError, match="did not complete successfully"):
-            async for event in provider.stream_chat(
-                (AgentMessage(role="user", content="Find x."),), (Tool(find_item),), ""
-            ):
-                observed.append(event)
-    finally:
-        await provider.aclose()
-
-    assert transport_closed
-    assert len(requests) == 1
-    assert "/projects/fixture-project/locations/us-central1/" in requests[0]
+    assert len(capture.wire) == 1
+    assert "/projects/fixture-project/locations/us-central1/" in capture.wire[0].target
     assert all(event.event_type != "tool_call" for event in observed)
     assert observed[-1].finish_reason == "MAX_TOKENS"
     assert observed[-1].usage == GenAiUsage(input_tokens=4, output_tokens=2)
+
+
+@pytest.mark.anyio
+async def test_google_unauthorized_invalidates_token_generation() -> None:
+    cache = _FixtureTokenCache()
+    async with WireServer(lambda _: WireResponse(status=401, chunks=(b"{}",))) as server:
+        provider = GoogleGenAIProvider(
+            "gemini-3.8-flash",
+            vertexai=True,
+            project="fixture-project",
+            location="global",
+            base_url=server.url,
+            client=AsyncHttpClient(),
+            token_cache=cast(Any, cache),
+        )
+        with pytest.raises(ProviderHTTPError):
+            async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):
+                pass
+    assert cache.invalidated == [1]
 
 
 class DummyMockModel(ModelProvider):
@@ -2873,3 +2840,47 @@ async def test_sqlspec_session_store_lock_manager_serializes_and_evicts() -> Non
     assert max_active == 1
     assert store._locks._locks == {}
     assert store._locks._refcounts == {}
+
+
+@pytest.mark.anyio
+async def test_turn_stream_reconnect_replays_after_cursor_and_ends_at_terminal() -> None:
+    """A reconnect with Last-Event-ID reads only later frames; the terminal id yields an empty stream."""
+    provider = _GatedProvider()
+    controller = AgentChatController(AgentRuntime(model_provider=provider))
+    turn_id = await _finish_turn(controller, provider)
+    with anyio.fail_after(2):
+        everything = [frame async for frame in await controller.get_turn_stream(turn_id)]
+        later = [frame async for frame in await controller.get_turn_stream(turn_id, last_event_id="1")]
+        last_id = everything[-1].splitlines()[0].removeprefix(b"id: ").decode()
+        after_terminal = [frame async for frame in await controller.get_turn_stream(turn_id, last_event_id=last_id)]
+    assert later == everything[1:]
+    assert after_terminal == []
+
+
+@pytest.mark.anyio
+async def test_turn_stream_on_hub_returns_marker_and_publishes_terminal_last(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under a native mount with the hub ready, the route returns a marker and the turn ends with a terminal op."""
+    from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured, init_transport
+    from vertebra.agent.core import sse_hub
+
+    init_transport()
+    _sse_capture()
+    monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: True)
+    try:
+        provider = _GatedProvider()
+        provider.gate.set()
+        controller = AgentChatController(AgentRuntime(model_provider=provider))
+        controller.mark_native_mount()
+        ticket = await controller.turns_async(ChatRequest(message="Hello"))
+        marker = await controller.get_turn_stream(ticket.turn_id, last_event_id="2")
+        assert type(marker) is TopicSubscription
+        assert (marker.topic, marker.replay, marker.cursor) == (f"turn:{ticket.turn_id}", "cursor", "2")
+        frames: list[dict[str, Any]] = []
+        with anyio.fail_after(2):
+            while not frames or frames[-1]["op"] != "terminal":
+                frames += [frame for frame in _sse_captured() if frame["op"] in {"event", "terminal"}]
+                await asyncio.sleep(0.01)
+        assert all(frame["op"] == "event" for frame in frames[:-1])
+        assert frames[-1]["event"] == "done"
+    finally:
+        _sse_capture(False)

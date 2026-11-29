@@ -7,7 +7,7 @@ vertebra.framework.App and Litestar applications with automatic opt-attribute ha
 
 import contextlib
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
     from vertebra.agent.a2a.sdk import A2ABindingsConfig
     from vertebra.agent.core.identity import IdentitySource
+    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.server._discovery import DiscoveryDocument
 
 __all__ = [
@@ -139,8 +140,11 @@ class AgentPlugin:
                 app.on_shutdown(self.a2a_service.aclose)
 
         ctrl = self.chat_controller
+        ctrl.mark_native_mount()
 
-        async def _chat_endpoint(request: Any) -> tuple[int, dict[str, str], bytes | AsyncIterable[bytes]]:
+        async def _chat_endpoint(
+            request: Any,
+        ) -> tuple[int, dict[str, str], "bytes | AsyncIterable[bytes] | StreamBody"]:
             headers = self._header_dict(request.headers)
             context = AgentContext.current() or AgentContext.from_scope(
                 request.asgi_scope().copy(), identity_source=self.config.identity_source
@@ -346,6 +350,7 @@ class AgentPlugin:
                 )
 
             if upstream is None:
+                srv.require_python_streams()
 
                 async def _litestar_mcp_endpoint(
                     request: "LitestarRequest[Any, Any, Any]",
@@ -374,7 +379,7 @@ class AgentPlugin:
                         response_mod = getattr(litestar_mod, "response", None) or import_optional("litestar.response")
                         stream_cls = getattr(response_mod, "Stream", None) if response_mod is not None else None
                         if stream_cls is not None:
-                            stream = mcp_resp.stream
+                            stream = cast("AsyncIterator[bytes]", mcp_resp.stream)
 
                             async def _litestar_stream() -> AsyncIterator[bytes]:
                                 try:
@@ -448,6 +453,12 @@ class AgentPlugin:
         service = self.a2a_service
         if service is None:
             return
+        bindings = self.config.a2a_bindings
+        if bindings is not None and bindings.grpc_ingress:
+            raise ValueError(
+                "grpc_ingress needs the native route table, which the Litestar mount does not have; "
+                "serve A2A gRPC with register_a2a_grpc on your own grpc.aio.Server"
+            )
         handler = self._build_a2a_handler(service)
         card_path = normalized_path(handler.config.agent_card_path)
         if "{" in card_path or "}" in card_path:
@@ -472,6 +483,7 @@ class AgentPlugin:
         if collisions:
             raise ValueError(f"A2A route collision: {', '.join(sorted(collisions))}")
         self.a2a_http_handler = handler
+        service.require_python_streams()
         response_module = ensure_module("litestar.response", extra="litestar")
         background = ensure_module("litestar.background_tasks", extra="litestar")
 
@@ -488,14 +500,15 @@ class AgentPlugin:
             )
             if isinstance(payload, bytes):
                 return litestar.Response(content=payload, status_code=status, headers=response_headers)
+            body = cast("AsyncGenerator[bytes]", payload)
 
             async def close() -> None:
                 with CancelScope(shield=True):
-                    await payload.aclose()
+                    await body.aclose()
 
             async def stream() -> AsyncIterator[bytes]:
                 try:
-                    async for chunk in payload:
+                    async for chunk in body:
                         yield chunk
                 finally:
                     await close()

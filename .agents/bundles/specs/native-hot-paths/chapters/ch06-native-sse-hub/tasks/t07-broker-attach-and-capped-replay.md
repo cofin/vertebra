@@ -128,7 +128,13 @@ uv run --no-sync mypy src/py/vertebra/agent/core/sse.py
 
 ## Notes & Discoveries
 
-Event ids must be unique per stream across workers for cursor replay to be exact. The research brief marks MCP's per-process counter as suspected. `append_capped` returns a shared sequence that an id scheme can use; record which scheme ch02 chose.
+Partly as written. `SseStreamBroker` gains `publish(..., terminal=, pause=)`, `open_topic`, `attach` (returns `SseAttachStream`), `attach_async`, and `has_subscribers`; `CacheSseStreamBroker` inherits them and stores the marks in the shared record (`_StoredFrame.flags`). Marked frames are a `_MarkedFrame` subclass of `SseFrame`. `SseAttachStream` follows the replay log like `open_stream` (frames published before a close are still delivered) and stops after the exceeded frame, a terminal frame, a pause frame with `end_on_pause`, or a close. `open_stream` is unchanged.
+
+`CacheSseStreamBroker` keeps ch02's per-frame slot log instead of moving to `append_capped`: ch02 already removed the list read-modify-write, and its resume, tombstone, and epoch behavior is tested. With t06's conditional-create `add`, object-store slot claims are atomic, which the parity test `test_object_store_cache_broker_claims_each_slot_once` checks with four threads on `file://`. `scoped_topic` lives in `sse_hub.py` (t08).
+
+Tests added to `test_core_and_observability.py`: prelude/replay/live order, exceeded cases, envelope, terminal, pause, owner limit, `on_detach` once with eviction, cache-broker resume with marks, object-store slot claims. The before/after `CacheSseStreamBroker.publish` timing was not rerun because its storage did not change.
+
+Verification: `pytest test_core_and_observability.py test_mcp_protocol_sessions_and_sse.py` passes (overlay run, see t05); ruff, mypy, and pyright clean on `agent/core`.
 
 [^chapter]: [Chapter spec](../spec.md), sections 2.7 and 2.8.
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), sections 3 and 7.

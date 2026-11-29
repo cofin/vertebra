@@ -1,5 +1,6 @@
 """Native Agent Card discovery, JSON-RPC, and HTTP+JSON bindings for A2A 1.0."""
 
+import contextlib
 import hashlib
 import logging
 import threading
@@ -28,6 +29,7 @@ from vertebra.agent.a2a.models import AgentCard
 from vertebra.agent.a2a.service import A2AConfig, A2AService
 from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
+from vertebra.agent.core.jsonrpc import JSONRPCException
 from vertebra.agent.core.sse import SseFrame
 from vertebra.framework._router import Route
 from vertebra.server._discovery import DiscoveryDocument
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
     from google.protobuf.message import Message as ProtobufMessage
     from starlette.datastructures import QueryParams
 
+    from vertebra._vertebra import TopicSubscription
     from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2AEventStream, A2ARequestHandler
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.framework import App
@@ -58,7 +61,7 @@ class _ResponseStream(AsyncIterable[bytes], Protocol):
     def aclose(self) -> Awaitable[None]: ...
 
 
-HttpResponse = tuple[int, dict[str, str], bytes | _ResponseStream]
+HttpResponse = tuple[int, dict[str, str], "bytes | _ResponseStream | TopicSubscription"]
 
 
 class _Operation(NamedTuple):
@@ -154,6 +157,8 @@ _REST_CONFIGS = {
     ("GET", 4): "GetTaskPushNotificationConfig",
     ("DELETE", 4): "DeleteTaskPushNotificationConfig",
 }
+_INLINE_REST = frozenset(name for name, operation in _OPERATIONS.items() if operation.inline) - {"GetExtendedAgentCard"}
+"""HTTP+JSON reads served without a request task or scope lookup when a caller context is bound."""
 _V03_STREAM_METHODS = frozenset(("message/stream", "tasks/resubscribe"))
 _V03_SSE_HEADERS = {
     "Content-Type": "text/event-stream",
@@ -384,14 +389,15 @@ class A2AHttpHandler:
                     url=origin + self._rest_prefix, protocol_binding="HTTP+JSON", protocol_version="1.0"
                 )
             )
-        if self.bindings is not None and self.bindings.grpc_target is not None:
-            interfaces.append(
-                proto.AgentInterface(url=self.bindings.grpc_target, protocol_binding="GRPC", protocol_version="1.0")
-            )
+        bindings = self.bindings
+        if bindings is not None and (bindings.grpc_target is not None or bindings.grpc_ingress):
+            target = bindings.grpc_target if bindings.grpc_target is not None else origin.partition("://")[2]
+            interfaces.append(proto.AgentInterface(url=target, protocol_binding="GRPC", protocol_version="1.0"))
         return tuple(interfaces)
 
     def mount(self, app: "App", *, identity_source: "IdentitySource | None" = None) -> None:
-        """Register native discovery, JSON-RPC, HTTP+JSON, and explicit 0.3 routes."""
+        """Register native discovery, JSON-RPC, HTTP+JSON, explicit 0.3, and ingress gRPC routes."""
+        self.service.mark_native_mount()
 
         bindings = self.bindings
         inline_allowed = (
@@ -399,12 +405,10 @@ class A2AHttpHandler:
         )
         fixed_origin = bool((self.config.base_url or "").strip())
 
-        async def endpoint(request: Request) -> HttpResponse:
-            method = request.method
-            raw_path, _, raw_query = request.path.partition("?")
-            path = _route_path(raw_path)
-            rest = self._resolve_rest(method, path)
-            discovery = method == "OPTIONS" or (method == "GET" and path == self._card_path)
+        async def resolve(
+            request: Request, headers: dict[str, str], path: str, discovery: bool, rest: _RestRoute | None
+        ) -> AgentContext | None:
+            """Enter a request task when needed and return the caller context for one native request."""
             current = AgentContext.current()
             inline = discovery or (
                 rest is not None
@@ -414,9 +418,6 @@ class A2AHttpHandler:
             )
             if not inline:
                 await enter_request_task()
-            headers = request.headers.as_dict()
-            if not all(name.islower() for name in headers):
-                headers = {name.lower(): value for name, value in headers.items()}
             scope: Mapping[str, Any] | None = None
             if not discovery and current is None:
                 scope = cast("Mapping[str, Any]", request.asgi_scope())
@@ -435,17 +436,53 @@ class A2AHttpHandler:
                 if scope.get("scheme") == "https":
                     headers["x-forwarded-proto"] = "https"
             if discovery or current is not None:
-                context = current
-            else:
-                assert scope is not None
-                context = await self.request_context(scope, headers, identity_source)
+                return current
+            assert scope is not None
+            return await self.request_context(scope, headers, identity_source)
+
+        async def endpoint(request: Request) -> HttpResponse:
+            method = request.method
+            raw_path, _, raw_query = request.path.partition("?")
+            path = _route_path(raw_path)
+            rest = self._resolve_rest(method, path)
+            discovery = method == "OPTIONS" or (method == "GET" and path == self._card_path)
+            headers = request.headers.as_dict()
+            context = await resolve(request, headers, path, discovery, rest)
             response = self._route(
                 method, path, headers, request.body or b"", context, request.query or raw_query, rest
             )
             return response if isinstance(response, tuple) else await response
 
+        def rest_endpoint(resolve_rest: Callable[[str], _RestRoute | None]) -> Callable[..., Awaitable[HttpResponse]]:
+            async def operation(request: Request) -> HttpResponse:
+                raw_path, _, raw_query = request.path.partition("?")
+                rest = resolve_rest(raw_path)
+                if rest is None:
+                    return _NOT_FOUND
+                headers = request.headers.as_dict()
+                name, fields, tenant = rest
+                current = AgentContext.current()
+                if current is not None and inline_allowed and name in _INLINE_REST:
+                    context: AgentContext | None = current
+                else:
+                    context = await resolve(request, headers, raw_path, False, rest)
+                return await self._handle_rest(
+                    name, headers, request.body or b"", request.query or raw_query, fields, tenant, context
+                )
+
+            return operation
+
+        rest_templates = frozenset(
+            (method, self._rest_prefix + tenant + path)
+            for method, path in _REST_MOUNTS
+            for tenant in ("", "/{tenant}")
+            if self._rest_prefix is not None and self.request_handler is not None
+        )
         for method, path in self.route_bindings():
-            app._route(method, path)(endpoint)
+            if (method, path) in rest_templates:
+                app._route(method, path)(rest_endpoint(self._rest_resolver(method, path)))
+            else:
+                app._route(method, path)(endpoint)
         if self.request_handler is not None and self._rpc_path != "/":
             for method in ("POST", "OPTIONS"):
                 app.add_route(
@@ -453,6 +490,12 @@ class A2AHttpHandler:
                 )
         if (document := self.discovery_document()) is not None:
             app.publish_discovery_document(document)
+        if bindings is not None and bindings.grpc_ingress and self.request_handler is not None:
+            from vertebra.agent.a2a.grpc_routes import mount_a2a_grpc
+
+            mount_a2a_grpc(
+                app, self.request_handler, identity_source=identity_source, require_auth=bindings.grpc_require_auth
+            )
 
     def route_bindings(self) -> tuple[tuple[str, str], ...]:
         """Return the configured route methods and paths for an HTTP framework mount."""
@@ -637,6 +680,65 @@ class A2AHttpHandler:
             return None
         return name, {"taskId": _unquoted(task_segment), "id": _unquoted(config_id)}, tenant
 
+    def _rest_resolver(self, method: str, template: str) -> Callable[[str], _RestRoute | None]:
+        """Return a resolver for one registered HTTP+JSON route template.
+
+        The router has already matched the template, so the resolver reads path fields at fixed
+        segment positions and checks only the task verb and the segments a parameter can absorb.
+        """
+        assert self._rest_lead is not None
+        lead_len = len(self._rest_lead)
+        segments = template[lead_len:].split("/")
+        has_tenant = segments[0] == "{tenant}"
+        base = 1 if has_tenant else 0
+        count = len(segments) - base
+        head = segments[base]
+
+        def tenant_of(parts: list[str]) -> str:
+            return _unquoted(parts[0]) if has_tenant else ""
+
+        if count == 1:
+            name = _REST_SINGLE[(method, head)]
+            if not has_tenant:
+                fixed: _RestRoute = (name, {}, "")
+                return lambda _path: fixed
+
+            def single(path: str) -> _RestRoute | None:
+                tenant = path[lead_len:].partition("/")[0]
+                return (name, {}, _unquoted(tenant)) if tenant else None
+
+            return single
+        if count == 2:
+
+            def task(path: str) -> _RestRoute | None:
+                parts = path[lead_len:].split("/")
+                if len(parts) != base + 2:
+                    return None
+                task_id, colon, verb = parts[base + 1].partition(":")
+                name = _REST_TASK.get((method, verb))
+                if name is None or not task_id or (colon and not verb) or ":" in verb:
+                    return None
+                return name, {"id": _unquoted(task_id)}, tenant_of(parts)
+
+            return task
+        name = _REST_CONFIGS[(method, count)]
+
+        def configs(path: str) -> _RestRoute | None:
+            parts = path[lead_len:].split("/")
+            if len(parts) != base + count:
+                return None
+            task_id = parts[base + 1]
+            if not task_id or ":" in task_id:
+                return None
+            if count == 3:
+                return name, {"taskId": _unquoted(task_id)}, tenant_of(parts)
+            config_id = parts[base + 3]
+            if not config_id:
+                return None
+            return name, {"taskId": _unquoted(task_id), "id": _unquoted(config_id)}, tenant_of(parts)
+
+        return configs
+
     def _route(
         self,
         method: str,
@@ -709,6 +811,16 @@ class A2AHttpHandler:
             raw_params = parsed.get("params")
             if not raw_params or isinstance(raw_params, dict):
                 params: dict[str, Any] = raw_params or {}
+                if self.service.hub_broker is not None:
+                    if method != "message/stream" and "lastEventId" not in params and "last-event-id" in lower_headers:
+                        params = {**params, "lastEventId": lower_headers["last-event-id"]}
+                    with contextlib.suppress(JSONRPCException):
+                        hub_body = (
+                            await self.service.stream_message_hub(params, context)
+                            if method == "message/stream"
+                            else await self.service.stream_resubscribe_hub(params, context)
+                        )
+                        return 200, dict(_V03_SSE_HEADERS), cast("_ResponseStream | TopicSubscription", hub_body)
                 if method == "message/stream":
 
                     async def _stream_message_bytes() -> AsyncGenerator[bytes]:
@@ -1026,8 +1138,10 @@ class A2AHttpHandler:
             response = await self._respond(name, params, call, response_headers, request_id, rpc=True)
             if not notification:
                 return response
-            if not isinstance(response[2], bytes):
-                await response[2].aclose()
+            stream_body = response[2]
+            aclose = getattr(stream_body, "aclose", None)
+            if aclose is not None:
+                await aclose()
             return 204, dict(_VERSION_HEADER), b""
         except (msgspec.DecodeError, sdk.json.ParseError):
             error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")

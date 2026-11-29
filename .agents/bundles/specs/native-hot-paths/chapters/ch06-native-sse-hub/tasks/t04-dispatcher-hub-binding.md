@@ -146,6 +146,12 @@ cd src/rs && cargo clippy -p vertebra-http --all-targets --features tls,compress
 
 ## Notes & Discoveries
 
-Attach frames set `FLAG_HEADERS_SENT | FLAG_FINAL`, so `StreamPumpTable.dispatch` already delivers them once and creates no pump.
+Done. `ResponseStreamRegistry::bind_hub`/`route_hub`, `Dispatcher::bind_sse_hub` (with `ShmDispatcher::bind_sse_hub`; the bridge path uses `BridgeCorrelation::stream_registry()`), the `StreamPumpTable::dispatch` publish forward, `ServerState::new` (binds the hub, installs the embedded detach sink, starts the sweeper), and the SHM detach sink in `main.rs` are in place. `response.rs` has no diff from this task.
+
+The registry tests and the SHM reader ordering test live in `src/dispatcher/tests.rs::sse_hub_routing` (in-crate, to reuse the ring harness) rather than `tests/it/sse_hub.rs`: `registry_routes_publish_then_attach_through_hub`, `registry_attach_rejection_completes_unary_with_caller_status`, `registry_without_hub_completes_attach_with_503_and_drops_publish`, `undecodable_attach_completes_with_500`, `deliver_blocking_applies_publish_and_attach_outside_tokio`, and `shm_reader_forwards_publish_frames_in_order` (300 events split around the attach). The SHM test notifies the reader after every frame; without it the producer blocks on a full xlarge tier while the reader sleeps. Default SSE headers and the absent `content-length` are asserted on a real server in t13.
+
+`server.rs`, `dispatcher/streams.rs`, `shm.rs`, and `shm_reader.rs` were also being edited by ch08 (close-sink notices); the edits were applied as targeted insertions on top of theirs.
+
+Verification: `cargo test --lib dispatcher::tests` 27 passed; `--test it sse_hub` 30 passed; `--test it backpressure_streams` 4 passed; clippy clean. The `server_throughput` before/after was not run.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.3.

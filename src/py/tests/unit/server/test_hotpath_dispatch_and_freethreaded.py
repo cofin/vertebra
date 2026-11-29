@@ -703,3 +703,46 @@ def test_asgi_scope_setdefault_pop_and_async_one_arg_extractor() -> None:
     spec = compile_handler_spec(echo_body)
     assert spec.is_async is True
     assert asyncio.run(spec.invoker(BytearrayReq())) == b"mut-bytes"
+
+
+@pytest.mark.parametrize(
+    ("raw_factory", "expected_status", "expected_headers"),
+    [
+        (lambda sub: sub, 200, []),
+        (lambda sub: (201, {"x-mode": "hub"}, sub), 201, [(b"x-mode", b"hub")]),
+        (lambda sub: (200, [("x-a", "1")], sub), 200, [(b"x-a", b"1")]),
+    ],
+)
+def test_dispatch_submits_topic_subscription_marker(
+    raw_factory: Any, expected_status: int, expected_headers: list[tuple[bytes, bytes]]
+) -> None:
+    """A native handler returning a marker, alone or as a tuple body, completes with one attach frame."""
+    from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured
+    from vertebra.server._dispatch import _try_submit_native_special_return
+
+    init_transport()
+    _sse_capture()
+    try:
+        outcome = _try_submit_native_special_return(raw_factory(TopicSubscription("mcp:s")), 42)
+        assert outcome is True
+        frames = _sse_captured()
+        assert [frame["op"] for frame in frames] == ["attach"]
+        assert (frames[0]["request_id"], frames[0]["status"]) == (42, expected_status)
+        assert frames[0]["headers"] == expected_headers
+        assert frames[0]["topic"] == "mcp:s"
+    finally:
+        _sse_capture(False)
+
+
+def test_marker_does_not_enter_stream_iteration() -> None:
+    """A marker never becomes a progressive stream: no data frame is submitted."""
+    from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured
+    from vertebra.server._dispatch import _try_submit_native_special_return
+
+    init_transport()
+    _sse_capture()
+    try:
+        _try_submit_native_special_return((200, None, TopicSubscription("t")), 3)
+        assert all(frame["op"] == "attach" for frame in _sse_captured())
+    finally:
+        _sse_capture(False)

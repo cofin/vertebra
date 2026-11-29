@@ -24,7 +24,7 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from datetime import UTC, datetime
 from threading import Lock, RLock
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
 import msgspec
@@ -85,6 +85,7 @@ from vertebra.agent.core.sse import (
     SseStreamBroker,
     SseSubscription,
 )
+from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_transport_ready
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import SyncCacheStore
 from vertebra.cache._sync import _parse_url_scheme
@@ -630,7 +631,8 @@ class PushNotificationDispatcher:
     def enqueue(self, task_id: str, event: A2ATaskUpdate, *, owner_id: str) -> bool:
         """Queue one event for background delivery to the owner's webhooks without suspending.
 
-        Events of one task are delivered in order. A full queue drops the event and logs at most one
+        The drain task is created after the queue lock is released: under an eager task factory it
+        starts inline and takes the same lock. Events of one task are delivered in order. A full queue drops the event and logs at most one
         warning per second.
 
         Returns:
@@ -641,6 +643,7 @@ class PushNotificationDispatcher:
         """
         loop = asyncio.get_running_loop()
         warn = False
+        queued = start = False
         with self._delivery_lock:
             if not self._accepting:
                 return False
@@ -655,13 +658,18 @@ class PushNotificationDispatcher:
                 index = hash(task_id) % len(state.shards)
                 state.shards[index].append((task_id, event, owner_id))
                 state.pending += 1
+                queued = True
                 drainer = state.drainers[index]
-                if drainer is None or drainer.done():
-                    state.drainers[index] = loop.create_task(self._drain_shard(state, index))
-                return True
+                start = drainer is None or drainer.done()
+        if start:
+            drainer = loop.create_task(self._drain_shard(state, index))
+            if not drainer.done():
+                with self._delivery_lock:
+                    state.drainers[index] = drainer
+            return True
         if warn:
             _LOGGER.warning("A2A webhook queue is full; dropped %d events so far", self._dropped)
-        return False
+        return queued
 
     async def drain(self) -> None:
         """Wait until every event queued on the running loop is delivered or skipped."""
@@ -943,8 +951,111 @@ class A2AService:
         self._events_lock = Lock()
         self._recent_events: OrderedDict[int, tuple[SseFrame, A2ATaskUpdate]] = OrderedDict()
         self._stream_topics: dict[str, None] = {}
+        self._native_mount = False
+        self._python_streams = False
+        self._hub_broker: HubStreamBroker | None = None
+        self._hub_checked = False
+        self._wire_streams: dict[str, frozenset[str]] = {}
         self.task_store.add_eviction_listener(self._close_stream)
         self._register_routes()
+
+    def mark_native_mount(self) -> None:
+        """Record that a native Vertebra route serves this service, so 0.3 SSE streams may use the ingress hub."""
+        self._native_mount = True
+
+    def require_python_streams(self) -> None:
+        """Record that a Python host also serves this service; its SSE streams stay in Python."""
+        self._python_streams = True
+
+    @property
+    def hub_broker(self) -> HubStreamBroker | None:
+        """Hub broker for wire SSE streams, resolved on first use; ``None`` off a native mount."""
+        if not self._hub_checked:
+            self._hub_checked = True
+            if self._native_mount and not self._python_streams and hub_transport_ready():
+                self._hub_broker = HubStreamBroker(
+                    namespace="a2a",
+                    replay_capacity=self.stream_broker.replay_capacity,
+                    ttl_seconds=float(self.config.task_ttl_seconds),
+                )
+        return self._hub_broker
+
+    def attach_task_stream(
+        self,
+        task_id: str,
+        owner_id: str,
+        *,
+        version: Literal["0.3"] = "0.3",
+        replay: Literal["live", "cursor", "retained"] = "retained",
+        cursor: str = "",
+        end_on_pause: bool = False,
+    ) -> StreamBody:
+        """Register a wire stream for ``task_id`` and return its hub subscription.
+
+        From here on ``_publish_event`` encodes each event of the task once for
+        ``version`` and publishes it to the hub topic ``a2a:{task_id}:{version}``.
+        The caller authorizes and loads the task first.
+        """
+        hub = self.hub_broker
+        if hub is None:
+            raise RuntimeError("A2A hub streams require a native mount with the hub transport ready")
+        stream_id = f"{task_id}:{version}"
+        with self._events_lock:
+            self._wire_streams[task_id] = self._wire_streams.get(task_id, frozenset()) | {version}
+        return hub.attach(stream_id, owner_id=owner_id, replay=replay, cursor=cursor, end_on_pause=end_on_pause)
+
+    async def stream_message_hub(self, params: dict[str, Any], context: AgentContext | None = None) -> StreamBody:
+        """Start a 0.3 message stream whose events the ingress hub delivers.
+
+        The executor task starts during ``_begin_message`` but runs only after this
+        coroutine yields, so the wire stream is registered before its first event.
+        A message whose reservation already settled falls back to the Python stream.
+        """
+        message = self._v03_message(params)
+        owner_id = get_owner_key(context)
+        reservation, initial_frame = await self._begin_message(message, owner_id, context, A2ASendOptions(), v03=True)
+        task_id = reservation.task.task_id
+        hub = self.hub_broker
+        if hub is None or reservation.settled or initial_frame is None:
+            return self._frames_as_bytes(self._message_frames(reservation, owner_id, initial_frame))
+        body = self.attach_task_stream(task_id, owner_id, end_on_pause=True)
+        hub.publish_event(f"{task_id}:0.3", initial_frame.event, initial_frame.data)
+        return body
+
+    async def stream_resubscribe_hub(self, params: dict[str, Any], context: AgentContext | None = None) -> StreamBody:
+        """Attach a 0.3 resubscribe stream to the ingress hub, or the Python stream for a finished task."""
+        task_id = params.get("taskId") or params.get("id")
+        if not task_id:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
+        owner_id = get_owner_key(context)
+        task = await self._store(self.task_store.get, task_id, owner_id)
+        if self.hub_broker is None or _ends_stream(_status_update(task), stop_on_interrupt=True):
+            return self._frames_as_bytes(self.stream_resubscribe(params, context))
+        cursor = params.get("lastEventId") or ""
+        return self.attach_task_stream(task_id, owner_id, replay="cursor" if cursor else "retained", cursor=cursor)
+
+    async def _message_frames(
+        self, reservation: TaskReservation, owner_id: str, initial_frame: SseFrame | None
+    ) -> AsyncGenerator[SseFrame]:
+        """Yield the frames of a message stream whose reservation already settled, or follow it in Python."""
+        task_id = reservation.task.task_id
+        replay, cursor = await self._replay_from(task_id, initial_frame.id if initial_frame is not None else "")
+        initial = [initial_frame, *replay] if initial_frame is not None else replay
+        if reservation.settled:
+            for frame in initial:
+                yield frame
+            return
+        async with self._task_updates(task_id, owner_id, cursor, stop_on_interrupt=True) as updates:
+            for frame in initial:
+                yield frame
+            async for frame, _ in updates:
+                yield frame
+
+    @staticmethod
+    async def _frames_as_bytes(frames: AsyncGenerator[SseFrame]) -> AsyncIterator[bytes]:
+        async with contextlib.aclosing(frames):
+            async for frame in frames:
+                yield frame.encode()
 
     def _ensure_owned_sync_cache(self) -> SyncCacheStore:
         if self._owned_sync_cache is None:
@@ -1277,17 +1388,8 @@ class A2AService:
         message = self._v03_message(params)
         owner_id = get_owner_key(context)
         reservation, initial_frame = await self._begin_message(message, owner_id, context, A2ASendOptions(), v03=True)
-        task_id = reservation.task.task_id
-        replay, cursor = await self._replay_from(task_id, initial_frame.id if initial_frame is not None else "")
-        initial = [initial_frame, *replay] if initial_frame is not None else replay
-        if reservation.settled:
-            for frame in initial:
-                yield frame
-            return
-        async with self._task_updates(task_id, owner_id, cursor, stop_on_interrupt=True) as updates:
-            for frame in initial:
-                yield frame
-            async for frame, _ in updates:
+        async with contextlib.aclosing(self._message_frames(reservation, owner_id, initial_frame)) as frames:
+            async for frame in frames:
                 yield frame
 
     async def _store[T](self, operation: Callable[..., T], *args: Any) -> T:
@@ -1710,7 +1812,7 @@ class A2AService:
         self,
         params: dict[str, Any],
         context: AgentContext | None = None,
-    ) -> AsyncIterator[SseFrame]:
+    ) -> AsyncGenerator[SseFrame]:
         """Replay history then follow 0.3 task updates with scoped cleanup."""
         task_id = params.get("taskId") or params.get("id")
         if not task_id:
@@ -1981,6 +2083,8 @@ class A2AService:
         while the entry lives. Single dict operations are atomic on every supported build; the cap
         and topic bookkeeping tolerate a concurrent publisher evicting one extra entry.
         """
+        if self._wire_streams:
+            self._publish_wire(task_id, event)
         frame = SseFrame(id=self.task_store.next_event_id(task_id), event=event.kind, data=encode_json_bytes(event))
         events = self._recent_events
         events[id(frame)] = (frame, event)
@@ -1992,6 +2096,18 @@ class A2AService:
         if overflow is not None:
             self.stream_broker.close_session(overflow)
         return frame
+
+    def _publish_wire(self, task_id: str, event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent) -> None:
+        """Publish ``event`` once per wire version open on ``task_id``; the hub assigns the event id."""
+        versions = self._wire_streams.get(task_id)
+        hub = self._hub_broker
+        if not versions or hub is None:
+            return
+        terminal = _ends_stream(event, stop_on_interrupt=False)
+        pause = not terminal and _ends_stream(event, stop_on_interrupt=True)
+        payload = encode_json_bytes(event)
+        for version in versions:
+            hub.publish_event(f"{task_id}:{version}", event.kind, payload, terminal=terminal, pause=pause)
 
     def _track_topic(self, task_id: str) -> str | None:
         """Track a task's replay topic.
@@ -2017,10 +2133,15 @@ class A2AService:
         return cast(A2ATaskUpdate, decode_json(frame.data, type=A2ATaskUpdate))
 
     def _close_stream(self, task_id: str) -> None:
-        """Release an evicted task's replay buffer."""
+        """Release an evicted task's replay buffer and its hub topics."""
         with self._events_lock:
             self._stream_topics.pop(task_id, None)
+            versions = self._wire_streams.pop(task_id, ())
         self.stream_broker.close_session(task_id)
+        hub = self._hub_broker
+        if hub is not None:
+            for version in versions:
+                hub.close_session(f"{task_id}:{version}")
 
     def _dispatch_update(self, owner_id: str, event: A2ATaskUpdate) -> None:
         if self.config.enable_push_notifications:

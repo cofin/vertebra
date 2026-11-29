@@ -128,6 +128,14 @@ uv run --no-sync mypy src/py/vertebra/cache
 
 ## Notes & Discoveries
 
-`eval_script` is the one call both driver families expose with the same shape. Their pipeline objects differ, which rules out a `MULTI` pipeline here.
+Done, with object stores supported instead of refused. `append_capped`, `read_capped`, and `delete_capped` work on `memory://` (capped deque under the state lock), Redis and Valkey (the Lua scripts above through `eval_script`; delete uses one `DEL`), and object stores: each entry claims `"{key}:capped:{seq}"` with a conditional create, the head key `"{key}:capped:h"` stores `"{seq}:{maxlen}"` as a hint that readers probe forward from, and the slot `maxlen` behind is deleted. `shm://` raises `ValueError`. Object-store entries expire per slot, so a TTL refresh covers new entries only.
+
+Object-store `add` (sync and async) is now a conditional create (`put(if_not_exists=True)`, `FileExistsError` on conflict); an expired object is replaced once. This is the atomic slot claim the shared SSE replay log needs (chapter requirement b). A residual race remains in `_store_get`'s delete of an expired object, which predates this task.
+
+Tests in `test_cache_store.py`: sequence and trim (memory, file), missing key, TTL refresh and restart, delete, L1 bypass, `shm://` and `maxlen` rejection, non-positive default TTL, driver script arguments through a recording driver, 8×1,000 threaded appends, and object-store `add` claiming a key once. No cache conformance module covers capped logs; live Redis/Valkey runs were not added.
+
+Measurements (`memory://`, 200 B, load average 5–17 (shared machine)): `append_capped` 0.46 µs at `maxlen=10` and 0.47 µs at `maxlen=1024`.
+
+Verification: `pytest test_cache_store.py` 69 passed; ruff and mypy clean on `vertebra/cache`.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.7.

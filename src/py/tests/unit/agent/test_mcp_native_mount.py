@@ -1,5 +1,6 @@
 """Native MCP route and static Server Card contracts."""
 
+import asyncio
 import inspect
 from pathlib import Path
 from typing import Any
@@ -398,3 +399,194 @@ async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest
     assert "carol" in raw.decode()
     assert len(built) == 1
     assert len(entered) == 1
+
+
+class _Hub:
+    """Embedded transport with the hub path ready and control frames captured."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from vertebra._vertebra import _sse_capture, init_transport, sse_drain_detached
+
+        init_transport()
+        _sse_capture()
+        sse_drain_detached()
+        monkeypatch.setattr("vertebra.agent.mcp.service.hub_transport_ready", lambda: True)
+
+    def frames(self) -> list[dict[str, Any]]:
+        from vertebra._vertebra import _sse_captured
+
+        return _sse_captured()
+
+    def close(self) -> None:
+        from vertebra._vertebra import _sse_capture
+
+        _sse_capture(False)
+
+
+@pytest.fixture
+def hub(monkeypatch: pytest.MonkeyPatch) -> Any:
+    capture = _Hub(monkeypatch)
+    yield capture
+    capture.close()
+
+
+async def _hub_session(core: Any) -> str:
+    from vertebra.agent.mcp.models import MCPHttpRequest
+
+    response = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            body=encode_json_bytes(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}
+            ),
+        )
+    )
+    return str(response.headers["Mcp-Session-Id"])
+
+
+def _native_core(**config: Any) -> Any:
+    from vertebra.agent.mcp.service import MCPCore
+
+    core = MCPCore(config=MCPConfig(**config))
+    core.mark_native_mount()
+    return core
+
+
+@pytest.mark.anyio
+async def test_native_core_resolves_hub_broker_and_python_hosts_keep_python(hub: Any) -> None:
+    """A natively mounted core streams through the hub; an ASGI-hosted core keeps a Python broker."""
+    from vertebra.agent.core.sse import SseStreamBroker
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.agent.mcp.routes import AsgiMCPApp
+    from vertebra.agent.mcp.service import MCPCore
+
+    assert type(_native_core().stream_broker) is HubStreamBroker
+    asgi_core = MCPCore()
+    AsgiMCPApp(asgi_core)
+    asgi_core.mark_native_mount()
+    assert type(asgi_core.stream_broker) is SseStreamBroker
+    resolved = _native_core()
+    assert type(resolved.stream_broker) is HubStreamBroker
+    with pytest.raises(RuntimeError, match="ingress hub"):
+        resolved.require_python_streams()
+
+
+@pytest.mark.anyio
+async def test_session_get_returns_marker_with_cursor_limit_and_rejection(hub: Any) -> None:
+    """A session GET opens the topic at initialize and returns the marker inside the response tuple body."""
+    from vertebra._vertebra import TopicSubscription
+    from vertebra.agent.mcp.models import MCPHttpRequest
+
+    core = _native_core(max_streams_per_owner=3)
+    session_id = await _hub_session(core)
+    response = await core.handle(
+        MCPHttpRequest(
+            method="GET",
+            path="/mcp",
+            headers={"Accept": "text/event-stream", "Mcp-Session-Id": session_id, "Last-Event-ID": "evt-4"},
+        )
+    )
+    marker = response.stream
+    assert type(marker) is TopicSubscription
+    assert (marker.topic, marker.replay, marker.cursor) == (f"mcp:{session_id}", "cursor", "evt-4")
+    frames = hub.frames()
+    assert frames[0]["op"] == "configure" and frames[0]["topic"] == f"mcp:{session_id}"
+    assert response.headers["Mcp-Session-Id"] == session_id
+
+
+@pytest.mark.anyio
+async def test_listen_marker_prelude_and_detach_remove_registration(hub: Any) -> None:
+    """A listen stream's marker carries the acknowledgement as prelude; its detach drops the registration."""
+    from vertebra._vertebra import _sse_push_detached
+    from vertebra.agent.mcp.models import MCPHttpRequest, ResourceEntry
+
+    core = _native_core()
+    core.registry.register_resource(ResourceEntry(uri="docs://a", name="a", reader=lambda: "x"))
+    response = await core.handle(
+        MCPHttpRequest(
+            headers={
+                "Accept": MCP_HTTP_ACCEPT,
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                "Mcp-Method": "subscriptions/listen",
+            },
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "subscriptions/listen",
+                    "params": {
+                        "_meta": stateless_request_meta(),
+                        "notifications": {"resourceSubscriptions": ["docs://a"]},
+                    },
+                }
+            ),
+        )
+    )
+    marker = response.stream
+    assert marker is not None
+    assert b"notifications/subscriptions/acknowledged" in marker.prelude
+    stream_id = marker.topic.partition(":")[2]
+    hub.frames()
+    assert await core.notify_resource_updated("docs://a") == 1
+    assert await core.notify_resource_updated("docs://other") == 0
+    published = [f for f in hub.frames() if f["op"] == "event"]
+    assert [f["topic"] for f in published] == [marker.topic]
+    assert b"notifications/resources/updated" in published[0]["data"]
+    _sse_push_detached(marker.topic)
+    core.stream_broker.reap()
+    assert stream_id not in core._listen_registrations
+    assert [f["op"] for f in hub.frames()] == ["close"]
+
+
+@pytest.mark.anyio
+async def test_post_progress_publishes_terminal_final_response(hub: Any) -> None:
+    """A POST progress stream publishes progress frames and the final response as a terminal op."""
+    from vertebra.agent.mcp.models import MCPHttpRequest
+
+    @tool(name="slow")
+    async def slow(ctx: AgentContext) -> str:
+        """Report progress, then finish."""
+        assert ctx.progress_reporter is not None
+        await ctx.progress_reporter.report(1, total=2, message="half")
+        return "done"
+
+    from vertebra.agent.mcp.client import mcp_request_headers
+
+    core = _native_core()
+    core.registry.register_tool(slow)
+    frame = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "slow", "_meta": {**stateless_request_meta(), "progressToken": "tok"}},
+    }
+    response = await core.handle(
+        MCPHttpRequest(
+            headers={**mcp_request_headers(frame), "Accept": "application/json, text/event-stream"},
+            body=encode_json_bytes(frame),
+        )
+    )
+    marker = response.stream
+    assert marker is not None and marker.replay == "retained"
+    frames: list[dict[str, Any]] = []
+    for _ in range(100):
+        frames += [f for f in hub.frames() if f["op"] in {"event", "terminal"}]
+        if frames and frames[-1]["op"] == "terminal":
+            break
+        await asyncio.sleep(0.01)
+    assert [f["op"] for f in frames] == ["event", "terminal"]
+    assert b"notifications/progress" in frames[0]["data"]
+    assert decode_json(frames[1]["data"])["id"] == 9
+
+
+@pytest.mark.anyio
+async def test_log_reaches_every_live_session_on_the_hub(hub: Any) -> None:
+    """On the hub, ``log`` targets sessions from the shared session store, not only streams this worker opened."""
+    core = _native_core()
+    session_a = await _hub_session(core)
+    session_b = await _hub_session(core)
+    hub.frames()
+    assert await core.log("warning", "cross-worker") == 2
+    published = sorted(f["topic"] for f in hub.frames() if f["op"] == "event")
+    assert published == sorted([f"mcp:{session_a}", f"mcp:{session_b}"])

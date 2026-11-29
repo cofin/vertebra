@@ -12,6 +12,12 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-11-29T05:45:00Z"
+    commit: ba0cc261
+  - by: agent:flow-executor
+    at: "2026-11-29T05:30:00Z"
+    commit: 1e87eea3
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -28,6 +34,12 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+  - id: src-vertebra-http-src-dispatcher-streams-rs
+    resource: src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry
+    title: "Response stream registry and close sink"
+  - id: src-vertebra-core-src-transport-ring-pair-rs
+    resource: src/rs/vertebra-core/src/transport/ring_pair.rs::ClosedStreamRing
+    title: "Per-worker closed-stream ring"
   - id: src-vertebra-http-src-lib-rs
     resource: src/rs/vertebra-http/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/lib.rs)"
@@ -118,6 +130,8 @@ sources:
 
 <!-- truth: start -->
 - `vertebra-http` executes health checks, CORS preflight/response headers, `zstd`/`brotli`/`gzip` compression, static mounts, OpenAPI caching, HMR WebSockets, and `.well-known` endpoints directly in Rust without waking Python workers.
+- `ResponseStreamRegistry` reports each worker-owned response stream whose client went away to a close sink; the SHM dispatcher writes the request id to that worker's closed-stream ring.
+- `SseHub` serves the public `/__vertebra/sse/{topic}` map and a scoped topic map for agent streams; workers drive the scoped map with `FLAG_SSE_PUBLISH` and `FLAG_SSE_ATTACH` stream frames that `ResponseStreamRegistry::route_hub` applies in both topologies.
 - Realtime, diagnostic, body-streaming, and framing modules (`body.rs`, `grpc.rs`, `sse.rs`, `ws_mount.rs`, `pubsub.rs`, `multipart.rs`, `mcp_bridge.rs`, `http3.rs`, `zpages.rs`) expose Rust protocol primitives wired into `ServerState`, `server::run_with_listener`, `response::handle`, and `response::handle_buffered` (alongside standalone library helpers).
 <!-- truth: end -->
 
@@ -146,6 +160,31 @@ sources:
 | [`mcp_bridge.rs`](../../../../../src/rs/vertebra-http/src/mcp_bridge.rs)[^src-vertebra-http-src-mcp-bridge-rs] | `extract_mcp_observability_headers`, `McpObservabilityHeaders` | Wired into `response.rs` to inspect JSON-RPC 2.0 `method` and `params.name` fields on MCP requests |
 | [`sse.rs`](../../../../../src/rs/vertebra-http/src/sse.rs)[^src-vertebra-http-src-sse-rs], [`pubsub.rs`](../../../../../src/rs/vertebra-http/src/pubsub.rs)[^src-vertebra-http-src-pubsub-rs], [`ws_mount.rs`](../../../../../src/rs/vertebra-http/src/ws_mount.rs)[^src-vertebra-http-src-ws-mount-rs] | `SseHub`, `PubSubBroker`, `WsConnectionRegistry`, `WsMount`, `is_websocket_upgrade_parts` | Wired on `ServerState` and `response.rs`: `/__vertebra/sse/{topic}` subscribes to `sse_hub`, `/__vertebra/ws/{topic}` and `ws_mounts` upgrade RFC 6455 connections via `ws_mount` (`handle_ws_upgrade`), `PubSubBroker::pubsub_publish` receives events from `BatchBridge` (`Embedded`) or `spawn_shm_channel_forwarder` (`Shm`), and `ws_registry.close_all(1001, "Server shutting down")` drains WebSockets on shutdown |
 | [`realtime.rs`](../../../../../src/rs/vertebra-http/src/realtime.rs)[^src-vertebra-http-src-realtime-rs] | `RealtimeIngress`, `RealtimeMount`, `GrantStore` (`Local`, `Shared`), `LocalGrantTable`, `RealtimeOp`, `ReplyRecord`, `handle_realtime_upgrade`, `parse_offer`, `ticket_digest`, `home_worker`; `config::RealtimeMountConfig`; `routing::REALTIME_HANDLER_ID` (`0xFFFE_0000_0000_0002`) | The `realtime_mounts` offload key builds `ServerState::realtime` (`None` without a mount). Inside the `Upgrade` branch `response.rs` matches `{path_prefix}/{topic}` before `match_ws_mount`, authorizes the ticket or socket credentials, sends `open`/`frame`/`recheck`/`close` to Python under `REALTIME_HANDLER_ID`, and fans room publications out with `WsOutgoing::BinaryShared`. `pubsub::PRIVATE_TOPIC_PREFIX` (`"\0rt:"`) topics skip pattern and SSE fan-out and are refused by `/__vertebra/ws/` and `/__vertebra/sse/`. SHM workers publish payloads above one channel slot as stream frames on `ipc::PUBSUB_STREAM_ID` (`u64::MAX - 1`)[^src-vertebra-core-src-ipc-rs], which `shm_reader` reassembles for `ShmDispatcher::set_pubsub_sink` |
+
+## Response stream close notice
+
+[`ResponseStreamRegistry::set_close_sink`](../../../../../src/rs/vertebra-http/src/dispatcher/streams.rs)[^src-vertebra-http-src-dispatcher-streams-rs] receives `(worker, request_id)` when the registry removes a stream with a known worker because its receiver dropped: on delivery to a closed sender, on a failed delivery, and in the periodic `sweep_closed`. It stays silent for `close_worker` and for a terminal frame.
+
+| Topology | Path to the producer |
+| --- | --- |
+| SHM | `ShmDispatcher` installs the sink at construction. It pushes the id onto the worker's [`ClosedStreamRing`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] (`RingPair::push_closed_stream`), a single-producer single-consumer ring of `1,024` ids placed after the request ring layout in the request region, so it needs no extra descriptor. A full ring keeps the id in a backlog of at most `CLOSED_STREAM_PENDING_LIMIT` (`4,096`, oldest dropped) that `sweep_expired` retries every second. `reclaim` resets the ring when a worker exits. |
+| Embedded | No sink. The worker submits a zero-body `STREAMING` frame, which `deliver_blocking` answers with `Closed` once the receiver is gone and otherwise ignores. |
+
+Workers read the notice through `vertebra-py/src/transport.rs::closed_streams`: SHM `stream_closed` drains the ring under one mutex into a set of ids that `GrpcResponseStream` registered and discards the rest; `submit_stream_frames_inner` refuses a reported id. A route that never creates a `GrpcResponseStream` touches no ring or lock, because a live-stream counter is checked first.
+
+## Ingress SSE hub for agent streams
+
+[`sse.rs`](../../../../../src/rs/vertebra-http/src/sse.rs)[^src-vertebra-http-src-sse-rs] keeps a second, scoped topic map beside the public one. A worker publishes with `_vertebra.sse_publish` and hands a connection over by returning a `TopicSubscription`; both cross the existing `VRSF` stream path, so one worker's frames stay ordered.
+
+| Piece | Contract |
+| --- | --- |
+| Wire ([`sse_control.rs`](../../../../../src/rs/vertebra-core/src/sse_control.rs)) | `FLAG_SSE_PUBLISH` (`1 << 6`): `headers_raw` holds a `TopicOp` (`Event`, `Terminal`, `End`, `Close`, `Configure`; `pause`, `assign_id`, caller `seq`), the body holds the event data. `FLAG_SSE_ATTACH` (`1 << 7`) on a first-and-final frame: the body holds an `AttachRequest` (replay `Live`/`Cursor`/`Retained`, `resume_seq`, owner and limit, rejection, exceeded frame, prelude, data envelope, detach channel, `evict_on_detach`, `end_on_pause`). Version byte `1`, little-endian lengths, topics up to 200 bytes. |
+| Routing | `ResponseStreamRegistry::route_hub` runs before the first-frame branch of `deliver` and `deliver_blocking`; `StreamPumpTable::dispatch` forwards publish frames before its first-frame check. `Dispatcher::bind_sse_hub` binds `ServerState::sse_hub`; without a hub, publishes drop and attaches answer 503. |
+| Hub | `encode_frame` matches the Python `SseFrame.encode()` bytes (LF line endings, `memchr` line split). Each entry is encoded once and shared by subscribers; a data envelope builds a per-subscriber frame. Lag re-reads the ring above the last sent sequence; a gap, missing cursor, or evicted start sends the exceeded frame (default `event: resync`) and ends. `Terminal` ends subscribers and keeps the ring; a `pause` entry ends only `end_on_pause` subscribers. |
+| Limits | Owner stream limit answers with the caller's status and body; a sweeper (30 s) drops scoped topics idle past their TTL and idle public topics; at `max_scoped_topics` (100,000) the longest-idle unsubscribed topic is evicted, else the op is dropped and counted. |
+| Detach notices | Embedded: `BatchBridge::push_sse_detached`, drained by `sse_drain_detached`. SHM: the lease-table channel `__vtb_sse_detach__<pid>`; a refused notice retries on the next sweep. |
+
+Measured with `cargo bench -p vertebra-http --bench sse_hub` (load average 8–9): a scoped publish costs 188 ns at 200 B and 1.03 µs at 20 KiB, flat from 1 to 100 subscribers on the publishing thread.
 
 ## Library only (no production caller in `response::handle`)
 
@@ -205,4 +244,6 @@ Additional domain-specific modules:
 [^src-vertebra-http-src-dispatcher-direct-rs]: `src/rs/vertebra-http/src/dispatcher/direct.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/direct.rs).
 [^src-vertebra-http-src-webtransport-rs]: `src/rs/vertebra-http/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-http/src/webtransport.rs).
 [^src-vertebra-core-src-logger-rs]: `src/rs/vertebra-core/src/logger.rs` — Rust implementation module (src/rs/vertebra-core/src/logger.rs).
+[^src-vertebra-http-src-dispatcher-streams-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry` — response stream registry and close sink.
+[^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs::ClosedStreamRing` — per-worker closed-stream ring.
 [^src-vertebra-http-src-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs` — Rust implementation module (src/rs/vertebra-http/src/zpages.rs).

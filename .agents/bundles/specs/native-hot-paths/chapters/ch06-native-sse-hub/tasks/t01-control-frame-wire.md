@@ -69,7 +69,7 @@ pub const SSE_DETACH_EMBEDDED: &str = "__vtb_sse_detach__embedded";
 
 Layouts, all integers little-endian:
 
-- `TopicOp`: `version u8, kind u8, flags u8, topic_len u16, id_len u16, event_len u16, owner_len u16, seq u64, replay_capacity u32, idle_ttl_ms u32`, then `topic, id, event, owner`. Flag bit 0 is `pause`.
+- `TopicOp`: `version u8, kind u8, flags u8, topic_len u16, id_len u16, event_len u16, owner_len u16, seq u64, replay_capacity u32, idle_ttl_ms u32`, then `topic, id, event, owner`. Flag bit 0 is `pause` and bit 1 is `assign_id`.
 - `AttachRequest`: `version u8, replay u8, flags u8, detach_len u8, topic_len u16, cursor_len u16, owner_len u16, max_owner_streams u16, reject_status u16, resume_seq u64, reject_len u32, exceeded_len u32, prefix_len u32, suffix_len u32, prelude_len u32`, then the fields in that order with `prelude` last. Flag bit 0 is `evict_on_detach` and bit 1 is `end_on_pause`.
 
 `bridge.rs`:
@@ -136,6 +136,10 @@ cd src/rs && cargo clippy -p vertebra-core --all-targets -- -D warnings
 
 ## Notes & Discoveries
 
-The lease-table channel behind `pubsub_publish` caps payloads at 256 bytes, so frames cannot use it. `VRSF` frames carry up to the xlarge slot size and keep per-worker order.
+Done. `sse_control.rs` holds the codec with the layouts above; `TopicOp` flag bit 1 is `assign_id` (added for ch04: with an empty `id` the hub uses the entry's decimal sequence as its id). `BatchBridge` holds the detach queue as a `Mutex<VecDeque<String>>` capped at `SSE_DETACH_QUEUE_CAP` (65,536); `crossbeam_queue` is not a workspace dependency. Flags reach `ResponseData.parse_frame` unchanged: `write_stream_frame` copies the `u16` verbatim, and the SHM reader test in t04 exercises it end to end.
+
+The bridge struct and helper changes were committed inside the ch08 commit `4341f381` because that commit staged `bridge.rs` while this task's edits were on disk; `ipc.rs` and `sse_control.rs` stay uncommitted, so that commit alone does not compile until this chapter's files are committed.
+
+Verification: `cargo test -p vertebra-core --lib sse` 16 passed; `cargo clippy -p vertebra-core -p vertebra-http -p vertebra-py --all-targets -- -D warnings` clean.
 
 [^chapter]: [Chapter spec](../spec.md), sections 2.2 and 2.3.

@@ -16,8 +16,9 @@ import inspect
 import logging
 import mimetypes
 import secrets
+import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import Any, NoReturn, cast
 
 import anyio
@@ -55,6 +56,7 @@ from vertebra.agent.core.sse import (
     SseStreamBroker,
     StreamLimitExceededError,
 )
+from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_transport_ready
 from vertebra.agent.mcp._catalog_pages import CatalogPage, CatalogPageCache, page_etag
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (
@@ -181,27 +183,20 @@ class MCPCore:
         self._owns_task_store = False
         self._owns_session_store = False
 
-        resolved_broker = stream_broker if stream_broker is not None else self.config.stream_broker
-        if resolved_broker is None:
-            if self.config.cache_url is not None:
-                sync_cache = self._ensure_owned_sync_cache()
-                resolved_broker = CacheSseStreamBroker(store=sync_cache, key_prefix="vtb:mcp:sse:")
-                self._owns_stream_broker = True
-            else:
-                resolved_broker = SseStreamBroker()
-        self.stream_broker: SseStreamBroker = resolved_broker
+        self._configured_broker = stream_broker if stream_broker is not None else self.config.stream_broker
+        self._resolved_broker: SseStreamBroker | None = None
+        self._broker_lock = threading.Lock()
+        self._native_mount = False
+        self._python_streams = False
 
         resolved_task_store = task_store if task_store is not None else self.config.task_store
         if resolved_task_store is None:
             if self.config.cache_url is not None:
-                resolved_task_store = CacheMCPTaskStore(
-                    cache_url=self.config.cache_url,
-                    key_prefix="vtb:mcp:task:",
-                    stream_broker=self.stream_broker,
-                )
+                resolved_task_store = CacheMCPTaskStore(cache_url=self.config.cache_url, key_prefix="vtb:mcp:task:")
                 self._owns_task_store = True
             else:
-                resolved_task_store = MCPTaskStore(stream_broker=self.stream_broker)
+                resolved_task_store = MCPTaskStore()
+            resolved_task_store.bind_stream_broker(lambda: self.stream_broker)
         self.task_store: MCPTaskStore = resolved_task_store
 
         self.skill_catalog: SkillCatalog | None = SkillCatalog.coerce(skill_catalog, telemetry=self.telemetry)
@@ -244,6 +239,7 @@ class MCPCore:
         self._event_ids = SseEventIdSequence("mcp-evt")
         self._session_streams: set[str] = set()
         self._task_runs: dict[str, tuple[asyncio.Task[None], AgentContext]] = {}
+        self._dispatch_runs: dict[str, asyncio.Task[None]] = {}
         self._task_contexts: dict[str, AgentContext] = {}
         self._pages = CatalogPageCache()
         self._binding_generation = 0
@@ -261,6 +257,71 @@ class MCPCore:
         self.registry.add_listener(self._on_registry_changed)
         if self.skill_catalog is not None:
             self.skill_catalog.add_listener(self._on_skills_changed)
+
+    @property
+    def stream_broker(self) -> SseStreamBroker:
+        """Broker for every MCP stream, resolved on first use inside a worker.
+
+        A configured broker wins. A core served only through ``MCPHttpHandler.mount``
+        on a native route uses the ingress hub when its transport is ready; any
+        other core uses ``CacheSseStreamBroker`` when ``cache_url`` is set and
+        ``SseStreamBroker`` otherwise.
+        """
+        broker = self._resolved_broker
+        if broker is not None:
+            return broker
+        with self._broker_lock:
+            broker = self._resolved_broker
+            if broker is None:
+                broker = self._resolve_broker()
+                self._resolved_broker = broker
+        return broker
+
+    @stream_broker.setter
+    def stream_broker(self, broker: SseStreamBroker) -> None:
+        with self._broker_lock:
+            self._resolved_broker = broker
+            self._owns_stream_broker = False
+
+    def _resolve_broker(self) -> SseStreamBroker:
+        if self._configured_broker is not None:
+            return self._configured_broker
+        if self._native_mount and not self._python_streams and hub_transport_ready():
+            return HubStreamBroker(namespace="mcp")
+        if self.config.cache_url is not None:
+            self._owns_stream_broker = True
+            return CacheSseStreamBroker(store=self._ensure_owned_sync_cache(), key_prefix="vtb:mcp:sse:")
+        return SseStreamBroker()
+
+    def mark_native_mount(self) -> None:
+        """Record that a native Vertebra route serves this core, so its streams may use the ingress hub.
+
+        Raises:
+            RuntimeError: If the broker already resolved to a Python transport for another mount.
+        """
+        with self._broker_lock:
+            self._native_mount = True
+            broker = self._resolved_broker
+        if (
+            broker is not None
+            and self._configured_broker is None
+            and not self._python_streams
+            and not isinstance(broker, HubStreamBroker)
+            and hub_transport_ready()
+        ):
+            raise RuntimeError("MCPCore streams already resolved to a Python broker; mount natively before serving")
+
+    def require_python_streams(self) -> None:
+        """Record that an ASGI, WSGI, framework, or stdio host serves this core; its streams stay in Python.
+
+        Raises:
+            RuntimeError: If the broker already resolved to the ingress hub.
+        """
+        with self._broker_lock:
+            self._python_streams = True
+            broker = self._resolved_broker
+        if isinstance(broker, HubStreamBroker) and self._configured_broker is None:
+            raise RuntimeError("MCPCore streams already resolved to the ingress hub; a Python host cannot serve them")
 
     def _ensure_owned_sync_cache(self) -> SyncCacheStore:
         if self._owned_sync_cache is None:
@@ -300,8 +361,8 @@ class MCPCore:
                     await res
         if self._owns_task_store and isinstance(self.task_store, CacheMCPTaskStore):
             await self.task_store.aclose()
-        if self._owns_stream_broker:
-            close_fn = getattr(self.stream_broker, "close", None)
+        if self._owns_stream_broker and self._resolved_broker is not None:
+            close_fn = getattr(self._resolved_broker, "close", None)
             if callable(close_fn):
                 close_fn()
         if self._owned_async_cache is not None:
@@ -382,7 +443,13 @@ class MCPCore:
         return await self._handle_tools_call(params, context=context, exposure=exposure)
 
     async def log(self, level: MCPLogLevel, data: Any, *, logger: str | None = None) -> int:
-        """Broadcast a level-gated notifications/message SSE frame to active session streams."""
+        """Broadcast a level-gated notifications/message SSE frame to session streams.
+
+        On the ingress hub transport every live session in the session store is a
+        target, so a stream held through another worker receives the message; the
+        count is the number of sessions published to. On a Python broker the
+        targets are the session streams open on this worker.
+        """
         if level not in MCP_LOG_LEVEL_INDEX:
             raise ValueError(f"Invalid MCP log level {level!r}; expected one of {', '.join(MCP_LOG_LEVELS)}")
         if not self.config.logging:
@@ -392,6 +459,8 @@ class MCPCore:
         if logger is not None:
             log_params["logger"] = logger
         open_ids = self._open_session_stream_ids()
+        if isinstance(self.stream_broker, HubStreamBroker):
+            open_ids |= set(await self.session_store.active_session_ids())
         if not open_ids:
             return 0
         levels = await self.session_store.log_levels(tuple(open_ids))
@@ -411,7 +480,11 @@ class MCPCore:
         return sum(1 for sid in targets if self.stream_broker.publish(sid, frame))
 
     async def notify_resource_updated(self, uri: str) -> int:
-        """Push notifications/resources/updated to subscribed sessions and listen streams."""
+        """Push notifications/resources/updated to subscribed sessions and listen streams.
+
+        On the ingress hub transport the count is the number of streams published to,
+        not the number of clients that received the frame.
+        """
         delivered = 0
         session_ids: Sequence[str] = await self.session_store.subscribed_session_ids(uri)
         binding = self._skills_binding
@@ -488,24 +561,43 @@ class MCPCore:
 
     def open_session_stream(
         self, stream_id: str, *, owner_id: str | None, last_event_id: str | None = None
-    ) -> AsyncIterator[bytes]:
-        """Open a session-mode notification stream and record it as an MCP session stream.
+    ) -> StreamBody:
+        """Attach a session-mode notification stream and record it as an MCP session stream.
 
         Session-wide notifications (list changes and log messages) go only to streams opened
-        here, so other streams on a shared broker never receive them.
+        here, so other streams on a shared broker never receive them. A ``last_event_id``
+        outside the replay window yields the resync frame and ends the stream.
 
         Raises:
-            StreamLimitExceededError: When the owner already holds the configured stream limit.
+            StreamLimitExceededError: When the owner already holds the configured stream limit
+                on a Python broker. The ingress hub answers the same case with a 503.
         """
-        stream = self.stream_broker.open_stream(
+        stream = self.stream_broker.attach(
             stream_id,
             owner_id=owner_id,
-            last_event_id=last_event_id,
+            replay="cursor" if last_event_id else "live",
+            cursor=last_event_id or "",
             heartbeat_seconds=self.config.sse_heartbeat_seconds,
             max_streams_per_owner=self.config.max_streams_per_owner,
+            rejection=self._stream_capacity_rejection(None),
+            evict_on_detach=stream_id.startswith("anon-"),
         )
         self._session_streams.add(stream_id)
         return stream
+
+    def _stream_capacity_rejection(self, req_id: Any) -> tuple[int, bytes]:
+        """Return the response the ingress sends when an owner is at its stream limit."""
+        body = encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": SESSION_CAPACITY_EXHAUSTED,
+                    "message": f"Maximum concurrent SSE streams ({self.config.max_streams_per_owner}) exceeded for owner",
+                },
+            }
+        )
+        return 503, body
 
     def close_session_stream(self, stream_id: str) -> None:
         """Close a session's notification streams and stop targeting it."""
@@ -1463,7 +1555,10 @@ class MCPCore:
         frame_method: str | None,
         current_etag: str | None,
     ) -> MCPHttpResponse:
-        send_chan, recv_chan = anyio.create_memory_object_stream[bytes](128)
+        broker = self.stream_broker
+        owner_id = self._caller_owner(context)
+        stream_id = f"req-{secrets.token_hex(12)}"
+        broker.open_topic(stream_id, owner_id=owner_id)
 
         async def _emit_post_progress(progress_payload: dict[str, Any]) -> None:
             frame = self._make_sse_frame(
@@ -1474,44 +1569,43 @@ class MCPCore:
                 },
                 stateless=negotiated.stateless,
             )
-            with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
-                await send_chan.send(frame.encode())
+            broker.publish(stream_id, frame)
 
         context.progress_reporter = ProgressReporter(
             callback=_emit_post_progress,
             progress_token=progress_token,
         )
 
-        async def _post_sse_stream() -> AsyncIterator[bytes]:
-            async def _run_dispatch() -> None:
-                try:
-                    token = bind_agent_context(context)
-                    try:
-                        resp_bytes = await self._dispatch_decoded(decoded_body, context, stateless=negotiated.stateless)
-                    finally:
-                        reset_agent_context(token)
-                    if resp_bytes is not None:
-                        final_frame = SseFrame(
-                            id="" if negotiated.stateless else self._next_event_id(),
-                            event="message",
-                            data=resp_bytes,
-                        )
-                        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
-                            await send_chan.send(final_frame.encode())
-                finally:
-                    with contextlib.suppress(Exception):
-                        await send_chan.aclose()
-
+        async def _run_dispatch() -> None:
+            token = bind_agent_context(context)
             try:
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(_run_dispatch)
-                    async for chunk in recv_chan:
-                        yield chunk
+                resp_bytes = await self._dispatch_decoded(decoded_body, context, stateless=negotiated.stateless)
+            except Exception as exc:
+                logger.exception("MCP POST stream dispatch failed")
+                req_id = decoded_body.get("id") if isinstance(decoded_body, Mapping) else None
+                resp_bytes = encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": INTERNAL_ERROR, "message": str(exc)}}
+                )
             finally:
-                with contextlib.suppress(Exception):
-                    await send_chan.aclose()
-                with contextlib.suppress(Exception):
-                    await recv_chan.aclose()
+                reset_agent_context(token)
+            final_frame = SseFrame(
+                id="" if negotiated.stateless else self._next_event_id(),
+                event="message",
+                data=resp_bytes if resp_bytes is not None else b"",
+            )
+            broker.publish(stream_id, final_frame, terminal=True)
+
+        stream = broker.attach(
+            stream_id,
+            owner_id=owner_id,
+            replay="retained",
+            heartbeat_seconds=self.config.sse_heartbeat_seconds,
+            evict_on_detach=True,
+            on_detach=self._cancel_dispatch,
+        )
+        run = asyncio.get_running_loop().create_task(_run_dispatch())
+        self._dispatch_runs[stream_id] = run
+        run.add_done_callback(lambda _: self._dispatch_runs.pop(stream_id, None))
 
         sse_headers: dict[str, str] = {
             "Content-Type": "text/event-stream",
@@ -1523,7 +1617,13 @@ class MCPCore:
             sse_headers["ETag"] = current_etag
         if not negotiated.stateless and session is not None:
             sse_headers["Mcp-Session-Id"] = session.session_id
-        return MCPHttpResponse(status=200, headers=sse_headers, body=b"", stream=_post_sse_stream())
+        return MCPHttpResponse(status=200, headers=sse_headers, body=b"", stream=stream)
+
+    def _cancel_dispatch(self, stream_id: str) -> None:
+        """Cancel a POST stream's dispatch task once its client is gone."""
+        run = self._dispatch_runs.pop(stream_id, None)
+        if run is not None and not run.done():
+            run.cancel()
 
     def _is_resolvable_resource_uri(self, uri: str) -> bool:
         if self.registry.get_resource(uri) is not None:
@@ -1675,18 +1775,6 @@ class MCPCore:
 
         stream_id = f"listen-{secrets.token_hex(12)}"
         owner_id = self._caller_owner(context)
-        try:
-            stream = self.stream_broker.open_stream(
-                stream_id,
-                owner_id=owner_id,
-                heartbeat_seconds=self.config.sse_heartbeat_seconds,
-                max_streams_per_owner=self.config.max_streams_per_owner,
-            )
-        except StreamLimitExceededError as exc:
-            return self._jsonrpc_http_error(
-                status=503, code=SESSION_CAPACITY_EXHAUSTED, message=str(exc), req_id=frame_id
-            )
-
         first = self._make_sse_frame(
             {
                 "jsonrpc": "2.0",
@@ -1695,7 +1783,21 @@ class MCPCore:
             },
             stateless=True,
         )
-        self.stream_broker.publish(stream_id, first)
+        try:
+            stream = self.stream_broker.attach(
+                stream_id,
+                owner_id=owner_id,
+                prelude=(first,),
+                heartbeat_seconds=self.config.sse_heartbeat_seconds,
+                max_streams_per_owner=self.config.max_streams_per_owner,
+                rejection=self._stream_capacity_rejection(frame_id),
+                on_detach=self._end_listen,
+                evict_on_detach=True,
+            )
+        except StreamLimitExceededError as exc:
+            return self._jsonrpc_http_error(
+                status=503, code=SESSION_CAPACITY_EXHAUSTED, message=str(exc), req_id=frame_id
+            )
         self._listen_registrations[stream_id] = _ListenRegistration(
             subscription_id=frame_id,
             stream_id=stream_id,
@@ -1711,8 +1813,13 @@ class MCPCore:
                 "Cache-Control": "no-cache",
                 "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
             },
-            stream=_ListenStreamWrapper(self, stream_id, stream_id, stream),
+            stream=stream,
         )
+
+    def _end_listen(self, stream_id: str) -> None:
+        """Drop a subscriptions/listen registration once its stream ends."""
+        if self._listen_registrations.pop(stream_id, None) is not None:
+            self.stream_broker.close_session(stream_id)
 
     def _validate_mcp_param_headers(
         self,
@@ -1963,6 +2070,7 @@ class MCPCore:
                 context.metadata["mcp_http_status"] = 503
             raise JSONRPCException(JSONRPCError(code=SESSION_CAPACITY_EXHAUSTED, message=str(exc))) from exc
 
+        self.stream_broker.open_topic(session.session_id, owner_id=session.owner_id)
         if isinstance(context, AgentContext):
             context.session_id = session.session_id
             context.metadata["mcp_created_session_id"] = session.session_id
@@ -3181,53 +3289,3 @@ class _ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     list_changed_kinds: frozenset[RegistryChangeKind]
     context: AgentContext
     owner_id: str | None = None
-
-
-class _ListenStreamWrapper(AsyncIterator[bytes]):
-    """Wrap an SSE stream to unregister subscriptions/listen state on close."""
-
-    def __init__(
-        self,
-        core: MCPCore,
-        subscription_id: str,
-        stream_id: str,
-        inner: AsyncIterator[bytes],
-    ) -> None:
-        self._core = core
-        self._subscription_id = subscription_id
-        self._stream_id = stream_id
-        self._inner = inner
-        self._closed = False
-
-    def __aiter__(self) -> _ListenStreamWrapper:
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self._closed:
-            self._cleanup()
-            raise StopAsyncIteration
-        try:
-            return await self._inner.__anext__()
-        except StopAsyncIteration:
-            await self.aclose()
-            raise
-        except BaseException:
-            await self.aclose()
-            raise
-
-    async def aclose(self) -> None:
-        """Close the underlying stream and remove the listen registration."""
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            aclose = getattr(self._inner, "aclose", None)
-            if callable(aclose):
-                with contextlib.suppress(BaseException):
-                    await cast("Awaitable[Any]", aclose())
-        finally:
-            self._cleanup()
-
-    def _cleanup(self) -> None:
-        self._core._listen_registrations.pop(self._subscription_id, None)
-        self._core.stream_broker.close_session(self._stream_id)

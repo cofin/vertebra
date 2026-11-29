@@ -168,7 +168,15 @@ uv run --no-sync mypy src/py/vertebra/server/_dispatch.py
 
 ## Notes & Discoveries
 
-The 20 KiB final-frame case from the research brief is the second measurement to record; add it as a payload size parameter on the benchmark.
+Done. `vertebra-py/src/sse.rs` registers `sse_publish` (extra keyword `assign_id`), `sse_open_topic`, `sse_end_topic`, `sse_close_topic`, `sse_hub_ready`, `sse_drain_detached`, `submit_topic_subscription`, and `TopicSubscription` (also exposing `prelude` and `resume_seq`). Buffer options accept `None`. Control blocks are built in a thread-local buffer. `resolve_env_lease_table` was already `pub(crate)`; `broker.rs` and `transport.rs` needed no change. Three private test helpers mirror `_set_stream_sink`: `_sse_capture` installs a Rust sink that records frames, `_sse_captured` returns them with control blocks decoded, and `_sse_push_detached` queues an embedded detach notice; Python tests across the chapter use them.
+
+`_dispatch.py` checks `type(raw) is TopicSubscription` and the `(status, headers, marker)` tuple right after the gRPC stream check at the top of `_dispatch_special_return`; unary fast paths do not reach it. The App has no ASGI or WSGI adapter, so the `TypeError` for a marker under a Python host lives in the MCP adapters (`_python_stream` in `agent/mcp/routes.py`). The Rust unit tests in `vertebra-py` were replaced by the Python FFI tests, which drive the same code through the real bridge. `tools/benchmarks/micro.py` was not changed; the measurements below come from a scratch script.
+
+Rebuilt with `make dev-ext EXT=core`.
+
+Measurements (embedded bridge, recording sink, load average 5–17 (shared machine)): `sse_publish` 1.85–1.90 µs at 200 B and 3.9–4.4 µs at 20 KiB, against the Python broker's 1.87 µs and 3.21 µs at one subscriber. The native call is level with the Python path at one subscriber, not below it; the remaining cost is the GIL detach and the body copy in `submit_stream_frame_inner`. The win is at fan-out (t02).
+
+Verification: `mypy.stubtest vertebra._vertebra` passes; `pytest tests/unit/ffi/test_ffi.py tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` 101 passed (run from a scratch overlay because ch07's in-progress `providers/_http.py` broke collection in the shared tree); ruff and mypy clean on `_dispatch.py`.
 
 [^chapter]: [Chapter spec](../spec.md), sections 2.5 and 2.6.
 [^ffi]: [FFI and GIL discipline](../../../../../knowledge/patterns/rust/ffi-and-gil-discipline.md).

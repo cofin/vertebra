@@ -84,6 +84,17 @@ shows how to deliver decoded frames to the UI.
 Inertia supplies page props on navigation. Live updates arrive through the
 application's event stream or another transport.
 
+### Public and scoped SSE topics
+
+`/__vertebra/sse/{topic}` serves public topics that `pubsub_publish` and the
+pub/sub broker feed. Agent streams use a second, scoped topic map in the same
+ingress hub that the public route cannot read: a handler opens a scoped topic
+with `sse_open_topic`, publishes with `sse_publish`, and hands the connection
+to the ingress by returning a `TopicSubscription`. A scoped topic records its
+owner at creation and refuses attaches from another owner. The hub drops a
+topic with no subscribers after its idle TTL (one hour by default) and also
+drops idle public topics.
+
 ### Authenticated LiveState for a native webview
 
 Mount `LiveStateTicketMount` on a Vertebra `App` and serve it with

@@ -134,5 +134,24 @@ The integration tests need the `vertebra-server` binary and debug extensions fro
 - The five documents are updated and `make docs` passes.
 - Chapter spec section 3 shows `[5/5 files documented]`.
 
+## Notes & Discoveries
+
+Partly done. `test_vertebra_server.py` runs its own hub fixture app through `launch_vertebra_server` (the shared `conftest.py` was being edited by ch08) and passes in embedded and SHM: prelude then published events with SSE headers and no `content-length`; cursor replay and terminal close; replay-window signal; owner limit 503 body and other-owner 404; detach notice reaching the worker; public route isolation and U+2028 on one data line. `pytest ... -k hub`: 10 passed. The SHM fixture runs one worker, so cross-worker publish is covered by the `MCPCore.log` unit test, not here.
+
+Not done: the MCP listen and controller real-server tests, the 2,000-event slow-reader burst, and the end-to-end events-per-second comparison. `rs-bench` now includes `cargo bench -p vertebra-http --bench sse_hub`. `make docs` fails on five docstring-hygiene violations in files outside this chapter (`a2a/grpc_routes.py`, `a2a/sdk.py`, `core/jsonrpc.py`, `server/_discovery.py`, `server/_realtime.py`).
+
+Docs: `docs/usage/agent-protocols.md`, `queues-and-realtime.md`, `server-and-workers.md`, the `protocol-and-offload-modules.md` architecture chapter, and the `mcp-and-a2a-protocol-harness.md` domain chapter describe the hub, scoped topics, per-topology behavior, and broker selection.
+
+| Measurement | Value | Command |
+| --- | --- | --- |
+| Python broker publish + encode, 200 B / 20 KiB, 1 subscriber | 1.87 / 3.21 µs | scratch `bench_publish.py` |
+| Same, 100 subscribers | 117.7 / 244.2 µs | same |
+| `sse_publish`, 200 B / 20 KiB | 1.90 / 3.9 µs | same |
+| `HubStreamBroker.publish` / `publish_event`, 200 B | 2.42 / 2.50 µs | same |
+| Hub scoped publish, 1 and 100 subscribers, 200 B / 20 KiB | 188 ns / 1.03 µs | `cargo bench -p vertebra-http --bench sse_hub` |
+| `append_capped`, maxlen 10 / 1024 | 0.46 / 0.47 µs | scratch `bench_publish.py` |
+
+Load average 5–17 during the runs.
+
 [^chapter]: [Chapter spec](../spec.md), sections 2.3, 2.11, and 3.
 [^root]: [Root spec](../../../spec.md), requirement R13.

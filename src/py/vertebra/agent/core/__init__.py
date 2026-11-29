@@ -79,6 +79,7 @@ from vertebra.agent.core.sse import (
     SseSubscription,
     StreamLimitExceededError,
 )
+from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker, scoped_topic
 
 __all__ = [
     "FRAME_KIND_BATCH_REQUEST",
@@ -109,6 +110,7 @@ __all__ = [
     "PermissionDeniedError",
     "ProgressCallback",
     "ProgressReporter",
+    "HubStreamBroker",
     "RateLimitExceededError",
     "RequireAuthenticated",
     "RequireRoles",
@@ -123,6 +125,7 @@ __all__ = [
     "SseReplayGapError",
     "SseStreamBroker",
     "SseSubscription",
+    "StreamBody",
     "StreamLimitExceededError",
     "TenantIsolationGuard",
     "TokenBucketGuard",
@@ -143,4 +146,6 @@ __all__ = [
     "execute_tool_calls",
     "paginate_sequence",
     "tool",
+    "resolve_stream_broker",
+    "scoped_topic",
 ]

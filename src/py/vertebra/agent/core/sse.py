@@ -18,13 +18,16 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from functools import partial
 from itertools import islice
-from typing import Final, Self
+from typing import TYPE_CHECKING, Final, Literal, Self
 
 import anyio
 import msgspec
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from vertebra.cache import SyncCacheStore
+
+if TYPE_CHECKING:
+    from vertebra._vertebra import TopicSubscription
 from vertebra.typing import VertebraError
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
@@ -41,6 +44,8 @@ _MAX_HINTS: Final = 4096
 _INLINE_SCHEMES: Final = frozenset({"memory", "shm"})
 _WRITER_THREAD_NAME: Final = "vtb-sse-replay-writer"
 _EVENT_ID_FORBIDDEN: Final = frozenset("\r\n\x00")
+_FLAG_TERMINAL: Final = 1
+_FLAG_PAUSE: Final = 2
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +107,28 @@ class SseFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=T
         return b"".join((head, payload, b"\n\n"))
 
 
+class _MarkedFrame(SseFrame, frozen=True, gc=False, kw_only=True, cache_hash=True):
+    """Frame published with ``terminal`` or ``pause``; ``flags`` holds the marks."""
+
+    flags: int = 0
+
+
+def _mark(frame: SseFrame, terminal: bool, pause: bool) -> SseFrame:
+    """Return ``frame`` carrying the terminal and pause marks, or unchanged when neither is set."""
+    flags = (_FLAG_TERMINAL if terminal else 0) | (_FLAG_PAUSE if pause else 0)
+    if not flags:
+        return frame
+    return _MarkedFrame(id=frame.id, event=frame.event, data=frame.data, retry_ms=frame.retry_ms, flags=flags)
+
+
+def _frame_flags(frame: SseFrame) -> int:
+    return frame.flags if type(frame) is _MarkedFrame else 0
+
+
+type ReplayMode = Literal["live", "cursor", "retained"]
+"""Retained frames a new subscriber receives: none, after a cursor, or all."""
+
+
 class SseEventIdSequence:
     """Allocate event ids that stay unique across workers and restarts.
 
@@ -143,9 +170,12 @@ class _StoredFrame(msgspec.Struct, frozen=True, gc=False, array_like=True):
     retry_ms: int | None
     origin: str
     origin_seq: int
+    flags: int = 0
 
     def to_frame(self) -> SseFrame:
-        """Return the wire frame this record stores."""
+        """Return the wire frame this record stores, with its terminal and pause marks."""
+        if self.flags:
+            return _MarkedFrame(id=self.id, event=self.event, data=self.data, retry_ms=self.retry_ms, flags=self.flags)
         return SseFrame(id=self.id, event=self.event, data=self.data, retry_ms=self.retry_ms)
 
 
@@ -329,6 +359,7 @@ class SseStreamBroker:
         self._subscribers: dict[str, list[_QueueSubscriber]] = {}
         self._followers: dict[str, list[_Follower]] = {}
         self._owner_stream_counts: dict[str | None, int] = {}
+        self._ended: set[str] = set()
 
     def subscribe(
         self,
@@ -456,22 +487,135 @@ class SseStreamBroker:
             heartbeat_seconds=heartbeat_seconds,
         )
 
-    def publish(self, session_id: str, frame: SseFrame) -> bool:
+    def publish(self, session_id: str, frame: SseFrame, *, terminal: bool = False, pause: bool = False) -> bool:
         """Publish a frame to a specific session's replay buffer and active streams.
+
+        Args:
+            session_id: Stream to publish to.
+            frame: Frame to append and deliver.
+            terminal: End the stream's subscribers after this frame. The buffer is kept,
+                so a later attach replays and then ends.
+            pause: End only subscribers attached with ``end_on_pause``.
 
         Returns:
             True when the session has a follower or a live queue subscriber.
         """
+        frame = _mark(frame, terminal, pause)
         with self._lock:
-            buffer = self._buffers.get(session_id)
-            if buffer is None:
-                buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
-            buffer.append(frame)
-            followers = self._followers.get(session_id)
-            subscribers = self._subscribers.get(session_id)
+            followers, subscribers = self._append_locked(session_id, frame)
         if not followers and not subscribers:
             return False
         return self._fan_out(session_id, frame, followers, subscribers)
+
+    def open_topic(self, stream_id: str, *, owner_id: str | None = None) -> str:
+        """Create the stream's replay buffer so frames published before the first attach are retained.
+
+        Returns:
+            ``stream_id``, the name the stream is published under.
+        """
+        del owner_id
+        with self._lock:
+            if stream_id not in self._buffers:
+                self._buffers[stream_id] = SseReplayBuffer(capacity=self.replay_capacity)
+        return stream_id
+
+    def attach(
+        self,
+        stream_id: str,
+        *,
+        owner_id: str | None = None,
+        replay: ReplayMode = "live",
+        cursor: str = "",
+        prelude: Sequence[SseFrame] = (),
+        max_streams_per_owner: int = 0,
+        rejection: tuple[int, bytes] | None = None,
+        exceeded_frame: SseFrame | None = None,
+        envelope: tuple[bytes, bytes] | None = None,
+        heartbeat_seconds: float = 15.0,
+        on_detach: Callable[[str], None] | None = None,
+        evict_on_detach: bool = False,
+        end_on_pause: bool = False,
+    ) -> "SseAttachStream":
+        """Hand a stream to its HTTP response as an encoded SSE byte iterator.
+
+        The iterator yields each ``prelude`` frame, then the replay for ``replay``,
+        then live frames with keepalives every ``heartbeat_seconds``. A cursor
+        outside the retained window yields ``exceeded_frame`` (default
+        ``event: resync``) and stops. It stops after a terminal frame, after a
+        pause frame when ``end_on_pause`` is set, and after ``disconnect`` or
+        ``close_session``. ``envelope`` wraps each replayed and live frame's data
+        as ``prefix + data + suffix``.
+
+        ``rejection`` is the response the ingress sends on the hub transport for a
+        full owner; this transport raises ``StreamLimitExceededError`` instead.
+
+        Raises:
+            ValueError: If ``heartbeat_seconds`` is not positive or ``max_streams_per_owner`` is negative.
+            StreamLimitExceededError: If the owner already holds ``max_streams_per_owner`` streams.
+        """
+        del rejection
+        if heartbeat_seconds <= 0:
+            raise ValueError("heartbeat_seconds must be positive")
+        if max_streams_per_owner < 0:
+            raise ValueError("max_streams_per_owner must be non-negative")
+        last_event_id = None if replay == "live" else (cursor if replay == "cursor" else "")
+        follower = self._attach_follower(
+            stream_id,
+            last_event_id,
+            owner_id=owner_id,
+            max_streams_per_owner=max_streams_per_owner or None,
+        )
+        return SseAttachStream(
+            self,
+            stream_id,
+            follower,
+            prelude=[frame.encode() for frame in prelude],
+            heartbeat_seconds=heartbeat_seconds,
+            envelope=envelope,
+            exceeded=(exceeded_frame or _RESYNC_FRAME).encode(),
+            end_on_pause=end_on_pause,
+            on_detach=on_detach,
+            evict_on_detach=evict_on_detach,
+        )
+
+    async def attach_async(
+        self,
+        stream_id: str,
+        *,
+        owner_id: str | None = None,
+        replay: ReplayMode = "live",
+        cursor: str = "",
+        prelude: Sequence[SseFrame] = (),
+        max_streams_per_owner: int = 0,
+        rejection: tuple[int, bytes] | None = None,
+        exceeded_frame: SseFrame | None = None,
+        envelope: tuple[bytes, bytes] | None = None,
+        heartbeat_seconds: float = 15.0,
+        on_detach: Callable[[str], None] | None = None,
+        evict_on_detach: bool = False,
+        end_on_pause: bool = False,
+    ) -> "AsyncIterator[bytes] | TopicSubscription":
+        """Return ``attach`` for a caller on an event loop; a broker may read shared state here first."""
+        return self.attach(
+            stream_id,
+            owner_id=owner_id,
+            replay=replay,
+            cursor=cursor,
+            prelude=prelude,
+            max_streams_per_owner=max_streams_per_owner,
+            rejection=rejection,
+            exceeded_frame=exceeded_frame,
+            envelope=envelope,
+            heartbeat_seconds=heartbeat_seconds,
+            on_detach=on_detach,
+            evict_on_detach=evict_on_detach,
+            end_on_pause=end_on_pause,
+        )
+
+    def has_subscribers(self, stream_id: str) -> bool:
+        """Return whether a follower or queue subscriber reads ``stream_id``."""
+        with self._lock:
+            return bool(self._followers.get(stream_id) or self._subscribers.get(stream_id))
 
     def broadcast(self, frame: SseFrame, session_ids: Sequence[str] | None = None) -> int:
         """Broadcast a frame to all sessions known to this broker or a filtered subset."""
@@ -510,6 +654,7 @@ class SseStreamBroker:
                 follower.closed = True
             subscribers = self._subscribers.pop(session_id, ())
             self._buffers.pop(session_id, None)
+            self._ended.discard(session_id)
         self._end_subscribers(followers, subscribers)
 
     def active_stream_ids(self) -> tuple[str, ...]:
@@ -525,12 +670,23 @@ class SseStreamBroker:
     def _append_locked(
         self, session_id: str, frame: SseFrame
     ) -> tuple[list[_Follower] | None, list[_QueueSubscriber] | None]:
-        """Append a frame to the session log and snapshot its subscribers. The caller holds the lock."""
+        """Append a frame to the session log and snapshot its subscribers. The caller holds the lock.
+
+        A terminal frame marks the session ended, so its followers stop once they read it
+        and later followers stop after replay. Any other frame reopens an ended session.
+        """
         buffer = self._buffers.get(session_id)
         if buffer is None:
             buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
         buffer.append(frame)
-        return self._followers.get(session_id), self._subscribers.get(session_id)
+        followers = self._followers.get(session_id)
+        if _frame_flags(frame) & _FLAG_TERMINAL:
+            self._ended.add(session_id)
+            for follower in followers or ():
+                follower.ended = True
+        elif self._ended:
+            self._ended.discard(session_id)
+        return followers, self._subscribers.get(session_id)
 
     def _fan_out(
         self,
@@ -683,6 +839,7 @@ class SseStreamBroker:
             if buffer is None:
                 buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
             follower = self._position_follower(session_id, buffer, last_event_id, resync=resync)
+            follower.ended = session_id in self._ended
             follower.owner_id = owner_id
             follower.counted = max_streams_per_owner is not None
             followers = self._followers.get(session_id)
@@ -953,6 +1110,103 @@ class SseByteStream(_FollowReader, AsyncIterator[bytes]):
         self._release()
 
 
+class SseAttachStream(_FollowReader, AsyncIterator[bytes]):
+    """Encoded SSE byte stream returned by ``SseStreamBroker.attach``.
+
+    Attributes:
+        session_id: Stream the iterator follows.
+    """
+
+    __slots__ = (
+        "_end_on_pause",
+        "_evict_on_detach",
+        "_exceeded",
+        "_finished",
+        "_heartbeat_seconds",
+        "_on_detach",
+        "_prefix",
+        "_queued",
+        "_stop_next",
+        "_suffix",
+    )
+
+    def __init__(
+        self,
+        broker: SseStreamBroker,
+        session_id: str,
+        follower: _Follower,
+        *,
+        prelude: list[bytes],
+        heartbeat_seconds: float,
+        envelope: tuple[bytes, bytes] | None,
+        exceeded: bytes,
+        end_on_pause: bool,
+        on_detach: Callable[[str], None] | None,
+        evict_on_detach: bool,
+    ) -> None:
+        super().__init__(broker, session_id, follower, resync=True)
+        self._queued = deque(prelude)
+        self._heartbeat_seconds = heartbeat_seconds
+        self._prefix, self._suffix = envelope if envelope is not None else (b"", b"")
+        self._exceeded = exceeded
+        self._end_on_pause = end_on_pause
+        self._on_detach = on_detach
+        self._evict_on_detach = evict_on_detach
+        self._stop_next = False
+        self._finished = False
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> bytes:
+        """Return the next prelude, replayed, or live frame, or a keepalive after ``heartbeat_seconds``."""
+        if self._finished or self._stop_next:
+            self._finish()
+            raise StopAsyncIteration
+        if self._queued:
+            return self._queued.popleft()
+        try:
+            frame = await self._next_frame(self._heartbeat_seconds)
+        except TimeoutError:
+            return _KEEPALIVE
+        except BaseException:
+            self._finish()
+            raise
+        if frame is None:
+            self._finish()
+            raise StopAsyncIteration
+        if frame is _RESYNC_FRAME:
+            self._stop_next = True
+            return self._exceeded
+        flags = _frame_flags(frame)
+        if flags & _FLAG_TERMINAL or (flags & _FLAG_PAUSE and self._end_on_pause):
+            self._stop_next = True
+        if self._prefix or self._suffix:
+            data = frame.data
+            raw = data.encode("utf-8") if isinstance(data, str) else data
+            frame = SseFrame(id=frame.id, event=frame.event, data=b"".join((self._prefix, raw, self._suffix)))
+        return frame.encode()
+
+    async def aclose(self) -> None:
+        """Close the stream and release its owner quota."""
+        self._finish()
+
+    def _finish(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._release()
+        callback = self._on_detach
+        if callback is not None:
+            self._on_detach = None
+            try:
+                callback(self.session_id)
+            except Exception:
+                logger.exception("SSE on_detach callback failed for stream %r", self.session_id)
+        if self._evict_on_detach and not self._broker.has_subscribers(self.session_id):
+            self._broker.close_session(self.session_id)
+
+
 class _WriteOp(msgspec.Struct, frozen=True, gc=False, array_like=True):
     """Shared-log operation queued for the writer thread. ``frame`` is ``None`` for a session close."""
 
@@ -1035,8 +1289,9 @@ class CacheSseStreamBroker(SseStreamBroker):
         self._writer_pid = 0
         self._writer_failing = False
 
-    def publish(self, session_id: str, frame: SseFrame) -> bool:
+    def publish(self, session_id: str, frame: SseFrame, *, terminal: bool = False, pause: bool = False) -> bool:
         """Publish a frame to local streams and append it to the shared replay log."""
+        frame = _mark(frame, terminal, pause)
         start_writer: threading.Thread | None = None
         overflow = False
         with self._lock:
@@ -1290,6 +1545,7 @@ class CacheSseStreamBroker(SseStreamBroker):
                 frame.retry_ms,
                 self._origin,
                 origin_seq,
+                _frame_flags(frame),
             )
         )
         head = self._open_head(session_id)
@@ -1529,6 +1785,8 @@ def _pending_after(pending: Sequence[tuple[int, SseFrame]], last_event_id: str) 
 __all__ = [
     "SSE_RESYNC_EVENT",
     "CacheSseStreamBroker",
+    "ReplayMode",
+    "SseAttachStream",
     "SseByteStream",
     "SseEventIdSequence",
     "SseFrame",

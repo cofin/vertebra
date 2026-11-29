@@ -60,6 +60,8 @@ Vertebra serves MCP 2026-07-28 and the 2025 session revisions through its native
 
 `MCPSessionStore` keeps sessions in memory and `CacheMCPSessionStore` keeps them in a shared `AsyncCacheStore`. Both expire sessions lazily without scanning. `MCPSession.revision` counts committed updates; the cache store orders concurrent updates by claiming the next revision, so two workers that update one session both keep their change. `log_levels(session_ids)` returns the log level of each live session among the given ids in one call. `CacheMCPSessionStore` counts capacity per time bucket: `max_sessions` is never exceeded, but `create` can refuse early while expired sessions still count, for at most two sixteenths of the session lifetime.
 
+`MCPCore.stream_broker` is resolved on first use. A core mounted only with `MCPHttpHandler.mount` on a native route uses `HubStreamBroker`: session, listen, and POST progress streams return a `TopicSubscription`, and the ingress SSE hub frames, fans out, replays, and closes them. `AsgiMCPApp`, `WsgiMCPApp`, framework mounts, and stdio call `MCPCore.require_python_streams()` and keep a Python broker. `MCPCore.log` publishes to every live session in the session store on the hub transport, so a stream held through another worker receives the message; its return value counts sessions published to.
+
 The task store API is asynchronous. Await every state method from tool code:
 
 ```python

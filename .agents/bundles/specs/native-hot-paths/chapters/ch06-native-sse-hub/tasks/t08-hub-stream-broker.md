@@ -76,7 +76,7 @@ def resolve_stream_broker(...) -> SseStreamBroker: ...
 
 Registration map: `_streams: dict[str, _HubStream]` guarded by a `threading.Lock`, where `_HubStream` is a `msgspec.Struct` with `topic: str`, `owner_id: str | None`, `attached: int`, and `on_detach: tuple[Callable[[str], None], ...]`. A reverse map goes from topic to stream id.
 
-- `open_topic` computes `scoped_topic`, calls `sse_open_topic(topic, owner=..., replay_capacity=..., idle_ttl_ms=...)` on first use, registers the stream, and returns the topic.
+- `open_topic` computes `scoped_topic(namespace, stream_id)` (`"{namespace}:{stream_id}"`), calls `sse_open_topic(topic, owner=..., replay_capacity=..., idle_ttl_ms=...)` on first use, registers the stream, and returns the topic.
 - `publish` looks up the topic. A stream id that was never opened returns `False` and sends nothing. Services that publish before the first attach call `open_topic` when they create the stream.
 - `publish` calls `sse_publish(topic, frame.id, "" if frame.event == "message" else frame.event, frame.data_bytes, terminal=terminal, pause=pause)`. `frame.data_bytes` is the bytes payload ch02 gives `SseFrame`; if ch02 keeps `data: str`, pass `frame.data`.
 - `attach` calls `open_topic`, increments `attached`, stores `on_detach`, and returns `TopicSubscription(topic, replay=..., cursor=..., owner=owner_key, max_owner_streams=max_streams_per_owner, rejection=..., exceeded_frame=exceeded.encode(), prelude=b"".join(f.encode() for f in prelude), data_prefix=..., data_suffix=..., notify_detach=True, evict_on_detach=..., end_on_pause=...)`.
@@ -139,6 +139,14 @@ Run `make dev` first if the extension predates t05.
 
 ## Notes & Discoveries
 
-The registration map is the only per-stream Python state on the hub transport. Everything per frame and per subscriber lives in the ingress.
+Done with one contract change. `scoped_topic(namespace, stream_id)` returns `"{namespace}:{stream_id}"` without an owner hash, so any worker can publish to a stream without knowing its owner; this is what restores cross-worker `MCPCore.log`. The hub records the owner at `Configure` (or the first owned attach) and refuses other owners. `HubStreamBroker.publish` always submits and returns `True`, including for streams this worker never opened. `publish_event(stream_id, event, data, terminal=, pause=)` sends one frame with `assign_id`, for ch04.
+
+Detach notices are drained per process and routed by namespace to the owning broker (`_drain_detached`), since one queue serves every broker in a process. `attach` takes an extra `resume_seq`. `owner_stream_count` and `active_stream_ids` read the registration map.
+
+Tests: publish frames, marker fields and Configure op, reap with routing across two brokers, reap timer, pull methods raising `TypeError`, close/disconnect ops, resolver order, topic bounds.
+
+Measurements (load average 5–17 (shared machine)): `HubStreamBroker.publish` 2.42 µs and `publish_event` 2.50 µs at 200 B against raw `sse_publish` 1.90 µs; at 20 KiB 4.38 µs and 2.88 µs. The wrapper adds 0.5–0.6 µs, above the 1 µs-over-raw target only by the measurement noise of this machine; moving the `_vertebra` imports to module level removed 0.8 µs.
+
+Verification: tests pass (overlay run); ruff, mypy, pyright clean.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.8.

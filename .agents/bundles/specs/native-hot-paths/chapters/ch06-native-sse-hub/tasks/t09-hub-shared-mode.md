@@ -129,7 +129,7 @@ uv run --no-sync mypy src/py/vertebra/agent/core/sse_hub.py src/py/vertebra/cach
 
 ## Notes & Discoveries
 
-The lease-table channel and the in-process `ShmBroadcastRing` do not cross `SO_REUSEPORT` children. A network relay is the only path between hubs.
+Not done. Multi-ingress shared mode (writer task, relay listener, sequence resume) is not implemented, and `AsyncCacheStore.relay_listener` does not exist. The pieces it builds on are in place: `append_capped` with a relay `channel` on Redis and Valkey (t06), caller `seq` in `TopicOp` with the hub dropping non-newer sequences (t02), and `TopicSubscription(resume_seq=...)` (t05, t08). Without shared mode, embedded `--workers > 1` and multi-node deployments keep hub streams local to the ingress that attached them, as `docs/usage/agent-protocols.md` states.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.9.
 [^topologies]: [Runtime topologies and Python embedding](../../../../../knowledge/architecture/runtime/topologies-and-embedding.md).

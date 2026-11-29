@@ -5,7 +5,7 @@ protocol version constants, and server configurations across MCP 2026-07-28 and
 session Streamable HTTP protocol revisions.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from vertebra.agent.core.context import AgentContext
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.schema import ToolSpec
+    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.extensions import ExtensionBinding
     from vertebra.agent.mcp.mrtr import MRTRManager
 
@@ -240,8 +241,8 @@ class MCPHttpResponse(FrozenBaseStruct, frozen=True, kw_only=True):
     """HTTP response headers dictionary."""
     body: bytes = b""
     """Serialized HTTP response body bytes."""
-    stream: AsyncIterator[bytes] | None = None
-    """Optional incremental byte stream for Server-Sent Events responses."""
+    stream: "StreamBody | None" = None
+    """Server-Sent Events body: a byte iterator, or a ``TopicSubscription`` on the ingress hub transport."""
 
 
 class TextContent(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=True):

@@ -18,7 +18,6 @@ from types import SimpleNamespace
 from typing import Annotated, Any, Literal, TypedDict, cast
 
 import anyio
-import httpx
 import jwt
 import msgspec
 import pytest
@@ -29,6 +28,8 @@ from starlette.requests import Request
 
 import vertebra.agent as agent_pkg
 import vertebra.agent.core.schema as schema_mod
+from tests.unit._wire import StubRequester, SyncStubRequester
+from vertebra._vertebra import HttpResponse
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -2602,11 +2603,11 @@ async def test_jwks_identity_source_agent_context_and_bearer_guard(
     jwk_doc["alg"] = "RS256"
     jwk_doc["use"] = "sig"
 
-    def _jwks_response(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"keys": [jwk_doc]})
+    def _jwks_response(*_: Any) -> HttpResponse:
+        return HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]}))
 
-    sync_client = httpx.Client(transport=httpx.MockTransport(_jwks_response))
-    async_client = httpx.AsyncClient(transport=httpx.MockTransport(_jwks_response))
+    sync_client = SyncStubRequester(_jwks_response)
+    async_client = StubRequester(_jwks_response)
     verifier = JWKSVerifier(
         JWKSConfig(
             jwks_url="https://idp.example.com/.well-known/jwks.json",
@@ -2683,8 +2684,6 @@ async def test_jwks_identity_source_agent_context_and_bearer_guard(
     finally:
         await verifier.aclose()
         verifier.close()
-        await async_client.aclose()
-        sync_client.close()
 
 
 class NestedTeam(msgspec.Struct, frozen=True, gc=False):
@@ -2811,3 +2810,313 @@ async def test_enter_request_task_returns_at_once_inside_a_task() -> None:
     coroutine = enter_request_task()
     with pytest.raises(StopIteration):
         coroutine.send(None)
+
+
+async def _drain(stream: AsyncIterator[bytes]) -> list[bytes]:
+    """Read a broker byte stream until it ends, failing instead of hanging."""
+    async with asyncio.timeout(5):
+        return [chunk async for chunk in stream]
+
+
+@pytest.mark.anyio
+async def test_attach_yields_prelude_replay_then_live() -> None:
+    """``attach`` sends the prelude, the retained replay, then live frames."""
+    broker = SseStreamBroker()
+    broker.open_topic("s")
+    broker.publish("s", SseFrame(id="1", data=b"old"))
+    stream = broker.attach("s", replay="retained", prelude=[SseFrame(data=b"hello")])
+    broker.publish("s", SseFrame(id="2", data=b"new"))
+    assert await _take(stream, 3) == [b"data: hello\n\n", b"id: 1\ndata: old\n\n", b"id: 2\ndata: new\n\n"]
+    await stream.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("replay", "cursor"), [("cursor", "evicted"), ("cursor", "1"), ("retained", "")])
+async def test_attach_outside_window_yields_exceeded_frame_and_stops(replay: Any, cursor: str) -> None:
+    """A cursor or retained start outside the window yields the exceeded frame and ends."""
+    broker = SseStreamBroker(replay_capacity=2)
+    for n in range(1, 5):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+    exceeded = SseFrame(event="gone", data=b"{}")
+    stream = broker.attach("s", replay=replay, cursor=cursor, exceeded_frame=exceeded)
+    assert await _drain(stream) == [exceeded.encode()]
+
+
+@pytest.mark.anyio
+async def test_attach_envelope_wraps_each_event() -> None:
+    """The envelope wraps replayed and live data; the prelude passes through unchanged."""
+    broker = SseStreamBroker()
+    broker.publish("s", SseFrame(id="1", data=b'{"a":1}'))
+    stream = broker.attach("s", replay="retained", prelude=[SseFrame(data=b"p")], envelope=(b"[", b"]"))
+    broker.publish("s", SseFrame(id="2", data=b"line1\nline2"))
+    assert await _take(stream, 3) == [
+        b"data: p\n\n",
+        b'id: 1\ndata: [{"a":1}]\n\n',
+        b"id: 2\ndata: [line1\ndata: line2]\n\n",
+    ]
+    await stream.aclose()
+
+
+@pytest.mark.anyio
+async def test_terminal_publish_ends_stream_and_keeps_replay() -> None:
+    """A terminal frame ends live readers; a later attach replays it and ends; a cursor at it ends at once."""
+    broker = SseStreamBroker()
+    live = broker.attach("s")
+    broker.publish("s", SseFrame(id="1", data=b"a"))
+    broker.publish("s", SseFrame(id="2", data=b"done"), terminal=True)
+    assert await _drain(live) == [b"id: 1\ndata: a\n\n", b"id: 2\ndata: done\n\n"]
+    assert await _drain(broker.attach("s", replay="retained")) == [b"id: 1\ndata: a\n\n", b"id: 2\ndata: done\n\n"]
+    assert await _drain(broker.attach("s", replay="cursor", cursor="2")) == []
+
+
+@pytest.mark.anyio
+async def test_pause_publish_ends_only_end_on_pause_iterators() -> None:
+    """A pause frame ends iterators attached with ``end_on_pause`` and leaves the others open."""
+    broker = SseStreamBroker()
+    pausing = broker.attach("s", end_on_pause=True)
+    steady = broker.attach("s")
+    broker.publish("s", SseFrame(id="1", data=b"input-required"), pause=True)
+    broker.publish("s", SseFrame(id="2", data=b"more"))
+    assert await _drain(pausing) == [b"id: 1\ndata: input-required\n\n"]
+    assert await _take(steady, 2) == [b"id: 1\ndata: input-required\n\n", b"id: 2\ndata: more\n\n"]
+    await steady.aclose()
+
+
+@pytest.mark.anyio
+async def test_attach_owner_limit_raises_stream_limit_error() -> None:
+    """The Python transport refuses an attach over the owner limit and frees the slot on close."""
+    broker = SseStreamBroker()
+    first = broker.attach("s", owner_id="o", max_streams_per_owner=1, rejection=(503, b"{}"))
+    with pytest.raises(StreamLimitExceededError):
+        broker.attach("t", owner_id="o", max_streams_per_owner=1)
+    await first.aclose()
+    second = broker.attach("t", owner_id="o", max_streams_per_owner=1)
+    assert broker.owner_stream_count("o") == 1
+    await second.aclose()
+
+
+@pytest.mark.anyio
+async def test_attach_on_detach_runs_once_and_evicts() -> None:
+    """``on_detach`` runs once when the iterator closes, and ``evict_on_detach`` drops the stream's buffer."""
+    broker = SseStreamBroker()
+    detached: list[str] = []
+    stream = broker.attach("s", on_detach=detached.append, evict_on_detach=True)
+    broker.publish("s", SseFrame(id="1", data=b"x"))
+    await _take(stream, 1)
+    await stream.aclose()
+    await stream.aclose()
+    assert detached == ["s"]
+    assert broker.replay_after_checked("s", "") == []
+
+
+@pytest.mark.anyio
+async def test_cache_broker_attach_resumes_frames_from_another_broker() -> None:
+    """A cache broker attach resumes after a cursor with frames another broker published, including marks."""
+    store = SyncCacheStore("memory://")
+    writer = CacheSseStreamBroker(store)
+    reader = CacheSseStreamBroker(store)
+    writer.publish("s", SseFrame(id="1", data=b"a"))
+    writer.publish("s", SseFrame(id="2", data=b"b"))
+    writer.publish("s", SseFrame(id="3", data=b"c"), terminal=True)
+    assert await _drain(reader.attach("s", replay="cursor", cursor="1")) == [
+        b"id: 2\ndata: b\n\n",
+        b"id: 3\ndata: c\n\n",
+    ]
+
+
+def test_object_store_cache_broker_claims_each_slot_once(tmp_path: Any) -> None:
+    """Two brokers on one ``file://`` store never claim one slot: every frame survives in the shared log."""
+    store = SyncCacheStore(f"file://{tmp_path}", capacity=65536)
+    brokers = [CacheSseStreamBroker(store, replay_capacity=4096) for _ in range(2)]
+
+    def publish_batch(index: int) -> None:
+        for n in range(40):
+            brokers[index % 2].publish("s", SseFrame(id=f"{index}-{n}", data=b"x"))
+
+    _run_threads(publish_batch, 4)
+    for broker in brokers:
+        assert broker.flush()
+    ids = _shared_ids(CacheSseStreamBroker(store, replay_capacity=4096), "s", "")
+    assert ids is not None
+    assert len(ids) == len(set(ids)) == 160
+    for broker in brokers:
+        broker.close()
+
+
+class _HubCapture:
+    """Embedded transport whose stream sink records hub control frames."""
+
+    def __enter__(self) -> "_HubCapture":
+        from vertebra._vertebra import _sse_capture, init_transport, sse_drain_detached
+
+        init_transport()
+        _sse_capture()
+        sse_drain_detached()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        from vertebra._vertebra import _sse_capture
+
+        _sse_capture(False)
+
+    def frames(self) -> list[dict[str, Any]]:
+        from vertebra._vertebra import _sse_captured
+
+        return _sse_captured()
+
+
+def test_hub_broker_publish_sends_one_frame_per_event() -> None:
+    """Each publish crosses the bridge once as a decodable event op on the scoped topic."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    with _HubCapture() as hub:
+        broker = HubStreamBroker(namespace="test")
+        assert broker.publish("s1", SseFrame(id="e1", data=b"one")) is True
+        broker.publish("s1", SseFrame(id="e2", event="progress", data="two"), pause=True)
+        broker.publish_event("s1", "status", b"three", terminal=True)
+        frames = hub.frames()
+    assert [(f["op"], f["topic"], f["id"], f["event"], f["data"]) for f in frames] == [
+        ("event", "test:s1", "e1", "", b"one"),
+        ("event", "test:s1", "e2", "progress", b"two"),
+        ("terminal", "test:s1", "", "status", b"three"),
+    ]
+    assert frames[1]["pause"] is True
+    assert frames[2]["assign_id"] is True
+
+
+def test_hub_broker_attach_returns_marker_with_scoped_topic_and_prelude() -> None:
+    """``attach`` opens the topic with its owner, then returns a marker carrying every option."""
+    from vertebra._vertebra import TopicSubscription
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    with _HubCapture() as hub:
+        broker = HubStreamBroker(namespace="test", replay_capacity=64, ttl_seconds=30.0)
+        marker = broker.attach(
+            "s1",
+            owner_id="alice",
+            replay="cursor",
+            cursor="e9",
+            prelude=[SseFrame(data=b"hello")],
+            max_streams_per_owner=2,
+            rejection=(503, b"{}"),
+            envelope=(b"[", b"]"),
+            end_on_pause=True,
+        )
+        frames = hub.frames()
+    assert type(marker) is TopicSubscription
+    assert (marker.topic, marker.replay, marker.cursor, marker.prelude) == (
+        "test:s1",
+        "cursor",
+        "e9",
+        b"data: hello\n\n",
+    )
+    assert [(f["op"], f["owner"], f["replay_capacity"], f["idle_ttl_ms"]) for f in frames] == [
+        ("configure", "alice", 64, 30000)
+    ]
+    assert broker.active_stream_ids() == ("s1",)
+    assert broker.owner_stream_count("alice") == 1
+
+
+def test_hub_broker_reap_runs_on_detach_and_updates_active_ids() -> None:
+    """A detach notice for the last subscription runs ``on_detach`` once and clears the stream."""
+    from vertebra._vertebra import _sse_push_detached
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    with _HubCapture():
+        broker = HubStreamBroker(namespace="reap")
+        other = HubStreamBroker(namespace="other")
+        detached: list[str] = []
+        broker.attach("s1", on_detach=detached.append, evict_on_detach=True)
+        broker.attach("s1")
+        other.attach("s2")
+        _sse_push_detached("reap:s1")
+        assert broker.reap() == ()
+        assert detached == []
+        _sse_push_detached("reap:s1")
+        _sse_push_detached("reap:unknown")
+        assert broker.reap() == ("s1",)
+        assert detached == ["s1"]
+        assert broker.active_stream_ids() == ()
+        assert other.active_stream_ids() == ("s2",)
+
+
+@pytest.mark.anyio
+async def test_hub_broker_reap_timer_runs_while_callbacks_exist(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A loop timer reaps detach notices while any stream holds an ``on_detach`` callback."""
+    from vertebra._vertebra import _sse_push_detached
+    from vertebra.agent.core import sse_hub
+
+    monkeypatch.setattr(sse_hub, "_REAP_INTERVAL_SECONDS", 0.01)
+    with _HubCapture():
+        broker = sse_hub.HubStreamBroker(namespace="timer")
+        detached: list[str] = []
+        broker.attach("s1", on_detach=detached.append)
+        _sse_push_detached("timer:s1")
+        async with asyncio.timeout(2):
+            while not detached:
+                await asyncio.sleep(0.01)
+    assert detached == ["s1"]
+
+
+def test_hub_broker_pull_methods_raise_type_error() -> None:
+    """Frames never reach the worker on the hub transport, so the pull methods refuse."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    broker = HubStreamBroker(namespace="pull")
+    for call in (
+        lambda: broker.subscribe("s"),
+        lambda: broker.replay_after("s", ""),
+        lambda: broker.replay_after_checked("s", ""),
+        lambda: broker.follow("s"),
+        lambda: broker.open_stream("s"),
+    ):
+        with pytest.raises(TypeError, match="ingress"):
+            call()
+
+
+def test_hub_broker_close_and_disconnect_send_control_ops() -> None:
+    """``disconnect`` ends the topic and ``close_session`` drops it and forgets the registration."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    with _HubCapture() as hub:
+        broker = HubStreamBroker(namespace="ctl")
+        broker.attach("s1")
+        broker.disconnect("s1")
+        broker.close_session("s1")
+        assert [f["op"] for f in hub.frames()] == ["configure", "end", "close"]
+        assert broker.active_stream_ids() == ()
+
+
+@pytest.mark.parametrize(
+    ("configured", "native", "ready", "cache", "expected"),
+    [
+        (True, True, True, True, "configured"),
+        (False, True, True, True, "HubStreamBroker"),
+        (False, True, False, True, "CacheSseStreamBroker"),
+        (False, False, True, True, "CacheSseStreamBroker"),
+        (False, False, True, False, "SseStreamBroker"),
+    ],
+)
+def test_resolve_stream_broker_prefers_configured_then_hub_then_cache_then_memory(
+    monkeypatch: pytest.MonkeyPatch, configured: bool, native: bool, ready: bool, cache: bool, expected: str
+) -> None:
+    """Selection order: a configured broker, the hub on a native mount, a cache broker, then memory."""
+    from vertebra.agent.core import sse_hub
+
+    monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: ready)
+    given = SseStreamBroker() if configured else None
+    broker = sse_hub.resolve_stream_broker(
+        given, namespace="sel", native_mount=native, cache_store=SyncCacheStore("memory://") if cache else None
+    )
+    assert (broker is given) if expected == "configured" else type(broker).__name__ == expected
+
+
+def test_scoped_topic_bounds_length_and_namespace() -> None:
+    """Topics are ``namespace:stream_id`` and refuse oversize names and namespaces containing ``:``."""
+    from vertebra.agent.core.sse_hub import scoped_topic
+
+    assert scoped_topic("mcp", "abc") == "mcp:abc"
+    with pytest.raises(ValueError, match="200"):
+        scoped_topic("mcp", "x" * 200)
+    with pytest.raises(ValueError, match="namespace"):
+        scoped_topic("a:b", "x")

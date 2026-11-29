@@ -7,7 +7,6 @@ import time
 from types import ModuleType
 from typing import Annotated, Any
 
-import httpx
 import jwt as pyjwt
 import msgspec
 import pytest
@@ -15,7 +14,8 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 import vertebra
 import vertebra.framework as vtb_framework
-from vertebra._vertebra import Response
+from tests.unit._wire import StubRequester, SyncStubRequester, WireResponse, WireServer
+from vertebra._vertebra import HttpResponse, Response
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.framework._app import App, HandlerInfo, _make_handler_id
 from vertebra.framework._router import Controller, Route, Router, get, handler_id, post
@@ -530,12 +530,12 @@ async def test_jwks_verifier_caches_keys_and_coalesces_kid_rotation() -> None:
     fetch_count = 0
     now_value = 1000.0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(*_: Any) -> HttpResponse:
         nonlocal fetch_count
         fetch_count += 1
-        return httpx.Response(200, content=encode_json_bytes({"keys": active_keys}))
+        return HttpResponse(200, content=encode_json_bytes({"keys": active_keys}))
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = StubRequester(handler)
     verifier = JWKSVerifier(
         JWKSConfig(
             jwks_url="https://idp.example.com/.well-known/jwks.json",
@@ -592,7 +592,6 @@ async def test_jwks_verifier_caches_keys_and_coalesces_kid_rotation() -> None:
         assert all(item.sub == "user-2" and item.scopes == ("admin",) for item in results)
     finally:
         await verifier.aclose()
-        await client.aclose()
 
 
 @pytest.mark.parametrize(
@@ -603,10 +602,10 @@ def test_jwks_verifier_rejects_invalid_tokens_and_sync_fetch_errors(case: str) -
     rsa_priv, rsa_jwk = _generate_rsa_jwk_pair("kid-main")
     other_priv, _ = _generate_rsa_jwk_pair("kid-other")
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=encode_json_bytes({"keys": [rsa_jwk]}))
+    def handler(*_: Any) -> HttpResponse:
+        return HttpResponse(200, content=encode_json_bytes({"keys": [rsa_jwk]}))
 
-    sync_client = httpx.Client(transport=httpx.MockTransport(handler))
+    sync_client = SyncStubRequester(handler)
     verifier = JWKSVerifier(
         JWKSConfig(
             jwks_url="https://idp.example.com/jwks.json",
@@ -671,7 +670,30 @@ def test_jwks_verifier_rejects_invalid_tokens_and_sync_fetch_errors(case: str) -
             verifier.verify_token_sync(token)
     finally:
         verifier.close()
-        sync_client.close()
+
+
+@pytest.mark.anyio
+async def test_jwks_verifier_fetches_over_native_client() -> None:
+    """A verifier without an injected client fetches its key set over the native client."""
+    rsa_priv, rsa_jwk = _generate_rsa_jwk_pair("kid-native")
+    async with WireServer(
+        lambda _: WireResponse(
+            headers=(("Content-Type", "application/json"),), chunks=(encode_json_bytes({"keys": [rsa_jwk]}),)
+        )
+    ) as server:
+        verifier = JWKSVerifier(JWKSConfig(jwks_url=f"{server.url}/jwks.json", audience="api"))
+        token = pyjwt.encode(
+            {"sub": "u", "aud": "api", "exp": int(time.time()) + 60},
+            rsa_priv,
+            algorithm="RS256",
+            headers={"kid": "kid-native"},
+        )
+        principal = await verifier.verify_token(token)
+        await verifier.aclose()
+    assert principal.claims["sub"] == "u"
+    assert [(request.method, request.target, request.header("accept")) for request in server.requests] == [
+        ("GET", "/jwks.json", "application/json")
+    ]
 
 
 @pytest.mark.anyio
@@ -684,25 +706,21 @@ async def test_jwks_verifier_fetch_failures_and_guards() -> None:
         headers={"kid": "kid-1"},
     )
 
-    err_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(503)))
+    err_client = StubRequester(lambda *_: HttpResponse(503))
     err_verifier = JWKSVerifier(JWKSConfig(jwks_url="https://idp.example.com/jwks"), async_client=err_client)
     try:
         with pytest.raises(RuntimeError):
             await err_verifier.verify_token(token)
     finally:
         await err_verifier.aclose()
-        await err_client.aclose()
 
-    bad_json_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"not-json"))
-    )
+    bad_json_client = StubRequester(lambda *_: HttpResponse(200, content=b"not-json"))
     bad_json_verifier = JWKSVerifier(JWKSConfig(jwks_url="https://idp.example.com/jwks"), async_client=bad_json_client)
     try:
         with pytest.raises(ValueError):
             await bad_json_verifier.verify_token(token)
     finally:
         await bad_json_verifier.aclose()
-        await bad_json_client.aclose()
 
     limiter = RateLimitGuard(capacity=2, refill_rate=0.0)
     assert limiter.remaining("k1") == 2
