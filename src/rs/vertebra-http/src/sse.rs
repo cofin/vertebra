@@ -630,9 +630,14 @@ impl ScopedTopic {
         self.configured.store(true, Ordering::Release);
     }
 
-    /// Return retained entries `seen` has not recorded, and whether entries it missed were evicted.
-    fn entries_unseen(&self, seen: &SeqWindow) -> (Vec<Arc<ScopedEntry>>, bool) {
+    /// Return retained entries `seen` has not recorded, whether entries it missed were evicted,
+    /// and whether the topic had ended when the ring was read.
+    ///
+    /// `ended` is read under the ring lock, which a terminal event and `End` also hold while
+    /// marking the topic closed, so every entry before the end is in the returned list.
+    fn entries_unseen(&self, seen: &SeqWindow) -> (Vec<Arc<ScopedEntry>>, bool, bool) {
         let ring = self.ring.read().expect("sse ring read lock");
+        let ended = self.closed.load(Ordering::Acquire) || self.dropped.load(Ordering::Acquire);
         let gap = ring
             .entries
             .front()
@@ -644,7 +649,7 @@ impl ScopedTopic {
             .filter(|entry| !seen.contains(entry.seq))
             .cloned()
             .collect();
-        (unseen, gap)
+        (unseen, gap, ended)
     }
 }
 
@@ -977,7 +982,7 @@ async fn run_subscriber(
                 }
                 Ok(HubSignal::End) | Err(broadcast::error::RecvError::Closed) => return,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let (missed, gap) = topic.entries_unseen(&seen);
+                    let (missed, gap, ended) = topic.entries_unseen(&seen);
                     if gap {
                         let _ = send_frame(&out, plan.exceeded_frame.clone()).await;
                         return;
@@ -993,7 +998,7 @@ async fn run_subscriber(
                             return;
                         }
                     }
-                    if topic.closed.load(Ordering::Acquire) || topic.dropped.load(Ordering::Acquire) {
+                    if ended {
                         return;
                     }
                 }
@@ -1427,5 +1432,46 @@ mod tests {
             .unwrap();
         assert_eq!(&frame[..], b"id: 1\ndata: live\n\n");
         assert_eq!(hub.scoped_topic_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn lagged_subscriber_delivers_a_terminal_published_after_its_recovery_snapshot() {
+        let hub = SseHub::with_config(SseHubConfig {
+            heartbeat_interval: Duration::from_secs(60),
+            subscriber_queue: 1,
+            ..SseHubConfig::default()
+        });
+        configure(&hub, "t");
+        let AttachOutcome::Stream(mut rx) = hub.attach(AttachRequest::new("t")) else {
+            panic!("expected stream");
+        };
+        let publish = |id: &str, kind: TopicOpKind| {
+            let mut op = TopicOp::new(kind, "t");
+            op.id = id;
+            hub.apply(op, Bytes::from_static(b"x"));
+        };
+        let ids: Vec<String> = (1..=41).map(|n| n.to_string()).collect();
+        for id in &ids[..40] {
+            publish(id, TopicOpKind::Event);
+        }
+        let mut frames = Vec::new();
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("subscriber sends from its recovery snapshot")
+            .expect("stream open")
+            .unwrap();
+        frames.push(first.into_data().unwrap());
+        publish(&ids[40], TopicOpKind::Terminal);
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("stream ends after the terminal event")
+        {
+            frames.push(frame.unwrap().into_data().unwrap());
+        }
+        let expected: Vec<Bytes> = ids
+            .iter()
+            .map(|id| Bytes::from(format!("id: {id}\ndata: x\n\n")))
+            .collect();
+        assert_eq!(frames, expected);
     }
 }
