@@ -7,7 +7,6 @@ import multiprocessing as mp
 import os
 import signal
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -17,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from click.testing import CliRunner
 
 from tests.unit.shm_test_support import read_shm_bytes, shm_exists
 from vertebra._vertebra import (
@@ -28,7 +26,6 @@ from vertebra._vertebra import (
     LeaseBroker,
     PartitionStats,
 )
-from vertebra.cli import _build_cli
 from vertebra.extensions.broker import (
     DBRPC_VERSION,
     BrokerAttachError,
@@ -546,39 +543,6 @@ def test_broker_host_worker_exit_rollback_success_failure_disposal_and_bounded_s
     finally:
         if host.started:
             host.stop(timeout=1.0)
-
-
-def test_vtb_broker_cli_help_loads_lazily_without_eager_engine_imports() -> None:
-    """Verify `vtb broker --help` prints help quickly without importing native engine drivers."""
-    script = (
-        "import sys\n"
-        "from click.testing import CliRunner\n"
-        "from vertebra.cli import _build_cli\n"
-        "cli = _build_cli()\n"
-        "res = CliRunner().invoke(cli, ['broker', '--help'])\n"
-        "assert res.exit_code == 0, res.output\n"
-        "assert 'serve' in res.output and 'status' in res.output, res.output\n"
-        "forbidden = ('vertebra_postgres', 'vertebra_mysql', 'vertebra_oracle', 'vertebra_mssql', 'vertebra_duckdb', 'vertebra.extensions.broker.engines')\n"
-        "loaded = [m for m in forbidden if m in sys.modules]\n"
-        "assert not loaded, f'eager imports loaded: {loaded}'\n"
-    )
-    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-
-
-def test_vtb_broker_status_reads_non_default_capacity_segment() -> None:
-    """Verify `vtb broker status --shm-name ... --json` works for custom SHM broker capacities."""
-    shm_name = f"/vtb-cli-st-{os.getpid()}"
-    broker = LeaseBroker.create_named(shm_name, pool_size=3, max_overflow=1, stmt_capacity=32)
-    try:
-        res = CliRunner().invoke(_build_cli(), ["broker", "status", "--shm-name", shm_name, "--json"])
-        assert res.exit_code == 0, res.output
-        payload = decode_json(res.output)
-        assert payload["pool_size"] == 3
-        assert payload["max_overflow"] == 1
-        assert payload["active_leases"] == 0
-    finally:
-        broker.unlink()
 
 
 def test_broker_plugin_snapshot_metrics_and_zpages_quarantine_counters() -> None:

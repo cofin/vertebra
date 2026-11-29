@@ -279,7 +279,7 @@ Extend Oracle APEX applications incrementally with `vertebra.extensions.apex` an
 ![Shared-memory connection broker](../assets/diagrams/shm-broker-dark.svg#only-dark)
 
 - **Attaching workers**: Workers attach by shared-memory name or over an authenticated Unix domain socket using `VERTEBRA_BROKER_SECRET`.
-- **Supervision and recovery**: Run `vtb broker serve` to host pools and drain or roll back active connections on shutdown. If a worker crashes or a check-in fails, the broker quarantines the slot, rolls back the server transaction, disposes the dirty connection, and raises `LeaseQuarantinedError`. Inspect pool health with `vtb broker status`.
+- **Supervision and recovery**: `vtb run` creates the broker and hands it to every worker it starts; nothing else needs to run. If a worker crashes or a check-in fails, the broker quarantines the slot, rolls back the server transaction, disposes the dirty connection, and raises `LeaseQuarantinedError`. Inspect pool health on the `/brokerz` diagnostics page.
 - **SQLAlchemy and Advanced Alchemy**: Pass `SyncBrokerPool` (or its async variant) and `broker_creator` to engine creation, or pass a transport to your Advanced Alchemy config factory.
 
 ```python
