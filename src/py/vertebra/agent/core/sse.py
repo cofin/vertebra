@@ -27,7 +27,7 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 from vertebra.cache import SyncCacheStore
 
 if TYPE_CHECKING:
-    from vertebra._vertebra import TopicSubscription
+    from vertebra.agent.core.sse_hub import StreamBody
 from vertebra.typing import VertebraError
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
@@ -611,7 +611,7 @@ class SseStreamBroker:
         on_detach: Callable[[str], None] | None = None,
         evict_on_detach: bool = False,
         end_on_pause: bool = False,
-    ) -> "AsyncIterator[bytes] | TopicSubscription":
+    ) -> "StreamBody":
         """Return ``attach`` for a caller on an event loop; a broker may read shared state here first."""
         return self.attach(
             stream_id,

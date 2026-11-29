@@ -9,11 +9,12 @@ from typing import Any, cast
 import anyio
 import pytest
 
-from tests.unit.agent._sse import FakeSharedStore
+from tests.unit.agent._sse import FakeSharedStore, HubCapture
 from vertebra._vertebra import Request
 from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.schema import tool
+from vertebra.agent.mcp import service as mcp_service_module
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import MCPBindingsConfig
@@ -404,33 +405,10 @@ async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest
     assert len(entered) == 1
 
 
-class _Hub:
-    """Embedded transport with the hub path ready and control frames captured."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from vertebra._vertebra import _sse_capture, init_transport, sse_drain_detached
-
-        init_transport()
-        _sse_capture()
-        sse_drain_detached()
-        monkeypatch.setattr("vertebra.agent.mcp.service.hub_transport_ready", lambda: True)
-
-    def frames(self) -> list[dict[str, Any]]:
-        from vertebra._vertebra import _sse_captured
-
-        return _sse_captured()
-
-    def close(self) -> None:
-        from vertebra._vertebra import _sse_capture
-
-        _sse_capture(False)
-
-
 @pytest.fixture
 def hub(monkeypatch: pytest.MonkeyPatch) -> Any:
-    capture = _Hub(monkeypatch)
-    yield capture
-    capture.close()
+    with HubCapture(monkeypatch, mcp_service_module) as capture:
+        yield capture
 
 
 async def _hub_session(core: Any) -> str:

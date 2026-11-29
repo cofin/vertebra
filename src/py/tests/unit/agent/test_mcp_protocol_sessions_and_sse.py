@@ -18,6 +18,7 @@ from starlette.responses import StreamingResponse
 
 import vertebra.agent.mcp as mcp_pkg
 import vertebra.agent.mcp.service as mcp_service_mod
+from tests.unit.agent._cache_doubles import CountingCacheStore, YieldingCacheStore
 from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.core.context import AgentContext, CallerIdentity
@@ -1629,36 +1630,10 @@ class _SlotClock:
         return self.now
 
 
-class _CountingCacheStore(AsyncCacheStore):
-    """Memory cache store that counts the cache calls issued through it."""
-
-    calls: int = 0
-
-    async def get(self, key: str) -> bytes | None:
-        self.calls += 1
-        return await super().get(key)
-
-    async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
-        self.calls += 1
-        await super().set(key, value, ttl=ttl)
-
-    async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
-        self.calls += 1
-        return await super().add(key, value, ttl=ttl)
-
-    async def touch(self, key: str, *, ttl: float | None = None) -> bool:
-        self.calls += 1
-        return await super().touch(key, ttl=ttl)
-
-    async def incr(self, key: str, delta: int = 1) -> int:
-        self.calls += 1
-        return await super().incr(key, delta)
-
-
-def _slot_index(buckets: int = 16) -> tuple[CacheSlotIndex, _CountingCacheStore, _SlotClock]:
+def _slot_index(buckets: int = 16) -> tuple[CacheSlotIndex, CountingCacheStore, _SlotClock]:
     """Build an index with ten-second buckets over a counting memory store."""
     clock = _SlotClock()
-    store = _CountingCacheStore("memory://", key_prefix="slot-index-test:", _clock=clock)
+    store = CountingCacheStore("memory://", key_prefix="slot-index-test:", _clock=clock)
     return CacheSlotIndex(store, "idx", horizon_s=10.0 * buckets, buckets=buckets, clock=clock), store, clock
 
 
@@ -1764,18 +1739,18 @@ async def test_cache_slot_index_bounds_cache_calls(buckets: int) -> None:
     """An append issues at most three cache calls and a count reads two counters per bucket."""
     index, store, _ = _slot_index(buckets)
     await index.append("a")
-    assert store.calls == 3
-    store.calls = 0
+    assert len(store.calls) == 3
+    store.calls.clear()
     await index.append("b")
-    assert store.calls == 2
+    assert len(store.calls) == 2
 
-    store.calls = 0
+    store.calls.clear()
     assert await index.count() == 2
-    assert store.calls <= 2 * (buckets + 2)
+    assert len(store.calls) <= 2 * (buckets + 2)
 
-    store.calls = 0
+    store.calls.clear()
     assert await index.members(limit=0) == []
-    assert store.calls == 0
+    assert store.calls == []
 
 
 @pytest.mark.anyio
@@ -1822,35 +1797,7 @@ type _SessionStore = MCPSessionStore | CacheMCPSessionStore
 type _SessionStoreFactory = Callable[..., tuple[_SessionStore, _SlotClock]]
 
 
-class _YieldingCacheStore(AsyncCacheStore):
-    """Memory cache store that yields to the event loop before each call, as a remote backend does."""
-
-    async def get(self, key: str) -> bytes | None:
-        await anyio.lowlevel.checkpoint()
-        return await super().get(key)
-
-    async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
-        await anyio.lowlevel.checkpoint()
-        await super().set(key, value, ttl=ttl)
-
-    async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
-        await anyio.lowlevel.checkpoint()
-        return await super().add(key, value, ttl=ttl)
-
-    async def delete(self, key: str) -> bool:
-        await anyio.lowlevel.checkpoint()
-        return await super().delete(key)
-
-    async def touch(self, key: str, *, ttl: float | None = None) -> bool:
-        await anyio.lowlevel.checkpoint()
-        return await super().touch(key, ttl=ttl)
-
-    async def incr(self, key: str, delta: int = 1) -> int:
-        await anyio.lowlevel.checkpoint()
-        return await super().incr(key, delta)
-
-
-class _ClaimedCacheStore(_YieldingCacheStore):
+class _ClaimedCacheStore(YieldingCacheStore):
     """Cache store on which every conditional write finds the key already taken by another worker."""
 
     async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
@@ -1859,7 +1806,7 @@ class _ClaimedCacheStore(_YieldingCacheStore):
 
 
 def _cache_session_workers(
-    count: int = 1, *, max_sessions: int = 100, cache_type: type[AsyncCacheStore] = _YieldingCacheStore
+    count: int = 1, *, max_sessions: int = 100, cache_type: type[AsyncCacheStore] = YieldingCacheStore
 ) -> tuple[list[CacheMCPSessionStore], _SlotClock]:
     """Build ``count`` cache session stores that share one memory cache and its clock, as workers do."""
     clock = _SlotClock()
@@ -2262,7 +2209,7 @@ class _WorkerStoppedError(Exception):
     """Raised inside a cache call to stand for a worker that stops at that point."""
 
 
-class _StallingCacheStore(_YieldingCacheStore):
+class _StallingCacheStore(YieldingCacheStore):
     """Memory cache store that runs one armed action after a chosen session-record call returns."""
 
     _armed: tuple[str, int, Callable[[], Awaitable[None]]] | None = None
@@ -2330,7 +2277,7 @@ async def test_cache_claim_revision_is_free_again_once_the_lease_lapses(ttl: flo
 async def test_cache_claim_revision_grants_one_live_claimant_per_lease(claimants: int) -> None:
     """Concurrent claimants on one revision yield one winner, before and after the lease lapses."""
     clock = _SlotClock()
-    store = _YieldingCacheStore("memory://", key_prefix="slot-lease-test:", _clock=clock)
+    store = YieldingCacheStore("memory://", key_prefix="slot-lease-test:", _clock=clock)
 
     async def contend() -> list[bool]:
         granted: list[bool] = []

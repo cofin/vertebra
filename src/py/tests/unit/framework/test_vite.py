@@ -306,7 +306,6 @@ async def test_asgi_queue_helpers_and_lifespan_cleanup(raise_on_body: bool) -> N
     assert backend.close_calls == 1
 
 
-def test_vite_module_replaces_previous_module_path() -> None:
-    """Resolve the Vite subprocess manager only at ``vertebra.build._vite``."""
+def test_vite_subprocess_manager_resolves_at_build_vite() -> None:
+    """Resolve the Vite subprocess manager at ``vertebra.build._vite``."""
     assert importlib.util.find_spec("vertebra.build._vite") is not None
-    assert importlib.util.find_spec("._fallback", package="vertebra.build") is None

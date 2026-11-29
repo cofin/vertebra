@@ -82,6 +82,7 @@ from vertebra.agent.core.sse import (
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker, scoped_topic
 
 __all__ = [
+    "DEFAULT_TOOL_EXPOSURE",
     "FRAME_KIND_BATCH_REQUEST",
     "FRAME_KIND_NOTIFICATION",
     "FRAME_KIND_RESPONSE",
@@ -98,10 +99,10 @@ __all__ = [
     "CallerIdentity",
     "CancellationToken",
     "CursorPage",
-    "DEFAULT_TOOL_EXPOSURE",
     "GuardCallable",
     "GuardChain",
     "GuardProtocol",
+    "HubStreamBroker",
     "JSONRPCError",
     "JSONRPCException",
     "JSONRPCRequest",
@@ -110,7 +111,6 @@ __all__ = [
     "PermissionDeniedError",
     "ProgressCallback",
     "ProgressReporter",
-    "HubStreamBroker",
     "RateLimitExceededError",
     "RequireAuthenticated",
     "RequireRoles",
@@ -140,12 +140,12 @@ __all__ = [
     "authorize",
     "bind_agent_context",
     "current_agent_context",
-    "reset_agent_context",
     "decode_cursor",
     "encode_cursor",
     "execute_tool_calls",
     "paginate_sequence",
-    "tool",
+    "reset_agent_context",
     "resolve_stream_broker",
     "scoped_topic",
+    "tool",
 ]

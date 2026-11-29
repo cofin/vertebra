@@ -10,6 +10,7 @@ import msgspec
 
 from vertebra import __version__
 from vertebra.agent.core.context import current_agent_context
+from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.mrtr import MCPInputRequest, _check_request, _check_response
 from vertebra.agent.mcp.protocol import (
@@ -128,32 +129,9 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return next((value for key, value in headers.items() if key.lower() == name), None)
 
 
-def _sse_events(body: bytes) -> list[tuple[str | None, str]]:
-    """Split a buffered SSE body into ``(event, data)`` pairs with the WHATWG field rules."""
-    text = body.decode("utf-8", errors="replace").removeprefix("\ufeff")
-    events: list[tuple[str | None, str]] = []
-    event: str | None = None
-    data: list[str] = []
-    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        if not line:
-            if data:
-                events.append((event, "\n".join(data)))
-            event, data = None, []
-            continue
-        if line.startswith(":"):
-            continue
-        field, _, value = line.partition(":")
-        value = value.removeprefix(" ")
-        if field == "event":
-            event = value
-        elif field == "data":
-            data.append(value)
-    return events
-
-
 async def _events(response: bytes | HttpResponseStream) -> AsyncIterator[tuple[str | None, str]]:
     if isinstance(response, bytes):
-        for item in _sse_events(response):
+        for item in sse_events(response):
             yield item
         return
     while (batch := await response.next_events()) is not None:

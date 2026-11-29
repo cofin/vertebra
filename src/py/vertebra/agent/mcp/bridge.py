@@ -20,6 +20,7 @@ import msgspec
 
 from vertebra import __version__
 from vertebra._vertebra import AsyncGcpIdTokenCache
+from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.protocol import (
@@ -292,30 +293,6 @@ def _header_ci(headers: Mapping[str, str], target: str) -> str | None:
     return None
 
 
-def _parse_sse_events(data: bytes) -> list[str]:
-    """Parse text/event-stream bytes and extract all data payload blocks."""
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    events: list[str] = []
-    current_data: list[str] = []
-
-    for line in lines:
-        stripped = line.rstrip("\r")
-        if not stripped:
-            if current_data:
-                events.append("\n".join(current_data))
-                current_data = []
-            continue
-        if stripped.startswith(":"):
-            continue
-        if stripped.startswith("data:"):
-            payload = stripped[5:].lstrip()
-            current_data.append(payload)
-
-    if current_data:
-        events.append("\n".join(current_data))
-    return events
-
-
 async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
@@ -338,7 +315,7 @@ def _extract_protocol_version(resp: BridgeResponse) -> str | None:
     if resp.body:
         try:
             events = (
-                _parse_sse_events(resp.body)
+                [data for _, data in sse_events(resp.body, flush_at_end=True)]
                 if "text/event-stream" in (_header_ci(resp.headers, "content-type") or "")
                 else []
             )

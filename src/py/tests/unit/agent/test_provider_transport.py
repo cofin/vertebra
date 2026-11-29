@@ -134,7 +134,8 @@ async def test_provider_stream_close_during_pending_batch() -> None:
             server.url, headers={}, body=b"{}", dialect="openai_chat"
         )
         pending = asyncio.ensure_future(stream.next_batch())
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0)
+        assert not pending.done()
         with pytest.raises(RuntimeError, match="already awaited"):
             stream.next_batch()
         stream.close()

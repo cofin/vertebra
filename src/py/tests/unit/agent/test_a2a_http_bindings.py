@@ -1,13 +1,14 @@
 """Exercise native A2A HTTP wire contracts using official protobuf types."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping
+from collections.abc import AsyncIterable, Mapping
 from typing import Any, cast
 
 import pytest
 from a2a.types import a2a_pb2 as proto
 from google.protobuf.json_format import ParseDict
 
+from tests.unit.agent._sse import generator_stream
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.a2a.models import Message, Task, TaskStatus, TaskStatusUpdateEvent, TextPart
 from vertebra.agent.core.context import AgentContext, CallerIdentity
@@ -16,12 +17,6 @@ from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 headers = {"host": "agent.test", "a2a-version": "1.0.1"}
-
-
-def _stream(body: object) -> AsyncGenerator[bytes]:
-    """Return a Python SSE body, failing when a route returned bytes or a hub subscription."""
-    assert not isinstance(body, bytes) and hasattr(body, "__aiter__")
-    return cast("AsyncGenerator[bytes]", body)
 
 
 message = {"message": {"role": "ROLE_USER", "messageId": "m1", "parts": [{"text": "hello"}]}}
@@ -57,7 +52,7 @@ async def test_official_http_operations_keep_the_remote_trace(binding: str) -> N
                 async def consume(events: AsyncIterable[bytes]) -> list[bytes]:
                     return [event async for event in events]
 
-                assert len(await asyncio.create_task(consume(_stream(response)))) >= 2
+                assert len(await asyncio.create_task(consume(generator_stream(response)))) >= 2
                 assert TraceContext.current() == active
             spans = service.telemetry.span_exporter.drain_spans()
             rpc_span = next((span for span in spans if span.name == f"a2a.rpc.{operation}"), None)
@@ -283,7 +278,7 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
         )
         assert response_status == 200 and not isinstance(payload, bytes)
         assert len(service.stream_broker.active_stream_ids()) == 1
-        await asyncio.ensure_future(_stream(payload).aclose())
+        await asyncio.ensure_future(generator_stream(payload).aclose())
         assert service.stream_broker.active_stream_ids() == ()
         span = next(
             span for span in service.telemetry.span_exporter.get_spans() if span.name == "a2a.rpc.SendStreamingMessage"
@@ -633,9 +628,9 @@ async def test_v03_resubscribe_does_not_mutate_decoded_params(monkeypatch: pytes
         monkeypatch.setattr(routes_module, "decode_json", lambda _body: shared)
         status, _, stream = await handler.handle_request("POST", "/a2a", {**headers, "Last-Event-ID": first.id}, b"{}")
         assert status == 200 and not isinstance(stream, bytes)
-        frames = aiter(_stream(stream))
+        frames = aiter(generator_stream(stream))
         assert (await anext(frames)).startswith(b"id: evt-2\n")
-        await _stream(stream).aclose()
+        await generator_stream(stream).aclose()
         assert shared["params"] == {"taskId": task_id}
     finally:
         await service.aclose()
@@ -759,9 +754,9 @@ async def _operation(
         result = decode_json(payload)
         assert status == 200, result
         return result["result"] if binding == "JSONRPC" else result
-    frames = aiter(_stream(payload))
+    frames = aiter(generator_stream(payload))
     first = decode_json((await anext(frames)).removeprefix(b"data: ").strip())
-    await _stream(payload).aclose()
+    await generator_stream(payload).aclose()
     return first["result"] if binding == "JSONRPC" else first
 
 
@@ -946,7 +941,7 @@ async def test_stream_frames_are_built_from_bytes(binding: str, monkeypatch: pyt
             response = await handler.handle_request("POST", "/rest/message:stream", headers, encode_json_bytes(message))
         stream = response[2]
         assert not isinstance(stream, bytes)
-        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in _stream(stream)]
+        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in generator_stream(stream)]
         events = [frame["result"] for frame in frames] if binding == "JSONRPC" else frames
         parsed = [ParseDict(event, proto.StreamResponse()) for event in events]
         assert parsed[0].HasField("task")
@@ -964,7 +959,7 @@ async def test_rpc_stream_frames_carry_the_request_id() -> None:
         body = encode_json_bytes({"jsonrpc": "2.0", "id": 41, "method": "SendStreamingMessage", "params": message})
         _, _, stream = await handler.handle_request("POST", "/a2a", headers, body)
         assert not isinstance(stream, bytes)
-        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in _stream(stream)]
+        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in generator_stream(stream)]
         assert len(frames) >= 2
         assert all(frame["jsonrpc"] == "2.0" and frame["id"] == 41 and "result" in frame for frame in frames)
     finally:

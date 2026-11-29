@@ -541,7 +541,7 @@ class OAuthClient[T]:
 
         An injected client stays open. A later request creates a new owned client.
         """
-        self._loops.drain()
+        self._loops.clear()
         if self._owns_http and self._http is not None:
             client, self._http = self._http, None
             if isinstance(client, AsyncHttpClient):

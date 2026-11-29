@@ -7,7 +7,6 @@ import threading
 from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
-    AsyncIterable,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -17,7 +16,7 @@ from collections.abc import (
 )
 from functools import cache
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from urllib.parse import parse_qs, unquote
 
 import anyio
@@ -45,6 +44,7 @@ if TYPE_CHECKING:
     from vertebra._vertebra import TopicSubscription
     from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2AEventStream, A2ARequestHandler
     from vertebra.agent.core.identity import IdentitySource
+    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.framework import App
 
 __all__ = ("A2AHttpHandler",)
@@ -57,11 +57,7 @@ _NOT_FOUND = (404, {"Content-Type": "text/plain"}, b"Not Found")
 _RPC_PARSE_ERROR = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON payload"}}'
 
 
-class _ResponseStream(AsyncIterable[bytes], Protocol):
-    def aclose(self) -> Awaitable[None]: ...
-
-
-HttpResponse = tuple[int, dict[str, str], "bytes | _ResponseStream | TopicSubscription"]
+HttpResponse = tuple[int, dict[str, str], "bytes | StreamBody"]
 
 
 class _Operation(NamedTuple):
@@ -822,7 +818,7 @@ class A2AHttpHandler:
                 if method == "message/stream" and self.service.hub_broker is not None:
                     with contextlib.suppress(JSONRPCException):
                         hub_body = await self.service.stream_message_hub(params, context)
-                        return 200, dict(_V03_SSE_HEADERS), cast("_ResponseStream | TopicSubscription", hub_body)
+                        return 200, dict(_V03_SSE_HEADERS), hub_body
                 if method == "message/stream":
 
                     async def _stream_message_bytes() -> AsyncGenerator[bytes]:

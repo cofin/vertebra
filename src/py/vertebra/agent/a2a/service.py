@@ -317,6 +317,9 @@ class PushNotificationDispatcher:
     unless ``allow_insecure_webhooks`` is set: only that client checks every resolved address at
     connect time, so another requester could reach a host that re-resolves to an internal address.
     With ``allow_insecure_webhooks`` any ``AsyncHttpRequester`` is accepted.
+
+    ``clock`` returns the monotonic seconds that expire DNS validations, in-memory named configs,
+    and drop-warning throttling. It defaults to ``time.monotonic``; tests inject a fake clock.
     """
 
     def __init__(
@@ -331,6 +334,7 @@ class PushNotificationDispatcher:
         max_pending: int = 1024,
         delivery_shards: int = 4,
         dns_ttl_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if max_pending < 1 or delivery_shards < 1 or dns_ttl_seconds < 0:
             msg = "max_pending and delivery_shards must be positive and dns_ttl_seconds non-negative"
@@ -349,6 +353,7 @@ class PushNotificationDispatcher:
         self.max_pending = max_pending
         self.delivery_shards = delivery_shards
         self.dns_ttl_seconds = dns_ttl_seconds
+        self._clock = clock
         self._http_client = http_client
         self._owned_client: AsyncHttpClient | None = None
         self.key_prefix = key_prefix
@@ -520,7 +525,7 @@ class PushNotificationDispatcher:
             entry = self._targets.get(key)
             if entry is None:
                 return None
-            if entry[0] <= time.monotonic():
+            if entry[0] <= self._clock():
                 del self._targets[key]
                 return None
             self._targets.move_to_end(key)
@@ -533,7 +538,7 @@ class PushNotificationDispatcher:
         if lifetime <= 0:
             return
         with self._target_lock:
-            self._targets[key] = (time.monotonic() + lifetime, value)
+            self._targets[key] = (self._clock() + lifetime, value)
             self._targets.move_to_end(key)
             if len(self._targets) > _TARGET_CACHE_SIZE:
                 self._targets.popitem(last=False)
@@ -618,7 +623,7 @@ class PushNotificationDispatcher:
             if entry is None:
                 return {}
             expires_at, configs = entry
-            if expires_at is not None and expires_at <= time.monotonic():
+            if expires_at is not None and expires_at <= self._clock():
                 self._named_configs.pop(key, None)
                 return {}
             return dict(configs)
@@ -633,7 +638,7 @@ class PushNotificationDispatcher:
             else:
                 self._store.delete(key)
         elif configs:
-            now = time.monotonic()
+            now = self._clock()
             expired = [
                 name for name, (expires, _) in self._named_configs.items() if expires is not None and expires <= now
             ]
@@ -667,7 +672,7 @@ class PushNotificationDispatcher:
             state = self._delivery_state(loop)
             if state.pending >= self.max_pending:
                 self._dropped += 1
-                now = time.monotonic()
+                now = self._clock()
                 if now - self._last_drop_warning >= 1.0:
                     self._last_drop_warning = now
                     warn = True

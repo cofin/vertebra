@@ -662,13 +662,19 @@ def test_grpc_response_stream_streams_then_finishes_with_status(stream_capture: 
 def test_grpc_response_stream_concurrent_first_sends_put_headers_first(stream_capture: StreamCapture) -> None:
     """A send racing the first send waits until the headers frame is submitted."""
     stream = GrpcResponseStream(14)
-    racer = threading.Thread(target=stream.send, args=(b"second",))
+    sending = threading.Event()
+
+    def race() -> None:
+        sending.set()
+        stream.send(b"second")
+
+    racer = threading.Thread(target=race)
     recorded = stream_capture.frames
 
     def sink(req_id: int, status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
         if flags == _FIRST:
             racer.start()
-            time.sleep(0.2)
+            assert sending.wait(5)
         recorded.append((req_id, status, flags, dict(headers), body))
         return True
 

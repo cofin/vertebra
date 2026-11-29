@@ -13,7 +13,7 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, Literal, Self
@@ -210,17 +210,36 @@ class WorkflowPlanCheckpoint(WorkflowCheckpoint, frozen=True, gc=False, kw_only=
     reservations: dict[str, WorkflowReservation] = msgspec.field(default_factory=dict)
     errors: dict[str, str] = msgspec.field(default_factory=dict)
 
-    def to_stored(self) -> tuple[bytes, dict[str, bytes], bytes]:
+    def to_stored(
+        self, step_ids: Iterable[str] | None = None, *, include_plan: bool = True
+    ) -> tuple[bytes, dict[str, bytes], bytes | None]:
         """Encode the run state, each step output on its own, and the plan document.
 
         The three values are the `state`, `outputs`, and `plan` arguments of
         `WorkflowCheckpointStore.compare_and_swap`, in that order.
+
+        Args:
+            step_ids: Steps whose outputs are encoded; `None` encodes every output.
+            include_plan: Whether to encode the plan document; `False` leaves `None` in its place.
         """
+        outputs = self.node_outputs
         return (
-            _state_document(self),
-            {step_id: encode_json_bytes(output) for step_id, output in self.node_outputs.items()},
-            _plan_document(self),
+            self._state_document(),
+            {step_id: encode_json_bytes(outputs[step_id]) for step_id in (outputs if step_ids is None else step_ids)},
+            self._plan_document() if include_plan else None,
         )
+
+    def _state_document(self) -> bytes:
+        """Encode the fields that change as steps run, with no plan and no outputs."""
+        fields = msgspec.structs.asdict(self)
+        del fields["node_outputs"]
+        for name in _PLAN_DOCUMENT_FIELDS:
+            del fields[name]
+        return encode_json_bytes(fields)
+
+    def _plan_document(self) -> bytes:
+        """Encode the fields that change only when the plan is created or revised."""
+        return encode_json_bytes({name: getattr(self, name) for name in _PLAN_DOCUMENT_FIELDS})
 
     @classmethod
     def from_stored(cls, stored: "StoredCheckpoint") -> Self:
@@ -823,15 +842,10 @@ class _PlanRun:
         *,
         plan_changed: bool,
     ) -> bool:
-        outputs = {step_id: encode_json_bytes(checkpoint.node_outputs[step_id]) for step_id in changed_outputs}
         try:
+            state, outputs, plan = checkpoint.to_stored(changed_outputs, include_plan=plan_changed)
             return await self.store.compare_and_swap(
-                self.owner_id,
-                checkpoint.run_id,
-                store_revision,
-                _state_document(checkpoint),
-                outputs,
-                _plan_document(checkpoint) if plan_changed else None,
+                self.owner_id, checkpoint.run_id, store_revision, state, outputs, plan
             )
         except BaseException:
             self._head = None
@@ -1228,20 +1242,6 @@ class _PlanRun:
                 _LOGGER.warning("Workflow progress notification exceeded its timeout")
         except Exception as exc:
             _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__)
-
-
-def _state_document(checkpoint: WorkflowPlanCheckpoint) -> bytes:
-    """Encode the fields that change as steps run, with no plan and no outputs."""
-    fields = msgspec.structs.asdict(checkpoint)
-    del fields["node_outputs"]
-    for name in _PLAN_DOCUMENT_FIELDS:
-        del fields[name]
-    return encode_json_bytes(fields)
-
-
-def _plan_document(checkpoint: WorkflowPlanCheckpoint) -> bytes:
-    """Encode the fields that change only when the plan is created or revised."""
-    return encode_json_bytes({name: getattr(checkpoint, name) for name in _PLAN_DOCUMENT_FIELDS})
 
 
 def _ordered(value: Any) -> Any:

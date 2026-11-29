@@ -274,9 +274,12 @@ async def test_recheck_keeps_equal_room_and_denies_other_channel() -> None:
 
 async def test_close_removes_entry_and_expired_entries_are_pruned_on_open() -> None:
     """Close drops the entry, an open prunes sessions that expired without a close, and ids are unique."""
-    connections = RealtimeConnections([("/live", _mount(_fixed(LiveStateRoom("doc", Document()))))])
+    now = [time.time()]
+    connections = RealtimeConnections(
+        [("/live", _mount(_fixed(LiveStateRoom("doc", Document()))))], clock=lambda: now[0]
+    )
     await _open(connections, 1, _session(0.05))
-    await asyncio.sleep(0.1)
+    now[0] += 0.1
     await _open(connections, 2)
     assert len(connections) == 1
     duplicate = _open_body(2, session=encode_msgpack_bytes(_session()))

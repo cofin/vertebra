@@ -1,11 +1,21 @@
 """SSE body helpers shared by the agent wire tests."""
 
 import asyncio
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from types import ModuleType
+from typing import Any, Self, cast
 
-from vertebra._vertebra import TopicSubscription
+import pytest
 
-__all__ = ("FakeSharedStore", "python_stream")
+from vertebra._vertebra import (
+    TopicSubscription,
+    _sse_capture,
+    _sse_captured,
+    init_transport,
+    sse_drain_detached,
+)
+
+__all__ = ("FakeSharedStore", "HubCapture", "generator_stream", "python_stream")
 
 
 def python_stream(body: bytes | AsyncIterable[bytes] | TopicSubscription | None) -> AsyncIterator[bytes]:
@@ -22,6 +32,52 @@ def python_stream(body: bytes | AsyncIterable[bytes] | TopicSubscription | None)
     """
     assert body is not None and not isinstance(body, bytes | TopicSubscription)
     return aiter(body)
+
+
+def generator_stream(body: object) -> AsyncGenerator[bytes]:
+    """Return a Python SSE body that the caller can iterate and ``aclose``.
+
+    Args:
+        body: A route or controller response body.
+
+    Returns:
+        The body itself, typed as an async generator.
+
+    Raises:
+        AssertionError: If the body is buffered bytes, a hub ``TopicSubscription``, or lacks ``__aiter__``/``aclose``.
+    """
+    assert not isinstance(body, bytes | TopicSubscription)
+    assert hasattr(body, "__aiter__") and hasattr(body, "aclose")
+    return cast("AsyncGenerator[bytes]", body)
+
+
+class HubCapture:
+    """Embedded transport whose stream sink records hub control frames.
+
+    Args:
+        monkeypatch: Fixture used to force ``ready_module.hub_transport_ready`` to report a ready hub.
+        ready_module: Module whose ``hub_transport_ready`` is patched; ``None`` leaves readiness untouched.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch | None = None, ready_module: ModuleType | None = None) -> None:
+        self._monkeypatch = monkeypatch
+        self._ready_module = ready_module
+
+    def __enter__(self) -> Self:
+        init_transport()
+        _sse_capture()
+        sse_drain_detached()
+        if self._ready_module is not None:
+            assert self._monkeypatch is not None
+            self._monkeypatch.setattr(self._ready_module, "hub_transport_ready", lambda: True)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        _sse_capture(False)
+
+    def frames(self) -> list[dict[str, Any]]:
+        """Return the control frames captured since the transport was initialized."""
+        return _sse_captured()
 
 
 class FakeSharedStore:

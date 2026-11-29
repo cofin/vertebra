@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from typing import Any
 
 import msgspec
@@ -177,11 +177,14 @@ class RealtimeConnections:
     Frames and rechecks run on that loop; ``handle`` forwards to it when called on another loop.
     """
 
-    def __init__(self, mounts: Sequence[tuple[str, LiveStateTicketMount]]) -> None:
+    def __init__(
+        self, mounts: Sequence[tuple[str, LiveStateTicketMount]], *, clock: Callable[[], float] = time.time
+    ) -> None:
         """Attach each mount to the ingress at its prefix.
 
         Args:
             mounts: ``(prefix, mount)`` pairs, as ``collect_realtime_mounts`` returns them.
+            clock: Wall-clock seconds compared with session expiry when pruning; tests inject a fake clock.
         """
         self._mounts = tuple(sorted(mounts, key=lambda pair: len(pair[0]), reverse=True))
         for prefix, mount in self._mounts:
@@ -189,6 +192,7 @@ class RealtimeConnections:
         self._entries: dict[int, _Entry] = {}
         self._expiry: list[tuple[float, int]] = []
         self._lock = threading.Lock()
+        self._clock = clock
 
     def __len__(self) -> int:
         """Return the number of open connections."""
@@ -260,7 +264,7 @@ class RealtimeConnections:
         client_ip = bytes(view[10:ip_end]).decode("utf-8", "replace")
         origin = bytes(view[ip_end + 2 : origin_end]).decode("utf-8", "replace") or None
         session = bytes(view[origin_end + 2 : session_end]) or None
-        self._prune(time.time())
+        self._prune(self._clock())
         with self._lock:
             if conn_id in self._entries:
                 return 409, _EMPTY

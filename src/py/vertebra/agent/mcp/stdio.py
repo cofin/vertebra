@@ -18,6 +18,7 @@ import anyio.lowlevel
 import anyio.to_thread
 
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -58,9 +59,9 @@ async def run_stdio_server(
             relay_scope = scope
             try:
                 async for chunk in stream:
-                    for frame_bytes in _extract_sse_data_lines(chunk):
-                        if frame_bytes.strip():
-                            await _write_locked(frame_bytes)
+                    for _, frame in sse_events(chunk, flush_at_end=True):
+                        if frame.strip():
+                            await _write_locked(frame.encode("utf-8"))
             finally:
                 with contextlib.suppress(BaseException):
                     aclose = getattr(stream, "aclose", None)
@@ -165,25 +166,6 @@ def _extract_cancelled_key(decoded: Any) -> tuple[type[str] | type[int], str | i
     if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
         return (type(req_id), req_id)
     return None
-
-
-def _extract_sse_data_lines(chunk: bytes) -> list[bytes]:
-    payloads: list[bytes] = []
-    data_buf: list[str] = []
-    for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
-        line = raw_line.rstrip("\r")
-        if not line:
-            if data_buf:
-                payloads.append("\n".join(data_buf).encode("utf-8"))
-                data_buf.clear()
-            continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            data_buf.append(line[5:].lstrip())
-    if data_buf:
-        payloads.append("\n".join(data_buf).encode("utf-8"))
-    return payloads
 
 
 async def _default_stdout_writer(data: bytes) -> None:

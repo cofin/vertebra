@@ -9,7 +9,7 @@ import anyio
 import pytest
 
 from tests.unit._wire import StubRequester, WireResponse, WireServer
-from tests.unit.agent._sse import FakeSharedStore
+from tests.unit.agent._sse import FakeSharedStore, HubCapture
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.a2a import service as service_module
 from vertebra.agent.a2a.models import (
@@ -512,6 +512,13 @@ def _forbid_timers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(anyio, "sleep", forbidden)
 
 
+async def _assert_parked(pending: asyncio.Future[Any]) -> None:
+    """Give a pending read twenty loop turns, then require that it is still waiting."""
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not pending.done()
+
+
 @pytest.mark.anyio
 async def test_local_stream_delivers_events_without_timer_wakeups(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stream the snapshot, artifact, and final status from the subscription without a poll timer."""
@@ -529,7 +536,7 @@ async def test_local_stream_delivers_events_without_timer_wakeups(monkeypatch: p
     stream = service.send_streaming_message(message("timerless"), caller("alice"))
     snapshot = await anext(stream)
     pending = asyncio.ensure_future(anext(stream))
-    await asyncio.sleep(0.01)
+    await _assert_parked(pending)
     release.set()
     updates = [await asyncio.wait_for(pending, 2), *[event async for event in stream]]
 
@@ -560,7 +567,7 @@ async def test_subscriber_on_second_handle_ends_on_settlement(monkeypatch: pytes
     subscriber = two.subscribe_to_task(snapshot.task_id, who)
     assert (await anext(subscriber)).task_id == snapshot.task_id
     pending = asyncio.ensure_future(anext(subscriber))
-    await asyncio.sleep(0.01)
+    await _assert_parked(pending)
     release.set()
     final = await asyncio.wait_for(pending, 2)
 
@@ -625,9 +632,17 @@ async def test_duplicate_send_on_another_loop_waits_for_settlement(monkeypatch: 
     worker.start()
     try:
         assert await asyncio.get_running_loop().run_in_executor(None, started.wait, 2)
+        watching = asyncio.Event()
+        watch = service.task_store.watch_settlement
+
+        def watch_and_signal(*args: Any) -> None:
+            watch(*args)
+            watching.set()
+
+        monkeypatch.setattr(service.task_store, "watch_settlement", watch_and_signal)
         _forbid_timers(monkeypatch)
         duplicate = asyncio.ensure_future(service.send_message(request, who))
-        await asyncio.sleep(0.01)
+        await asyncio.wait_for(watching.wait(), 2)
         assert not duplicate.done()
         release.set()
         settled = await asyncio.wait_for(duplicate, 2)
@@ -893,8 +908,12 @@ async def test_insecure_webhooks_still_refuse_link_local_addresses_at_connect() 
 async def test_dns_validation_is_cached_for_the_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve a webhook host once per DNS TTL however many events are delivered."""
     lookups = _resolve_all_to(monkeypatch, "93.184.216.34")
+    now = [1000.0]
     dispatcher = PushNotificationDispatcher(
-        allow_insecure_webhooks=True, http_client=StubRequester(lambda *_: HttpResponse(204)), dns_ttl_seconds=0.2
+        allow_insecure_webhooks=True,
+        http_client=StubRequester(lambda *_: HttpResponse(204)),
+        dns_ttl_seconds=0.2,
+        clock=lambda: now[0],
     )
     dispatcher.add_config("task", PushNotificationConfig(url="https://hooks.example.test/a2a"), "owner")
     for index in range(50):
@@ -903,7 +922,7 @@ async def test_dns_validation_is_cached_for_the_ttl(monkeypatch: pytest.MonkeyPa
         await dispatcher.drain()
     assert lookups == ["hooks.example.test"]
 
-    await asyncio.sleep(0.25)
+    now[0] += 0.25
     dispatcher.enqueue("task", _artifact_event("task", 50), owner_id="owner")
     with anyio.fail_after(5):
         await dispatcher.drain()
@@ -1023,30 +1042,10 @@ async def test_list_tasks_total_counts_filtered_tasks(context_id: str | None, ex
     await service.aclose()
 
 
-class _A2AHub:
-    """Embedded transport with the hub ready and control frames captured."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from vertebra._vertebra import _sse_capture, init_transport, sse_drain_detached
-
-        init_transport()
-        _sse_capture()
-        sse_drain_detached()
-        monkeypatch.setattr(service_module, "hub_transport_ready", lambda: True)
-
-    def frames(self) -> list[dict[str, Any]]:
-        from vertebra._vertebra import _sse_captured
-
-        return _sse_captured()
-
-
 @pytest.fixture
 def a2a_hub(monkeypatch: pytest.MonkeyPatch) -> Any:
-    from vertebra._vertebra import _sse_capture
-
-    capture = _A2AHub(monkeypatch)
-    yield capture
-    _sse_capture(False)
+    with HubCapture(monkeypatch, service_module) as capture:
+        yield capture
 
 
 def test_close_wire_stream_releases_a_task_id_that_contains_colons(a2a_hub: Any) -> None:

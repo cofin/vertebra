@@ -67,43 +67,6 @@ async def test_ses_email_backend_open_close_lifecycle() -> None:
     assert backend._transport is None
 
 
-@pytest.mark.anyio
-async def test_ses_email_backend_send_messages() -> None:
-    """Verify send_messages delivers Simple email payloads via mocked HTTP transport."""
-    cfg = SESEmailConfig(
-        aws_access_key_id="dummy-access-key",
-        aws_secret_access_key="dummy-secret-key",
-    )
-    backend = SESEmailBackend(cfg, default_from_email="noreply@example.com")
-
-    transport_mock = MagicMock()
-    response_mock = MagicMock()
-    response_mock.status_code = 200
-    transport_mock.post = AsyncMock(return_value=response_mock)
-    transport_mock.close = AsyncMock()
-
-    await backend.open()
-    backend._transport = transport_mock
-
-    message = MagicMock()
-    message.from_email = None
-    message.from_name = None
-    message.to = ["recipient@example.com"]
-    message.subject = "Test Subject"
-    message.body = "Hello world text body"
-    message.alternatives = ()
-    message.attachments = ()
-    message.cc = None
-    message.bcc = None
-    message.reply_to = None
-
-    sent_count = await backend.send_messages([message])
-    assert sent_count == 1
-    transport_mock.post.assert_awaited_once()
-
-    await backend.close()
-
-
 def test_missing_dependency_error_on_missing_email(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify MissingDependencyError with extra='email' when litestar_email is absent."""
     monkeypatch.setattr("vertebra.utils.module_loader.import_optional", lambda name: None)

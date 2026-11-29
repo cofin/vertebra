@@ -10,6 +10,7 @@ from typing import Any
 import anyio
 import pytest
 
+from tests.unit.agent._cache_doubles import CountingCacheStore, YieldingCacheStore
 from tests.unit.agent._sse import python_stream
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import JSONRPCError, JSONRPCException
@@ -159,32 +160,12 @@ async def test_task_promotion_polling_and_cancel_wire_contract() -> None:
         await core.aclose()
 
 
-class _YieldingCacheStore(AsyncCacheStore):
-    """Memory cache store that yields to the event loop before each call, as a remote backend does."""
-
-    async def get(self, key: str) -> bytes | None:
-        await anyio.lowlevel.checkpoint()
-        return await super().get(key)
-
-    async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
-        await anyio.lowlevel.checkpoint()
-        await super().set(key, value, ttl=ttl)
-
-    async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
-        await anyio.lowlevel.checkpoint()
-        return await super().add(key, value, ttl=ttl)
-
-    async def incr(self, key: str, delta: int = 1) -> int:
-        await anyio.lowlevel.checkpoint()
-        return await super().incr(key, delta)
-
-
 def _task_workers(shared: bool) -> tuple[MCPTaskStore, MCPTaskStore]:
     """Return two task-store handles: two cache workers over one cache, or one memory store twice."""
     if not shared:
         store = MCPTaskStore()
         return store, store
-    cache = _YieldingCacheStore("memory://", key_prefix="task-race-test:")
+    cache = YieldingCacheStore("memory://", key_prefix="task-race-test:")
     return CacheMCPTaskStore(cache), CacheMCPTaskStore(cache)
 
 
@@ -538,46 +519,14 @@ async def test_cache_task_store_expires_by_record_lifetime() -> None:
     assert await store.prune_expired() == 0
 
 
-class _CountingCacheStore(AsyncCacheStore):
-    """Memory cache store that counts calls by name."""
-
-    calls: list[str]
-
-    def record(self, name: str) -> None:
-        if not hasattr(self, "calls"):
-            self.calls = []
-        self.calls.append(name)
-
-    async def get(self, key: str) -> bytes | None:
-        self.record("get")
-        return await super().get(key)
-
-    async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
-        self.record("set")
-        await super().set(key, value, ttl=ttl)
-
-    async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
-        self.record("add")
-        return await super().add(key, value, ttl=ttl)
-
-    async def incr(self, key: str, delta: int = 1) -> int:
-        self.record("incr")
-        return await super().incr(key, delta)
-
-    async def touch(self, key: str, *, ttl: float | None = None) -> bool:
-        self.record("touch")
-        return await super().touch(key, ttl=ttl)
-
-
 @pytest.mark.anyio
 async def test_cache_task_store_bounds_cache_calls_per_operation() -> None:
     """``create`` costs at most four cache calls and a transition exactly the four lease steps."""
-    cache = _CountingCacheStore("memory://", key_prefix="task-count-test:")
+    cache = CountingCacheStore("memory://", key_prefix="task-count-test:")
     store = CacheMCPTaskStore(cache)
-    cache.record("start")
     task = await store.create("counted", "owner")
-    assert len(cache.calls) - 1 <= 4
-    cache.calls = []
+    assert len(cache.calls) <= 4
+    cache.calls.clear()
     await store.complete(task.task_id, {"content": []})
     assert cache.calls == ["get", "add", "get", "set"]
 
