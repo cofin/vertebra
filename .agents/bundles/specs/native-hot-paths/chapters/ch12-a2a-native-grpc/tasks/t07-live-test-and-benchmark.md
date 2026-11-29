@@ -131,14 +131,17 @@ The nine A2A tests and the three native-route tests pass in both topologies; the
 - `test_vertebra_server.py` passes with the refactored fixture (32 tests, both topologies).
 - `tools/benchmarks/a2a_grpc.py` runs both bindings, or one with `--binding grpcio|ingress`.
 
-Measured (grpcio binding, embedded host Python 3.12.13, load average 8.1):
+### Measured
+
+`python -m tools.benchmarks.a2a_grpc` with `VERTEBRA_SERVER_BINARY` set to a release `vertebra-server` (`cargo build --release -p vertebra-http --bin vertebra-server --features python,tls,compression,http3`, linked to the venv Python) and a release `_vertebra` (`maturin develop --uv --release`), embedded topology, macOS arm64 M1 Max, CPython 3.12.13, 2026-11-29, load average 2.3 at start, no other work running. Two runs (the `build` field is the path of the release binary copied out of `src/rs/target/release`):
 
 ```json
-{"grpcio":{"send_message_p50_us":881.0,"send_message_p99_us":1941.1,"stream_event_us":64.05},"ingress":null,"topology":"embedded","python":"3.12.13","build":"auto"}
+{"grpcio":{"send_message_p50_us":563.0,"send_message_p99_us":791.7,"stream_event_us":58.49},"ingress":{"send_message_p50_us":357.6,"send_message_p99_us":467.8,"stream_event_us":39.36},"topology":"embedded","python":"3.12.13","build":"/private/tmp/claude-501/-Users-cody-Code-calderous-vertebra/6c09d0af-3245-4a3b-a96f-06a4ee324751/scratchpad/m/bin/vertebra-server-cur"}
+{"grpcio":{"send_message_p50_us":561.4,"send_message_p99_us":700.3,"stream_event_us":58.42},"ingress":{"send_message_p50_us":372.4,"send_message_p99_us":486.8,"stream_event_us":39.19},"topology":"embedded","python":"3.12.13","build":"/private/tmp/claude-501/-Users-cody-Code-calderous-vertebra/6c09d0af-3245-4a3b-a96f-06a4ee324751/scratchpad/m/bin/vertebra-server-cur"}
 ```
 
-Measured with `python -m tools.benchmarks.a2a_grpc` on the default build (load average 4.6): ingress `SendMessage` p50 456 µs, p99 827 µs, 47.4 µs per stream event; grpcio p50 628 µs, p99 1,199 µs, 61.0 µs per stream event. Ingress beats grpcio on every figure.
+The grpcio binding is the before and the ingress the after. Ingress `stream_event_us` (39.2 to 39.4) is lower than grpcio (58.4 to 58.5), and ingress `send_message_p50_us` (358 to 372) is also lower than grpcio (561 to 563), so no profile is required. The release build covers `_vertebra` and the server binary; the other extensions stay on their debug builds because the benchmark does not load them.
 
-- Remaining: the acceptance criteria require the benchmark JSON from a release build (`make build`) under a `Measured` heading, with grpcio as before and the ingress as after. Run it on a machine where rebuilding every extension does not disturb other work.
+- Remaining: none.
 
 [^chapter-spec]: [Chapter spec](../spec.md).

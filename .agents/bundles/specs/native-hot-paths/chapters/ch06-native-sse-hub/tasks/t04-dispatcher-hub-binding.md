@@ -152,8 +152,19 @@ The registry tests and the SHM reader ordering test live in `src/dispatcher/test
 
 `server.rs`, `dispatcher/streams.rs`, `shm.rs`, and `shm_reader.rs` were also being edited by ch08 (close-sink notices); the edits were applied as targeted insertions on top of theirs.
 
-Verification: `cargo test --lib dispatcher::tests` 27 passed; `--test it sse_hub` 30 passed; `--test it backpressure_streams` 4 passed; clippy clean. The `server_throughput` before/after was not run.
+Verification: `cargo test --lib dispatcher::tests` 27 passed; `--test it sse_hub` 30 passed; `--test it backpressure_streams` 4 passed; clippy clean.
 
-- Remaining: the `server_throughput` comparison in the acceptance criteria. Run `cargo bench -p vertebra-http --bench server_throughput` on `dd43135e` and on the current tree on a quiet host and record both unary figures here. The binding code and tests are in `f77a6fe2`.
+`server_throughput` before/after: `cargo bench -p vertebra-http --features tls,http3,compression --bench server_throughput -- --warm-up-time 1 --measurement-time 5`, built in the release-derived bench profile for `dd43135e` (worktree, own target directory) and the current tree, run interleaved twice on a quiet host (macOS arm64 M1 Max, 2026-11-29, load average 1.9 at start; the multi-threaded benches lift it to about 3.5). Medians, run 1 / run 2:
+
+| Benchmark | Before (`dd43135e`) | After |
+| --- | --- | --- |
+| `router/lookup_static_100_routes` | 15.88 / 15.92 ns | 15.57 / 15.80 ns |
+| `direct_dispatch/http11_concurrent_1000` | 10.88 / 10.87 ms | 11.05 / 10.85 ms |
+| `bridge_dispatch/http11_concurrent_1000` | 12.63 / 12.56 ms | 12.91 / 12.96 ms |
+| `bridge_dispatch_adaptive/http11_concurrent_1000` | 12.73 / 12.72 ms | 12.78 / 12.71 ms |
+
+Direct and adaptive dispatch are unchanged within noise. Bridge dispatch reads 2.2 to 3.1 percent higher in both runs; the after intervals are wide (12.75 to 13.22 ms) and Criterion reports no significant change between runs of the same tree, so this is at the edge of noise rather than a clear regression.
+
+- Remaining: none. The binding code and tests are in `f77a6fe2`.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.3.

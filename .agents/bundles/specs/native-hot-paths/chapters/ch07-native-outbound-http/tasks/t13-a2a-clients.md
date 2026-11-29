@@ -101,6 +101,16 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_lifecycle.py src/py/tes
 
 - `agent/bridges/mcp.py` moved to the native client (one owned `AsyncHttpClient` per bridge, `AsyncHttpRequester` parameters); `test_a2a_bridge_wire.py` runs on `WireServer`/`StubRequester`.
 - `PushNotificationDispatcher` delivers through one owned `AsyncHttpClient(timeout_s=10.0, follow_redirects=False)` with `address_policy="public"` unless `allow_insecure_webhooks` is set, sends to the original URL, and catches `HttpClientError` (`862808b7`). `test_a2a_lifecycle.py`, `test_a2a_protocol.py`, and `a2a_conformance_app.py` run on the native client, and the `httpx2` extra is gone.
-- Remaining: the delivery measurement. Time 1,000 sequential deliveries to `WireServer` through the owned client, with ch04's pooled `httpx2` client from `60b84ac5` as the before figure, and record both here. The code and tests are in `862808b7`.
+- Delivery measurement, `PushNotificationDispatcher.dispatch` awaited per event (one `TaskArtifactUpdateEvent`, 204 reply). Method: `WireServer` (the in-repo asyncio loopback server, same event loop as the client) answering every request; 20 warm-up calls, then 1,000 sequential awaited calls, five rounds with a fresh client each, best and median of the five. The current tree runs on a release `_vertebra`. The pooled `httpx2` before runs the Python package from its commit with the same release `_vertebra` (the HTTP path is pure Python `httpx2`); the `dd43135e` run uses that commit's worktree and its own release `_vertebra`. macOS arm64 (M1 Max), CPython 3.12.13, 2026-11-29, load average 1.9 to 2.5, no other work running.
+
+  | Client | µs per delivery (best / median) | Connections for 5,100 deliveries |
+  | --- | --- | --- |
+  | `dd43135e`, new `httpx.AsyncClient` per delivery | 4,430.6 / 11,134.0 | 5,099 |
+  | ch04 pooled `httpx2` client (`60b84ac5`) | 350.2 / 376.2 | 5 |
+  | Owned native `AsyncHttpClient` (current) | 102.9 / 105.8 | 5 |
+
+  The native client is 3.4 times faster than the pooled `httpx2` client and 43 times faster than the per-delivery client, whose cost is `httpx.AsyncClient` construction (about 5 ms each for its TLS context). The `dd43135e` path dropped one delivery to a suppressed connect error in 5,000.
+
+- Remaining: none. The code and tests are in `862808b7`.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3, 2.7, and 2.13.

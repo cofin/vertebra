@@ -149,8 +149,15 @@ Done.
 
 Verification: `cargo test -p vertebra-http --test it streaming_body` (31 pass, including `close_sink_fires_when_receiver_drops`, `close_sink_silent_on_normal_finish`, and `shm_dispatcher_reports_closed_stream_to_its_worker_ring`), `cargo test -p vertebra-core --test it shm_streaming` (5 pass, including `closed_stream_ring_round_trip_and_overflow` and an inherited-view test), `cargo test -p vertebra-py --lib transport` (7 pass), `pytest test_ffi.py -k grpc` (includes `test_grpc_response_stream_closed_after_sink_reports_close`), clippy clean. Live: `test_native_route_deadline_and_client_cancel` in `src/py/tests/integration/server/test_a2a_grpc_ingress.py` cancels a held native stream and sees its source released within two seconds in both topologies.
 
-Measured (debug extension, load average 9–12, 1,000,000 calls): `closed` before headers 151 ns; embedded `closed` after headers with a Python no-op sink 888 ns. The SHM release-build figure is not measured: an in-process SHM transport needs inherited ring descriptors, and release builds of the shared extension were not run on the shared machine.
+Measured on release builds (release `vertebra-server` and `_vertebra`, macOS arm64 M1 Max, CPython 3.12.13, 2026-11-29, load average 1.9 to 2.5, no other work running). A live `vtb run --workers 1` app serves a `POST` route that creates `GrpcResponseStream(request.request_id, "application/grpc")`, sends one message (which registers the stream in SHM mode), times 1,000,000 `stream.closed` reads with `time.perf_counter_ns`, then times 1,000,000 reads on a second stream that has sent nothing, and finishes. The SHM topology inherits its ring descriptors from the supervisor, so the SHM figure reads the real closed-stream ring. Five requests per topology:
 
-- Remaining: the SHM `closed` figure on a release build (bound: under 200 ns). Build the extension in release mode with inherited ring descriptors, time 1,000,000 `closed` calls on an open SHM stream, and record it here. The close-notice code is in `f77a6fe2`.
+| Topology | `closed` after headers | `closed` before headers |
+| --- | --- | --- |
+| SHM | 30.8 to 31.0 ns | 22.9 to 23.0 ns |
+| Embedded (probe frame to the real ingress) | 116.2 to 116.6 ns | 22.5 to 22.6 ns |
+
+The SHM call is 31 ns, under the 200 ns bound.
+
+- Remaining: none. The close-notice code is in `f77a6fe2`.
 
 [^chapter-spec]: [Chapter spec](../spec.md).

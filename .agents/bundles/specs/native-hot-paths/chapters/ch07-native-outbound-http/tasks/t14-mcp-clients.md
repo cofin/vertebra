@@ -98,8 +98,16 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_client_wire.py src/py/t
 - An injected client that follows redirects raises `ValueError` at construction: the native client has no per-request redirect override, and the bearer token must not follow a redirect.
 - The stdio bridge's `PooledBridgeTransport` uses the native client; `UrllibBridgeTransport` is removed. The bridge keeps a small local line splitter (`_iter_lines`) because its relay needs the SSE `id:` field, which `next_events()` does not expose.
 - `test_mcp_cli.py` bridge tests updated (urllib cases removed, thread-hop test kept against the pooled transport).
-- Measurement proxy: sequential loopback requests cost 230 µs on the native client against 506 µs on `httpx2.AsyncClient` (t04 bench); no dedicated `tools/call` loop is recorded. Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
+- `tools/call` measurement, stateless `MCPStreamableHttpClient.call("tools/call", ...)` against a JSON reply. Method: `WireServer` (the in-repo asyncio loopback server, same event loop as the client) answering every request; 20 warm-up calls, then 1,000 sequential awaited calls, five rounds with a fresh client each, best and median of the five. The current tree runs on a release `_vertebra`. The pooled `httpx2` before runs the Python package from its commit with the same release `_vertebra` (the HTTP path is pure Python `httpx2`); the `dd43135e` run uses that commit's worktree and its own release `_vertebra`. macOS arm64 (M1 Max), CPython 3.12.13, 2026-11-29, load average 1.9 to 2.5, no other work running.
 
-- Remaining: the measurement in the acceptance criteria. Time 1,000 sequential `tools/call` round trips against `WireServer`, with ch03's pooled `httpx2` client from `11dfa042` as the before figure, and record both here. The client code and tests are in `ff7215b3` and `1c45da59`.
+  | Client | µs per call (best / median) | Connections for 5,100 calls |
+  | --- | --- | --- |
+  | `dd43135e`, new `httpx.AsyncClient` per call | 4,439.1 / 4,453.9 | 5,099 |
+  | ch03 pooled `httpx2` client (`11dfa042`) | 524.9 / 526.1 | 5 |
+  | Owned native `AsyncHttpClient` (current) | 174.6 / 176.6 | 5 |
+
+  The native client is 3.0 times faster than the pooled `httpx2` client and 25 times faster than the per-call client. The `dd43135e` per-call client hits an intermittent `httpx.ConnectError` (one in 5,000 calls); the run that produced its row counts and skips failures. The `WireServer` handler runs on the same loop and is part of every figure.
+
+- Remaining: none. The client code and tests are in `ff7215b3` and `1c45da59`.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3 and 2.7.

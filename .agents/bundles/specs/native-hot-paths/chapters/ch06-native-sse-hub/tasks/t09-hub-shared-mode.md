@@ -135,7 +135,9 @@ Concurrent publishers on one topic keep every event: the hub records applied seq
 
 Tests (fake Redis-like store in `test_core_and_observability.py`): store-sequence publish without I/O on the caller, relay delivery with the same sequence, prelude and `resume_seq` from the log, exceeded stream for a missing cursor, per-topic order under batching, append failure staying live, memory store refused; `test_relay_listener_rejects_non_driver_schemes`. No live Redis/Valkey run exists yet: Docker was unavailable when the live test was attempted.
 
-- Remaining: a live Redis and Valkey run of shared mode. It needs Docker, which this host lacks. The acceptance measurement is also open: time 1,000 `publish` calls with the fake store adding 100 µs per append and record the per-call cost on the caller (bound: under 2 µs). The shared-mode code is in `fa1fc070`, with the relayed-event fix in `01537719`.
+- Measured (release `_vertebra`, macOS arm64 M1 Max, CPython 3.12.13, 2026-11-29, load average 1.9 to 2.5, no other work running): 1,000 `HubStreamBroker.publish` calls in shared mode against a fake Redis-like store whose `append_capped` awaits `asyncio.sleep(100e-6)`, timed on the caller with the embedded transport capturing hub frames, seven fresh brokers. Caller cost 0.65 µs per `publish` (median and minimum), under the 2 µs bound. The writer drains the 1,000 appends in the background in a median 149.6 ms. For reference, awaiting the same append on the caller costs 146.2 µs per call (asyncio sleep granularity), which is what a publish that waited on the store would pay.
+
+- Remaining: a live Redis and Valkey run of shared mode. It needs Docker, which this host lacks. The shared-mode code is in `fa1fc070`, with the relayed-event fix in `01537719`.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.9.
 [^topologies]: [Runtime topologies and Python embedding](../../../../../knowledge/architecture/runtime/topologies-and-embedding.md).

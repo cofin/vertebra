@@ -99,24 +99,23 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 
 ## Notes & Discoveries
 
-Baseline on unchanged production code (`dd43135e` plus the working tree), macOS arm64, `--warm-up-time 1 --measurement-time 3`. Values are the centre of Criterion's `time: [low estimate high]` line. Other workers were compiling during both runs (load average 24 to 40), so the filesystem scenarios carry wide intervals and both runs are listed.
+Baseline on unchanged production code: `dd43135e` in a worktree with its own target directory, carrying this bench with `isolated_state` setting `ServerConfig.discovery` as `HashMap<String, String>` (path to body, so the document has no extra headers). Release-derived bench profile, `--features tls,http3,compression`, `--warm-up-time 1 --measurement-time 3`, macOS arm64 (M1 Max), 2026-11-29, load average 1.9 at start with no other work running. Values are the centre of Criterion's `time: [low estimate high]` line; the two runs are interleaved with the current tree's runs.
 
 | Scenario id | Run 1 | Run 2 |
 | --- | --- | --- |
-| `discovery_get` | 392.78 ns | 403.20 ns |
-| `discovery_not_modified` | 409.48 ns | 450.41 ns |
-| `asset_fingerprinted_200` | 159.09 µs | 183.56 µs |
-| `asset_not_modified` | 365.48 µs | 129.80 µs |
-| `asset_wasm_200` | 1.1446 ms | 524.66 µs |
-| `asset_wasm_head` | 605.08 µs | 698.06 µs |
-| `spa_navigation` | 155.28 µs | 126.48 µs |
-| `frontend_miss` | 3.7536 µs | 2.3561 µs |
-| `isolation_off_route_miss` | 652.37 ns | 269.02 ns |
+| `discovery_get` | 351.34 ns | 347.28 ns |
+| `discovery_not_modified` | 385.53 ns | 376.76 ns |
+| `asset_fingerprinted_200` | 88.576 µs | 88.292 µs |
+| `asset_not_modified` | 67.272 µs | 67.367 µs |
+| `asset_wasm_200` | 260.29 µs | 249.08 µs |
+| `asset_wasm_head` | 258.65 µs | 248.76 µs |
+| `spa_navigation` | 70.595 µs | 69.215 µs |
+| `frontend_miss` | 2.0380 µs | 2.0655 µs |
+| `isolation_off_route_miss` | 226.23 ns | 227.21 ns |
 
 - `asset_wasm_head` costs as much as `asset_wasm_200` because the HEAD path reads the whole 4 MiB file and then drops the body.
 - The bench sets `ServerConfig.discovery` as `HashMap<String, String>`, the type on unchanged code. t02 changes that field to `Vec<DiscoveryDocumentConfig>` and must update `isolated_state` in `benches/static_serving.rs` in the same edit.
 - The manifest fixture holds the `index.html` entry (three imports, two CSS files) plus one record per imported chunk, so the SPA response emits the full `Link` header set. Only `assets/index-a1b2c3d4.js` exists on disk; the other manifest files are never requested.
 - The `.br` and `.gz` sidecars hold filler bytes. The server never decodes them.
-- A comparison run for later tasks needs a quiet machine; the two runs above differ by more than 2x on four scenarios.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

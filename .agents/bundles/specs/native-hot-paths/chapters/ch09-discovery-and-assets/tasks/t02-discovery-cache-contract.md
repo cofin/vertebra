@@ -156,9 +156,17 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 - Passing: verification commands 1, 2, and 4 (15 lib tests, 3 standalone tests, nine bench scenarios in `--test` mode), `cargo fmt --all -- --check`, and clippy with `--lib --bins --benches --test mcp_discovery_bridge_tests --features tls,http3,compression -- -D warnings`.
 
 - `tests/it/server.rs` builds `discovery` as `Vec<DiscoveryDocumentConfig>`. `cargo test -p vertebra-http --features tls,http3,compression --test it -- mcp_discovery_bridge assets_and_observability streaming_body` passes (30 passed, 0 failed), so verification command 3 passes.
-- After-t02/t04 medians (load average 46 and 26, so the 15 percent t04 check is not evidence): `discovery_get` 521.31 ns and 572.48 ns, `discovery_not_modified` 574.57 ns and 568.10 ns, `isolation_off_route_miss` 253.56 ns and 322.54 ns. The t01 baseline was 393 to 403 ns for `discovery_get`; the rise matches `serve` cloning the full `HeaderMap` built at registration, and a quiet-machine run is needed before reading it as a regression.
+- Quiet-host comparison (release-derived bench profile, `--warm-up-time 1 --measurement-time 3`, `dd43135e` worktree and current tree interleaved twice, macOS arm64 M1 Max, 2026-11-29, load average 1.9 at start, no other work running). The t01 baseline is the `dd43135e` run recorded in t01; it registers the document without the `mcp-protocol-version` header the current bench adds.
+
+  | Scenario id | t01 baseline (run 1 / run 2) | Current tree (run 1 / run 2) | Change |
+  | --- | --- | --- | --- |
+  | `discovery_get` | 351.34 / 347.28 ns | 485.88 / 483.53 ns | +38 percent |
+  | `discovery_not_modified` | 385.53 / 376.76 ns | 524.32 / 524.90 ns | +37 percent |
+  | `isolation_off_route_miss` | 226.23 / 227.21 ns | 246.44 / 247.68 ns | +9 percent |
+
+  All three are outside their bounds (15, 15, and 5 percent), and the rise holds on a quiet host. A `sample` of the `discovery_get` bench shows `HeaderMap::clone` from `WellKnownDiscoveryCache::serve` (`headers: doc.headers.clone()`) plus the matching `HeaderMap` bucket drops at about 11 percent of busy samples, `serve` itself at 3 percent, and SipHash for the entry lookup at 1 percent; the rest is inlined `dispatch_request_inner`, which also writes the registered headers that the baseline document does not carry. Removing the per-request `HeaderMap` clone recovers roughly 50 ns of the 135 ns rise.
 - `cargo clippy -p vertebra-http --all-targets --features tls,http3,compression -- -D warnings` stops in `vertebra-core/src/bridge.rs::put_realtime_grant` (`clippy::result_large_err`, ch08 code). Without `-D warnings`, the only `vertebra-http` warning is `clippy::type_complexity` in `tests/it/realtime.rs` (ch08). No ch09 file warns.
 
-- Remaining: `discovery_get` and `discovery_not_modified` are 30 to 45 percent above the t01 baseline, outside the 15 percent bound, and `isolation_off_route_miss` sits inside run-to-run noise. All runs so far were at load average 26 to 46. Run the `discovery|isolation_off` bench filter for t01 (`843fb8ec`) and the current tree on a quiet host and record both here. If the rise holds, `serve` stops cloning the registered `HeaderMap` per request. The contract code is in `843fb8ec` and `766d0986`.
+- Remaining: `discovery_get` (+38 percent) and `discovery_not_modified` (+37 percent) exceed the 15 percent bound and `isolation_off_route_miss` (+9 percent) exceeds the 5 percent bound on a quiet host. `serve` stops cloning the registered `HeaderMap` per request (share it behind an `Arc` or write the headers into the response from a borrowed slice), then the bench is re-run; whatever remains after that is restated through `/flow:revise ch09-discovery-and-assets`. The contract code is in `843fb8ec` and `766d0986`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

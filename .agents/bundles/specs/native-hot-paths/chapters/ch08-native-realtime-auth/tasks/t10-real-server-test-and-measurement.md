@@ -115,17 +115,17 @@ uv run --no-sync python -m tools.benchmarks.realtime_fanout
 - Done: `test_realtime_ingress.py` with all eleven matrix tests running in both topologies (21 passed, zero skips, 49 s); `websockets>=15.0` in the `test` group of `pyproject.toml`; `uv.lock` gains the four `websockets` entries under the project's `dev`/`test` requirements and nothing else. The local `uv` (0.10.10) rewrites every marker of a revision-5 lock, so the entries were added by hand; `uv lock --check` fails with that `uv` on the unmodified lock too.
 - The `live.test.ts` case is parametrized: a server that selects `vertebra.livestate.v1` opens the transport, and one that selects the ticket item closes it without sending a frame.
 - The debug `vertebra-server` in `src/rs/target/debug` links Python 3.13 when built without `PYO3_PYTHON`. The run used a binary built with `PYO3_PYTHON=.venv/bin/python CARGO_TARGET_DIR=src/rs/target/rt-py312` and `VERTEBRA_SERVER_BINARY` pointing at it. `make dev` exports `PYO3_PYTHON` and produces a matching binary.
-- Fan-out table from `uv run --no-sync python -m tools.benchmarks.realtime_fanout` (debug server, load average 12.6):
+- Fan-out table from `uv run --no-sync python -m tools.benchmarks.realtime_fanout` with `VERTEBRA_SERVER_BINARY` set to a release `vertebra-server` (`--features python,tls,compression,http3`, linked to the venv Python) and a release `_vertebra`, macOS arm64 M1 Max, CPython 3.12.13, 2026-11-29, load average 2.3 to 3.3, no other work running:
 
 | Measurement | Value |
 | --- | --- |
-| ASGI worker time per 5 KB publication, 1 subscriber | 305 ns |
-| ASGI worker time per 5 KB publication, 100 subscribers | 26,926 ns |
-| ASGI worker time per 5 KB publication, 1,000 subscribers | 250,027 ns |
-| Ingress worker time per `LiveStateTicketMount.publish` | 6,856 ns |
-| Ingress deliveries per second, 200 sockets | 191,446 |
-| Ingress median delivery latency, 200 sockets | 524.65 ms |
-| Ticket POST median round trip | 0.39 ms |
+| ASGI worker time per 5 KB publication, 1 subscriber | 291 ns |
+| ASGI worker time per 5 KB publication, 100 subscribers | 26,607 ns |
+| ASGI worker time per 5 KB publication, 1,000 subscribers | 240,891 ns |
+| Ingress worker time per `LiveStateTicketMount.publish` | 2,416 ns |
+| Ingress deliveries per second, 200 sockets | 200,008 |
+| Ingress median delivery latency, 200 sockets | 508.68 ms |
+| Ticket POST median round trip | 0.22 ms |
 
 - The ingress publish cost does not depend on the subscriber count; the ASGI cost grows linearly with it. The median latency measures a burst of 1,000 publications read by 200 sockets in one Python client process, so it is dominated by the client's read queue.
 

@@ -196,10 +196,20 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 - Design change: symlinked files inside the root are indexed; symlinked directories are not followed, which rules out walk cycles.
 - `AssetManager::build(static_dir, dev_proxy_url, config, max_indexed_files)` is the private constructor the limit test calls; `with_config` passes `MAX_INDEXED_FILES`.
 - Verified: `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,http3,compression --lib -- assets response::tests dev_proxy` (51 passed), `--test it -- mcp_discovery_bridge assets_and_observability streaming_body` (30 passed), the bench in `--test` mode (nine scenarios succeed).
-- Acceptance: `asset_not_modified` is under 1 percent of t01 and `spa_navigation` about 25 percent, both met. `frontend_miss` is 24 to 38 percent of t01, not the 10 percent target: the t01 miss already cost 2.4 to 3.8 µs and the router miss alone (`isolation_off_route_miss`) costs 0.25 to 0.32 µs, so 10 percent is below the dispatch floor. `isolation_off_route_miss` (253.56 and 322.54 ns against 269.02 and 652.37 ns) shows no regression within this noise.
+- Acceptance, quiet host (release-derived bench profile, `dd43135e` worktree as the t01 baseline and the current tree, two interleaved runs, macOS arm64 M1 Max, 2026-11-29, load average 1.9 at start):
+
+  | Scenario id | t01 baseline (run 1 / run 2) | Current tree (run 1 / run 2) | Share of baseline | Bound |
+  | --- | --- | --- | --- | --- |
+  | `asset_fingerprinted_200` | 88.576 / 88.292 µs | 1.4262 / 1.4191 µs | 1.6 percent | none (t10: 25 percent) |
+  | `asset_not_modified` | 67.272 / 67.367 µs | 1.2288 / 1.2244 µs | 1.8 percent | 10 percent, met |
+  | `spa_navigation` | 70.595 / 69.215 µs | 23.307 / 23.124 µs | 33 percent | 50 percent, met |
+  | `frontend_miss` | 2.0380 / 2.0655 µs | 787.59 / 781.92 ns | 38 percent | 10 percent, not met |
+  | `isolation_off_route_miss` | 226.23 / 227.21 ns | 246.44 / 247.68 ns | +9 percent | within 5 percent, not met |
+
+  `frontend_miss` stays at 38 percent of baseline on a quiet host: the miss is about 0.78 µs, of which the router miss (`isolation_off_route_miss`) alone is 0.25 µs, so 10 percent (0.20 µs) is below the dispatch floor. The +9 percent on `isolation_off_route_miss` is the same rise t02 records for that scenario.
 - Startup walk on the bench fixture (debug build, `index_build_on_bench_fixture_records_startup_cost --nocapture`, load average about 10): 480 µs, 433 µs, and 463 µs on three runs after a first cold run of 6.36 ms. Under the 5 ms target once the directory is in the page cache.
 - Documented the restart rule for indexed directories in `docs/usage/native-webview.md`.
 
-- Remaining: `frontend_miss` is 24 to 38 percent of the t01 baseline, outside the 10 percent bound. The router miss alone costs 0.25 to 0.32 µs, so the bound sits at the dispatch floor. Measure on a quiet host; if the result stays above 10 percent, restate the bound through `/flow:revise ch09-discovery-and-assets`. The index code is in `766d0986`.
+- Remaining: `frontend_miss` is 38 percent of the t01 baseline on a quiet host against the 10 percent bound, which sits below the 0.25 µs router-miss floor, and `isolation_off_route_miss` reads +9 percent against the 5 percent bound (shared with t02). Restate both through `/flow:revise ch09-discovery-and-assets`. The index code is in `766d0986`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

@@ -172,27 +172,25 @@ oha -n 400 -c 16 http://127.0.0.1:8000/module.wasm & sleep 1; ps -o rss= -p "$(p
 - `replaced: AtomicBool` on `IndexedAsset` is the uncacheable flag; it is set whenever a read finds length or mtime changed. A cached body is served without opening the file, so the change is detected by the next uncached read of that entry (a range request or a sidecar miss); `cached_body_is_dropped_after_in_place_replace` covers that sequence.
 - Verified: the six assets tests and two response tests in the blueprint pass with the commands listed in the t09 note; `tests/it/assets_and_observability.rs` passes unchanged.
 
-| Scenario id | t01 baseline | After t10, run 1 | After t10, run 2 |
+| Scenario id | t01 baseline (run 1 / run 2) | After t10 (run 1 / run 2) | Share of baseline |
 | --- | --- | --- | --- |
-| `asset_fingerprinted_200` | 159.09 / 183.56 µs | 1.5490 µs | 2.2613 µs |
-| `asset_wasm_200` | 1.1446 ms / 524.66 µs | 1.9608 ms (64 KiB hops) | 960.48 µs |
-| `asset_wasm_head` | 605.08 / 698.06 µs | 1.2641 µs | 1.4235 µs |
+| `asset_fingerprinted_200` | 88.576 / 88.292 µs | 1.4262 / 1.4191 µs | 1.6 percent |
+| `asset_wasm_200` | 260.29 / 249.08 µs | 498.08 / 486.42 µs | 193 percent |
+| `asset_wasm_head` | 258.65 / 248.76 µs | 1.1613 / 1.1550 µs | 0.45 percent |
 
-Load average 46 at the start of run 1 and 26 at the start of run 2. `asset_wasm_head` is 0.2 percent and `asset_fingerprinted_200` about 1 percent of t01, both met.
+Quiet host: release-derived bench profile, `dd43135e` worktree as the t01 baseline and the current tree, two interleaved runs, macOS arm64 M1 Max, 2026-11-29, load average 1.9 at start. `asset_wasm_head` (0.45 percent, bound 5) and `asset_fingerprinted_200` (1.6 percent, bound 25) are met. `asset_wasm_200` costs about twice the baseline: the baseline reads the 4 MiB file into one buffer, while streaming takes four 1 MiB `spawn_blocking` hops and 64 frames, and its after interval is wide (451 to 539 µs). No bound covers it.
 
-- Peak RSS under `oha -n 400 -c 16 --no-tui` on a 4 MiB `module.wasm` from an isolated frontend directory (`App(cross_origin_isolation="require-corp")`, `dist/` in the working directory), debug `vertebra-server` linked to the venv Python, RSS sampled every 50 ms, load average 33 to 36:
+- Peak RSS under `oha -n 400 -c 16 --no-tui` on a 4 MiB `module.wasm` from an isolated frontend directory (`App(cross_origin_isolation="require-corp")` plus a `/health` route, `dist/` in the working directory), embedded topology, release `vertebra-server` linked to the venv Python with a release `_vertebra`, RSS sampled every 50 ms, three bursts per server start with 2 s between them, two server starts per tree. Before is `dd43135e` (its own release server and extension); after is the current tree. Load average 2.3 at start, no other work running.
 
-  | Read per blocking hop | Run | Idle RSS | Peak RSS | Growth | Requests/s |
-  | --- | --- | --- | --- | --- | --- |
-  | 1 MiB (shipped) | 1 | 126,960 KiB | 149,216 KiB | 21.7 MiB | 892 |
-  | 1 MiB (shipped) | 2 | 149,216 KiB | 149,952 KiB | 0.7 MiB | 844 |
-  | 1 MiB (shipped) | 3 | 149,952 KiB | 154,192 KiB | 4.1 MiB | 723 |
-  | 256 KiB (trial) | 1 | 125,200 KiB | 167,104 KiB | 40.9 MiB | 843 |
-  | 256 KiB (trial) | 2 | 171,120 KiB | 175,664 KiB | 4.4 MiB | 912 |
-  | 256 KiB (trial) | 3 | 175,680 KiB | 180,208 KiB | 4.4 MiB | 810 |
+  | Tree | Start | Idle RSS | Burst 1 growth | Burst 2 growth | Burst 3 growth | Requests/s |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `dd43135e` | 1 | 120,384 KiB | 144.3 MiB | 3.9 MiB | 2.4 MiB | 1,470 to 1,516 |
+  | `dd43135e` | 2 | 120,272 KiB | 137.5 MiB | 10.1 MiB | 0.6 MiB | 1,512 to 1,533 |
+  | current | 1 | 115,856 KiB | 23.4 MiB | 1.8 MiB | 3.2 MiB | 1,388 to 1,405 |
+  | current | 2 | 116,032 KiB | 24.4 MiB | 0.2 MiB | 1.4 MiB | 1,405 to 1,415 |
 
-  The first burst after startup grows 22 MiB, above the 4 MiB target; later bursts grow 0.7 to 4.4 MiB. A smaller hop did not lower the first burst, so the growth is not the per-stream read buffer (16 streams x 1 MiB); it matches per-thread allocator heaps and stacks of the blocking threads created on the first burst, which stay resident. The 1 MiB hop stays. No before number exists: the `dd43135e` binary was not rebuilt against the venv Python, and its design read the whole 4 MiB file per request (16 x 4 MiB in flight).
+  The first burst grows 23 to 24 MiB on the release build against the 4 MiB bound (not met), down from 138 to 144 MiB before. `vmmap --summary` before and after the first burst attributes the growth: the physical footprint rises 24.3 MiB, all of it in the region `vmmap` labels `IOAccelerator` (5.3 MiB to 30.0 MiB), most likely the Rust global allocator's (mimalloc) segments: the process does no GPU work and the system malloc zones are unchanged and thread stacks add 0.3 MiB for the 15 to 18 blocking threads the burst creates. Sixteen concurrent streams each hold a 1 MiB read buffer until their 64 KiB slices are written (`STREAM_READ_BYTES`), so 16 MiB is live at peak by design, and mimalloc keeps the freed segments resident for reuse, which is why later bursts grow by 0.2 to 3.9 MiB. Meeting 4 MiB on the first burst needs a smaller per-hop read (at most 256 KiB at 16 streams) or a bounded buffer pool.
 
-- Remaining: the first burst after startup grows RSS by 22 MiB against the 4 MiB bound, measured on a debug build. Re-measure with a release `vertebra-server` linked to the venv Python, including a `dd43135e` before run, and record it here. The streaming code is in `766d0986`.
+- Remaining: the first burst grows RSS by 23 to 24 MiB on a release build against the 4 MiB bound (138 to 144 MiB before). The growth is the 16 x 1 MiB in-flight read buffers retained by mimalloc. Either lower `STREAM_READ_BYTES` and re-measure `asset_wasm_200` and the burst, or restate the bound through `/flow:revise ch09-discovery-and-assets`. The streaming code is in `766d0986`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

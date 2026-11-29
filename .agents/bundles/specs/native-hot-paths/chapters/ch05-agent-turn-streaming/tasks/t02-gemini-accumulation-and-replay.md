@@ -114,13 +114,15 @@ Run the script with `uv run --no-sync python <script>` from the scratch director
 
 ## Notes & Discoveries
 
-- The tests drive the real `google.genai` SDK over an `httpx.MockTransport`; no fake SDK client exists. The timing script uses duck-typed `SimpleNamespace` stream objects so SDK parsing does not mask the accumulation cost. Before and after runs are interleaved in one process, best of 7, on a machine shared with other workers.
-- Interactions timing, 6 characters per delta: 32,000 deltas 132.8 ms before and 21.5 ms after (6.2x); 64,000 deltas 347.4 ms before and 42.5 ms after (8.2x).
-- Interactions timing, 48 characters per delta: 32,000 deltas 620.4 ms before and 21.1 ms after (29.4x); 64,000 deltas 2,825.4 ms before and 42.2 ms after (66.9x).
-- The 20x criterion at 64,000 deltas holds for 48-character deltas and does not hold for 6-character deltas. The remaining 42 ms is about 0.66 microseconds per delta of generator and `ModelDelta` overhead, which this task does not touch, so the ratio depends on fragment size.
-- Doubling the delta count after the change scales 1.98x (6 characters) and 2.00x (48 characters).
+- The tests drive the real `google.genai` SDK over an `httpx.MockTransport`; no fake SDK client exists.
+- Method, before: `dd43135e` in a worktree with its own release `_vertebra`, `GoogleGenAIProvider(api_mode="interactions")` over duck-typed `SimpleNamespace` SDK stream objects, so SDK parsing does not mask the accumulation cost; best of 9.
+- Method, after: the native `gemini_interactions` dialect (ch07 t11) through `GoogleGenAIProvider.stream_chat` on a release `_vertebra`, reading one prebuilt SSE body from `WireServer` on loopback in 64 KiB chunks, so the figure includes the HTTP read and native parse; best of 9. `stream_chat_batches` measures the same.
+- Host: macOS arm64 (M1 Max), CPython 3.12.13, 2026-11-29, load average 1.9 to 2.5, no other build or test running.
+- Interactions timing, 6 characters per delta: 32,000 deltas 116.1 ms before and 11.6 ms after (10.0x); 64,000 deltas 292.6 ms before and 23.0 ms after (12.7x). The 20x bound at 64,000 deltas is not met.
+- Doubling the delta count after the change scales 1.98x, inside the 30 percent bound.
+- Where the 23 ms goes (cProfile of one 64,000-delta call): `ProviderStream.next_batch` totals about 2 ms for 66 batches, so native framing and extraction are under 10 percent. Building one `ModelDelta(event_type=..., text=...)` per delta in the `stream_batches` list comprehension costs about 7 ms, the `stream_chat` re-yield about 4 ms, and the consumer loop about 8 ms. The floor is one Python object per delta; 20x (14.6 ms) is below what yielding 64,000 `ModelDelta` objects costs.
 - GenerateContent replay state for 1,000 plain text chunks of 6 characters: 18,025 encoded bytes and 1,000 parts before, 6,037 bytes and 1 part after (0.335x).
 - `step.start` drops any fragment list held for its index, so a restarted step index discards the earlier step's text as it did before the change.
 - A mergeable part dumped as `{"text": ..., "thought": false}` joins an unflagged run, and the flushed part omits the `thought` key.
 
-- Remaining: Interactions accumulation at 64,000 six-character deltas is 8.2 times faster, short of the 20 times bound; 48-character deltas reach 66.9 times. ch07 t11 replaces the Python accumulation with the native Gemini dialects (`ff7215b3`). Measure the native Interactions dialect at 32,000 and 64,000 six-character deltas against the 347.4 ms baseline and record it here, or restate the bound through `/flow:revise ch05-agent-turn-streaming`. The replay-state target (0.335 times) is met. The code is in `b45d97e1`.
+- Remaining: Interactions accumulation at 64,000 six-character deltas is 12.7 times faster on a quiet host with release builds, short of the 20 times bound, and the remaining cost is per-delta `ModelDelta` construction and iteration rather than accumulation. Restate the bound through `/flow:revise ch05-agent-turn-streaming`. The replay-state target (0.335 times) and the doubling bound (1.98x) are met. The code is in `b45d97e1` and `ff7215b3`.
