@@ -176,7 +176,7 @@ def test_static_build_preserves_unowned_files_and_replaces_generated_outputs(
     assert (site / "index.html").read_bytes() == index
 
 
-def test_native_default_build_keeps_legacy_entrypoint_and_validates_static_options(
+def test_native_default_build_keeps_bundle_entrypoint_and_validates_static_options(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _project(tmp_path)
@@ -189,8 +189,8 @@ def test_native_default_build_keeps_legacy_entrypoint_and_validates_static_optio
         assert result.exit_code != 0 and "asset base" in result.output.lower()
     assert not (tmp_path / "dist").exists()
     pytest.importorskip("vertebra._bundler")
-    legacy = runner.invoke(js, ["build"])
-    assert legacy.exit_code == 0, legacy.output
+    default_build = runner.invoke(js, ["build"])
+    assert default_build.exit_code == 0, default_build.output
     assert (tmp_path / "dist" / "main.js").is_file()
     assert not (tmp_path / "dist" / "index.html").exists()
 

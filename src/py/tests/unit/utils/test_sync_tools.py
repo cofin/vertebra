@@ -79,6 +79,33 @@ def test_loop_sharded_resource_and_capacity_limiter() -> None:
     assert asyncio.run(_append_and_count("b")) == 2
 
 
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_loop_sharded_resource_drain_returns_and_clears_shards(kind: str) -> None:
+    """Verify drain hands back each loop's shard once and leaves the resource empty."""
+    sync_resource: SyncLoopShardedResource[list[str]] = SyncLoopShardedResource(list)
+    async_resource: AsyncLoopShardedResource[list[str]] = AsyncLoopShardedResource(lambda: asyncio.sleep(0, result=[]))
+
+    async def _mark(item: str) -> None:
+        shard = sync_resource.get() if kind == "sync" else await async_resource.get()
+        shard.append(item)
+
+    resource = sync_resource if kind == "sync" else async_resource
+    loops = [asyncio.new_event_loop(), asyncio.new_event_loop()]
+    try:
+        for loop, item in zip(loops, ("a", "b"), strict=True):
+            loop.run_until_complete(_mark(item))
+        assert resource.shard_count == 2
+        drained = resource.drain()
+        assert sorted((loops.index(loop), shard) for loop, shard in drained) == [(0, ["a"]), (1, ["b"])]
+        assert resource.shard_count == 0
+        assert resource.drain() == []
+        loops[0].run_until_complete(_mark("c"))
+        assert [shard for _, shard in resource.drain()] == [["c"]]
+    finally:
+        for loop in loops:
+            loop.close()
+
+
 def test_format_json_pretty_prints_payload() -> None:
     """Verify format_json returns indented UTF-8 JSON text."""
     formatted = format_json({"b": 2, "a": [1, 2]}, indent=2)

@@ -2,32 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
-import heapq
 import ipaddress
 import math
 import re
 import secrets
-import threading
 import time
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
 
 import anyio
 import msgspec
 
+from vertebra.framework._expiry import ExpiringStore
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
+from vertebra.utils.sync_tools import AsyncLoopShardedResource
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from types import TracebackType
     from urllib.parse import SplitResult
-
-    import httpx
 
 __all__ = (
     "MemoryOAuthTransactionStore",
@@ -59,6 +58,9 @@ _PRIVATE_CALLBACK_PARAMETERS = frozenset({"access_token", "id_token", "refresh_t
 _ASYMMETRIC_ALGORITHMS = frozenset(
     {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
 )
+_DISCOVERY_FRESH_SECONDS: Final = 300.0
+_DISCOVERY_STALE_SECONDS: Final = 3600.0
+_DISCOVERY_BACKOFF_SECONDS: Final = (1.0, 60.0)
 
 
 class OAuthError(ValueError):
@@ -424,39 +426,39 @@ class OAuthTransactionStore(Protocol):
 class MemoryOAuthTransactionStore:
     """Process-local transaction store for tests and single-process applications."""
 
-    __slots__ = ("_entries", "_expiration", "_lock")
+    __slots__ = ("_transactions",)
 
     def __init__(self) -> None:
         """Create a store scoped to one application."""
-        self._entries: dict[str, OAuthTransaction] = {}
-        self._expiration: list[tuple[float, str]] = []
-        self._lock = threading.Lock()
+        self._transactions: ExpiringStore[str, OAuthTransaction] = ExpiringStore()
 
     async def put(self, key: str, transaction: OAuthTransaction, *, now: float) -> bool:
         """Insert a fresh record and reclaim expired entries."""
-        with self._lock:
-            self._expire(now)
-            if key in self._entries or transaction.expires_at <= now:
-                return False
-            self._entries[key] = transaction
-            heapq.heappush(self._expiration, (transaction.expires_at, key))
-            return True
+        return self._transactions.put(key, transaction, expires_at=transaction.expires_at, now=now)
 
     async def consume(self, key: str, binding: OAuthTransactionBinding, *, now: float) -> OAuthTransaction | None:
-        """Match binding and remove the transaction under the same lock."""
-        with self._lock:
-            self._expire(now)
-            record = self._entries.get(key)
-            if record is None or record.binding != binding:
-                return None
-            return self._entries.pop(key)
+        """Match binding and remove the transaction in one step."""
+        return self._transactions.take(key, now=now, match=lambda record: record.binding == binding)
 
-    def _expire(self, now: float) -> None:
-        while self._expiration and self._expiration[0][0] <= now:
-            expiry, key = heapq.heappop(self._expiration)
-            record = self._entries.get(key)
-            if record is not None and record.expires_at == expiry:
-                del self._entries[key]
+
+class _DiscoveryEntry(msgspec.Struct, frozen=True, gc=False):
+    endpoints: OAuthEndpoints
+    fresh_until: float
+    stale_until: float
+
+
+class _DiscoveryFailure(msgspec.Struct, frozen=True, gc=False):
+    retry_at: float
+    delay: float
+
+
+class _LoopState:
+    __slots__ = ("flights", "http", "verifiers")
+
+    def __init__(self, http: Any) -> None:
+        self.http: Any = http
+        self.flights: dict[str, anyio.Event] = {}
+        self.verifiers: dict[tuple[str, str, str, tuple[str, ...]], JWKSVerifier] = {}
 
 
 class OAuthCompletion[T](msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -477,15 +479,15 @@ class OAuthClient[T]:
         "_ceremonies",
         "_clock",
         "_discovery",
-        "_discovery_lock",
+        "_failures",
         "_handoff_ttl",
-        "_http",
-        "_httpx",
         "_issue_session",
+        "_loops",
+        "_monotonic",
         "_providers",
         "_state_ttl",
         "_store",
-        "_verifiers",
+        "_transport",
     )
 
     def __init__(
@@ -494,10 +496,11 @@ class OAuthClient[T]:
         store: OAuthTransactionStore,
         issue_session: Callable[[OAuthIdentity, OAuthContext], Awaitable[T]],
         *,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: Any = None,
         state_ttl: float = 300,
         handoff_ttl: float = 60,
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         """Configure registered providers, atomic state storage and application session issuance."""
         if not all(math.isfinite(ttl) and ttl > 0 for ttl in (state_ttl, handoff_ttl)):
@@ -510,16 +513,12 @@ class OAuthClient[T]:
         self._state_ttl = state_ttl
         self._handoff_ttl = handoff_ttl
         self._clock = clock
-        self._discovery: dict[str, tuple[float, OAuthEndpoints]] = {}
-        self._discovery_lock = anyio.Lock()
-        self._verifiers: dict[tuple[str, str, str, tuple[str, ...]], JWKSVerifier] = {}
-        self._httpx = ensure_module("httpx", package="httpx", extra="httpx")
-        self._http: httpx.AsyncClient = self._httpx.AsyncClient(
-            transport=transport,
-            timeout=10.0,
-            follow_redirects=False,
-            trust_env=False,
-        )
+        self._monotonic = monotonic
+        self._transport = transport
+        self._discovery: dict[str, _DiscoveryEntry] = {}
+        self._failures: dict[str, _DiscoveryFailure] = {}
+        self._loops: AsyncLoopShardedResource[_LoopState] = AsyncLoopShardedResource(self._open_loop_state)
+        self._http_module()
         metrics = import_optional("opentelemetry.metrics")
         self._ceremonies = (
             metrics.get_meter(__name__).create_counter("vertebra.auth.oauth.ceremonies", unit="{ceremony}")
@@ -536,8 +535,23 @@ class OAuthClient[T]:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the HTTP connection pool at application shutdown."""
-        await self._http.aclose()
+        """Close every event loop's HTTP connection pool at application shutdown.
+
+        The pool of the calling loop is closed directly. A pool owned by another running loop is
+        closed on that loop, and a pool whose loop has stopped is dropped.
+        """
+        current = asyncio.get_running_loop()
+        for loop, state in self._loops.drain():
+            if loop is current:
+                await state.http.aclose()
+            elif loop.is_running():
+                closing = state.http.aclose()
+                try:
+                    closed = asyncio.run_coroutine_threadsafe(closing, loop)
+                except RuntimeError:
+                    closing.close()
+                    continue
+                await asyncio.wrap_future(closed)
 
     async def begin(
         self,
@@ -696,29 +710,77 @@ class OAuthClient[T]:
                 with suppress(Exception):
                     self._ceremonies.add(1, {"ceremony": ceremony, "outcome": outcome})
 
+    @staticmethod
+    def _http_module() -> Any:
+        return ensure_module("httpx2", package="httpx2", extra="httpx2")
+
+    async def _open_loop_state(self) -> _LoopState:
+        return _LoopState(
+            self._http_module().AsyncClient(
+                transport=self._transport,
+                timeout=10.0,
+                follow_redirects=False,
+                trust_env=False,
+            )
+        )
+
     async def _resolve_endpoints(self, config: OAuthProvider) -> OAuthEndpoints:
         if config.endpoints is not None:
             return config.endpoints
-        async with self._discovery_lock:
-            now = time.monotonic()
-            cached = self._discovery.get(config.issuer)
-            if cached is not None and cached[0] > now:
-                return cached[1]
-            doc = await self._request_json("GET", f"{config.issuer.rstrip('/')}/.well-known/openid-configuration")
-            methods = doc.get("code_challenge_methods_supported")
-            if doc.get("issuer") != config.issuer or not isinstance(methods, list) or "S256" not in methods:
-                raise OAuthError
-            try:
-                endpoints = OAuthEndpoints(
-                    _required_text(doc, "authorization_endpoint"),
-                    _required_text(doc, "token_endpoint"),
-                    jwks_uri=_required_text(doc, "jwks_uri"),
-                    response_issuer_supported=doc.get("authorization_response_iss_parameter_supported") is True,
-                )
-            except ValueError:
-                raise OAuthError from None
-            self._discovery[config.issuer] = (now + 300, endpoints)
+        issuer = config.issuer
+        now = self._monotonic()
+        entry = self._discovery.get(issuer)
+        if entry is not None and entry.fresh_until > now:
+            return entry.endpoints
+        stale = entry.endpoints if entry is not None and entry.stale_until > now else None
+        state = await self._loops.get()
+        flight = state.flights.get(issuer)
+        if flight is not None:
+            if stale is not None:
+                return stale
+            await flight.wait()
+            entry = self._discovery.get(issuer)
+            if entry is not None and entry.fresh_until > self._monotonic():
+                return entry.endpoints
+            raise OAuthError
+        failure = self._failures.get(issuer)
+        if failure is not None and failure.retry_at > now:
+            if stale is not None:
+                return stale
+            raise OAuthError
+        flight = state.flights[issuer] = anyio.Event()
+        try:
+            endpoints = await self._discover_endpoints(config)
+        except OAuthError:
+            shortest, longest = _DISCOVERY_BACKOFF_SECONDS
+            delay = shortest if failure is None else min(failure.delay * 2, longest)
+            self._failures[issuer] = _DiscoveryFailure(self._monotonic() + delay, delay)
+            if stale is not None:
+                return stale
+            raise
+        else:
+            fresh_until = self._monotonic() + _DISCOVERY_FRESH_SECONDS
+            self._discovery[issuer] = _DiscoveryEntry(endpoints, fresh_until, fresh_until + _DISCOVERY_STALE_SECONDS)
+            self._failures.pop(issuer, None)
             return endpoints
+        finally:
+            del state.flights[issuer]
+            flight.set()
+
+    async def _discover_endpoints(self, config: OAuthProvider) -> OAuthEndpoints:
+        doc = await self._request_json("GET", f"{config.issuer.rstrip('/')}/.well-known/openid-configuration")
+        methods = doc.get("code_challenge_methods_supported")
+        if doc.get("issuer") != config.issuer or not isinstance(methods, list) or "S256" not in methods:
+            raise OAuthError
+        try:
+            return OAuthEndpoints(
+                _required_text(doc, "authorization_endpoint"),
+                _required_text(doc, "token_endpoint"),
+                jwks_uri=_required_text(doc, "jwks_uri"),
+                response_issuer_supported=doc.get("authorization_response_iss_parameter_supported") is True,
+            )
+        except ValueError:
+            raise OAuthError from None
 
     async def _save(
         self,
@@ -791,16 +853,17 @@ class OAuthClient[T]:
         if jwks is None or state.nonce is None:
             raise OAuthError
         key = (config.issuer, config.client_id, jwks, config.algorithms)
-        verifier = self._verifiers.get(key)
+        loop_state = await self._loops.get()
+        verifier = loop_state.verifiers.get(key)
         if verifier is None:
             verifier = JWKSVerifier(
                 JWKSConfig(jwks, issuer=config.issuer, audience=config.client_id, algorithms=config.algorithms),
-                async_client=self._http,
+                async_client=loop_state.http,
             )
-            self._verifiers[key] = verifier
+            loop_state.verifiers[key] = verifier
         try:
             claims = (await verifier.verify_token(token)).claims
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError, self._http_module().HTTPError):
             raise OAuthError from None
         nonce, audiences, azp = claims.get("nonce"), claims.get("aud"), claims.get("azp")
         if isinstance(audiences, str):
@@ -829,13 +892,14 @@ class OAuthClient[T]:
         auth: tuple[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
+        loop_state = await self._loops.get()
         try:
-            response = await self._http.request(
+            response = await loop_state.http.request(
                 method, url, headers={"Accept": "application/json", **(headers or {})}, data=data, auth=auth
             )
             response.raise_for_status()
             parsed = decode_json(response.content)
-        except (self._httpx.HTTPError, msgspec.DecodeError, UnicodeError):
+        except (self._http_module().HTTPError, msgspec.DecodeError, UnicodeError):
             raise OAuthError from None
         if not isinstance(parsed, dict) or "error" in parsed:
             raise OAuthError

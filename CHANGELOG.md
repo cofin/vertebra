@@ -4,6 +4,10 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Renamed the MCP session-revision constants exported from `vertebra.agent.mcp`: `MCP_FALLBACK_SESSION_VERSION` is `MCP_SESSION_PROTOCOL_VERSION`, `LEGACY_PROTOCOL_VERSIONS` is `SESSION_PROTOCOL_VERSIONS`, and `LEGACY_ONLY_METHODS` is `SESSION_ONLY_METHODS`. `NegotiatedProtocol.modern` is `NegotiatedProtocol.stateless`. The old names are removed.
+
 ### Fixed
 
 - Documentation diagrams display the image for the selected light or dark palette.

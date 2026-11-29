@@ -4,16 +4,16 @@ import hashlib
 import math
 import re
 import secrets
-import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, MutableMapping
 from typing import Annotated, Any, Protocol
 from urllib.parse import urlsplit
 
 import anyio
 import msgspec
 
-from vertebra.framework.live import LiveStateRoom, StateDeltaFrame, StateOpcode
+from vertebra.framework._expiry import ExpiringStore
+from vertebra.framework.live import LiveStateRoom, StateOpcode
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
 from vertebra.server._offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -34,7 +34,7 @@ _TICKET = re.compile(r"[A-Za-z0-9_-]{43}")
 _TOPIC = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
 _PROTOCOL = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
-_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "sec-websocket-protocol"})
+_DIRECT_OPCODE_BYTES: frozenset[int] = frozenset({StateOpcode.SYNC_RESPONSE, StateOpcode.ACTION_RESULT})
 
 type _Message = MutableMapping[str, Any]
 type _Receive = Callable[[], Awaitable[_Message]]
@@ -140,38 +140,66 @@ class MemoryRealtimeTicketStore:
         """Configure a positive limit for concurrent outstanding grants."""
         if max_pending <= 0:
             raise ValueError("Ticket capacity must be positive")
-        self._max_pending = max_pending
-        self._tickets: dict[bytes, RealtimeTicket] = {}
-        self._lock = threading.Lock()
+        self._tickets = ExpiringStore[bytes, RealtimeTicket](max_entries=max_pending)
 
     async def put(self, ticket: RealtimeTicket, *, now: float) -> bool:
-        """Clear expired entries as needed and store a fresh digest."""
-        with self._lock:
-            if len(self._tickets) >= self._max_pending:
-                self._tickets = {key: value for key, value in self._tickets.items() if value.expires_at > now}
-            if len(self._tickets) >= self._max_pending or ticket.digest in self._tickets:
-                return False
-            self._tickets[ticket.digest] = ticket
-            return True
+        """Store a fresh digest after expired grants leave in expiry order."""
+        return self._tickets.put(ticket.digest, ticket, expires_at=ticket.expires_at, now=now)
 
     async def consume(
         self, digest: bytes, *, audience: str, mount: str, origin: str, topic: str, now: float
     ) -> RealtimeTicket | None:
         """Consume only when the audience, mount, origin, and topic match the issued grant."""
-        with self._lock:
-            saved = self._tickets.get(digest)
-            if saved is None:
-                return None
-            if saved.expires_at <= now:
-                del self._tickets[digest]
-                return None
-            if (saved.audience, saved.mount, saved.origin, saved.topic) != (audience, mount, origin, topic):
-                return None
-            return self._tickets.pop(digest)
+        binding = (audience, mount, origin, topic)
+
+        def matches(saved: RealtimeTicket) -> bool:
+            return (saved.audience, saved.mount, saved.origin, saved.topic) == binding
+
+        return self._tickets.take(digest, now=now, match=matches)
 
 
 class _TicketRequest(msgspec.Struct, forbid_unknown_fields=True):
     topic: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
+
+
+class _UpgradeHeaders(msgspec.Struct, frozen=True, gc=False):
+    """Request headers split once into credentials and the fields a room policy may read."""
+
+    origin: str | None
+    authorization: str
+    cookie: str | None
+    fields: dict[str, str]
+
+
+class _CredentialView(Mapping[str, str]):
+    """Read-only headers for an authenticate callback: policy fields plus the allowed credentials."""
+
+    __slots__ = ("_cookie", "_headers")
+
+    def __init__(self, headers: _UpgradeHeaders, *, allow_cookie: bool) -> None:
+        self._headers = headers
+        self._cookie = headers.cookie if allow_cookie else None
+
+    def __getitem__(self, name: str) -> str:
+        if name == "authorization":
+            if self._headers.authorization:
+                return self._headers.authorization
+            raise KeyError(name)
+        if name == "cookie":
+            if self._cookie is not None:
+                return self._cookie
+            raise KeyError(name)
+        return self._headers.fields[name]
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self._headers.fields
+        if self._headers.authorization:
+            yield "authorization"
+        if self._cookie is not None:
+            yield "cookie"
+
+    def __len__(self) -> int:
+        return len(self._headers.fields) + bool(self._headers.authorization) + (self._cookie is not None)
 
 
 class LiveStateTicketMount:
@@ -237,9 +265,10 @@ class LiveStateTicketMount:
                     return
 
     async def _http(self, scope: _Message, root: str, path: str, receive: _Receive, send: _Send) -> None:
-        headers = _headers(scope)
+        upgrade = _upgrade_headers(scope)
+        headers = upgrade.fields
         method = scope["method"]
-        origin = headers.get("origin")
+        origin = upgrade.origin
         cors = evaluate_cors_response_headers(self._cors, origin=origin)
         headers_out = [*cors, ("cache-control", "no-store")]
         if not cors:
@@ -263,10 +292,9 @@ class LiveStateTicketMount:
         if origin is None or origin not in self._origins or not self._secure(scope):
             await _response(send, 403, headers_out)
             return
-        authorization = headers.get("authorization", "")
         session = (
-            await _authenticate_session(self._authenticate, _auth_headers(headers, allow_cookie=False))
-            if _is_bearer(authorization)
+            await _authenticate_session(self._authenticate, _CredentialView(upgrade, allow_cookie=False))
+            if _is_bearer(upgrade.authorization)
             else None
         )
         if session is None or not _active(session, self._clock()):
@@ -305,8 +333,8 @@ class LiveStateTicketMount:
         if (await receive())["type"] != "websocket.connect":
             return
         topic = path.removeprefix("/")
-        headers = _headers(scope)
-        origin = headers.get("origin")
+        upgrade = _upgrade_headers(scope)
+        origin = upgrade.origin
         if (
             not _TOPIC.fullmatch(topic)
             or not self._secure(scope)
@@ -327,17 +355,15 @@ class LiveStateTicketMount:
             )
             if grant is not None:
                 session = grant.session
-        elif self._socket_authenticate is not None and (
-            origin is not None or _is_bearer(headers.get("authorization", ""))
-        ):
+        elif self._socket_authenticate is not None and (origin is not None or _is_bearer(upgrade.authorization)):
             session = await _authenticate_session(
                 self._socket_authenticate,
-                _auth_headers(headers, allow_cookie=origin is not None and self._cors.allow_credentials),
+                _CredentialView(upgrade, allow_cookie=origin is not None and self._cors.allow_credentials),
             )
         if session is None or not _active(session, self._clock()):
             await _deny(scope, send, 401)
             return
-        context = _context(session, headers, scope)
+        context = _context(session, upgrade.fields, scope)
         room = await self._authorized_room(context, topic)
         if room is None or not _active(session, self._clock()):
             await _deny(scope, send, 403)
@@ -351,7 +377,7 @@ class LiveStateTicketMount:
                     nonlocal revoked
                     while True:
                         await anyio.sleep(self._recheck_seconds)
-                        if await self._authorized_room(context, topic) is not room:
+                        if not _same_room(room, await self._authorized_room(context, topic)):
                             revoked = True
                             tasks.cancel_scope.cancel()
                             return
@@ -381,10 +407,7 @@ class LiveStateTicketMount:
                 await send({"type": "websocket.close", "code": 1007})
                 return
             for frame in frames:
-                if self._subscribe is None or StateDeltaFrame.decode(frame).opcode in {
-                    StateOpcode.SYNC_RESPONSE,
-                    StateOpcode.ACTION_RESULT,
-                }:
+                if self._subscribe is None or _is_direct_frame(frame):
                     await send({"type": "websocket.send", "bytes": frame})
 
     async def _forward_publications(self, room: LiveStateRoom, send: _Send) -> None:
@@ -422,21 +445,31 @@ def _validate_web_origin(origin: str, *, allow_loopback: bool) -> None:
         raise ValueError("WebView browser origins must be exact HTTPS or explicit loopback origins")
 
 
-def _headers(scope: _Message) -> dict[str, str]:
-    result: dict[str, str] = {}
+def _upgrade_headers(scope: _Message) -> _UpgradeHeaders:
+    origin: str | None = None
+    authorization: str | None = None
+    cookie: str | None = None
+    fields: dict[str, str] = {}
     for name_raw, value_raw in scope.get("headers", ()):
         name = name_raw.decode("ascii").lower()
         value = value_raw.decode("latin-1")
-        if name in {"origin", "authorization"} and name in result:
-            result[name] = ""
-        else:
-            result[name] = value
-    return result
+        if name == "authorization":
+            authorization = value if authorization is None else ""
+        elif name == "cookie":
+            cookie = value
+        elif name == "origin":
+            origin = fields[name] = value if origin is None else ""
+        elif name != "sec-websocket-protocol":
+            fields[name] = value
+    return _UpgradeHeaders(origin, authorization or "", cookie, fields)
 
 
-def _auth_headers(headers: Mapping[str, str], *, allow_cookie: bool) -> dict[str, str]:
-    excluded = {"sec-websocket-protocol"} if allow_cookie else {"sec-websocket-protocol", "cookie"}
-    return {name: value for name, value in headers.items() if name not in excluded}
+def _is_direct_frame(frame: bytes) -> bool:
+    return len(frame) >= 2 and 0x92 <= frame[0] <= 0x9F and frame[1] in _DIRECT_OPCODE_BYTES
+
+
+def _same_room(current: LiveStateRoom, resolved: LiveStateRoom | None) -> bool:
+    return resolved is not None and resolved.channel == current.channel
 
 
 async def _authenticate_session(authenticate: _Authenticate, headers: Mapping[str, str]) -> RealtimeSession | None:
@@ -451,13 +484,9 @@ def _is_bearer(value: str) -> bool:
     return prefix.lower() == "bearer" and bool(token.strip())
 
 
-def _context(session: RealtimeSession, headers: Mapping[str, str], scope: _Message) -> SecurityContext:
+def _context(session: RealtimeSession, fields: dict[str, str], scope: _Message) -> SecurityContext:
     client = scope.get("client")
-    return SecurityContext(
-        principal=session.principal,
-        client_ip=client[0] if client else "",
-        headers={name: value for name, value in headers.items() if name not in _CREDENTIAL_HEADERS},
-    )
+    return SecurityContext(principal=session.principal, client_ip=client[0] if client else "", headers=fields)
 
 
 def _active(session: RealtimeSession, now: float) -> bool:

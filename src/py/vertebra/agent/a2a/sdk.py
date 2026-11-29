@@ -51,7 +51,7 @@ _STATES: dict[models.TaskState, proto.TaskState] = {
     "rejected": proto.TASK_STATE_REJECTED,
 }
 _STATE_NAMES: dict[proto.TaskState, models.TaskState] = {value: key for key, value in _STATES.items()}
-_LEGACY_MEDIA_TYPES = {"text": "text/plain", "data": "application/json"}
+_V03_MEDIA_TYPES = {"text": "text/plain", "data": "application/json"}
 _ERRORS: dict[int, type[errors.A2AError]] = {
     INVALID_PARAMS: errors.InvalidParamsError,
     TASK_NOT_FOUND: errors.TaskNotFoundError,
@@ -73,7 +73,7 @@ class A2ABindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     http_json_path: str | None = None
     grpc_target: str | None = None
-    legacy_path: str | None = None
+    v03_path: str | None = None
     card_template: proto.AgentCard | None = None
     card_signer: Callable[[proto.AgentCard], proto.AgentCard] | None = None
     authorize_tenant: TenantAuthorizer | None = None
@@ -268,7 +268,7 @@ def _service_errors() -> Iterator[None]:
 
 
 def _media_types(modes: Sequence[str]) -> tuple[str, ...]:
-    return tuple(_LEGACY_MEDIA_TYPES.get(mode, mode) for mode in modes)
+    return tuple(_V03_MEDIA_TYPES.get(mode, mode) for mode in modes)
 
 
 def _effective_capabilities(service: A2AService, options: A2ABindingsConfig) -> proto.AgentCapabilities:

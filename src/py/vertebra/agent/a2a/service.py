@@ -150,7 +150,7 @@ class A2AConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class CacheA2ATaskStore(A2ATaskStore):
-    """Read and write legacy cache task records across workers."""
+    """Read and write cache task records across workers."""
 
     atomic_operations = False
 
@@ -194,7 +194,7 @@ class CacheA2ATaskStore(A2ATaskStore):
             self._save_id_list(owner_key, task_ids)
 
     def owned_tasks(self, owner_id: str) -> tuple[Task, ...]:
-        """Read the legacy owner index and omit absent and foreign entries."""
+        """Read the owner index and omit absent and foreign entries."""
         return tuple(
             entry[0]
             for task_id in self._load_id_list(self._owner_key(owner_id))
@@ -495,16 +495,16 @@ class PushNotificationDispatcher:
         entry = self._load_config_entry(task_id)
         if entry is not None and (owner_id is None or entry[1] == owner_id):
             if owner_id is None:
-                await self._deliver(entry[0], event, modern=False)
+                await self._deliver(entry[0], event, v1=False)
             else:
                 with contextlib.suppress(ValueError):
-                    await self._deliver(entry[0], event, modern=False)
+                    await self._deliver(entry[0], event, v1=False)
         if owner_id is not None:
             for config in self.named_configs(task_id, owner_id):
                 with contextlib.suppress(ValueError):
-                    await self._deliver(config, event, modern=True)
+                    await self._deliver(config, event, v1=True)
 
-    async def _deliver(self, config: PushNotificationConfig, event: A2ATaskUpdate, *, modern: bool) -> None:
+    async def _deliver(self, config: PushNotificationConfig, event: A2ATaskUpdate, *, v1: bool) -> None:
         scheme, host, port, path, resolved_ip = await anyio.to_thread.run_sync(self.validate_webhook_url, config.url)
         ip_obj = ipaddress.ip_address(resolved_ip)
         connect_host = f"[{resolved_ip}]" if ip_obj.version == 6 else resolved_ip
@@ -513,14 +513,14 @@ class PushNotificationDispatcher:
             f"{scheme}://{connect_host}:{port}{path}" if port != default_port else f"{scheme}://{connect_host}{path}"
         )
         host_header = f"{host}:{port}" if port != default_port else host
-        serializer = self.event_serializer if modern else None
+        serializer = self.event_serializer if v1 else None
         payload, media_type = (
             serializer(event)
             if serializer is not None
             else (encode_json_bytes(_serialize_struct(event)), "application/json")
         )
         headers: dict[str, str] = {"Content-Type": media_type, "Host": host_header}
-        if modern and config.authentication is not None and config.authentication.credentials:
+        if v1 and config.authentication is not None and config.authentication.credentials:
             headers["Authorization"] = f"{config.authentication.schemes[0]} {config.authentication.credentials}"
         elif config.token:
             headers["Authorization"] = f"Bearer {config.token}"
@@ -729,11 +729,9 @@ class A2AService:
         )
 
     def require_atomic_task_store(self) -> None:
-        """Reject a modern binding if the task store lacks atomic transitions."""
+        """Reject an A2A 1.0 binding if the task store lacks atomic transitions."""
         if not self.task_store.atomic_operations:
-            msg = (
-                "Modern A2A requires an atomic task store. Supply an atomic store or omit the legacy cache task store."
-            )
+            msg = "A2A 1.0 requires an atomic task store. Supply an atomic store or omit the cache task store."
             raise ValueError(msg)
 
     async def respond_direct(
@@ -912,10 +910,10 @@ class A2AService:
         task_id: str,
         owner_id: str,
     ) -> Task:
-        """Run a task through the compatibility entry point for a preselected task ID."""
+        """Run a task through the 0.3 entry point for a preselected task ID."""
         message = msgspec.structs.replace(message, context_id=context_id, task_id=task_id)
         reservation, _ = await self._begin_message(
-            message, owner_id, AgentContext.current(), A2ASendOptions(), compatibility=True
+            message, owner_id, AgentContext.current(), A2ASendOptions(), v03=True
         )
         return await self._await_message(reservation)
 
@@ -924,11 +922,11 @@ class A2AService:
         params: dict[str, Any],
         context: AgentContext | None = None,
     ) -> dict[str, Any]:
-        """Serialize a message send through the compatibility JSON-RPC route."""
+        """Serialize a message send through the 0.3 JSON-RPC route."""
         with self.telemetry.span_rpc("a2a", "message/send", params=params):
-            message = self._legacy_message(params)
+            message = self._v03_message(params)
             reservation, _ = await self._begin_message(
-                message, get_owner_key(context), context, A2ASendOptions(), compatibility=True
+                message, get_owner_key(context), context, A2ASendOptions(), v03=True
             )
             return _serialize_struct(_task_view(await self._await_message(reservation), 0))
 
@@ -937,11 +935,11 @@ class A2AService:
         params: dict[str, Any],
         context: AgentContext | None = None,
     ) -> dict[str, Any]:
-        """Create a compatibility working task for buffered message/stream requests."""
+        """Create a 0.3 working task for buffered message/stream requests."""
         with self.telemetry.span_rpc("a2a", "message/stream", params=params):
-            message = self._legacy_message(params)
+            message = self._v03_message(params)
             reservation, _ = await self._begin_message(
-                message, get_owner_key(context), context, A2ASendOptions(), compatibility=True, launch=False
+                message, get_owner_key(context), context, A2ASendOptions(), v03=True, launch=False
             )
             return _serialize_struct(_task_view(reservation.task, 0))
 
@@ -950,12 +948,10 @@ class A2AService:
         params: dict[str, Any],
         context: AgentContext | None = None,
     ) -> AsyncIterator[SseFrame]:
-        """Stream legacy events using the same message reservation and task execution."""
-        message = self._legacy_message(params)
+        """Stream 0.3 events using the same message reservation and task execution."""
+        message = self._v03_message(params)
         owner_id = get_owner_key(context)
-        reservation, initial_frame = await self._begin_message(
-            message, owner_id, context, A2ASendOptions(), compatibility=True
-        )
+        reservation, initial_frame = await self._begin_message(message, owner_id, context, A2ASendOptions(), v03=True)
         task_id = reservation.task.task_id
         with self.stream_broker.replay_subscription(task_id) as (stream, replay):
             initial = [initial_frame] if initial_frame is not None else replay
@@ -1007,7 +1003,7 @@ class A2AService:
                 except (anyio.EndOfStream, anyio.ClosedResourceError):
                     return
 
-    def _legacy_message(self, params: dict[str, Any]) -> Message:
+    def _v03_message(self, params: dict[str, Any]) -> Message:
         if "message" not in params:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'message' in params"))
         message = self._parse_message(params["message"])
@@ -1037,7 +1033,7 @@ class A2AService:
         options: A2ASendOptions,
         *,
         tenant: str = "",
-        compatibility: bool = False,
+        v03: bool = False,
         launch: bool = True,
     ) -> tuple[TaskReservation, SseFrame | None]:
         self._validate_incoming_message(message)
@@ -1045,7 +1041,7 @@ class A2AService:
         push_config = options.push_notification_config
         if push_config is not None:
             self._require_push()
-            if message.task_id and not compatibility:
+            if message.task_id and not v03:
                 self.task_store.get(message.task_id, owner_id)
             await self._validate_push_url(push_config)
 
@@ -1056,7 +1052,7 @@ class A2AService:
             "accepted_output_modes": options.accepted_output_modes,
         }
         digest = hashlib.sha256(encode_json_bytes(_ordered_json(decode_json(encode_json_bytes(inputs))))).digest()
-        reservation, claimed = self.task_store.reserve(message, owner_id, digest, allow_client_task_id=compatibility)
+        reservation, claimed = self.task_store.reserve(message, owner_id, digest, allow_client_task_id=v03)
         task = reservation.task
         frame = None
         if claimed:
@@ -1265,7 +1261,7 @@ class A2AService:
         params: dict[str, Any],
         context: AgentContext | None = None,
     ) -> AsyncIterator[SseFrame]:
-        """Replay history then follow legacy task updates with scoped cleanup."""
+        """Replay history then follow 0.3 task updates with scoped cleanup."""
         task_id = params.get("taskId") or params.get("id")
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId' in params"))
@@ -1501,7 +1497,7 @@ class A2AService:
         params: dict[str, Any] | None = None,
         context: AgentContext | None = None,
     ) -> dict[str, Any]:
-        """Serialize the extended AgentCard for the compatibility method."""
+        """Serialize the extended AgentCard for the 0.3 method."""
         with self.telemetry.span_rpc("a2a", "agent/authenticatedExtendedCard", params=params):
             headers = context.metadata.get("headers") if context is not None else None
             return self.get_extended_agent_card(
@@ -1526,7 +1522,7 @@ class A2AService:
         task_id: str,
         event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent,
     ) -> SseFrame:
-        event_id = self.task_store.next_event_id()
+        event_id = self.task_store.next_event_id(task_id)
         data_str = encode_json(_serialize_struct(event))
         frame = SseFrame(id=event_id, event=event.kind, data=data_str)
         self.stream_broker.publish(task_id, frame)

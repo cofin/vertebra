@@ -2,7 +2,7 @@
 
 This module provides data models for tools, resources, prompts, content blocks,
 protocol version constants, and server configurations across MCP 2026-07-28 and
-legacy Streamable HTTP protocol revisions.
+session Streamable HTTP protocol revisions.
 """
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -22,12 +22,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "HEADER_MISMATCH",
-    "LEGACY_ONLY_METHODS",
-    "LEGACY_PROTOCOL_VERSIONS",
-    "MCP_FALLBACK_SESSION_VERSION",
     "MCP_LOG_LEVELS",
     "MCP_PROTOCOL_VERSION",
+    "MCP_SESSION_PROTOCOL_VERSION",
     "SESSION_CAPACITY_EXHAUSTED",
+    "SESSION_ONLY_METHODS",
+    "SESSION_PROTOCOL_VERSIONS",
     "SKILLS_EXTENSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "UI_EXTENSION",
@@ -55,13 +55,13 @@ __all__ = [
 ]
 
 MCP_PROTOCOL_VERSION: str = "2026-07-28"
-LEGACY_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26")
-SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (MCP_PROTOCOL_VERSION, *LEGACY_PROTOCOL_VERSIONS)
-MCP_FALLBACK_SESSION_VERSION: str = "2025-11-25"
+SESSION_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26")
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (MCP_PROTOCOL_VERSION, *SESSION_PROTOCOL_VERSIONS)
+MCP_SESSION_PROTOCOL_VERSION: str = "2025-11-25"
 SKILLS_EXTENSION: str = "io.modelcontextprotocol/skills"
 UI_EXTENSION: str = "io.modelcontextprotocol/ui"
 UI_MIME_TYPE: str = "text/html;profile=mcp-app"
-LEGACY_ONLY_METHODS: frozenset[str] = frozenset(
+SESSION_ONLY_METHODS: frozenset[str] = frozenset(
     {
         "initialize",
         "ping",
@@ -103,7 +103,7 @@ class NegotiatedProtocol(FrozenBaseStruct, frozen=True, kw_only=True):
 
     version: str
     """Negotiated MCP protocol version string."""
-    modern: bool
+    stateless: bool
     """True when operating in stateless MCP 2026-07-28 mode."""
 
 
@@ -132,7 +132,7 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Expose progressive `skill://` resource catalogs and discovery tools."""
     tasks_enabled: bool = True
     """Enable task operations when the corresponding wire binding is configured."""
-    legacy_task_dialect: bool = False
+    session_task_dialect: bool = False
     """Allow Vertebra's older tasks/get, tasks/list, tasks/cancel, and tasks/update on an established 2025-11-25 session."""
     path: str = "/mcp"
     """HTTP path where the Streamable HTTP MCP endpoint is mounted."""
@@ -148,15 +148,15 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     identity_source: "IdentitySource | None" = None
     """Trusted IAP, mTLS, or application identity source from agent.core.identity."""
     session_ttl_seconds: float = 3600.0
-    """Time-to-live in seconds for legacy stateful MCP sessions."""
+    """Time-to-live in seconds for stateful MCP sessions."""
     max_sessions: int = 10_000
-    """Maximum number of concurrent legacy MCP sessions retained in memory."""
+    """Maximum number of concurrent MCP sessions retained in memory."""
     logging: bool = True
     """Advertise and serve MCP logging capabilities and `logging/setLevel`."""
     default_log_level: MCPLogLevel = "info"
     """Default minimum log severity assigned to newly created MCP sessions."""
     enable_get_sse: bool = True
-    """Allow legacy `GET /mcp` Server-Sent Events notification streams."""
+    """Allow session-revision `GET /mcp` Server-Sent Events notification streams."""
     sse_heartbeat_seconds: float = 15.0
     """Interval in seconds between SSE keepalive comments on idle streams."""
     max_streams_per_owner: int = 8
@@ -176,7 +176,7 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     task_promoter: "Callable[[ToolSpec, Mapping[str, Any], AgentContext], MCPTaskPromotion | Awaitable[MCPTaskPromotion]] | None" = None
     """Select background task execution and optionally require peer Tasks support."""
     skill_resource_authorizer: "Callable[[AgentContext, str], bool | Awaitable[bool]] | None" = None
-    """Optional caller policy for the modern Skills resource and manifest projection."""
+    """Optional caller policy for the stateless Skills resource and manifest projection."""
     hide_app_only_tools: bool = True
     """Hide app-only tools from ``tools/list`` when caller capabilities lack the UI extension."""
     cache_url: str | None = None

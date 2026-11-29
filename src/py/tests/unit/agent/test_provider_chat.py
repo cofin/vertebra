@@ -1,11 +1,14 @@
 """Wire tests for Chat Completions and native Ollama model adapters."""
 
+from collections.abc import Callable, Sequence
+from hashlib import sha256
 from typing import Any
 
 import pytest
 
 from vertebra.agent.agents import Agent, AgentMessage, ProviderReplay
-from vertebra.agent.core.schema import Tool, ToolCall
+from vertebra.agent.core.schema import Tool, ToolCall, ToolResult
+from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers.chat import ChatProfile, OpenAICompatibleProvider, OpenRouterProvider
 from vertebra.agent.providers.ollama import OllamaProvider
 from vertebra.agent.runtime import AgentRuntime, RetryPolicy, TurnRequest
@@ -18,6 +21,37 @@ def _choice(delta: dict[str, Any], reason: str | None = None, **fields: Any) -> 
 
 def _sse(*frames: dict[str, Any] | str) -> str:
     return "".join(f"data: {frame if isinstance(frame, str) else encode_json(frame)}\r\n\r\n" for frame in frames)
+
+
+_ROWS = [{"id": row, "text": "x" * 100} for row in range(137)]
+_CHAT_STOP = (_sse(_choice({"content": "Done"}, "stop"), "[DONE]"), "text/event-stream")
+_OLLAMA_STOP = (
+    encode_json({"message": {"role": "assistant", "content": "Done"}, "done": True, "done_reason": "stop"}) + "\n",
+    "application/x-ndjson",
+)
+
+
+def _chat_tool_step(call_id: str, order: str) -> str:
+    call = {"index": 0, "id": call_id, "function": {"name": "lookup", "arguments": encode_json({"order": order})}}
+    return _sse(_choice({"tool_calls": [call]}, "tool_calls"), "[DONE]")
+
+
+async def _fresh_wire(
+    make_provider: Callable[[Any], Any], transcript: Sequence[AgentMessage], reply: tuple[str, str]
+) -> list[dict[str, Any]]:
+    """Return the wire history a new provider instance sends for a transcript."""
+    httpx = pytest.importorskip("httpx")
+    bodies: list[dict[str, Any]] = []
+
+    def handle(request: Any) -> Any:
+        bodies.append(decode_json(request.content))
+        return httpx.Response(200, text=reply[0], headers={"Content-Type": reply[1]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        async for _ in make_provider(client).stream_chat(transcript, (), ""):
+            pass
+    messages: list[dict[str, Any]] = bodies[0]["messages"]
+    return messages
 
 
 @pytest.mark.anyio
@@ -395,3 +429,218 @@ async def test_ollama_ndjson_preserves_thinking_and_native_tool_result(truncate:
         assert (response.usage.input_tokens, response.usage.output_tokens) == (18, 8)
         assert response.usage.cached_input_tokens == 4
         assert [sample.cached_input_tokens for sample in runtime.telemetry.genai_recorder.samples] == [0, 4]
+
+
+@pytest.mark.anyio
+async def test_chat_history_is_identical_with_and_without_reuse() -> None:
+    """A provider that reuses fragments sends the history a new provider builds."""
+    httpx = pytest.importorskip("httpx")
+    bodies: list[dict[str, Any]] = []
+
+    def lookup(order: str) -> dict[str, Any]:
+        return {"order": order, "rows": _ROWS}
+
+    def make_provider(client: Any) -> OpenAICompatibleProvider:
+        return OpenAICompatibleProvider("fixture", profile="vllm", client=client, replay_scope="fixture")
+
+    def handle(request: Any) -> Any:
+        bodies.append(decode_json(request.content))
+        stream = _chat_tool_step("call_1", "A-1") if len(bodies) == 1 else _CHAT_STOP[0]
+        return httpx.Response(200, text=stream, headers={"Content-Type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        runtime = AgentRuntime(Agent(name="chat", tools=(Tool(lookup),)), model_provider=make_provider(client))
+        response = await runtime.run_turn(TurnRequest(prompt="Look up A-1"))
+
+    assert response.status == "completed"
+    assert len(bodies) == 2
+    assert len(bodies[1]["messages"][-1]["content"]) >= 16 * 1024
+    assert bodies[1]["messages"] == await _fresh_wire(make_provider, response.messages[:-1], _CHAT_STOP)
+
+
+@pytest.mark.anyio
+async def test_chat_history_encodes_each_tool_result_once_per_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unchanged tool results and call arguments are serialized on their first step only."""
+    httpx = pytest.importorskip("httpx")
+    bodies: list[dict[str, Any]] = []
+    encoded: list[Any] = []
+    history = (
+        AgentMessage(role="user", content="Look up A-0"),
+        AgentMessage(role="assistant", tool_calls=(ToolCall(id="call_0", name="lookup", arguments={"order": "A-0"}),)),
+        AgentMessage(
+            role="tool",
+            tool_call_id="call_0",
+            tool_result=ToolResult(call_id="call_0", name="lookup", output={"order": "A-0", "rows": _ROWS}),
+        ),
+    )
+
+    def counting_encode(value: Any) -> str:
+        encoded.append(value)
+        return encode_json(value)
+
+    def lookup(order: str) -> dict[str, Any]:
+        return {"order": order, "rows": _ROWS}
+
+    def handle(request: Any) -> Any:
+        bodies.append(decode_json(request.content))
+        step = len(bodies)
+        stream = _chat_tool_step(f"call_{step}", f"A-{step}") if step < 3 else _CHAT_STOP[0]
+        return httpx.Response(200, text=stream, headers={"Content-Type": "text/event-stream"})
+
+    monkeypatch.setattr("vertebra.agent.providers.chat.encode_json", counting_encode)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAICompatibleProvider("fixture", profile="vllm", client=client)
+        runtime = AgentRuntime(Agent(name="chat", tools=(Tool(lookup),)), model_provider=provider)
+        response = await runtime.run_turn(TurnRequest(prompt="Then A-1 and A-2", messages=history))
+
+    assert response.status == "completed"
+    assert [len(body["messages"]) for body in bodies] == [4, 6, 8]
+    assert sorted(value["order"] for value in encoded if "rows" in value) == ["A-0", "A-1", "A-2"]
+    assert [value for value in encoded if "rows" not in value] == [{"order": "A-0"}]
+    results = [message for message in bodies[2]["messages"] if message["role"] == "tool"]
+    assert [decode_json(message["content"])["order"] for message in results] == ["A-0", "A-1", "A-2"]
+
+
+@pytest.mark.anyio
+async def test_mistral_aliases_stay_correct_when_reused() -> None:
+    """A later call ID that takes an alias moves that alias on every affected message."""
+    httpx = pytest.importorskip("httpx")
+    bodies: list[dict[str, Any]] = []
+    incoming_ids = ("call_from_openai", "4eda23cab", "é12345678")
+    colliding_id = sha256(f"{incoming_ids[0]}:1".encode()).hexdigest()[:9]
+    calls = tuple(ToolCall(id=call_id, name="lookup", arguments={"query": call_id}) for call_id in incoming_ids)
+    history = (
+        AgentMessage(role="user", content="Find records"),
+        AgentMessage(
+            role="assistant",
+            tool_calls=calls,
+            provider_replay=ProviderReplay(
+                provider_key="openai:chat.completions", model="example", state={"reasoning_details": ["opaque"]}
+            ),
+        ),
+        *(AgentMessage(role="tool", tool_call_id=call_id, content=call_id) for call_id in incoming_ids),
+    )
+
+    def lookup(query: str) -> str:
+        return query
+
+    def make_provider(client: Any) -> OpenAICompatibleProvider:
+        return OpenAICompatibleProvider("fixture", profile="mistral", client=client, replay_scope="fixture")
+
+    def handle(request: Any) -> Any:
+        bodies.append(decode_json(request.content))
+        if len(bodies) == 1:
+            call = {"id": "native_mistral_call", "index": 0, "function": {"name": "lookup", "arguments": "{}"}}
+            stream = _sse(_choice({"tool_calls": [call]}, "tool_calls"), "[DONE]")
+        else:
+            stream = _CHAT_STOP[0]
+        return httpx.Response(200, text=stream, headers={"Content-Type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = make_provider(client)
+        runtime = AgentRuntime(Agent(name="mistral", tools=(Tool(lookup),)), model_provider=provider)
+        first = await runtime.run_turn(TurnRequest(prompt="Continue", messages=history))
+        extended = (
+            *first.messages,
+            AgentMessage(
+                role="assistant", tool_calls=(ToolCall(id=colliding_id, name="lookup", arguments={"query": "late"}),)
+            ),
+            AgentMessage(role="tool", tool_call_id=colliding_id, content="late"),
+        )
+        second = await runtime.run_turn(TurnRequest(prompt="Again", messages=extended))
+
+    assert first.status == second.status == "completed"
+    reused, moved = bodies[1]["messages"], bodies[2]["messages"]
+    assert reused == await _fresh_wire(make_provider, first.messages[:-1], _CHAT_STOP)
+    assert moved == await _fresh_wire(make_provider, second.messages[:-1], _CHAT_STOP)
+    assert reused[2]["tool_call_id"] == colliding_id
+    assert moved[2]["tool_call_id"] == moved[1]["tool_calls"][0]["id"] != colliding_id
+    assert moved[3:5] == reused[3:5]
+    wire_ids = [call["id"] for message in moved for call in message.get("tool_calls", ())]
+    assert len(set(wire_ids)) == len(wire_ids) == 5
+    assert sorted(wire_ids) == sorted(message["tool_call_id"] for message in moved if message["role"] == "tool")
+
+
+@pytest.mark.anyio
+async def test_ollama_history_reuses_fragments_and_keeps_tool_names() -> None:
+    """Reused Ollama fragments keep each result paired with its called function name."""
+    httpx = pytest.importorskip("httpx")
+    bodies: list[dict[str, Any]] = []
+    cities = ("Paris", "Rome")
+
+    def lookup(city: str) -> dict[str, Any]:
+        return {"city": city, "rows": _ROWS}
+
+    def make_provider(client: Any) -> OllamaProvider:
+        return OllamaProvider("qwen3", client=client, replay_scope="fixture")
+
+    def handle(request: Any) -> Any:
+        bodies.append(decode_json(request.content))
+        if len(bodies) > len(cities):
+            return httpx.Response(200, text=_OLLAMA_STOP[0], headers={"Content-Type": _OLLAMA_STOP[1]})
+        call = {"function": {"index": 0, "name": "lookup", "arguments": {"city": cities[len(bodies) - 1]}}}
+        frames = [
+            {"message": {"role": "assistant", "tool_calls": [call]}, "done": False},
+            {"done": True, "done_reason": "stop"},
+        ]
+        return httpx.Response(
+            200, text="\n".join(map(encode_json, frames)) + "\n", headers={"Content-Type": "application/x-ndjson"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        runtime = AgentRuntime(Agent(name="local", tools=(Tool(lookup),)), model_provider=make_provider(client))
+        response = await runtime.run_turn(TurnRequest(prompt="Look up two cities"))
+
+    assert response.status == "completed"
+    assert len(bodies) == 3
+    assert bodies[1]["messages"] == await _fresh_wire(make_provider, response.messages[:3], _OLLAMA_STOP)
+    assert bodies[2]["messages"] == await _fresh_wire(make_provider, response.messages[:-1], _OLLAMA_STOP)
+    results = [message for message in bodies[2]["messages"] if message["role"] == "tool"]
+    assert [message["tool_name"] for message in results] == ["lookup", "lookup"]
+    assert [decode_json(message["content"])["city"] for message in results] == list(cities)
+
+
+def test_wire_history_memo_is_bounded_and_identity_keyed() -> None:
+    """The memo hits only for the same message object and variant, within its capacity."""
+    built: list[tuple[str, str]] = []
+    first, second, third = (AgentMessage(role="user", content=text) for text in ("a", "b", "c"))
+
+    def build_for(variant: str) -> Callable[[AgentMessage], dict[str, str]]:
+        def build(message: AgentMessage) -> dict[str, str]:
+            built.append((message.content, variant))
+            return {"content": message.content, "variant": variant}
+
+        return build
+
+    def fail(message: AgentMessage) -> dict[str, str]:
+        raise RuntimeError(message.content)
+
+    memo = WireHistoryMemo(capacity=2)
+    cached = memo.fragment(first, "x", build_for("x"))
+    assert memo.fragment(first, "x", build_for("x")) is cached
+    assert built == [("a", "x")]
+
+    equal_copy = AgentMessage(role="user", content="a")
+    assert equal_copy == first
+    rebuilt = memo.fragment(equal_copy, "x", build_for("x"))
+    assert rebuilt == cached and rebuilt is not cached
+
+    other_variant = memo.fragment(first, "y", build_for("y"))
+    assert other_variant == {"content": "a", "variant": "y"}
+    assert memo.fragment(first, "y", build_for("y")) is other_variant
+
+    built.clear()
+    memo = WireHistoryMemo(capacity=2)
+    for message in (first, second, first, third, first, second):
+        memo.fragment(message, "x", build_for("x"))
+    assert built == [("a", "x"), ("b", "x"), ("c", "x"), ("b", "x")]
+
+    built.clear()
+    memo = WireHistoryMemo(capacity=2)
+    with pytest.raises(RuntimeError, match="a"):
+        memo.fragment(first, "x", fail)
+    assert memo.fragment(first, "x", build_for("x")) == {"content": "a", "variant": "x"}
+    assert built == [("a", "x")]
+
+    with pytest.raises(ValueError, match="capacity"):
+        WireHistoryMemo(capacity=0)

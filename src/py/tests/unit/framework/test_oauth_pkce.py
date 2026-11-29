@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import threading
 import time
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-import httpx
+import anyio
+import httpx2
 import jwt
 import msgspec
 import pytest
@@ -30,11 +33,15 @@ from vertebra.framework.auth.oauth import (
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from vertebra.framework.auth.oauth import OAuthIdentity
 
 pytestmark = pytest.mark.anyio
 
 _ISSUER = "https://identity.example"
+_SLOW_ISSUER = "https://slow.example"
+_DISCOVERY_PATH = "/.well-known/openid-configuration"
 _REDIRECT = "https://app.example/oauth/callback"
 _NATIVE = "com.example.app:/oauth/result"
 _CONTEXT = OAuthContext(binding="server-verified-browser-session", tenant_id="tenant")
@@ -87,6 +94,28 @@ def _signed_token(*, issuer: str = _ISSUER, key: rsa.RSAPrivateKey = _KEY, **ove
     return jwt.encode(claims, key, algorithm="RS256", headers={"kid": "trusted"})
 
 
+class _LoopRecordingTransport(httpx2.MockTransport):
+    def __init__(self, handler: Any) -> None:
+        super().__init__(handler)
+        self.closed_on: list[asyncio.AbstractEventLoop] = []
+
+    async def aclose(self) -> None:
+        self.closed_on.append(asyncio.get_running_loop())
+
+
+@contextmanager
+def _background_loop() -> Iterator[asyncio.AbstractEventLoop]:
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+
 class _IssuerFixture:
     def __init__(self, issuer: str = _ISSUER) -> None:
         self.issuer = issuer
@@ -98,27 +127,40 @@ class _IssuerFixture:
         self.token_overrides: dict[str, Any] = {}
         self.token_status = 200
         self.user_info: dict[str, Any] = {}
+        self.documents: dict[str, dict[str, Any]] = {}
+        self.discovery_status = 200
+        self.discovery_gates: dict[str, anyio.Event] = {}
+        self.requests: list[str] = []
+        self.transport = _LoopRecordingTransport(self.request)
 
-    async def request(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/.well-known/openid-configuration":
-            return httpx.Response(200, json=self.discovery)
+    def discovery_requests(self, issuer: str = _ISSUER) -> int:
+        return self.requests.count(f"{issuer}{_DISCOVERY_PATH}")
+
+    async def request(self, request: httpx2.Request) -> httpx2.Response:
+        host = request.url.host
+        self.requests.append(f"https://{host}{request.url.path}")
+        if request.url.path == _DISCOVERY_PATH:
+            gate = self.discovery_gates.get(host)
+            if gate is not None:
+                await gate.wait()
+            return httpx2.Response(self.discovery_status, json=self.documents.get(host, self.discovery))
         if request.url.path.endswith("/keys") or request.url.path.endswith("/certs"):
-            return httpx.Response(200, json={"keys": [dict(_JWK, kid="trusted")]})
+            return httpx2.Response(200, json={"keys": [dict(_JWK, kid="trusted")]})
         if request.url.path.endswith("/token") or request.url.path.endswith("/access_token"):
             assert request.method == "POST" and not request.url.query
             form = {name: values[0] for name, values in parse_qs(request.content.decode()).items()}
             self.exchanges.append(form)
             if self.token_status != 200:
-                return httpx.Response(self.token_status, json={"error_description": "private-provider-message"})
+                return httpx2.Response(self.token_status, json={"error_description": "private-provider-message"})
             claims = {"nonce": self.nonce, **self.token_overrides}
             token_issuer = claims.pop("iss", self.issuer)
             token = _signed_token(issuer=token_issuer, key=self.signing_key, **claims)
-            return httpx.Response(
+            return httpx2.Response(
                 200, json={"id_token": token, "access_token": "provider-access", "token_type": "Bearer"}
             )
         assert request.headers["authorization"] == "Bearer provider-access"
         assert request.url.path in {"/user", "/api/users/@me"}
-        return httpx.Response(200, json=self.user_info)
+        return httpx2.Response(200, json=self.user_info)
 
     async def issue(self, identity: OAuthIdentity, context: OAuthContext) -> str:
         assert context == _CONTEXT
@@ -127,12 +169,18 @@ class _IssuerFixture:
 
     def client(self, provider: OAuthProvider, **settings: Any) -> OAuthClient[str]:
         return OAuthClient(
-            {"test": provider},
+            {"test": provider, **settings.pop("providers", {})},
             MemoryOAuthTransactionStore(),
             self.issue,
-            transport=httpx.MockTransport(self.request),
+            transport=self.transport,
             **settings,
         )
+
+    async def sign_in(self, client: OAuthClient[str]) -> str | None:
+        query = _params((await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)).authorization_url)
+        self.nonce = query["nonce"]
+        callback = _query_callback(_REDIRECT, code="code", state=query["state"], iss=_ISSUER)
+        return (await client.complete("test", callback, _CONTEXT)).session
 
 
 async def test_discovered_oidc_binds_redirect_context_and_s256_to_one_exchange() -> None:
@@ -395,6 +443,205 @@ async def test_discovery_rejects_unknown_or_downgraded_pkce(methods: Any) -> Non
     assert not fixture.exchanges
 
 
+async def test_discovery_is_fetched_once_for_concurrent_begins() -> None:
+    fixture = _IssuerFixture()
+    gate = fixture.discovery_gates["identity.example"] = anyio.Event()
+    authorizations: list[str] = []
+
+    async def begin(client: OAuthClient[str]) -> None:
+        authorizations.append((await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)).authorization_url)
+
+    async with fixture.client(_issuer("discovery")) as client, anyio.create_task_group() as group:
+        for _ in range(20):
+            group.start_soon(begin, client)
+        await anyio.wait_all_tasks_blocked()
+        assert fixture.discovery_requests() == 1 and not authorizations
+        gate.set()
+    assert len(authorizations) == 20
+    assert all(url.startswith(f"{_ISSUER}/authorize?") for url in authorizations)
+    assert fixture.discovery_requests() == 1
+
+
+async def test_slow_issuer_does_not_block_another_issuer() -> None:
+    fixture = _IssuerFixture()
+    fixture.documents["slow.example"] = dict(_provider_document(), issuer=_SLOW_ISSUER)
+    gate = fixture.discovery_gates["slow.example"] = anyio.Event()
+    slow_redirect = "https://app.example/oauth/slow"
+    slow = msgspec.structs.replace(_issuer("discovery"), issuer=_SLOW_ISSUER, redirect_uris=(slow_redirect,))
+    finished: list[str] = []
+
+    async def begin_slow(client: OAuthClient[str]) -> None:
+        await client.begin("slow", _CONTEXT, redirect_uri=slow_redirect)
+        finished.append("slow")
+
+    providers = {"slow": slow}
+    async with fixture.client(_issuer("discovery"), providers=providers) as client, anyio.create_task_group() as group:
+        group.start_soon(begin_slow, client)
+        await anyio.wait_all_tasks_blocked()
+        assert fixture.discovery_requests(_SLOW_ISSUER) == 1
+        with anyio.fail_after(1):
+            await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+        finished.append("fast")
+        gate.set()
+    assert finished == ["fast", "slow"]
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "wrong_issuer", "no_s256"])
+async def test_failed_discovery_is_cached_with_backoff(failure: str) -> None:
+    fixture = _IssuerFixture()
+    clock = [1000.0]
+
+    def fail() -> None:
+        if failure == "unavailable":
+            fixture.discovery_status = 503
+        elif failure == "wrong_issuer":
+            fixture.discovery["issuer"] = "https://wrong.example"
+        else:
+            fixture.discovery["code_challenge_methods_supported"] = ["plain"]
+
+    async def rejected(client: OAuthClient[str]) -> int:
+        with pytest.raises(OAuthError):
+            await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+        return fixture.discovery_requests()
+
+    fail()
+    async with fixture.client(_issuer("discovery"), monotonic=lambda: clock[0]) as client:
+        assert [await rejected(client) for _ in range(20)] == [1] * 20
+        requests = 1
+        for delay in (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0):
+            failed_at = clock[0]
+            clock[0] = failed_at + delay - 0.5
+            assert await rejected(client) == requests
+            clock[0] = failed_at + delay
+            requests += 1
+            assert await rejected(client) == requests
+        fixture.discovery_status = 200
+        fixture.discovery = _provider_document()
+        clock[0] += 60.0
+        await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+        assert fixture.discovery_requests() == requests + 1
+        fail()
+        clock[0] += 3900.0
+        assert await rejected(client) == requests + 2
+        clock[0] += 0.5
+        assert await rejected(client) == requests + 2
+        clock[0] += 0.5
+        assert await rejected(client) == requests + 3
+
+
+async def test_stale_endpoints_are_served_while_refresh_is_in_flight() -> None:
+    fixture = _IssuerFixture()
+    clock = [1000.0]
+    authorizations: list[str] = []
+
+    async def begin(client: OAuthClient[str]) -> None:
+        authorizations.append((await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)).authorization_url)
+
+    async with fixture.client(_issuer("discovery"), monotonic=lambda: clock[0]) as client:
+        await begin(client)
+        clock[0] += 299.0
+        await begin(client)
+        assert fixture.discovery_requests() == 1
+        clock[0] += 1.0
+        fixture.discovery["authorization_endpoint"] = f"{_ISSUER}/authorize-next"
+        gate = fixture.discovery_gates["identity.example"] = anyio.Event()
+        async with anyio.create_task_group() as group:
+            group.start_soon(begin, client)
+            await anyio.wait_all_tasks_blocked()
+            assert fixture.discovery_requests() == 2 and len(authorizations) == 2
+            with anyio.fail_after(1):
+                await begin(client)
+            assert authorizations[2].startswith(f"{_ISSUER}/authorize?")
+            gate.set()
+        assert authorizations[3].startswith(f"{_ISSUER}/authorize-next?")
+        await begin(client)
+    assert authorizations[4].startswith(f"{_ISSUER}/authorize-next?")
+    assert fixture.discovery_requests() == 2
+
+
+async def test_stale_endpoints_survive_a_failed_refresh_until_the_stale_window_ends() -> None:
+    fixture = _IssuerFixture()
+    clock = [1000.0]
+    async with fixture.client(_issuer("discovery"), monotonic=lambda: clock[0]) as client:
+        await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+        fixture.discovery_status = 503
+        clock[0] += 300.0
+        for _ in range(2):
+            start = await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+            assert start.authorization_url.startswith(f"{_ISSUER}/authorize?")
+            assert fixture.discovery_requests() == 2
+        clock[0] += 3599.0
+        await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+        assert fixture.discovery_requests() == 3
+        clock[0] += 1.0
+        with pytest.raises(OAuthError):
+            await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+        clock[0] += 2.0
+        with pytest.raises(OAuthError):
+            await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+        assert fixture.discovery_requests() == 4
+
+
+async def test_cancelled_discovery_releases_waiters_and_allows_a_new_fetch() -> None:
+    fixture = _IssuerFixture()
+    gate = fixture.discovery_gates["identity.example"] = anyio.Event()
+    async with fixture.client(_issuer("discovery")) as client:
+        refresher = asyncio.ensure_future(client.begin("test", _CONTEXT, redirect_uri=_REDIRECT))
+        await anyio.wait_all_tasks_blocked()
+        waiter = asyncio.ensure_future(client.begin("test", _CONTEXT, redirect_uri=_REDIRECT))
+        await anyio.wait_all_tasks_blocked()
+        assert fixture.discovery_requests() == 1
+        refresher.cancel()
+        with pytest.raises(OAuthError):
+            await waiter
+        assert refresher.cancelled()
+        gate.set()
+        await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+    assert fixture.discovery_requests() == 2
+
+
+async def test_clients_are_owned_per_event_loop() -> None:
+    fixture = _IssuerFixture()
+    client = fixture.client(_issuer("discovery"))
+
+    async def sign_in(*, close: bool) -> str | None:
+        session = await fixture.sign_in(client)
+        if close:
+            await client.aclose()
+        return session
+
+    for _ in range(2):
+        assert await asyncio.to_thread(asyncio.run, sign_in(close=True)) == "app-session"
+    assert len(set(fixture.transport.closed_on)) == 2
+    assert all(loop.is_closed() for loop in fixture.transport.closed_on)
+    assert fixture.discovery_requests() == 1
+    assert fixture.requests.count(f"{_ISSUER}/keys") == 2
+    assert await asyncio.to_thread(asyncio.run, sign_in(close=False)) == "app-session"
+    with anyio.fail_after(1):
+        await client.aclose()
+    assert len(fixture.transport.closed_on) == 2
+
+
+@pytest.mark.parametrize("local_request", [True, False])
+async def test_aclose_closes_every_loop_client(local_request: bool) -> None:
+    fixture = _IssuerFixture()
+    client = fixture.client(_issuer("discovery"))
+    expected = set()
+    with _background_loop() as other:
+        expected.add(other)
+        signed_in = asyncio.run_coroutine_threadsafe(fixture.sign_in(client), other)
+        assert await asyncio.wrap_future(signed_in) == "app-session"
+        if local_request:
+            assert await fixture.sign_in(client) == "app-session"
+            expected.add(asyncio.get_running_loop())
+        with anyio.fail_after(5):
+            await client.aclose()
+        assert set(fixture.transport.closed_on) == expected
+        assert len(fixture.transport.closed_on) == len(expected)
+        await client.aclose()
+        assert len(fixture.transport.closed_on) == len(expected)
+
+
 @pytest.mark.parametrize(
     "callback",
     [f"{_REDIRECT}?state=a&state=b&code=c", f"{_REDIRECT}?state=a&code=c&access_token=t", f"{_REDIRECT}#state=a"],
@@ -452,7 +699,7 @@ async def test_auth_store_can_serialize_state_and_metric_labels_are_bounded(
 
     monkeypatch.setattr(oauth, "import_optional", lambda name: _MetricsModule())
     async with OAuthClient(
-        {"test": _issuer()}, _SerializingStore(), fixture.issue, transport=httpx.MockTransport(fixture.request)
+        {"test": _issuer()}, _SerializingStore(), fixture.issue, transport=fixture.transport
     ) as client:
         start = await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
         query = _params(start.authorization_url)

@@ -1,6 +1,6 @@
 # Model Context Protocol (MCP, Skills & Stdio)
 
-Expose typed Python functions, prompt templates, resources, and `SKILL.md` bundles over the Model Context Protocol, covering both stateless HTTP and legacy Streamable HTTP sessions. See [A2A, WebMCP & Workflows](a2a-and-workflows.md), [Vector Embeddings & Slabs](embeddings-and-vectors.md), and the [Agent API Reference](../reference/agent.md) for companion AI subsystems.
+Expose typed Python functions, prompt templates, resources, and `SKILL.md` bundles over the Model Context Protocol, covering both stateless HTTP (2026-07-28) and Streamable HTTP sessions (2025-11-25, 2025-06-18, 2025-03-26). See [A2A, WebMCP & Workflows](a2a-and-workflows.md), [Vector Embeddings & Slabs](embeddings-and-vectors.md), and the [Agent API Reference](../reference/agent.md) for companion AI subsystems.
 
 ## Subsystem Overview
 
@@ -71,8 +71,8 @@ Declare exact `MCPConfig.allowed_hosts` for local or publicly named listeners
 and configure `allowed_origins` for trusted browser origins. Static discovery
 returns an ETag, and resource reads default to private, zero-TTL responses.
 
-Select the explicit legacy mode or a supported older version for Streamable
-HTTP session support. Legacy clients initialize a session and use GET for a
+Select `mode="session"` or a session revision for Streamable HTTP session
+support. Session clients initialize a session and use GET for a
 session stream and DELETE to terminate it. Python and TypeScript also allow an
 opt-in automatic discovery probe before a side-effecting call.
 

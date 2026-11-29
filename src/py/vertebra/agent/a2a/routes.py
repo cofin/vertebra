@@ -245,10 +245,10 @@ class A2AHttpHandler:
         self._http_sdk: _HttpSdk | None = None
         self._rpc_path = _route_path(self.config.path)
         self._card_path = _route_path(self.config.agent_card_path)
-        self._legacy_path = (
+        self._v03_path = (
             self._rpc_path
             if bindings is None
-            else (_route_path(bindings.legacy_path) if bindings.legacy_path is not None else None)
+            else (_route_path(bindings.v03_path) if bindings.v03_path is not None else None)
         )
         self._rest_prefix = (
             None
@@ -256,20 +256,20 @@ class A2AHttpHandler:
             else (_route_path(bindings.http_json_path).rstrip("/"))
         )
         self._rest_routes: tuple[tuple[str, re.Pattern[str], str], ...] = ()
-        legacy_card = self.config.agent_card
+        v03_card = self.config.agent_card
         if (
             bindings is None
-            and legacy_card is not None
-            and (self.config.card_secret or legacy_card.signatures)
+            and v03_card is not None
+            and (self.config.card_secret or v03_card.signatures)
             and not (self.config.base_url or "").strip()
-            and not legacy_card.has_explicit_interfaces()
+            and not v03_card.has_explicit_interfaces()
         ):
             raise ValueError("A2A card signing requires a configured public base URL or absolute interfaces")
         if bindings is not None:
             if bindings.card_signer is not None and not (self.config.base_url or "").strip():
                 raise ValueError("A2A card signing requires a configured public base URL")
-            if self._legacy_path == self._rpc_path:
-                raise ValueError("The A2A compatibility path must differ from the JSON-RPC path")
+            if self._v03_path == self._rpc_path:
+                raise ValueError("The A2A 0.3 path must differ from the JSON-RPC path")
             if self._rest_prefix is not None:
                 prefix = re.escape(self._rest_prefix)
                 prefixes = (prefix, prefix + r"/(?P<tenant>[^/]+)")
@@ -307,7 +307,7 @@ class A2AHttpHandler:
         return tuple(interfaces)
 
     def mount(self, app: "App", *, identity_source: "IdentitySource | None" = None) -> None:
-        """Register native discovery, JSON-RPC, HTTP+JSON, and explicit compatibility routes."""
+        """Register native discovery, JSON-RPC, HTTP+JSON, and explicit 0.3 routes."""
 
         async def endpoint(request: Request) -> HttpResponse:
             method, path = request.method, request.path
@@ -340,8 +340,8 @@ class A2AHttpHandler:
         mounts = {("GET", self._card_path)}
         if self.request_handler is not None:
             mounts.add(("POST", self._rpc_path))
-        if self._legacy_path is not None:
-            mounts.add(("POST", self._legacy_path))
+        if self._v03_path is not None:
+            mounts.add(("POST", self._v03_path))
         if self._rest_prefix is not None:
             for method, path in _REST_MOUNTS:
                 mounts.add((method, self._rest_prefix + path))
@@ -399,8 +399,8 @@ class A2AHttpHandler:
         if self.request_handler is not None:
             card = self.request_handler.card(headers)
             return encode_json_bytes(_card_document(card, self._sdk.json.MessageToDict)) if card is not None else None
-        legacy_card = self.service.resolve_agent_card(headers=headers, registry=self.registry)
-        return legacy_card.to_json_bytes() if legacy_card is not None else None
+        v03_card = self.service.resolve_agent_card(headers=headers, registry=self.registry)
+        return v03_card.to_json_bytes() if v03_card is not None else None
 
     async def handle_request(
         self,
@@ -452,8 +452,8 @@ class A2AHttpHandler:
             if self._match_etag(lower.get("if-none-match"), etag):
                 return 304, metadata, b""
             return 200, {"Content-Type": "application/json", **metadata}, card_bytes
-        if method == "POST" and path == self._legacy_path:
-            return await self._handle_legacy(lower, body, context)
+        if method == "POST" and path == self._v03_path:
+            return await self._handle_v03(lower, body, context)
         if self.request_handler is None:
             return _NOT_FOUND
         if method == "POST" and path == self._rpc_path:
@@ -465,7 +465,7 @@ class A2AHttpHandler:
                 return await self._handle_rest(name, lower, body, query, fields, tenant, context)
         return _NOT_FOUND
 
-    async def _handle_legacy(
+    async def _handle_v03(
         self,
         lower_headers: Mapping[str, str],
         body: bytes,

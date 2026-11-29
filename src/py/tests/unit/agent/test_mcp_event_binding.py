@@ -9,7 +9,7 @@ import pytest
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.mcp.events import MCP_EVENTS_EXTENSION, EventOccurrence, EventsBinding, EventType, MemoryEventSource
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest
-from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -28,7 +28,7 @@ async def request(
     route_name: str | None = None,
     parameter_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Send a modern request with optional Events negotiation and routing override."""
+    """Send a stateless request with optional Events negotiation and routing override."""
     capabilities: dict[str, Any] = {"extensions": {MCP_EVENTS_EXTENSION: {}}} if opted_in else {}
     headers = {"Accept": MCP_HTTP_ACCEPT, "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": method}
     if "name" in params:
@@ -43,7 +43,7 @@ async def request(
                     "jsonrpc": "2.0",
                     "id": "events-test",
                     "method": method,
-                    "params": {**params, "_meta": modern_request_meta(capabilities=capabilities)},
+                    "params": {**params, "_meta": stateless_request_meta(capabilities=capabilities)},
                 }
             ),
         )

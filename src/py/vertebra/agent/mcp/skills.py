@@ -390,7 +390,7 @@ class MCPSkillsConfig(msgspec.Struct, frozen=True, kw_only=True):
     max_bytes_per_skill: int = 2_097_152
     """Maximum cumulative byte budget (`2 MiB` default) allowed per skill package."""
     authorize: SkillResourceAuthorizer | None = None
-    """Optional per-URI access check for the modern Skills extension."""
+    """Optional per-URI access check for the stateless Skills extension."""
 
     def resolved_paths(self) -> tuple[Path, ...]:
         """Return configured skill search paths resolved against ``VERTEBRA_APP_ROOT`` when active."""

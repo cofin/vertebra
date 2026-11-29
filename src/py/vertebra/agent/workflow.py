@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from graphlib import CycleError, TopologicalSorter
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import anyio
 import msgspec
@@ -27,9 +27,10 @@ from vertebra.agent.runtime import ConfirmationGate
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.sync_tools import SyncLoopShardedResource
 
 if TYPE_CHECKING:
-    from vertebra.agent.workflow_store import WorkflowCheckpointStore
+    from vertebra.agent.workflow_store import StoredCheckpoint, WorkflowCheckpointStore
 
 __all__ = (
     "Workflow",
@@ -53,6 +54,7 @@ _LIVE_NOTIFICATION_TIMEOUT = 2.0
 _ACTIVE_DISPATCHES: set[str] = set()
 _ACTIVE_DISPATCH_LOCK = threading.Lock()
 _LOGGER = logging.getLogger(__name__)
+_PLAN_DOCUMENT_FIELDS = ("plan", "action_versions")
 
 
 class WorkflowStepResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -95,10 +97,10 @@ class WorkflowCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return encode_json_bytes(self)
 
     @classmethod
-    def from_bytes(cls, data: bytes) -> "WorkflowCheckpoint":
-        """Deserialize checkpoint from JSON bytes."""
-        raw = decode_json(data)
-        return msgspec.convert(raw, cls)
+    def from_bytes(cls, data: bytes) -> Self:
+        """Decode JSON bytes straight into the checkpoint type the method is called on."""
+        checkpoint: Self = decode_json(data, type=cls)
+        return checkpoint
 
 
 class WorkflowAction(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -208,10 +210,30 @@ class WorkflowPlanCheckpoint(WorkflowCheckpoint, frozen=True, gc=False, kw_only=
     reservations: dict[str, WorkflowReservation] = msgspec.field(default_factory=dict)
     errors: dict[str, str] = msgspec.field(default_factory=dict)
 
+    def to_stored(self) -> tuple[bytes, dict[str, bytes], bytes]:
+        """Encode the run state, each step output on its own, and the plan document.
+
+        The three values are the `state`, `outputs`, and `plan` arguments of
+        `WorkflowCheckpointStore.compare_and_swap`, in that order.
+        """
+        return (
+            _state_document(self),
+            {step_id: encode_json_bytes(output) for step_id, output in self.node_outputs.items()},
+            _plan_document(self),
+        )
+
     @classmethod
-    def from_bytes(cls, data: bytes) -> "WorkflowPlanCheckpoint":
-        """Decode the typed checkpoint, including the authored plan and reservations."""
-        return msgspec.convert(decode_json(data), cls)
+    def from_stored(cls, stored: "StoredCheckpoint") -> Self:
+        """Decode a stored state document with its plan document and per-step outputs.
+
+        The state and plan documents are JSON objects with disjoint keys, so
+        they are joined into one object and decoded in a single typed pass.
+        """
+        document = stored.state[:-1] + b"," + stored.plan[1:] if stored.plan else stored.state
+        checkpoint: Self = decode_json(document, type=cls)
+        return msgspec.structs.replace(
+            checkpoint, node_outputs={step_id: decode_json(output) for step_id, output in stored.outputs.items()}
+        )
 
 
 class WorkflowContext:
@@ -389,7 +411,7 @@ class WorkflowEngine:
         self.telemetry = telemetry
         self.live_room = live_room
         self.plan_live_room = plan_live_room
-        self._plan_notification_lock = anyio.Lock()
+        self._plan_notification_locks = SyncLoopShardedResource(anyio.Lock)
 
     def to_checkpoint(self, ctx: WorkflowContext, status: str = "running") -> WorkflowCheckpoint:
         """Create a resumable checkpoint from the current context state."""
@@ -456,7 +478,7 @@ class WorkflowEngine:
             plan=plan,
             action_versions={step.id: actions[step.action].version for step in plan.steps},
         )
-        if not await run.compare_and_swap(None, checkpoint):
+        if not await run.insert(checkpoint):
             _, existing = await run.load(checkpoint.run_id)
             if not ConfirmationGate.arguments_equal(existing.plan, plan):
                 raise ValueError("Workflow run ID already belongs to a different plan")
@@ -488,26 +510,29 @@ class WorkflowEngine:
         run = _PlanRun(self, store, context, actions)
         plan.validate(run.actions, context)
         proposed = {step.id: step for step in plan.steps}
-        while True:
-            raw, current = await run.load(run_id)
+        versions = {step.id: run.actions[step.action].version for step in plan.steps}
+
+        def revise(current: WorkflowPlanCheckpoint) -> WorkflowPlanCheckpoint:
             if expected_revision is not None and current.revision != expected_revision:
                 raise ValueError("Workflow plan revision changed")
             if plan.name != current.plan.name:
                 raise ValueError("A workflow revision must retain the original name")
             protected = set(current.completed_nodes) | set(current.failed_nodes) | current.reservations.keys()
-            versions = {step.id: run.actions[step.action].version for step in plan.steps}
             for step in current.plan.steps:
                 if step.id in protected and (
                     not ConfirmationGate.arguments_equal(step, proposed.get(step.id))
                     or current.action_versions[step.id] != versions.get(step.id)
                 ):
                     raise ValueError(f"A workflow revision cannot change started step '{step.id}'")
-            revised = msgspec.structs.replace(
-                current, plan=plan, revision=current.revision + 1, action_versions=versions, skipped_nodes=()
+            return run.settle(
+                msgspec.structs.replace(
+                    current, plan=plan, revision=current.revision + 1, action_versions=versions, skipped_nodes=()
+                )
             )
-            revised = run.settle(revised)
-            if await run.compare_and_swap(raw, revised):
-                return revised
+
+        revised = await run._commit(run_id, revise)
+        assert revised is not None
+        return revised
 
     async def reconcile_plan(
         self,
@@ -525,8 +550,9 @@ class WorkflowEngine:
         if outcome not in ("completed", "not_applied", "failed"):
             raise ValueError("Unknown workflow reconciliation outcome")
         run = _PlanRun(self, store, context, {})
-        while True:
-            raw, current = await run.load(run_id)
+        recovered = decode_json(encode_json_bytes(output)) if outcome == "completed" else None
+
+        def reconcile(current: WorkflowPlanCheckpoint) -> WorkflowPlanCheckpoint:
             reservation = current.reservations.get(step_id)
             if (
                 reservation is None
@@ -539,15 +565,17 @@ class WorkflowEngine:
                     active = reservation.attempt_id in _ACTIVE_DISPATCHES
                 if active or not worker_stopped or not _dispatch_lease_expired(reservation):
                     raise ValueError("The workflow dispatch must stop and its lease must expire before recovery")
-            revised = run.finalize(
+            return run.finalize(
                 current,
                 step_id,
                 outcome=outcome,
-                output=decode_json(encode_json_bytes(output)) if outcome == "completed" else None,
+                output=recovered,
                 error="Workflow action failed during dispatch" if outcome == "failed" else None,
             )
-            if await run.compare_and_swap(raw, revised):
-                return revised
+
+        revised = await run._commit(run_id, reconcile, (step_id,) if outcome == "completed" else ())
+        assert revised is not None
+        return revised
 
     async def _execute_waves(
         self,
@@ -676,7 +704,12 @@ class WorkflowEngine:
 
 
 class _PlanRun:
-    """Owner-scoped compare-and-swap runner for authored plans."""
+    """Owner-scoped compare-and-swap runner for authored plans.
+
+    The runner carries the head: the store revision and decoded checkpoint of
+    its last load or committed write. Every write swaps from the head, so the
+    store is read once per call and again only after a lost swap.
+    """
 
     def __init__(
         self,
@@ -695,25 +728,84 @@ class _PlanRun:
         self.actions = dict(actions)
         self.owner_id = owner_id
         self.gate = confirmation_gate
+        self._head: tuple[int, WorkflowPlanCheckpoint] | None = None
+        self._commit_lock = anyio.Lock()
 
-    async def load(self, run_id: str) -> tuple[bytes, WorkflowPlanCheckpoint]:
-        raw = await self.store.load(self.owner_id, run_id)
-        if raw is None:
+    async def load(self, run_id: str) -> tuple[int, WorkflowPlanCheckpoint]:
+        """Read the run from the store and make it the head."""
+        self._head = None
+        stored = await self.store.load(self.owner_id, run_id)
+        if stored is None:
             raise KeyError(run_id)
-        checkpoint = WorkflowPlanCheckpoint.from_bytes(raw)
+        checkpoint = WorkflowPlanCheckpoint.from_stored(stored)
         if checkpoint.run_id != run_id:
             raise ValueError("Workflow checkpoint run ID does not match its storage key")
-        return raw, checkpoint
+        self._head = (stored.revision, checkpoint)
+        return self._head
 
-    async def compare_and_swap(self, raw: bytes | None, checkpoint: WorkflowPlanCheckpoint) -> bool:
-        if not await self.store.compare_and_swap(self.owner_id, checkpoint.run_id, raw, checkpoint.to_bytes()):
-            return False
-        await self._notify(checkpoint.run_id)
-        return True
+    async def insert(self, checkpoint: WorkflowPlanCheckpoint) -> bool:
+        """Create the run at store revision 1; report False when the run already exists."""
+        async with self._commit_lock:
+            if not await self._swap(None, checkpoint, (), plan_changed=True):
+                return False
+            self._head = (1, checkpoint)
+            await self._notify(checkpoint)
+            return True
+
+    async def _commit(
+        self,
+        run_id: str,
+        build: Callable[[WorkflowPlanCheckpoint], WorkflowPlanCheckpoint | None],
+        changed_outputs: Sequence[str] = (),
+    ) -> WorkflowPlanCheckpoint | None:
+        """Apply `build` to the head and swap the result in, reloading after each lost swap.
+
+        `build` returns None to abandon the commit. A result equal to the head
+        is returned with no write. The plan document is written only when the
+        plan revision changes.
+        """
+        async with self._commit_lock:
+            while True:
+                store_revision, current = self._head or await self.load(run_id)
+                updated = build(current)
+                if updated is None:
+                    return None
+                if updated == current:
+                    return updated
+                if await self._swap(
+                    store_revision, updated, changed_outputs, plan_changed=updated.revision != current.revision
+                ):
+                    self._head = (store_revision + 1, updated)
+                    await self._notify(updated)
+                    return updated
+                await self.load(run_id)
+
+    async def _swap(
+        self,
+        store_revision: int | None,
+        checkpoint: WorkflowPlanCheckpoint,
+        changed_outputs: Sequence[str],
+        *,
+        plan_changed: bool,
+    ) -> bool:
+        outputs = {step_id: encode_json_bytes(checkpoint.node_outputs[step_id]) for step_id in changed_outputs}
+        try:
+            return await self.store.compare_and_swap(
+                self.owner_id,
+                checkpoint.run_id,
+                store_revision,
+                _state_document(checkpoint),
+                outputs,
+                _plan_document(checkpoint) if plan_changed else None,
+            )
+        except BaseException:
+            self._head = None
+            raise
 
     async def advance(self, run_id: str) -> WorkflowPlanCheckpoint:
+        """Run ready steps from the head until none is ready, then settle the run."""
         while True:
-            raw, current = await self.load(run_id)
+            _, current = self._head or await self.load(run_id)
             self.context.cancellation_token.raise_if_cancelled()
             completed = set(current.completed_nodes)
             finished = completed | set(current.failed_nodes) | set(current.skipped_nodes)
@@ -725,11 +817,11 @@ class _PlanRun:
                 and self._can_advance(current.reservations.get(step.id))
             ]
             if not ready:
-                settled = self.settle(current)
-                if current != settled and not await self.compare_and_swap(raw, settled):
-                    continue
-                return settled
-            await self._execute(raw, current, ready[0])
+                settled = await self._commit(run_id, self._against(current, self.settle))
+                if settled is not None:
+                    return settled
+                continue
+            await self._execute(current, ready[0])
 
     def finalize(
         self,
@@ -789,6 +881,17 @@ class _PlanRun:
             checkpoint, status=status, skipped_nodes=tuple(sorted(blocked - set(checkpoint.failed_nodes)))
         )
 
+    @staticmethod
+    def _against(
+        expected: WorkflowPlanCheckpoint, build: Callable[[WorkflowPlanCheckpoint], WorkflowPlanCheckpoint]
+    ) -> Callable[[WorkflowPlanCheckpoint], WorkflowPlanCheckpoint | None]:
+        """Build only while the head is still the checkpoint a decision was made from.
+
+        After a lost swap the head is a reloaded checkpoint, so the commit is
+        abandoned and the caller decides again from the new head.
+        """
+        return lambda head: build(head) if head is expected else None
+
     def _can_advance(self, reservation: WorkflowReservation | None) -> bool:
         if reservation is None:
             return True
@@ -800,7 +903,7 @@ class _PlanRun:
         expires = reservation.approval_expires_at_unix_ms
         return expires is None or expires <= int(time.time() * 1000)
 
-    async def _execute(self, raw: bytes, current: WorkflowPlanCheckpoint, step: WorkflowPlanStep) -> None:
+    async def _execute(self, current: WorkflowPlanCheckpoint, step: WorkflowPlanStep) -> None:
         action = self.actions.get(step.action)
         if action is None or not action.is_visible(self.context):
             raise PermissionError(f"Workflow step '{step.id}' references an unavailable action")
@@ -827,7 +930,7 @@ class _PlanRun:
         ambiguous_on_failure = action.side_effecting or action.tool.requires_confirmation
         confirmation_token = None
         if ambiguous_on_failure:
-            confirmation_token = await self._get_approval(raw, current, step, key, arguments)
+            confirmation_token = await self._get_approval(current, step, key, arguments)
             if confirmation_token is None:
                 return
 
@@ -841,7 +944,8 @@ class _PlanRun:
             lease_expires_at=time.time() + timeout + _RECONCILIATION_GRACE_SECONDS,
         )
         with _active_dispatch(reservation.attempt_id):
-            if not await self.compare_and_swap(raw, self._reserve(current, step.id, reservation)):
+            reserve = self._against(current, lambda head: self._reserve(head, step.id, reservation))
+            if await self._commit(current.run_id, reserve) is None:
                 return
             if confirmation_token is not None:
                 assert self.gate is not None
@@ -919,7 +1023,6 @@ class _PlanRun:
 
     async def _get_approval(
         self,
-        raw: bytes,
         current: WorkflowPlanCheckpoint,
         step: WorkflowPlanStep,
         key: str,
@@ -931,8 +1034,11 @@ class _PlanRun:
         existing = current.reservations.get(step.id)
         ticket = gate.get_ticket(existing.confirmation_token or "") if existing is not None else None
         if ticket is not None and ticket.status == "rejected":
-            await self.compare_and_swap(
-                raw, self.finalize(current, step.id, outcome="failed", error="Approval rejected")
+            await self._commit(
+                current.run_id,
+                self._against(
+                    current, lambda head: self.finalize(head, step.id, outcome="failed", error="Approval rejected")
+                ),
             )
             return None
         if ticket is not None and gate.can_consume_call_approval(
@@ -952,7 +1058,8 @@ class _PlanRun:
             confirmation_token=proposed.token,
             approval_expires_at_unix_ms=proposed.expires_at_unix_ms,
         )
-        if not await self.compare_and_swap(raw, self._reserve(current, step.id, waiting)):
+        wait = self._against(current, lambda head: self._reserve(head, step.id, waiting))
+        if await self._commit(current.run_id, wait) is None:
             gate.reject(proposed.token, owner_id=self.owner_id)
         return None
 
@@ -965,13 +1072,12 @@ class _PlanRun:
         output: Any = None,
         error: str | None = None,
     ) -> None:
-        while True:
-            raw, current = await self.load(run_id)
+        def settle_outcome(current: WorkflowPlanCheckpoint) -> WorkflowPlanCheckpoint | None:
             if current.reservations.get(step_id) != reservation:
-                return
-            updated = self.finalize(current, step_id, outcome=outcome, output=output, error=error)
-            if await self.compare_and_swap(raw, updated):
-                return
+                return None
+            return self.finalize(current, step_id, outcome=outcome, output=output, error=error)
+
+        await self._commit(run_id, settle_outcome, (step_id,) if outcome == "completed" else ())
 
     def _reserve(
         self, current: WorkflowPlanCheckpoint, step_id: str, reservation: WorkflowReservation
@@ -979,17 +1085,18 @@ class _PlanRun:
         reservations = {**current.reservations, step_id: reservation}
         return self.settle(msgspec.structs.replace(current, reservations=reservations))
 
-    async def _notify(self, run_id: str) -> None:
+    async def _notify(self, checkpoint: WorkflowPlanCheckpoint) -> None:
+        """Publish a committed checkpoint to its live room under the running loop's lock."""
         resolver = self.engine.plan_live_room
         if resolver is None:
             return
+        run_id = checkpoint.run_id
         try:
             with anyio.move_on_after(_LIVE_NOTIFICATION_TIMEOUT, shield=True) as scope:
-                async with self.engine._plan_notification_lock:
+                async with self.engine._plan_notification_locks.get():
                     room = resolver(self.owner_id, run_id)
                     if room is None:
                         return
-                    _, checkpoint = await self.load(run_id)
                     if not isinstance(room.state, WorkflowLiveState) or room.state.run_id != run_id:
                         room.state = WorkflowLiveState(run_id=run_id, workflow_name=checkpoint.workflow_name)
                     room.state.status = checkpoint.status
@@ -1004,6 +1111,20 @@ class _PlanRun:
                 _LOGGER.warning("Workflow progress notification exceeded its timeout")
         except Exception as exc:
             _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__)
+
+
+def _state_document(checkpoint: WorkflowPlanCheckpoint) -> bytes:
+    """Encode the fields that change as steps run, with no plan and no outputs."""
+    fields = msgspec.structs.asdict(checkpoint)
+    del fields["node_outputs"]
+    for name in _PLAN_DOCUMENT_FIELDS:
+        del fields[name]
+    return encode_json_bytes(fields)
+
+
+def _plan_document(checkpoint: WorkflowPlanCheckpoint) -> bytes:
+    """Encode the fields that change only when the plan is created or revised."""
+    return encode_json_bytes({name: getattr(checkpoint, name) for name in _PLAN_DOCUMENT_FIELDS})
 
 
 def _ordered(value: Any) -> Any:

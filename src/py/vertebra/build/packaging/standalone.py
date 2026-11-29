@@ -48,7 +48,7 @@ print(json.dumps({
     "library": sysconfig.get_config_var("LDLIBRARY"),
 }))
 """
-_LEGACY_SERVER_ENV = (
+_EMBEDDED_SERVER_ENV = (
     "    srv_env = os.environ.copy()\n"
     "    try:\n"
     "        from vertebra.supervisor._supervisor import EmbeddedPythonRuntime\n\n"
@@ -346,7 +346,7 @@ class StandaloneBuilder:
             if offline
             else "    return subprocess.run([server_bin, *sys.argv[1:]], env=srv_env, check=False).returncode\n"
         )
-        runtime_env = _SIDECAR_SERVER_ENV if offline else _LEGACY_SERVER_ENV
+        runtime_env = _SIDECAR_SERVER_ENV if offline else _EMBEDDED_SERVER_ENV
         return (
             '"""Auto-generated Vertebra standalone bootstrap."""\n\n'
             "import importlib\n"

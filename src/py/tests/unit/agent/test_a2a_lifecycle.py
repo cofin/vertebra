@@ -46,7 +46,7 @@ def message(
 
 
 @pytest.mark.anyio
-async def test_legacy_foreign_continuation_cannot_write_or_execute() -> None:
+async def test_v03_foreign_continuation_cannot_write_or_execute() -> None:
     """Reject a caller-supplied task ID owned by another caller before invoking work."""
     calls = 0
 
@@ -374,12 +374,12 @@ async def test_named_push_configs_keep_credentials_in_delivery_only() -> None:
     assert error.value.error.code == TASK_NOT_FOUND
 
 
-def test_modern_binding_requires_atomic_storage() -> None:
-    """Leave legacy cache records readable while declining an unsafe modern mount."""
+def test_v1_binding_requires_atomic_storage() -> None:
+    """Leave cache records readable while declining an unsafe A2A 1.0 mount."""
     cache = CacheA2ATaskStore()
     service = A2AService(A2AConfig(), task_store=cache)
     try:
-        with pytest.raises(ValueError, match="atomic task store"):
+        with pytest.raises(ValueError, match="A2A 1.0 requires an atomic task store"):
             service.require_atomic_task_store()
     finally:
         cache.close()
@@ -466,7 +466,7 @@ async def test_cancel_on_another_handle_notifies_stream_and_executor() -> None:
 
 
 @pytest.mark.anyio
-async def test_modern_owners_are_structured_and_distinct_from_legacy_records() -> None:
+async def test_v1_owners_are_structured_and_distinct_from_v03_records() -> None:
     """Isolate colon-containing principals and tag anonymous access separately."""
     service = A2AService()
     one = caller("c", "a:b")
@@ -479,14 +479,14 @@ async def test_modern_owners_are_structured_and_distinct_from_legacy_records() -
     with pytest.raises(JSONRPCException) as error:
         service.get_task(first.task_id, two)
     assert error.value.error.code == TASK_NOT_FOUND
-    colliding_legacy_owner = caller('b","c"]', '["a2a","authenticated","a')
-    with pytest.raises(JSONRPCException) as legacy_read:
-        await service.handle_tasks_get({"taskId": first.task_id}, colliding_legacy_owner)
-    assert legacy_read.value.error.code == TASK_NOT_FOUND
-    legacy = await service.handle_message_send(
-        {"message": {"messageId": "legacy", "role": "user", "parts": [{"kind": "text", "text": "legacy"}]}}, one
+    colliding_v03_owner = caller('b","c"]', '["a2a","authenticated","a')
+    with pytest.raises(JSONRPCException) as v03_read:
+        await service.handle_tasks_get({"taskId": first.task_id}, colliding_v03_owner)
+    assert v03_read.value.error.code == TASK_NOT_FOUND
+    v03 = await service.handle_message_send(
+        {"message": {"messageId": "v03", "role": "user", "parts": [{"kind": "text", "text": "v03"}]}}, one
     )
-    assert await service.handle_tasks_get({"taskId": legacy["taskId"]}, one) == legacy
+    assert await service.handle_tasks_get({"taskId": v03["taskId"]}, one) == v03
     with pytest.raises(JSONRPCException) as old_error:
-        service.get_task(legacy["taskId"], one)
+        service.get_task(v03["taskId"], one)
     assert old_error.value.error.code == TASK_NOT_FOUND

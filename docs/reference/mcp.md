@@ -1,6 +1,6 @@
 # Model Context Protocol API Reference
 
-Vertebra serves MCP 2026-07-28 and legacy clients through its native runtime. The [Agent Protocols Usage Guide](../usage/agent-protocols.md) covers transports, authorization, and extensions.
+Vertebra serves MCP 2026-07-28 and the 2025 session revisions through its native runtime. The [Agent Protocols Usage Guide](../usage/agent-protocols.md) covers transports, authorization, and extensions.
 
 ## Service and Transport
 
@@ -55,3 +55,19 @@ Vertebra serves MCP 2026-07-28 and legacy clients through its native runtime. Th
     options:
       heading_level: 4
       members: false
+
+## Authorization
+
+`MCPAuthPolicy` keeps a verified access token for `verification_cache_seconds` (default 30, range 0 to 300) or until the token expires, whichever comes first. A token revoked at the issuer is accepted for at most that long. Call `invalidate_verification(token)` to drop one token, `invalidate_verification()` to drop all, or set `verification_cache_seconds=0` to verify every request. `MCPTokenProvider` returns its cached access token while the enterprise identity assertion text is unchanged and calls `verify_identity` only when it obtains a new token.
+
+::: vertebra.agent.mcp.auth.MCPAuthPolicy
+    options:
+      heading_level: 4
+      members:
+        - invalidate_verification
+
+::: vertebra.agent.mcp.auth.MCPTokenProvider
+    options:
+      heading_level: 4
+      members:
+        - invalidate

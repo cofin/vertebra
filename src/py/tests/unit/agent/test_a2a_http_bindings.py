@@ -66,7 +66,7 @@ async def test_official_http_contract_and_caller_scope() -> None:
     """Round-trip between official JSON-RPC and REST with the same caller scope."""
     service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="Example")))
     try:
-        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest", legacy_path="/legacy"))
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest", v03_path="/v03"))
         alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
         bob = AgentContext(CallerIdentity(user_id="bob", tenant_id="red", auth_scheme="jwt"))
         status, metadata, payload = await handler.handle_request("GET", "/card", headers, b"")
@@ -109,9 +109,20 @@ async def test_official_http_contract_and_caller_scope() -> None:
 
         status, _, payload = await handler.handle_request("POST", "/rpc", headers, rpc("message/send", message))
         assert status == 200 and isinstance(payload, bytes) and decode_json(payload)["error"]["code"] == -32601
-        legacy = {"message": {"role": "user", "messageId": "legacy", "parts": [{"kind": "text", "text": "hello"}]}}
-        status, _, payload = await handler.handle_request("POST", "/legacy", {}, rpc("message/send", legacy))
+        v03 = {"message": {"role": "user", "messageId": "v03", "parts": [{"kind": "text", "text": "hello"}]}}
+        status, _, payload = await handler.handle_request("POST", "/v03", {}, rpc("message/send", v03))
         assert status == 200 and isinstance(payload, bytes) and "result" in decode_json(payload)
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.anyio
+async def test_v03_path_must_differ_from_the_jsonrpc_path() -> None:
+    """Reject bindings that mount the 0.3 route on the A2A 1.0 JSON-RPC path."""
+    service = A2AService(A2AConfig(path="/rpc"))
+    try:
+        with pytest.raises(ValueError, match=r"0\.3 path"):
+            A2AHttpHandler(service, bindings=A2ABindingsConfig(v03_path="/rpc"))
     finally:
         await service.aclose()
 
@@ -272,8 +283,8 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("legacy_only", [False, True])
-async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_legacy_opt_out(legacy_only: bool) -> None:
+@pytest.mark.parametrize("v03_only", [False, True])
+async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_selection(v03_only: bool) -> None:
     """Expose the advertised JSON-RPC endpoint with either conventional URL spelling."""
     from vertebra._vertebra import Request
     from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
@@ -286,17 +297,17 @@ async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_legacy_o
         guard_paths.append(request.path)
 
     app = App(guards=[record_guard])
-    plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(), a2a_legacy_only=legacy_only))
+    plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(), a2a_v03_only=v03_only))
     plugin.mount_native(app)
     service = plugin.a2a_service
     assert service is not None
     request = rpc("SendMessage", message)
-    if legacy_only:
-        legacy_message = {"message": {"role": "user", "messageId": "legacy", "parts": [{"kind": "text", "text": "hi"}]}}
-        request = rpc("message/send", legacy_message)
+    if v03_only:
+        v03_message = {"message": {"role": "user", "messageId": "v03", "parts": [{"kind": "text", "text": "hi"}]}}
+        request = rpc("message/send", v03_message)
     try:
         mounted = {row.path: row.handler_id for row in app.handler_index.values() if row.method == "POST"}
-        for path in ("/a2a",) if legacy_only else ("/a2a", "/a2a/"):
+        for path in ("/a2a",) if v03_only else ("/a2a", "/a2a/"):
             binding_id = mounted[path]
             invoker = compile_handler_spec(app._handlers[binding_id]).invoker
             response_status, _, payload = await invoker(
@@ -304,7 +315,7 @@ async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_legacy_o
             )
             assert response_status == 200 and isinstance(payload, bytes)
             assert "result" in decode_json(payload)
-        assert guard_paths == (["/a2a"] if legacy_only else ["/a2a", "/a2a/"])
+        assert guard_paths == (["/a2a"] if v03_only else ["/a2a", "/a2a/"])
     finally:
         await service.aclose()
 

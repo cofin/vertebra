@@ -1,4 +1,4 @@
-"""Modern discovery and selection for the pinned Variants Go reference subset."""
+"""Stateless discovery and selection for the pinned Variants Go reference subset."""
 
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
@@ -37,7 +37,7 @@ class VariantsBinding:
     """Select one registered catalog profile while retaining tool and resource guards.
 
     The Go reference advertises the ranked list on initialize. This subset
-    carries the same settings in modern server/discover and preserves its
+    carries the same settings in stateless server/discover and preserves its
     singular per-request selection key. Tool and resource URI entries only
     narrow capabilities already supplied by the core catalog.
     """
@@ -66,7 +66,7 @@ class VariantsBinding:
         self._authorize = authorize
 
     def binding(self) -> ExtensionBinding:
-        """Bind pinned selection to the stateless modern MCP catalog."""
+        """Bind pinned selection to the stateless MCP catalog."""
         available = [
             {
                 "id": profile.identifier,

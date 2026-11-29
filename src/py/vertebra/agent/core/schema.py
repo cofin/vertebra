@@ -54,7 +54,11 @@ DEFAULT_TOOL_EXPOSURE: frozenset[ToolExposure] = frozenset({"mcp", "a2a"})
 
 
 class _PySchemaDigestCache:
-    """Pure-Python fallback for SchemaDigestCache."""
+    """Pure-Python SchemaDigestCache used when the native extension is unavailable.
+
+    The combined digest is the 64-bit wrapping sum of one FNV-1a contribution per
+    entry, so it is updated on `put` and matches the native cache for any insertion order.
+    """
 
     FNV_OFFSET_BASIS: int = 0xCBF29CE484222325
     FNV_PRIME: int = 0x100000001B3
@@ -62,6 +66,8 @@ class _PySchemaDigestCache:
 
     def __init__(self) -> None:
         self._entries: dict[str, tuple[int, str, bytes]] = {}
+        self._combined: int = 0
+        self._etag: str = '"W/0000000000000000"'
 
     @classmethod
     def compute_schema_digest(cls, data: bytes) -> int:
@@ -71,10 +77,20 @@ class _PySchemaDigestCache:
             h = (h * cls.FNV_PRIME) & cls.MASK64
         return h
 
+    @classmethod
+    def _contribution(cls, key: str, digest: int) -> int:
+        return cls.compute_schema_digest(key.encode("utf-8") + digest.to_bytes(8, "little"))
+
     def put(self, key: str, json_bytes: bytes) -> tuple[int, str]:
         digest = self.compute_schema_digest(json_bytes)
         etag = f'"{digest:016x}"'
+        previous = self._entries.get(key)
+        combined = self._combined + self._contribution(key, digest)
+        if previous is not None:
+            combined -= self._contribution(key, previous[0])
         self._entries[key] = (digest, etag, json_bytes)
+        self._combined = combined & self.MASK64
+        self._etag = f'"W/{self._combined:016x}"'
         return digest, etag
 
     def get_etag(self, key: str) -> str | None:
@@ -86,15 +102,7 @@ class _PySchemaDigestCache:
         return entry[2] if entry is not None else None
 
     def combined_etag(self) -> str:
-        h = self.FNV_OFFSET_BASIS
-        for key in sorted(self._entries.keys()):
-            for b in key.encode("utf-8"):
-                h ^= b
-                h = (h * self.FNV_PRIME) & self.MASK64
-            digest, _, _ = self._entries[key]
-            h ^= digest
-            h = (h * self.FNV_PRIME) & self.MASK64
-        return f'"W/{h:016x}"'
+        return self._etag
 
 
 if TYPE_CHECKING:
@@ -212,7 +220,7 @@ class ToolSpec(FrozenBaseStruct, frozen=True, kw_only=True):
 
 
 def extract_ui_resource_uris(meta: Mapping[str, Any] | None) -> tuple[Any, ...]:
-    """Extract declared UI resource URIs from ``meta['ui']['resourceUri']`` and legacy ``meta['ui/resourceUri']``."""
+    """Extract declared UI resource URIs from ``meta['ui']['resourceUri']`` and flat ``meta['ui/resourceUri']``."""
     if not isinstance(meta, Mapping):
         return ()
     uris: list[Any] = []

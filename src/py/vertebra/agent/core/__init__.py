@@ -68,9 +68,14 @@ from vertebra.agent.core.schema import (
     tool,
 )
 from vertebra.agent.core.sse import (
+    SSE_RESYNC_EVENT,
+    SseByteStream,
     SseFrame,
+    SseReplay,
     SseReplayBuffer,
+    SseReplayGapError,
     SseStreamBroker,
+    SseSubscription,
     StreamLimitExceededError,
 )
 
@@ -84,6 +89,7 @@ __all__ = [
     "INVALID_REQUEST",
     "METHOD_NOT_FOUND",
     "PARSE_ERROR",
+    "SSE_RESYNC_EVENT",
     "STRIP_TYPE_NAMES",
     "AgentContext",
     "BudgetExceededError",
@@ -108,9 +114,13 @@ __all__ = [
     "RequireScopes",
     "SchemaBuilder",
     "SchemaDigestCache",
+    "SseByteStream",
     "SseFrame",
+    "SseReplay",
     "SseReplayBuffer",
+    "SseReplayGapError",
     "SseStreamBroker",
+    "SseSubscription",
     "StreamLimitExceededError",
     "TenantIsolationGuard",
     "TokenBucketGuard",

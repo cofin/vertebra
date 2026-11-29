@@ -11,7 +11,7 @@ import pytest
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, SKILLS_EXTENSION, MCPConfig, MCPHttpRequest
-from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import FilesystemSkillSource, MCPSkillsConfig, Skill, SkillCatalog
 from vertebra.agent.mcp.skills_binding import SkillsBinding
@@ -155,8 +155,8 @@ async def test_scope_and_path_checks_cover_listing_manifest_and_file_reads(tmp_p
     assert await binding.resource_entries(denied) == []
     assert await binding.can_read_resource(root, granted)
     assert not await binding.can_read_resource(root, denied)
-    assert await binding.can_read_legacy_resource(root, granted)
-    assert not await binding.can_read_legacy_resource(root, denied)
+    assert await binding.can_read_slug_resource(root, granted)
+    assert not await binding.can_read_slug_resource(root, denied)
     for operation, params, caller in (
         (binding.get_skill, {"uri": root}, denied),
         (binding.read_resource, {"uri": root}, denied),
@@ -254,7 +254,7 @@ async def test_invalid_yaml_and_incomplete_filesystem_packages_are_omitted(tmp_p
 
 
 @pytest.mark.anyio
-async def test_native_dispatch_gates_pinned_skills_and_preserves_legacy_shape() -> None:
+async def test_native_dispatch_gates_pinned_skills_and_preserves_slug_shape() -> None:
     def authorize(context: AgentContext, _uri: str) -> bool:
         return context.identity.user_id == "alice"
 
@@ -286,7 +286,7 @@ async def test_native_dispatch_gates_pinned_skills_and_preserves_legacy_shape() 
                         "method": method,
                         "params": {
                             **params,
-                            "_meta": modern_request_meta(client_info={"name": "fixture", "version": "1"}),
+                            "_meta": stateless_request_meta(client_info={"name": "fixture", "version": "1"}),
                         },
                     }
                 ),
@@ -310,7 +310,7 @@ async def test_native_dispatch_gates_pinned_skills_and_preserves_legacy_shape() 
     )
     assert (await post(disabled, "skills/list", {}))["error"]["code"] == -32601
 
-    async def legacy_post(
+    async def session_post(
         identity: AgentContext, method: str, params: dict[str, Any], service: MCPCore = core
     ) -> dict[str, Any]:
         response = await service.handle(
@@ -324,11 +324,11 @@ async def test_native_dispatch_gates_pinned_skills_and_preserves_legacy_shape() 
         )
         return cast(dict[str, Any], decode_json(response.body))
 
-    legacy_skill = (await legacy_post(caller, "skills/get", {"name": "inspect"}))["result"]["skill"]
-    assert legacy_skill["name"] == "inspect" and legacy_skill["body"] == "Internal instructions"
-    assert (await legacy_post(denied, "skills/get", {"name": "inspect"}))["error"]["code"] == INVALID_PARAMS
-    assert (await legacy_post(denied, "skills/get", {"name": "inspect"}, disabled))["error"]["code"] == INVALID_PARAMS
-    assert (await legacy_post(caller, "resources/directory/read", {"uri": "skill://inspect"}))["result"]["files"] == [
+    slug_skill = (await session_post(caller, "skills/get", {"name": "inspect"}))["result"]["skill"]
+    assert slug_skill["name"] == "inspect" and slug_skill["body"] == "Internal instructions"
+    assert (await session_post(denied, "skills/get", {"name": "inspect"}))["error"]["code"] == INVALID_PARAMS
+    assert (await session_post(denied, "skills/get", {"name": "inspect"}, disabled))["error"]["code"] == INVALID_PARAMS
+    assert (await session_post(caller, "resources/directory/read", {"uri": "skill://inspect"}))["result"]["files"] == [
         "review.txt"
     ]
 
@@ -366,7 +366,7 @@ async def test_native_skill_notifications_recheck_visibility_at_delivery() -> No
                             "method": "subscriptions/listen",
                             "params": {
                                 "notifications": {"resourceSubscriptions": [uri]},
-                                "_meta": modern_request_meta(client_info={"name": "fixture", "version": "1"}),
+                                "_meta": stateless_request_meta(client_info={"name": "fixture", "version": "1"}),
                             },
                         }
                     ),

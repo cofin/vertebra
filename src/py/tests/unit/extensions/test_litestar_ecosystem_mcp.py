@@ -68,6 +68,33 @@ def test_jsonrpc_frame_accelerator() -> None:
     assert notify_id is None
 
 
+@pytest.mark.parametrize(
+    ("payload", "is_call", "is_notification", "is_batch"),
+    [
+        pytest.param(b'{"jsonrpc":"2.0","method":"tools/call","params":{"id":[1]},"id":1}', True, False, False),
+        pytest.param(b'{"jsonrpc":"2.0","id":"a","method":"ping"}', True, False, False),
+        pytest.param(b'{"jsonrpc":"2.0","method":"notifications/progress","params":{}}', False, True, False),
+        pytest.param(b'{"jsonrpc":"2.0","id":1,"result":null}', False, False, False),
+        pytest.param(b' [{"jsonrpc":"2.0","method":"ping","id":1}]', False, True, True),
+    ],
+    ids=["call-integer-id", "call-string-id", "notification", "response", "batch"],
+)
+def test_jsonrpc_frame_accelerator_predicates(
+    payload: bytes, is_call: bool, is_notification: bool, is_batch: bool
+) -> None:
+    """Verify the accelerator predicates for valid JSON-RPC frames."""
+    accel = JSONRPCFrameAccelerator()
+    assert accel.is_call(payload) is is_call
+    assert accel.is_notification(payload) is is_notification
+    assert accel.is_batch(payload) is is_batch
+
+
+def test_jsonrpc_frame_accelerator_rejects_composite_id() -> None:
+    """Verify a frame whose id is an array raises ValueError."""
+    with pytest.raises(ValueError, match="JSON-RPC"):
+        JSONRPCFrameAccelerator.classify(b'{"jsonrpc":"2.0","method":"ping","id":[1]}')
+
+
 @pytest.mark.anyio
 async def test_object_store_skill_source_empty_list() -> None:
     """Verify ObjectStoreSkillSource lists skills from backing ObjectStore."""
@@ -294,7 +321,7 @@ def test_configured_upstream_and_native_mcp_paths_preserve_catalog_and_dispatch(
     from litestar.exceptions import NotAuthorizedException
 
     from vertebra.agent.core.schema import tool
-    from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+    from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
     from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
 
     def guard(connection: Any, route_handler: Any) -> None:
@@ -334,7 +361,7 @@ def test_configured_upstream_and_native_mcp_paths_preserve_catalog_and_dispatch(
 
         def call(path: str, method: str, *, name: str | None = None, authorized: bool = False) -> Any:
             headers = {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Accept": MCP_HTTP_ACCEPT}
-            params: dict[str, Any] = {"_meta": modern_request_meta(capabilities={})}
+            params: dict[str, Any] = {"_meta": stateless_request_meta(capabilities={})}
             if name is not None:
                 headers["Mcp-Name"] = name
                 params["name"] = name
@@ -513,7 +540,7 @@ async def test_object_store_skills_bound_aggregate_and_publish_live_catalog() ->
 
     from litestar.testing import AsyncTestClient
 
-    from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+    from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 
     class RangeStore:
         def __init__(self) -> None:
@@ -562,7 +589,7 @@ async def test_object_store_skills_bound_aggregate_and_publish_live_catalog() ->
 
         async def invoke(method: str, *, uri: str | None = None) -> dict[str, Any]:
             headers = {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Accept": MCP_HTTP_ACCEPT}
-            params: dict[str, Any] = {"_meta": modern_request_meta(capabilities={})}
+            params: dict[str, Any] = {"_meta": stateless_request_meta(capabilities={})}
             if uri is not None:
                 params["uri"] = uri
                 headers["Mcp-Name"] = uri

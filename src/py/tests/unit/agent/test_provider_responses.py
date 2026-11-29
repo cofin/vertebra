@@ -1,12 +1,14 @@
 """Wire-level Responses and Anthropic Messages adapter coverage."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import anyio
 import pytest
 
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnRequest
+from vertebra.agent.agents import AgentMessage
+from vertebra.agent.core.schema import ToolCall, ToolResult
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
@@ -26,6 +28,29 @@ def _sse(events: list[dict[str, Any]]) -> httpx.Response:
         b"event: " + item["type"].encode() + b"\r\ndata: " + encode_json_bytes(item) + b"\r\n\r\n" for item in events
     )
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=WireStream())
+
+
+async def _fresh_payload(
+    make_provider: Callable[[httpx.AsyncClient], Any],
+    transcript: Sequence[AgentMessage],
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Return the request a new provider instance sends for a transcript."""
+    bodies: list[dict[str, Any]] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        bodies.append(decode_json(request.content))
+        return _sse(events)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        async for _ in make_provider(client).stream_chat(transcript, (), ""):
+            pass
+    return bodies[0]
+
+
+def _step_transcripts(messages: Sequence[AgentMessage], prior: int = 0) -> list[Sequence[AgentMessage]]:
+    """Return the transcript each model step of a turn received, given the prior history length."""
+    return [messages[:index] for index in range(prior, len(messages)) if messages[index].role == "assistant"]
 
 
 @pytest.mark.anyio
@@ -287,6 +312,80 @@ async def test_anthropic_keeps_signed_blocks_and_replays_tool_errors() -> None:
 
 
 @pytest.mark.anyio
+async def test_anthropic_joins_fragmented_blocks_once() -> None:
+    """Fragmented text, thinking, and signature deltas replay as fully joined blocks."""
+    from vertebra.agent.providers.anthropic import AnthropicProvider
+
+    requests: list[dict[str, Any]] = []
+    letters = [chr(ord("a") + offset % 26) for offset in range(500)]
+    thoughts = ["Check ", "", "the ", "catalog"]
+    signatures = ["opa", "que-", "", "signature"]
+    content: list[dict[str, Any]] = [
+        {"type": "thinking", "thinking": "".join(thoughts), "signature": "".join(signatures)},
+        {"type": "text", "text": "He" + "".join(letters)},
+        {"type": "tool_use", "id": "tool_one", "name": "lookup", "input": {"key": "x"}},
+    ]
+
+    def deltas(index: int, delta_type: str, field: str, values: list[str]) -> list[dict[str, Any]]:
+        return [
+            {"type": "content_block_delta", "index": index, "delta": {"type": delta_type, field: value}}
+            for value in values
+        ]
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(decode_json(request.content))
+        events: list[dict[str, Any]] = [{"type": "message_start", "message": {"model": "resolved"}}]
+        if len(requests) == 1:
+            events.append(
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                }
+            )
+            events.extend(deltas(0, "thinking_delta", "thinking", thoughts))
+            events.extend(deltas(0, "signature_delta", "signature", signatures))
+            events.append({"type": "content_block_stop", "index": 0})
+            events.append({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": "He"}})
+            events.extend(deltas(1, "text_delta", "text", letters))
+            events.append({"type": "content_block_stop", "index": 1})
+            events.append(
+                {"type": "content_block_start", "index": 2, "content_block": {**content[2], "input": {}}},
+            )
+            events.extend(deltas(2, "input_json_delta", "partial_json", ['{"key":', '"x"}']))
+            events.append({"type": "content_block_stop", "index": 2})
+            stop_reason = "tool_use"
+        else:
+            events.extend(
+                [
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    *deltas(0, "text_delta", "text", ["", "Found ", "x."]),
+                    {"type": "content_block_stop", "index": 0},
+                ]
+            )
+            stop_reason = "end_turn"
+        events.extend([{"type": "message_delta", "delta": {"stop_reason": stop_reason}}, {"type": "message_stop"}])
+        return _sse(events)
+
+    def lookup(key: str) -> dict[str, str]:
+        return {"id": key}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = AnthropicProvider("model", api_key="fixture-token", client=client)
+        runtime = AgentRuntime(agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=provider)
+        frames = [frame async for frame in runtime.stream_turn(TurnRequest(message="Lookup x"))]
+
+    assert frames[-1].event_type == "done"
+    assert (
+        "".join(frame.text or "" for frame in frames if frame.event_type == "delta") == content[1]["text"] + "Found x."
+    )
+    assert "".join(frame.text or "" for frame in frames if frame.event_type == "thought") == content[0]["thinking"]
+    assert len(requests) == 2
+    assert requests[1]["messages"][1] == {"role": "assistant", "content": content}
+    assert encode_json(requests[1]["messages"][1]["content"]) == encode_json(content)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("provider_name", ["openai", "azure", "anthropic"])
 async def test_custom_endpoint_uses_injected_auth_instead_of_environment_keys(
     provider_name: str,
@@ -390,3 +489,132 @@ async def test_responses_turn_close_closes_http_stream() -> None:
         assert (await anext(stream)).text == "start"
         await stream.aclose()
         assert closed.is_set()
+
+
+@pytest.mark.anyio
+async def test_anthropic_history_reuse_keeps_merged_content_stable() -> None:
+    """Reused fragments send the history a new provider builds and never grow a merged tool round."""
+    from vertebra.agent.providers.anthropic import AnthropicProvider
+
+    requests: list[dict[str, Any]] = []
+    rounds = [[("tool_one", "x"), ("tool_two", "y")], [("tool_three", "z")]]
+    thinking = {"type": "thinking", "thinking": "Check catalog", "signature": "opaque"}
+    stop: list[dict[str, Any]] = [
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+    ]
+
+    def make_provider(client: httpx.AsyncClient) -> AnthropicProvider:
+        return AnthropicProvider("model", api_key="fixture-token", client=client, replay_scope="fixture")
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(decode_json(request.content))
+        events: list[dict[str, Any]] = [{"type": "message_start", "message": {"model": "resolved"}}]
+        if len(requests) > len(rounds):
+            events.extend(
+                [
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Done."}},
+                    {"type": "content_block_stop", "index": 0},
+                    *stop,
+                ]
+            )
+            return _sse(events)
+        events.extend(
+            [
+                {"type": "content_block_start", "index": 0, "content_block": thinking},
+                {"type": "content_block_stop", "index": 0},
+            ]
+        )
+        for index, (call_id, key) in enumerate(rounds[len(requests) - 1], start=1):
+            block = {"type": "tool_use", "id": call_id, "name": "lookup", "input": {}}
+            arguments = {"type": "input_json_delta", "partial_json": encode_json({"key": key})}
+            events.extend(
+                [
+                    {"type": "content_block_start", "index": index, "content_block": block},
+                    {"type": "content_block_delta", "index": index, "delta": arguments},
+                    {"type": "content_block_stop", "index": index},
+                ]
+            )
+        events.extend([{"type": "message_delta", "delta": {"stop_reason": "tool_use"}}, {"type": "message_stop"}])
+        return _sse(events)
+
+    def lookup(key: str) -> dict[str, str]:
+        return {"id": key}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        runtime = AgentRuntime(agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=make_provider(client))
+        response = await runtime.run_turn(TurnRequest(message="Lookup x, y, then z"))
+
+    assert response.status == "completed"
+    assert response.text == "Done."
+    transcripts = _step_transcripts(response.messages)
+    assert len(requests) == len(transcripts) == 3
+    for request, transcript in zip(requests, transcripts, strict=True):
+        assert request["messages"] == (await _fresh_payload(make_provider, transcript, stop))["messages"]
+    second, third = requests[1]["messages"], requests[2]["messages"]
+    assert third[: len(second)] == second
+    assert [message["role"] for message in third] == ["user", "assistant", "user", "assistant", "user"]
+    assert third[1]["content"][0] == third[3]["content"][0] == thinking
+    assert [block["tool_use_id"] for block in third[2]["content"]] == ["tool_one", "tool_two"]
+    assert [block["tool_use_id"] for block in third[4]["content"]] == ["tool_three"]
+
+
+@pytest.mark.anyio
+async def test_responses_history_encodes_each_tool_output_once_per_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unchanged tool outputs and call arguments are serialized on their first step only."""
+    from vertebra.agent.providers.responses import OpenAIProvider
+
+    requests: list[dict[str, Any]] = []
+    encoded: list[Any] = []
+    rows = [{"id": row, "text": "x" * 100} for row in range(137)]
+    history = (
+        AgentMessage(role="user", content="Look up A-0"),
+        AgentMessage(role="assistant", tool_calls=(ToolCall(id="call_0", name="lookup", arguments={"order": "A-0"}),)),
+        AgentMessage(
+            role="tool",
+            tool_call_id="call_0",
+            tool_result=ToolResult(call_id="call_0", name="lookup", output={"order": "A-0", "rows": rows}),
+        ),
+    )
+    text = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]}
+    stop = [{"type": "response.completed", "response": {"status": "completed", "output": [text]}}]
+
+    def counting_encode(value: Any) -> str:
+        encoded.append(value)
+        return encode_json(value)
+
+    def make_provider(client: httpx.AsyncClient) -> OpenAIProvider:
+        return OpenAIProvider("model", api_key="fixture-token", client=client, replay_scope="fixture")
+
+    def lookup(order: str) -> dict[str, Any]:
+        return {"order": order, "rows": rows}
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(decode_json(request.content))
+        step = len(requests)
+        if step == 3:
+            return _sse(stop)
+        call = {
+            "type": "function_call",
+            "id": f"fc_{step}",
+            "call_id": f"call_{step}",
+            "name": "lookup",
+            "arguments": encode_json({"order": f"A-{step}"}),
+        }
+        return _sse([{"type": "response.completed", "response": {"status": "completed", "output": [call]}}])
+
+    monkeypatch.setattr("vertebra.agent.providers.responses.encode_json", counting_encode)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        runtime = AgentRuntime(agent=Agent(name="lookup", tools=(Tool(lookup),)), model_provider=make_provider(client))
+        response = await runtime.run_turn(TurnRequest(prompt="Then A-1 and A-2", messages=history))
+
+    assert response.status == "completed"
+    assert [len(request["input"]) for request in requests] == [4, 6, 8]
+    assert sorted(value["order"] for value in encoded if "rows" in value) == ["A-0", "A-1", "A-2"]
+    assert [value for value in encoded if "rows" not in value] == [{"order": "A-0"}]
+    outputs = [item for item in requests[2]["input"] if item.get("type") == "function_call_output"]
+    assert [decode_json(item["output"])["order"] for item in outputs] == ["A-0", "A-1", "A-2"]
+    transcripts = _step_transcripts(response.messages, len(history))
+    assert len(transcripts) == 3
+    for request, transcript in zip(requests, transcripts, strict=True):
+        assert request["input"] == (await _fresh_payload(make_provider, transcript, stop))["input"]

@@ -44,7 +44,7 @@ from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, ru
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.models import MCPConfig as CanonicalMCPConfig
-from vertebra.agent.mcp.protocol import modern_request_meta
+from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.routes import WsgiMCPApp
 from vertebra.db.dbapi import SyncDBAPIConnection
 from vertebra.db.registry import DatabaseRegistry
@@ -335,7 +335,7 @@ def test_django_route_compiler_fastpath_openapi_and_mcp(tmp_path: Any) -> None:
         asyncapi_resp = plugin.handle_request(Request.from_parts(method="GET", path="/asyncapi"))
         assert asyncapi_resp.status == 200
 
-        mcp_headers, mcp_body = _modern_mcp_request("tools/list")
+        mcp_headers, mcp_body = _stateless_mcp_request("tools/list")
         mcp_req = Request.from_parts(method="POST", path="/mcp", headers=mcp_headers, body=mcp_body)
         mcp_resp = plugin.handle_request(mcp_req)
         assert mcp_resp.status == 200
@@ -874,7 +874,7 @@ def test_cross_framework_shared_native_pool_and_lease_broker(tmp_path: Any) -> N
     assert isolated_sa.driver is not dj_sqlite.native_driver
 
 
-def _modern_mcp_request(
+def _stateless_mcp_request(
     method: str,
     *,
     request_id: int | None = 1,
@@ -884,7 +884,7 @@ def _modern_mcp_request(
     frame: dict[str, Any] = {
         "jsonrpc": "2.0",
         "method": method,
-        "params": {**(params or {}), "_meta": modern_request_meta()},
+        "params": {**(params or {}), "_meta": stateless_request_meta()},
     }
     if request_id is not None:
         frame["id"] = request_id
@@ -895,11 +895,11 @@ def _modern_mcp_request(
 @pytest.mark.parametrize(
     ("method", "packet", "expected_status", "check_kind", "expected_value"),
     [
-        ("POST", _modern_mcp_request("server/discover"), 200, "supportedVersions", MCP_PROTOCOL_VERSION),
+        ("POST", _stateless_mcp_request("server/discover"), 200, "supportedVersions", MCP_PROTOCOL_VERSION),
         ("GET", ([], b""), 405, None, None),
         (
             "POST",
-            _modern_mcp_request(
+            _stateless_mcp_request(
                 "tools/list",
                 request_id=3,
                 extra_headers={"host": "api.example.com", "origin": "https://evil.example.com"},
@@ -910,7 +910,7 @@ def _modern_mcp_request(
         ),
         (
             "POST",
-            _modern_mcp_request("notifications/cancelled", request_id=None, params={"requestId": 1}),
+            _stateless_mcp_request("notifications/cancelled", request_id=None, params={"requestId": 1}),
             202,
             "empty_body",
             b"",
@@ -971,7 +971,7 @@ def test_django_mcp_shares_wsgi_mcp_app_and_reuses_persistent_portal() -> None:
     assert wsgi_get.status == 405
 
     def _call_tool(seq: int) -> None:
-        headers, body = _modern_mcp_request(
+        headers, body = _stateless_mcp_request(
             "tools/call", request_id=seq, params={"name": "django_probe_loop", "arguments": {"seq": seq}}
         )
         wsgi_call = run_wsgi_callable(

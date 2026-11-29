@@ -1,4 +1,4 @@
-"""Vite fallback subprocess manager for Vertebra.
+"""Vite subprocess manager for Vertebra.
 
 When the native Rust bundler is unavailable (or the user explicitly
 configures ``bundler = "vite"``), this module manages a Vite dev-server

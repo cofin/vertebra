@@ -7,8 +7,14 @@ import anyio
 import cbor2
 import msgspec
 import pytest
+import webauthn
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from webauthn.helpers.structs import (
+    AuthenticatorSelectionCriteria,
+    ResidentKeyRequirement,
+    UserVerificationRequirement,
+)
 
 from vertebra.framework.auth.passkeys import (
     PasskeyAssertion,
@@ -21,7 +27,7 @@ from vertebra.framework.auth.passkeys import (
     PasskeyService,
 )
 from vertebra.framework.security import Principal
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 RP_ID = "signin.example.test"
 ORIGIN = f"https://{RP_ID}"
@@ -31,6 +37,10 @@ PRINCIPAL = Principal(subject="account-42", tenant_id="company")
 
 def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _bytes(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
 def _client_data(challenge: str, operation: str, origin: str = ORIGIN, *, cross_origin: bool = False) -> bytes:
@@ -200,3 +210,70 @@ async def test_single_use_android_assertion_with_synced_zero_counter() -> None:
     assert rejected and owners == ["account-42"]
     saved = await store.get_credential(RP_ID, CREDENTIAL)
     assert saved is not None and saved.sign_count == 0 and saved.revision == 1
+
+
+@pytest.mark.anyio
+async def test_challenge_capacity_evicts_expired_and_rejects_when_full() -> None:
+    """A full challenge store refuses new ceremonies until outstanding grants expire."""
+    time = 100.0
+    config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), challenge_ttl_seconds=10)
+    service = PasskeyService(config, PasskeyMemoryStore(max_pending=2), clock=lambda: time)
+    await service.begin_authentication(ORIGIN, binding="login")
+    time += 5
+    await service.begin_authentication(ORIGIN, binding="login")
+    with pytest.raises(PasskeyError, match="could not be created"):
+        await service.begin_authentication(ORIGIN, binding="login")
+
+    time += 5
+    await service.begin_authentication(ORIGIN, binding="login")
+    with pytest.raises(PasskeyError, match="could not be created"):
+        await service.begin_registration(PRINCIPAL, ORIGIN, binding="session", user_name="alice")
+
+    time += 10
+    await service.begin_registration(PRINCIPAL, ORIGIN, binding="session", user_name="alice")
+    await service.begin_authentication(ORIGIN, binding="login")
+
+
+@pytest.mark.anyio
+async def test_options_match_webauthn_json_encoding() -> None:
+    """Issued options carry the fields and encodings of the WebAuthn library's own JSON form."""
+    config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), challenge_ttl_seconds=120)
+    service = PasskeyService(config, PasskeyMemoryStore())
+
+    created = await service.begin_registration(
+        PRINCIPAL, ORIGIN, binding="session", user_name="alice", display_name="Alice Example"
+    )
+    creation = decode_json(
+        webauthn.options_to_json(
+            webauthn.generate_registration_options(
+                rp_id=RP_ID,
+                rp_name="Inventory",
+                user_name="alice",
+                user_display_name="Alice Example",
+                user_id=_bytes(created.public_key.user.id),
+                challenge=_bytes(created.public_key.challenge),
+                timeout=120_000,
+                authenticator_selection=AuthenticatorSelectionCriteria(
+                    resident_key=ResidentKeyRequirement.REQUIRED,
+                    require_resident_key=True,
+                    user_verification=UserVerificationRequirement.REQUIRED,
+                ),
+            )
+        )
+    )
+    assert creation.pop("excludeCredentials") == []
+    assert decode_json(encode_json_bytes(created.public_key)) == creation
+
+    requested = await service.begin_authentication(ORIGIN, binding="login")
+    request = decode_json(
+        webauthn.options_to_json(
+            webauthn.generate_authentication_options(
+                rp_id=RP_ID,
+                challenge=_bytes(requested.public_key.challenge),
+                timeout=120_000,
+                user_verification=UserVerificationRequirement.REQUIRED,
+            )
+        )
+    )
+    assert request.pop("allowCredentials") == []
+    assert decode_json(encode_json_bytes(requested.public_key)) == request

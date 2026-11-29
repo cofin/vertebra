@@ -12,8 +12,10 @@ Tests cover:
 import asyncio
 import dataclasses
 import sqlite3
+import threading
 from base64 import urlsafe_b64decode
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -58,6 +60,7 @@ from vertebra.agent import (
     WorkflowStep,
     build_tools,
 )
+from vertebra.agent.agents import ProviderReplay
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.mcp.controllers import SkillController
 from vertebra.agent.runtime import ConfirmationCapacityError, ModelProvider, RetryPolicy
@@ -425,6 +428,138 @@ async def test_google_continuation_joins_output_and_counts_each_hop_once(
     assert "".join(event.text for event in events) == "part one part two"
     observed_usage = [event.usage for event in events if event.usage is not None]
     assert observed_usage == [GenAiUsage(input_tokens=11, output_tokens=8)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("chunk_parts", "replayed_parts"),
+    [
+        pytest.param(
+            [{"text": f"w{index} "} for index in range(1000)],
+            [{"text": "".join(f"w{index} " for index in range(1000))}],
+            id="plain-text-run",
+        ),
+        pytest.param(
+            [
+                {"text": "Look"},
+                {"text": "ing "},
+                {"text": "plan", "thought": True, "thoughtSignature": "/wA="},
+                {"functionCall": {"name": "find_item", "args": {"key": "x"}}},
+                {"text": "Do"},
+                {"text": ""},
+                {"text": "ne."},
+            ],
+            [
+                {"text": "Looking "},
+                {"text": "plan", "thought": True, "thoughtSignature": b"\xff\x00"},
+                {"functionCall": {"name": "find_item", "args": {"key": "x"}}},
+                {"text": "Done."},
+            ],
+            id="signed-thought-and-call-split-runs",
+        ),
+        pytest.param(
+            [{"text": "Weigh"}, {"text": "ing", "thought": True}, {"text": ".", "thought": True}, {"text": "Yes"}],
+            [{"text": "Weigh"}, {"text": "ing.", "thought": True}, {"text": "Yes"}],
+            id="thought-flag-splits-runs",
+        ),
+    ],
+)
+async def test_google_generate_content_merges_unsigned_text_parts(
+    chunk_parts: list[dict[str, Any]], replayed_parts: list[dict[str, Any]]
+) -> None:
+    genai = pytest.importorskip("google.genai")
+    httpx = pytest.importorskip("httpx")
+    requests: list[dict[str, Any]] = []
+
+    async def handle(request: Any) -> Any:
+        requests.append(decode_json(request.content))
+        chunks: list[dict[str, Any]] = [
+            {"candidates": [{"content": {"role": "model", "parts": [part]}}]} for part in chunk_parts
+        ]
+        chunks[-1]["candidates"][0]["finishReason"] = "STOP"
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {encode_json(chunk)}\n\n" for chunk in chunks),
+        )
+
+    question = AgentMessage(role="user", content="Find x.")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
+        client = genai.Client(api_key="fixture-key", http_options={"httpx_async_client": transport})
+        try:
+            provider = GoogleGenAIProvider(client=client)
+            events = [event async for event in provider.stream_chat((question,), (), "")]
+            state = next(event.provider_metadata for event in events if event.provider_metadata is not None)
+            answer = AgentMessage(
+                role="assistant",
+                content="".join(event.text for event in events if event.event_type == "delta"),
+                provider_replay=ProviderReplay(provider_key=provider.replay_key, model=provider.model, state=state),
+            )
+            follow_up = AgentMessage(role="user", content="Again.")
+            async for _ in provider.stream_chat((question, answer, follow_up), (), ""):
+                pass
+        finally:
+            await client.aio.aclose()
+            client.close()
+
+    streamed = [part["text"] for part in chunk_parts if part.get("text")]
+    assert [event.text for event in events if event.event_type in ("delta", "thought")] == streamed
+    assert len(state["parts"]) == len(replayed_parts)
+    assert set(state) == {"parts", "call_ids"}
+    assert requests[1]["contents"][1]["role"] == "model"
+    assert [
+        {**part, "thoughtSignature": urlsafe_b64decode(part["thoughtSignature"])}
+        if "thoughtSignature" in part
+        else part
+        for part in requests[1]["contents"][1]["parts"]
+    ] == replayed_parts
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("initial_text", ["", "Start "])
+async def test_google_interactions_joins_fragmented_text_once(initial_text: str) -> None:
+    genai = pytest.importorskip("google.genai")
+    httpx = pytest.importorskip("httpx")
+    fragments = [f"w{index} " for index in range(2000)]
+
+    async def handle(request: Any) -> Any:
+        step: dict[str, Any] = {"type": "model_output"}
+        if initial_text:
+            step["content"] = [{"type": "text", "text": initial_text}]
+        events: list[dict[str, Any]] = [
+            {"event_type": "step.start", "index": 0, "step": step},
+            *(
+                {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": fragment}}
+                for fragment in fragments
+            ),
+            {"event_type": "step.stop", "index": 0},
+            {"event_type": "interaction.completed", "interaction": {"status": "completed"}},
+        ]
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {encode_json(event)}\n\n" for event in events),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
+        client = genai.Client(api_key="fixture-key", http_options={"httpx_async_client": transport})
+        try:
+            provider = GoogleGenAIProvider(client=client, api_mode="interactions")
+            events = [
+                event async for event in provider.stream_chat((AgentMessage(role="user", content="Count."),), (), "")
+            ]
+        finally:
+            await client.aio.aclose()
+            client.close()
+
+    complete_text = initial_text + "".join(fragments)
+    assert [event.text for event in events if event.event_type == "delta"] == [
+        *([initial_text] if initial_text else []),
+        *fragments,
+    ]
+    assert [event.provider_metadata for event in events if event.provider_metadata is not None] == [
+        {"steps": [{"type": "model_output", "content": [{"type": "text", "text": complete_text}]}]}
+    ]
 
 
 @pytest.mark.anyio
@@ -1212,6 +1347,69 @@ async def test_chat_persists_complete_tool_round_in_all_modes(mode: str) -> None
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["turns", "chat", "turns_async"])
+async def test_controller_saves_each_turn_once(mode: str) -> None:
+    """The controller is the only writer of a turn's transcript, and writes it before the terminal frame."""
+    saves: list[tuple[str, str, int]] = []
+
+    class CountingStore:
+        def __init__(self) -> None:
+            self.store = MemorySessionStore()
+
+        def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
+            return self.store.lock(owner, session_id)
+
+        async def load(self, owner: str, session_id: str) -> list[AgentMessage] | None:
+            return await self.store.load(owner, session_id)
+
+        async def save(self, owner: str, session_id: str, messages: Sequence[AgentMessage]) -> None:
+            saves.append((owner, session_id, len(messages)))
+            await self.store.save(owner, session_id, messages)
+
+        async def delete(self, owner: str, session_id: str) -> None:
+            await self.store.delete(owner, session_id)
+
+    class ReplyProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="Saved")
+
+    owner = AgentContext(identity=CallerIdentity(user_id="owner", tenant_id="shop"))
+    controller = AgentChatController(AgentRuntime(model_provider=ReplyProvider()), CountingStore())
+    request = ChatRequest(message="Remember this", session_id="notes")
+
+    for turn in (1, 2):
+        if mode == "turns":
+            assert (await controller.turns(request, context=owner)).response == "Saved"
+        else:
+            if mode == "chat":
+                stream = await controller.chat(request, context=owner)
+            else:
+                ticket = await controller.turns_async(request, context=owner)
+                stream = await controller.get_turn_stream(ticket.turn_id, context=owner)
+            with anyio.fail_after(5):
+                async for frame in stream:
+                    if b"event: done\n" in frame:
+                        assert len(saves) == turn
+        assert [(session_id, size) for _, session_id, size in saves] == [("notes", 2 * n) for n in range(1, turn + 1)]
+
+    assert len({saved_owner for saved_owner, _, _ in saves}) == 1
+
+
+def test_agent_runtime_takes_no_session_store() -> None:
+    """AgentRuntime performs no session I/O and rejects a session store."""
+    options: dict[str, Any] = {"sessions": object()}
+    with pytest.raises(TypeError, match="sessions"):
+        AgentRuntime(**options)
+
+
+@pytest.mark.anyio
 async def test_live_queued_stream_recovers_burst_from_replay() -> None:
     """Frames retained in replay are delivered even when the live subscriber queue fills."""
     ready = anyio.Event()
@@ -1627,6 +1825,221 @@ async def test_caller_cancellation_closes_idle_provider(streaming: bool) -> None
             context.cancellation_token.cancel()
     assert closed.is_set()
     assert outcomes == ["cancelled"]
+
+
+@pytest.mark.anyio
+async def test_stream_turn_delivers_batched_provider_deltas_in_order() -> None:
+    """A batched provider reaches the stream in upstream order and its tool call executes."""
+    single_delta_calls = 0
+    steps = 0
+    looked_up: list[str] = []
+
+    async def lookup(city: str) -> str:
+        looked_up.append(city)
+        return "sunny"
+
+    class BatchedProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            nonlocal single_delta_calls
+            single_delta_calls += 1
+            yield ModelDelta(event_type="delta", text="Unexpected output")
+
+        async def stream_chat_batches(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[Sequence[ModelDelta]]:
+            nonlocal steps
+            steps += 1
+            if steps > 1:
+                yield [ModelDelta(event_type="usage", raw_started=True), ModelDelta(event_type="delta", text="d")]
+                return
+            yield [
+                ModelDelta(event_type="usage", raw_started=True),
+                ModelDelta(event_type="delta", text="a"),
+                ModelDelta(event_type="delta", text="b"),
+            ]
+            yield (ModelDelta(event_type="delta", text="c"),)
+            yield [
+                ModelDelta(event_type="usage", usage=GenAiUsage(input_tokens=3, output_tokens=2)),
+                ModelDelta(event_type="tool_call", tool_name="lookup", call_id="call_1", arguments={"city": "Oslo"}),
+            ]
+
+    tool = Tool(
+        name="lookup",
+        description="Look up the weather",
+        fn=lookup,
+        input_schema={"type": "object", "properties": {"city": {"type": "string"}}},
+    )
+    runtime = AgentRuntime(model_provider=BatchedProvider(), default_agent=Agent(name="Weather", tools=(tool,)))
+
+    frames = [frame async for frame in runtime.stream_turn(TurnRequest(prompt="Hello"))]
+
+    assert [(frame.event_type, frame.text) for frame in frames] == [
+        ("delta", "a"),
+        ("delta", "b"),
+        ("delta", "c"),
+        ("tool_call", ""),
+        ("tool_result", ""),
+        ("delta", "d"),
+        ("done", ""),
+    ]
+    assert frames[3].payload == {"city": "Oslo"}
+    assert frames[4].payload == {"output": "sunny", "error": None, "is_error": False}
+    assert frames[-1].usage == GenAiUsage(input_tokens=3, output_tokens=2)
+    assert looked_up == ["Oslo"]
+    assert steps == 2
+    assert single_delta_calls == 0
+    response = await runtime.run_turn(TurnRequest(prompt="Hello"))
+    assert response.text == "d"
+    assert single_delta_calls == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("emit_before_failure", [False, True])
+async def test_batched_provider_retries_only_before_visible_output(emit_before_failure: bool) -> None:
+    """A batched provider failure retries only before the client sees any output."""
+    attempts = 0
+
+    class InterruptedProvider:
+        async def stream_chat_batches(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[Sequence[ModelDelta]]:
+            nonlocal attempts
+            attempts += 1
+            yield [ModelDelta(event_type="usage", raw_started=True)]
+            yield []
+            if attempts == 1:
+                if emit_before_failure:
+                    yield [ModelDelta(event_type="delta", text="Partial")]
+                raise ConnectionError("Connection lost")
+            yield [ModelDelta(event_type="delta", text="Recovered")]
+
+    runtime = AgentRuntime(
+        model_provider=InterruptedProvider(),
+        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0),
+    )
+    frames = [frame async for frame in runtime.stream_turn(TurnRequest(prompt="Hello"))]
+
+    assert [frame.event_type for frame in frames] == ["delta", "error" if emit_before_failure else "done"]
+    assert frames[0].text == ("Partial" if emit_before_failure else "Recovered")
+    assert attempts == (1 if emit_before_failure else 2)
+    (sample,) = runtime.telemetry.genai_recorder.samples
+    assert sample.attempts == attempts
+    assert sample.time_to_first_chunk_seconds is not None
+    assert sample.status == ("error" if emit_before_failure else "ok")
+
+
+@pytest.mark.anyio
+async def test_stream_turn_applies_backpressure_and_resumes() -> None:
+    """A provider that never awaits is parked while the consumer is not reading."""
+    produced = 0
+
+    class EagerProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            nonlocal produced
+            for index in range(1000):
+                produced += 1
+                yield ModelDelta(event_type="delta", text=str(index))
+
+    runtime = AgentRuntime(model_provider=EagerProvider())
+    with anyio.fail_after(10):
+        stream = runtime.stream_turn(TurnRequest(prompt="Hello"))
+        first = await anext(stream)
+        for _ in range(5):
+            await anyio.sleep(0)
+        assert first.text == "0"
+        assert 0 < produced <= 128
+        rest = [frame async for frame in stream]
+
+    assert produced == 1000
+    assert [frame.text for frame in rest[:-1]] == [str(index) for index in range(1, 1000)]
+    assert rest[-1].event_type == "done"
+
+
+@pytest.mark.anyio
+async def test_stream_turn_surfaces_turn_failure_after_queued_frames() -> None:
+    """Frames queued before a turn failure reach the consumer ahead of the exception."""
+    compactions = 0
+
+    async def lookup() -> str:
+        return "sunny"
+
+    def compact(messages: list[AgentMessage]) -> Sequence[AgentMessage]:
+        nonlocal compactions
+        compactions += 1
+        if compactions == 2:
+            raise RuntimeError("Compaction failed")
+        return messages
+
+    model = DummyMockModel(
+        [
+            [
+                ModelDelta(event_type="delta", text="Checking"),
+                ModelDelta(event_type="tool_call", tool_name="lookup", call_id="call_1", arguments={}),
+            ]
+        ]
+    )
+    tool = Tool(name="lookup", description="Look up the weather", fn=lookup, input_schema={"type": "object"})
+    runtime = AgentRuntime(
+        model_provider=model, default_agent=Agent(name="Weather", tools=(tool,)), compaction_hook=compact
+    )
+    frames: list[AgentStreamFrame] = []
+
+    with pytest.raises(RuntimeError, match="Compaction failed"):
+        async for frame in runtime.stream_turn(TurnRequest(prompt="Hello")):
+            frames.append(frame)
+
+    assert [frame.event_type for frame in frames] == ["delta", "tool_call", "tool_result"]
+    assert frames[0].text == "Checking"
+
+
+@pytest.mark.anyio
+async def test_run_turn_runs_in_the_callers_task() -> None:
+    """A buffered turn drives its provider without leaving the awaiting task."""
+    provider_tasks: list[asyncio.Task[Any] | None] = []
+
+    class RecordingProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            provider_tasks.append(asyncio.current_task())
+            yield ModelDelta(event_type="delta", text="Hello")
+            await anyio.sleep(0)
+            provider_tasks.append(asyncio.current_task())
+
+    runtime = AgentRuntime(model_provider=RecordingProvider())
+    response = await runtime.run_turn(TurnRequest(prompt="Hello"), context=AgentContext())
+
+    assert response.text == "Hello"
+    assert provider_tasks == [asyncio.current_task(), asyncio.current_task()]
 
 
 @pytest.mark.anyio
@@ -2108,6 +2521,107 @@ def test_confirmation_gate_max_tickets_pruning_and_capacity_error(prune_kind: st
         gate.request_confirmation("op", "c4", {"id": 4})
     assert isinstance(cap_exc.value, VertebraError)
     assert isinstance(cap_exc.value, RuntimeError)
+
+
+def _run_gate_threads(worker: Any, thread_count: int = 8) -> None:
+    """Run ``worker(index)`` on ``thread_count`` threads released together by one barrier."""
+    barrier = threading.Barrier(thread_count)
+    errors: list[BaseException] = []
+
+    def run(index: int) -> None:
+        try:
+            barrier.wait(timeout=10)
+            worker(index)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(index,)) for index in range(thread_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+
+
+@pytest.mark.parametrize("method", ["consume", "consume_call_approval"])
+def test_confirmation_gate_consumes_each_approval_once_across_threads(method: str) -> None:
+    """Each approved ticket is consumed by exactly one of the threads racing for it."""
+    gate = ConfirmationGate()
+    tokens: list[str] = []
+    for index in range(200):
+        ticket = gate.request_confirmation("op", f"c{index}", {"id": index})
+        assert gate.approve(ticket.token) is True
+        tokens.append(ticket.token)
+    wins: list[list[int]] = [[] for _ in range(8)]
+
+    def worker(thread_index: int) -> None:
+        for index, token in enumerate(tokens):
+            if method == "consume":
+                won = gate.consume(token, target="op", payload={"id": index})
+            else:
+                won = gate.consume_call_approval(token, tool_name="op", arguments={"id": index})
+            if won:
+                wins[thread_index].append(index)
+
+    _run_gate_threads(worker)
+
+    assert sorted(index for thread_wins in wins for index in thread_wins) == list(range(200))
+    assert {getattr(gate.get_ticket(token), "status", None) for token in tokens} == {"consumed"}
+
+
+def test_confirmation_gate_capacity_holds_across_threads() -> None:
+    """Concurrent requests never issue more live tickets than ``max_tickets``."""
+    gate = ConfirmationGate(max_tickets=50)
+    outcomes: list[list[str | None]] = [[] for _ in range(8)]
+
+    def worker(thread_index: int) -> None:
+        for index in range(50):
+            try:
+                ticket = gate.request_confirmation("op", f"t{thread_index}c{index}", {"id": index})
+            except ConfirmationCapacityError:
+                outcomes[thread_index].append(None)
+            else:
+                outcomes[thread_index].append(ticket.token)
+
+    _run_gate_threads(worker)
+
+    flat = [token for thread_outcomes in outcomes for token in thread_outcomes]
+    issued = [token for token in flat if token is not None]
+    assert len(flat) == 400
+    assert len(issued) == len(set(issued)) == 50
+    assert all(gate.get_ticket(token) is not None for token in issued)
+
+
+def test_confirmation_gate_batch_consume_is_all_or_nothing() -> None:
+    """A batch with one stale or repeated token consumes nothing; a fully valid batch consumes all."""
+    gate = ConfirmationGate()
+
+    def approved(call_id: str, value: int) -> str:
+        ticket = gate.request_confirmation("op", call_id, {"id": value})
+        assert gate.approve(ticket.token) is True
+        return ticket.token
+
+    stale = approved("c1", 1)
+    untouched = approved("c2", 2)
+    assert gate.consume_call_approval(stale, tool_name="op", arguments={"id": 1}) is True
+
+    assert gate.consume_call_approvals([(untouched, "op", {"id": 2}, None), (stale, "op", {"id": 1}, None)]) is False
+    assert (
+        gate.consume_call_approvals([(untouched, "op", {"id": 2}, None), (untouched, "op", {"id": 2}, None)]) is False
+    )
+    still_approved = gate.get_ticket(untouched)
+    assert still_approved is not None
+    assert still_approved.status == "approved"
+
+    first = approved("c3", 3)
+    second = approved("c4", 4)
+    assert gate.consume_call_approvals([]) is True
+    assert gate.consume_call_approvals([(first, "op", {"id": 3}, None), (second, "op", {"id": 4}, None)]) is True
+    for token in (first, second):
+        consumed = gate.get_ticket(token)
+        assert consumed is not None
+        assert consumed.status == "consumed"
 
 
 @pytest.mark.anyio

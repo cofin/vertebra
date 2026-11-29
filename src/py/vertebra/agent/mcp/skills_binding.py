@@ -49,7 +49,7 @@ class _Package(msgspec.Struct, frozen=True, gc=False):
 
 
 class SkillsBinding:
-    """Project and authorize URI-addressed local skill resources for modern MCP."""
+    """Project and authorize URI-addressed local skill resources for stateless MCP."""
 
     def __init__(self, catalog: SkillCatalog, *, authorize: SkillResourceAuthorizer | None = None) -> None:
         self.catalog = catalog
@@ -66,7 +66,7 @@ class SkillsBinding:
         return self.authorize is not None
 
     def binding(self) -> ExtensionBinding:
-        """Build the modern extension registry entry for this catalog."""
+        """Build the stateless extension registry entry for this catalog."""
         methods = {"skills/list": self.list_skills, "skills/get": self.get_skill}
         if self.catalog.directory_read:
             methods["resources/directory/read"] = self.read_directory
@@ -105,8 +105,8 @@ class SkillsBinding:
             return False
         return path in _resource_files(await self._visible_packages(context))
 
-    async def can_read_legacy_resource(self, uri: str, context: AgentContext) -> bool:
-        """Authorize a legacy slug-based resource without changing its wire shape."""
+    async def can_read_slug_resource(self, uri: str, context: AgentContext) -> bool:
+        """Authorize a slug-addressed resource without changing its wire shape."""
         if not uri.startswith(SKILL_URI_PREFIX):
             return False
         relative = _segments(uri.removeprefix(SKILL_URI_PREFIX).strip("/"))
@@ -120,10 +120,10 @@ class SkillsBinding:
                 and not any(item.startswith(f"{path}/") for item in skill.files)
             ):
                 return False
-        return await self.can_view_legacy_skill(skill, context)
+        return await self.can_view_slug_skill(skill, context)
 
-    async def can_view_legacy_skill(self, skill: Skill, context: AgentContext) -> bool:
-        """Use canonical URI authorization for a legacy skill projection."""
+    async def can_view_slug_skill(self, skill: Skill, context: AgentContext) -> bool:
+        """Use canonical URI authorization for a slug-addressed skill projection."""
         root = _segments(skill.resource_path or skill.name)
         if root is None or not await self._allowed(context, (*root, SKILL_FILE_NAME)):
             return False

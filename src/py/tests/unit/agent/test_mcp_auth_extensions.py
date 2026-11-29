@@ -1,16 +1,19 @@
 """Signed and isolated wire contracts for the stable MCP HTTP auth extensions."""
 
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import parse_qs
 
+import anyio
 import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from litestar import Litestar
 
-from tests.unit.agent.test_mcp_native_mount import NativeRoutes, modern
+from tests.unit.agent.test_mcp_native_mount import NativeRoutes, stateless
+from vertebra.agent.core.context import CallerIdentity
 from vertebra.agent.mcp.auth import (
     ENTERPRISE_MANAGED_AUTHORIZATION,
     OAUTH_CLIENT_CREDENTIALS,
@@ -23,7 +26,7 @@ from vertebra.agent.mcp.auth import (
     discover_mcp_oauth_metadata,
 )
 from vertebra.agent.mcp.client import MCPStreamableHttpClient
-from vertebra.agent.mcp.models import MCPConfig
+from vertebra.agent.mcp.models import MCPConfig, MCPHttpResponse
 from vertebra.agent.mcp.routes import MCPBindingsConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSConfig, JWKSVerifier
@@ -111,7 +114,7 @@ async def test_mcp_native_bearer_challenge_metadata_and_scope_step_up(caplog: py
         )
         app.mcp_registry.register_tool(lambda: "private-tool-result")
         routes = NativeRoutes(app)
-        headers, body = modern("server/discover", **{"Origin": "https://web.example", "X-User-Id": "spoofed"})
+        headers, body = stateless("server/discover", **{"Origin": "https://web.example", "X-User-Id": "spoofed"})
         status, response_headers, raw = await routes.request("POST", "/mcp", headers, body)
         assert status == 401 and not raw
         assert response_headers["www-authenticate"] == (
@@ -443,7 +446,7 @@ async def test_litestar_fallback_serves_the_same_oauth_challenge_and_metadata() 
         await app(scope, receive, send)
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://mcp.example") as client:
-        headers, body = modern("tools/list")
+        headers, body = stateless("tools/list")
         rejected = await client.post("/mcp", headers=headers, content=body)
         assert rejected.status_code == 401
         assert "resource_metadata=" in rejected.headers["WWW-Authenticate"]
@@ -453,3 +456,235 @@ async def test_litestar_fallback_serves_the_same_oauth_challenge_and_metadata() 
         assert (await client.get("/.well-known/oauth-authorization-server/auth")).status_code == 404
         authorized = await client.post("/mcp", headers={**headers, "Authorization": "Bearer " + signed()}, content=body)
         assert authorized.status_code == 200
+
+
+class Clock:
+    """Adjustable Unix clock."""
+
+    def __init__(self) -> None:
+        self.now = float(NOW)
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def counting_policy(clock: Clock, calls: list[str], **options: Any) -> MCPAuthPolicy:
+    def verify(token: str) -> AuthenticatedPrincipal:
+        calls.append(token)
+        return verify_signature(ACCESS_KEY, token)
+
+    return MCPAuthPolicy(
+        resource=RESOURCE,
+        metadata=server_metadata(),
+        verify_access=verify,
+        scopes=("mcp:read",),
+        clock=clock,
+        **options,
+    )
+
+
+def bearer(token: str) -> dict[str, str]:
+    return {"authorization": "Bearer " + token}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("cache_seconds", "token_seconds", "advance", "verifications"),
+    [
+        pytest.param(30.0, 300, 0.0, 1, id="repeat"),
+        pytest.param(30.0, 300, 29.0, 1, id="within-cache-lifetime"),
+        pytest.param(30.0, 300, 30.0, 2, id="after-cache-lifetime"),
+        pytest.param(30.0, 5, 4.0, 1, id="within-token-lifetime"),
+        pytest.param(30.0, 5, 5.0, 2, id="after-token-expiry"),
+        pytest.param(0.0, 300, 0.0, 2, id="cache-disabled"),
+    ],
+)
+async def test_authorize_reuses_a_verified_token_for_the_shorter_of_cache_and_token_lifetime(
+    cache_seconds: float, token_seconds: int, advance: float, verifications: int
+) -> None:
+    clock = Clock()
+    calls: list[str] = []
+    policy = counting_policy(clock, calls, verification_cache_seconds=cache_seconds)
+    token = signed(expires=NOW + token_seconds)
+    first = await policy.authorize(bearer(token))
+    assert isinstance(first, CallerIdentity) and first.user_id == "alice"
+    clock.now += advance
+    second = await policy.authorize(bearer(token))
+    assert calls == [token] * verifications
+    if advance < token_seconds:
+        assert second == first
+    else:
+        assert isinstance(second, MCPHttpResponse) and second.status == 401
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("claims", "status"),
+    [
+        pytest.param({"issuer": IDP}, 401, id="invalid-token"),
+        pytest.param({"scope": "other:read"}, 403, id="missing-scope"),
+    ],
+)
+async def test_authorize_verifies_a_rejected_token_on_every_request(claims: dict[str, Any], status: int) -> None:
+    calls: list[str] = []
+    policy = counting_policy(Clock(), calls)
+    token = signed(**claims)
+    for _ in range(2):
+        rejected = await policy.authorize(bearer(token))
+        assert isinstance(rejected, MCPHttpResponse) and rejected.status == status
+    assert calls == [token, token]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("drop_all", [False, True])
+async def test_invalidate_verification_forces_the_next_request_to_verify(drop_all: bool) -> None:
+    calls: list[str] = []
+    policy = counting_policy(Clock(), calls)
+    alice, bob = signed(), signed(subject="bob")
+    for token in (alice, bob):
+        await policy.authorize(bearer(token))
+    policy.invalidate_verification(None if drop_all else alice)
+    for token in (alice, bob):
+        assert isinstance(await policy.authorize(bearer(token)), CallerIdentity)
+    assert calls == [alice, bob, alice, bob] if drop_all else [alice, bob, alice]
+
+
+@pytest.mark.anyio
+async def test_verification_cache_holds_1024_tokens_and_drops_the_oldest() -> None:
+    calls: list[str] = []
+    policy = counting_policy(Clock(), calls)
+    tokens = [signed(subject=f"user-{index}") for index in range(1100)]
+    for token in tokens:
+        await policy.authorize(bearer(token))
+    assert calls == tokens
+    for token in tokens[76:]:
+        await policy.authorize(bearer(token))
+    assert calls == tokens
+    for token in (tokens[75], tokens[0]):
+        await policy.authorize(bearer(token))
+    assert calls == [*tokens, tokens[75], tokens[0]]
+
+
+@pytest.mark.parametrize("cache_seconds", [-1.0, 300.5, float("inf"), float("nan")])
+def test_verification_cache_lifetime_outside_zero_to_300_seconds_is_rejected(cache_seconds: float) -> None:
+    with pytest.raises(MCPAuthError, match="verification cache"):
+        counting_policy(Clock(), [], verification_cache_seconds=cache_seconds)
+
+
+def counting_provider(
+    client: httpx.AsyncClient,
+    calls: Counter[str],
+    *,
+    assertion: Callable[[], str] | None,
+    clock: Clock,
+) -> MCPTokenProvider:
+    async def verify_access(token: str) -> AuthenticatedPrincipal:
+        await anyio.sleep(0)
+        return verify_signature(ACCESS_KEY, token)
+
+    def verify_identity(token: str) -> AuthenticatedPrincipal:
+        calls["verify_identity"] += 1
+        return verify_signature(IDENTITY_KEY, token)
+
+    return MCPTokenProvider(
+        resource=RESOURCE,
+        scopes=("mcp:read",),
+        registration=OAuthClientRegistration(
+            metadata=server_metadata(),
+            client_id="mcp-client",
+            auth_method="client_secret_basic",
+            secret_provider=lambda: "mcp-secret",
+        ),
+        verify_access=verify_access,
+        client=client,
+        clock=clock,
+        enterprise=None
+        if assertion is None
+        else EnterpriseIdentity(
+            registration=OAuthClientRegistration(
+                metadata=OAuthServerMetadata(
+                    issuer=IDP,
+                    token_endpoint=IDP_URL,
+                    grant_types=(TOKEN_EXCHANGE,),
+                    auth_methods=("client_secret_post",),
+                ),
+                client_id="sso-client",
+                auth_method="client_secret_post",
+                secret_provider=lambda: "idp-secret",
+            ),
+            identity_assertion=assertion,
+            verify_identity=verify_identity,
+            verify_grant=lambda token: verify_signature(IDENTITY_KEY, token),
+        ),
+    )
+
+
+def token_service(calls: Counter[str]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        form = parse_qs(request.content.decode())
+        calls[str(request.url)] += 1
+        if request.url == IDP_URL:
+            grant = signed(
+                issuer=IDP,
+                audience=ISSUER,
+                key=IDENTITY_KEY,
+                subject=verify_signature(IDENTITY_KEY, form["subject_token"][0]).sub,
+                resource=RESOURCE,
+                client_id="mcp-client",
+                typ="oauth-id-jag+jwt",
+                iat=NOW - 1,
+                jti="test-id-jag",
+            )
+            return httpx.Response(200, json={"access_token": grant, "issued_token_type": ID_JAG, "token_type": "N_A"})
+        subject = verify_signature(IDENTITY_KEY, form["assertion"][0]).sub if "assertion" in form else "service"
+        access = signed(subject=subject, nonce=calls[TOKEN_URL])
+        return httpx.Response(200, json={"access_token": access, "token_type": "Bearer", "expires_in": 30})
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.anyio
+async def test_enterprise_provider_verifies_identity_only_when_the_assertion_or_cache_changes() -> None:
+    calls: Counter[str] = Counter()
+    subject = "alice"
+
+    def assertion() -> str:
+        return signed(issuer=IDP, audience="sso-client", key=IDENTITY_KEY, subject=subject)
+
+    async with httpx.AsyncClient(transport=token_service(calls)) as client:
+        provider = counting_provider(client, calls, assertion=assertion, clock=Clock())
+        first = await provider()
+        assert await provider() == first
+        assert calls == {"verify_identity": 1, IDP_URL: 1, TOKEN_URL: 1}
+        subject = "bob"
+        rotated = await provider()
+        assert verify_signature(ACCESS_KEY, rotated).sub == "bob"
+        assert await provider() == rotated
+        assert calls == {"verify_identity": 2, IDP_URL: 2, TOKEN_URL: 2}
+        await provider.invalidate()
+        assert await provider() != rotated
+        assert calls == {"verify_identity": 3, IDP_URL: 3, TOKEN_URL: 3}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("enterprise", [False, True])
+async def test_concurrent_provider_calls_on_a_cold_cache_exchange_once(enterprise: bool) -> None:
+    calls: Counter[str] = Counter()
+    tokens: list[str] = []
+
+    async def acquire(provider: MCPTokenProvider) -> None:
+        tokens.append(await provider())
+
+    async with httpx.AsyncClient(transport=token_service(calls)) as client:
+        provider = counting_provider(
+            client,
+            calls,
+            assertion=(lambda: signed(issuer=IDP, audience="sso-client", key=IDENTITY_KEY)) if enterprise else None,
+            clock=Clock(),
+        )
+        async with anyio.create_task_group() as group:
+            for _ in range(10):
+                group.start_soon(acquire, provider)
+    assert len(tokens) == 10 and len(set(tokens)) == 1
+    assert calls[TOKEN_URL] == 1
+    assert calls == ({"verify_identity": 1, IDP_URL: 1, TOKEN_URL: 1} if enterprise else {TOKEN_URL: 1})

@@ -199,11 +199,11 @@ class ToolRegistry:
             item["annotations"] = annotations
         metadata = dict(spec.meta or {})
         ui = metadata.pop("ui", None)
-        legacy_uri = metadata.pop("ui/resourceUri", None)
+        flat_uri = metadata.pop("ui/resourceUri", None)
         if apps_enabled:
             ui_metadata = dict(ui) if isinstance(ui, Mapping) else {}
-            if ui_metadata.get("resourceUri") is None and legacy_uri is not None:
-                ui_metadata["resourceUri"] = legacy_uri
+            if ui_metadata.get("resourceUri") is None and flat_uri is not None:
+                ui_metadata["resourceUri"] = flat_uri
             if ui_metadata:
                 metadata["ui"] = ui_metadata
         if metadata:

@@ -67,7 +67,7 @@ class TaskRecord(msgspec.Struct, frozen=True, kw_only=True):
     error: dict[str, Any] | None = None
     """Structured error details when `status` is `"failed"`."""
     notification_session: str | None = None
-    """Actual legacy session that created the task and may receive its status."""
+    """Actual session that created the task and may receive its status."""
 
     @property
     def is_terminal(self) -> bool:
@@ -324,7 +324,7 @@ class MCPTaskStore:
         owner_id: str | None,
         inputs: dict[str, Any],
     ) -> TaskRecord:
-        """Resume a legacy waiting task with its application-defined input values."""
+        """Resume a session-revision waiting task with its application-defined input values."""
         with self._lock:
             current = self.get(task_id, owner_id)
             if current.status != "input_required":

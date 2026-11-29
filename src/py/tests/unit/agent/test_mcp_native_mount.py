@@ -10,7 +10,7 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig
-from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import MCPBindingsConfig
 from vertebra.agent.mcp.server_card import MCPServerCard
 from vertebra.agent.mcp.skills import MCPSkillsConfig
@@ -63,8 +63,8 @@ class HeaderIdentity:
         return CallerIdentity(user_id=request.headers["x-test-identity"], auth_scheme="connection")
 
 
-def modern(method: str, params: dict[str, Any] | None = None, /, **headers: str) -> tuple[dict[str, str], bytes]:
-    metadata = {"_meta": modern_request_meta(), **(params or {})}
+def stateless(method: str, params: dict[str, Any] | None = None, /, **headers: str) -> tuple[dict[str, str], bytes]:
+    metadata = {"_meta": stateless_request_meta(), **(params or {})}
     return {
         "Accept": MCP_HTTP_ACCEPT,
         "Content-Type": "application/json",
@@ -87,7 +87,7 @@ async def test_native_mcp_dispatch_resolves_identity_and_preserves_protocol_gate
     plugin.mcp_registry.register_tool(who)
     routes = NativeRoutes(plugin)
     for path, user in (("/rpc/mcp", "alice"), ("/rpc/mcp/", "bob")):
-        headers, body = modern(
+        headers, body = stateless(
             "tools/call",
             {"name": "who", "arguments": {}},
             **{
@@ -103,7 +103,7 @@ async def test_native_mcp_dispatch_resolves_identity_and_preserves_protocol_gate
 
     assert len(identity_source.peers) == 2
     assert "192.0.2.42" not in identity_source.peers
-    headers, body = modern("tools/list", **{"X-Test-Identity": "alice", "Origin": "https://forbidden.example"})
+    headers, body = stateless("tools/list", **{"X-Test-Identity": "alice", "Origin": "https://forbidden.example"})
     assert (await routes.request("POST", "/rpc/mcp", headers, body))[0] == 403
     headers["Origin"] = "https://allowed.example"
     headers["Host"] = "allowed.example"

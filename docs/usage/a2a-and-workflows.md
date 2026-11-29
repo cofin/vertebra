@@ -47,7 +47,8 @@ their tasks across bindings. A2A task IDs, event streams, and webhook configurat
 
 The service reserves message IDs before starting task execution and returns the existing state or outcome for an identical retry.
 An application can inject an atomic task store for a shared deployment. The built-in memory store is scoped to one process.
-Set `legacy_path` to publish the older slash-method JSON-RPC dialect on a separate endpoint.
+Set `v03_path` to publish the A2A 0.3 slash-method JSON-RPC dialect on a separate endpoint.
+`AgentPluginConfig(a2a_v03_only=True)` mounts only the 0.3 dialect and does not need the optional A2A SDK.
 
 Set `card_signer=create_a2a_card_signer(...)` on the bindings configuration to attach a detached JWS to the published card. The
 signing key and its key ID come from the application. Supply an explicit public origin for a signed card.
@@ -55,7 +56,7 @@ signing key and its key ID come from the application. Supply an explicit public 
 ## Browser WebMCP & Protocol Bridges
 
 - **Browser WebMCP**: Use `@vertebra/client/webmcp` to register client-side tools on `document.modelContext` (falling back to `navigator.modelContext`) via `registerWebMCPTools`. Mark server tools with `@mcp_tool(webmcp=True)` to publish them in `/.well-known/webmcp.json`, including confirmation hints when `requires_confirmation=True`.
-- **Protocol bridges**: Convert between MCP tools and A2A agents in either direction using `vertebra.agent.bridges`.
+- **Protocol bridges**: Convert between MCP tools and A2A agents in either direction using `vertebra.agent.bridges`. `a2a_card_to_mcp_tools` calls the A2A 1.0 interface by default; pass `dialect="0.3"` for an agent that publishes the 0.3 interface.
 
 ## PlanTree Decomposition & DAG Workflows
 

@@ -8,6 +8,7 @@ from typing import Any, Literal, Required, TypedDict
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import HttpProviderTransport, ProviderHTTPError, iter_sse
 from vertebra.agent.runtime import ModelDelta
 from vertebra.telemetry.genai import GenAiUsage
@@ -83,6 +84,7 @@ class AnthropicProvider:
         self.replay_key = f"{self.provider_name}:{self.url}:{scope}"
         self._transport = HttpProviderTransport(client)
         self._client_supplies_auth = client is not None
+        self._history_memo = WireHistoryMemo()
 
     async def stream_chat(
         self,
@@ -120,6 +122,7 @@ class AnthropicProvider:
         if self.api_key:
             headers["x-api-key"] = self.api_key
         blocks: dict[int, dict[str, Any]] = {}
+        fragments: dict[int, dict[str, list[str]]] = {}
         open_blocks: set[int] = set()
         arguments: dict[int, list[str]] = {}
         usage: dict[str, Any] = {}
@@ -161,8 +164,12 @@ class AnthropicProvider:
                                 arguments.setdefault(index, []).append(delta["partial_json"])
                         elif field := _BLOCK_DELTAS.get(delta_type):
                             value = delta[field]
-                            block = blocks[index]
-                            block[field] = block.get(field, "") + value
+                            fields = fragments.setdefault(index, {})
+                            parts = fields.get(field)
+                            if parts is None:
+                                seed = blocks[index].get(field)
+                                parts = fields[field] = [seed] if seed else []
+                            parts.append(value)
                             if value and field == "text":
                                 yield ModelDelta(event_type="delta", text=value)
                             elif value and field == "thinking":
@@ -172,8 +179,10 @@ class AnthropicProvider:
                         if index not in open_blocks:
                             raise ValueError("Anthropic returned a stop for a closed or unknown block")
                         open_blocks.remove(index)
-                        if fragments := arguments.pop(index, None):
-                            blocks[index]["input"] = decode_json("".join(fragments))
+                        for field, parts in fragments.pop(index, {}).items():
+                            blocks[index][field] = "".join(parts)
+                        if partial_json := arguments.pop(index, None):
+                            blocks[index]["input"] = decode_json("".join(partial_json))
                     case "message_delta":
                         stop_reason = event["delta"].get("stop_reason") or stop_reason
                         usage.update(event.get("usage") or {})
@@ -210,28 +219,11 @@ class AnthropicProvider:
 
     def _history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
         history: list[dict[str, Any]] = []
+        fragment, variant, build = self._history_memo.fragment, self.model, self._content_blocks
         for message in messages:
-            role = message.role
-            if role == "system":
+            if message.role == "system":
                 continue
-            replay = message.provider_replay
-            content: list[dict[str, Any]]
-            if role == "tool":
-                role = "user"
-                content = [self._tool_output(message)]
-            elif (
-                role == "assistant"
-                and replay is not None
-                and replay.provider_key == self.replay_key
-                and replay.model == self.model
-            ):
-                content = replay.state["content"]
-            else:
-                content = [{"type": "text", "text": message.content}] if message.content else []
-                content.extend(
-                    {"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments}
-                    for call in message.tool_calls
-                )
+            role, content = fragment(message, variant, build)
             if not content:
                 continue
             if history and history[-1]["role"] == role:
@@ -239,6 +231,30 @@ class AnthropicProvider:
             else:
                 history.append({"role": role, "content": list(content)})
         return history
+
+    def _content_blocks(self, message: AgentMessage) -> tuple[str, list[dict[str, Any]]]:
+        """Return the wire role and content blocks one message contributes.
+
+        The memo shares the returned list between model steps, so callers copy it before extending.
+        """
+        role = message.role
+        if role == "tool":
+            return "user", [self._tool_output(message)]
+        replay = message.provider_replay
+        if (
+            role == "assistant"
+            and replay is not None
+            and replay.provider_key == self.replay_key
+            and replay.model == self.model
+        ):
+            signed: list[dict[str, Any]] = replay.state["content"]
+            return role, signed
+        content: list[dict[str, Any]] = [{"type": "text", "text": message.content}] if message.content else []
+        content.extend(
+            {"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments}
+            for call in message.tool_calls
+        )
+        return role, content
 
     @staticmethod
     def _tool_output(message: AgentMessage) -> dict[str, Any]:

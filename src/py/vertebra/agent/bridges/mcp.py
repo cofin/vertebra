@@ -1,8 +1,9 @@
 """Expose local and remote A2A skills as callable MCP tools."""
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from vertebra.agent.a2a.models import (
 from vertebra.agent.a2a.service import A2AService, _serialize_struct
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.mcp.client import _close_owned_clients, _owned_client
 from vertebra.telemetry.genai import inject_w3c_trace_context
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.module_loader import ensure_module
@@ -26,10 +28,10 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = ["MCPToolBridge", "a2a_card_to_mcp_tools"]
 
-type _Dialect = Literal["1.0", "legacy"]
+type _Dialect = Literal["1.0", "0.3"]
 type _Transport = Callable[[dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]
 type _SendSkill = Callable[[Message, AgentContext | None], Awaitable[dict[str, Any]]]
-_VERSIONS = {"1.0": re.compile(r"1\.0(?:\.[0-9]+)?"), "legacy": re.compile(r"0\.3(?:\.[0-9]+)?")}
+_VERSIONS = {"1.0": re.compile(r"1\.0(?:\.[0-9]+)?"), "0.3": re.compile(r"0\.3(?:\.[0-9]+)?")}
 
 
 def _trace_headers(context: AgentContext | None, params: dict[str, Any] | None = None) -> dict[str, str]:
@@ -62,13 +64,13 @@ def _select_interface(
     )
 
 
-def _http_transport(url: str | None, client: Any | None) -> _Transport:
+def _http_transport(url: str | None, get_client: Callable[[], Any]) -> _Transport:
     target = urlsplit(url or "")
     if target.scheme not in ("http", "https") or target.hostname is None or url is None:
         raise ValueError("An absolute HTTP JSON-RPC endpoint is required for the A2A bridge")
 
-    async def post(connected_client: Any, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
-        response = await connected_client.post(
+    async def request(payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        response = await get_client().post(
             url,
             content=encode_json_bytes(payload),
             headers={"Content-Type": "application/json", "Accept": "application/json", **headers},
@@ -78,13 +80,6 @@ def _http_transport(url: str | None, client: Any | None) -> _Transport:
         if not isinstance(envelope, dict):
             raise ValueError("Invalid A2A JSON-RPC response")
         return envelope
-
-    async def request(payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
-        if client is not None:
-            return await post(client, payload, headers)
-        httpx = ensure_module("httpx", package="httpx", extra="httpx")
-        async with httpx.AsyncClient() as connected_client:
-            return await post(connected_client, payload, headers)
 
     return request
 
@@ -148,8 +143,99 @@ def _tool_for_skill(skill: AgentSkill, send: _SendSkill, prefix: str | None) -> 
     return Tool(invoke, name=name, title=skill.name or name, description=description, input_schema=input_schema)
 
 
+def _remote_tools(
+    card: AgentCard,
+    transport: _Transport | None,
+    get_client: Callable[[], Any],
+    prefix: str | None,
+    endpoint: str | None,
+    dialect: _Dialect,
+    tenant: str,
+) -> list[Tool]:
+    if not card.skills:
+        return []
+    if dialect not in ("1.0", "0.3"):
+        raise ValueError("Unknown A2A bridge dialect")
+    interface = _select_interface(card, endpoint, dialect, tenant)
+    if interface is not None:
+        endpoint = endpoint or interface.url
+        tenant = tenant or interface.tenant or ""
+    post = transport if transport is not None else _http_transport(endpoint, get_client)
+
+    async def send_v03(message: Message, context: AgentContext | None) -> dict[str, Any]:
+        params = {"message": _serialize_struct(message), "contextId": message.context_id}
+        response = await post(
+            {"jsonrpc": "2.0", "id": str(uuid4()), "method": "message/send", "params": params},
+            _trace_headers(context, params),
+        )
+        return (
+            {"error": response["error"]}
+            if "error" in response
+            else cast(dict[str, Any], response.get("result", response))
+        )
+
+    async def send_official(message: Message, context: AgentContext | None) -> dict[str, Any]:
+        sdk, json_format = _official_codec()
+        request_id = str(uuid4())
+        request = sdk.proto.SendMessageRequest(tenant=tenant, message=sdk._message_to_wire(message))
+        response = await post(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "SendMessage",
+                "params": json_format.MessageToDict(request),
+            },
+            {"A2A-Version": "1.0", **_trace_headers(context)},
+        )
+        return _official_result(response, request_id, sdk, json_format)
+
+    send = send_official if dialect == "1.0" else send_v03
+    return [_tool_for_skill(skill, send, prefix) for skill in card.skills]
+
+
 class MCPToolBridge:
-    """Translate local or remote A2A skills into callable MCP tools."""
+    """Translate local or remote A2A skills into callable MCP tools.
+
+    An instance exposes the remote skills of ``card`` as ``tools``. Without ``transport`` or
+    ``client`` it owns one pooled HTTP client per event loop, created on the first tool call.
+    Call ``aclose`` or use the instance as an asynchronous context manager to release it.
+    """
+
+    def __init__(
+        self,
+        card: AgentCard,
+        *,
+        transport: _Transport | None = None,
+        prefix: str | None = None,
+        endpoint: str | None = None,
+        client: Any | None = None,
+        dialect: _Dialect = "1.0",
+        tenant: str = "",
+    ) -> None:
+        self._client = client
+        self._owned_clients: dict[asyncio.AbstractEventLoop, Any] = {}
+        self.tools: list[Tool] = _remote_tools(card, transport, self._http_client, prefix, endpoint, dialect, tenant)
+
+    def _http_client(self) -> Any:
+        """Return the injected client or the pooled client of the running event loop."""
+        if self._client is not None:
+            return self._client
+        httpx2 = ensure_module("httpx2", package="httpx2", extra="httpx2")
+        return _owned_client(self._owned_clients, httpx2.AsyncClient)
+
+    async def aclose(self) -> None:
+        """Close the pooled clients this bridge created.
+
+        An injected client is never closed. A later tool call creates a new pooled client, and a
+        second ``aclose`` does nothing.
+        """
+        await _close_owned_clients(self._owned_clients)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
     @classmethod
     def from_a2a_service(cls, service: A2AService, *, prefix: str | None = None) -> list[Tool]:
@@ -177,46 +263,15 @@ class MCPToolBridge:
         dialect: _Dialect = "1.0",
         tenant: str = "",
     ) -> list[Tool]:
-        """Use the card's JSON-RPC interface or a caller-supplied transport for remote skills."""
-        if not card.skills:
-            return []
-        if dialect not in ("1.0", "legacy"):
-            raise ValueError("Unknown A2A bridge dialect")
-        interface = _select_interface(card, endpoint, dialect, tenant)
-        if interface is not None:
-            endpoint = endpoint or interface.url
-            tenant = tenant or interface.tenant or ""
-        post = transport if transport is not None else _http_transport(endpoint, client)
+        """Build remote skill tools that send through a caller-supplied transport or client.
 
-        async def send_legacy(message: Message, context: AgentContext | None) -> dict[str, Any]:
-            params = {"message": _serialize_struct(message), "contextId": message.context_id}
-            response = await post(
-                {"jsonrpc": "2.0", "id": str(uuid4()), "method": "message/send", "params": params},
-                _trace_headers(context, params),
-            )
-            return (
-                {"error": response["error"]}
-                if "error" in response
-                else cast(dict[str, Any], response.get("result", response))
-            )
-
-        async def send_official(message: Message, context: AgentContext | None) -> dict[str, Any]:
-            sdk, json_format = _official_codec()
-            request_id = str(uuid4())
-            request = sdk.proto.SendMessageRequest(tenant=tenant, message=sdk._message_to_wire(message))
-            response = await post(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "method": "SendMessage",
-                    "params": json_format.MessageToDict(request),
-                },
-                {"A2A-Version": "1.0", **_trace_headers(context)},
-            )
-            return _official_result(response, request_id, sdk, json_format)
-
-        send = send_official if dialect == "1.0" else send_legacy
-        return [_tool_for_skill(skill, send, prefix) for skill in card.skills]
+        Raises:
+            ValueError: When neither ``transport`` nor ``client`` is passed. ``MCPToolBridge(card)``
+                owns a pooled client and closes it in ``aclose``.
+        """
+        if transport is None and client is None:
+            raise ValueError("Pass transport= or client=, or use MCPToolBridge(card) to own a pooled client")
+        return _remote_tools(card, transport, lambda: client, prefix, endpoint, dialect, tenant)
 
 
 def a2a_card_to_mcp_tools(
@@ -229,7 +284,11 @@ def a2a_card_to_mcp_tools(
     dialect: _Dialect = "1.0",
     tenant: str = "",
 ) -> list[Tool]:
-    """Convert AgentCard skills into MCP tools using the requested A2A interface."""
+    """Convert AgentCard skills into MCP tools using the requested A2A interface.
+
+    Raises:
+        ValueError: When neither ``transport`` nor ``client`` is passed.
+    """
     return MCPToolBridge.from_agent_card(
         card, transport, prefix=prefix, endpoint=endpoint, client=client, dialect=dialect, tenant=tenant
     )

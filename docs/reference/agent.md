@@ -5,7 +5,7 @@
 | Section | Responsibility |
 | --- | --- |
 | **Agent Plugin & Harness Runtime** | Mount MCP, A2A, and chat routes on `App`, run bounded LLM tool-calling loops, and gate destructive tools behind single-use human approval. |
-| **Model Context Protocol** | Negotiate current and legacy MCP protocol versions, stream SSE notifications, serve `SKILL.md` and UI resources, verify IAP JWTs, and track async tool tasks. |
+| **Model Context Protocol** | Negotiate stateless and session MCP protocol versions, stream SSE notifications, serve `SKILL.md` and UI resources, verify IAP JWTs, and track async tool tasks. |
 | **Agent-to-Agent Protocol & Bridges** | Serve JWS-signed `/.well-known/agent-card.json` descriptors, stream A2A task updates, and bridge MCP tools with A2A agents. |
 | **PlanTree, Workflows & Session Stores** | Break goals into dependency trees, run parallel DAG waves with checkpointing, and store multi-turn conversation state. |
 
@@ -121,10 +121,24 @@ and discovery signing.
         - handle_message_stream
         - stream_message
 
+`MCPToolBridge(card)` exposes the skills of a remote agent as `tools` and owns one pooled `httpx2` client, which
+requires the `vertebra-core[httpx2]` extra. Release the client with `async with` or `aclose`. `from_agent_card` and
+`a2a_card_to_mcp_tools` return bare tools and require a caller-supplied `transport` or `client`.
+
+```python
+from vertebra.agent.bridges import MCPToolBridge
+
+async with MCPToolBridge(card, prefix="inventory") as bridge:
+    for tool in bridge.tools:
+        registry.register_tool(tool)
+    await serve()
+```
+
 ::: vertebra.agent.bridges.MCPToolBridge
     options:
       heading_level: 4
       members:
+        - aclose
         - from_a2a_service
         - from_agent_card
 

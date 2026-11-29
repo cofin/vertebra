@@ -12,7 +12,7 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import JSONRPCError, JSONRPCException
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest
-from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.task_binding import MCP_TASKS_EXTENSION, TasksBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskConfig, MCPTaskStore, TaskStateError
@@ -31,7 +31,7 @@ async def request(
     context: AgentContext = ALICE,
     opted_in: bool = True,
 ) -> tuple[int, dict[str, Any]]:
-    """Dispatch an official modern request using the Tasks routing specialization."""
+    """Dispatch a stateless request using the Tasks routing specialization."""
     caps: dict[str, Any] = {"roots": {}, "elicitation": {"form": {}}}
     if opted_in:
         caps["extensions"] = {MCP_TASKS_EXTENSION: {}}
@@ -51,7 +51,7 @@ async def request(
                     "jsonrpc": "2.0",
                     "id": "request-test",
                     "method": method,
-                    "params": {**params, "_meta": modern_request_meta(capabilities=caps)},
+                    "params": {**params, "_meta": stateless_request_meta(capabilities=caps)},
                 }
             ),
         )
@@ -301,7 +301,7 @@ async def test_task_queue_preserves_identity_key_and_protocol_error_distinction(
         await core.aclose()
 
 
-def test_unverified_cache_backend_cannot_advertise_modern_tasks() -> None:
+def test_unverified_cache_backend_cannot_advertise_stateless_tasks() -> None:
     """Keep cache-backed compatibility stores available without ambiguous mutations."""
     cache = SyncCacheStore("memory://", l1_url="memory://")
     try:
@@ -309,17 +309,17 @@ def test_unverified_cache_backend_cannot_advertise_modern_tasks() -> None:
         assert not store.atomic_transitions
         with pytest.raises(ValueError, match="atomic transitions"):
             TasksBinding(store)
-        task = store.create("legacy", ALICE.identity.owner_key())
+        task = store.create("session", ALICE.identity.owner_key())
         assert store.get(task.task_id).status == "working"
     finally:
         cache.close()
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("legacy_compatibility", [False, True])
-async def test_legacy_task_dialect_requires_an_explicit_configured_session(legacy_compatibility: bool) -> None:
-    """Keep legacy task responses isolated from the default modern capability."""
-    core = MCPCore(MCPConfig(legacy_task_dialect=legacy_compatibility))
+@pytest.mark.parametrize("session_tasks", [False, True])
+async def test_session_task_dialect_requires_an_explicit_configured_session(session_tasks: bool) -> None:
+    """Keep session task responses isolated from the default stateless capability."""
+    core = MCPCore(MCPConfig(session_task_dialect=session_tasks))
     core.register_binding(TasksBinding(core.task_store).binding())
     task = core.task_store.create("existing", ALICE.identity.owner_key())
     try:
@@ -344,16 +344,16 @@ async def test_legacy_task_dialect_requires_an_explicit_configured_session(legac
             )
         )
         decoded = decode_json(bound.body)
-        if legacy_compatibility:
+        if session_tasks:
             assert decoded["result"]["task"]["taskId"] == task.task_id
             assert "resultType" not in decoded["result"]
         else:
             assert decoded["error"]["code"] == -32601
         raw = await core.handle_payload(body, context=ALICE)
         assert raw is not None and decode_json(raw)["result"]["task"]["taskId"] == task.task_id
-        _, modern = await request(core, "tasks/get", {"taskId": task.task_id})
-        assert modern["result"]["taskId"] == task.task_id
-        assert "task" not in modern["result"]
+        _, stateless = await request(core, "tasks/get", {"taskId": task.task_id})
+        assert stateless["result"]["taskId"] == task.task_id
+        assert "task" not in stateless["result"]
     finally:
         await core.aclose()
 
@@ -386,7 +386,7 @@ async def test_polling_binding_does_not_subscribe_to_task_status() -> None:
                         "id": 4,
                         "params": {
                             **params,
-                            "_meta": modern_request_meta(capabilities={"extensions": {MCP_TASKS_EXTENSION: {}}}),
+                            "_meta": stateless_request_meta(capabilities={"extensions": {MCP_TASKS_EXTENSION: {}}}),
                         },
                     }
                 ),

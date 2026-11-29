@@ -1,9 +1,10 @@
-"""Tests for the Vite fallback subprocess manager and neutral framework Vite/storage/channel/queue modules."""
+"""Tests for the Vite subprocess manager and neutral framework Vite/storage/channel/queue modules."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.util
 import sys
 import weakref
 from pathlib import Path
@@ -13,7 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from vertebra.build._assets import AssetManifest, ManifestEntry
-from vertebra.build._fallback import DevServerProcess, run_vite_build
+from vertebra.build._vite import DevServerProcess, run_vite_build
 from vertebra.framework.channels import ChannelBus, ChannelMessage
 from vertebra.framework.queues import (
     MemoryQueueBackend,
@@ -303,3 +304,9 @@ async def test_asgi_queue_helpers_and_lifespan_cleanup(raise_on_body: bool) -> N
             await asyncio.sleep(0.02)
 
     assert backend.close_calls == 1
+
+
+def test_vite_module_replaces_previous_module_path() -> None:
+    """Resolve the Vite subprocess manager only at ``vertebra.build._vite``."""
+    assert importlib.util.find_spec("vertebra.build._vite") is not None
+    assert importlib.util.find_spec("._fallback", package="vertebra.build") is None

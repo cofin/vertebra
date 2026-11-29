@@ -2,7 +2,7 @@
 
 This module provides run_stdio_server, dispatching newline-delimited JSON-RPC frames
 incrementally and concurrently over standard I/O pipes with request cancellation and
-legacy session notification relay.
+session notification relay.
 """
 
 from __future__ import annotations

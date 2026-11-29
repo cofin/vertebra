@@ -1,6 +1,7 @@
 """Unit and property tests for agentic core, schema builder, guards, and telemetry."""
 
 import ast
+import asyncio
 import dataclasses
 import inspect
 import json
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import time
 import urllib.error
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, TypedDict, cast
@@ -58,15 +59,18 @@ from vertebra.agent.core.identity import (
 from vertebra.agent.core.jsonrpc import (
     FRAME_KIND_BATCH_REQUEST,
     FRAME_KIND_NOTIFICATION,
+    FRAME_KIND_RESPONSE,
     FRAME_KIND_SINGLE_REQUEST,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    CallableShape,
     JSONRPCException,
     JSONRPCRequest,
     JSONRPCRouter,
+    callable_shape,
 )
 from vertebra.agent.core.schema import (
     SchemaBuilder,
@@ -80,8 +84,15 @@ from vertebra.agent.core.schema import (
     tool,
 )
 from vertebra.agent.core.sse import (
+    SSE_RESYNC_EVENT,
+    CacheSseStreamBroker,
+    SseByteStream,
     SseFrame,
+    SseReplay,
+    SseReplayBuffer,
+    SseReplayGapError,
     SseStreamBroker,
+    SseSubscription,
     StreamLimitExceededError,
 )
 from vertebra.agent.mcp.controllers import mcp_resource, mcp_tool, resource
@@ -90,6 +101,7 @@ from vertebra.agent.telemetry import (
     AgentTelemetryRecorder,
 )
 from vertebra.agent.tools import build_tools
+from vertebra.cache import SyncCacheStore
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.telemetry.genai import CostTable, GenAiUsage, ModelPricing
 from vertebra.telemetry.logger import LogSink
@@ -351,6 +363,361 @@ def test_sse_replay_buffer_and_stream_broker_resumption() -> None:
     assert isinstance(hash(sample_frame), int)
 
 
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["str", "bytes"])
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"])
+def test_sse_frame_encode_keeps_unicode_separators_on_one_line(separator: str, as_bytes: bool) -> None:
+    """Characters that only ``str.splitlines`` treats as breaks stay inside one ``data:`` line."""
+    text = '{"text":"a' + separator + 'b"}'
+    wire = SseFrame(id="e1", data=text.encode("utf-8") if as_bytes else text).encode()
+
+    lines = wire.split(b"\n")
+    assert lines[0] == b"id: e1"
+    assert lines[2:] == [b"", b""]
+    assert [line for line in lines if line.startswith(b"data:")] == [b"data: " + text.encode("utf-8")]
+    if ord(separator) >= 0x80:
+        assert decode_json(lines[1].removeprefix(b"data: ")) == {"text": f"a{separator}b"}
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (b"a\nb\rc\r\nd", b"data: a\ndata: b\ndata: c\ndata: d\n\n"),
+        (b"a\n", b"data: a\ndata: \n\n"),
+        (b"a\r\n\r\nb", b"data: a\ndata: \ndata: b\n\n"),
+        ("a\rb", b"data: a\ndata: b\n\n"),
+    ],
+)
+def test_sse_frame_encode_splits_on_lf_cr_and_crlf(payload: bytes | str, expected: bytes) -> None:
+    """LF, CR, and CRLF each start a new ``data:`` line, and a trailing break keeps an empty line."""
+    assert SseFrame(data=payload).encode() == expected
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected"),
+    [
+        (SseFrame(), b"data:\n\n"),
+        (SseFrame(id="e1"), b"id: e1\ndata:\n\n"),
+        (SseFrame(id="e1", data=b"x"), b"id: e1\ndata: x\n\n"),
+        (SseFrame(event="", data="x"), b"data: x\n\n"),
+        (SseFrame(event="update", data=b"x"), b"event: update\ndata: x\n\n"),
+        (SseFrame(retry_ms=0, data=b"x"), b"retry: 0\ndata: x\n\n"),
+        (SseFrame(event="update", retry_ms=5), b"event: update\nretry: 5\ndata:\n\n"),
+        (
+            SseFrame(id="e1", event="update", data=b"x\ny", retry_ms=250),
+            b"id: e1\nevent: update\nretry: 250\ndata: x\ndata: y\n\n",
+        ),
+    ],
+)
+def test_sse_frame_encode_headers_and_empty_payload(frame: SseFrame, expected: bytes) -> None:
+    """Header fields appear in id, event, retry order and an empty payload emits a bare ``data:`` line."""
+    assert frame.encode() == expected
+
+
+@pytest.mark.parametrize("text", ["", "plain", "multi\nline\r\n", "sn\u00f6 \u2028 \U0001f600", '{"n":1}'])
+def test_sse_frame_str_and_bytes_payloads_encode_identically(text: str) -> None:
+    """A ``str`` payload and its UTF-8 bytes produce the same wire frame."""
+    as_str = SseFrame(id="e1", event="update", data=text)
+    as_bytes = SseFrame(id="e1", event="update", data=text.encode("utf-8"))
+    assert as_str.encode() == as_bytes.encode()
+
+
+def test_cache_sse_broker_round_trips_byte_payloads() -> None:
+    """Frames with byte payloads published by one cache broker replay from another on the same store."""
+    store = SyncCacheStore("memory://")
+    writer = CacheSseStreamBroker(store)
+    reader = CacheSseStreamBroker(store)
+    frames = [
+        SseFrame(id="e1", data=b'{"n":1}'),
+        SseFrame(id="e2", event="update", data="sn\u00f6 \u2028".encode(), retry_ms=250),
+        SseFrame(id="e3", data=b"\x00\xff raw"),
+        SseFrame(id="e4", data="text"),
+    ]
+    for frame in frames:
+        writer.publish("sess-bytes", frame)
+
+    replayed = reader.replay_after_checked("sess-bytes", "")
+    assert replayed is not None
+    assert [(f.id, f.event, f.retry_ms) for f in replayed] == [(f.id, f.event, f.retry_ms) for f in frames]
+    assert [f.data for f in replayed] == [b'{"n":1}', "sn\u00f6 \u2028".encode(), b"\x00\xff raw", b"text"]
+
+    tail = reader.replay_after_checked("sess-bytes", "e2")
+    assert tail is not None
+    assert [(f.id, f.data) for f in tail] == [("e3", b"\x00\xff raw"), ("e4", b"text")]
+    assert reader.replay_after_checked("sess-bytes", "missing") is None
+
+
+def _drain_queue(recv_stream: Any) -> list[SseFrame]:
+    """Return every frame already queued on a broker receive stream."""
+    frames: list[SseFrame] = []
+    while True:
+        try:
+            frames.append(recv_stream.receive_nowait())
+        except anyio.WouldBlock:
+            return frames
+
+
+def test_sse_replay_buffer_sequence_cursor_reads() -> None:
+    """Sequence cursors address retained frames and report positions older than the window."""
+    buffer = SseReplayBuffer(capacity=4)
+    assert (buffer.first_seq, buffer.last_seq) == (1, 0)
+    assert buffer.read_after(0) == []
+
+    for n in range(1, 7):
+        buffer.append(SseFrame(id=str(n), data=b"x"))
+
+    assert (buffer.first_seq, buffer.last_seq) == (3, 6)
+    assert [f.id for f in buffer.read_after(4) or []] == ["5", "6"]
+    assert [f.id for f in buffer.read_after(5) or []] == ["6"]
+    assert [f.id for f in buffer.read_after(2) or []] == ["3", "4", "5", "6"]
+    assert buffer.read_after(6) == []
+    assert buffer.read_after(9) == []
+    assert buffer.read_after(1) is None
+    assert buffer.seq_of("1") is None
+    assert buffer.seq_of("3") == 3
+    assert buffer.seq_of("6") == 6
+    assert [f.id for f in buffer.replay_since("4")] == ["5", "6"]
+    assert buffer.replay_since_checked("") is None
+    assert [f.id for f in buffer.all_frames()] == ["3", "4", "5", "6"]
+
+
+def test_sse_subscribe_replays_all_retained_frames() -> None:
+    """A resumed queue subscription receives every retained frame after its cursor."""
+    broker = SseStreamBroker(replay_capacity=1024)
+    for n in range(499):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    recv_stream, _ = broker.subscribe("s", last_event_id="0")
+
+    assert [f.id for f in _drain_queue(recv_stream)] == [str(n) for n in range(1, 499)]
+    broker.publish("s", SseFrame(id="499", data=b"x"))
+    assert [f.id for f in _drain_queue(recv_stream)] == ["499"]
+
+
+def test_sse_replay_marks_gap_for_unknown_or_evicted_cursor() -> None:
+    """List replays flag a cursor that is unknown or evicted and return the retained window."""
+    broker = SseStreamBroker(replay_capacity=4)
+    for n in range(1, 7):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    evicted = broker.replay_after("s", "1")
+    assert evicted.gap is True
+    assert [f.id for f in evicted] == ["3", "4", "5", "6"]
+
+    retained = broker.replay_after("s", "4")
+    assert retained.gap is False
+    assert [f.id for f in retained] == ["5", "6"]
+
+    with broker.replay_subscription("s", "never-published") as (_, unknown):
+        assert unknown.gap is True
+        assert [f.id for f in unknown] == ["3", "4", "5", "6"]
+
+    assert broker.replay_after("s", "").gap is True
+    assert broker.replay_after("absent", "").gap is False
+    assert broker.replay_after("absent", "1").gap is True
+    assert broker.replay_after("absent", "1") == []
+
+
+def test_sse_replay_is_a_list() -> None:
+    """``SseReplay`` behaves as a plain list of frames for existing callers."""
+    broker = SseStreamBroker(replay_capacity=8)
+    frames = [SseFrame(id=str(n), data=b"x") for n in range(3)]
+    for frame in frames:
+        broker.publish("s", frame)
+
+    replay = broker.replay_after("s", "0")
+    assert isinstance(replay, list)
+    assert isinstance(replay, SseReplay)
+    assert replay == frames[1:]
+    assert replay[-1].id == "2"
+    with broker.replay_subscription("s") as (_, snapshot):
+        assert isinstance(snapshot, list)
+        assert snapshot == frames
+        assert snapshot.gap is False
+
+
+async def _take[T](stream: AsyncIterator[T], count: int) -> list[T]:
+    """Read ``count`` items from a broker stream, failing instead of hanging."""
+    async with asyncio.timeout(5):
+        return [await anext(stream) for _ in range(count)]
+
+
+@pytest.mark.anyio
+async def test_sse_follow_delivers_every_frame_to_a_slow_subscriber() -> None:
+    """A follower that reads nothing while 1000 frames are published still receives all of them."""
+    broker = SseStreamBroker(replay_capacity=1024)
+    async with broker.follow("s") as subscription:
+        assert isinstance(subscription, SseSubscription)
+        assert subscription.session_id == "s"
+        assert broker.active_stream_ids() == ("s",)
+        published = [broker.publish("s", SseFrame(id=str(n), data=b"x")) for n in range(1000)]
+        assert all(published)
+
+        frames = await _take(subscription, 1000)
+        assert [f.id for f in frames] == [str(n) for n in range(1000)]
+
+        broker.publish("s", SseFrame(id="1000", data=b"x"))
+        assert [f.id for f in await _take(subscription, 1)] == ["1000"]
+    assert broker.active_stream_ids() == ()
+    assert broker.publish("s", SseFrame(id="1001", data=b"x")) is False
+
+
+@pytest.mark.anyio
+async def test_sse_follow_resumes_after_cursor_without_slot_limit() -> None:
+    """Resuming from the first of 499 retained frames yields the other 498 in order."""
+    broker = SseStreamBroker(replay_capacity=1024)
+    for n in range(499):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    async with broker.follow("s", "0") as subscription:
+        frames = await _take(subscription, 498)
+    assert [f.id for f in frames] == [str(n) for n in range(1, 499)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cursor", ["never-published", "1", ""], ids=["unknown", "evicted", "start-after-eviction"])
+async def test_sse_follow_raises_gap_for_unknown_and_evicted_cursor(cursor: str) -> None:
+    """A cursor the retained window cannot honor raises a typed gap error and closes the subscription."""
+    broker = SseStreamBroker(replay_capacity=4)
+    for n in range(1, 7):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    subscription = broker.follow("s", cursor)
+    with pytest.raises(SseReplayGapError) as exc_info:
+        await _take(subscription, 1)
+    assert exc_info.value.session_id == "s"
+    assert exc_info.value.last_event_id == cursor
+    with pytest.raises(StopAsyncIteration):
+        await anext(subscription)
+    assert broker.active_stream_ids() == ()
+    await subscription.aclose()
+
+
+@pytest.mark.anyio
+async def test_sse_follow_raises_gap_when_subscriber_falls_behind() -> None:
+    """A follower overtaken by eviction gets the gap error instead of a silent skip."""
+    broker = SseStreamBroker(replay_capacity=4)
+    subscription = broker.follow("s")
+    broker.publish("s", SseFrame(id="first", data=b"x"))
+    assert [f.id for f in await _take(subscription, 1)] == ["first"]
+
+    for n in range(10):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    with pytest.raises(SseReplayGapError) as exc_info:
+        await _take(subscription, 1)
+    assert (exc_info.value.session_id, exc_info.value.last_event_id) == ("s", "first")
+    assert broker.active_stream_ids() == ()
+
+
+@pytest.mark.anyio
+async def test_sse_follow_live_only_when_cursor_is_none() -> None:
+    """Without a cursor a follower starts at the log head, and ``""`` starts at the oldest retained frame."""
+    broker = SseStreamBroker(replay_capacity=16)
+    for n in range(3):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    live = broker.follow("s")
+    from_start = broker.follow("s", "")
+    broker.publish("s", SseFrame(id="3", data=b"x"))
+
+    assert [f.id for f in await _take(live, 1)] == ["3"]
+    assert [f.id for f in await _take(from_start, 4)] == ["0", "1", "2", "3"]
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.02):
+            await anext(live)
+    broker.publish("s", SseFrame(id="4", data=b"x"))
+    assert [f.id for f in await _take(live, 1)] == ["4"]
+    await live.aclose()
+    await from_start.aclose()
+    await from_start.aclose()
+    assert broker.active_stream_ids() == ()
+
+
+@pytest.mark.anyio
+async def test_sse_follow_ends_after_disconnect_and_close_session() -> None:
+    """``disconnect`` lets a follower drain its unread frames, and ``close_session`` stops it at once."""
+    broker = SseStreamBroker(replay_capacity=16)
+
+    drained = broker.follow("s")
+    broker.publish("s", SseFrame(id="1", data=b"x"))
+    broker.publish("s", SseFrame(id="2", data=b"x"))
+    broker.disconnect("s")
+    assert broker.active_stream_ids() == ()
+    assert [f.id for f in await _take(drained, 2)] == ["1", "2"]
+    with pytest.raises(StopAsyncIteration):
+        await anext(drained)
+
+    waiting = broker.follow("s")
+    waiter = asyncio.ensure_future(waiting.__anext__())
+    await asyncio.sleep(0)
+    broker.disconnect("s")
+    with pytest.raises(StopAsyncIteration):
+        async with asyncio.timeout(5):
+            await waiter
+
+    closed = broker.follow("s")
+    broker.publish("s", SseFrame(id="3", data=b"x"))
+    broker.close_session("s")
+    with pytest.raises(StopAsyncIteration):
+        await anext(closed)
+    assert broker.active_stream_ids() == ()
+    assert broker.replay_after("s", "").gap is False
+    assert broker.replay_after("s", "") == []
+
+
+@pytest.mark.anyio
+async def test_sse_open_stream_emits_resync_then_continues() -> None:
+    """A byte stream whose cursor was evicted sends one resync frame and continues from the oldest frame."""
+    broker = SseStreamBroker(replay_capacity=4)
+    for n in range(1, 7):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+    resync = b'event: resync\ndata: {"reason":"replay_window_exceeded"}\n\n'
+    assert SSE_RESYNC_EVENT == "resync"
+
+    stream = broker.open_stream("s", last_event_id="1", heartbeat_seconds=1.0)
+    chunks = await _take(stream, 5)
+    assert chunks[0] == resync
+    assert chunks[1:] == [b"id: %d\ndata: x\n\n" % n for n in range(3, 7)]
+
+    for n in range(7, 17):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+    chunks = await _take(stream, 5)
+    assert chunks[0] == resync
+    assert chunks[1:] == [b"id: %d\ndata: x\n\n" % n for n in range(13, 17)]
+
+    broker.disconnect("s")
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    assert broker.owner_stream_count() == 0
+
+
+@pytest.mark.anyio
+async def test_sse_open_stream_exposes_cursor_attributes() -> None:
+    """A byte stream reports its session, owner, and opening cursor and releases its owner slot once."""
+    broker = SseStreamBroker(replay_capacity=8)
+    broker.publish("s", SseFrame(id="e1", data=b"x"))
+    broker.publish("s", SseFrame(id="e2", data=b"y"))
+
+    stream = broker.open_stream("s", owner_id="owner-a", last_event_id="e1", heartbeat_seconds=1.0)
+    assert isinstance(stream, SseByteStream)
+    assert (stream.session_id, stream.owner_id, stream.last_event_id) == ("s", "owner-a", "e1")
+    assert broker.owner_stream_count("owner-a") == 1
+    assert await _take(stream, 1) == [b"id: e2\ndata: y\n\n"]
+
+    other = broker.open_stream("s", owner_id="owner-a", heartbeat_seconds=1.0)
+    assert (other.session_id, other.owner_id, other.last_event_id) == ("s", "owner-a", None)
+    assert broker.owner_stream_count("owner-a") == 2
+
+    await stream.aclose()
+    await stream.aclose()
+    assert broker.owner_stream_count("owner-a") == 1
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    await other.aclose()
+    assert broker.owner_stream_count("owner-a") == 0
+    assert broker.active_stream_ids() == ()
+
+
 @pytest.mark.anyio
 async def test_agent_context_identity_and_guard_chain_inheritance() -> None:
     """Test CallerIdentity resolution across headers and hierarchical GuardChain execution."""
@@ -508,14 +875,14 @@ def test_model_telemetry_distinguishes_unknown_estimated_and_reported_costs() ->
 
 
 def test_agent_telemetry_accepts_a_two_argument_cost_calculator() -> None:
-    """Retain the pricing call shape supported by injected legacy recorders."""
+    """Accept an injected calculator that takes only model and usage."""
 
-    class LegacyPricing:
+    class TwoArgumentPricing:
         def compute_cost(self, model: str, usage: GenAiUsage) -> float:
             assert model == "request-model"
             return usage.total_tokens / 8
 
-    recorder = AgentTelemetryRecorder(genai_recorder=GenAiRecorder(cost_table=LegacyPricing()))
+    recorder = AgentTelemetryRecorder(genai_recorder=GenAiRecorder(cost_table=TwoArgumentPricing()))
     with recorder.span_model("request-model", system="custom") as observation:
         observation["usage"] = GenAiUsage(input_tokens=3, output_tokens=1)
         observation["response_model"] = "resolved-model"
@@ -673,6 +1040,119 @@ def test_rust_agent_ffi_classifier_schema_cache_and_async_logger() -> None:
     assert py_cache.combined_etag().startswith('"W/')
 
 
+_DIGEST_CACHE_TYPES = [
+    pytest.param(schema_mod._PySchemaDigestCache, id="python"),
+    pytest.param(
+        getattr(_vertebra, "SchemaDigestCache", None),
+        id="native",
+        marks=pytest.mark.skipif(_vertebra is None, reason="native extension is not built"),
+    ),
+]
+_DIGEST_ENTRIES: tuple[tuple[str, bytes], ...] = (
+    ("tool:search", b'{"properties":{"q":{"type":"string"}}}'),
+    ("tool:calc", b'{"type":"object"}'),
+    ("skill:résumé", b"[]"),
+)
+
+
+@pytest.mark.parametrize("cache_type", _DIGEST_CACHE_TYPES)
+def test_schema_digest_cache_combined_etag_tracks_entries(cache_type: Any) -> None:
+    """The combined ETag depends on the current entries and not on the order they arrived in."""
+    assert cache_type().combined_etag() == '"W/0000000000000000"'
+
+    forward = cache_type()
+    for key, payload in _DIGEST_ENTRIES:
+        forward.put(key, payload)
+    backward = cache_type()
+    for key, payload in reversed(_DIGEST_ENTRIES):
+        backward.put(key, payload)
+    baseline = forward.combined_etag()
+    assert baseline == backward.combined_etag()
+    assert baseline != '"W/0000000000000000"'
+
+    key, payload = _DIGEST_ENTRIES[1]
+    forward.put(key, payload)
+    assert forward.combined_etag() == baseline
+    forward.put(key, b'{"type":"array"}')
+    assert forward.combined_etag() != baseline
+    assert forward.get_bytes(key) == b'{"type":"array"}'
+    forward.put(key, payload)
+    assert forward.combined_etag() == baseline
+
+
+@pytest.mark.skipif(_vertebra is None, reason="native extension is not built")
+def test_schema_digest_cache_native_and_python_digests_match() -> None:
+    """The native cache and the Python cache return the same entry and combined digests."""
+    native = _vertebra.SchemaDigestCache()
+    python = schema_mod._PySchemaDigestCache()
+    for key, payload in _DIGEST_ENTRIES:
+        assert native.put(key, payload) == python.put(key, payload)
+        assert native.combined_etag() == python.combined_etag()
+    assert native.put("tool:calc", b"{}") == python.put("tool:calc", b"{}")
+    assert native.combined_etag() == python.combined_etag()
+
+
+_LARGE_PARAMS = b'"' + b"x" * (100 * 1024) + b'"'
+
+
+@pytest.mark.skipif(_vertebra is None, reason="native extension is not built")
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        pytest.param(b' [{"method":"ping"}', (FRAME_KIND_BATCH_REQUEST, None, None), id="batch-unparsed"),
+        pytest.param(b'{"method":"m","id":"a"}', (FRAME_KIND_SINGLE_REQUEST, "m", "a"), id="string-id"),
+        pytest.param(b'{"id":7,"method":"m"}', (FRAME_KIND_SINGLE_REQUEST, "m", "7"), id="integer-id"),
+        pytest.param(b'{"method":"m","id":-2}', (FRAME_KIND_SINGLE_REQUEST, "m", "-2"), id="negative-id"),
+        pytest.param(b'{"method":"m","id":1.5}', (FRAME_KIND_SINGLE_REQUEST, "m", "1.5"), id="float-id"),
+        pytest.param(b'{"method":"m","id":1.0}', (FRAME_KIND_SINGLE_REQUEST, "m", "1.0"), id="whole-float-id"),
+        pytest.param(b'{"method":"m","id":null}', (FRAME_KIND_SINGLE_REQUEST, "m", "null"), id="null-id"),
+        pytest.param(b' {"method":"m"}\n', (FRAME_KIND_NOTIFICATION, "m", None), id="notification"),
+        pytest.param(b'{"id":"r","result":null}', (FRAME_KIND_RESPONSE, None, "r"), id="null-result"),
+        pytest.param(b'{"error":{"code":-32600},"id":3}', (FRAME_KIND_RESPONSE, None, "3"), id="error-response"),
+        pytest.param(b'{"result":{"id":[1]}}', (FRAME_KIND_RESPONSE, None, None), id="response-without-id"),
+        pytest.param(b'{"id":4}', (FRAME_KIND_SINGLE_REQUEST, None, "4"), id="id-only"),
+        pytest.param(b"{}", (FRAME_KIND_SINGLE_REQUEST, None, None), id="empty-object"),
+        pytest.param(
+            b'{"params":{"method":"inner","id":[1]},"method":"m","id":9}',
+            (FRAME_KIND_SINGLE_REQUEST, "m", "9"),
+            id="nested-keys-ignored",
+        ),
+        pytest.param(
+            b'{"jsonrpc":"2.0","id":5,"params":' + _LARGE_PARAMS + b',"method":"tools/call"}',
+            (FRAME_KIND_SINGLE_REQUEST, "tools/call", "5"),
+            id="large-params",
+        ),
+    ],
+)
+def test_classify_jsonrpc_frame_envelope_rows(payload: bytes, expected: tuple[int, str | None, str | None]) -> None:
+    """The classifier reports the frame kind, method, and id text from the envelope alone."""
+    assert _vertebra.classify_jsonrpc_frame(payload) == expected
+
+
+@pytest.mark.skipif(_vertebra is None, reason="native extension is not built")
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(b'"text"', id="not-object-or-array"),
+        pytest.param(b'{"method":"m"', id="truncated"),
+        pytest.param(b'{"method":"m"} trailing', id="trailing-bytes"),
+        pytest.param(b'{"method":"m","id":[1]}', id="array-id"),
+        pytest.param(b'{"method":"m","id":{"a":1}}', id="object-id"),
+        pytest.param(b'{"method":"m","id":true}', id="boolean-id"),
+        pytest.param(b'{"method":"m","method":"n"}', id="duplicate-method"),
+        pytest.param(b'{"id":1,"id":2}', id="duplicate-id"),
+        pytest.param(b'{"result":1,"result":2}', id="duplicate-result"),
+        pytest.param(b'{"error":null,"error":null}', id="duplicate-error"),
+        pytest.param(b'{"method":"m","params":' + _LARGE_PARAMS + b"} trailing", id="large-trailing-bytes"),
+    ],
+)
+def test_classify_jsonrpc_frame_rejects_invalid_envelopes(payload: bytes) -> None:
+    """Malformed frames, composite ids, and repeated envelope keys raise ValueError."""
+    with pytest.raises(ValueError, match="JSON-RPC"):
+        _vertebra.classify_jsonrpc_frame(payload)
+
+
 @pytest.mark.anyio
 async def test_jsonrpc_router_passes_dict_params_without_unwrapping() -> None:
     """Handlers declaring ``params`` receive the request params dict as-is, nested keys included."""
@@ -705,6 +1185,97 @@ async def test_jsonrpc_router_does_not_retry_handler_type_errors() -> None:
     assert response is not None
     assert response["error"]["code"] == INTERNAL_ERROR
     assert attempts == [{"params": {"x": 1}}]
+
+
+async def _shape_context_handler(context: object = None) -> object:
+    return context
+
+
+async def _shape_typed_context_handler(ctx: AgentContext) -> object:
+    return ctx
+
+
+async def _shape_params_handler(params: object = None) -> object:
+    return params
+
+
+async def _shape_keyword_handler(a: int = 0, b: int = 0) -> object:
+    return [a, b]
+
+
+async def _shape_positional_handler(a: int, b: int) -> object:
+    return [b, a]
+
+
+class _UnsignedCallable:
+    """Callable whose signature lookup fails, like some extension builtins."""
+
+    @property
+    def __signature__(self) -> inspect.Signature:
+        raise ValueError("no signature")
+
+    def __call__(self, *args: object) -> object:
+        return list(args)
+
+
+_SHAPE_CONTEXT = AgentContext(identity=CallerIdentity(tenant_id="shape"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("handler", "params", "expected"),
+    [
+        (_shape_context_handler, None, _SHAPE_CONTEXT),
+        (_shape_typed_context_handler, None, _SHAPE_CONTEXT),
+        (_shape_params_handler, {"a": 1}, {"a": 1}),
+        (_shape_keyword_handler, {"a": 1, "b": 2}, [1, 2]),
+        (_shape_positional_handler, [1, 2], [2, 1]),
+        (len, ["abc"], 3),
+        (_UnsignedCallable(), [1], [1]),
+    ],
+    ids=["context", "typed-context", "params", "keywords", "positional", "builtin", "no-signature"],
+)
+async def test_jsonrpc_router_dispatches_from_registered_shape(handler: Any, params: Any, expected: object) -> None:
+    """The router injects context and passes params from the shape stored at registration."""
+    router = JSONRPCRouter()
+    router.register("m", handler)
+    response = await router.dispatch(JSONRPCRequest(method="m", id=1, params=params), _SHAPE_CONTEXT)
+    assert response == {"jsonrpc": "2.0", "id": 1, "result": expected}
+
+
+@pytest.mark.anyio
+async def test_jsonrpc_router_reregistration_uses_new_shape() -> None:
+    """Registering a method again replaces both the handler and its stored shape."""
+    router = JSONRPCRouter()
+    router.register("m", _shape_keyword_handler)
+    router.register("m", _shape_params_handler)
+    response = await router.dispatch(JSONRPCRequest(method="m", id=1, params={"a": 1}))
+    assert response == {"jsonrpc": "2.0", "id": 1, "result": {"a": 1}}
+
+
+@pytest.mark.parametrize(
+    ("fn", "expected"),
+    [
+        (
+            lambda a, b=1, *rest, context=None, **extra: None,
+            CallableShape(
+                positional=("a", "b"),
+                has_varargs=True,
+                parameters=frozenset({"a", "b", "rest", "context", "extra"}),
+                context_names=("context",),
+            ),
+        ),
+        (
+            _shape_typed_context_handler,
+            CallableShape(positional=("ctx",), parameters=frozenset({"ctx"}), context_names=("ctx",)),
+        ),
+        (_UnsignedCallable(), CallableShape()),
+    ],
+    ids=["varargs", "annotated-context", "no-signature"],
+)
+def test_callable_shape_reads_signature_once(fn: Any, expected: CallableShape) -> None:
+    """``callable_shape`` records positional names, varargs, parameters, and context names."""
+    assert callable_shape(fn) == expected
 
 
 class _TypedToolProvider:

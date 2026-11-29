@@ -13,6 +13,7 @@ import msgspec
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import HttpProviderTransport, iter_sse
 from vertebra.agent.runtime import ModelDelta
 from vertebra.telemetry.genai import GenAiUsage
@@ -65,6 +66,15 @@ def _scoped_replay(message: AgentMessage, replay_key: str, model: str) -> Mappin
     if replay is not None and replay.provider_key == replay_key and replay.model == model:
         return replay.state
     return {}
+
+
+def _alias_key(message: AgentMessage, aliases: Mapping[str, str]) -> tuple[str, ...]:
+    """Return the wire IDs a message's fragment depends on."""
+    if message.role == "assistant":
+        return tuple(aliases.get(call.id, call.id) for call in message.tool_calls)
+    if message.role == "tool" and (call_id := message.tool_call_id) is not None:
+        return (aliases.get(call_id, call_id),)
+    return ()
 
 
 def _token_count(count: Any) -> int | None:
@@ -272,6 +282,7 @@ class OpenAICompatibleProvider:
         self.replay_key = f"{profile}:chat.completions:{self.url}:{scope}"
         self._profile = config
         self._transport = HttpProviderTransport(client)
+        self._history_memo = WireHistoryMemo()
         self._options = deepcopy(dict(request_options or {}))
         if _REQUEST_FIELDS.intersection(self._options):
             raise ValueError("Chat Completions options cannot override runtime request fields")
@@ -350,36 +361,48 @@ class OpenAICompatibleProvider:
 
     def _history(self, messages: Sequence[AgentMessage], system_instruction: str) -> list[dict[str, Any]]:
         history: list[dict[str, Any]] = []
-        aliases = self._mistral_call_aliases(messages) if self.provider_name == "mistral" else {}
+        mistral = self.provider_name == "mistral"
+        aliases = self._mistral_call_aliases(messages) if mistral else {}
+        model = self.model
+        shared_variant = (model, None)
+        fragment = self._history_memo.fragment
+
+        def build(message: AgentMessage) -> dict[str, Any]:
+            return self._wire_message(message, aliases)
+
         if system_instruction:
             history.append({"role": "system", "content": system_instruction})
         for message in messages:
-            wire: dict[str, Any] = {"role": message.role, "content": message.content}
-            if message.role == "assistant":
-                replay = _scoped_replay(message, self.replay_key, self.model)
-                if isinstance(replay.get("tool_calls"), list):
-                    wire["tool_calls"] = replay["tool_calls"]
-                elif message.tool_calls:
-                    wire["tool_calls"] = [
-                        {
-                            "id": aliases.get(call.id, call.id),
-                            "type": "function",
-                            "function": {"name": call.name, "arguments": encode_json(call.arguments)},
-                        }
-                        for call in message.tool_calls
-                    ]
-                if self.provider_name == "mistral" and isinstance(replay.get("content"), list):
-                    wire["content"] = replay["content"]
-                if self.provider_name == "openrouter" and replay.get("reasoning_details"):
-                    wire["reasoning_details"] = replay["reasoning_details"]
-                elif (field := self._profile.reasoning_field) is not None and isinstance(replay.get(field), str):
-                    wire[field] = replay[field]
-            elif message.role == "tool":
-                wire["content"] = _tool_result_content(message)
-                call_id = message.tool_call_id
-                wire["tool_call_id"] = aliases.get(call_id, call_id) if call_id is not None else None
-            history.append(wire)
+            variant = (model, _alias_key(message, aliases)) if mistral else shared_variant
+            history.append(fragment(message, variant, build))
         return history
+
+    def _wire_message(self, message: AgentMessage, aliases: Mapping[str, str]) -> dict[str, Any]:
+        wire: dict[str, Any] = {"role": message.role, "content": message.content}
+        if message.role == "assistant":
+            replay = _scoped_replay(message, self.replay_key, self.model)
+            if isinstance(replay.get("tool_calls"), list):
+                wire["tool_calls"] = replay["tool_calls"]
+            elif message.tool_calls:
+                wire["tool_calls"] = [
+                    {
+                        "id": aliases.get(call.id, call.id),
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": encode_json(call.arguments)},
+                    }
+                    for call in message.tool_calls
+                ]
+            if self.provider_name == "mistral" and isinstance(replay.get("content"), list):
+                wire["content"] = replay["content"]
+            if self.provider_name == "openrouter" and replay.get("reasoning_details"):
+                wire["reasoning_details"] = replay["reasoning_details"]
+            elif (field := self._profile.reasoning_field) is not None and isinstance(replay.get(field), str):
+                wire[field] = replay[field]
+        elif message.role == "tool":
+            wire["content"] = _tool_result_content(message)
+            call_id = message.tool_call_id
+            wire["tool_call_id"] = aliases.get(call_id, call_id) if call_id is not None else None
+        return wire
 
     def _mistral_call_aliases(self, messages: Sequence[AgentMessage]) -> dict[str, str]:
         """Map foreign IDs to the format required by older Mistral tokenizers."""

@@ -13,6 +13,7 @@ import msgspec
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderHTTPError
 from vertebra.agent.runtime import ModelDelta
 from vertebra.telemetry.genai import GenAiUsage
@@ -124,6 +125,7 @@ class BedrockProvider:
         self._client = client
         self._owns_client = client is None
         self._client_lock = threading.Lock()
+        self._history_memo = WireHistoryMemo()
 
     async def stream_chat(
         self,
@@ -257,30 +259,37 @@ class BedrockProvider:
         return client.converse_stream(**payload)
 
     def _transcript(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
+        """Build the Converse message list, merging adjacent messages that share a wire role.
+
+        Only an assistant message that replays this provider's content goes through the memo, because
+        decoding its redacted reasoning is the one costly step. Every other message is a few small dicts
+        that cost less to build than to look up.
+        """
         transcript: list[dict[str, Any]] = []
+        fragment, replay_blocks = self._history_memo.fragment, self._replay_blocks
+        replay_key, model = self.replay_key, self.model
+        merged_role: str | None = None
+        merged: list[dict[str, Any]] = []
+        content: list[dict[str, Any]]
         for message in messages:
-            if message.role == "system":
+            role = message.role
+            if role == "system":
                 continue
-            role = "assistant" if message.role == "assistant" else "user"
             replay = message.provider_replay
-            content: list[dict[str, Any]]
             if (
                 role == "assistant"
                 and replay is not None
-                and replay.provider_key == self.replay_key
-                and replay.model == self.model
+                and replay.provider_key == replay_key
+                and replay.model == model
             ):
-                content = []
-                for part in replay.state.get("content", []):
-                    reasoning = part.get("reasoningContent", {})
-                    if "redactedContent" in reasoning:
-                        part = {
-                            "reasoningContent": {
-                                "redactedContent": b64decode(reasoning["redactedContent"], validate=True)
-                            }
-                        }
-                    content.append(part)
-            elif message.role == "tool" and message.tool_call_id is not None:
+                if not (cached := fragment(message, model, replay_blocks)):
+                    continue
+                if merged_role == "assistant":
+                    merged.extend(cached)
+                    continue
+                content = list(cached)
+            elif role == "tool" and message.tool_call_id is not None:
+                role = "user"
                 result = message.tool_result
                 output = (
                     {"error": result.error}
@@ -289,17 +298,38 @@ class BedrockProvider:
                 )
                 content = [{"toolResult": {"toolUseId": message.tool_call_id, "content": [{"json": output}]}}]
             else:
+                if role != "assistant":
+                    role = "user"
                 content = [{"text": message.content}] if message.content else []
                 content.extend(
                     {"toolUse": {"toolUseId": call.id, "name": call.name, "input": call.arguments}}
                     for call in message.tool_calls
                 )
-            if content:
-                if transcript and transcript[-1]["role"] == role:
-                    transcript[-1]["content"].extend(content)
-                else:
-                    transcript.append({"role": role, "content": content})
+                if not content:
+                    continue
+            if role == merged_role:
+                merged.extend(content)
+            else:
+                merged_role, merged = role, content
+                transcript.append({"role": role, "content": content})
         return transcript
+
+    @staticmethod
+    def _replay_blocks(message: AgentMessage) -> list[dict[str, Any]]:
+        """Return the content blocks an assistant message replays, with redacted reasoning decoded.
+
+        The memo shares the returned list between model steps, so the caller copies it before extending.
+        """
+        replay = message.provider_replay
+        content: list[dict[str, Any]] = []
+        if replay is None:
+            return content
+        for part in replay.state.get("content", []):
+            reasoning = part.get("reasoningContent", {})
+            if "redactedContent" in reasoning:
+                part = {"reasoningContent": {"redactedContent": b64decode(reasoning["redactedContent"], validate=True)}}
+            content.append(part)
+        return content
 
     @staticmethod
     def _usage(value: dict[str, Any]) -> GenAiUsage | None:

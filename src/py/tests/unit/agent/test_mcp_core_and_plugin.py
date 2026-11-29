@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import importlib
 import io
 from collections.abc import Mapping
 from types import SimpleNamespace
@@ -32,7 +33,7 @@ from vertebra.agent.mcp import (
     CONFIRMATION_REQUIRED,
     CONFIRMATION_TOKEN_META_KEY,
     HEADER_MISMATCH,
-    LEGACY_ONLY_METHODS,
+    SESSION_ONLY_METHODS,
     UNSUPPORTED_PROTOCOL_VERSION,
     BlobContent,
     MCPConfig,
@@ -64,7 +65,7 @@ from vertebra.agent.mcp import (
 )
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
-from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ConfirmationGate
@@ -77,14 +78,14 @@ from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-def _modern_request(
+def _stateless_request(
     method: str,
     *,
     params: dict[str, Any] | None = None,
     request_id: int | None = 1,
 ) -> tuple[dict[str, str], bytes]:
     fields = dict(params or {})
-    fields["_meta"] = {**modern_request_meta(), **fields.get("_meta", {})}
+    fields["_meta"] = {**stateless_request_meta(), **fields.get("_meta", {})}
     headers = {"Accept": MCP_HTTP_ACCEPT, "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": method}
     name_field = MCP_NAME_FIELDS.get(method)
     if name_field is not None and isinstance(fields.get(name_field), str):
@@ -111,7 +112,9 @@ async def _post_mcp(
         and isinstance(decoded, dict)
         and decoded.get("method") != "notifications/initialized"
     ):
-        defaults, raw = _modern_request(decoded["method"], params=decoded.get("params"), request_id=decoded.get("id"))
+        defaults, raw = _stateless_request(
+            decoded["method"], params=decoded.get("params"), request_id=decoded.get("id")
+        )
         supplied = {**defaults, **supplied}
     return await core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=supplied, body=raw, context=context))
 
@@ -141,7 +144,7 @@ async def test_mcp_core_discover_and_removed_2024_methods() -> None:
 )
 @pytest.mark.anyio
 async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> None:
-    """Verify server/discover 2026-07-28 mode rejects legacy-only methods with -32601."""
+    """Verify server/discover 2026-07-28 mode rejects session-only methods with -32601."""
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
     resp = await _post_mcp(
         core,
@@ -152,11 +155,27 @@ async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> Non
     assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
 
 
+def test_mcp_package_exports_only_session_revision_names() -> None:
+    """The package exposes protocol-revision constants under one name each."""
+    package = importlib.import_module("vertebra.agent.mcp")
+    suffixes = ("_VERSION", "_VERSIONS", "_ONLY_METHODS")
+    expected = {
+        "MCP_PROTOCOL_VERSION",
+        "MCP_SESSION_PROTOCOL_VERSION",
+        "SESSION_ONLY_METHODS",
+        "SESSION_PROTOCOL_VERSIONS",
+        "SUPPORTED_PROTOCOL_VERSIONS",
+        "UNSUPPORTED_PROTOCOL_VERSION",
+    }
+    assert {name for name in package.__all__ if name.endswith(suffixes)} == expected
+    assert {name for name in vars(package) if name.isupper() and name.endswith(suffixes)} == expected
+
+
 @pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25", "2025-06-18"])
 @pytest.mark.anyio
 async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_version: str) -> None:
-    """Verify tasks/result is absent from LEGACY_ONLY_METHODS/MCP_NAME_FIELDS and returns -32601 everywhere."""
-    assert "tasks/result" not in LEGACY_ONLY_METHODS
+    """Verify tasks/result is absent from SESSION_ONLY_METHODS/MCP_NAME_FIELDS and returns -32601 everywhere."""
+    assert "tasks/result" not in SESSION_ONLY_METHODS
     assert "tasks/result" not in MCP_NAME_FIELDS
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
     resp = await _post_mcp(
@@ -363,7 +382,7 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     )
     assert batch_resp.status == 400
 
-    discovery_headers, discovery_body = _modern_request("server/discover")
+    discovery_headers, discovery_body = _stateless_request("server/discover")
     discover_status, discover_headers, _ = await _hpost(
         {**discovery_headers, "Origin": "https://app.example.com"},
         discovery_body,
@@ -372,7 +391,7 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     etag = discover_headers.get("ETag")
     assert etag is not None
 
-    _, new_id_body = _modern_request("server/discover", request_id=2)
+    _, new_id_body = _stateless_request("server/discover", request_id=2)
     not_mod_status, _, not_mod_body = await _hpost(
         {**discovery_headers, "Origin": "https://app.example.com", "If-None-Match": etag},
         new_id_body,
@@ -837,7 +856,7 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
         request = NativeRequest.from_parts(method, "/mcp", body, headers=list(headers.items()))
         return await compile_handler_spec(route_map[(method, "/mcp")]).invoker(request)
 
-    discovery_headers, discovery_body = _modern_request("server/discover")
+    discovery_headers, discovery_body = _stateless_request("server/discover")
     status_disc, headers_disc, body_disc = await request("POST", body=discovery_body, headers=discovery_headers)
     assert status_disc == 200
     assert "ETag" in headers_disc
@@ -854,7 +873,7 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
     assert status_get == 405
     assert "POST" in headers_get.get("Allow", "")
 
-    notification_headers, notification_body = _modern_request("notifications/cancelled", request_id=None)
+    notification_headers, notification_body = _stateless_request("notifications/cancelled", request_id=None)
     status_notif, _, body_notif = await request("POST", body=notification_body, headers=notification_headers)
     assert status_notif == 202
     assert body_notif == b""
@@ -1348,7 +1367,7 @@ def test_litestar_fallback_preserves_core_responses_and_context() -> None:
         assert notified.content == b""
         forbidden = client.post("/mcp", content=b"{}", headers={"Origin": "https://evil.example.com"})
         assert forbidden.status_code == 403
-        list_headers, list_body = _modern_request("tools/list")
+        list_headers, list_body = _stateless_request("tools/list")
         listed = client.post("/mcp", content=list_body, headers=list_headers)
         assert listed.status_code == 200
         assert listed.headers["mcp-protocol-version"] == "2026-07-28"
@@ -1359,7 +1378,7 @@ def test_litestar_fallback_preserves_core_responses_and_context() -> None:
         )
         assert cached.status_code == 304
         assert cached.content == b""
-        call_headers, call_body = _modern_request("tools/call", params={"name": "whoami"}, request_id=2)
+        call_headers, call_body = _stateless_request("tools/call", params={"name": "whoami"}, request_id=2)
         called = client.post("/mcp", content=call_body, headers={**call_headers, "x-user": "ana"})
         assert called.json()["result"]["content"][0]["text"] == "ana"
         refused_get = client.get("/mcp")

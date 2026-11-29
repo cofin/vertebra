@@ -1,28 +1,29 @@
 """Model Context Protocol Streamable HTTP client and routing header helpers."""
 
+import asyncio
 import inspect
 import secrets
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from typing import Any, Literal, NotRequired, TypedDict, cast
+from typing import Any, Literal, NotRequired, Self, TypedDict, cast
 
 import anyio
 import msgspec
 
 from vertebra import __version__
 from vertebra.agent.core.context import current_agent_context
-from vertebra.agent.mcp.models import LEGACY_PROTOCOL_VERSIONS, MCP_FALLBACK_SESSION_VERSION, MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.mrtr import MCPInputRequest, _check_request, _check_response
 from vertebra.agent.mcp.protocol import (
-    LEGACY_NAME_FIELDS,
     MCP_HTTP_ACCEPT,
+    SESSION_NAME_FIELDS,
     MCPParameterHeaders,
     compile_mcp_parameter_headers,
     decode_mcp_header_value,
     encode_mcp_header_value,
     mcp_parameter_headers,
-    modern_request_meta,
+    stateless_request_meta,
 )
 from vertebra.agent.mcp.protocol import (
     MCP_NAME_FIELDS as CORE_NAME_FIELDS,
@@ -46,11 +47,11 @@ _TASK_METHODS = {f"tasks/{operation}": "taskId" for operation in ("get", "update
 MCP_NAME_FIELDS = {**CORE_NAME_FIELDS, **_TASK_METHODS}
 _INPUT_METHODS = {"tools/call", "prompts/get", "resources/read"}
 _INPUT_CAPABILITIES = {"roots/list": "roots", "sampling/createMessage": "sampling", "elicitation/create": "elicitation"}
-_MODERN_ERRORS = {-32020, -32021, -32022}
+_STATELESS_ERRORS = {-32020, -32021, -32022}
 _TASKS = "io.modelcontextprotocol/tasks"
 _SKILLS = "io.modelcontextprotocol/skills"
 
-type MCPMode = Literal["modern", "legacy", "auto"]
+type MCPMode = Literal["stateless", "session", "auto"]
 type _InputHandler = Callable[[dict[str, Any]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
 type _Observer = Callable[[dict[str, Any]], Any]
 
@@ -100,7 +101,7 @@ def mcp_request_headers(
     headers = {"Content-Type": "application/json", "Accept": MCP_HTTP_ACCEPT}
     if protocol_version is not None:
         headers["MCP-Protocol-Version"] = protocol_version
-    if session_id and protocol_version in LEGACY_PROTOCOL_VERSIONS:
+    if session_id and protocol_version in SESSION_PROTOCOL_VERSIONS:
         headers["Mcp-Session-Id"] = session_id
     if bearer_token:
         headers["Authorization"] = f"Bearer {bearer_token}"
@@ -113,7 +114,7 @@ def mcp_request_headers(
             data = None
     if isinstance(data, Mapping) and isinstance(method := data.get("method"), str) and method:
         headers["Mcp-Method"] = method
-        fields = LEGACY_NAME_FIELDS if protocol_version in LEGACY_PROTOCOL_VERSIONS else MCP_NAME_FIELDS
+        fields = SESSION_NAME_FIELDS if protocol_version in SESSION_PROTOCOL_VERSIONS else MCP_NAME_FIELDS
         if (field := fields.get(method)) and isinstance(params := data.get("params"), Mapping):
             value = params.get(field, params.get("task_id") if field == "taskId" else None)
             if isinstance(value, str) and value:
@@ -202,8 +203,39 @@ def _response_envelope(frame: Any, status: int, req_id: str | int | None) -> dic
     return result
 
 
+async def _close_owned_clients(owned: dict[asyncio.AbstractEventLoop, Any]) -> None:
+    """Close every pooled client in ``owned`` on the event loop that created it.
+
+    The mapping is emptied before the first close, so a concurrent call creates a new client.
+    A client whose loop has stopped is dropped, because its connections ended with that loop.
+    """
+    running = asyncio.get_running_loop()
+    clients = list(owned.items())
+    owned.clear()
+    for loop, client in clients:
+        if loop is running:
+            await client.aclose()
+        elif loop.is_running():
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(client.aclose(), loop))
+
+
+def _owned_client(owned: dict[asyncio.AbstractEventLoop, Any], create: Callable[[], Any]) -> Any:
+    """Return the pooled client of the running event loop, calling ``create`` on first use."""
+    loop = asyncio.get_running_loop()
+    client = owned.get(loop)
+    if client is None:
+        for stale in [candidate for candidate in owned if candidate.is_closed()]:
+            del owned[stale]
+        client = owned[loop] = create()
+    return client
+
+
 class MCPStreamableHttpClient:
-    """Call stateless MCP by default and negotiate legacy sessions explicitly."""
+    """Call stateless MCP by default and negotiate session revisions explicitly.
+
+    Without ``transport`` or ``client`` the instance owns one pooled HTTP client per event loop.
+    Call ``aclose`` or use the instance as an asynchronous context manager to release it.
+    """
 
     def __init__(
         self,
@@ -224,28 +256,29 @@ class MCPStreamableHttpClient:
         token_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> None:
-        if protocol_version not in (MCP_PROTOCOL_VERSION, *LEGACY_PROTOCOL_VERSIONS):
+        if protocol_version not in (MCP_PROTOCOL_VERSION, *SESSION_PROTOCOL_VERSIONS):
             raise ValueError("Unsupported MCP client protocol version")
         if max_input_rounds < 0 or timeout_s <= 0:
             raise ValueError("MCP client requires a positive timeout and nonnegative input round limit")
         self.base_url = base_url
-        mode = mode or ("legacy" if protocol_version in LEGACY_PROTOCOL_VERSIONS or session_id else "modern")
-        if mode not in ("modern", "legacy", "auto"):
+        mode = mode or ("session" if protocol_version in SESSION_PROTOCOL_VERSIONS or session_id else "stateless")
+        if mode not in ("stateless", "session", "auto"):
             raise ValueError("Unknown MCP client mode")
         self._mode = mode
-        self._legacy = mode == "legacy"
+        self._session_mode = mode == "session"
         self.protocol_version = (
-            MCP_FALLBACK_SESSION_VERSION
-            if self._legacy and protocol_version == MCP_PROTOCOL_VERSION
+            MCP_SESSION_PROTOCOL_VERSION
+            if self._session_mode and protocol_version == MCP_PROTOCOL_VERSION
             else protocol_version
         )
-        if not self._legacy and protocol_version != MCP_PROTOCOL_VERSION:
-            raise ValueError("Use legacy mode with an older MCP revision")
+        if not self._session_mode and protocol_version != MCP_PROTOCOL_VERSION:
+            raise ValueError("Use session mode with an MCP revision before 2026-07-28")
         self.bearer_token = bearer_token
         self.timeout_s = timeout_s
         self.transport = transport
-        self.session_id = session_id if self._legacy else None
+        self.session_id = session_id if self._session_mode else None
         self._client = client
+        self._owned_clients: dict[asyncio.AbstractEventLoop, Any] = {}
         self._client_info = (
             dict(client_info) if client_info is not None else {"name": "vertebra", "version": __version__}
         )
@@ -259,11 +292,27 @@ class MCPStreamableHttpClient:
         self._token_provider = token_provider
         self._headers = dict(headers or {})
         self._initial_result: dict[str, Any] | None = {} if self.session_id else None
-        self._connected = mode == "modern" or self.session_id is not None
+        self._connected = mode == "stateless" or self.session_id is not None
         self._start_lock = anyio.Lock()
         self._tool_headers: dict[str, MCPParameterHeaders] = {}
         self._invalid_tools: set[str] = set()
         self._server_capabilities: dict[str, Any] | None = None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    def _http_client(self) -> Any | None:
+        """Return the injected client, the pooled client of the running loop, or None without ``httpx2``."""
+        if self._client is not None:
+            return self._client
+        if (httpx2 := import_optional("httpx2")) is None:
+            return None
+        return _owned_client(
+            self._owned_clients, lambda: httpx2.AsyncClient(timeout=self.timeout_s, follow_redirects=False)
+        )
 
     async def _current_bearer_token(self) -> str | None:
         token = self._token_provider() if self._token_provider is not None else self.bearer_token
@@ -283,10 +332,10 @@ class MCPStreamableHttpClient:
         version = None if handshake else self.protocol_version
         token = await self._current_bearer_token()
         headers = mcp_request_headers(payload, protocol_version=version, session_id=self.session_id, bearer_token=token)
-        if not self._legacy:
+        if not self._session_mode:
             if "_meta" in params and not isinstance(params["_meta"], dict):
                 raise ValueError("MCP request metadata must be an object")
-            meta = modern_request_meta(
+            meta = stateless_request_meta(
                 client_info=self._client_info or None,
                 capabilities=self._capabilities,
                 protocol_version=self.protocol_version,
@@ -308,11 +357,8 @@ class MCPStreamableHttpClient:
             status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
             result = await self._read(content, status, response_headers, req_id)
             return result, _header(response_headers, "mcp-session-id")
-        if self._client is not None:
-            return await self._request_httpx(self._client, headers, body, req_id)
-        if (httpx := import_optional("httpx")) is not None:
-            async with httpx.AsyncClient(timeout=self.timeout_s) as client:
-                return await self._request_httpx(client, headers, body, req_id)
+        if (client := self._http_client()) is not None:
+            return await self._request_pooled(client, headers, body, req_id)
         status, response_headers, content = await anyio.to_thread.run_sync(
             _default_http_request,
             "POST",
@@ -336,7 +382,7 @@ class MCPStreamableHttpClient:
             **protocol_headers,
         }
 
-    async def _request_httpx(
+    async def _request_pooled(
         self,
         client: Any,
         headers: dict[str, str],
@@ -362,7 +408,7 @@ class MCPStreamableHttpClient:
             headers=headers,
             req_id=req_id,
             observer=self._on_notification,
-            allow_requests=self._legacy,
+            allow_requests=self._session_mode,
         )
 
     async def _prepare(self) -> dict[str, Any] | None:
@@ -371,23 +417,23 @@ class MCPStreamableHttpClient:
         async with self._start_lock:
             if self._connected:
                 return None
-            if not self._legacy:
+            if not self._session_mode:
                 try:
                     discovery, _ = await self._exchange("server/discover", {}, secrets.token_hex(8))
                 except MCPClientError as error:
                     supported = error.data.get("supported", ()) if isinstance(error.data, dict) else ()
-                    legacy_version = (
-                        next((v for v in LEGACY_PROTOCOL_VERSIONS if v in supported), None)
+                    session_version = (
+                        next((v for v in SESSION_PROTOCOL_VERSIONS if v in supported), None)
                         if isinstance(supported, (list, tuple))
                         else None
                     )
-                    if error.code == -32022 and legacy_version:
-                        self.protocol_version = legacy_version
-                    elif error.status == 400 and error.code not in _MODERN_ERRORS:
-                        self.protocol_version = MCP_FALLBACK_SESSION_VERSION
+                    if error.code == -32022 and session_version:
+                        self.protocol_version = session_version
+                    elif error.status == 400 and error.code not in _STATELESS_ERRORS:
+                        self.protocol_version = MCP_SESSION_PROTOCOL_VERSION
                     else:
                         raise
-                    self._legacy = True
+                    self._session_mode = True
                 else:
                     self._set_server_capabilities(discovery, discovery=True)
                     self._connected = True
@@ -407,8 +453,8 @@ class MCPStreamableHttpClient:
                 handshake=True,
             )
             negotiated = result.get("protocolVersion")
-            if negotiated not in LEGACY_PROTOCOL_VERSIONS:
-                raise MCPClientError("Unsupported legacy MCP revision selected by server")
+            if negotiated not in SESSION_PROTOCOL_VERSIONS:
+                raise MCPClientError("Unsupported session MCP revision selected by server")
             self.protocol_version = negotiated
             self.session_id = session
             await self._exchange("notifications/initialized", {}, None)
@@ -428,7 +474,7 @@ class MCPStreamableHttpClient:
         """Send a JSON-RPC request and drive its request-local input continuations."""
         with anyio.fail_after(self.timeout_s):
             discovery = await self._prepare()
-            if method == "server/discover" and (discovery is not None or self._legacy):
+            if method == "server/discover" and (discovery is not None or self._session_mode):
                 return discovery if discovery is not None else self._initial_result or {}
             return await self._call_ready(method, params or {}, req_id, drive_inputs)
 
@@ -447,7 +493,7 @@ class MCPStreamableHttpClient:
                     method, params, req_id if attempt == 0 and req_id is not None else secrets.token_hex(8)
                 )
             except MCPClientError as error:
-                if self._legacy or method != "tools/call" or error.code != -32020 or refreshed_schema:
+                if self._session_mode or method != "tools/call" or error.code != -32020 or refreshed_schema:
                     raise
                 refreshed_schema = True
                 await self._refresh_tool(base.get("name"))
@@ -462,7 +508,7 @@ class MCPStreamableHttpClient:
             if kind == "task" and self._has_client_extension(_TASKS):
                 self._task_record(result)
                 return result
-            if kind != "input_required" or method not in _INPUT_METHODS or self._legacy:
+            if kind != "input_required" or method not in _INPUT_METHODS or self._session_mode:
                 raise MCPClientError("Unexpected MCP result type")
             if not drive_inputs:
                 return result
@@ -502,7 +548,7 @@ class MCPStreamableHttpClient:
     def _remember_tools(self, result: dict[str, Any]) -> None:
         if not isinstance(tools := result.get("tools"), list):
             raise MCPClientError("MCP tools/list did not return a tool array")
-        if self._legacy:
+        if self._session_mode:
             return
         valid = []
         for tool in tools:
@@ -553,20 +599,34 @@ class MCPStreamableHttpClient:
         return await self.call("server/discover")
 
     async def initialize(self) -> dict[str, Any]:
-        """Discover a modern peer or initialize the selected legacy transport."""
+        """Discover a stateless peer or initialize the selected session transport."""
         return await self.discover()
 
     async def aclose(self) -> None:
-        """Terminate an initialized legacy session without closing an injected client."""
-        session = self.session_id if self._legacy else None
+        """Terminate an initialized session, then close the pooled clients this instance created.
+
+        The client of the running loop is awaited. A client created on another loop that is still
+        running is closed on that loop. An injected client is never closed. A later call creates a
+        new pooled client, and a second ``aclose`` does nothing.
+        """
+        try:
+            await self._end_session()
+        finally:
+            await _close_owned_clients(self._owned_clients)
+
+    async def _end_session(self) -> None:
+        session = self.session_id if self._session_mode else None
         if session is None:
             return
-        token = await self._current_bearer_token() if self._client is not None or self.transport is None else None
+        client = self._client
+        if client is None and self.transport is None:
+            client = self._http_client()
+        token = await self._current_bearer_token() if client is not None or self.transport is None else None
         headers = self._wire_headers(
             mcp_request_headers({}, protocol_version=self.protocol_version, session_id=session, bearer_token=token)
         )
-        if self._client is not None:
-            response = await self._client.delete(self.base_url, headers=headers, follow_redirects=False)
+        if client is not None:
+            response = await client.delete(self.base_url, headers=headers, follow_redirects=False)
             if response.status_code not in (404, 405):
                 response.raise_for_status()
         elif self.transport is None:
@@ -623,7 +683,7 @@ class MCPStreamableHttpClient:
     async def _require_skills(self) -> None:
         if self._mode == "auto" and not self._connected:
             await self.discover()
-        if self._legacy:
+        if self._session_mode:
             return
         if self._server_capabilities is None:
             await self.discover()
@@ -637,9 +697,9 @@ class MCPStreamableHttpClient:
         return await self.call("skills/list", {"cursor": cursor} if cursor else {})
 
     async def get_skill(self, name: str) -> dict[str, Any]:
-        """Get a skill by its SKILL.md URI, or by name with the legacy dialect."""
+        """Get a skill by its SKILL.md URI, or by name on a session revision."""
         await self._require_skills()
-        return await self.call("skills/get", {"name" if self._legacy else "uri": name})
+        return await self.call("skills/get", {"name" if self._session_mode else "uri": name})
 
     @staticmethod
     def _task_record(value: dict[str, Any]) -> MCPTask:
@@ -667,7 +727,7 @@ class MCPStreamableHttpClient:
         """Submit task input and return the server acknowledgement."""
         if self._mode == "auto" and not self._connected:
             await self.discover()
-        key = "inputs" if self._legacy else "inputResponses"
+        key = "inputs" if self._session_mode else "inputResponses"
         return await self.call("tasks/update", {"taskId": task_id, key: input_responses})
 
     async def cancel_task(self, task_id: str) -> dict[str, Any]:

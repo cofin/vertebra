@@ -10,12 +10,13 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from functools import partial, wraps
-from typing import Annotated, Concatenate, Literal, Protocol
+from typing import Annotated, Any, Concatenate, Literal, Protocol
 from urllib.parse import urlsplit
 
 import msgspec
 from anyio import to_thread
 
+from vertebra.framework._expiry import ExpiringStore
 from vertebra.framework.security import Principal
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
@@ -238,9 +239,8 @@ class PasskeyMemoryStore:
         """Limit the number of outstanding challenges."""
         if max_pending <= 0:
             raise ValueError("Passkey challenge capacity must be positive")
-        self._max_pending = max_pending
         self._lock = threading.Lock()
-        self._challenges: dict[str, PasskeyChallenge] = {}
+        self._challenges = ExpiringStore[str, PasskeyChallenge](max_entries=max_pending)
         self._credentials: dict[tuple[str, bytes], PasskeyCredential] = {}
         self._user_handles: dict[tuple[str, str | None, str], bytes] = {}
 
@@ -255,13 +255,9 @@ class PasskeyMemoryStore:
             return handle
 
     async def put_challenge(self, challenge: PasskeyChallenge, *, now: float) -> None:
-        """Reserve a slot and clear expired grants when capacity is reached."""
-        with self._lock:
-            if len(self._challenges) >= self._max_pending:
-                self._challenges = {key: value for key, value in self._challenges.items() if value.expires_at > now}
-            if len(self._challenges) >= self._max_pending or challenge.challenge_id in self._challenges:
-                raise PasskeyError("Passkey challenge could not be created")
-            self._challenges[challenge.challenge_id] = challenge
+        """Reserve a slot after expired grants leave in expiry order."""
+        if not self._challenges.put(challenge.challenge_id, challenge, expires_at=challenge.expires_at, now=now):
+            raise PasskeyError("Passkey challenge could not be created")
 
     async def consume_challenge(
         self,
@@ -275,21 +271,16 @@ class PasskeyMemoryStore:
         now: float,
     ) -> PasskeyChallenge | None:
         """Consume the grant under a lock after validating all trusted context."""
-        with self._lock:
-            grant = self._challenges.get(challenge_id)
-            if grant is None:
-                return None
-            if grant.expires_at <= now:
-                del self._challenges[challenge_id]
-                return None
-            if (grant.operation, grant.rp_id, grant.tenant_id, grant.subject) != (
+
+        def matches(grant: PasskeyChallenge) -> bool:
+            return (grant.operation, grant.rp_id, grant.tenant_id, grant.subject) == (
                 operation,
                 rp_id,
                 tenant_id,
                 subject,
-            ) or not hmac.compare_digest(grant.binding_digest, binding_digest):
-                return None
-            return self._challenges.pop(challenge_id)
+            ) and hmac.compare_digest(grant.binding_digest, binding_digest)
+
+        return self._challenges.take(challenge_id, now=now, match=matches)
 
     async def add_credential(self, credential: PasskeyCredential) -> bool:
         """Reject duplicate credentials across subjects and tenants of a relying party."""
@@ -387,7 +378,7 @@ class PasskeyService:
                 user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
             ),
         )
-        result = decode_json(self._webauthn.options_to_json(options), type=_CreationOptions)
+        result = _creation_options(options)
         await self._store.put_challenge(grant, now=self._clock())
         return PasskeyRegistrationStart(grant.challenge_id, result)
 
@@ -443,7 +434,7 @@ class PasskeyService:
             timeout=self._config.challenge_ttl_seconds * 1000,
             user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
         )
-        result = decode_json(self._webauthn.options_to_json(options), type=_RequestOptions)
+        result = _request_options(options)
         await self._store.put_challenge(grant, now=self._clock())
         return PasskeyAuthenticationStart(grant.challenge_id, result)
 
@@ -545,13 +536,76 @@ def _binding_digest(binding: str) -> bytes:
     return hashlib.sha256(binding.encode()).digest()
 
 
+def _encode_base64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
 def _decode_base64url(value: str | None, *, max_length: int) -> bytes:
     if value is None or len(value) > max_length or not _BASE64URL.fullmatch(value):
         raise ValueError("Invalid base64url field")
     data = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-    if base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii") != value:
+    if _encode_base64url(data) != value:
         raise ValueError("Invalid base64url field")
     return data
+
+
+def _creation_options(options: Any) -> _CreationOptions:
+    """Build browser creation options from the WebAuthn library's registration options.
+
+    Args:
+        options: Object returned by ``webauthn.generate_registration_options``.
+
+    Returns:
+        Creation options with byte fields encoded as unpadded URL-safe base64.
+
+    Raises:
+        PasskeyError: If a field holds a value outside the discoverable, user-verified ceremony.
+    """
+    selection = options.authenticator_selection
+    parameters = options.pub_key_cred_params
+    if (
+        selection is None
+        or selection.resident_key is None
+        or selection.resident_key.value != "required"
+        or selection.require_resident_key is not True
+        or selection.user_verification is None
+        or selection.user_verification.value != "required"
+        or options.attestation is None
+        or options.attestation.value != "none"
+        or any(parameter.type != "public-key" for parameter in parameters)
+    ):
+        raise PasskeyError("Passkey options are unsupported")
+    return _CreationOptions(
+        rp=_RelyingParty(options.rp.id, options.rp.name),
+        user=_User(_encode_base64url(options.user.id), options.user.name, options.user.display_name),
+        challenge=_encode_base64url(options.challenge),
+        pub_key_cred_params=tuple(_Algorithm("public-key", int(parameter.alg)) for parameter in parameters),
+        timeout=options.timeout,
+        authenticator_selection=_Selection("required", True, "required"),
+        attestation="none",
+    )
+
+
+def _request_options(options: Any) -> _RequestOptions:
+    """Build browser assertion options from the WebAuthn library's authentication options.
+
+    Args:
+        options: Object returned by ``webauthn.generate_authentication_options``.
+
+    Returns:
+        Assertion options with the challenge encoded as unpadded URL-safe base64.
+
+    Raises:
+        PasskeyError: If the options do not require user verification.
+    """
+    if options.user_verification is None or options.user_verification.value != "required":
+        raise PasskeyError("Passkey options are unsupported")
+    return _RequestOptions(
+        challenge=_encode_base64url(options.challenge),
+        timeout=options.timeout,
+        rp_id=options.rp_id,
+        user_verification="required",
+    )
 
 
 def _validate_client_data(value: str) -> None:

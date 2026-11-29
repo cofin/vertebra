@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import inspect
 import math
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
@@ -59,6 +61,8 @@ _AUTH_SOURCES = (
 _SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
 _BEARER_TOKEN = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
 _AUTH_METHODS = frozenset({"private_key_jwt", "client_secret_basic", "client_secret_post", "none"})
+_VERIFICATION_CACHE_CAPACITY = 1024
+_VERIFICATION_CACHE_MAX_SECONDS = 300
 
 
 type _VerifyToken = Callable[[str], AuthenticatedPrincipal | Awaitable[AuthenticatedPrincipal]]
@@ -216,7 +220,30 @@ class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class MCPAuthPolicy:
-    """Verify inbound access tokens and supply MCP OAuth discovery and step-up challenges."""
+    """Verify inbound access tokens and supply MCP OAuth discovery and step-up challenges.
+
+    A token that passes verification and the scope check is accepted again without
+    calling ``verify_access`` for ``verification_cache_seconds``, or until the token
+    expires when that comes first. A token revoked at the issuer is therefore accepted
+    for at most ``verification_cache_seconds`` after revocation. Call
+    ``invalidate_verification`` to drop a token at once, or pass
+    ``verification_cache_seconds=0`` to verify every request. The cache holds at most
+    1024 tokens, keyed by SHA-256 digest; the token text is not retained.
+
+    Args:
+        resource: HTTPS identifier of the protected MCP resource.
+        metadata: Pinned authorization-server metadata.
+        verify_access: Verifier that returns the principal for an access token.
+        scopes: Scopes every request must carry.
+        client_credentials: Advertise the OAuth client-credentials profile.
+        enterprise_managed: Advertise the enterprise-managed authorization profile.
+        publish_authorization_metadata: Serve RFC 8414 metadata on the issuer origin.
+        verification_cache_seconds: Lifetime of a verified token in the cache, from 0 to 300.
+        clock: Source of the current Unix time.
+
+    Raises:
+        MCPAuthError: When the configuration is invalid or a profile is unavailable.
+    """
 
     def __init__(
         self,
@@ -228,9 +255,18 @@ class MCPAuthPolicy:
         client_credentials: bool = False,
         enterprise_managed: bool = False,
         publish_authorization_metadata: bool = False,
+        verification_cache_seconds: float = 30.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         _https_url(resource)
+        if (
+            not math.isfinite(verification_cache_seconds)
+            or not 0 <= verification_cache_seconds <= _VERIFICATION_CACHE_MAX_SECONDS
+        ):
+            raise MCPAuthError("OAuth verification cache lifetime must be between zero and 300 seconds")
+        self._verification_ttl = float(verification_cache_seconds)
+        self._verifications: dict[bytes, tuple[float, CallerIdentity]] = {}
+        self._verifications_lock = threading.Lock()
         self.resource = resource
         self.metadata = metadata
         self.scopes = _scopes(scopes)
@@ -287,6 +323,13 @@ class MCPAuthPolicy:
             return self._challenge(401, origin)
         if not _BEARER_TOKEN.fullmatch(raw_token):
             return self._challenge(401, origin, "invalid_token")
+        ttl = self._verification_ttl
+        digest = b""
+        if ttl:
+            digest = hashlib.sha256(raw_token.encode()).digest()
+            cached = self._verifications.get(digest)
+            if cached is not None and cached[0] > self._clock():
+                return cached[1]
         try:
             principal = await _verified(
                 self._verify_access, raw_token, issuer=self.metadata.issuer, audience=self.resource, clock=self._clock
@@ -295,7 +338,33 @@ class MCPAuthPolicy:
             return self._challenge(401, origin, "invalid_token")
         if not set(self.scopes).issubset(principal.scopes):
             return self._challenge(403, origin, "insufficient_scope")
-        return caller_identity_from_principal(principal)
+        identity = caller_identity_from_principal(principal)
+        if ttl:
+            now = self._clock()
+            self._remember(digest, now + min(ttl, _expiry(principal) - now), now, identity)
+        return identity
+
+    def invalidate_verification(self, token: str | None = None) -> None:
+        """Drop cached verification results so the next request verifies again.
+
+        Args:
+            token: Access token to drop. ``None`` drops every cached token.
+        """
+        with self._verifications_lock:
+            if token is None:
+                self._verifications.clear()
+            else:
+                self._verifications.pop(hashlib.sha256(token.encode()).digest(), None)
+
+    def _remember(self, digest: bytes, deadline: float, now: float, identity: CallerIdentity) -> None:
+        verifications = self._verifications
+        with self._verifications_lock:
+            verifications.pop(digest, None)
+            if deadline <= now:
+                return
+            if len(verifications) >= _VERIFICATION_CACHE_CAPACITY:
+                del verifications[next(iter(verifications))]
+            verifications[digest] = (deadline, identity)
 
     def _challenge(self, status: int, origin: str | None, error: str | None = None) -> MCPHttpResponse:
         fields = [f'resource_metadata="{self._resource_metadata}"']
@@ -480,7 +549,12 @@ async def discover_mcp_oauth_metadata(
 
 
 class MCPTokenProvider:
-    """Supply an expiring MCP access token through the Python MCP client token-provider seam."""
+    """Supply an expiring MCP access token through the Python MCP client token-provider seam.
+
+    A cached token is returned without taking a lock. With an enterprise identity, the
+    cached token is returned only while the identity assertion text is unchanged, and
+    ``verify_identity`` runs only when a new token is obtained.
+    """
 
     def __init__(
         self,
@@ -511,7 +585,8 @@ class MCPTokenProvider:
         self._enterprise = enterprise
         self._ttl = max_cache_seconds
         self._clock = clock
-        self._lock = anyio.Lock()
+        self._locks: dict[asyncio.AbstractEventLoop, anyio.Lock] = {}
+        self._generation = 0
         self._cache: tuple[bytes, str, float] | None = None
 
     def preview(self) -> MCPAuthPreview:
@@ -520,69 +595,92 @@ class MCPTokenProvider:
 
     async def invalidate(self) -> None:
         """Discard any cached access token after credential rotation or revocation."""
-        async with self._lock:
-            self._cache = None
+        self._generation += 1
+        self._cache = None
+
+    def _loop_lock(self) -> anyio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            for stale in [known for known in list(self._locks) if known.is_closed()]:
+                self._locks.pop(stale, None)
+            lock = self._locks.setdefault(loop, anyio.Lock())
+        return lock
+
+    def _cached_token(self, key: bytes | None) -> str | None:
+        cached = self._cache
+        if cached is not None and (key is None or cached[0] == key) and cached[2] > self._clock():
+            return cached[1]
+        return None
 
     async def __call__(self) -> str:
         """Return a verified access token for the configured profile and current principal."""
-        async with self._lock:
-            assertion = ""
-            identity: AuthenticatedPrincipal | None = None
-            enterprise = self._enterprise
-            if enterprise is not None:
-                try:
-                    assertion = await _await_value(enterprise.identity_assertion())
-                except Exception:
-                    raise MCPAuthError("Enterprise identity assertion is unavailable") from None
-                if not isinstance(assertion, str) or not assertion:
-                    raise MCPAuthError("Enterprise identity assertion is unavailable")
-                identity = await _verified(
-                    enterprise.verify_identity,
-                    assertion,
-                    issuer=enterprise.registration.metadata.issuer,
-                    audience=enterprise.registration.client_id,
-                    clock=self._clock,
-                )
+        enterprise = self._enterprise
+        assertion = ""
+        key: bytes | None = None
+        if enterprise is not None:
+            try:
+                assertion = await _await_value(enterprise.identity_assertion())
+            except Exception:
+                raise MCPAuthError("Enterprise identity assertion is unavailable") from None
+            if not isinstance(assertion, str) or not assertion:
+                raise MCPAuthError("Enterprise identity assertion is unavailable")
             key = hashlib.sha256(assertion.encode()).digest()
-            now = self._clock()
-            if self._cache is not None and self._cache[0] == key and self._cache[2] > now:
-                return self._cache[1]
+        token = self._cached_token(key)
+        if token is not None:
+            return token
+        async with self._loop_lock():
+            token = self._cached_token(key)
+            if token is not None:
+                return token
+            return await self._issue(enterprise, assertion, key)
 
-            if enterprise is None or identity is None:
-                fields = self._target_fields()
-                fields["grant_type"] = _CLIENT_CREDENTIALS
-            else:
-                fields = await self._exchange_grant(enterprise, assertion, identity)
-            issued = await self._post(self._registration, fields)
-            token = issued.get("access_token")
-            kind = issued.get("token_type")
-            if (
-                not isinstance(kind, str)
-                or kind.lower() != "bearer"
-                or not isinstance(token, str)
-                or not _BEARER_TOKEN.fullmatch(token)
-                or token in {assertion, fields.get("assertion")}
-            ):
-                raise MCPAuthError("OAuth endpoint did not issue a usable access token")
-            principal = await _verified(
-                self._verify_access,
-                token,
-                issuer=self._preview.issuer,
-                audience=self._preview.resource,
+    async def _issue(self, enterprise: EnterpriseIdentity | None, assertion: str, key: bytes | None) -> str:
+        generation = self._generation
+        identity: AuthenticatedPrincipal | None = None
+        if enterprise is None:
+            fields = self._target_fields()
+            fields["grant_type"] = _CLIENT_CREDENTIALS
+        else:
+            identity = await _verified(
+                enterprise.verify_identity,
+                assertion,
+                issuer=enterprise.registration.metadata.issuer,
+                audience=enterprise.registration.client_id,
                 clock=self._clock,
             )
-            if not set(self._preview.scopes).issubset(principal.scopes):
-                raise MCPAuthError("OAuth access token lacks requested scopes")
-            token_ttl = issued.get("expires_in")
-            ttl = self._ttl
-            if type(token_ttl) is int or (isinstance(token_ttl, float) and math.isfinite(token_ttl)):
-                ttl = min(ttl, token_ttl)
-            now = self._clock()
-            expiry = min(_expiry(principal), now + ttl)
-            if identity is not None:
-                expiry = min(expiry, _expiry(identity))
-            self._cache = (key, token, expiry) if expiry > now else None
-            return token
+            fields = await self._exchange_grant(enterprise, assertion, identity)
+        issued = await self._post(self._registration, fields)
+        token = issued.get("access_token")
+        kind = issued.get("token_type")
+        if (
+            not isinstance(kind, str)
+            or kind.lower() != "bearer"
+            or not isinstance(token, str)
+            or not _BEARER_TOKEN.fullmatch(token)
+            or token in {assertion, fields.get("assertion")}
+        ):
+            raise MCPAuthError("OAuth endpoint did not issue a usable access token")
+        principal = await _verified(
+            self._verify_access,
+            token,
+            issuer=self._preview.issuer,
+            audience=self._preview.resource,
+            clock=self._clock,
+        )
+        if not set(self._preview.scopes).issubset(principal.scopes):
+            raise MCPAuthError("OAuth access token lacks requested scopes")
+        token_ttl = issued.get("expires_in")
+        ttl = self._ttl
+        if type(token_ttl) is int or (isinstance(token_ttl, float) and math.isfinite(token_ttl)):
+            ttl = min(ttl, token_ttl)
+        now = self._clock()
+        expiry = min(_expiry(principal), now + ttl)
+        if identity is not None:
+            expiry = min(expiry, _expiry(identity))
+        if generation == self._generation:
+            self._cache = (key or b"", token, expiry) if expiry > now else None
+        return token
 
     def _target_fields(self) -> dict[str, str]:
         fields = {"resource": self._preview.resource}

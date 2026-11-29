@@ -38,7 +38,7 @@ from vertebra._vertebra import Response as NativeResponse
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.controllers import mcp_tool
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
-from vertebra.agent.mcp.protocol import modern_request_meta
+from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.extensions.alchemy import (
@@ -424,7 +424,7 @@ async def test_starlette_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
     async def post(
         method: str, *, request_id: int | None = 1, extra_headers: dict[str, str] | None = None
     ) -> NativeResponse:
-        params: dict[str, Any] = {"_meta": modern_request_meta()}
+        params: dict[str, Any] = {"_meta": stateless_request_meta()}
         if request_id is None:
             params["requestId"] = 1
         frame: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}

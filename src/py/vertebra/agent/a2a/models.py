@@ -1,4 +1,4 @@
-"""Frozen A2A service values with legacy camel-case serialization."""
+"""Frozen A2A service values with camel-case 0.3 serialization."""
 
 import re
 import urllib.parse

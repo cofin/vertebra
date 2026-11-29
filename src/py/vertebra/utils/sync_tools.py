@@ -71,6 +71,13 @@ class SyncLoopShardedResource[T]:
         with self._lock:
             self._by_loop.clear()
 
+    def drain(self) -> list[tuple[asyncio.AbstractEventLoop, T]]:
+        """Remove and return every loop shard."""
+        with self._lock:
+            shards = list(self._by_loop.items())
+            self._by_loop.clear()
+        return shards
+
 
 class AsyncLoopShardedResource[T]:
     """Lazily construct and cache one loop-affine asynchronous resource instance per asyncio event loop."""
@@ -106,6 +113,13 @@ class AsyncLoopShardedResource[T]:
         """Remove all cached loop shards."""
         with self._lock:
             self._by_loop.clear()
+
+    def drain(self) -> list[tuple[asyncio.AbstractEventLoop, T]]:
+        """Remove and return every loop shard."""
+        with self._lock:
+            shards = list(self._by_loop.items())
+            self._by_loop.clear()
+        return shards
 
 
 class _AsyncCompletionQueue:

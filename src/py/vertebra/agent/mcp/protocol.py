@@ -16,7 +16,7 @@ CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
 LOG_LEVEL_META = "io.modelcontextprotocol/logLevel"
 MCP_NAME_FIELDS = {"tools/call": "name", "resources/read": "uri", "prompts/get": "name"}
-LEGACY_NAME_FIELDS = {
+SESSION_NAME_FIELDS = {
     **MCP_NAME_FIELDS,
     "skills/get": "name",
     "resources/subscribe": "uri",
@@ -36,7 +36,7 @@ _HEADER_TYPES = {"string": str, "integer": int, "boolean": bool}
 type MCPParameterHeaders = tuple[tuple[str, tuple[str, ...], type[str] | type[int] | type[bool]], ...]
 
 
-def modern_request_meta(
+def stateless_request_meta(
     *,
     client_info: Mapping[str, Any] | None = None,
     capabilities: Mapping[str, Any] | None = None,
@@ -82,8 +82,8 @@ def decode_mcp_header_value(value: str) -> str:
     return value
 
 
-def decode_legacy_mcp_header_value(value: str) -> str:
-    """Decode the header codecs accepted by the existing legacy transport."""
+def decode_session_header_value(value: str) -> str:
+    """Decode the header codecs accepted by the session transport."""
     if not value.startswith("=?") or not value.endswith("?="):
         return value
     inner = value[2:-2].split("?")

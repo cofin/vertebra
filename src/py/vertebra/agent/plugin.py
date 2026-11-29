@@ -60,8 +60,8 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Agent-to-Agent 1.0 protocol configuration, or `None` to disable A2A endpoints."""
     a2a_bindings: "A2ABindingsConfig | None" = None
     """Configure native A2A 1.0 bindings. Unspecified options enable the default JSON-RPC binding."""
-    a2a_legacy_only: bool = False
-    """Mount the older slash-method protocol without the optional A2A SDK."""
+    a2a_v03_only: bool = False
+    """Mount only the A2A 0.3 slash-method protocol, without the optional A2A SDK."""
     runtime: AgentRuntime | None = None
     """Pre-configured `AgentRuntime` instance executing multi-turn agent requests."""
     agent_base_path: str = "/agent"
@@ -239,9 +239,9 @@ class AgentPlugin:
 
     def _build_a2a_handler(self, service: A2AService) -> A2AHttpHandler:
         bindings = self.config.a2a_bindings
-        if self.config.a2a_legacy_only:
+        if self.config.a2a_v03_only:
             if bindings is not None:
-                raise ValueError("Legacy-only A2A cannot also configure official A2A bindings")
+                raise ValueError("A2A 0.3-only mode cannot also configure A2A 1.0 bindings")
         elif bindings is None:
             sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", extra="a2a")
             bindings = sdk.A2ABindingsConfig()

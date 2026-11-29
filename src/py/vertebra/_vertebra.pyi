@@ -124,6 +124,7 @@ __all__ = [
     "decode_pgvector_bit",
     "decode_pgvector_f16",
     "decode_pgvector_f32",
+    "discovery_publish",
     "drive_asgi_batch",
     "drive_native_batch",
     "drive_rsgi_batch",
@@ -180,6 +181,7 @@ __all__ = [
     "quote_bracket_identifier",
     "quote_dialect_identifier",
     "quote_identifier",
+    "realtime_grant_put",
     "register_webtransport_handler",
     "resolve_tns_alias",
     "rewrite_mssql_placeholders",
@@ -1950,6 +1952,24 @@ def pubsub_publish(
     payload: Buffer | str,
     idempotency_key: str | None = None,
 ) -> int | None: ...
+def discovery_publish(
+    path: str,
+    body: Buffer,
+    content_type: str,
+    etag: str,
+    headers: Sequence[tuple[str, str]] | None = None,
+    preflight_headers: Sequence[tuple[str, str]] | None = None,
+) -> bool: ...
+def realtime_grant_put(
+    digest: bytes,
+    mount: str,
+    audience: str,
+    origin: str,
+    topic: str,
+    session: Buffer,
+    expires_at_ms: int,
+    session_expires_at_ms: int,
+) -> bool: ...
 
 @final
 class WebTransportStream:

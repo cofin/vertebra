@@ -1,7 +1,7 @@
 """Build orchestrator for Vertebra frontend integration.
 
-Defaults to the native bundler (Rolldown via vertebra._bundler) with
-automatic fallback to Vite when the native extension is unavailable.
+Defaults to the native bundler (Rolldown via vertebra._bundler) and
+runs Vite when the native extension is unavailable.
 """
 
 import atexit
@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from vertebra.build._config import BuildConfig
-from vertebra.build._fallback import DevServerProcess, run_vite_build
 from vertebra.build._import_map import ImportMapGenerator
+from vertebra.build._vite import DevServerProcess, run_vite_build
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen._typescript import TypeScriptGenerator
@@ -31,7 +31,7 @@ logger = logging.getLogger("vertebra.build")
 
 
 class BuildOrchestrator:
-    """Orchestrate frontend builds with native-first, Vite-fallback strategy."""
+    """Orchestrate frontend builds native-first, then Vite."""
 
     def __init__(
         self,
@@ -192,9 +192,9 @@ class BuildOrchestrator:
                 self._run_native(dev=dev)
             except ImportError:
                 logger.warning("Native bundler unavailable, falling back to Vite")
-                self._run_vite_fallback(dev=dev)
+                self._run_vite(dev=dev)
         else:
-            self._run_vite_fallback(dev=dev)
+            self._run_vite(dev=dev)
 
     def _run_native(self, *, dev: bool) -> None:
         bundler_mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
@@ -270,7 +270,7 @@ class BuildOrchestrator:
             )
             self._dev_watch_thread.start()
 
-    def _run_vite_fallback(self, *, dev: bool) -> None:
+    def _run_vite(self, *, dev: bool) -> None:
         if dev:
             self._vite_server = DevServerProcess(self.project_dir, self._dev_port or 5173, base=self._frontend_base)
             self._vite_server.start()

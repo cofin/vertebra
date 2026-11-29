@@ -155,6 +155,25 @@ def test_agent_card_jws_signing_and_tamper_rejection() -> None:
     assert AgentCardSigner.verify(tampered_card, secret) is False
 
 
+def test_agent_card_signature_bytes_are_stable() -> None:
+    """Verify a fixed card and secret produce the recorded JWS header, payload, and signature bytes."""
+    card = _sample_card()
+    secret = "test-secret-signing-key-12345"
+
+    assert AgentCardSigner.canonical_payload_bytes(card) == (
+        b'{"capabilities":{},"description":"A2A test agent","name":"test-agent",'
+        b'"skills":[{"description":"Summarizes text into bullet points",'
+        b'"examples":["Summarize the latest quarterly report"],"id":"summarize","name":"Summarizer",'
+        b'"tags":["nlp","text"]}],'
+        b'"supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"1.0",'
+        b'"url":"http://localhost:8000/a2a"}],"version":"1.0"}'
+    )
+
+    signature = AgentCardSigner.sign(card, secret).signatures[0]
+    assert signature.protected == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpPU0UifQ"
+    assert signature.signature == "KojK80QH1-adE2u5VLEROtF5wb4LGEnYj-VRtKzx6fA"
+
+
 @pytest.mark.anyio
 async def test_a2a_http_handler_agent_card_etag_304_and_rust_discovery() -> None:
     """Verify GET /.well-known/agent-card.json returns ETag, supports 304, and populates discovery cache."""

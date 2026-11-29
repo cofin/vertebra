@@ -1,4 +1,4 @@
-"""Exercise the native Tauri launcher and legacy build flag boundaries."""
+"""Exercise the native Tauri launcher and scope-target build flag boundaries."""
 
 import os
 import shutil

@@ -66,6 +66,13 @@ class PlanNode(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Custom planning metadata attached to the node."""
 
 
+class _PlanTreeCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename={"root_id": "rootId"}):
+    """Wire document for a serialized PlanTree."""
+
+    root_id: str = "root"
+    nodes: tuple[PlanNode, ...] = ()
+
+
 class PlanTree:
     """Hierarchical task planner managing parent-child goals and checkpoint snapshots."""
 
@@ -203,18 +210,14 @@ class PlanTree:
 
     def to_checkpoint_bytes(self) -> bytes:
         """Serialize the entire PlanTree state to canonical JSON bytes."""
-        records = [decode_json(encode_json_bytes(n)) for n in self._nodes.values()]
-        payload = {"rootId": self.root_id, "nodes": records}
-        return encode_json_bytes(payload)
+        return encode_json_bytes(_PlanTreeCheckpoint(root_id=self.root_id, nodes=tuple(self._nodes.values())))
 
     @classmethod
     def from_checkpoint_bytes(cls, data: bytes) -> "PlanTree":
         """Reconstruct a PlanTree from serialized checkpoint bytes."""
-        payload = decode_json(data)
-        root_id = str(payload.get("rootId", "root"))
-        tree = cls(root_id=root_id)
-        for raw_node in payload.get("nodes", []):
-            node = msgspec.convert(raw_node, PlanNode)
+        checkpoint: _PlanTreeCheckpoint = decode_json(data, type=_PlanTreeCheckpoint)
+        tree = cls(root_id=checkpoint.root_id)
+        for node in checkpoint.nodes:
             tree._nodes[node.id] = node
         return tree
 

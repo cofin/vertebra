@@ -1,6 +1,8 @@
 """Public contracts for model-authored, durable agent workflows."""
 
-from collections.abc import AsyncIterator
+import asyncio
+import threading
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,7 +15,7 @@ from vertebra.agent import workflow as workflow_module
 from vertebra.agent.agents import Agent
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool
-from vertebra.agent.planning import WorkflowPlanner
+from vertebra.agent.planning import PlanNode, PlanTree, WorkflowPlanner
 from vertebra.agent.runtime import AgentRuntime, ConfirmationGate, ModelDelta
 from vertebra.agent.workflow import (
     WorkflowAction,
@@ -25,8 +27,13 @@ from vertebra.agent.workflow import (
     WorkflowPlanStep,
     WorkflowReservation,
 )
-from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, SQLiteWorkflowCheckpointStore
+from vertebra.agent.workflow_store import (
+    MemoryWorkflowCheckpointStore,
+    SQLiteWorkflowCheckpointStore,
+    StoredCheckpoint,
+)
 from vertebra.framework.live import LiveStateRoom
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 class PlanningModel:
@@ -35,6 +42,56 @@ class PlanningModel:
 
     async def stream_chat(self, *args: Any, **kwargs: Any) -> AsyncIterator[ModelDelta]:
         yield ModelDelta(event_type="delta", text=self.text)
+
+
+class CountingStore:
+    """Count the loads, swaps, and documents that reach a memory checkpoint store."""
+
+    def __init__(self) -> None:
+        self.inner = MemoryWorkflowCheckpointStore()
+        self.loads = 0
+        self.swaps = 0
+        self.states: list[bytes] = []
+        self.plans: list[bytes] = []
+        self.lose_swap: int | None = None
+
+    async def load(self, owner_id: str, run_id: str) -> StoredCheckpoint | None:
+        self.loads += 1
+        return await self.inner.load(owner_id, run_id)
+
+    async def compare_and_swap(
+        self,
+        owner_id: str,
+        run_id: str,
+        expected_revision: int | None,
+        state: bytes,
+        outputs: Mapping[str, bytes] | None = None,
+        plan: bytes | None = None,
+    ) -> bool:
+        self.swaps += 1
+        self.states.append(state)
+        if plan is not None:
+            self.plans.append(plan)
+        if self.swaps == self.lose_swap:
+            stored = await self.inner.load(owner_id, run_id)
+            assert stored is not None
+            assert await self.inner.compare_and_swap(owner_id, run_id, stored.revision, stored.state)
+        return await self.inner.compare_and_swap(owner_id, run_id, expected_revision, state, outputs, plan)
+
+
+def linear_plan(name: str, size: int) -> tuple[WorkflowPlan, dict[str, WorkflowAction]]:
+    """Build a chain of side-effect-free steps that each return their own index."""
+    steps = tuple(
+        WorkflowPlanStep(
+            id=f"s{index:02d}",
+            action="echo",
+            depends_on=(f"s{index - 1:02d}",) if index else (),
+            arguments={"value": index},
+        )
+        for index in range(size)
+    )
+    actions = {"echo": WorkflowAction(tool=Tool(lambda value: value), version="1", side_effecting=False)}
+    return WorkflowPlan(name=name, steps=steps), actions
 
 
 @pytest.fixture
@@ -113,9 +170,11 @@ async def test_reserved_side_effect_pauses_without_replay_and_can_be_reconciled(
     assert ticket is not None
     assert gate.approve(ticket, owner_id="orders:alice")
 
+    peer_store = SQLiteWorkflowCheckpointStore(path)
     uncertain = await WorkflowEngine().resume_plan(
-        "send", actions=actions, store=SQLiteWorkflowCheckpointStore(path), context=owner, confirmation_gate=gate
+        "send", actions=actions, store=peer_store, context=owner, confirmation_gate=gate
     )
+    await peer_store.aclose()
     assert uncertain.status == "reconciliation_required"
     key = uncertain.reservations["send"].idempotency_key
     assert keys == [key]
@@ -138,6 +197,7 @@ async def test_reserved_side_effect_pauses_without_replay_and_can_be_reconciled(
     )
     assert result.status == "completed"
     assert result.node_outputs["send"] == {"sent": True}
+    await store.aclose()
 
 
 @pytest.mark.anyio
@@ -231,6 +291,8 @@ async def test_revisions_preserve_running_reservations_and_refresh_ready_steps(
     assert observed == ["collect"]
     assert results[0].status == "completed"
     assert results[0].node_outputs["inspect"] == "RECEIPT"
+    await store.aclose()
+    await peer_store.aclose()
 
 
 @pytest.mark.anyio
@@ -265,7 +327,7 @@ async def test_cancelled_approved_action_remains_uncertain(owner: AgentContext) 
             owner.cancellation_token.cancel()
     stored = await store.load("orders:alice", "cancel")
     assert stored is not None
-    checkpoint = WorkflowPlanCheckpoint.from_bytes(stored)
+    checkpoint = WorkflowPlanCheckpoint.from_stored(stored)
     assert checkpoint.status == "reconciliation_required"
     assert checkpoint.reservations["submit"].status == "uncertain"
 
@@ -330,7 +392,7 @@ async def test_expired_reservation_requires_explicit_worker_recovery(owner: Agen
             )
         },
     )
-    assert await store.compare_and_swap("orders:alice", "crash", None, checkpoint.to_bytes())
+    assert await store.compare_and_swap("orders:alice", "crash", None, *checkpoint.to_stored())
 
     engine = WorkflowEngine()
     recovered = await engine.resume_plan("crash", actions=actions, store=store, context=owner)
@@ -358,6 +420,7 @@ async def test_expired_reservation_requires_explicit_worker_recovery(owner: Agen
     assert resolved.status == "completed"
     assert resolved.node_outputs == {"submit": "already sent"}
     assert dispatched == []
+    await store.aclose()
 
 
 @pytest.mark.anyio
@@ -388,3 +451,285 @@ async def test_other_gate_preserves_live_approval_in_shared_store(owner: AgentCo
     )
     assert resolved.status == "completed"
     assert dispatched == ["started"]
+    await store.aclose()
+
+
+@pytest.mark.anyio
+async def test_plan_run_loads_once_and_writes_twice_per_step(owner: AgentContext) -> None:
+    plan, actions = linear_plan("linear", 20)
+    store = CountingStore()
+    result = await WorkflowEngine().run_plan(plan, actions=actions, store=store, context=owner, run_id="linear")
+    assert result.status == "completed"
+    assert result.node_outputs == {f"s{index:02d}": index for index in range(20)}
+    assert store.loads == 0
+    assert store.swaps <= 2 * 20 + 1
+    stored = await store.inner.load("orders:alice", "linear")
+    assert stored is not None
+    assert stored.revision == store.swaps
+    assert WorkflowPlanCheckpoint.from_stored(stored) == result
+
+
+@pytest.mark.anyio
+async def test_plan_document_is_written_only_when_the_plan_changes(owner: AgentContext) -> None:
+    plan, actions = linear_plan("documented", 5)
+    store = CountingStore()
+    engine = WorkflowEngine()
+    result = await engine.run_plan(plan, actions=actions, store=store, context=owner, run_id="documented")
+    assert result.status == "completed"
+    assert store.swaps == 11
+    assert len(store.plans) == 1
+    assert decode_json(store.plans[0]) == {
+        "plan": decode_json(encode_json_bytes(plan)),
+        "action_versions": dict.fromkeys(result.node_outputs, "1"),
+    }
+    for state in store.states:
+        assert decode_json(state).keys().isdisjoint({"plan", "action_versions", "node_outputs"})
+
+    longer, _ = linear_plan("documented", 7)
+    revised = await engine.revise_plan("documented", longer, actions=actions, store=store, context=owner)
+    assert revised.revision == 2
+    assert len(store.plans) == 2
+    finished = await engine.resume_plan("documented", actions=actions, store=store, context=owner)
+    assert finished.status == "completed"
+    assert finished.plan == longer
+    assert finished.node_outputs == {f"s{index:02d}": index for index in range(7)}
+    assert len(store.plans) == 2
+    stored = await store.inner.load("orders:alice", "documented")
+    assert stored is not None
+    assert stored.plan == store.plans[1]
+    assert WorkflowPlanCheckpoint.from_stored(stored) == finished
+    assert WorkflowPlanCheckpoint.from_bytes(finished.to_bytes()) == finished
+
+
+@pytest.mark.anyio
+async def test_resume_loads_once_when_nothing_is_ready(owner: AgentContext) -> None:
+    notified: list[str] = []
+
+    def room_for(owner_id: str, run_id: str) -> None:
+        notified.append(run_id)
+
+    plan, actions = linear_plan("finished", 3)
+    store = CountingStore()
+    engine = WorkflowEngine(plan_live_room=room_for)
+    result = await engine.run_plan(plan, actions=actions, store=store, context=owner, run_id="finished")
+    assert result.status == "completed"
+    assert len(notified) == store.swaps
+    store.loads = store.swaps = 0
+    notified.clear()
+
+    assert await engine.resume_plan("finished", actions=actions, store=store, context=owner) == result
+    assert (store.loads, store.swaps, notified) == (1, 0, [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("lost_swap", [2, 3, 6, 7], ids=["reserve", "outcome", "last-reserve", "last-outcome"])
+async def test_lost_swap_reloads_once(owner: AgentContext, lost_swap: int) -> None:
+    plan, actions = linear_plan("contended", 3)
+    store = CountingStore()
+    store.lose_swap = lost_swap
+    result = await WorkflowEngine().run_plan(plan, actions=actions, store=store, context=owner, run_id="contended")
+    assert result.status == "completed"
+    assert result.node_outputs == {"s00": 0, "s01": 1, "s02": 2}
+    assert store.loads == 1
+    assert store.swaps == 2 * 3 + 2
+    stored = await store.inner.load("orders:alice", "contended")
+    assert stored is not None
+    assert WorkflowPlanCheckpoint.from_stored(stored) == result
+
+
+@pytest.mark.anyio
+async def test_live_updates_publish_committed_checkpoint_without_loading(owner: AgentContext) -> None:
+    published: list[bytes] = []
+
+    async def publish(channel: str, payload: bytes) -> None:
+        published.append(payload)
+
+    room = LiveStateRoom(channel="orders:alice/live", state=WorkflowLiveState(), publish_fn=publish)
+    plan, actions = linear_plan("live", 3)
+    store = CountingStore()
+    engine = WorkflowEngine(plan_live_room=lambda owner_id, run_id: room)
+    result = await engine.run_plan(plan, actions=actions, store=store, context=owner, run_id="live")
+    assert store.loads == 0
+    assert published
+    assert isinstance(room.state, WorkflowLiveState)
+    assert room.state.run_id == "live"
+    assert room.state.status == result.status == "completed"
+    assert room.state.revision == 1
+    assert room.state.active_nodes == []
+    assert room.state.completed_nodes == ["s00", "s01", "s02"]
+    assert room.state.node_outputs == {"s00": 0, "s01": 1, "s02": 2}
+
+
+def test_engine_notifies_from_two_event_loops(owner: AgentContext) -> None:
+    rooms: dict[str, LiveStateRoom] = {}
+    rooms_lock = threading.Lock()
+    start = threading.Barrier(2)
+    results: dict[str, WorkflowPlanCheckpoint | BaseException] = {}
+
+    async def publish(channel: str, payload: bytes) -> None:
+        await asyncio.sleep(0.001)
+
+    def room_for(owner_id: str, run_id: str) -> LiveStateRoom:
+        with rooms_lock:
+            if run_id not in rooms:
+                rooms[run_id] = LiveStateRoom(channel=run_id, state=WorkflowLiveState(), publish_fn=publish)
+            return rooms[run_id]
+
+    plan, actions = linear_plan("loops", 10)
+    store = MemoryWorkflowCheckpointStore()
+    engine = WorkflowEngine(plan_live_room=room_for)
+
+    def run(run_id: str) -> None:
+        context = AgentContext(identity=owner.identity)
+        start.wait(timeout=30)
+        try:
+            results[run_id] = asyncio.run(
+                engine.run_plan(plan, actions=actions, store=store, context=context, run_id=run_id)
+            )
+        except BaseException as exc:
+            results[run_id] = exc
+
+    threads = [threading.Thread(target=run, args=(run_id,)) for run_id in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+    assert not any(thread.is_alive() for thread in threads)
+    for run_id in ("first", "second"):
+        result = results[run_id]
+        assert isinstance(result, WorkflowPlanCheckpoint), result
+        assert result.status == "completed"
+        state = rooms[run_id].state
+        assert isinstance(state, WorkflowLiveState)
+        assert state.status == "completed"
+        assert len(state.completed_nodes) == 10
+
+
+def test_plan_checkpoint_round_trips_through_typed_decode() -> None:
+    plan = WorkflowPlan(
+        name="orders",
+        steps=(
+            WorkflowPlanStep(id="find", action="lookup", arguments={"limit": 2, "filters": {"open": True}}),
+            WorkflowPlanStep(
+                id="inspect",
+                action="inspect",
+                depends_on=("find",),
+                bindings={
+                    "order_id": WorkflowOutputBinding(step_id="find", path=("orders", 0, "lines", 1, "id")),
+                    "all": WorkflowOutputBinding(step_id="find"),
+                },
+            ),
+            WorkflowPlanStep(id="send", action="submit", depends_on=("inspect",)),
+            WorkflowPlanStep(id="audit", action="submit", depends_on=("find",)),
+        ),
+    )
+    checkpoint = WorkflowPlanCheckpoint(
+        run_id="typed",
+        workflow_name=plan.name,
+        status="reconciliation_required",
+        completed_nodes=("find",),
+        failed_nodes=("audit",),
+        skipped_nodes=(),
+        node_outputs={"find": {"orders": [{"lines": [{"id": "a"}, {"id": "b", "qty": 1.5}], "tags": None}]}},
+        context_state={"attempts": [1, 2], "nested": {"ok": True}},
+        plan=plan,
+        revision=3,
+        action_versions={"lookup": "1", "inspect": "2", "submit": "1"},
+        reservations={
+            "inspect": WorkflowReservation(
+                idempotency_key="key-inspect", status="running", attempt_id="attempt-1", lease_expires_at=12.5
+            ),
+            "send": WorkflowReservation(
+                idempotency_key="key-send",
+                status="approval_required",
+                confirmation_token="ticket",
+                approval_expires_at_unix_ms=1_700_000_000_000,
+            ),
+        },
+        errors={"audit": "Lost acknowledgement"},
+    )
+    encoded = checkpoint.to_bytes()
+
+    restored = WorkflowPlanCheckpoint.from_bytes(encoded)
+    assert type(restored) is WorkflowPlanCheckpoint
+    assert restored == checkpoint
+    assert restored.to_bytes() == encoded
+    assert restored.plan.steps[1].bindings["order_id"].path == ("orders", 0, "lines", 1, "id")
+    assert restored.completed_nodes == ("find",)
+
+    minimal = WorkflowPlanCheckpoint.from_bytes(
+        b'{"run_id":"m","workflow_name":"orders","plan":{"name":"orders","steps":[{"id":"find","action":"lookup"}]}}'
+    )
+    assert minimal == WorkflowPlanCheckpoint(
+        run_id="m",
+        workflow_name="orders",
+        plan=WorkflowPlan(name="orders", steps=(WorkflowPlanStep(id="find", action="lookup"),)),
+    )
+
+    document = decode_json(encoded)
+    document["plan"]["steps"][0]["retries"] = 3
+    with pytest.raises(msgspec.ValidationError, match="retries"):
+        WorkflowPlanCheckpoint.from_bytes(encode_json_bytes(document))
+    with pytest.raises(msgspec.DecodeError):
+        WorkflowPlanCheckpoint.from_bytes(encoded[:-1])
+
+
+def test_plan_tree_checkpoint_bytes_are_stable() -> None:
+    tree = PlanTree(root_goal="Ship the order")
+    tree.add_step("collect", "Collect items", metadata={"priority": 1})
+    tree.add_step("pack", depends_on=("collect",), assigned_agent="packer")
+    tree.mark_completed("collect", output={"items": ["a", "b"]})
+
+    encoded = tree.to_checkpoint_bytes()
+    assert decode_json(encoded) == {
+        "rootId": "root",
+        "nodes": [
+            {
+                "id": "root",
+                "title": "Ship the order",
+                "description": "",
+                "parent_id": None,
+                "depends_on": [],
+                "assigned_agent": None,
+                "status": "running",
+                "output": None,
+                "children": ["collect", "pack"],
+                "metadata": {},
+            },
+            {
+                "id": "collect",
+                "title": "Collect items",
+                "description": "",
+                "parent_id": "root",
+                "depends_on": [],
+                "assigned_agent": None,
+                "status": "completed",
+                "output": {"items": ["a", "b"]},
+                "children": [],
+                "metadata": {"priority": 1},
+            },
+            {
+                "id": "pack",
+                "title": "pack",
+                "description": "",
+                "parent_id": "root",
+                "depends_on": ["collect"],
+                "assigned_agent": "packer",
+                "status": "pending",
+                "output": None,
+                "children": [],
+                "metadata": {},
+            },
+        ],
+    }
+
+    restored = PlanTree.from_checkpoint_bytes(encoded)
+    assert restored.root_id == tree.root_id
+    assert restored.list_nodes() == tree.list_nodes()
+    assert restored.to_checkpoint_bytes() == encoded
+    assert [node.id for node in restored.ready_nodes()] == ["pack"]
+
+    defaulted = PlanTree.from_checkpoint_bytes(b'{"nodes":[{"id":"only","title":"Only"}]}')
+    assert defaulted.root_id == "root"
+    assert defaulted.list_nodes() == [PlanNode(id="only", title="Only")]
+    assert PlanTree.from_checkpoint_bytes(b"{}").list_nodes() == []

@@ -17,7 +17,7 @@ from vertebra.cli.theme import console
 
 __all__ = ("build",)
 
-_LEGACY_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
+_SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
 
 
 @click.command()
@@ -136,7 +136,7 @@ def build(
                 "--requirements-lock, --server-binary, and --server-sha256"
             )
         try:
-            platform_spec = None if target in _LEGACY_TARGETS else target
+            platform_spec = None if target in _SCOPE_TARGETS else target
             native_target = BuildTarget.resolve(platform_spec, python_version=python_version)
             native_target.require_native_sidecar_staging()
             builder = StandaloneBuilder(
@@ -171,8 +171,8 @@ def build(
     if any(value is not None for value in sidecar_inputs):
         raise click.ClickException("Offline runtime inputs require --tauri-sidecar")
 
-    if standalone or onefile or target not in _LEGACY_TARGETS:
-        platform_spec = None if target in _LEGACY_TARGETS else target
+    if standalone or onefile or target not in _SCOPE_TARGETS:
+        platform_spec = None if target in _SCOPE_TARGETS else target
         try:
             target_tuple = BuildTarget.resolve(platform_spec, python_version=python_version)
         except ValueError as exc:

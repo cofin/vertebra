@@ -20,7 +20,7 @@ from tools.docs.generate_cli_docs import ensure_native_stub_module
 from vertebra import App, handler_id
 from vertebra._vertebra import Request, Response
 from vertebra.agent.mcp.client import mcp_request_headers
-from vertebra.agent.mcp.protocol import modern_request_meta
+from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.db.adapters.postgres import PostgresEmbeddingPushdown, PostgresNotifyConfig
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import EmbeddingPushdown
@@ -406,7 +406,7 @@ async def test_native_example_responses() -> None:
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/list",
-        "params": {"_meta": modern_request_meta()},
+        "params": {"_meta": stateless_request_meta()},
     }
     response = await _example_response(
         mcp.app,

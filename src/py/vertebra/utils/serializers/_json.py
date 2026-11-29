@@ -34,6 +34,7 @@ __all__ = (
     "encode_json",
     "encode_json_bytes",
     "encode_json_into",
+    "encode_json_sorted",
     "format_json",
     "get_default_json_serializer",
 )
@@ -45,12 +46,13 @@ _MAX_TYPED_DECODERS: Final[int] = 1024
 class JSONSerializer:
     """Msgspec-based JSON serializer."""
 
-    __slots__ = ("_decoder", "_decoder_lock", "_encoder", "_typed_decoders")
+    __slots__ = ("_decoder", "_decoder_lock", "_encoder", "_sorted_encoder", "_typed_decoders")
 
     _default: ClassVar[JSONSerializer | None] = None
 
     def __init__(self) -> None:
         self._encoder: Final[Encoder] = Encoder(enc_hook=_normalize_supported_value)
+        self._sorted_encoder: Final[Encoder] = Encoder(enc_hook=_normalize_supported_value, order="sorted")
         self._decoder: Final[Decoder[Any]] = Decoder()
         self._decoder_lock: Final[threading.Lock] = threading.Lock()
         self._typed_decoders: OrderedDict[Any, Decoder[Any]] = OrderedDict()
@@ -72,6 +74,10 @@ class JSONSerializer:
     def encode_bytes(self, data: Any) -> bytes:
         """Encode Python data directly into UTF-8 JSON bytes."""
         return self._encoder.encode(data)
+
+    def encode_sorted(self, data: Any) -> bytes:
+        """Encode data to UTF-8 JSON with mapping keys and struct fields in sorted order."""
+        return self._sorted_encoder.encode(data)
 
     def encode_into(self, data: Any, buffer: bytearray, offset: int = 0) -> None:
         """Encode Python data directly into a pre-allocated ``bytearray`` at ``offset`` with zero allocation."""
@@ -119,6 +125,11 @@ def get_default_json_serializer() -> JSONSerializer:
 def encode_json_bytes(data: Any) -> bytes:
     """Encode Python data directly into UTF-8 JSON bytes."""
     return get_default_json_serializer().encode_bytes(data)
+
+
+def encode_json_sorted(data: Any) -> bytes:
+    """Encode data to UTF-8 JSON with mapping keys and struct fields in sorted order."""
+    return get_default_json_serializer().encode_sorted(data)
 
 
 def encode_json_into(data: Any, buffer: bytearray, offset: int = 0) -> None:

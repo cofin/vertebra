@@ -92,7 +92,7 @@ def test_run_bundler_falls_back_to_vite_on_import_error(tmp_project: Path) -> No
 
     with (
         patch.object(orchestrator, "_run_native", side_effect=ImportError("no native")),
-        patch.object(orchestrator, "_run_vite_fallback") as mock_vite,
+        patch.object(orchestrator, "_run_vite") as mock_vite,
     ):
         orchestrator._run_bundler(dev=False)
         mock_vite.assert_called_once_with(dev=False)
@@ -103,7 +103,7 @@ def test_run_bundler_uses_vite_directly_when_configured(tmp_project: Path) -> No
     config = BuildConfig(entry="src/main.ts", bundler="vite")
     orchestrator = BuildOrchestrator(tmp_project, config)
 
-    with patch.object(orchestrator, "_run_vite_fallback") as mock_vite:
+    with patch.object(orchestrator, "_run_vite") as mock_vite:
         orchestrator._run_bundler(dev=False)
         mock_vite.assert_called_once_with(dev=False)
 

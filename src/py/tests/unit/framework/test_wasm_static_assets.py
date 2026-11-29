@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from vertebra.build._assets import AssetManifest
 from vertebra.build._config import BuildConfig
-from vertebra.build._fallback import DevServerProcess
+from vertebra.build._vite import DevServerProcess
 from vertebra.build.spa import export_static_spa
 from vertebra.framework.dev import DevMiddleware, TypeBridge
 from vertebra.utils.serializers import decode_json

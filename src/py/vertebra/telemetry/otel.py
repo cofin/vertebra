@@ -376,8 +376,8 @@ class GenAiRecorder:
             if isinstance(self._cost_table, CostTable):
                 usd_cost = self._cost_table.compute_cost(response_model or model, usage, provider=provider)
             else:
-                legacy_cost = self._cost_table.compute_cost(model, usage)
-                usd_cost = float(legacy_cost) if legacy_cost is not None else None
+                usd_decimal = self._cost_table.compute_cost(model, usage)
+                usd_cost = float(usd_decimal) if usd_decimal is not None else None
             if usd_cost is not None:
                 cost_source = "estimated"
 

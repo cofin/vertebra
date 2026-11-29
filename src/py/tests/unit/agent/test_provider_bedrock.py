@@ -1,5 +1,6 @@
 """Bedrock ConverseStream provider contract using SDK-shaped event streams."""
 
+from base64 import b64decode, b64encode
 from collections.abc import Iterator
 from threading import Event
 from typing import Any
@@ -8,7 +9,10 @@ import anyio
 import pytest
 
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnBudget, TurnRequest
+from vertebra.agent.agents import AgentMessage, ProviderReplay
+from vertebra.agent.core.schema import ToolCall, ToolResult
 from vertebra.agent.providers.bedrock import BedrockProvider
+from vertebra.utils.serializers import encode_json
 
 
 class EventStream:
@@ -196,3 +200,149 @@ async def test_bedrock_rejects_missing_or_late_tool_arguments(late_input: bool) 
 
     assert result.status == "error"
     assert stream.closed and not called
+
+
+@pytest.mark.anyio
+async def test_bedrock_transcript_reuse_does_not_mutate_cached_blocks() -> None:
+    """Merged tool results keep their size on every step and match a new provider's transcript."""
+    redacted = {"reasoningContent": {"redactedContent": b"opaque"}}
+
+    def tool_round(*skus: str) -> EventStream:
+        events: list[dict[str, Any]] = [
+            {"messageStart": {"role": "assistant"}},
+            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": redacted}},
+            {"contentBlockStop": {"contentBlockIndex": 0}},
+        ]
+        for index, sku in enumerate(skus, start=1):
+            start = {"toolUse": {"toolUseId": f"id-{sku}", "name": "lookup"}}
+            arguments = {"toolUse": {"input": encode_json({"sku": sku})}}
+            events.extend(
+                [
+                    {"contentBlockStart": {"contentBlockIndex": index, "start": start}},
+                    {"contentBlockDelta": {"contentBlockIndex": index, "delta": arguments}},
+                    {"contentBlockStop": {"contentBlockIndex": index}},
+                ]
+            )
+        events.append({"messageStop": {"stopReason": "tool_use"}})
+        return EventStream(events)
+
+    def final() -> EventStream:
+        return EventStream(
+            [
+                {"messageStart": {"role": "assistant"}},
+                {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Done"}}},
+                {"contentBlockStop": {"contentBlockIndex": 0}},
+                {"messageStop": {"stopReason": "end_turn"}},
+            ]
+        )
+
+    async def lookup(sku: str) -> dict[str, str]:
+        return {"sku": sku}
+
+    history = (
+        AgentMessage(role="user", content="Check A and B"),
+        AgentMessage(
+            role="assistant",
+            tool_calls=tuple(ToolCall(id=f"id-{sku}", name="lookup", arguments={"sku": sku}) for sku in "AB"),
+        ),
+        *(
+            AgentMessage(
+                role="tool",
+                tool_call_id=f"id-{sku}",
+                tool_result=ToolResult(call_id=f"id-{sku}", name="lookup", output={"sku": sku}),
+            )
+            for sku in "AB"
+        ),
+        AgentMessage(role="assistant", content="Both are stocked."),
+    )
+    client = BedrockClient([tool_round("C", "D"), tool_round("E", "F"), final()])
+    runtime = AgentRuntime(
+        agent=Agent(name="test", tools=(Tool(lookup),)),
+        model_provider=BedrockProvider("test-model", client=client, replay_scope="fixture"),
+    )
+    result = await runtime.run_turn(TurnRequest(prompt="Check C through F", messages=history))
+
+    assert result.status == "completed"
+    assert len(client.requests) == 3
+    rounds = [["id-A", "id-B"], ["id-C", "id-D"], ["id-E", "id-F"]]
+    for step, request in enumerate(client.requests, start=1):
+        merged = [
+            [block["toolResult"]["toolUseId"] for block in message["content"]]
+            for message in request["messages"]
+            if "toolResult" in message["content"][0]
+        ]
+        assert merged == rounds[:step]
+    replayed = [message["content"][0] for message in client.requests[2]["messages"][5::2]]
+    assert replayed == [redacted, redacted]
+    transcripts = [
+        result.messages[:index]
+        for index in range(len(history), len(result.messages))
+        if result.messages[index].role == "assistant"
+    ]
+    assert len(transcripts) == 3
+    for request, transcript in zip(client.requests, transcripts, strict=True):
+        fresh = BedrockClient([final()])
+        async for _ in BedrockProvider("test-model", client=fresh, replay_scope="fixture").stream_chat(
+            transcript, (), ""
+        ):
+            pass
+        assert request["messages"] == fresh.requests[0]["messages"]
+
+
+@pytest.mark.anyio
+async def test_bedrock_replayed_reasoning_is_decoded_once_and_never_extended() -> None:
+    """A replayed assistant message merged with its neighbour sends the same blocks on every step."""
+    opaque = b"opaque reasoning"
+    replay = ProviderReplay(
+        provider_key="aws.bedrock:::fixture",
+        model="test-model",
+        state={
+            "content": [
+                {"reasoningContent": {"redactedContent": b64encode(opaque).decode("ascii")}},
+                {"text": "Checking."},
+            ]
+        },
+    )
+    history = (
+        AgentMessage(role="user", content="Check A"),
+        AgentMessage(role="assistant", content="Checking.", provider_replay=replay),
+        AgentMessage(role="assistant", content="A is stocked."),
+        AgentMessage(role="user", content="Thanks"),
+    )
+    streams = [
+        EventStream(
+            [
+                {"messageStart": {"role": "assistant"}},
+                {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Done"}}},
+                {"contentBlockStop": {"contentBlockIndex": 0}},
+                {"messageStop": {"stopReason": "end_turn"}},
+            ]
+        )
+        for _ in range(4)
+    ]
+    client = BedrockClient(streams[:3])
+    provider = BedrockProvider("test-model", client=client, replay_scope="fixture")
+    decoded: list[bytes] = []
+
+    def counting_decode(value: str, *, validate: bool = False) -> bytes:
+        decoded.append(b64decode(value, validate=validate))
+        return decoded[-1]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("vertebra.agent.providers.bedrock.b64decode", counting_decode)
+        for _ in range(3):
+            async for _ in provider.stream_chat(history, (), ""):
+                pass
+
+    fresh = BedrockClient(streams[3:])
+    async for _ in BedrockProvider("test-model", client=fresh, replay_scope="fixture").stream_chat(history, (), ""):
+        pass
+    merged = [
+        {"reasoningContent": {"redactedContent": opaque}},
+        {"text": "Checking."},
+        {"text": "A is stocked."},
+    ]
+    assert decoded == [opaque]
+    for request in client.requests:
+        assert request["messages"] == fresh.requests[0]["messages"]
+        assert request["messages"][1] == {"role": "assistant", "content": merged}

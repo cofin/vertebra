@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import HttpProviderTransport, iter_sse
 from vertebra.agent.runtime import ModelDelta
 from vertebra.telemetry.genai import GenAiUsage
@@ -55,6 +56,7 @@ class OpenAIProvider:
         self.replay_key = f"{self.provider_name}:{self.url}:{scope}"
         self._transport = HttpProviderTransport(client)
         self._client_supplies_auth = client is not None
+        self._history_memo = WireHistoryMemo()
 
     async def stream_chat(
         self,
@@ -154,36 +156,43 @@ class OpenAIProvider:
 
     def _history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
+        fragment, variant, build = self._history_memo.fragment, self.model, self._input_items
         for message in messages:
-            replay = message.provider_replay
-            if (
-                message.role == "assistant"
-                and replay is not None
-                and replay.provider_key == self.replay_key
-                and replay.model == self.model
-            ):
-                items.extend(replay.state["output"])
-                continue
-            if message.role == "tool":
-                result = message.tool_result
-                output = message.content
-                if result is not None:
-                    output = encode_json({"error": result.error}) if result.is_error else encode_json(result.output)
-                if message.tool_call_id is None:
-                    raise ValueError("Responses tool output requires a call ID")
-                items.append({"type": "function_call_output", "call_id": message.tool_call_id, "output": output})
-                continue
-            if message.content:
-                items.append({"role": message.role, "content": message.content})
-            items.extend(
-                {
-                    "type": "function_call",
-                    "call_id": call.id,
-                    "name": call.name,
-                    "arguments": encode_json(call.arguments),
-                }
-                for call in message.tool_calls
-            )
+            items.extend(fragment(message, variant, build))
+        return items
+
+    def _input_items(self, message: AgentMessage) -> list[dict[str, Any]]:
+        """Return the input items one message contributes.
+
+        The memo shares the returned list between model steps, so callers read it without mutating it.
+        """
+        replay = message.provider_replay
+        if (
+            message.role == "assistant"
+            and replay is not None
+            and replay.provider_key == self.replay_key
+            and replay.model == self.model
+        ):
+            output: list[dict[str, Any]] = replay.state["output"]
+            return output
+        if message.role == "tool":
+            if message.tool_call_id is None:
+                raise ValueError("Responses tool output requires a call ID")
+            result = message.tool_result
+            text = message.content
+            if result is not None:
+                text = encode_json({"error": result.error}) if result.is_error else encode_json(result.output)
+            return [{"type": "function_call_output", "call_id": message.tool_call_id, "output": text}]
+        items: list[dict[str, Any]] = [{"role": message.role, "content": message.content}] if message.content else []
+        items.extend(
+            {
+                "type": "function_call",
+                "call_id": call.id,
+                "name": call.name,
+                "arguments": encode_json(call.arguments),
+            }
+            for call in message.tool_calls
+        )
         return items
 
     @staticmethod

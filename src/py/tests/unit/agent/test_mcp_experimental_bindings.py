@@ -1,4 +1,4 @@
-"""Verify pinned experimental MCP subsets on the modern native dispatch path."""
+"""Verify pinned experimental MCP subsets on the stateless native dispatch path."""
 
 from collections.abc import Mapping
 from typing import Any, cast
@@ -14,7 +14,7 @@ from vertebra.agent.mcp.experimental.resource_operations import (
     ResourceOperationsBinding,
 )
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest
-from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -48,7 +48,7 @@ async def request(
                     "params": {
                         **params,
                         "_meta": {
-                            **modern_request_meta(capabilities={"extensions": dict(extensions or {})}),
+                            **stateless_request_meta(capabilities={"extensions": dict(extensions or {})}),
                             **(meta or {}),
                         },
                     },

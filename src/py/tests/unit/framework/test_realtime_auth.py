@@ -9,7 +9,7 @@ import anyio
 import httpx
 import pytest
 
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
+from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
     LiveStateTicketMount,
@@ -27,6 +27,18 @@ class Document(LiveState):
     """A room with a typed field for encoded binary synchronization."""
 
     title: str = "Draft"
+
+
+class Counter(LiveState):
+    """A room whose action changes a field and returns the new value."""
+
+    count: int = 0
+
+    @live_action
+    def increment(self) -> int:
+        """Advance the counter by one."""
+        self.count += 1
+        return self.count
 
 
 async def _authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
@@ -245,3 +257,180 @@ async def test_policy_revocation_cancels_blocked_actions_and_publications() -> N
     assert handshake.accepted
     assert stopped.is_set() and published.is_set()
     assert frames == [{"type": "websocket.close", "code": 1008, "reason": ""}]
+
+
+class _Socket:
+    """An accepted room socket whose frames are exchanged one at a time."""
+
+    def __init__(self, mount: LiveStateTicketMount, headers: tuple[tuple[bytes, bytes], ...]) -> None:
+        self.incoming: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.outgoing: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.handshake = asyncio.get_running_loop().create_future()
+        scope = {
+            "type": "websocket",
+            "scheme": "wss",
+            "path": "/document",
+            "root_path": "/live",
+            "client": ("127.0.0.1", 9000),
+            "headers": list(headers),
+            "subprotocols": [LIVE_STATE_PROTOCOL],
+        }
+        self.task = asyncio.ensure_future(
+            run_asgi_websocket(
+                mount, scope, incoming=self.incoming, outgoing=self.outgoing, handshake_future=self.handshake
+            )
+        )
+
+    def send(self, frame: StateDeltaFrame) -> None:
+        """Queue one client frame."""
+        self.incoming.put_nowait({"type": "websocket.receive", "bytes": frame.encode()})
+
+    async def receive(self) -> StateDeltaFrame:
+        """Return the next server frame."""
+        return StateDeltaFrame.decode((await self.outgoing.get())["bytes"])
+
+    async def finish(self) -> list[dict[str, Any]]:
+        """Disconnect, wait for the application to return, and return the undelivered events."""
+        self.incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await self.task
+        events = []
+        while not self.outgoing.empty():
+            events.append(self.outgoing.get_nowait())
+        return events
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("rechecked_channel", "stays_open"),
+    [("team:document", True), ("team:other", False)],
+    ids=["same-channel", "other-channel"],
+)
+async def test_recheck_identifies_the_room_by_channel(rechecked_channel: str, stays_open: bool) -> None:
+    """A resolver that builds a room per call keeps the socket only while the channel is unchanged."""
+    resolved = 0
+    rechecked_twice = anyio.Event()
+
+    async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom:
+        nonlocal resolved
+        resolved += 1
+        if resolved > 3:
+            rechecked_twice.set()
+        return LiveStateRoom("team:document" if resolved == 1 else rechecked_channel, Document())
+
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        store=MemoryRealtimeTicketStore(),
+        authenticate=_authenticate,
+        socket_authenticate=_authenticate,
+        resolve_room=resolve,
+        recheck_seconds=0.01,
+    )
+    with anyio.fail_after(20):
+        socket = _Socket(mount, ((b"authorization", b"Bearer verified"),))
+        assert (await socket.handshake).accepted
+        if stays_open:
+            await rechecked_twice.wait()
+            socket.send(StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0))
+            assert (await socket.receive()).opcode == StateOpcode.SYNC_RESPONSE
+            assert await socket.finish() == []
+        else:
+            await socket.task
+            assert socket.outgoing.get_nowait() == {"type": "websocket.close", "code": 1008, "reason": ""}
+            assert resolved == 2
+
+
+@pytest.mark.anyio
+async def test_action_result_is_direct_and_its_delta_arrives_once_through_the_stream() -> None:
+    """With a publication stream the socket writes the action result itself and leaves the delta to the stream."""
+    publish, published = anyio.create_memory_object_stream[bytes](16)
+
+    async def publish_frame(_channel: str, payload: bytes) -> None:
+        await publish.send(payload)
+
+    state = Counter()
+    room = LiveStateRoom("team:document", state, publish_frame)
+
+    async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom:
+        return room
+
+    async def updates(_room: LiveStateRoom) -> AsyncIterator[bytes]:
+        async for payload in published:
+            yield payload
+
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        store=MemoryRealtimeTicketStore(),
+        authenticate=_authenticate,
+        socket_authenticate=_authenticate,
+        resolve_room=resolve,
+        subscribe=updates,
+    )
+    with anyio.fail_after(20):
+        socket = _Socket(mount, ((b"authorization", b"Bearer verified"),))
+        assert (await socket.handshake).accepted
+        socket.send(
+            StateDeltaFrame(
+                opcode=StateOpcode.ACTION_CALL,
+                state_id=state.state_id,
+                field_id=Counter.compute_field_id("increment"),
+                call_id=7,
+                value={},
+            )
+        )
+        received = [await socket.receive(), await socket.receive()]
+        assert await socket.finish() == []
+    result = next(frame for frame in received if frame.opcode == StateOpcode.ACTION_RESULT)
+    assert (result.call_id, result.value) == (7, 1)
+    assert sorted(frame.opcode for frame in received) == [StateOpcode.FIELD_SET, StateOpcode.ACTION_RESULT]
+    assert len(room.published_frames) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("allow_credentials", "origin", "cookie_visible"),
+    [(True, ORIGIN, True), (False, ORIGIN, False), (True, None, False)],
+    ids=["credentialed-origin", "credentials-disabled", "no-origin"],
+)
+async def test_authenticate_callback_sees_only_allowed_credentials(
+    allow_credentials: bool, origin: str | None, cookie_visible: bool
+) -> None:
+    """The callback reads the bearer and an allowed cookie; the room policy reads neither."""
+    seen: list[Mapping[str, str]] = []
+    policy_headers: list[dict[str, str]] = []
+
+    async def verify(headers: Mapping[str, str]) -> RealtimeSession | None:
+        seen.append(headers)
+        return await _authenticate(headers)
+
+    async def resolve(context: SecurityContext, _topic: str) -> LiveStateRoom:
+        policy_headers.append(context.headers)
+        return LiveStateRoom("team:document", Document())
+
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True, allow_credentials=allow_credentials),
+        store=MemoryRealtimeTicketStore(),
+        authenticate=verify,
+        socket_authenticate=verify,
+        resolve_room=resolve,
+    )
+    request = (
+        (b"Authorization", b"Bearer verified"),
+        (b"Cookie", b"id=session"),
+        (b"Sec-WebSocket-Protocol", LIVE_STATE_PROTOCOL.encode()),
+        (b"X-Request-Id", b"r1"),
+    )
+    handshake, _ = await _open(mount, origin=origin, headers=request)
+    assert handshake.accepted
+
+    fields = {"x-request-id": "r1"} | ({"origin": origin} if origin is not None else {})
+    expected = fields | {"authorization": "Bearer verified"} | ({"cookie": "id=session"} if cookie_visible else {})
+    (headers,) = seen
+    assert dict(headers) == expected
+    assert len(headers) == len(expected)
+    assert headers.get("cookie") == expected.get("cookie")
+    assert ("cookie" in headers) is cookie_visible
+    assert "sec-websocket-protocol" not in headers
+    assert policy_headers == [fields]

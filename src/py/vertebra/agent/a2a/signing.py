@@ -8,11 +8,11 @@ import base64
 import hashlib
 import hmac
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from vertebra.agent.a2a.models import AgentCard, AgentCardSignature
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_sorted
 
 if TYPE_CHECKING:
     from a2a.types import AgentCard as ProtobufAgentCard
@@ -46,14 +46,13 @@ class AgentCardSigner:
         """Serialize card dictionary without signatures in key-sorted canonical JSON."""
         data = card.to_dict()
         data.pop("signatures", None)
-        canonical = cls._canonicalize_value(data)
-        return encode_json_bytes(canonical)
+        return encode_json_sorted(data)
 
     @classmethod
     def sign(cls, card: AgentCard, secret: bytes | str) -> AgentCard:
         """Sign an AgentCard with HMAC-SHA256 and return a new AgentCard with signature."""
         secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
-        protected_header_json = encode_json_bytes(cls._canonicalize_value(cls.PROTECTED_HEADER))
+        protected_header_json = encode_json_sorted(cls.PROTECTED_HEADER)
         protected_b64 = cls._b64url_encode(protected_header_json)
         payload_bytes = cls.canonical_payload_bytes(card)
         payload_b64 = cls._b64url_encode(payload_bytes)
@@ -120,12 +119,3 @@ class AgentCardSigner:
         if rem:
             s += "=" * (4 - rem)
         return base64.urlsafe_b64decode(s.encode("ascii"))
-
-    @classmethod
-    def _canonicalize_value(cls, obj: Any) -> Any:
-        """Recursively sort dictionary keys for deterministic canonical JSON encoding."""
-        if isinstance(obj, dict):
-            return {k: cls._canonicalize_value(v) for k, v in sorted(obj.items())}
-        if isinstance(obj, (list, tuple)):
-            return [cls._canonicalize_value(item) for item in obj]
-        return obj
