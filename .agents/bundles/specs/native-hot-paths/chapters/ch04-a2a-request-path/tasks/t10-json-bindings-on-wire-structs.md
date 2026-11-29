@@ -184,4 +184,31 @@ Without the span cost the call would take about 16 µs (5.9×). Reaching 5× nee
 
 Either one brings the call below 19 µs.
 
+Telemetry pass (coordinator added `src/py/vertebra/agent/telemetry.py` and its tests to this chapter):
+
+- `AgentTelemetryRecorder._span` returns a slotted `_Span` context manager instead of a `@contextmanager` generator. Its enter and exit order matches the old generator: start clock, OTel span and scope, bind the trace context; on exit run `finish`, record, restore the context, finish the OTel span, then exit the scope. Span records are built inline in `__exit__`.
+- Ids come from a private `random.Random` seeded from the OS and reseeded in forked children (`os.register_at_fork`), as the OpenTelemetry SDK's random id generator does. A root span draws one 192-bit value for its trace and span ids; an all-zero id is replaced. The `secrets.token_hex` calls (2.1 µs per root span) are gone. When the OTel SDK is configured, its ids are used as before.
+- `span_rpc` caches the span name and attribute template per `(protocol, method)` (at most 1,024 entries) and copies the template per span. Remote-parent lookup inspects only keys as long as `traceparent` or `x-traceparent`, and calls `parse_w3c_trace_context` only when such a key or `params` is present, so lowercase request headers are no longer copied.
+- A recorder built without a `log_sink` creates its in-memory sink on first access of the `log_sink` property. Until then it keeps up to 8,192 finished audit records as tuples (fields plus the `time.time()` taken at span end) and encodes them into the sink, in order, on that first access or when a sink is assigned. A configured sink is still written synchronously at span end.
+- Data check: a scratch run with fixed clocks and ids (`compare_old.py`, HEAD module against the current one) gives the same exported `SpanData` and the same audit records except for the random ids and wall-clock timestamps. `src/py/tests/unit/agent/test_agent_telemetry.py` checks the following:
+  - Every audit record equals the `AgentAuditEvent` encoding of its exported span, for both a configured and a default sink.
+  - The record field order is unchanged.
+  - Ids are valid, unique, follow the parent, and honor remote parents; `TraceContext.current()` is restored.
+  - The backlog is bounded and keeps the newest records.
+  - Assigning a sink flushes the backlog into it.
+
+Measurements (load average 13–18; six lowercase headers, no traceparent):
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| `span_rpc` enter and exit, default sink | 8.0 µs | 2.12 µs |
+| `span_rpc` enter and exit, configured in-memory sink | 8.0 µs | 4.5–4.7 µs |
+| JSON-RPC `SendMessage` with a direct responder (t10 bench) | 94.6 µs at HEAD, 24.1 µs before this pass | 14.5–14.6 µs (6.5×; target 5× met) |
+
+The 1.5 µs span target is not met. A straight-line script doing only the work every span must keep measures 1.6 µs under the same load: two clock reads, the id draw, `TraceContext` construction, binding and restoring the trace context, the attribute copy, `SpanData` plus `SpanExporter.record_span` (lock and ring), and the audit tuple. The span overhead above that floor is about 0.5 µs of Python call and attribute cost. With a configured sink, `LogSink.emit` (about 1 µs per record over FFI) and the JSON encode (0.35 µs) stay on the request path, because callers drain the sink object they passed in directly, so a batch would hide records from them.
+
+Reaching 1.5 µs or less needs Rust work in `vertebra-py` (ch06): a native span recorder that generates ids, keeps the span ring, and encodes and enqueues the audit record. It would expose `start() -> (trace_id, span_id, start_ns)` and `finish(handle, name, parent_span_id, status, attributes)`, and `SpanExporter.get_spans()` would read the native ring. That removes `SpanData` construction, the Python lock, and the separate `LogSink.emit` FFI call, leaving about 0.6 µs of Python.
+
+Other callers checked: all of `src/py/tests/unit/agent` (MCP, A2A, runtime, workflows, observability; 1,182 passed, 13 skipped), `src/py/tests/unit/extensions`, and `test_queue_worker_and_scheduler.py` (2,898 passed). In one earlier run `test_cache_sse_two_workers_keep_every_frame` failed once; it passes alone with both the HEAD and the new telemetry module and passed in the full run, so it is flaky on SSE replay slots under load. Three live zpages tests in `tests/unit/telemetry` fail because the embedded `vertebra-server` binary cannot import `encodings` in this environment, which is unrelated to telemetry.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4, 2.5, and 2.6.

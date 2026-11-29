@@ -6,9 +6,13 @@ https://github.com/open-telemetry/semantic-conventions-genai/tree/81b5d438519f86
 
 from __future__ import annotations
 
+import os
+import random
+import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -57,6 +61,35 @@ __all__ = (
 )
 
 type _Outcome = Literal["ok", "error", "cancelled"]
+type _AuditRecord = tuple[str, str, str, str | None, int, str, float, dict[str, Any]]
+
+_STATUS_CODES: dict[str, int] = {"ok": 200, "error": 500, "cancelled": 499}
+_AUDIT_BACKLOG = 8192
+_IDS = random.Random()
+os.register_at_fork(after_in_child=_IDS.seed)
+_current_trace = TraceContext.current
+_bind_trace = TraceContext.set_current
+_TRACE_KEYS = frozenset(("traceparent", "x-traceparent"))
+_TRACE_KEY_LENGTHS = frozenset(len(key) for key in _TRACE_KEYS)
+_RPC_NAMES: dict[tuple[str, str], tuple[str, dict[str, str]]] = {}
+
+
+def _nonzero(hex_id: str) -> str:
+    """Return a hex id, replacing the invalid all-zero value."""
+    return hex_id if hex_id.strip("0") else hex_id[:-1] + "1"
+
+
+def _remote_parent(headers: Mapping[str, str] | None, params: Mapping[str, Any] | None) -> TraceContext | None:
+    """Return the validated remote parent with `parse_w3c_trace_context` semantics.
+
+    Only a key of the length of `traceparent` or `x-traceparent` can match, so other headers are
+    skipped without lowercasing or copying them.
+    """
+    if headers:
+        for key in headers:
+            if len(key) in _TRACE_KEY_LENGTHS and key.lower() in _TRACE_KEYS:
+                return parse_w3c_trace_context(headers, params)
+    return parse_w3c_trace_context(None, params) if params else None
 
 
 class AgentAuditEvent(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -87,7 +120,9 @@ class AgentTelemetryRecorder:
         meter_provider: MeterProvider | None = None,
     ) -> None:
         self.span_exporter = span_exporter if span_exporter is not None else SpanExporter()
-        self.log_sink = log_sink if log_sink is not None else LogSink()
+        self._log_sink = log_sink
+        self._audit_backlog: deque[_AuditRecord] | None = deque(maxlen=_AUDIT_BACKLOG) if log_sink is None else None
+        self._sink_lock = threading.Lock()
         self.cost_table = cost_table if cost_table is not None else CostTable()
         self.genai_recorder = (
             genai_recorder if genai_recorder is not None else GenAiRecorder(cost_table=self.cost_table)
@@ -98,6 +133,56 @@ class AgentTelemetryRecorder:
             else None
         )
 
+    @property
+    def log_sink(self) -> LogSink:
+        """Audit sink receiving one encoded `AgentAuditEvent` per completed span.
+
+        A recorder built without a sink creates its in-memory sink on first access. Until then it keeps
+        up to 8,192 finished audit events unencoded and writes them, in order and with the same bytes,
+        when the sink is created.
+        """
+        sink = self._log_sink
+        if sink is None:
+            with self._sink_lock:
+                sink = self._log_sink
+                if sink is None:
+                    sink = self._log_sink = LogSink()
+                    backlog, self._audit_backlog = self._audit_backlog, None
+                    if backlog is not None:
+                        self._flush_backlog(backlog, sink)
+        return sink
+
+    @log_sink.setter
+    def log_sink(self, sink: LogSink) -> None:
+        backlog = self._audit_backlog
+        with self._sink_lock:
+            self._log_sink = sink
+            self._audit_backlog = None
+        if backlog is not None:
+            self._flush_backlog(backlog, sink)
+
+    @staticmethod
+    def _flush_backlog(backlog: deque[_AuditRecord], sink: LogSink) -> None:
+        while True:
+            try:
+                name, trace_id, span_id, parent_span_id, duration_ns, status, timestamp, attributes = backlog.popleft()
+            except IndexError:
+                return
+            sink.write_bytes(
+                encode_json_bytes(
+                    AgentAuditEvent(
+                        event_type=name,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        parent_span_id=parent_span_id,
+                        duration_ns=duration_ns,
+                        status=status,
+                        timestamp=timestamp,
+                        attributes=attributes,
+                    )
+                )
+            )
+
     def span_rpc(
         self,
         protocol: Literal["mcp", "a2a"],
@@ -107,15 +192,16 @@ class AgentTelemetryRecorder:
         params: Mapping[str, Any] | None = None,
     ) -> AbstractContextManager[TraceContext]:
         """Start an incoming MCP or A2A JSON-RPC span with a validated remote parent."""
-        attributes = {"rpc.system": protocol, "rpc.method": method}
-        if protocol == "mcp":
-            attributes[MCP_METHOD_NAME] = method
-        return self._span(
-            f"{protocol}.rpc.{method}",
-            attributes,
-            remote_parent=parse_w3c_trace_context(headers, params),
-            kind="SERVER",
-        )
+        cached = _RPC_NAMES.get((protocol, method))
+        if cached is None:
+            template = {"rpc.system": protocol, "rpc.method": method}
+            if protocol == "mcp":
+                template[MCP_METHOD_NAME] = method
+            cached = (f"{protocol}.rpc.{method}", template)
+            if len(_RPC_NAMES) < 1024:
+                _RPC_NAMES[(protocol, method)] = cached
+        name, template = cached
+        return _Span(self, name, dict(template), _remote_parent(headers, params), "SERVER", None, None)
 
     def span_tool(
         self,
@@ -281,7 +367,6 @@ class AgentTelemetryRecorder:
             with suppress(Exception):
                 self._otel.record_model(sample, billed_output)
 
-    @contextmanager
     def _span(
         self,
         name: str,
@@ -291,47 +376,8 @@ class AgentTelemetryRecorder:
         kind: Literal["SERVER", "CLIENT", "INTERNAL"] = "INTERNAL",
         export_name: str | None = None,
         finish: Callable[[int, BaseException | None], _Outcome | None] | None = None,
-    ) -> Iterator[TraceContext]:
-        old_ctx = TraceContext.current()
-        parent = remote_parent or old_ctx
-        start_ns = time.perf_counter_ns()
-        sdk_span: Span | None = None
-        sdk_start_ns = 0
-        ctx: TraceContext | None = None
-        sdk_scope: AbstractContextManager[Span | None] = nullcontext()
-        if self._otel is not None:
-            with suppress(Exception):
-                parent = parent or self._otel.current()
-                sdk_start_ns = time.time_ns()
-                sdk_span = self._otel.start_span(
-                    export_name or name, kind, parent, remote_parent is not None, sdk_start_ns
-                )
-                ctx = self._otel.to_native_context(sdk_span.get_span_context())
-                if ctx is not None and ctx != parent:
-                    sdk_scope = self._otel.activate_span(sdk_span)
-                else:
-                    ctx = None
-        ctx = ctx or (parent.new_child() if parent is not None else TraceContext.generate())
-        with sdk_scope:
-            TraceContext.set_current(ctx)
-            error: BaseException | None = None
-            try:
-                yield ctx
-            except BaseException as exc:
-                error = exc
-                raise
-            finally:
-                duration_ns = time.perf_counter_ns() - start_ns
-                outcome = self._outcome(error)
-                try:
-                    if finish is not None:
-                        outcome = finish(duration_ns, error) or outcome
-                    self._record_lifecycle(name, ctx, parent, start_ns, duration_ns, attributes, outcome, error)
-                finally:
-                    TraceContext.set_current(old_ctx)
-                    if sdk_span is not None and self._otel is not None:
-                        with suppress(Exception):
-                            self._otel.finish_span(sdk_span, attributes, outcome, sdk_start_ns + duration_ns)
+    ) -> _Span:
+        return _Span(self, name, attributes, remote_parent, kind, export_name, finish)
 
     @staticmethod
     def _outcome(error: BaseException | None) -> _Outcome:
@@ -340,48 +386,6 @@ class AgentTelemetryRecorder:
         if isinstance(error, GeneratorExit) or type(error).__name__ in ("CancelledError", "_TurnCancelled"):
             return "cancelled"
         return "error"
-
-    def _record_lifecycle(
-        self,
-        name: str,
-        ctx: TraceContext,
-        parent: TraceContext | None,
-        start_ns: int,
-        duration_ns: int,
-        attributes: dict[str, Any],
-        outcome: _Outcome,
-        error: BaseException | None,
-    ) -> None:
-        status_code = {"ok": 200, "error": 500, "cancelled": 499}[outcome]
-        if error is not None:
-            attributes["error.type"] = type(error).__name__
-        parent_span_id = parent.span_id if parent is not None else None
-
-        self.span_exporter.record_span(
-            SpanData(
-                name=name,
-                trace_id=ctx.trace_id,
-                span_id=ctx.span_id,
-                parent_span_id=parent_span_id,
-                start_ns=start_ns,
-                duration_ns=duration_ns,
-                status_code=status_code,
-                attributes=attributes,
-            )
-        )
-        self.log_sink.write_bytes(
-            encode_json_bytes(
-                AgentAuditEvent(
-                    event_type=name,
-                    trace_id=ctx.trace_id,
-                    span_id=ctx.span_id,
-                    parent_span_id=parent_span_id,
-                    duration_ns=duration_ns,
-                    status=outcome,
-                    attributes=attributes,
-                )
-            )
-        )
 
 
 class _OpenTelemetry:
@@ -486,3 +490,144 @@ class _OpenTelemetry:
         if sample.attempts > 1:
             self._retries.add(sample.attempts - 1, dimensions)
         self._outcomes.add(1, dimensions | {"vertebra.outcome": sample.status})
+
+
+class _Span:
+    """Context manager of one lifecycle span: binds its trace context and records it on exit."""
+
+    __slots__ = (
+        "_attributes",
+        "_ctx",
+        "_export_name",
+        "_finish",
+        "_kind",
+        "_name",
+        "_old",
+        "_parent",
+        "_recorder",
+        "_remote",
+        "_sdk_scope",
+        "_sdk_span",
+        "_sdk_start_ns",
+        "_start_ns",
+    )
+
+    def __init__(
+        self,
+        recorder: AgentTelemetryRecorder,
+        name: str,
+        attributes: dict[str, Any],
+        remote_parent: TraceContext | None,
+        kind: Literal["SERVER", "CLIENT", "INTERNAL"],
+        export_name: str | None,
+        finish: Callable[[int, BaseException | None], _Outcome | None] | None,
+    ) -> None:
+        self._recorder = recorder
+        self._name = name
+        self._attributes = attributes
+        self._remote = remote_parent
+        self._kind = kind
+        self._export_name = export_name
+        self._finish = finish
+        self._sdk_span: Span | None = None
+        self._sdk_scope: AbstractContextManager[Span | None] | None = None
+        self._sdk_start_ns = 0
+
+    def __enter__(self) -> TraceContext:
+        old = _current_trace()
+        remote = self._remote
+        parent = remote or old
+        self._start_ns = time.perf_counter_ns()
+        ctx: TraceContext | None = None
+        otel = self._recorder._otel
+        if otel is not None:
+            with suppress(Exception):
+                parent = parent or otel.current()
+                self._sdk_start_ns = time.time_ns()
+                sdk_span = self._sdk_span = otel.start_span(
+                    self._export_name or self._name, self._kind, parent, remote is not None, self._sdk_start_ns
+                )
+                ctx = otel.to_native_context(sdk_span.get_span_context())
+                if ctx is not None and ctx != parent:
+                    self._sdk_scope = otel.activate_span(sdk_span)
+                else:
+                    ctx = None
+        if ctx is None:
+            if parent is not None:
+                ctx = TraceContext(
+                    trace_id=parent.trace_id,
+                    span_id=f"{_IDS.getrandbits(64) or 1:016x}",
+                    trace_flags=parent.trace_flags,
+                    version=parent.version,
+                )
+            else:
+                ids = f"{_IDS.getrandbits(192):048x}"
+                ctx = TraceContext(trace_id=_nonzero(ids[:32]), span_id=_nonzero(ids[32:]))
+        if self._sdk_scope is not None:
+            self._sdk_scope.__enter__()
+        self._old = old
+        self._parent = parent
+        self._ctx = ctx
+        _bind_trace(ctx)
+        return ctx
+
+    def __exit__(self, exc_type: type[BaseException] | None, error: BaseException | None, traceback: Any) -> None:
+        recorder = self._recorder
+        start_ns = self._start_ns
+        duration_ns = time.perf_counter_ns() - start_ns
+        outcome = "ok" if error is None else recorder._outcome(error)
+        attributes = self._attributes
+        try:
+            try:
+                if self._finish is not None:
+                    outcome = self._finish(duration_ns, error) or outcome
+                if error is not None:
+                    attributes["error.type"] = type(error).__name__
+                name = self._name
+                ctx = self._ctx
+                parent = self._parent
+                parent_span_id = parent.span_id if parent is not None else None
+                trace_id = ctx.trace_id
+                span_id = ctx.span_id
+                recorder.span_exporter.record_span(
+                    SpanData(
+                        name=name,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        parent_span_id=parent_span_id,
+                        start_ns=start_ns,
+                        duration_ns=duration_ns,
+                        status_code=_STATUS_CODES[outcome],
+                        attributes=attributes,
+                    )
+                )
+                backlog = recorder._audit_backlog
+                if backlog is None:
+                    recorder.log_sink.write_bytes(
+                        encode_json_bytes(
+                            AgentAuditEvent(
+                                event_type=name,
+                                trace_id=trace_id,
+                                span_id=span_id,
+                                parent_span_id=parent_span_id,
+                                duration_ns=duration_ns,
+                                status=outcome,
+                                attributes=attributes,
+                            )
+                        )
+                    )
+                else:
+                    backlog.append(
+                        (name, trace_id, span_id, parent_span_id, duration_ns, outcome, time.time(), attributes)
+                    )
+                    if recorder._audit_backlog is None and recorder._log_sink is not None:
+                        recorder._flush_backlog(backlog, recorder._log_sink)
+            finally:
+                _bind_trace(self._old)
+                sdk_span = self._sdk_span
+                if sdk_span is not None and recorder._otel is not None:
+                    with suppress(Exception):
+                        recorder._otel.finish_span(sdk_span, attributes, outcome, self._sdk_start_ns + duration_ns)
+        finally:
+            if self._sdk_scope is not None:
+                self._sdk_scope.__exit__(exc_type, error, traceback)
