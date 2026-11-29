@@ -5,8 +5,8 @@ title: Vertebra native webview platform follow-up
 description: Verified upstream gaps, open issues, and implementation choices for native webview application support.
 scope: integration
 status: stable
-state: open
-promoted_to: null
+state: promoted
+promoted_to: native-webview-platform
 tags: [research, native-webview, security, tauri, wasm]
 sources:
   - id: release
@@ -112,7 +112,7 @@ A project serving threaded WASM can opt in to cross-origin isolation on the cont
 
 ## Flow follow-up structure
 
-Create the follow-up after the active agent workflow specification closes. Promote this plan to `.agents/bundles/specs/native-webview-platform/spec.md`, then split the issue scopes into the chapter specs and executable worksheets below. Follow the current Bundle and Flow schemas, link each chapter to its existing issue, and run the installed Flow validator for the new spec before implementation.
+The native webview specification executes the issue scopes through the chapter specs and worksheets below. The same feature branch carries the agent-runtime and native webview work. Follow the current Bundle and Flow schemas, link each chapter to its existing issue, and run the installed Flow validator for the new spec before implementation.
 
 | Chapter | Worksheets |
 | --- | --- |
