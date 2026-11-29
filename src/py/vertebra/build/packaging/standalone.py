@@ -38,6 +38,7 @@ _REQUIREMENT = re.compile(r"[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_., -]+\])?==[A-Za-z0-
 _LIBPYTHON = re.compile(r"libpython(3\.\d+t?)(?:\.so(?:\.\d+)*|\.dylib)")
 _RUNTIME_PYTHON = "runtime/bin/python3"
 _RUNTIME_SERVER = "bin/vertebra-server"
+_STAGE_MANIFESTS = ("manifest.json", "build-manifest.json")
 _PYTHON_METADATA = """
 import json, platform, sys, sysconfig
 print(json.dumps({
@@ -302,12 +303,14 @@ class StandaloneBuilder:
     def _write_outputs(
         self, dist_root: Path, manifest: dict[str, object], *, server_binary_rel: str | None, offline: bool = False
     ) -> None:
-        formatted = format_json(manifest, indent=2)
-        (dist_root / "manifest.json").write_text(formatted + "\n", encoding="utf-8")
-        (dist_root / "build-manifest.json").write_text(formatted + "\n", encoding="utf-8")
         (dist_root / "__main__.py").write_text(
             self._render_bootstrap(server_binary_rel=server_binary_rel, offline=offline), encoding="utf-8"
         )
+        if offline:
+            manifest["staged_paths"] = _staged_paths(dist_root)
+        formatted = format_json(manifest, indent=2)
+        for filename in _STAGE_MANIFESTS:
+            (dist_root / filename).write_text(formatted + "\n", encoding="utf-8")
 
     @staticmethod
     def _is_vertebra_repo_root(project_root: Path) -> bool:
@@ -682,6 +685,8 @@ def _publish_directory(stage: Path, output: Path, previous: Path) -> None:
     if output.is_symlink():
         raise ValueError("The sidecar staging output cannot be a symbolic link")
     if output.exists():
+        if any(output.iterdir()):
+            _validate_staged_output(output)
         output.rename(previous)
     try:
         stage.rename(output)
@@ -689,3 +694,45 @@ def _publish_directory(stage: Path, output: Path, previous: Path) -> None:
         if previous.exists() and not output.exists():
             previous.rename(output)
         raise
+
+
+def _staged_paths(directory: Path) -> list[str]:
+    entries = []
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory).as_posix()
+        if path.is_symlink():
+            raise ValueError("The sidecar stage contains a symbolic link")
+        if relative in _STAGE_MANIFESTS:
+            continue
+        if path.is_dir():
+            entries.append(relative + "/")
+        elif path.is_file():
+            entries.append(relative)
+        else:
+            raise ValueError("The sidecar stage contains an unsupported filesystem entry")
+    return entries
+
+
+def _validate_staged_output(directory: Path) -> None:
+    error = "Destination does not match a generated Tauri sidecar output. Choose a dedicated staging directory."
+    first, second = (directory / filename for filename in _STAGE_MANIFESTS)
+    try:
+        if any(not path.is_file() or path.is_symlink() for path in (first, second)):
+            raise ValueError(error)
+        data = first.read_bytes()
+        manifest = decode_json(data, type=dict[str, Any])
+        runtime = manifest.get("runtime")
+        if (
+            data != second.read_bytes()
+            or not isinstance(runtime, dict)
+            or runtime.get("python") != _RUNTIME_PYTHON
+            or manifest.get("server_binary") != _RUNTIME_SERVER
+            or not (directory / "__main__.py").is_file()
+            or not (directory / _RUNTIME_PYTHON).is_file()
+            or not (directory / "site-packages").is_dir()
+            or manifest.get("staged_paths") != _staged_paths(directory)
+            or runtime.get("server_sha256") != _file_hash(directory / _RUNTIME_SERVER)
+        ):
+            raise ValueError(error)
+    except (OSError, ValueError):
+        raise ValueError(error) from None

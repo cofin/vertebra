@@ -21,7 +21,9 @@ __all__ = ("export_static_spa",)
 
 _RUNTIME_FILE = "vertebra-config.js"
 _HMR_FILE = "vertebra-hmr.js"
-_RESERVED = frozenset({"index.html", "manifest.json", _RUNTIME_FILE})
+_OWNERSHIP_FILE = ".vertebra/spa/manifest.json"
+_GENERATED_FILES = frozenset({"index.html", "manifest.json", _RUNTIME_FILE})
+_RESERVED = _GENERATED_FILES | {_OWNERSHIP_FILE}
 _HMR_CLIENT = """let delay = 100;
 function connect() {
   const socket = new WebSocket("/__vertebra/hmr");
@@ -88,6 +90,9 @@ def export_static_spa(
         manifest = _bundle(bun, project, source, stage, scratch, asset_base)
         _write_document(stage, manifest, asset_base, api_base, development=development)
         _copy_public(project / "public", stage)
+        owner = stage / _OWNERSHIP_FILE
+        owner.parent.mkdir(parents=True, exist_ok=True)
+        owner.write_text(encode_json(_output_ownership(stage)) + "\n", encoding="utf-8")
         _publish(stage, output, scratch / "previous")
     return output
 
@@ -135,12 +140,15 @@ def _has_control(value: str) -> bool:
 
 def _select_entry(project: Path, config: BuildConfig, selected: str | None) -> Path:
     configured = ((config.entry,) if config.entry else ()) + config.entries
-    paths = tuple(project / option for option in configured)
-    if selected is None and len(paths) > 1:
-        raise ValueError("Select one configured frontend entry with --entry")
-    if selected is None and not paths:
-        raise ValueError("Configure a frontend entry or select it with --entry")
-    source = (project / selected).resolve() if selected is not None else paths[0].resolve()
+    paths = [project / option for option in configured]
+    if selected is None:
+        if not paths:
+            raise ValueError("Configure a frontend entry or select it with --entry")
+        if len(paths) > 1:
+            raise ValueError("Select one configured frontend entry with --entry")
+        source = paths[0].resolve()
+    else:
+        source = (project / selected).resolve()
     if paths and source not in {path.resolve() for path in paths}:
         raise ValueError("The selected frontend entry is not configured in [tool.vertebra]")
     if not source.is_relative_to(project) or not source.is_file() or source.suffix not in _JAVASCRIPT:
@@ -308,6 +316,8 @@ def _publish(stage: Path, output: Path, previous: Path) -> None:
     if output.is_symlink():
         raise ValueError("The static output directory cannot be a symlink")
     if output.exists():
+        if any(output.iterdir()):
+            _validate_output_ownership(output)
         output.rename(previous)
     try:
         stage.rename(output)
@@ -315,3 +325,32 @@ def _publish(stage: Path, output: Path, previous: Path) -> None:
         if previous.exists() and not output.exists():
             previous.rename(output)
         raise
+
+
+def _output_ownership(directory: Path) -> dict[str, object]:
+    paths = []
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory).as_posix()
+        if path.is_symlink():
+            raise ValueError("The static output contains a symbolic link")
+        if relative == _OWNERSHIP_FILE:
+            continue
+        if path.is_dir():
+            paths.append(relative + "/")
+        elif path.is_file():
+            paths.append(relative)
+        else:
+            raise ValueError("The static output contains an unsupported filesystem entry")
+    if not _GENERATED_FILES.issubset(paths):
+        raise ValueError("The static output is missing generated files")
+    return {"format": "vertebra-static-spa-v1", "paths": paths}
+
+
+def _validate_output_ownership(output: Path) -> None:
+    error = "Destination does not match a generated static SPA output. Choose a dedicated output directory."
+    owner = output / _OWNERSHIP_FILE
+    try:
+        if owner.is_symlink() or not owner.is_file() or _output_ownership(output) != decode_json(owner.read_bytes()):
+            raise ValueError(error)
+    except (OSError, ValueError):
+        raise ValueError(error) from None

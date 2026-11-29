@@ -97,6 +97,52 @@ def _runtime_member(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return member
 
 
+def test_sidecar_staging_replaces_only_complete_generated_output(
+    tmp_path: Path, native_runtime: tuple[Path, Path, BuildTarget]
+) -> None:
+    archive, server, target = native_runtime
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("def main(): return 0\n", encoding="utf-8")
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    wheel = _wheel(wheelhouse)
+    lock = tmp_path / "requirements.lock"
+    lock.write_text(f"fixture==1.0.0 --hash=sha256:{_sha256(wheel)}\n", encoding="utf-8")
+    builder = StandaloneBuilder(project, target, "app:main", server_binary=server)
+    output = tmp_path / "target"
+    output.mkdir()
+    user_file = output / "notes.md"
+    user_file.write_bytes(b"User notes")
+
+    def build() -> Path:
+        return builder.build_sidecar(
+            output,
+            runtime_archive=archive,
+            runtime_sha256=_sha256(archive),
+            wheelhouse=wheelhouse,
+            requirements_lock=lock,
+            server_sha256=_sha256(server),
+        )
+
+    with pytest.raises(ValueError, match="generated Tauri sidecar output"):
+        build()
+    assert user_file.read_bytes() == b"User notes"
+    assert not (output / "manifest.json").exists()
+
+    user_file.unlink()
+    staged = build()
+    manifest = (staged / "manifest.json").read_bytes()
+    assert build() == staged
+    assert (staged / "manifest.json").read_bytes() == manifest
+
+    user_file.write_bytes(b"User notes inside a generated sidecar")
+    with pytest.raises(ValueError, match="generated Tauri sidecar output"):
+        build()
+    assert user_file.read_bytes() == b"User notes inside a generated sidecar"
+    assert (staged / "manifest.json").read_bytes() == manifest
+
+
 def test_stages_and_runs_verified_target_python_with_no_host_python(
     tmp_path: Path, native_runtime: tuple[Path, Path, BuildTarget]
 ) -> None:

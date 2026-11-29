@@ -92,7 +92,7 @@ def test_api_base_priority_escaping_and_assets_are_independent(tmp_path: Path, m
         assets = {
             file.name: hashlib.sha256(file.read_bytes()).hexdigest()
             for file in output.iterdir()
-            if file.name != "vertebra-config.js"
+            if file.is_file() and file.name != "vertebra-config.js"
         }
         return assets, (output / "vertebra-config.js").read_text()
 
@@ -139,6 +139,41 @@ def test_static_requires_explicit_multi_entry_and_keeps_previous_build_on_failur
     failed = runner.invoke(js, [*build, "--entry", "src/second.ts"])
     assert failed.exit_code != 0 and "missing-module" in failed.output
     assert (tmp_path / "dist" / "index.html").read_bytes() == previous
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_build_preserves_unowned_files_and_replaces_generated_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project(tmp_path, 'entry = "src/main.ts"\noutdir = "site"')
+    monkeypatch.chdir(tmp_path)
+    site = tmp_path / "site"
+    site.mkdir()
+    user_file = site / "notes.md"
+    user_file.write_bytes(b"Keep this file")
+    runner = CliRunner()
+    args = ["build", "--target", "static"]
+
+    rejected = runner.invoke(js, args)
+    assert rejected.exit_code != 0 and "generated static SPA output" in " ".join(rejected.output.split())
+    assert user_file.read_bytes() == b"Keep this file"
+    assert not (site / "index.html").exists()
+
+    user_file.unlink()
+    first = runner.invoke(js, args)
+    assert first.exit_code == 0, first.output
+    first_entry = next(site.glob("main-*.js"))
+    (tmp_path / "src" / "main.ts").write_text('document.body.dataset.ready = "changed";\n')
+    rebuilt = runner.invoke(js, args)
+    assert rebuilt.exit_code == 0, rebuilt.output
+    assert not first_entry.exists()
+
+    user_file.write_bytes(b"Keep this file in an exported tree")
+    index = (site / "index.html").read_bytes()
+    rejected = runner.invoke(js, args)
+    assert rejected.exit_code != 0 and "generated static SPA output" in " ".join(rejected.output.split())
+    assert user_file.read_bytes() == b"Keep this file in an exported tree"
+    assert (site / "index.html").read_bytes() == index
 
 
 def test_native_default_build_keeps_legacy_entrypoint_and_validates_static_options(
