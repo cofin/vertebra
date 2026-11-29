@@ -1,6 +1,7 @@
 """Register the official A2A gRPC service against Vertebra's task lifecycle."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import cast
 from urllib.parse import unquote
 
 import anyio
@@ -46,7 +47,8 @@ class _ContextBuilder(GrpcServerCallContextBuilder):
                 request = IdentityRequest(headers=headers, peer=source_ip)
                 resolve_async = getattr(self._identity_source, "resolve_async", None)
                 if callable(resolve_async):
-                    identity = await resolve_async(request)
+                    resolve = cast("Callable[[IdentityRequest], Awaitable[CallerIdentity | None]]", resolve_async)
+                    identity = await resolve(request)
                 else:
                     identity = await anyio.to_thread.run_sync(self._identity_source.resolve, request)
             if self._require_auth and (identity is None or not identity.is_authenticated):
@@ -55,7 +57,10 @@ class _ContextBuilder(GrpcServerCallContextBuilder):
 
         return ServerCallContext(
             state={
-                "headers": {"a2a-version": version[0] if len(version) == 1 else ""},
+                "headers": {
+                    "a2a-version": version[0] if len(version) == 1 else "",
+                    "traceparent": headers.get("traceparent", ""),
+                },
                 AGENT_CONTEXT_LOADER: load_context,
                 TRANSPORT: "grpc",
             },

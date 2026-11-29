@@ -1,5 +1,6 @@
 """Exercise native A2A HTTP wire contracts using official protobuf types."""
 
+import asyncio
 from collections.abc import AsyncIterable, Mapping
 from typing import Any
 
@@ -9,6 +10,7 @@ from google.protobuf.json_format import ParseDict
 
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 headers = {"host": "agent.test", "a2a-version": "1.0.1"}
@@ -18,6 +20,45 @@ message = {"message": {"role": "ROLE_USER", "messageId": "m1", "parts": [{"text"
 def rpc(method: str, params: Mapping[str, object]) -> bytes:
     """Build an A2A 1.0 JSON-RPC request."""
     return encode_json_bytes({"jsonrpc": "2.0", "id": "req", "method": method, "params": dict(params)})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("binding", ["JSONRPC", "HTTP+JSON"])
+async def test_official_http_operations_keep_the_remote_trace(binding: str) -> None:
+    """Correlate task spans and isolate telemetry from the stream consumer's context."""
+    trace = TraceContext.generate()
+    request_headers = {**headers, "traceparent": trace.format()}
+    service = A2AService(A2AConfig(path="/rpc"))
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
+        for operation, path in (("SendMessage", "/message:send"), ("SendStreamingMessage", "/message:stream")):
+            request = {
+                "message": {**message["message"], "messageId": operation},
+            }
+            payload = rpc(operation, request) if binding == "JSONRPC" else encode_json_bytes(request)
+            active = TraceContext.current()
+            response_status, _, response = await handler.handle_request(
+                "POST", "/rpc" if binding == "JSONRPC" else "/rest" + path, request_headers, payload
+            )
+            assert response_status == 200
+            assert TraceContext.current() == active
+            if not isinstance(response, bytes):
+
+                async def consume(events: AsyncIterable[bytes]) -> list[bytes]:
+                    return [event async for event in events]
+
+                assert len(await asyncio.create_task(consume(response))) >= 2
+                assert TraceContext.current() == active
+            spans = service.telemetry.span_exporter.drain_spans()
+            rpc_span = next((span for span in spans if span.name == f"a2a.rpc.{operation}"), None)
+            assert rpc_span is not None
+            assert rpc_span.trace_id == trace.trace_id and rpc_span.parent_span_id == trace.span_id
+            task_spans = [span for span in spans if span.name == "a2a.task.transition"]
+            assert task_spans and all(
+                span.trace_id == trace.trace_id and span.parent_span_id == rpc_span.span_id for span in task_spans
+            )
+    finally:
+        await service.aclose()
 
 
 @pytest.mark.anyio
@@ -210,16 +251,21 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
     service = A2AService(executor=execute)
     try:
         handler = A2AHttpHandler(service, bindings=A2ABindingsConfig())
+        trace = TraceContext.generate()
         response_status, _, payload = await handler.handle_request(
             "POST",
             "/a2a",
-            headers,
+            {**headers, "traceparent": trace.format()},
             rpc("SendStreamingMessage", message),
         )
         assert response_status == 200 and not isinstance(payload, bytes)
         assert len(service.stream_broker._subscribers) == 1
-        await payload.aclose()
+        await asyncio.ensure_future(payload.aclose())
         assert not service.stream_broker._subscribers
+        span = next(
+            span for span in service.telemetry.span_exporter.get_spans() if span.name == "a2a.rpc.SendStreamingMessage"
+        )
+        assert span.status_code == 499 and span.trace_id == trace.trace_id
     finally:
         gate.set()
         await service.aclose()

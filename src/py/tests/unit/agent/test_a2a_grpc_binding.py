@@ -16,6 +16,7 @@ from vertebra.agent.a2a.sdk import A2ARequestHandler
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
+from vertebra.telemetry.otel import TraceContext
 
 
 @pytest.mark.anyio
@@ -50,7 +51,8 @@ async def test_official_grpc_peer_uses_same_service_and_identity() -> None:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
                 create_stub: Callable[[grpc.aio.Channel], Any] = A2AServiceStub
                 stub = create_stub(channel)
-                authorization = (("a2a-version", "1.0"), ("x-fixture-caller", "alice"))
+                trace = TraceContext.generate()
+                authorization = (("a2a-version", "1.0"), ("x-fixture-caller", "alice"), ("traceparent", trace.format()))
                 sender = proto.SendMessageRequest(
                     tenant="stock",
                     message=proto.Message(message_id="one", role=proto.ROLE_USER, parts=[proto.Part(text="hello")]),
@@ -82,6 +84,16 @@ async def test_official_grpc_peer_uses_same_service_and_identity() -> None:
                 events = [event async for event in stream]
                 assert events[0].WhichOneof("payload") == "task"
                 assert events[-1].status_update.status.state == proto.TASK_STATE_COMPLETED
+                spans = service.telemetry.span_exporter.drain_spans()
+                for operation in ("SendMessage", "SendStreamingMessage"):
+                    rpc_span = next(span for span in spans if span.name == f"a2a.rpc.{operation}")
+                    assert rpc_span.trace_id == trace.trace_id and rpc_span.parent_span_id == trace.span_id
+                    assert any(
+                        span.name == "a2a.task.transition"
+                        and span.trace_id == trace.trace_id
+                        and span.parent_span_id == rpc_span.span_id
+                        for span in spans
+                    )
 
                 sender.message.message_id = "subscribe"
                 sender.configuration.return_immediately = True
@@ -91,9 +103,11 @@ async def test_official_grpc_peer_uses_same_service_and_identity() -> None:
                     metadata=authorization,
                     timeout=3,
                 )
-                assert (await stream.read()).task.id == started.task.id
+                updates = aiter(stream)
+                assert (await anext(updates)).task.id == started.task.id
                 finish.set()
-                assert (await stream.read()).status_update.status.state == proto.TASK_STATE_COMPLETED
-                assert await stream.read() is grpc.aio.EOF
+                assert (await anext(updates)).status_update.status.state == proto.TASK_STATE_COMPLETED
+                with pytest.raises(StopAsyncIteration):
+                    await anext(updates)
         finally:
             await server.stop(grace=0)
