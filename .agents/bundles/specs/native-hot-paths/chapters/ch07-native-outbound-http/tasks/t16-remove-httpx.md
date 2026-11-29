@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: Remove httpx, framing, and unused extras
 description: Delete Python provider framing, remove remaining httpx references from code, tests, and docs, drop the httpx, httpx2, bedrock, and google-genai extras, and relock.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: Targeted pytest files, check_extras, import check, grep
 worksheet_format: compact
@@ -39,7 +39,7 @@ tests:
 estimated_loc: 300
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 862808b7
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md
@@ -108,10 +108,10 @@ grep -rnE "\bhttpx\b" src/py tools docs pyproject.toml --include='*.py' --includ
 ## Notes & Discoveries
 
 - Python framing deleted; `_http.py` exports `ProviderDialect`, `ProviderHTTPError`, `ProviderTransport`, `stream_batches`.
-- Extras: `httpx`, `bedrock`, `google-genai` removed; `httpx2` extra kept because ch04's `agent/a2a/service.py` still imports it (see t13); new `aws` extra for the botocore default chain (t10); `httpx2>=2.16` added to the `test` dependency group (tests use `httpx2.ASGITransport` and the MCP OAuth transport protocol). `check_extras.py` drops the `google.genai` row.
+- Extras: `httpx`, `bedrock`, `google-genai` removed; `httpx2` extra removed once A2A webhooks moved to the native client (`862808b7`); new `aws` extra for the botocore default chain (t10); `httpx2>=2.16` added to the `test` dependency group (tests use `httpx2.ASGITransport` and the MCP OAuth transport protocol). `check_extras.py` drops the `google.genai` row.
 - `uv.lock` relocked with `uvx uv@0.13.10 lock` (current uv; the repo pins none and local 0.10.10 rewrites markers); `uv lock --check` passes; diff is 12 lines; ch08's `websockets` entry kept. `uv sync` not run per coordinator.
 - `check_extras.py` reports only ch04's `grpc_routes.py` `google.rpc` imports.
-- `test_realtime_auth.py` and `test_mcp_auth_extensions.py` switched `httpx` to `httpx2` (`MCPTokenProvider` in `agent/mcp/auth.py` takes an httpx-shaped transport protocol; moving it is follow-up scope). `test_passkey_browser.py` uses `AsyncHttpClient`.
-- Grep: remaining `httpx` matches are the `sys.modules` blocking strings in two tests, the email transport `Literal`, and ch04's A2A webhook docs.
+- `test_realtime_auth.py` and `test_mcp_auth_extensions.py` switched `httpx` to `httpx2` ; `MCPTokenProvider` in `agent/mcp/auth.py` requests tokens through the native client (`1c45da59`). `test_passkey_browser.py` uses `AsyncHttpClient`.
+- Grep: no `httpx` or `httpx2` reference remains in `src/py/vertebra` or `docs`; the remaining test matches are the `sys.modules` blocking strings, and `httpx2` stays in the `test` dependency group.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.1, 2.9, and 3.

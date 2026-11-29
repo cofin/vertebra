@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Owner limits, eviction, and detach notices
 description: Add per-owner stream limits, idle eviction for scoped and public topics, the topic cap, and detach notices to SseHub.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -22,7 +22,7 @@ tests:
 estimated_loc: 260
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md

@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Wire history memo for Chat Completions and Ollama
 description: Add a bounded per-provider memo of per-message wire fragments and use it in the Chat Completions and Ollama history builders.
 status: draft
-state: pending
+state: completed
 priority: low
 verification_strategy: payload-equality-tests-plus-history-timing
 worksheet_format: full
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 140
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md

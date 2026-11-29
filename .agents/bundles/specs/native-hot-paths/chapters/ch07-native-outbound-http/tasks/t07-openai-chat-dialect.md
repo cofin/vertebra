@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: openai_chat dialect and chat adapters
 description: Port the Chat Completions stream state machine to Rust and run OpenAICompatibleProvider and OpenRouterProvider on the native provider stream.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Rust dialect tests, Python adapter tests on a loopback server, benchmark
 worksheet_format: compact
@@ -26,7 +26,7 @@ tests:
 estimated_loc: 560
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: ff7215b3
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

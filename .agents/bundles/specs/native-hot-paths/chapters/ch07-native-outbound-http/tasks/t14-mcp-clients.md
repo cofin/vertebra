@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: MCP client and stdio bridge
 description: Move MCPStreamableHttpClient and the MCP stdio bridge to the native client and its SSE event reader, removing httpx, urllib, and Python SSE framing.
 status: draft
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: Python public-seam tests on a loopback server
 worksheet_format: compact
@@ -98,6 +98,8 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_client_wire.py src/py/t
 - An injected client that follows redirects raises `ValueError` at construction: the native client has no per-request redirect override, and the bearer token must not follow a redirect.
 - The stdio bridge's `PooledBridgeTransport` uses the native client; `UrllibBridgeTransport` is removed. The bridge keeps a small local line splitter (`_iter_lines`) because its relay needs the SSE `id:` field, which `next_events()` does not expose.
 - `test_mcp_cli.py` bridge tests updated (urllib cases removed, thread-hop test kept against the pooled transport).
-- Measurement proxy: sequential loopback requests cost 230 µs on the native client against 506 µs on `httpx2.AsyncClient` (t04 bench); a dedicated `tools/call` loop was not run. Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
+- Measurement proxy: sequential loopback requests cost 230 µs on the native client against 506 µs on `httpx2.AsyncClient` (t04 bench); no dedicated `tools/call` loop is recorded. Load average 5.0-14.2 during the session; measurements use the debug `_vertebra` build (`make dev-ext EXT=core`), CPython 3.12, macOS arm64.
+
+- Remaining: the measurement in the acceptance criteria. Time 1,000 sequential `tools/call` round trips against `WireServer`, with ch03's pooled `httpx2` client from `11dfa042` as the before figure, and record both here. The client code and tests are in `ff7215b3` and `1c45da59`.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3 and 2.7.

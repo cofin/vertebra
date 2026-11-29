@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: SyncHttpClient and AsyncHttpClient bindings
 description: Expose the outbound client to Python as SyncHttpClient and AsyncHttpClient with HttpResponse, HttpResponseStream, the exception hierarchy, stubs, a public facade with requester protocols, and loopback test helpers.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Python public-seam tests against a loopback server, stubtest, Rust unit tests
 worksheet_format: full
@@ -36,7 +36,7 @@ tests:
 estimated_loc: 620
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

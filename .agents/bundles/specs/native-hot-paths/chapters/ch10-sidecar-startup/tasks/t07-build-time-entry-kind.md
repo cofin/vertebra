@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Build-time entry kind
 description: Resolve the sidecar entry kind at build time and render a bootstrap per kind, so a server-kind launch starts vertebra-server without importing the application first.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: staged-runtime-tests-with-import-counting
 worksheet_format: full
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 190
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

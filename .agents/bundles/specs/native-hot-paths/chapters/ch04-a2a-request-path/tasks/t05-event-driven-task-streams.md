@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Event-driven task streams and buffer cleanup
 description: Make A2A task streams consume the subscription queue and wake on settlement, encode each event once on publish, and close replay buffers when tasks are evicted.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: service-stream-tests-with-no-timer-wakeups
 worksheet_format: compact
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 230
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: fa1fc070
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md
@@ -121,10 +121,10 @@ Done. The design follows the ch02 `follow` primitive (coordinator direction) in 
 
 Open points resolved:
 
-- Cross-handle idle readers: `A2ATaskStore.watch_settlement` gains `next_message: bool = False` (edit in `tasks.py`, t02's file). With it, an inactive task registers the listener for the next `finish` or `cancel` instead of calling it at once. Readers arm with the default first (covering anything settled before arming) and re-arm with `next_message=True`, so a subscriber on handle B to an `input-required` task hears a later message or cancel on handle A without a timer. Chapter spec section 2.3 needs this keyword added; this worksheet cannot edit the spec.
+- Cross-handle idle readers: `A2ATaskStore.watch_settlement` gains `next_message: bool = False` (edit in `tasks.py`, t02's file). With it, an inactive task registers the listener for the next `finish` or `cancel` instead of calling it at once. Readers arm with the default first (covering anything settled before arming) and re-arm with `next_message=True`, so a subscriber on handle B to an `input-required` task hears a later message or cancel on handle A without a timer. Chapter spec section 2.3 states the keyword.
 - `CacheA2ATaskStore` sets `settlement_notifications = False` and `blocking_io = True` here, not in t07.
 - `_stream_topics` is an insertion-ordered `dict` capped at `task_store.max_tasks`; on overflow (only possible on a store that announces no evictions) the oldest topic's buffer is closed.
-- Section 2.7 lists the broker methods A2A may call and does not include `follow`; the spec list needs `follow`.
+- Chapter spec section 2.7 lists `follow` among the broker methods A2A calls.
 
 Tests: the seven named tests are in `test_a2a_lifecycle.py`; `test_next_message_listener_waits_for_the_next_settlement_of_an_inactive_task` is in `test_a2a_task_store.py`. `test_native_primed_stream_closes_if_client_disconnects_before_first_frame` in `test_a2a_http_bindings.py` now checks `active_stream_ids()` instead of the private `_subscribers` (the reader is a follower).
 
@@ -149,6 +149,6 @@ Second performance pass:
 
 Publish plus one reader decode is now 1.33–1.35 µs (3.7× against 4.98 µs; load average 15–20). Per event: broker `publish` 0.29–0.38 µs and `encode_json_bytes` 0.30–0.42 µs, both required; event id 0.16 µs; frame construction 0.07 µs; memo read 0.07–0.11 µs; the rest is call overhead.
 
-Reaching 5× (about 1.0 µs) needs Rust work in ch06, which owns the broker swap behind section 2.7: a native hub whose `publish(task_id, kind, payload)` assigns the per-task event id, builds the frame, appends to the replay log, and wakes followers in one call. That removes the Python event-id call, the `SseFrame` construction, and most of the 0.3–0.4 µs Python broker publish, leaving the encode and the memo write.
+The 5× target is met on the hub. `_publish_event` calls `HubStreamBroker.publish_event` (ch06 t08 and t11, `fa1fc070`), which assigns the per-task event id, builds the frame, appends to the replay log, and wakes readers in one call: 0.28 µs at 200 B on a release build against the 4.98 µs baseline.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3, 2.7, and 2.8.

@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Revisioned checkpoint store on native SQLite
 description: Change the workflow checkpoint store contract to an integer-revision swap with per-step output rows, move the SQLite store onto the native driver with one long-lived client, and migrate existing files.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: store-contract-tests-on-both-backends-plus-migration-fixture
 worksheet_format: full
@@ -217,6 +217,9 @@ Measurement script, before and after, from the scratch directory:
 - **Changed outputs.** `_commit_outcome` and `reconcile_plan` pass `(step_id,)` only when the outcome is `completed`; other outcomes store no output for the step.
 - **Bytes written, 200-step linear plan with 4 KiB outputs** (`scratchpad/t07_measure.py`): before 172.29 MB in 401 writes; after 8.87 MB (8.05 MB state, 0.82 MB outputs, each output written once). The ratio is 19.4, under the 20 in the acceptance criteria. The rest is the plan document repeated in every state write, about 20 KB by 401 writes.
 - **Latency, 2,000 operations of a 2 KiB state** (`scratchpad/t07old/latency.py`, old store from `HEAD` and new store run back to back, eight rounds). The host ran other builds at a load average above 50, so rounds vary widely. The five quiet rounds: `load` 189 to 373 µs before and 88 to 101 µs after; swap 521 to 635 µs before and 101 to 119 µs after. Swap is about 5 times lower. `load` is about 2.1 times lower, under the 3 in the acceptance criteria. A bare `fetch_value("SELECT 1")` on the same client cost about 100 µs under that load, so the native awaitable crossing sets the floor for `load`, not the statement shape.
+
+- Bytes written are met through t08: 172.29 MB before and 1.24 MB after, 139 times lower, with each output written once.
+- Remaining: per-operation `load` latency is 2.1 times lower, short of the 3 times bound, measured at load average above 50 where a bare `SELECT 1` costs about 100 µs. t08 moves `load` to one `fetch_rows` call on a reader connection. Re-run `scratchpad/t07old/latency.py` against the current store on a quiet host and record `load` and swap latency here. The store code is in `b45d97e1` and `86c4f6f8`.
 
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.6.
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 6 items 5 and 6.

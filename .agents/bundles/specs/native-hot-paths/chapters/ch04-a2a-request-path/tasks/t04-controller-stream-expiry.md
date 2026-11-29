@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Chat controller stream expiry order
 description: Replace the per-call scan in AgentChatController._prune_streams with an expiry-ordered queue.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: controller-public-method-tests-plus-timing
 worksheet_format: compact
@@ -21,7 +21,7 @@ tests:
 estimated_loc: 45
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 60b84ac5
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md

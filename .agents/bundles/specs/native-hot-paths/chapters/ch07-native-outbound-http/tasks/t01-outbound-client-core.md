@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: Outbound client core in vertebra-core
 description: Add vertebra_core::outbound with a pooled reqwest client, in-flight permits, timeouts, address policy, buffered and streaming responses, and a typed error enum.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Rust unit tests against a loopback tokio server
 worksheet_format: full
@@ -33,7 +33,7 @@ tests:
 estimated_loc: 520
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

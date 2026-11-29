@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Controller turn streams on the hub
 description: Serve queued turn streams from AgentChatController through broker attach with cursor replay and terminal close.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: unit
 worksheet_format: compact
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 160
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: fa1fc070
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md
@@ -102,7 +102,7 @@ Done in `controller.py`; the canonical test file is `test_runtime_and_workflows.
 
 Tests: reconnect after a cursor and at the terminal id; hub marker with a terminal last publish. Existing turn tests pass.
 
-Verification: `pytest test_runtime_and_workflows.py -k "turn or controller"` 17 passed (overlay run); ruff and mypy clean.
+Verification: `pytest test_runtime_and_workflows.py -k "turn or controller"` 17 passed; ruff and mypy clean.
 
 `AgentPlugin.mount_native` calls `chat_controller.mark_native_mount()`, and the Litestar MCP and A2A mounts call `require_python_streams()`; the four `plugin.py` type errors are fixed. A live test streams a queued turn over the hub and resumes it after Last-Event-ID.
 

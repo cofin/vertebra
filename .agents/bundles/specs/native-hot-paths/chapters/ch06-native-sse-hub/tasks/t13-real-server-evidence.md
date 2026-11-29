@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Real-server test, measurements, and docs
 description: Prove hub streams over loopback in embedded and SHM topologies, record per-event measurements, and update docs and knowledge chapters.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: integration
 worksheet_format: compact
@@ -37,7 +37,7 @@ tests:
 estimated_loc: 320
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: e99876d6
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md
@@ -155,7 +155,7 @@ All live tests are in (`pytest src/py/tests/integration/server/test_vertebra_ser
 
 End to end, one publisher and 50 subscribers, 2,000 events of 200 B each (scratch `e2e/test_e2e.py`, load average 2.2): embedded 3.42 M events/s delivered on the hub against 0.79 M/s through the Python broker (4.3×); SHM 0.60 M/s against 0.13 M/s (4.8×).
 
-`make docs` passes the docstring hygiene check (the five class `Attributes:` sections are field docstrings now) but fails postbuild size limits on `reference/agent/index.html` (155 KB > 120 KB) and `reference/native-stubs/index.html` (132 KB, 22-item page TOC > 14); those pages need splitting.
+`make docs` passes the docstring hygiene check (the five class `Attributes:` sections are field docstrings). `e99876d6` splits `docs/reference/agent` and `docs/reference/native-stubs` into sub-pages so both fit the postbuild size and page-TOC limits.
 
 [^chapter]: [Chapter spec](../spec.md), sections 2.3, 2.11, and 3.
 [^root]: [Root spec](../../../spec.md), requirement R13.

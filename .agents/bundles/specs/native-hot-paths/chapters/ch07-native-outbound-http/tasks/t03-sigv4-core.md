@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: SigV4 header signer in vertebra-core
 description: Move AWS SigV4 header signing into vertebra_core::outbound::sigv4 with correct canonical URI and query, sign outbound requests at send time, and keep the storage function as a caller.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Rust unit tests with AWS reference vectors and the existing SES test
 worksheet_format: compact
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 260
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

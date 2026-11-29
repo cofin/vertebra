@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Fix stream publish targets, log fan-out, and framing
 description: Select list-changed targets from tracked MCP session streams, make MCPCore.log visit open streams only, build MCP frames from bytes, and emit worker-unique event ids.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: compact
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 200
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

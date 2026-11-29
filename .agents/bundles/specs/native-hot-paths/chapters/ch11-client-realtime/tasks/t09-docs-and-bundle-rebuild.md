@@ -5,7 +5,7 @@ chapter_id: ch11-client-realtime
 title: Docs, knowledge, and bundle rebuild
 description: Document the new client options and behavior, update knowledge chapters, and rebuild the client bundle.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: build
 worksheet_format: compact
@@ -36,7 +36,7 @@ tests: []
 estimated_loc: 80
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: client-subpaths
     resource: .agents/bundles/knowledge/patterns/typescript/client-and-adapter-subpaths.md

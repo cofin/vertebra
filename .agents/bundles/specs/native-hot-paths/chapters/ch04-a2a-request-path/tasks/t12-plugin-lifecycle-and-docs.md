@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Plugin lifecycle and documentation
 description: Close the A2A service on native app shutdown so queued webhooks drain and stream buffers are released, pass normalized headers from the Litestar mount, and document the chapter's behavior changes.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: native-and-litestar-mount-tests
 worksheet_format: compact
@@ -30,7 +30,7 @@ tests:
 estimated_loc: 110
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 60b84ac5
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md
@@ -106,7 +106,7 @@ Done:
 - The Litestar A2A endpoint lowercases header keys once and calls `A2AHttpHandler.dispatch`; route-collision checks and the `on_shutdown` append are unchanged.
 - Documentation: `docs/usage/a2a-and-workflows.md` gains "Webhook delivery" (queued, ordered per task, bounded, best-effort; `drain`, `aclose`, `dropped`, `max_pending`, `delivery_shards`, `dns_ttl_seconds`; `httpx2` transport). `docs/reference/agent.md` documents `handle_decoded`, the `A2ATaskStore` attributes and hooks, `PushNotificationDispatcher`, and `encode_json_sorted`. `knowledge/domains/agent/mcp-and-a2a-protocol-harness.md` section 4 gains the A2A request path, task store and streams, and request-task rule bullets, with `a2a-wire` and `a2a-tasks` sources and footnotes and a `verified` entry.
 
-Not done here: chapter spec section 3 still reads `[0/3 files documented]`; the executor brief limits Flow Markdown edits to this chapter's worksheets, so the coordinator updates it to `[3/3 files documented]`.
+Chapter spec section 3 reads `[3/3 files documented]`.
 
 Verification: ruff and mypy pass on `plugin.py`; `test_a2a_http_bindings.py` and `test_mcp_core_and_plugin.py` pass (116 tests) with the three new tests (the Litestar test runs; Litestar is installed). `git grep -nE "_observe_stream|_ordered_json|_canonicalize_value" docs .agents/bundles/knowledge` returns nothing. The docs viewport-width and inline-comment checks in `test_examples.py` pass. `make docs` is left for `/flow:finish`.
 

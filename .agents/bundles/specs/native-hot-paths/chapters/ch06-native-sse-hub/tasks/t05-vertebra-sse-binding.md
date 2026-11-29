@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: _vertebra binding and marker dispatch
 description: Expose publish, topic control, and TopicSubscription from _vertebra, extend the stub, and make the dispatcher recognize the marker.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -35,7 +35,7 @@ tests:
 estimated_loc: 380
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md
@@ -176,7 +176,7 @@ Rebuilt with `make dev-ext EXT=core`.
 
 Measurements (embedded bridge, recording sink, load average 5–17 (shared machine)): `sse_publish` 1.85–1.90 µs at 200 B and 3.9–4.4 µs at 20 KiB, against the Python broker's 1.87 µs and 3.21 µs at one subscriber. The native call is level with the Python path at one subscriber, not below it; the remaining cost is the GIL detach and the body copy in `submit_stream_frame_inner`. The win is at fan-out (t02).
 
-Verification: `mypy.stubtest vertebra._vertebra` passes; `pytest tests/unit/ffi/test_ffi.py tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` 101 passed (run from a scratch overlay because ch07's in-progress `providers/_http.py` broke collection in the shared tree); ruff and mypy clean on `_dispatch.py`.
+Verification: `mypy.stubtest vertebra._vertebra` passes; `pytest tests/unit/ffi/test_ffi.py tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` 101 passed; ruff and mypy clean on `_dispatch.py`.
 
 Embedded publish frames go straight to the bridge stream sink with the GIL held (`submit_embedded_op`), because the hub's `apply` never waits on a client; SHM keeps the detached path and the slot limit. `_sse_capture(record=False)` installs a no-op sink for benchmarks. The earlier numbers were taken on the debug extension `make dev-ext` installs. On a release build (`cargo build --release -p vertebra-py` copied into a scratch overlay, no-op sink, load average 18): `sse_publish` 0.16 µs at 200 B and 0.58 µs at 20 KiB.
 

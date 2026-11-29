@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Turn relay and batched providers
 description: Replace the two pump tasks and memory streams in AgentRuntime with one deque relay, run the turn as a coroutine, and accept providers that deliver every ready delta per wake.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: public-seam-stream-tests-plus-per-token-timing
 worksheet_format: full
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 240
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md
@@ -189,7 +189,7 @@ Per-token cost, 20,000 one-word deltas, debug build, CPython 3.12. Each figure i
 - A relay congestion wait inside a model step runs inside `_await_operation`, so the turn deadline and context cancellation both interrupt it. The waits after `tool_call` and `tool_result` frames run outside it and end when the consumer reads or closes.
 - `stream_turn` retrieves the exception of a producer that finished with a failure the consumer never awaited, so an early close logs no "exception was never retrieved" warning.
 - `take` hands the consumer up to 64 frames at once, so a provider that never awaits has produced at most 128 deltas while the consumer holds its first frame.
-- `AgentRuntime(model_provider=...)` and `model_providers` are still typed `ModelProvider`. A provider that defines only `stream_chat_batches` works at runtime and needs a `cast` under a type checker. Widening the annotation belongs with the ch07 provider work or t12.
+- `AgentRuntime(model_provider=...)` and `model_providers` accept `ModelProvider | BatchedModelProvider` (t05), so a batch-only provider needs no `cast`.
 
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.2.
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 6 item 1 and section 8.

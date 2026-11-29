@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Serve list pages from cached bytes and decide 304 first
 description: Add CatalogPageCache, serve cacheable MCP list methods from encoded page bytes per visibility key, answer 304 before building, read the registry ETag only in cacheable branches, and cache the combined prompt map.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: full
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 300
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

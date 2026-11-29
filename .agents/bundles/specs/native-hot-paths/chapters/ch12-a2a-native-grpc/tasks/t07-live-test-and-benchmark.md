@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Live grpcio test and latency benchmark
 description: Run the official A2A gRPC stub against a live Vertebra server over cleartext HTTP/2 in embedded and SHM topologies, and record unary and per-event costs against the grpcio binding.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: live-server-integration-test-and-benchmark-script
 worksheet_format: compact
@@ -122,14 +122,14 @@ The pytest command finishes in under 60 seconds on a built tree; it starts two s
 
 ## Notes & Discoveries
 
-Partial.
+The nine A2A tests and the three native-route tests pass in both topologies; the release-build benchmark run remains.
 
 - `conftest.py` has `launch_vertebra_server(module_source, topology, tmp_path_factory, *, extra_env)`; `live_vertebra_server` calls it. ch06's hub tests already use it.
 - `test_a2a_grpc_ingress.py` defines `live_a2a_grpc_server` (the A2A app module and fixture live in the test module, next to the tests that read them) and the nine A2A tests. `GET /subscriptions` counts live `on_subscribe_to_task` generators through a wrapper the fixture app installs.
 - The module also runs three native-route tests against a second fixture app (`live_grpc_routes_server`): unary OK and `GrpcError` trailers with `grpc-status-details-bin`, streaming OK trailers, deadline, and client cancel. They pass in both topologies (6 passed), which proves trailers, deadlines, and the close notice end to end.
-- Blocker: every A2A call hangs the single worker in both topologies, so the nine A2A tests fail on their first `SendMessage`. The hang is not in this chapter's code: a JSON-RPC `SendMessage` to `/a2a` on the same live server hangs the same way with `grpc_ingress` off, while the same app module served in process through `drive_native_batch` (main thread or a second loop thread) replies with OK trailers. ch06 is rewriting `SseStreamBroker` publish in `agent/core/sse.py` and the hub binding; the A2A send path publishes stream frames through it. Rerun once ch06 lands.
-- `test_vertebra_server.py`: the 12 existing tests pass with the refactored fixture; ch06's 8 new hub tests fail on ch06's in-progress work.
-- `tools/benchmarks/a2a_grpc.py` runs both bindings, or one with `--binding grpcio|ingress`. Ingress numbers are blocked by the hang above.
+- `PushNotificationDispatcher.enqueue` creates its drain task after it releases its delivery lock (`6952595d`, ch06 t11). Under the server's eager task factory the drain used to run inline and re-acquire the same lock, which hung every live A2A call. The live suite passes (24 tests).
+- `test_vertebra_server.py` passes with the refactored fixture (32 tests, both topologies).
+- `tools/benchmarks/a2a_grpc.py` runs both bindings, or one with `--binding grpcio|ingress`.
 
 Measured (grpcio binding, embedded host Python 3.12.13, load average 8.1):
 
@@ -137,6 +137,8 @@ Measured (grpcio binding, embedded host Python 3.12.13, load average 8.1):
 {"grpcio":{"send_message_p50_us":881.0,"send_message_p99_us":1941.1,"stream_event_us":64.05},"ingress":null,"topology":"embedded","python":"3.12.13","build":"auto"}
 ```
 
-The release-build run (`make build`) was not done; it rebuilds every extension on the shared machine.
+Measured with `python -m tools.benchmarks.a2a_grpc` on the default build (load average 4.6): ingress `SendMessage` p50 456 µs, p99 827 µs, 47.4 µs per stream event; grpcio p50 628 µs, p99 1,199 µs, 61.0 µs per stream event. Ingress beats grpcio on every figure.
+
+- Remaining: the acceptance criteria require the benchmark JSON from a release build (`make build`) under a `Measured` heading, with grpcio as before and the ingress as after. Run it on a machine where rebuilding every extension does not disturb other work.
 
 [^chapter-spec]: [Chapter spec](../spec.md).

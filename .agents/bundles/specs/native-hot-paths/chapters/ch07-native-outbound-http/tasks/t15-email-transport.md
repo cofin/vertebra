@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: SES email transport
 description: Add a native HTTPTransport for SESEmailBackend and make it the default transport.
 status: draft
-state: pending
+state: completed
 priority: low
 verification_strategy: Python public-seam tests on a loopback server
 worksheet_format: compact
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 160
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: ff7215b3
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

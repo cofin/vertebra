@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Discovery cache document contract
 description: Extend WellKnownDiscoveryCache with typed documents that carry their own headers, ETag, preflight reply, and any absolute path.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: unit-test
 worksheet_format: full
@@ -151,14 +151,14 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 
 - `tests/mcp_discovery_bridge_tests.rs` and `tests/it/mcp_discovery_bridge.rs` hold the same test twice. Both compile against the removed methods, so both change.
 - ch06 and ch08 also edit `response.rs` and `server.rs`. This task touches only the discovery branch and the discovery field.
-- Done, uncommitted: the `discovery.rs` contract and its seven unit tests, the `config.rs` field type and `apply_offload_json_parses_discovery_documents`, the `server.rs` registration loop with `Arc<WellKnownDiscoveryCache>`, the `response.rs` branch and `discovery_documents_answer_get_head_options_and_conditional_requests`, both `test_well_known_discovery_cache_*` copies, and `benches/static_serving.rs`.
+- Done: the `discovery.rs` contract and its seven unit tests, the `config.rs` field type and `apply_offload_json_parses_discovery_documents`, the `server.rs` registration loop with `Arc<WellKnownDiscoveryCache>`, the `response.rs` branch and `discovery_documents_answer_get_head_options_and_conditional_requests`, both `test_well_known_discovery_cache_*` copies, and `benches/static_serving.rs`.
 - `may_serve` returns true for every path once one document outside `/.well-known/` is registered; `serve` then performs the single map lookup. `serve` returns an empty body for `HEAD`, so the dispatch branch uses the returned body as is.
 - Passing: verification commands 1, 2, and 4 (15 lib tests, 3 standalone tests, nine bench scenarios in `--test` mode), `cargo fmt --all -- --check`, and clippy with `--lib --bins --benches --test mcp_discovery_bridge_tests --features tls,http3,compression -- -D warnings`.
-- Not done: `tests/it/server.rs` line 713 still builds `discovery` as a `HashMap<String, String>`. The file is outside this worksheet's lists, so the `it` test target does not compile, and verification command 3 and clippy `--all-targets` have not run. Next step: replace that value with a `vec![DiscoveryDocumentConfig { path, body, ..Default::default() }, ...]` holding the same two documents (the test asserts only 200, `etag`, and 304), then run command 3 and the full clippy command.
-- Not done: the after-t02 medians for `discovery_get`, `discovery_not_modified`, and `isolation_off_route_miss`. The comparison run was stopped before it produced numbers. Next step: `cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_serving -- --warm-up-time 1 --measurement-time 3 'discovery|isolation_off'` on a quiet machine; the t01 baseline is noisy, so single-run differences under 2x are not evidence.
 
-- Resolved: `tests/it/server.rs` builds `discovery` as `Vec<DiscoveryDocumentConfig>`. `cargo test -p vertebra-http --features tls,http3,compression --test it -- mcp_discovery_bridge assets_and_observability streaming_body` passes (30 passed, 0 failed), so verification command 3 passes.
+- `tests/it/server.rs` builds `discovery` as `Vec<DiscoveryDocumentConfig>`. `cargo test -p vertebra-http --features tls,http3,compression --test it -- mcp_discovery_bridge assets_and_observability streaming_body` passes (30 passed, 0 failed), so verification command 3 passes.
 - After-t02/t04 medians (load average 46 and 26, so the 15 percent t04 check is not evidence): `discovery_get` 521.31 ns and 572.48 ns, `discovery_not_modified` 574.57 ns and 568.10 ns, `isolation_off_route_miss` 253.56 ns and 322.54 ns. The t01 baseline was 393 to 403 ns for `discovery_get`; the rise matches `serve` cloning the full `HeaderMap` built at registration, and a quiet-machine run is needed before reading it as a regression.
 - `cargo clippy -p vertebra-http --all-targets --features tls,http3,compression -- -D warnings` stops in `vertebra-core/src/bridge.rs::put_realtime_grant` (`clippy::result_large_err`, ch08 code). Without `-D warnings`, the only `vertebra-http` warning is `clippy::type_complexity` in `tests/it/realtime.rs` (ch08). No ch09 file warns.
+
+- Remaining: `discovery_get` and `discovery_not_modified` are 30 to 45 percent above the t01 baseline, outside the 15 percent bound, and `isolation_off_route_miss` sits inside run-to-run noise. All runs so far were at load average 26 to 46. Run the `discovery|isolation_off` bench filter for t01 (`843fb8ec`) and the current tree on a quiet host and record both here. If the rise holds, `serve` stops cloning the registered `HeaderMap` per request. The contract code is in `843fb8ec` and `766d0986`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

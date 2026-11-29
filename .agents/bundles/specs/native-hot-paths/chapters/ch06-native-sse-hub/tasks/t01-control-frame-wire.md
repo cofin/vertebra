@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Control frame wire and detach queue
 description: Add the two SSE stream-frame flags, the control block codec, and the embedded detach queue in vertebra-core.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 300
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md
@@ -138,7 +138,7 @@ cd src/rs && cargo clippy -p vertebra-core --all-targets -- -D warnings
 
 Done. `sse_control.rs` holds the codec with the layouts above; `TopicOp` flag bit 1 is `assign_id` (added for ch04: with an empty `id` the hub uses the entry's decimal sequence as its id). `BatchBridge` holds the detach queue as a `Mutex<VecDeque<String>>` capped at `SSE_DETACH_QUEUE_CAP` (65,536); `crossbeam_queue` is not a workspace dependency. Flags reach `ResponseData.parse_frame` unchanged: `write_stream_frame` copies the `u16` verbatim, and the SHM reader test in t04 exercises it end to end.
 
-The bridge struct and helper changes were committed inside the ch08 commit `4341f381` because that commit staged `bridge.rs` while this task's edits were on disk; `ipc.rs` and `sse_control.rs` stay uncommitted, so that commit alone does not compile until this chapter's files are committed.
+The bridge struct and helper changes are in `4341f381`; `ipc.rs` and `sse_control.rs` are in `f77a6fe2`.
 
 Verification: `cargo test -p vertebra-core --lib sse` 16 passed; `cargo clippy -p vertebra-core -p vertebra-http -p vertebra-py --all-targets -- -D warnings` clean.
 

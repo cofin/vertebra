@@ -5,7 +5,7 @@ chapter_id: ch08-native-realtime-auth
 title: Real-server test and fan-out measurement
 description: Prove authorized room sockets through a real vertebra-server in the embedded and SHM topologies with a WebSocket client, and record the before and after fan-out cost.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: integration
 worksheet_format: compact
@@ -29,7 +29,7 @@ tests:
 estimated_loc: 380
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 3dac329b
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch08-native-realtime-auth/spec.md

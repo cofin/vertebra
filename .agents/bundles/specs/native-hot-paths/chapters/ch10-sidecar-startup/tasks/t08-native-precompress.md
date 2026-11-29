@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Native precompression function
 description: Add precompress_assets to the vertebra-bundler crate and the _bundler Python module to write .zst, .br, and .gz files for a list of assets on parallel threads with the GIL released.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: rust-unit-tests-plus-python-seam-test-and-stubtest
 worksheet_format: full
@@ -34,7 +34,7 @@ tests:
 estimated_loc: 260
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

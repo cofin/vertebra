@@ -5,7 +5,7 @@ chapter_id: ch02-sse-framing-and-broker
 title: Replay write-behind for I/O stores
 description: Move shared replay writes and resume reads off the event loop for cache stores that do network or object I/O, and sync the knowledge chapters.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -29,7 +29,7 @@ tests:
 estimated_loc: 380
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: c1bf5e7c
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

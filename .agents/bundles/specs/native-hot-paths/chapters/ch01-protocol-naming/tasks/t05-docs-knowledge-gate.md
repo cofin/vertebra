@@ -5,7 +5,7 @@ chapter_id: ch01-protocol-naming
 title: Reword docs and knowledge and run the gate
 description: Update user docs, the Unreleased changelog, and knowledge chapters to the new names, then prove the chapter gate grep is clean.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: grep-gate-and-docs-build
 worksheet_format: compact
@@ -36,7 +36,7 @@ tests: []
 estimated_loc: 70
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch01-protocol-naming/spec.md

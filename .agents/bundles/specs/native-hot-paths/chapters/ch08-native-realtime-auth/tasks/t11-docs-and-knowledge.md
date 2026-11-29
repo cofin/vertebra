@@ -5,7 +5,7 @@ chapter_id: ch08-native-realtime-auth
 title: Docs and knowledge
 description: Make the Vertebra ingress the primary authenticated LiveState example in the user docs and bring the knowledge chapters in line with the shipped behavior.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: docs
 worksheet_format: compact
@@ -29,7 +29,7 @@ tests:
 estimated_loc: 160
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 3dac329b
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch08-native-realtime-auth/spec.md

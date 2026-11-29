@@ -5,7 +5,7 @@ chapter_id: ch11-client-realtime
 title: Topic pruning and binary liveness
 description: Prune lastEventIds on unsubscribe, reproduce the missing binary-mode liveness check, then add a probe-based heartbeat.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: reproduce-then-fix
 worksheet_format: full
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 160
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

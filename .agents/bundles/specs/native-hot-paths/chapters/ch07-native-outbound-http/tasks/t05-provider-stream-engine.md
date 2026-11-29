@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: Provider stream engine and ollama_ndjson
 description: Add the Rust provider stream driver with a bounded delta queue, cancellation, and error mapping, plus the first dialect, ollama_ndjson.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Rust tests against a loopback chunked server
 worksheet_format: full
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 520
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

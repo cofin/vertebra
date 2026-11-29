@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Maintain the combined digest on put and skip-parse frames
 description: Keep the combined schema digest current in SchemaDigestCache.put, rewrite classify_jsonrpc_frame to skip unread values, and align the Python twin and docstrings.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: full
@@ -29,7 +29,7 @@ tests:
 estimated_loc: 220
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

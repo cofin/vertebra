@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Add GrpcResponseStream and grpc_timeout_seconds
 description: Add a PyO3 class that frames gRPC messages and submits response headers and HTTP/2 trailers in Rust for both runtime topologies, plus a timeout parser.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: stream-sink-unit-tests-and-stubtest
 worksheet_format: full
@@ -31,7 +31,7 @@ tests:
 estimated_loc: 300
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch12-a2a-native-grpc/spec.md
@@ -140,7 +140,7 @@ Done. `src/rs/vertebra-py/src/grpc.rs` defines `GrpcResponseStream` and `grpc_ti
 - `__new__` spells the default `max_message_bytes=4_194_304` in the PyO3 signature (stubtest needs a literal); a `const` assertion ties it to `DEFAULT_MAX_GRPC_MESSAGE_SIZE`. `send` and `reply` are positional-only, as the stub says.
 - `GrpcResponseStream.finish_unfinished` ends a stream a route returned unfinished with status `13`. The Rust native return path (`asgi.rs::try_submit_native_special`) checks for `GrpcResponseStream` first and calls it; without that branch an async native route returning the stream fell through to the unary JSON path. `asgi.rs` is outside this worksheet's file list; the edit is one `cast` branch.
 
-Verification: `cargo test -p vertebra-py --lib grpc` (2 pass), `make dev-ext EXT=core`, `pytest src/py/tests/unit/ffi/test_ffi.py -k grpc` (19 pass), stubtest reports no `GrpcResponseStream` or `grpc_timeout_seconds` mismatch (the remaining stubtest errors are ch07's in-progress `Http*Error` classes), clippy clean.
+Verification: `cargo test -p vertebra-py --lib grpc` (2 pass), `make dev-ext EXT=core`, `pytest src/py/tests/unit/ffi/test_ffi.py -k grpc` (19 pass), stubtest reports no `GrpcResponseStream` or `grpc_timeout_seconds` mismatch, clippy clean.
 
 Measured (debug extension, Python no-op stream sink, 512-byte payload, 100,000 iterations, best of 5, load average 9.0–13.0): `pack_grpc_lpm_frame` plus two `submit_stream_frame` calls 7.10 µs per call; `GrpcResponseStream.reply` 5.42 µs per call. Most of both numbers is the test sink, which re-attaches the GIL and builds Python lists per frame.
 

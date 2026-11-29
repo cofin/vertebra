@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Encode tool output once and store callback shapes
 description: Encode a Struct tool result once, call the subscription authorizer and completion callbacks from stored shapes, and delete the dead classifier variable.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: tdd
 worksheet_format: compact
@@ -22,7 +22,7 @@ tests:
 estimated_loc: 90
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

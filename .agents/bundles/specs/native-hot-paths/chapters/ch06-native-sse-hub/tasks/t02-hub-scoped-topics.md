@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Scoped topics, byte framing, and replay
 description: Add the scoped topic map, byte frame encoder, replay modes, replay-window signal, lag recovery, and terminal close to SseHub.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 420
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md

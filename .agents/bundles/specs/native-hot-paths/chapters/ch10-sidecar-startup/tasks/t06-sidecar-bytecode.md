@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Sidecar bytecode
 description: Compile the staged standard library, site-packages, and application to unchecked-hash bytecode in __pycache__ layout so the sidecar imports without compiling and never writes bytecode.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: staged-runtime-tests-plus-import-timing
 worksheet_format: compact
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 110
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

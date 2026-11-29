@@ -5,7 +5,7 @@ chapter_id: ch01-protocol-naming
 title: Rename MCP Python symbols
 description: Apply the MCP rename map to the Python MCP package and every test that imports it, with no aliases and no wire change.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: existing-tests-under-new-names
 worksheet_format: compact
@@ -54,7 +54,7 @@ tests:
 estimated_loc: 650
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch01-protocol-naming/spec.md

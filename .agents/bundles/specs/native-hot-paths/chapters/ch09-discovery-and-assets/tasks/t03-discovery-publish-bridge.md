@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Discovery publish bridge and binding
 description: Add the BatchBridge discovery sink, the shared-memory withdraw frame, and the _vertebra.discovery_publish function with its stub.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit-test
 worksheet_format: full
@@ -31,7 +31,7 @@ tests:
 estimated_loc: 260
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 766d0986
 sources:
   - id: topologies
     resource: .agents/bundles/knowledge/architecture/runtime/topologies-and-embedding.md
@@ -154,6 +154,6 @@ uv run --no-sync python -m timeit -s "from vertebra._vertebra import discovery_p
 - Timing on a debug `_vertebra` build (macOS arm64, CPython 3.12, 2 KiB body): 1.51 µs per call with no server (`200000 loops, best of 5`), and 1.37 µs per call with an initialized bridge and no sink (`10000 loops, best of 5`, pending-list replace path).
 - `discovery_publish` validates the path and the frame length before routing, so the `ValueError` cases are the same in every topology. A path of 180 bytes leaves 75 bytes for the ETag.
 - `test_discovery_publish_without_server_returns_false` runs the call in a fresh interpreter. Other unit tests call `init_transport()`, which sets the process-wide `BatchBridge`; from then on a publish with no sink is held as pending and returns `True`.
-- `resolve_env_lease_table` caches the lease table by `(fd, size, st_dev, st_ino)`. On macOS `fstat` reports `st_dev == 0` and `st_ino == 0` for a shared-memory descriptor, so a second `LeaseBroker` that reuses the descriptor number resolves to the first broker's table. `test_pubsub_bridge.py::test_pubsub_publish_shm_mode_frames_and_delivers_payloads` fails for every parameter after the first on macOS for this reason, and a shared-memory discovery frame test in the same process would too. The cache key is unchanged by this task.
+- `resolve_env_lease_table` caches the lease table by `(fd, size, st_dev, st_ino)`. On macOS `fstat` reports `st_dev == 0` and `st_ino == 0` for a shared-memory descriptor, so the resolver also compares `ShmLeaseHeader.region_id` (ch08 t09) and attaches again when a reused descriptor number names another region.
 
 [^topologies]: [Runtime topologies and Python embedding](../../../../../knowledge/architecture/runtime/topologies-and-embedding.md).

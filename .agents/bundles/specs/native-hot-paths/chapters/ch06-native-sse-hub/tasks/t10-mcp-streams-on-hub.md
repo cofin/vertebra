@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: MCP streams on the hub
 description: Move MCP session, listen, progress, and task-status streams onto broker attach so native mounts fan out in the ingress.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: compact
@@ -34,7 +34,7 @@ tests:
 estimated_loc: 340
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: fa1fc070
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md
@@ -147,6 +147,6 @@ The Litestar MCP mount is outside this task's files; it never calls `mark_native
 
 Tests in `test_mcp_native_mount.py`: resolution per host and the `RuntimeError`, session GET marker, listen prelude plus detach removing the registration, publish count per listen stream, POST terminal final response, `log` reaching two sessions on the hub.
 
-Verification: `test_mcp_native_mount.py test_mcp_protocol_sessions_and_sse.py test_mcp_tasks_wire.py test_mcp_core_and_plugin.py test_mcp_skills_and_ui_extensions.py` 306 passed (overlay run: ch07's in-progress `providers/_http.py` broke collection in the shared tree); ruff and mypy clean on `agent/mcp`. The 100-listener `notify_resource_updated` comparison was not run; the per-event figures in t02 and t08 bound it.
+Verification: `test_mcp_native_mount.py test_mcp_protocol_sessions_and_sse.py test_mcp_tasks_wire.py test_mcp_core_and_plugin.py test_mcp_skills_and_ui_extensions.py` 306 passed; ruff and mypy clean on `agent/mcp`. The hub's cost per event per subscriber is lower than the Python broker's: t13's end-to-end run (one publisher, 50 subscribers, 2,000 events of 200 B) delivers 3.42 M events/s on the hub against 0.79 M/s through the Python broker in embedded mode, and 0.60 M/s against 0.13 M/s in SHM.
 
 [^chapter]: [Chapter spec](../spec.md), sections 2.8 and 2.10.

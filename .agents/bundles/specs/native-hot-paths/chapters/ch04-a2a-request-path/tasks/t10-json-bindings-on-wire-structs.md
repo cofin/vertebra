@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: JSON bindings on wire structs
 description: Serve A2A 1.0 JSON-RPC and HTTP+JSON by decoding into ProtoJSON structs, calling the model operations once, and encoding results and stream frames as bytes, with protobuf used only for non-canonical input.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: binding-tests-plus-differential-against-protobuf-path
 worksheet_format: compact
@@ -20,12 +20,16 @@ read_set:
   - src/py/tests/unit/agent/test_a2a_http_bindings.py
 files:
   - src/py/vertebra/agent/a2a/routes.py
+  - src/py/vertebra/agent/telemetry.py
+  - src/py/vertebra/telemetry/otel.py
+  - src/rs/vertebra-py/src/telemetry.rs
 tests:
   - src/py/tests/unit/agent/test_a2a_http_bindings.py
+  - src/py/tests/unit/agent/test_agent_telemetry.py
 estimated_loc: 280
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 9855de07
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md
@@ -235,7 +239,7 @@ Verification:
 
 - `cargo clippy -p vertebra-py --all-targets -- -D warnings` is clean.
 - `cargo test -p vertebra-py --lib telemetry` passes 4 tests, including the new id test.
-- `mypy.stubtest vertebra._vertebra` reports only `_sse_capture`, `_sse_captured`, and `_sse_push_detached` missing from the stub. Those are ch06's in-progress SSE hub symbols; this task's names are in the stub and its `__all__`.
+- `mypy.stubtest vertebra._vertebra` passes; this task's names are in the stub and its `__all__`.
 - `test_agent_telemetry.py` passes 9 tests, adding native-ring order and eviction, the exporter subclass path, and read-only header mappings.
 
 zpages failures, root cause: `vertebra-server` links whatever libpython `pyo3-build-config` finds. A `cargo` command run in `src/rs` without `PYO3_PYTHON` (as concurrent workers do) picks the first `python3` on PATH (the system 3.13 framework) and relinks `target/{debug,release}/vertebra-server`. The tests then run it with the venv's 3.12 `PYTHONHOME`, and it cannot import `encodings`. Both binaries were linked to 3.13.

@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Streamed and cached asset bodies
 description: Stream large asset bodies from disk, cache small fingerprinted bodies within a byte budget, and stop opening files for HEAD and 304 replies.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: unit-test
 worksheet_format: full
@@ -192,5 +192,7 @@ Load average 46 at the start of run 1 and 26 at the start of run 2. `asset_wasm_
   | 256 KiB (trial) | 3 | 175,680 KiB | 180,208 KiB | 4.4 MiB | 810 |
 
   The first burst after startup grows 22 MiB, above the 4 MiB target; later bursts grow 0.7 to 4.4 MiB. A smaller hop did not lower the first burst, so the growth is not the per-stream read buffer (16 streams x 1 MiB); it matches per-thread allocator heaps and stacks of the blocking threads created on the first burst, which stay resident. The 1 MiB hop stays. No before number exists: the `dd43135e` binary was not rebuilt against the venv Python, and its design read the whole 4 MiB file per request (16 x 4 MiB in flight).
+
+- Remaining: the first burst after startup grows RSS by 22 MiB against the 4 MiB bound, measured on a debug build. Re-measure with a release `vertebra-server` linked to the venv Python, including a `dd43135e` before run, and record it here. The streaming code is in `766d0986`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

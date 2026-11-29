@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Parallel ready steps
 description: Reserve every ready workflow step in one store write and dispatch them concurrently, keeping the lease, reservation, approval, and reconciliation rules.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: engine-seam-concurrency-tests-plus-wall-time
 worksheet_format: full
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 190
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 86c4f6f8
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md

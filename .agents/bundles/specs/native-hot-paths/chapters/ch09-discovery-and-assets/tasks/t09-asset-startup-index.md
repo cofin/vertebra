@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Startup asset index and SPA response
 description: Index production build directories once at startup and serve lookups, misses, conditional replies, and the SPA index from that index.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: unit-test
 worksheet_format: full
@@ -199,5 +199,7 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 - Acceptance: `asset_not_modified` is under 1 percent of t01 and `spa_navigation` about 25 percent, both met. `frontend_miss` is 24 to 38 percent of t01, not the 10 percent target: the t01 miss already cost 2.4 to 3.8 µs and the router miss alone (`isolation_off_route_miss`) costs 0.25 to 0.32 µs, so 10 percent is below the dispatch floor. `isolation_off_route_miss` (253.56 and 322.54 ns against 269.02 and 652.37 ns) shows no regression within this noise.
 - Startup walk on the bench fixture (debug build, `index_build_on_bench_fixture_records_startup_cost --nocapture`, load average about 10): 480 µs, 433 µs, and 463 µs on three runs after a first cold run of 6.36 ms. Under the 5 ms target once the directory is in the page cache.
 - Documented the restart rule for indexed directories in `docs/usage/native-webview.md`.
+
+- Remaining: `frontend_miss` is 24 to 38 percent of the t01 baseline, outside the 10 percent bound. The router miss alone costs 0.25 to 0.32 µs, so the bound sits at the dispatch floor. Measure on a quiet host; if the result stays above 10 percent, restate the bound through `/flow:revise ch09-discovery-and-assets`. The index code is in `766d0986`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

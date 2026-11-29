@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Launcher manifest verification
 description: Verify the cached tree against the compiled-in VTBTREE1 manifest with one directory walk and parallel file hashing, and prove each extracted file against the manifest on the extraction path.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: launcher-unit-tests-plus-end-to-end-tamper-tests-and-bench
 worksheet_format: full
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 330
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

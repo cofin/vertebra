@@ -5,7 +5,7 @@ chapter_id: ch11-client-realtime
 title: Event-stream reader, chat abort, subscriber dispose
 description: Share one WHATWG-conformant event-stream reader, add an AbortSignal to streamChat, and add dispose to WorkflowLiveSubscriber.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 230
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

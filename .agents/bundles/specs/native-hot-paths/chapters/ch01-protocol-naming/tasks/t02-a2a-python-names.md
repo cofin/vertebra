@@ -5,7 +5,7 @@ chapter_id: ch01-protocol-naming
 title: Rename A2A Python symbols
 description: Name the A2A slash-method dialect by its version, 0.3, across the A2A package, the MCP tool bridge, the agent plugin, and their tests.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: existing-tests-under-new-names
 worksheet_format: compact
@@ -32,7 +32,7 @@ tests:
 estimated_loc: 140
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch01-protocol-naming/spec.md
@@ -117,5 +117,5 @@ The last command prints nothing.
 
 - The Test Matrix row "Old dialect value rejected" asks for a test that passes the old dialect string, and the Verification grep (and gate grep 2.6) requires that string to be absent from `test_a2a_bridge_wire.py`. The grep wins: `test_remote_a2a_bridge_rejects_unknown_dialect` is parameterized over `"0.2"`, `"1.1"`, `"v03"`, and `""`, which reach the same membership check. A one-off probe confirms the old dialect value raises `ValueError("Unknown A2A bridge dialect")` and the old `A2ABindingsConfig` and `AgentPluginConfig` field names raise `TypeError`.
 - `test_v1_binding_requires_atomic_storage` matches the full text `A2A 1.0 requires an atomic task store`.
-- `docs/usage/a2a-and-workflows.md:50` still names the old `A2ABindingsConfig` path field; t05 owns it.
-- `test_a2a_bridge_wire.py` imports `httpx`; the import predates this task and is unchanged.
+- t05 renames the old `A2ABindingsConfig` path field in `docs/usage/a2a-and-workflows.md`.
+- `test_a2a_bridge_wire.py` runs on the native client (ch07 t13) and imports neither `httpx` nor `httpx2`.

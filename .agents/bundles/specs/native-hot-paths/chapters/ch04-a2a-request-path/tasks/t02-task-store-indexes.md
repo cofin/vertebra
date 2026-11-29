@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Task store indexes and listeners
 description: Replace full-store scans in A2ATaskStore with ordered indexes, and add settlement listeners, eviction listeners, per-task event ids, and an ordered task page.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: public-store-api-tests-plus-timing
 worksheet_format: full
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 240
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md

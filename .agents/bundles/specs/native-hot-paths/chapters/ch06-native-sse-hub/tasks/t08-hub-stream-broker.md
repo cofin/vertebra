@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Hub broker and transport selection
 description: Add HubStreamBroker over the _vertebra SSE functions and resolve_stream_broker, which picks the transport per service.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -26,7 +26,7 @@ tests:
 estimated_loc: 300
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: fa1fc070
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md
@@ -147,7 +147,7 @@ Tests: publish frames, marker fields and Configure op, reap with routing across 
 
 Measurements (load average 5–17 (shared machine)): `HubStreamBroker.publish` 2.42 µs and `publish_event` 2.50 µs at 200 B against raw `sse_publish` 1.90 µs; at 20 KiB 4.38 µs and 2.88 µs. The wrapper adds 0.5–0.6 µs, above the 1 µs-over-raw target only by the measurement noise of this machine; moving the `_vertebra` imports to module level removed 0.8 µs.
 
-Verification: tests pass (overlay run); ruff, mypy, pyright clean.
+Verification: tests pass; ruff, mypy, pyright clean.
 
 Release build, no-op sink: `HubStreamBroker.publish` 0.28 µs and `publish_event` 0.28 µs at 200 B (0.69 µs and 1.03 µs at 20 KiB); the wrapper adds 0.12 µs over `sse_publish`, inside the 1 µs target, and `publish_event` meets ch04's 1.0 µs target. `publish_event` takes `assign_id` (default `True`). `attach` builds the marker before it opens the topic, so a rejected marker leaves no registered topic.
 

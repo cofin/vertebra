@@ -5,7 +5,7 @@ chapter_id: ch08-native-realtime-auth
 title: Fix the ASGI mount in place
 description: Remove the per-frame decode, the store rebuild at capacity, the extra header dicts, and the object-identity recheck from the ASGI path of LiveStateTicketMount.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: compact
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 220
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 3dac329b
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch08-native-realtime-auth/spec.md

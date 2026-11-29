@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Webhook delivery queue and pooled clients
 description: Deliver A2A push notifications from a bounded background queue with per-host pooled httpx2 clients and a DNS validation TTL cache, so task execution never waits on a webhook.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: dispatcher-public-api-tests-with-mock-transport
 worksheet_format: full
@@ -26,7 +26,7 @@ tests:
 estimated_loc: 260
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 60b84ac5
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md

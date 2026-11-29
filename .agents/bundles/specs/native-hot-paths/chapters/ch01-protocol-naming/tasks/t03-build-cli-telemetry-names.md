@@ -5,7 +5,7 @@ chapter_id: ch01-protocol-naming
 title: Rename build, CLI, and telemetry symbols
 description: Move the Vite subprocess manager to build/_vite.py and give the standalone launcher, build CLI, and cost-recorder names their role.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: existing-tests-under-new-names
 worksheet_format: compact
@@ -35,7 +35,7 @@ tests:
 estimated_loc: 60
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch01-protocol-naming/spec.md

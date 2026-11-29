@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: A2A webhook and bridge clients
 description: Move A2A push-notification delivery and the A2A bridge transport to the native client with a connect-time public-address policy.
 status: draft
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: Python public-seam tests with in-process requesters and a loopback server
 worksheet_format: compact
@@ -100,7 +100,7 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_lifecycle.py src/py/tes
 ## Notes & Discoveries
 
 - `agent/bridges/mcp.py` moved to the native client (one owned `AsyncHttpClient` per bridge, `AsyncHttpRequester` parameters); `test_a2a_bridge_wire.py` runs on `WireServer`/`StubRequester`.
-- Blocked: `agent/a2a/service.py::PushNotificationDispatcher` is still being edited by ch04 and was not touched. It still imports `httpx2` through `ensure_module(extra="httpx2")`, so the `httpx2` extra stays. Remaining work: replace `_client(scheme, host, port)` with one `AsyncHttpClient(timeout_s=10.0, follow_redirects=False, address_policy="public" unless allow_insecure_webhooks)`, send to the original URL, catch `HttpClientError`, and migrate `test_a2a_lifecycle.py`, `test_a2a_protocol.py`, and `a2a_conformance_app.py`.
-- Delivery measurement not taken (dispatcher unchanged).
+- `PushNotificationDispatcher` delivers through one owned `AsyncHttpClient(timeout_s=10.0, follow_redirects=False)` with `address_policy="public"` unless `allow_insecure_webhooks` is set, sends to the original URL, and catches `HttpClientError` (`862808b7`). `test_a2a_lifecycle.py`, `test_a2a_protocol.py`, and `a2a_conformance_app.py` run on the native client, and the `httpx2` extra is gone.
+- Remaining: the delivery measurement. Time 1,000 sequential deliveries to `WireServer` through the owned client, with ch04's pooled `httpx2` client from `60b84ac5` as the before figure, and record both here. The code and tests are in `862808b7`.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.3, 2.7, and 2.13.

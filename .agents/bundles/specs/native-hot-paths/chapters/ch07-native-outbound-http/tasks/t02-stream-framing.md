@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: Line, SSE, and event-stream framing
 description: Add incremental WHATWG line splitting, SSE event assembly, and AWS event-stream message decoding with frame bounds in vertebra_core::outbound.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Rust unit and property tests on byte chunks
 worksheet_format: compact
@@ -26,7 +26,7 @@ tests:
 estimated_loc: 380
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 26cd2ccd
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

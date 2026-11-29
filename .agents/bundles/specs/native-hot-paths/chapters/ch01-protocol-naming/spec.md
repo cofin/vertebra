@@ -6,7 +6,7 @@ chapter_id: ch01-protocol-naming
 title: Protocol naming
 description: Rename version-relative MCP, A2A, build, CLI, and telemetry symbols to version or mode names across Python, TypeScript, tests, docs, and knowledge, with no aliases.
 status: draft
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -16,7 +16,7 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: null
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: b45d97e1
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:27:02Z"}
 verified: []
@@ -235,7 +235,7 @@ Keeping the old option values as accepted synonyms is excluded by `PY-07`. Renam
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/9 files documented]
+[9/9 files documented]
 
 - `docs/usage/agent-protocols.md`, `docs/usage/a2a-and-workflows.md`, `docs/reference/mcp.md`, `docs/reference/agent.md`
 - `CHANGELOG.md`, `docs/changelog/index.md` (Unreleased entry only)
@@ -257,11 +257,11 @@ Keeping the old option values as accepted synonyms is excluded by `PY-07`. Renam
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Rename MCP Python symbols (tasks/t01-mcp-python-names.md)
-- [ ] t02 — Rename A2A Python symbols (tasks/t02-a2a-python-names.md)
-- [ ] t03 — Rename build, CLI, and telemetry symbols (tasks/t03-build-cli-telemetry-names.md)
-- [ ] t04 — Rename TypeScript client symbols (tasks/t04-typescript-client-names.md)
-- [ ] t05 — Reword docs and knowledge and run the gate (tasks/t05-docs-knowledge-gate.md)
+- [x] [b45d97e1] t01 — Rename MCP Python symbols (tasks/t01-mcp-python-names.md)
+- [x] [b45d97e1] t02 — Rename A2A Python symbols (tasks/t02-a2a-python-names.md)
+- [x] [b45d97e1] t03 — Rename build, CLI, and telemetry symbols (tasks/t03-build-cli-telemetry-names.md)
+- [x] [8bb5661b] t04 — Rename TypeScript client symbols (tasks/t04-typescript-client-names.md)
+- [x] [b45d97e1] t05 — Reword docs and knowledge and run the gate (tasks/t05-docs-knowledge-gate.md)
 
 t01 through t04 touch disjoint files and can run in parallel. t05 runs after them.
 
@@ -279,7 +279,7 @@ Then run both commands from section 2.6.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Five tasks are planned and none is started. No Rust or PyO3 change is planned, so `make dev` is not needed.
+All five tasks are completed. The renames landed in `b45d97e1` (Python, docs, and knowledge) and `8bb5661b` (TypeScript client), and the section 2.6 gate grep returns only the kept occurrences. No Rust or PyO3 change was needed.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 2.
 [^root-spec]: [Root spec](../../spec.md), requirement R1.

@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: A2A streams on the hub
 description: Serve A2A message, subscribe, and resubscribe SSE streams through broker attach with per-version topics and per-subscriber JSON-RPC envelopes.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: compact
@@ -30,7 +30,7 @@ tests:
 estimated_loc: 360
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6952595d
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md
@@ -160,7 +160,7 @@ Tests in `test_a2a_lifecycle.py`: message stream on the hub publishes id-assigni
 
 Measurements: `publish_event` 2.50 µs (200 B) per wire version on the publishing thread (t08), against ch04's 4.98 µs baseline for publish plus one reader decode.
 
-Verification: `test_a2a_lifecycle.py test_a2a_http_bindings.py test_a2a_protocol.py test_a2a_sdk.py` 132 passed (overlay run); ruff and mypy clean on `agent/a2a`.
+Verification: `test_a2a_lifecycle.py test_a2a_http_bindings.py test_a2a_protocol.py test_a2a_sdk.py` 132 passed; ruff and mypy clean on `agent/a2a`.
 
 v1.0 `SendStreamingMessage` and `SubscribeToTask` run on the hub. `A2AHttpHandler._respond` sets a `HubWireRequest` in the `_HUB_WIRE` context variable; the service opens a fresh hub topic `a2a:{task_id}:{version}:{nonce}` after every validation (owner, not-found, terminal state) and before the task's next publish (`_begin_message(on_task=...)`), so an eager task factory cannot publish an event the stream misses. The route takes the typed stream's buffered snapshot (`A2AEventStream.first_event`) as prelude, closes the typed stream, and attaches with retained replay (`resume_seq=1` for sends, skipping the initial status event as the Python path does), the JSON-RPC envelope per subscriber, and `end_on_pause` for sends. Any exception after a topic is opened closes it (`close_wire_stream`), and every stream closes on detach. 0.3 `message/stream` uses the same per-stream topics; 0.3 `tasks/resubscribe` with history stays on the Python stream because a fresh topic has none. Tests: `test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelope`, `test_v1_hub_streams_never_leak_topics_on_errors` (a subscribe to a finished task opens nothing; a failed attach closes its topic). `_publish_event` still runs the Python path beside the hub publish because gRPC, the SDK, and 0.3 resubscribe read it.
 

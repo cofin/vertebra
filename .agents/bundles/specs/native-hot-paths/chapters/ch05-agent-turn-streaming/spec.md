@@ -6,7 +6,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Agent turn streaming
 description: Cut per-token plumbing in agent turns, make provider accumulation linear, run ready workflow steps in parallel, and persist workflow checkpoints by integer revision with per-step output rows on the native SQLite driver.
 status: draft
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,7 +15,7 @@ depends_on_chapters: [ch01-protocol-naming]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: null
+current_task: "native-hot-paths:ch05:t02"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:31:56Z"}
@@ -345,18 +345,18 @@ Each provider instance owns one memo. `variant` carries everything besides the m
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Make ConfirmationGate atomic (tasks/t01-confirmation-gate-atomicity.md)
-- [ ] t02 — Linear Gemini accumulation and merged replay parts (tasks/t02-gemini-accumulation-and-replay.md)
-- [ ] t03 — Linear Anthropic block accumulation (tasks/t03-anthropic-block-accumulation.md)
-- [ ] t04 — Turn relay and batched providers (tasks/t04-turn-relay-and-batched-providers.md)
-- [ ] t05 — Single session persistence owner (tasks/t05-session-persistence-owner.md)
-- [ ] t06 — Typed checkpoint decode (tasks/t06-typed-checkpoint-decode.md)
-- [ ] t07 — Revisioned checkpoint store on native SQLite (tasks/t07-checkpoint-store-revisions.md)
-- [ ] t08 — Carried checkpoint and loop-safe notify (tasks/t08-carried-checkpoint-and-notify.md)
-- [ ] t09 — Parallel ready steps (tasks/t09-parallel-ready-steps.md)
-- [ ] t10 — Wire history memo for Chat Completions and Ollama (tasks/t10-wire-history-memo-chat-ollama.md)
-- [ ] t11 — Wire history memo for Anthropic, Bedrock, and Responses (tasks/t11-wire-history-memo-anthropic-bedrock-responses.md)
-- [ ] t12 — Exports, docs, and knowledge (tasks/t12-exports-docs-and-knowledge.md)
+- [x] [b45d97e1] t01 — Make ConfirmationGate atomic (tasks/t01-confirmation-gate-atomicity.md)
+- [~] t02 — Linear Gemini accumulation and merged replay parts (tasks/t02-gemini-accumulation-and-replay.md)
+- [x] [b45d97e1] t03 — Linear Anthropic block accumulation (tasks/t03-anthropic-block-accumulation.md)
+- [x] [b45d97e1] t04 — Turn relay and batched providers (tasks/t04-turn-relay-and-batched-providers.md)
+- [x] [b45d97e1] t05 — Single session persistence owner (tasks/t05-session-persistence-owner.md)
+- [x] [b45d97e1] t06 — Typed checkpoint decode (tasks/t06-typed-checkpoint-decode.md)
+- [~] t07 — Revisioned checkpoint store on native SQLite (tasks/t07-checkpoint-store-revisions.md)
+- [x] [86c4f6f8] t08 — Carried checkpoint and loop-safe notify (tasks/t08-carried-checkpoint-and-notify.md)
+- [x] [86c4f6f8] t09 — Parallel ready steps (tasks/t09-parallel-ready-steps.md)
+- [x] [b45d97e1] t10 — Wire history memo for Chat Completions and Ollama (tasks/t10-wire-history-memo-chat-ollama.md)
+- [x] [b45d97e1] t11 — Wire history memo for Anthropic, Bedrock, and Responses (tasks/t11-wire-history-memo-anthropic-bedrock-responses.md)
+- [x] [86c4f6f8] t12 — Exports, docs, and knowledge (tasks/t12-exports-docs-and-knowledge.md)
 
 Independent lanes: `t01 → t02 → t04 → t05`, `t06 → t07 → t08 → t09`, `t03`, and `t10`. t11 follows t03 and t10. t12 runs last.
 
@@ -373,7 +373,7 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_runtime_and_workflows.py sr
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All twelve tasks are implemented in the working tree and pass the Chapter Recovery Checkpoint commands. Task state and commits are recorded by the coordinator. The `ConfirmationGate` thread tests run on the GIL build with forced thread switches; their 3.14t and 3.15t run is pending because no `.venv-ft` exists. ch07 follows this chapter because both edit `providers/*.py`.
+Ten of twelve tasks are completed, in `b45d97e1` and `86c4f6f8`. t02 is in progress: Interactions accumulation at 64,000 six-character deltas is 8.2 times faster against a 20 times bound, and the native Gemini dialect from ch07 needs a measurement or the bound a revise. t07 is in progress: `load` latency is 2.1 times lower against a 3 times bound, measured on a host at load average above 50, and needs a quiet-host re-run of the current store. The `ConfirmationGate` thread tests run on the GIL build with forced thread switches; their 3.14t and 3.15t run applies once `.venv-ft` exists.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 6.
 [^root-spec]: [Root spec](../../spec.md), requirements R5 and R13.

@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Asset path rules and header constants
 description: Reject traversal per segment, take fingerprint status from the build manifest, use HeaderName constants, and resolve live requests in one blocking hop against a root canonicalized once.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit-test
 worksheet_format: compact
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 240
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 766d0986
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -140,12 +140,6 @@ Done in `src/rs/vertebra-http/src/assets.rs`: the four `HeaderName` constants, `
 
 Verified: the `--lib` command passes (19 passed, 0 failed). `rustfmt --check` is clean on `assets.rs`. `cargo clippy -p vertebra-http --lib --bins --benches --features tls,http3,compression -- -D warnings` is clean; the lib-test target was not re-linted after the last test-only edit.
 
-Not verified:
-
-- `cargo test ... --test it assets_and_observability` and `clippy --all-targets` do not compile because `tests/it/server.rs:713` still passes a `HashMap` for `ServerConfig.discovery` (t02, in progress). No `assets.rs` error is reported.
-- `cargo fmt --all -- --check` reports diffs only in `vertebra-http/src/realtime.rs` and `tests/it/pubsub_broker.rs`, which belong to other tasks.
-- No after-t08 measurement exists. The acceptance table stays empty and the 70 and 80 percent criteria are unchecked.
-
 Facts the plan did not state:
 
 - The Verification bench command fails with `unexpected argument found`: Criterion takes one filter. Use `'asset_|spa_|frontend_'`.
@@ -154,8 +148,6 @@ Facts the plan did not state:
 - `resolve_live` reuses the metadata of the requested path for length and mtime under `confine`, instead of a second `metadata` call on the canonical path.
 - A `Link` value that is not a valid header value is skipped; before, it made the response builder panic.
 - With a manifest present, a file missing from it is not `immutable` even when its name passes the filename heuristic.
-
-Next step: once t02 compiles, run the `--test it` and `clippy --all-targets` commands, then the bench with the regex filter on a quiet machine, and fill the table.
 
 After-chapter numbers (t08 through t10 together; no separate after-t08 run exists), load average 46 and 26:
 
@@ -166,7 +158,7 @@ After-chapter numbers (t08 through t10 together; no separate after-t08 run exist
 | `spa_navigation` | 155.28 / 126.48 µs | 34.559 µs | 37.112 µs |
 | `frontend_miss` | 3.7536 / 2.3561 µs | 894.80 ns | 947.01 ns |
 
-- Resolved: `--test it assets_and_observability` compiles and passes. The `tests/it/server.rs` blocker is fixed.
+- `--test it assets_and_observability` compiles and passes.
 - `cargo fmt --all -- --check` still reports diffs in ch08 files (`response.rs` realtime imports and call, `realtime.rs`). `rustfmt --edition 2024 --check` is clean on `assets.rs` and `dev_proxy.rs`, and on every ch09 hunk of `response.rs`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

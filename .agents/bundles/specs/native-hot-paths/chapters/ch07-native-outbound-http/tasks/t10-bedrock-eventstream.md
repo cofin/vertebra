@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: bedrock_eventstream dialect and adapter
 description: Stream Bedrock ConverseStream over REST from Rust with SigV4 and AWS event-stream framing, and remove boto3 from BedrockProvider.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Rust dialect tests, Python adapter tests on a loopback event-stream server, stubtest, benchmark
 worksheet_format: full
@@ -39,7 +39,7 @@ tests:
 estimated_loc: 620
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: ff7215b3
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

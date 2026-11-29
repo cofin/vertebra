@@ -6,7 +6,7 @@ chapter_id: ch12-a2a-native-grpc
 title: A2A gRPC on the native ingress
 description: Add a trailer-emitting gRPC response contract to native routes and serve lf.a2a.v1.A2AService on the Vertebra ingress with Rust framing.
 status: draft
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,7 +15,7 @@ depends_on_chapters: [ch04-a2a-request-path, ch06-native-sse-hub]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: null
+current_task: "native-hot-paths:ch12:t03"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
@@ -267,7 +267,7 @@ Mounting `GrpcServiceRegistry.handle_asgi` already yields trailers, but Python f
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/5 files documented]
+[5/5 files documented]
 
 - `docs/usage/a2a-and-workflows.md` — ingress binding, `VERTEBRA_H2C=1` or TLS, and when to keep `register_a2a_grpc`
 - `docs/usage/extensions.md` — `grpc_unary_route` and `grpc_stream_route`
@@ -292,14 +292,14 @@ Brief section 13 has one finding and one gating check. The check is answered in 
 
 ## 5. Implementation Plan
 
-- [ ] native-hot-paths:ch12:t01 — Move the gRPC wire codec to vertebra-core (tasks/t01-core-grpc-codec.md)
-- [ ] native-hot-paths:ch12:t02 — Add `GrpcResponseStream` and `grpc_timeout_seconds` (tasks/t02-grpc-response-stream.md)
-- [ ] native-hot-paths:ch12:t03 — Report client close to stream producers (tasks/t03-stream-close-notice.md)
-- [ ] native-hot-paths:ch12:t04 — Add native gRPC route helpers (tasks/t04-native-grpc-routes.md)
-- [ ] native-hot-paths:ch12:t05 — Register A2A methods as native routes (tasks/t05-a2a-grpc-routes.md)
-- [ ] native-hot-paths:ch12:t06 — Select the ingress binding in config and card (tasks/t06-binding-selection.md)
-- [ ] native-hot-paths:ch12:t07 — Live grpcio test and latency benchmark (tasks/t07-live-test-and-benchmark.md)
-- [ ] native-hot-paths:ch12:t08 — Document the ingress binding (tasks/t08-docs-and-knowledge.md)
+- [x] [f77a6fe2] native-hot-paths:ch12:t01 — Move the gRPC wire codec to vertebra-core (tasks/t01-core-grpc-codec.md)
+- [x] [f77a6fe2] native-hot-paths:ch12:t02 — Add `GrpcResponseStream` and `grpc_timeout_seconds` (tasks/t02-grpc-response-stream.md)
+- [~] native-hot-paths:ch12:t03 — Report client close to stream producers (tasks/t03-stream-close-notice.md)
+- [~] native-hot-paths:ch12:t04 — Add native gRPC route helpers (tasks/t04-native-grpc-routes.md)
+- [x] [9ca1c7e4] native-hot-paths:ch12:t05 — Register A2A methods as native routes (tasks/t05-a2a-grpc-routes.md)
+- [~] native-hot-paths:ch12:t06 — Select the ingress binding in config and card (tasks/t06-binding-selection.md)
+- [~] native-hot-paths:ch12:t07 — Live grpcio test and latency benchmark (tasks/t07-live-test-and-benchmark.md)
+- [x] [9ca1c7e4] native-hot-paths:ch12:t08 — Document the ingress binding (tasks/t08-docs-and-knowledge.md)
 
 Tasks run in order. t07 and t08 touch separate files and can run together after t06.
 
@@ -316,7 +316,7 @@ uv run --no-sync ruff check src/py/vertebra/extensions/grpc src/py/vertebra/agen
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All eight tasks are pending. The chapter starts after ch04 and ch06 complete, because t05 and t06 edit `agent/a2a` files those chapters also edit. The closed-stream ring encoding in t03 is the one item whose exact layout is chosen during the task; its behavior contract is fixed in section 2.3.
+Four of eight tasks are completed, in `f77a6fe2` and `9ca1c7e4`; the live suite passes after the webhook enqueue fix in `6952595d`. Four are in progress. t03: the SHM `closed` figure on a release build is not measured. t04: the native-route versus ASGI comparison needs a native no-op sink. t06: router-matched path parameters on `Request` are not carried to workers, so the ch04 t09 plumbing reads 1.11 µs against 1.0 µs. t07: the benchmark JSON from a release build is not recorded.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 13.
 [^root-spec]: [Root spec](../../spec.md), requirements R12 and R13.

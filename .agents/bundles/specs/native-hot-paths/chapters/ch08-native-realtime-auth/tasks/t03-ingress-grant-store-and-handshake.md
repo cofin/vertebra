@@ -5,7 +5,7 @@ chapter_id: ch08-native-realtime-auth
 title: Ingress grant store, handshake checks, private topics
 description: Add the ingress GrantStore, the pure handshake checks for authorized upgrades, and the private pub/sub topic namespace to vertebra-http.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 320
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 3dac329b
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch08-native-realtime-auth/spec.md

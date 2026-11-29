@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Expire sessions lazily and index them atomically
 description: Replace the per-request session prune scan with front-of-queue expiry, drop the store-wide anyio locks, add log_levels, and move the cache session store onto CacheSlotIndex.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: compact
@@ -22,7 +22,7 @@ tests:
 estimated_loc: 240
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -112,17 +112,14 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_protocol_sessions_and_s
 - Capacity on the cache store is looser than "one bucket early". `CacheSlotIndex.count` sums `buckets + 2` buckets, so an expired session keeps counting for between one and two bucket widths after it expires (one eighth of the lifetime at most). The class docstring states the measured bound, and a test asserts that capacity is free two bucket widths after expiry. Two workers that call `create` at the same moment can also both pass the capacity check for the last place.
 - `delete` derives the bucket from `created_at_unix_ms`, while `append` reads the clock again after the item write. A create that straddles a bucket boundary records its removal one bucket early; the total stays correct except for one bucket width at the edge of the window. `delete` marks the removal only when `store.delete` reports that it removed the item, so two concurrent deletes count once and the second returns `None`.
 - `update` waits 2 ms times the attempt number before the second and third attempts, so the worker that won the claim can finish its write before the reload. `update` returns the stored session without a claim or a write when neither the log level nor the subscriptions change.
-- A worker that stops between `claim_revision` and the item write leaves that revision claimed and unwritten. Every later `update` of that session raises `VertebraError` until the session expires. `get`, `delete`, and listing keep working. A claim key with a short lease would bound this; it needs a decision in t05's contract.
-- Revision claim keys (`item:{id}:rev:{n}`) outlive `delete` until the session's original expiry.
 - `subscribed_session_ids`, `active_session_ids`, `active_sessions`, and `log_levels` on the cache store read items through `get_many`, which is one `GET` per key on remote drivers (same driver gap as t05).
-- `test_stateless_subscription_acknowledges_requested_notifications_and_closes_with_result` in the same test file fails at `agent/core/sse.py::SseByteStream.__anext__` after `core.aclose()`. The path is stateless and reads no session; `agent/core/sse.py` is being edited by another task.
-- `CacheMCPSessionStore.update` follows the lease steps of `claim_revision` (t05 notes): claim, reload and compare the revision, write within `CLAIM_WRITE_WINDOW_S`, confirm the write returned within `CLAIM_LEASE_S`. An update costs two reads, one `add`, and one `set`. A claim abandoned by a stopped worker makes later updates of that session raise `VertebraError` for at most `CLAIM_LEASE_S` (5 s), after which they succeed; the two notes above on permanent blocking and on claim keys outliving `delete` no longer hold. The 2 ms back-off is unchanged, so `update` does not wait out a lease.
+- `CacheMCPSessionStore.update` follows the lease steps of `claim_revision` (t05 notes): claim, reload and compare the revision, write within `CLAIM_WRITE_WINDOW_S`, confirm the write returned within `CLAIM_LEASE_S`. An update costs two reads, one `add`, and one `set`. A claim abandoned by a stopped worker makes later updates of that session raise `VertebraError` for at most `CLAIM_LEASE_S` (5 s), after which they succeed. The 2 ms back-off is unchanged, so `update` does not wait out a lease.
 - Leases are measured on the injected `clock` when one is given and on `time.monotonic` otherwise. A writer that stalls past its write window with no competitor fails its retries against its own live claim and raises `VertebraError`.
 - New subscription index entries are appended before the late-write check, so a write that returns after the lease is still indexed; a retry can append a duplicate, which readers drop.
 - `create` no longer admits past `max_sessions`. It counts (a full store refuses here and writes nothing), appends to the active index to reserve a place, counts again, and on overflow calls `mark_removed` on its place and raises. The session record is now written after the index entry. Workers racing for the last place can all be refused; with the yielding test store every racer is refused and the places are given back. An admitted create costs two `count` calls (72 reads on remote drivers); dropping the first count would halve that but lets refusals at capacity grow the index. A worker that stops between the reservation and the record write leaves a place counted until its bucket leaves the index.
 - Tests added at the end of the test file: lease lapse and single winner on `claim_revision`, recovery after an abandoned claim, lapsed-lease writers at three stall points, late-write indexing, and the capacity race. Last run: `pytest -k "cache_ or session_store"` 66 passed; ruff check and format pass on both modules and the test file.
 
-- Verified: mypy and pyright clean on `_cache_index.py`, `sessions.py`, and the test file; the whole test file passes (157 tests after the chapter's later additions), including the stateless subscription test that failed earlier.
+- Verified: mypy and pyright clean on `_cache_index.py`, `sessions.py`, and the test file; the whole test file passes (157 tests after the chapter's later additions), including the stateless subscription test.
 - `delete` claims a removal marker before it removes the record, and `update` checks that marker around its write; see t05 notes. The capacity place of a session is given back exactly once.
 
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 8.

@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Carried checkpoint and loop-safe notify
 description: Make the plan runner load once, carry the decoded checkpoint between writes, notify from the committed checkpoint, and shard the notification lock per event loop.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: counting-store-tests-at-engine-seam
 worksheet_format: compact
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 130
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 86c4f6f8
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md
@@ -143,7 +143,7 @@ Measurement: rerun the 200-step script from t07 with the counting wrapper and re
 - **Done.** `_PlanRun` carries `_head` and `_commit_lock`; `insert`, `_commit`, and `_swap` replace `compare_and_swap`; `revise_plan`, `reconcile_plan`, `_execute`, `_get_approval`, and `_commit_outcome` write through `_commit`; `_notify` takes the committed checkpoint and performs no load; `WorkflowEngine._plan_notification_locks` is a `SyncLoopShardedResource(anyio.Lock)`.
 - **Abandon on a reloaded head.** Reservation, approval, and settle writes use `_PlanRun._against(current, build)`, which returns `None` when the head is no longer the checkpoint the decision was made from. `advance` then decides again from the reloaded head. Outcome, revise, and reconcile builds re-run against the reloaded head.
 - **Read path (coordinator addition).** `SQLiteWorkflowCheckpointStore.load` is one `fetch_rows` call of a three-branch `UNION ALL` (state row, plan row, output rows), which the native client routes to a reader connection. It completes while another native client holds `BEGIN IMMEDIATE`; the pipeline form raised `OperationalError: database is locked`.
-- **Plan document (coordinator addition).** Table `workflow_plans (owner_id, run_id, plan)` holds the plan document, `{"plan", "action_versions"}`. `compare_and_swap` takes `plan: bytes | None = None` after `outputs`; `None` keeps the stored plan. The plan upsert is guarded by `changes() = 1` like the output upserts. `StoredCheckpoint.plan` defaults to `b""`. `WorkflowPlanCheckpoint.to_stored` returns `(state, outputs, plan)`, and `from_stored` joins the state and plan JSON objects and decodes once with the typed decoder. `_commit` passes the plan only when `WorkflowPlanCheckpoint.revision` changes, and `insert` always passes it. Chapter spec section 2.6 and the t12 docs do not describe the `plan` argument, the third table, or the three-value `to_stored`.
+- **Plan document (coordinator addition).** Table `workflow_plans (owner_id, run_id, plan)` holds the plan document, `{"plan", "action_versions"}`. `compare_and_swap` takes `plan: bytes | None = None` after `outputs`; `None` keeps the stored plan. The plan upsert is guarded by `changes() = 1` like the output upserts. `StoredCheckpoint.plan` defaults to `b""`. `WorkflowPlanCheckpoint.to_stored` returns `(state, outputs, plan)`, and `from_stored` joins the state and plan JSON objects and decodes once with the typed decoder. `_commit` passes the plan only when `WorkflowPlanCheckpoint.revision` changes, and `insert` always passes it. Chapter spec section 2.6 describes the `plan` argument, the `workflow_plans` table, and the three-value `to_stored`.
 - **Two SQLite libraries in one process do not lock each other.** A stdlib `sqlite3` connection holding `BEGIN IMMEDIATE` does not block the native client in the same process, because each library copy keeps its own POSIX lock table. Tests that need a competing writer open a second native `AsyncSQLiteClient`.
 - **Verified.** `pytest test_workflow_planning.py test_workflow_store.py`: 42 passed (after t09). `pytest test_runtime_and_workflows.py -k workflow`: 113 passed. `ruff check` and `ruff format --check` pass on `workflow.py`, `workflow_store.py`, and both test files. `mypy` passes on `workflow.py`, `workflow_store.py`, `test_workflow_planning.py`, and `test_workflow_store.py`. `pyright` on the same four files reports 0 errors after `compare_and_swap` declares `results` before its shielded scope and `test_workflow_store.py` imports `ensure_module` from `vertebra.utils.module_loader`. `grep -n "_plan_notification_lock\b" workflow.py` prints nothing.
 - **Measurement, 200-step linear plan with 4 KiB outputs on `SQLiteWorkflowCheckpointStore`** (`scratchpad/t08_measure.py`, which loads `workflow.py` and `workflow_store.py` from HEAD `dd43135e` for the before rows; load average 9 to 12; three runs each):

@@ -5,7 +5,7 @@ chapter_id: ch08-native-realtime-auth
 title: SHM publications above one slot
 description: Carry pubsub_publish payloads from SHM workers to the ingress as ordered stream frames on a reserved request id, removing the 256-byte limit.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: integration
 worksheet_format: full
@@ -34,7 +34,7 @@ tests:
 estimated_loc: 240
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 3dac329b
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch08-native-realtime-auth/spec.md

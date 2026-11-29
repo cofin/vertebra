@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: MCP request path
 description: Remove per-request rebuilds, scans, client churn, and synchronous cache I/O from the MCP server, client, and stdio bridge, and maintain the schema digest in Rust.
 status: draft
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -15,7 +15,7 @@ depends_on_chapters: [ch01-protocol-naming, ch02-sse-framing-and-broker]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: null
+current_task: "native-hot-paths:ch03:t02"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:40:00Z"}
@@ -329,7 +329,7 @@ Native ingress → `MCPHttpMount` transport (lower headers once, early rejection
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/4 files documented]
+[4/4 files documented]
 
 - `docs/reference/mcp.md` — asynchronous task-store methods, token cache option, `MCPToolBridge` lifecycle.
 - `docs/reference/agent.md` — `MCPToolBridge` instance use and `aclose`.
@@ -361,22 +361,22 @@ Native ingress → `MCPHttpMount` transport (lower headers once, early rejection
 
 Tasks that edit `agent/mcp/service.py` run in this order: t07, t08, t09, t10, t11, t12.
 
-- [ ] t01 — Maintain the combined digest on put and skip-parse frames (tasks/t01-schema-digest-and-frame-classifier.md)
-- [ ] t02 — Compute JSON-RPC call shapes at registration (tasks/t02-jsonrpc-call-shapes.md)
-- [ ] t03 — Cache the skill package index per catalog change (tasks/t03-skill-package-index.md)
-- [ ] t04 — Cache registry listings and compile templates once (tasks/t04-registry-catalog-caches.md)
-- [ ] t05 — Add the cache slot index (tasks/t05-cache-slot-index.md)
-- [ ] t06 — Expire sessions lazily and index them atomically (tasks/t06-session-store-expiry-and-index.md)
-- [ ] t07 — Make the task store asynchronous and indexed (tasks/t07-task-store-async-and-indexes.md)
-- [ ] t08 — Move the cache task store to atomic awaited calls (tasks/t08-cache-task-store-atomic.md)
-- [ ] t09 — Serve list pages from cached bytes and decide 304 first (tasks/t09-catalog-page-cache.md)
-- [ ] t10 — Lower headers once and build one context per request (tasks/t10-request-plumbing.md)
-- [ ] t11 — Fix stream publish targets, log fan-out, and framing (tasks/t11-stream-publish-targets-and-framing.md)
-- [ ] t12 — Encode tool output once and store callback shapes (tasks/t12-tool-output-and-callback-shapes.md)
-- [ ] t13 — Pool outbound clients on httpx2 (tasks/t13-outbound-client-pooling.md)
-- [ ] t14 — Cache verified tokens and identity assertions (tasks/t14-auth-verification-caches.md)
-- [ ] t15 — Decode once and keep one connection in the stdio bridge (tasks/t15-stdio-bridge-single-decode.md)
-- [ ] t16 — Encode the event key scope through serializers (tasks/t16-events-key-encoding.md)
+- [x] [b45d97e1] t01 — Maintain the combined digest on put and skip-parse frames (tasks/t01-schema-digest-and-frame-classifier.md)
+- [~] t02 — Compute JSON-RPC call shapes at registration (tasks/t02-jsonrpc-call-shapes.md)
+- [x] [11dfa042] t03 — Cache the skill package index per catalog change (tasks/t03-skill-package-index.md)
+- [x] [11dfa042] t04 — Cache registry listings and compile templates once (tasks/t04-registry-catalog-caches.md)
+- [x] [11dfa042] t05 — Add the cache slot index (tasks/t05-cache-slot-index.md)
+- [x] [11dfa042] t06 — Expire sessions lazily and index them atomically (tasks/t06-session-store-expiry-and-index.md)
+- [x] [11dfa042] t07 — Make the task store asynchronous and indexed (tasks/t07-task-store-async-and-indexes.md)
+- [x] [11dfa042] t08 — Move the cache task store to atomic awaited calls (tasks/t08-cache-task-store-atomic.md)
+- [x] [11dfa042] t09 — Serve list pages from cached bytes and decide 304 first (tasks/t09-catalog-page-cache.md)
+- [x] [11dfa042] t10 — Lower headers once and build one context per request (tasks/t10-request-plumbing.md)
+- [x] [11dfa042] t11 — Fix stream publish targets, log fan-out, and framing (tasks/t11-stream-publish-targets-and-framing.md)
+- [x] [11dfa042] t12 — Encode tool output once and store callback shapes (tasks/t12-tool-output-and-callback-shapes.md)
+- [x] [b45d97e1] t13 — Pool outbound clients on httpx2 (tasks/t13-outbound-client-pooling.md)
+- [x] [b45d97e1] t14 — Cache verified tokens and identity assertions (tasks/t14-auth-verification-caches.md)
+- [x] [11dfa042] t15 — Decode once and keep one connection in the stdio bridge (tasks/t15-stdio-bridge-single-decode.md)
+- [x] [11dfa042] t16 — Encode the event key scope through serializers (tasks/t16-events-key-encoding.md)
 
 ### Chapter Recovery Checkpoint
 
@@ -390,7 +390,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py agent::
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Sixteen tasks are planned and none is started. t01, t05, t13, and t14 have no dependency inside the chapter. [^mcp-service] is edited by six tasks in a fixed order. t16 needs the sorted-order encoder that ch04 owns. The chapter is complete when all sixteen tasks are committed and the checkpoint passes.
+Fifteen of sixteen tasks are completed, in `b45d97e1` and `11dfa042`, with docs in `7c1af26d`. t02 is in progress: its 5 µs saving bound exceeds the whole pre-change dispatch (4.41 µs; now 0.53 µs), so `/flow:revise ch03-mcp-request-path` restates the bound before the task closes. ch07 replaces the t13 `httpx2` pool with the native client.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 4 and section 3 bullets that cite `mcp/service.py`.
 [^root-spec]: [Root spec](../../spec.md), requirements R3 and R13.

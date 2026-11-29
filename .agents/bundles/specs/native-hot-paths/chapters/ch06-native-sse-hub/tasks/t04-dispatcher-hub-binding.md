@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Dispatcher and server binding
 description: Route flagged stream frames from both dispatch backends into SseHub and install the detach sink per topology.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -153,5 +153,7 @@ The registry tests and the SHM reader ordering test live in `src/dispatcher/test
 `server.rs`, `dispatcher/streams.rs`, `shm.rs`, and `shm_reader.rs` were also being edited by ch08 (close-sink notices); the edits were applied as targeted insertions on top of theirs.
 
 Verification: `cargo test --lib dispatcher::tests` 27 passed; `--test it sse_hub` 30 passed; `--test it backpressure_streams` 4 passed; clippy clean. The `server_throughput` before/after was not run.
+
+- Remaining: the `server_throughput` comparison in the acceptance criteria. Run `cargo bench -p vertebra-http --bench server_throughput` on `dd43135e` and on the current tree on a quiet host and record both unary figures here. The binding code and tests are in `f77a6fe2`.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.3.

@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: responses dialect and OpenAI adapters
 description: Port Responses API stream handling to Rust and run OpenAIProvider and AzureOpenAIProvider on the native provider stream.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Rust dialect tests and Python adapter tests on a loopback server
 worksheet_format: compact
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 440
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: ff7215b3
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

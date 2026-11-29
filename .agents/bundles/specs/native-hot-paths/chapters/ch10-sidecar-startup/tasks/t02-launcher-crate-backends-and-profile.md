@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Launcher hash backend, inflate backend, and release profile
 description: Move the launcher to sha2 0.11.2 for hardware SHA-256 on aarch64 and x86_64, inflate zlib payloads through zlib-rs, and set the release profile to LTO, one codegen unit, and abort on panic.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: launcher-unit-tests-plus-end-to-end-sidecar-test-and-bench
 worksheet_format: compact
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 60
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

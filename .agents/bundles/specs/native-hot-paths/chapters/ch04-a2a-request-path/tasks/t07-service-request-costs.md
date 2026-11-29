@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Digest, task listing, and 0.3 store costs
 description: Compute the idempotency digest with one sorted encode, list tasks from the store index, accept a decoded 0.3 body, and bound and offload the cache task store.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: service-public-api-tests-plus-timing
 worksheet_format: compact
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 210
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 60b84ac5
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md

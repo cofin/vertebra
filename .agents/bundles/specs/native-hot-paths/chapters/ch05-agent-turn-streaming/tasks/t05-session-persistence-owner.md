@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Single session persistence owner
 description: Remove the session store from AgentRuntime so the chat controller is the only component that saves a turn's transcript.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: save-count-test-at-controller-seam
 worksheet_format: compact
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 30
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md
@@ -114,4 +114,4 @@ Bedrock transcript build, steady state after nine warm builds, minimum over 400 
 | 20 redacted blocks of 1 KiB | 72.98 us | 24.93 us | 23.24 us |
 | 20 redacted blocks of 4 KiB | 205.85 us | 25.09 us | 23.24 us |
 
-Status at wrap-up: every contract, test, and verification command in this worksheet is done and passing, along with the provider-type widening and the Bedrock replay-only memo. Nothing is half-edited. Not done: commit and Flow state sync (coordinator), the reference docs (t12), and the t11 worksheet text that still describes `BedrockProvider._content_blocks` and the 0.96x Bedrock row. Next step: the coordinator commits `runtime.py`, `providers/bedrock.py`, and their two test files, then corrects the t11 notes.
+Every contract, test, and verification command in this worksheet passes, along with the provider-type widening and the Bedrock replay-only memo. t11 records the Bedrock row and t12 the reference docs.

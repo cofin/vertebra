@@ -5,7 +5,7 @@ chapter_id: ch11-client-realtime
 title: HttpClient auth-path caching
 description: Parse the HttpClient base URL once and drop the per-attempt header copy and promise race on the authenticated request path.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: unit
 worksheet_format: compact
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 90
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -100,5 +100,5 @@ Before the change the script prints 10000 URL parses. After the change it prints
 
 - Measurement (three runs each, `bun -e` script above): before 28.0 to 29.7 ms with 10000 URL parses; after 19.6 to 19.8 ms with 5001 URL parses.
 - `authHeaders` mutating the per-call `Headers` means the first attempt and the 401 refresh replay pass the same `Headers` object to `fetch`. A real `fetch` snapshots headers at call time, so the wire is unchanged. A `vi.fn()` fetch stores the reference, so a test that reads `fetch.mock.calls[n][1].headers` after the call sees the last value for every attempt of that call.
-- `tests/live.test.ts` "rotates the bearer through HttpClient and reconnects with fresh binary LiveState tickets" reads recorded headers that way and expects `[initial, initial, rotated]`; it receives `[initial, rotated, rotated]`. The test needs to record the `Authorization` value inside the fetch mock at call time. That file is outside this task's `tests:` list.
+- `tests/live.test.ts` "rotates the bearer through HttpClient and reconnects with fresh binary LiveState tickets" records the `Authorization` value inside the fetch mock at call time and expects `[initial, initial, rotated]`.
 - `waitForSignal` takes a required `signal`; both call sites pass one.

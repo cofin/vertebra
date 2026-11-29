@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: JWKS and OAuth clients
 description: Move JWKSVerifier and OAuthClient from httpx to the native client with requester-protocol injection.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: Python public-seam tests with in-process requesters and a loopback server
 worksheet_format: compact
@@ -31,7 +31,7 @@ tests:
 estimated_loc: 280
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: ff7215b3
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

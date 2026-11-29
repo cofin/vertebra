@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Move the cache task store to atomic awaited calls
 description: Back CacheMCPTaskStore with AsyncCacheStore, CacheSlotIndex, and revision claims, and replace its 20 ms poll with local wake-ups and a backoff.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: compact
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 240
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

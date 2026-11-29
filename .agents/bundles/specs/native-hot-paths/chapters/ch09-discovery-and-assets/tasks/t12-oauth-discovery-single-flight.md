@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: OAuth discovery single-flight
 description: Make OAuth provider discovery single-flight per issuer with negative caching, stale serving, a lock-free cached read, and per-loop HTTP clients.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit-test
 worksheet_format: full
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 240
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -168,12 +168,9 @@ uv run --no-sync python tools/scripts/check_extras.py
 
 - `OAuthClient` uses `anyio` primitives, so single-flight uses `anyio.Event` and no background task. The first caller after expiry pays for the refresh.
 - `JWKSVerifier` keeps the client it is given, so verifiers are per loop.
-- ch07 owns the `httpx2` swap and the `pyproject.toml` extra. This task leaves `pyproject.toml` alone.
-- The `httpx2` extra exists and `httpx2` 2.16.2 is installed, so `_http_module()` returns `httpx2` and the tests use `httpx2.MockTransport`.
-- `httpx2.HTTPError` is unrelated to `httpx.HTTPError`. `security.py::JWKSVerifier` loads `httpx` and catches `httpx.HTTPError`, so a JWKS fetch failure on the `httpx2` client it receives from `OAuthClient` is not converted to `RuntimeError`. `_verify_identity` catches `_http_module().HTTPError` so `complete` still raises `OAuthError`. That clause is redundant once `JWKSVerifier` uses `httpx2`.
-- `OAuthClient.__init__` calls `_http_module()` once so a missing dependency is reported at construction, as it was when the client was built there.
+- ch07 t12 moves `OAuthClient` and `JWKSVerifier` onto one shared native requester; the per-loop `_LoopState` keeps this task's discovery flights and verifiers, and `test_oauth_pkce.py` uses an in-process `_FixtureRequester`.
 - The fresh and failure deadlines are read from the clock after the fetch returns, so a slow fetch does not shorten the fresh lifetime or the backoff.
-- `aclose` closes a pool on another loop only while that loop is running. A stopped or closed loop's pool is dropped.
+- `aclose` drains the per-loop state and closes only an owned client.
 - Measurements, minimum of interleaved before/after rounds on a loaded host (load average about 20), `before` being the pre-task module:
 
   | Measurement | Before | After |
@@ -182,7 +179,7 @@ uv run --no-sync python tools/scripts/check_extras.py
   | `begin` for issuer B started 10 ms into issuer A's 200 ms delay, 9 rounds | 190.4 ms | 0.34 ms (median 0.69) |
   | Network requests for 20 sequential `begin` calls against a failing issuer | 20 | 1 |
 
-  Status: every contract, test, and measurement in this worksheet is implemented and uncommitted. Nothing in the worksheet is left undone. Next step: the coordinator commits the four owned files, then `security.py::JWKSVerifier` and the `vertebra-core[httpx,iap]` install line in `docs/usage/native-webview-identity.md` move to `httpx2` under their owning task.
+  Every contract, test, and measurement in this worksheet is in place.
 
   The cached read is timed with `time.perf_counter` around a loop of awaits in one coroutine. The issuer B timing comes from a script with a real 200 ms delay; the unit test uses an `anyio.Event` gate and `anyio.fail_after(1)`.
 

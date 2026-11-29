@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: Native outbound HTTP and provider streams
 description: Add a pooled Rust HTTP client and a typed provider stream to _vertebra, move every model adapter and plain outbound request onto them, and remove httpx.
 status: draft
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -15,7 +15,7 @@ depends_on_chapters: [ch03-mcp-request-path, ch04-a2a-request-path, ch05-agent-t
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: null
+current_task: "native-hot-paths:ch07:t13"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
@@ -463,13 +463,13 @@ Every adapter's `client` parameter is typed `AsyncHttpClient | None`. `BedrockPr
 
 Measured with `tools/benchmarks/provider_stream.py` against a local chunked SSE server, loop-thread CPU per token.
 
-| Seam | Before | Target |
-| --- | --- | --- |
-| Provider adapter, tokens sent without pacing | 11.7 µs (transport 6.0, framing and decode 5.7) | ≤ 1.5 µs on a release build |
-| Provider adapter, one token per wake | 11.7 µs | ≤ 12 µs, no regression |
-| `stream_turn` end to end, no pacing | 45 µs at `dd43135e` | ≤ 4 µs with ch05 landed |
-| Bedrock event | 72 µs thread hop | ≤ 2 µs |
-| Gemini chunk | 17 µs SDK validation | ≤ 2 µs |
+| Seam | Before | Target | After (debug build, t17) |
+| --- | --- | --- | --- |
+| Provider adapter, tokens sent without pacing | 11.7 µs (transport 6.0, framing and decode 5.7) | ≤ 1.5 µs on a release build | 1.11 µs (`openai_chat`) |
+| Provider adapter, one token per wake | 11.7 µs | ≤ 12 µs, no regression | 7.65 µs |
+| `stream_turn` end to end, no pacing | 45 µs at `dd43135e` | ≤ 4 µs with ch05 landed | 1.72 µs |
+| Bedrock event | 72 µs thread hop | ≤ 2 µs | 1.07 µs |
+| Gemini chunk | 17 µs SDK validation | ≤ 2 µs | 1.03 µs |
 
 ### 2.13 Alternatives considered
 
@@ -479,7 +479,7 @@ Measured with `tools/benchmarks/provider_stream.py` against a local chunked SSE 
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/7 files documented]
+[7/7 files documented]
 
 - `docs/usage/a2a-and-workflows.md` — install lines, Bedrock credentials, Gemini without the SDK.
 - `docs/usage/native-webview-identity.md` — install line without the `httpx` extra.
@@ -506,23 +506,23 @@ Measured with `tools/benchmarks/provider_stream.py` against a local chunked SSE 
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Outbound client core in `vertebra-core` (tasks/t01-outbound-client-core.md)
-- [ ] t02 — Line, SSE, and event-stream framing (tasks/t02-stream-framing.md)
-- [ ] t03 — SigV4 header signer in `vertebra-core` (tasks/t03-sigv4-core.md)
-- [ ] t04 — `SyncHttpClient` and `AsyncHttpClient` bindings (tasks/t04-http-client-binding.md)
-- [ ] t05 — Provider stream engine and `ollama_ndjson` (tasks/t05-provider-stream-engine.md)
-- [ ] t06 — `ProviderStream` binding and Ollama adapter (tasks/t06-provider-stream-binding.md)
-- [ ] t07 — `openai_chat` dialect and chat adapters (tasks/t07-openai-chat-dialect.md)
-- [ ] t08 — `responses` dialect and OpenAI adapters (tasks/t08-responses-dialect.md)
-- [ ] t09 — `anthropic` dialect and adapter (tasks/t09-anthropic-dialect.md)
-- [ ] t10 — `bedrock_eventstream` dialect and adapter (tasks/t10-bedrock-eventstream.md)
-- [ ] t11 — Gemini dialects and adapter (tasks/t11-gemini-dialects.md)
-- [ ] t12 — JWKS and OAuth clients (tasks/t12-framework-clients.md)
-- [ ] t13 — A2A webhook and bridge clients (tasks/t13-a2a-clients.md)
-- [ ] t14 — MCP client and stdio bridge (tasks/t14-mcp-clients.md)
-- [ ] t15 — SES email transport (tasks/t15-email-transport.md)
-- [ ] t16 — Remove `httpx`, framing, and unused extras (tasks/t16-remove-httpx.md)
-- [ ] t17 — Measurement record and knowledge chapters (tasks/t17-evidence-and-knowledge.md)
+- [x] [f77a6fe2] t01 — Outbound client core in `vertebra-core` (tasks/t01-outbound-client-core.md)
+- [x] [26cd2ccd] t02 — Line, SSE, and event-stream framing (tasks/t02-stream-framing.md)
+- [x] [f77a6fe2] t03 — SigV4 header signer in `vertebra-core` (tasks/t03-sigv4-core.md)
+- [x] [f77a6fe2] t04 — `SyncHttpClient` and `AsyncHttpClient` bindings (tasks/t04-http-client-binding.md)
+- [x] [f77a6fe2] t05 — Provider stream engine and `ollama_ndjson` (tasks/t05-provider-stream-engine.md)
+- [x] [ff7215b3] t06 — `ProviderStream` binding and Ollama adapter (tasks/t06-provider-stream-binding.md)
+- [x] [ff7215b3] t07 — `openai_chat` dialect and chat adapters (tasks/t07-openai-chat-dialect.md)
+- [x] [ff7215b3] t08 — `responses` dialect and OpenAI adapters (tasks/t08-responses-dialect.md)
+- [x] [ff7215b3] t09 — `anthropic` dialect and adapter (tasks/t09-anthropic-dialect.md)
+- [x] [ff7215b3] t10 — `bedrock_eventstream` dialect and adapter (tasks/t10-bedrock-eventstream.md)
+- [x] [ff7215b3] t11 — Gemini dialects and adapter (tasks/t11-gemini-dialects.md)
+- [x] [ff7215b3] t12 — JWKS and OAuth clients (tasks/t12-framework-clients.md)
+- [~] t13 — A2A webhook and bridge clients (tasks/t13-a2a-clients.md)
+- [~] t14 — MCP client and stdio bridge (tasks/t14-mcp-clients.md)
+- [x] [ff7215b3] t15 — SES email transport (tasks/t15-email-transport.md)
+- [x] [862808b7] t16 — Remove `httpx`, framing, and unused extras (tasks/t16-remove-httpx.md)
+- [x] [ff7215b3] t17 — Measurement record and knowledge chapters (tasks/t17-evidence-and-knowledge.md)
 
 t01, t02, and t03 run in order because they share `outbound/mod.rs` and `client.rs`. t04 and t05 both follow t03 and touch separate crates. t06 through t11 run in order because they share `outbound/provider/mod.rs`, `provider_stream.rs`, and test files. t12, t13, t14, and t15 depend only on t04 and touch separate files. t16 and t17 run last.
 
@@ -538,7 +538,7 @@ uv run --no-sync pytest src/py/tests/unit/utils/test_http_client.py src/py/tests
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All seventeen tasks are pending. The chapter starts when ch03, ch04, and ch05 are completed. It adds `_vertebra` symbols and so runs alone among ch06, ch07, and ch08.
+Fifteen of seventeen tasks are completed, in `f77a6fe2` (Rust core and bindings), `ff7215b3` (providers and clients), `1c45da59` (MCP OAuth tokens), `862808b7` (A2A webhooks), and `26cd2ccd` (line splitter fix). No Python module imports `httpx` or `httpx2`; `httpx2` stays in the `test` dependency group. t13 and t14 are in progress: their code is landed and each still needs its 1,000-call before/after measurement against `WireServer`.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 8.
 [^root-spec]: [Root spec](../../spec.md), requirement R7 and section 2.2.

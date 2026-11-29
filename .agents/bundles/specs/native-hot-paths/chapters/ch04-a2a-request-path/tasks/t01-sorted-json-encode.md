@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Sorted-order JSON encode and card signing
 description: Add encode_json_sorted to vertebra.utils.serializers and make AgentCardSigner use it instead of Python recursion.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: byte-equality-against-recursive-sort
 worksheet_format: full
@@ -26,7 +26,7 @@ tests:
 estimated_loc: 70
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md

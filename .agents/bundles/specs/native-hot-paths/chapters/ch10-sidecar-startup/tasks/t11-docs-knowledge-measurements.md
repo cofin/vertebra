@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Docs, knowledge, and measurement record
 description: Update the user docs, regenerate the CLI reference, rewrite the sidecar and bundler knowledge sections in present tense, and record the final before and after numbers for the chapter.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: docs-generator-check-plus-final-bench-run
 worksheet_format: compact
@@ -29,7 +29,7 @@ tests:
 estimated_loc: 120
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md
@@ -121,6 +121,6 @@ uv run --no-sync python -m tools.scripts.sidecar_startup_bench --compression zst
 - Final `launcher_bytes`: 40,768,576 (zlib) and 36,025,040 (zstd), for payloads of 39,928,812 and 35,005,094 bytes.
 - `docs/reference/cli.md` was regenerated with `tools.docs.generate_cli_docs`; the only change is the `--compression` row and the new `--entry-kind` row.
 - `validate.py --bundle .agents/bundles --flow native-hot-paths --allow-uncommitted` from the Flow plugin passes.
-- The chapter spec section 2.12 "After" column is left for `/flow:sync`, as this worksheet requires.
+- Chapter spec section 2.12 carries the After column from this table.
 
 [^chapter-spec]: [Chapter spec](../spec.md) — threat table, measurement plan, and documentation plan.

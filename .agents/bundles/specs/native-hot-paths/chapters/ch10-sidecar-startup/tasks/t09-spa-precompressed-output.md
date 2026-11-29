@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Precompressed static SPA output
 description: Run the native precompression pass in the static SPA export before the ownership manifest is written, behind a BuildConfig.precompress setting that defaults to on.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: export-tests-with-real-bun-and-native-bundler
 worksheet_format: compact
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 80
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

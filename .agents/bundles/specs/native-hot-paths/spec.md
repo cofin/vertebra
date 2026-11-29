@@ -4,12 +4,12 @@ flow_id: native-hot-paths
 title: Native hot paths and protocol naming
 description: Move agent, MCP, A2A, realtime, and asset hot paths onto the Rust runtime, remove Python per-request waste, and rename version-relative symbols on feat/agents-update.
 status: draft
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: true
 chapters: [ch01-protocol-naming, ch02-sse-framing-and-broker, ch03-mcp-request-path, ch04-a2a-request-path, ch05-agent-turn-streaming, ch06-native-sse-hub, ch07-native-outbound-http, ch08-native-realtime-auth, ch09-discovery-and-assets, ch10-sidecar-startup, ch11-client-realtime, ch12-a2a-native-grpc]
-current_chapter: ch01-protocol-naming
+current_chapter: ch03-mcp-request-path
 current_task: null
 parent_flow: null
 chapter_id: null
@@ -124,7 +124,7 @@ Fixing only Python paths leaves the largest costs in place. Deferring Rust work 
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/9 files documented]
+[9/9 files documented]
 
 - `docs/reference/mcp.md`, `docs/reference/agent.md`, `docs/usage/agent-protocols.md`, `docs/usage/a2a-and-workflows.md`
 - `docs/usage/queues-and-realtime.md`, `docs/usage/native-webview.md`, `docs/reference/typescript-client.md`
@@ -150,18 +150,18 @@ Fixing only Python paths leaves the largest costs in place. Deferring Rust work 
 
 ## 5. Implementation Plan
 
-- [ ] ch01-protocol-naming — Rename version-relative symbols (chapters/ch01-protocol-naming/spec.md)
-- [ ] ch02-sse-framing-and-broker — Byte framing and lossless replay (chapters/ch02-sse-framing-and-broker/spec.md)
-- [ ] ch03-mcp-request-path — MCP per-request costs (chapters/ch03-mcp-request-path/spec.md)
-- [ ] ch04-a2a-request-path — A2A per-request costs (chapters/ch04-a2a-request-path/spec.md)
-- [ ] ch05-agent-turn-streaming — Turn plumbing and workflow persistence (chapters/ch05-agent-turn-streaming/spec.md)
-- [ ] ch06-native-sse-hub — Rust SSE hub for agent streams (chapters/ch06-native-sse-hub/spec.md)
-- [ ] ch07-native-outbound-http — Native HTTP client and provider streams (chapters/ch07-native-outbound-http/spec.md)
-- [ ] ch08-native-realtime-auth — Authorized WebSockets on the ingress (chapters/ch08-native-realtime-auth/spec.md)
-- [ ] ch09-discovery-and-assets — Discovery cache and asset serving (chapters/ch09-discovery-and-assets/spec.md)
-- [ ] ch10-sidecar-startup — Sidecar launch and build output (chapters/ch10-sidecar-startup/spec.md)
-- [ ] ch11-client-realtime — TypeScript client fixes (chapters/ch11-client-realtime/spec.md)
-- [ ] ch12-a2a-native-grpc — A2A gRPC on the ingress (chapters/ch12-a2a-native-grpc/spec.md)
+- [x] [b45d97e1] ch01-protocol-naming — Rename version-relative symbols (chapters/ch01-protocol-naming/spec.md)
+- [x] [c1bf5e7c] ch02-sse-framing-and-broker — Byte framing and lossless replay (chapters/ch02-sse-framing-and-broker/spec.md)
+- [~] ch03-mcp-request-path — MCP per-request costs (chapters/ch03-mcp-request-path/spec.md)
+- [x] [fa1fc070] ch04-a2a-request-path — A2A per-request costs (chapters/ch04-a2a-request-path/spec.md)
+- [~] ch05-agent-turn-streaming — Turn plumbing and workflow persistence (chapters/ch05-agent-turn-streaming/spec.md)
+- [~] ch06-native-sse-hub — Rust SSE hub for agent streams (chapters/ch06-native-sse-hub/spec.md)
+- [~] ch07-native-outbound-http — Native HTTP client and provider streams (chapters/ch07-native-outbound-http/spec.md)
+- [x] [4341f381] ch08-native-realtime-auth — Authorized WebSockets on the ingress (chapters/ch08-native-realtime-auth/spec.md)
+- [~] ch09-discovery-and-assets — Discovery cache and asset serving (chapters/ch09-discovery-and-assets/spec.md)
+- [x] [6136d5a6] ch10-sidecar-startup — Sidecar launch and build output (chapters/ch10-sidecar-startup/spec.md)
+- [x] [8bb5661b] ch11-client-realtime — TypeScript client fixes (chapters/ch11-client-realtime/spec.md)
+- [~] ch12-a2a-native-grpc — A2A gRPC on the ingress (chapters/ch12-a2a-native-grpc/spec.md)
 
 ### Chapter Recovery Checkpoint
 
@@ -169,7 +169,16 @@ Run the chapter's targeted test files and the lint for its languages in under 60
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All twelve chapters are planned and none is started. ch01 runs first because it renames symbols every later chapter touches. ch02 through ch05 and ch09 through ch11 then run on separate files. ch06, ch07, and ch08 add `_vertebra` symbols and run one at a time. ch12 follows ch04 and ch06.
+Six chapters are completed: ch01, ch02, ch04, ch08, ch10, and ch11. Six chapters are active, each with landed code and named remaining items:
+
+- ch03 t02: restate the dispatch-saving bound through `/flow:revise`.
+- ch05 t02 and t07: measure native Interactions accumulation and quiet-host `load` latency, or restate the bounds.
+- ch06 t04 and t09: record the `server_throughput` comparison; run shared mode against live Redis and Valkey and record its caller cost.
+- ch07 t13 and t14: record the 1,000-call webhook and `tools/call` measurements.
+- ch09 t02, t04, t09, t10, and t11: quiet-host discovery and `frontend_miss` runs, a release-build RSS re-measurement, a `begin_authentication` revise, and the unowned `subdomains.md` knowledge update.
+- ch12 t03, t04, t06, and t07: release-build `closed` and benchmark runs, a native-sink route comparison, and router path parameters on `Request`.
+
+No chapter or task is deferred. Correctness and quality review run before `/flow:finish`.
 
 [^research]: [Branch hot-path and naming review](../../research/native-hot-paths_20261128.md).
 [^guidelines]: [Product and engineering guidelines](../../product/product-guidelines.md).

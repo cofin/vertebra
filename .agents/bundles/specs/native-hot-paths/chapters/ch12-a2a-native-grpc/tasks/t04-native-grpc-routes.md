@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Add native gRPC route helpers
 description: Add grpc_unary_route and grpc_stream_route, which decode one protobuf request, drive GrpcResponseStream, map errors to trailers, enforce grpc-timeout, and stop on client close.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: stream-sink-unit-tests
 worksheet_format: full
@@ -140,5 +140,6 @@ Verification: `pytest test_grpc_service.py test_runner.py` (all pass; 12 new rou
 
 Measured (debug extension, Python no-op stream sink, 50,000 calls, best of 5, load average 11–12): native `grpc_unary_route` echo 12.1 µs per call; `GrpcServiceRegistry.handle_asgi` 4.9–5.0 µs per call. The acceptance check fails under this harness: the native path pays two Python sink callbacks per call (GIL re-attach and list building), while the ASGI path's `send` is a no-op coroutine. Under the same sink `reply` alone is about 5.4 µs. The production comparison belongs to t07's live benchmark.
 
+- Remaining: the acceptance comparison. With the Python no-op sink, the native route pays two sink callbacks per call that the ASGI path does not, so the harness cannot show the native path's cost. Time both paths with a native no-op stream sink (or through the live server) and record them here; the native route must be faster. The route helpers are in `9ca1c7e4`.
 
 [^chapter-spec]: [Chapter spec](../spec.md).

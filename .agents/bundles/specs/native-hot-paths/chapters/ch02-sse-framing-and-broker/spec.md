@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: SSE framing and broker
 description: Build SSE frames from bytes, make broker replay lossless with an explicit gap signal, make the broker safe across loops and threads, and replace the cache list rewrite with per-frame slots.
 status: draft
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -16,7 +16,7 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: null
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: c1bf5e7c
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:34:00Z"}
 verified: []
@@ -170,7 +170,7 @@ Replacing `MemoryObjectReceiveStream` in `replay_subscription` breaks the `A2ASe
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/2 files documented]
+[2/2 files documented]
 
 - `.agents/bundles/knowledge/domains/agent/mcp-limitations.md` — the two bullets on `SseStreamBroker` and `CacheSseStreamBroker` state the slot layout, the gap signal, and worker-local fan-out (t07).
 - `.agents/bundles/knowledge/domains/agent/mcp-and-a2a-protocol-harness.md` — the `mcp-sse` source title names per-frame slots (t07).
@@ -195,13 +195,13 @@ No page under `docs/` names the broker API.
 
 Every task edits `sse.py`, so the tasks run in order.
 
-- [ ] t01 — Byte framing in `SseFrame.encode` (tasks/t01-byte-framing.md)
-- [ ] t02 — Sequence cursors and the replay gap marker (tasks/t02-replay-cursor-and-gap-marker.md)
-- [ ] t03 — Lossless `follow` and `open_stream` (tasks/t03-lossless-follow-streams.md)
-- [ ] t04 — Lock and loop-affine wake (tasks/t04-loop-and-thread-safety.md)
-- [ ] t05 — Worker-unique event ids (tasks/t05-event-id-sequence.md)
-- [ ] t06 — Per-frame shared replay slots (tasks/t06-shared-replay-slots.md)
-- [ ] t07 — Replay write-behind for I/O stores (tasks/t07-replay-write-behind.md)
+- [x] [b45d97e1] t01 — Byte framing in `SseFrame.encode` (tasks/t01-byte-framing.md)
+- [x] [b45d97e1] t02 — Sequence cursors and the replay gap marker (tasks/t02-replay-cursor-and-gap-marker.md)
+- [x] [b45d97e1] t03 — Lossless `follow` and `open_stream` (tasks/t03-lossless-follow-streams.md)
+- [x] [a0ec13b2] t04 — Lock and loop-affine wake (tasks/t04-loop-and-thread-safety.md)
+- [x] [a0ec13b2] t05 — Worker-unique event ids (tasks/t05-event-id-sequence.md)
+- [x] [c1bf5e7c] t06 — Per-frame shared replay slots (tasks/t06-shared-replay-slots.md)
+- [x] [c1bf5e7c] t07 — Replay write-behind for I/O stores (tasks/t07-replay-write-behind.md)
 
 ### Chapter Recovery Checkpoint
 
@@ -219,7 +219,7 @@ The `mypy src/py/vertebra/agent` run proves C8 for the call sites owned by ch03 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Seven tasks are planned and none is started. The chapter waits on ch01. Call-site adoption in MCP, A2A, the chat controller, and the runtime is listed in `planner-notes.md` for ch03, ch04, and ch05.
+All seven tasks are completed. Byte framing, sequence cursors, and lossless `follow` streams are in `b45d97e1`; the lock and loop-affine wake, worker-unique event ids, and shared replay slots are in `a0ec13b2`; bounded cursor resolution and off-loop replay reads are in `c1bf5e7c`. `open_stream` and ch06 `SseAttachStream` deliver frames published before `close_session` and then stop, while a `follow` subscription stops at once. The free-threaded matrix run applies once `.venv-ft` exists.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 3.
 [^root-spec]: [Root spec](../../spec.md), requirement R2 and section 2.2.

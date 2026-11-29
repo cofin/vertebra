@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Compute JSON-RPC call shapes at registration
 description: Add CallableShape and callable_shape to agent/core/jsonrpc.py and make JSONRPCRouter dispatch from a shape stored at register time.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: tdd
 worksheet_format: compact
@@ -101,6 +101,8 @@ t=timeit.timeit(lambda: loop.run_until_complete(run()), number=1); print(t/n*1e6
 - The predicate matches an annotation object whose `__name__` is `AgentContext`; `AgentContext | None` is a union without `__name__` and does not match, as before.
 - Measurement, no-op async handler, 20000 dispatches, minimum of 7 (load average 5–28 during the run): 4.41 µs before, 0.53 µs after. The whole dispatch cost less than the 5 µs gain the acceptance line names; the saving is 3.9 µs.
 - Verified: ruff, mypy, pyright clean on `jsonrpc.py` and the test file; `test_core_and_observability.py` passes.
+
+- Remaining: the 5 µs acceptance bound exceeds the whole pre-change dispatch (4.41 µs), so no change can meet it as written. The dispatch now costs 0.53 µs. `/flow:revise ch03-mcp-request-path` restates the bound against the measured baseline, after which this task closes at `11dfa042`.
 
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 3.
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.4.

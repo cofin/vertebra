@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Static and discovery serving benchmark
 description: Add a Criterion bench that drives discovery and asset requests through the public dispatch entry and record the baseline numbers.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: benchmark
 worksheet_format: compact
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 170
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 843fb8ec
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

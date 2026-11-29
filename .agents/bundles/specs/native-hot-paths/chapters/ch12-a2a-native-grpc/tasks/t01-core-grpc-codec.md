@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Move the gRPC wire codec to vertebra-core
 description: Relocate gRPC status, frame, percent-encoding, and timeout code into vertebra-core so the PyO3 crate can use it, with vertebra-http re-exporting the same names.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: existing-rust-tests-unchanged-plus-core-tests
 worksheet_format: compact
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 120
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch12-a2a-native-grpc/spec.md

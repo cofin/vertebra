@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: ProtoJSON wire structs and golden fixtures
 description: Add SDK-free msgspec structs shaped like A2A 1.0.1 ProtoJSON, converters to and from the service models, and golden fixtures proving equality with the protobuf path.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: golden-fixtures-against-protobuf-oracle
 worksheet_format: full
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 320
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 60b84ac5
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md

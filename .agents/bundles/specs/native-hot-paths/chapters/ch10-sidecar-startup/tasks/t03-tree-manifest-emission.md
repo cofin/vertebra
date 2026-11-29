@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Tree manifest emission
 description: Emit the VTBTREE1 per-file manifest for the staged sidecar tree and pass its path and digest to the launcher build.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: byte-level-format-tests-plus-end-to-end-sidecar-test
 worksheet_format: full
@@ -22,7 +22,7 @@ tests:
 estimated_loc: 110
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

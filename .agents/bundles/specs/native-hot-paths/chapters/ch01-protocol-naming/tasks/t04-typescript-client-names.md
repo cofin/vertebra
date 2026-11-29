@@ -5,7 +5,7 @@ chapter_id: ch01-protocol-naming
 title: Rename TypeScript client symbols
 description: Apply the MCP and A2A rename map to the TypeScript agent client and its tests, with new option values and no accepted old values.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: existing-tests-under-new-names
 worksheet_format: compact
@@ -21,7 +21,7 @@ tests:
 estimated_loc: 90
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch01-protocol-naming/spec.md

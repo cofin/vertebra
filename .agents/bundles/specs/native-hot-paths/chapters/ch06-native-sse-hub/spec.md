@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: Native SSE hub for agent streams
 description: Bind the Rust SSE hub to Python so MCP, A2A, and chat-controller streams publish once and fan out, replay, and close in the ingress in both runtime topologies.
 status: draft
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -15,7 +15,7 @@ depends_on_chapters: [ch02-sse-framing-and-broker, ch03-mcp-request-path, ch04-a
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: null
+current_task: "native-hot-paths:ch06:t04"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
@@ -383,7 +383,7 @@ A dedicated bridge sink for publishes would need a second SHM path, and the 256-
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/5 files documented]
+[5/5 files documented]
 
 - `docs/usage/agent-protocols.md` — hub transport, native mount requirement, shared mode
 - `docs/usage/queues-and-realtime.md` — scoped topics against the public SSE route
@@ -409,19 +409,19 @@ Task t13 writes these.
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Control frame wire and detach queue (tasks/t01-control-frame-wire.md)
-- [ ] t02 — Scoped topics, byte framing, and replay (tasks/t02-hub-scoped-topics.md)
-- [ ] t03 — Owner limits, eviction, and detach notices (tasks/t03-hub-limits-and-eviction.md)
-- [ ] t04 — Dispatcher and server binding (tasks/t04-dispatcher-hub-binding.md)
-- [ ] t05 — `_vertebra` binding and marker dispatch (tasks/t05-vertebra-sse-binding.md)
-- [ ] t06 — Capped append in cache stores (tasks/t06-capped-append-store.md)
-- [ ] t07 — Broker `attach` and capped replay (tasks/t07-broker-attach-and-capped-replay.md)
-- [ ] t08 — Hub broker and transport selection (tasks/t08-hub-stream-broker.md)
-- [ ] t09 — Shared mode for multi-ingress (tasks/t09-hub-shared-mode.md)
-- [ ] t10 — MCP streams on the hub (tasks/t10-mcp-streams-on-hub.md)
-- [ ] t11 — A2A streams on the hub (tasks/t11-a2a-streams-on-hub.md)
-- [ ] t12 — Controller turn streams on the hub (tasks/t12-controller-turn-streams.md)
-- [ ] t13 — Real-server test, measurements, and docs (tasks/t13-real-server-evidence.md)
+- [x] [f77a6fe2] t01 — Control frame wire and detach queue (tasks/t01-control-frame-wire.md)
+- [x] [f77a6fe2] t02 — Scoped topics, byte framing, and replay (tasks/t02-hub-scoped-topics.md)
+- [x] [f77a6fe2] t03 — Owner limits, eviction, and detach notices (tasks/t03-hub-limits-and-eviction.md)
+- [~] t04 — Dispatcher and server binding (tasks/t04-dispatcher-hub-binding.md)
+- [x] [f77a6fe2] t05 — `_vertebra` binding and marker dispatch (tasks/t05-vertebra-sse-binding.md)
+- [x] [fa1fc070] t06 — Capped append in cache stores (tasks/t06-capped-append-store.md)
+- [x] [fa1fc070] t07 — Broker `attach` and capped replay (tasks/t07-broker-attach-and-capped-replay.md)
+- [x] [fa1fc070] t08 — Hub broker and transport selection (tasks/t08-hub-stream-broker.md)
+- [~] t09 — Shared mode for multi-ingress (tasks/t09-hub-shared-mode.md)
+- [x] [fa1fc070] t10 — MCP streams on the hub (tasks/t10-mcp-streams-on-hub.md)
+- [x] [6952595d] t11 — A2A streams on the hub (tasks/t11-a2a-streams-on-hub.md)
+- [x] [fa1fc070] t12 — Controller turn streams on the hub (tasks/t12-controller-turn-streams.md)
+- [x] [e99876d6] t13 — Real-server test, measurements, and docs (tasks/t13-real-server-evidence.md)
 
 Order: t01 → t02 → t03 → t04 → t05 → t07 → t08 → t09 → t10 → t11 → t12 → t13. t06 touches only `vertebra/cache` and can run beside t01 through t05.
 
@@ -439,7 +439,7 @@ Run `make dev` only when Rust changed since the last build. The other commands f
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All thirteen tasks are pending. No code exists for the control frames, the scoped hub map, the `_vertebra` binding, or capped append. The chapter waits for ch02, ch03, and ch04.
+Eleven of thirteen tasks are completed, in `f77a6fe2` (runtime), `fa1fc070` (Python brokers and consumers), `6952595d` (A2A v1.0 streams), `01537719` (relayed-event and drain fixes), and `e99876d6` (docs split). t04 is in progress: the `server_throughput` before/after comparison is not recorded. t09 is in progress: shared mode has no live Redis or Valkey run (Docker is unavailable on this host), and its 100 µs-append caller measurement is not recorded.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 7.
 [^root]: [Root spec](../../spec.md), requirement R6 and section 2.2.

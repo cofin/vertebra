@@ -5,7 +5,7 @@ chapter_id: ch11-client-realtime
 title: Jitter after cap and stable-open reset
 description: Apply equal jitter after the backoff cap and reset reconnect attempts only after a connection stays open.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -32,7 +32,7 @@ tests:
 estimated_loc: 150
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

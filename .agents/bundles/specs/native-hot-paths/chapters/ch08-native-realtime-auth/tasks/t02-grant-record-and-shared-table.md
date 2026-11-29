@@ -5,7 +5,7 @@ chapter_id: ch08-native-realtime-auth
 title: Grant record and shared grant table
 description: Add the grant record, its byte codec, a non-evicting ShmCache insert, and the cross-process one-shot grant table to vertebra-core.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 330
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 843fb8ec
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch08-native-realtime-auth/spec.md

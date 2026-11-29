@@ -5,7 +5,7 @@ chapter_id: ch11-client-realtime
 title: Offline delta queue keyed by field
 description: Keep one queued delta per field and bound the offline queue.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 90
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

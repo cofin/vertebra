@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Exports, docs, and knowledge
 description: Export the new agent symbols and bring the usage guide, API reference, and agent knowledge chapter in line with the turn relay, session owner, store contract, and parallel workflow steps.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: import-check-plus-doc-example-review
 worksheet_format: compact
@@ -33,7 +33,7 @@ tests:
 estimated_loc: 90
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 86c4f6f8
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md

@@ -5,7 +5,7 @@ chapter_id: ch08-native-realtime-auth
 title: Worker realtime operations and mount ingress methods
 description: Answer open, frame, recheck, and close operations in the Python worker, add the ingress methods to LiveStateTicketMount, and insert tickets through realtime_grant_put.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -32,7 +32,7 @@ tests:
 estimated_loc: 420
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 3dac329b
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch08-native-realtime-auth/spec.md

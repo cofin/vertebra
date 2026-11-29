@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Wire history memo for Anthropic, Bedrock, and Responses
 description: Reuse per-message wire fragments in the Anthropic, Bedrock, and Responses history builders through WireHistoryMemo.
 status: draft
-state: pending
+state: completed
 priority: low
 verification_strategy: payload-equality-tests-plus-history-timing
 worksheet_format: compact
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 110
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md

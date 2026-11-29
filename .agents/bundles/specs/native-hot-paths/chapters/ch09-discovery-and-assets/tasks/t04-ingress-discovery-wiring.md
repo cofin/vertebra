@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Ingress startup read and change sink
 description: Read App.discovery_documents at ingress startup, install the embedded discovery sink, and drain the shared-memory withdraw channel.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: unit-test
 worksheet_format: compact
@@ -123,5 +123,7 @@ cargo build --manifest-path src/rs/Cargo.toml -p vertebra-http --bin vertebra-se
 - Verified: `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,http3,compression --lib -- discovery` (10 passed), `--test it mcp_discovery_bridge` (5 passed, including `shm_withdraw_forwarder_removes_changed_document` and `shm_withdraw_forwarder_stops_on_shutdown`), `cargo build -p vertebra-http --bin vertebra-server` (builds). Clippy: see the t02 note; no ch09 file warns.
 - `discovery_get` after t04: 521.31 ns and 572.48 ns on a machine at load average 46 and 26. No quiet after-t02 number exists, so the 15 percent comparison cannot be made from these runs.
 - End-to-end check: `vtb run` on an app mounting associations, an `AgentPlugin` with an MCP server card, and A2A with `base_url`, served by a debug `vertebra-server` built with `PYO3_PYTHON=.venv/bin/python` in a scratch target directory (the shared `src/rs/target` binary links the system Python 3.13 framework and cannot start this venv). `DiscoveryDocument.response` was patched in the app module to log each call. `/.well-known/assetlinks.json`, `/mcp/server-card`, `/.well-known/mcp.json`, and `/.well-known/agent-card.json` returned 200 with the Python-computed ETags; `If-None-Match` on the association document returned 304; the patched method logged zero calls across those requests and 40,000 load requests.
+
+- Remaining: the `discovery_get` comparison against a quiet after-t02 number, which t02 records first. The wiring code and tests are in `766d0986`.
 
 [^topologies]: [Runtime topologies and Python embedding](../../../../../knowledge/architecture/runtime/topologies-and-embedding.md).

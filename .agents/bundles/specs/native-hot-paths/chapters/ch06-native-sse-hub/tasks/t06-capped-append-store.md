@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Capped append in cache stores
 description: Add atomic append_capped, read_capped, and delete_capped to the sync and async cache stores for memory, Redis, and Valkey.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -29,7 +29,7 @@ tests:
 estimated_loc: 260
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: fa1fc070
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md

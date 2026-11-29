@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Linear Anthropic block accumulation
 description: Accumulate Anthropic text, thinking, and signature deltas in fragment lists and join once per content block.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: wire-level-provider-tests-plus-timing-script
 worksheet_format: compact
@@ -21,7 +21,7 @@ tests:
 estimated_loc: 45
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md

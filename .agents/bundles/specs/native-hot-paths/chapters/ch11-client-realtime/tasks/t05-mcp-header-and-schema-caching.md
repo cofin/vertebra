@@ -5,7 +5,7 @@ chapter_id: ch11-client-realtime
 title: MCP header and schema caching
 description: Filter reserved MCP headers once per client, walk each tool schema once, and share one McpClient per WebMCP endpoint.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: unit
 worksheet_format: compact
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 120
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

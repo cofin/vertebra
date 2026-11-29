@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Encode the event key scope through serializers
 description: Replace stdlib json.dumps in the MCP events binding key derivation with the sorted-order encoder in vertebra.utils.serializers.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: tdd
 worksheet_format: compact
@@ -22,7 +22,7 @@ tests:
 estimated_loc: 40
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

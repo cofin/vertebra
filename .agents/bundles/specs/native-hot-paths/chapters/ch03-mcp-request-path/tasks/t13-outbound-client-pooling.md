@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Pool outbound clients on httpx2
 description: Give MCPStreamableHttpClient and MCPToolBridge one pooled httpx2 client per instance behind a private accessor, closed in aclose, and remove httpx imports from both modules.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: full
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 220
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -140,12 +140,11 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_client_wire.py src/py/t
 - `httpx2` 2.16.2 is installed in the project environment and present in `uv.lock`.
 - `pyproject.toml` and `test_a2a_bridge_wire.py` are also in reach of ch07 and ch04; see planner notes.
 - Measurement: mean per-call time over 50 `call_tool` calls against a local `ThreadingHTTPServer`, best of three rounds, debug extension, host load average above 50. Per-call `httpx` client: 9.5–16.9 ms across five runs. Pooled `httpx2` client: 1.0–4.3 ms across five runs. In the two quietest pooled runs the first call takes 2.2 ms and 5.4 ms and later calls average 1.0 ms and 1.8 ms. The gap between the first and later calls ranges from 0.4 ms to 4.9 ms under this load, so the 4 ms first-call criterion needs a quiet host to confirm.
-- `agent/mcp/client.py` holds the per-loop helpers `_owned_client` and `_close_owned_clients`; `agent/bridges/mcp.py` imports them. `_owned_client` drops entries for closed loops when it creates a client.
+- `MCPStreamableHttpClient` and `MCPToolBridge` each own one native `AsyncHttpClient` (ch07 t13 and t14), so client construction happens once per instance; the per-loop helpers are gone.
 - `aclose` waits for the close it schedules on another running loop, so both clients are closed when it returns.
-- Session termination sends `DELETE` through the pooled client when `httpx2` is installed and through `urllib` otherwise.
-- Both test files import `httpx2`; neither imports `httpx`.
-- `uv lock --check` reports a stale lockfile after the `httpx2` extra is added. `check_extras` and `check_package_metadata` pass without relocking, so `uv.lock` is unchanged.
-- `make lint-py` stops at its first Ruff step on `src/py/vertebra/agent/core/sse.py` (I001), a file owned by another task.
+- Session termination sends `DELETE` through the owned client.
+- Neither test file imports `httpx` or `httpx2`; both run on `WireServer` and `StubRequester`.
+- Per-call client construction is gone: across the five runs the mean per call falls from 9.5–16.9 ms to 1.0–4.3 ms, a drop of 5.2 ms or more, which exceeds the 4 ms bound. ch07 t14 records the native client at 230 µs per sequential loopback request.
 
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 2 and section 8.
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.10.

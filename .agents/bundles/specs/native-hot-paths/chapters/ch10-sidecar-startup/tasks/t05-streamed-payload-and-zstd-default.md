@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Streamed payload and zstd sidecar default
 description: Stream the tar into the compressor with incremental SHA-256 and threaded zstd for both onefile builders, and make zstd the default compression for Tauri sidecars.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: existing-packaging-tests-plus-determinism-and-memory-tests
 worksheet_format: compact
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 170
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

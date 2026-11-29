@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Agent card memo and early 304
 description: Memoize the agent card bytes and ETag per origin and registry generation, and answer If-None-Match before building, signing, or hashing.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: card-endpoint-tests-with-build-counter
 worksheet_format: compact
@@ -26,7 +26,7 @@ tests:
 estimated_loc: 120
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 60b84ac5
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md

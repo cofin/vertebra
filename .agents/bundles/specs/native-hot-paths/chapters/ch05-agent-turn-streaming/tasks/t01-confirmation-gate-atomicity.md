@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Make ConfirmationGate atomic
 description: Guard every ConfirmationGate ticket read and write with one thread lock so a single-use approval is consumed exactly once on free-threaded Python, and consume a tool batch all-or-nothing.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: threaded-race-test-at-public-seam
 worksheet_format: full
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 110
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md

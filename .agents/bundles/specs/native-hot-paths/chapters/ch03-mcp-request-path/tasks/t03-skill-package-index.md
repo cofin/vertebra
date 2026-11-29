@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Cache the skill package index per catalog change
 description: Build skill packages, nested-file merges, resource maps, and manifest entries once per SkillCatalog change and store listener call shapes at add_listener.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: compact
@@ -22,7 +22,7 @@ tests:
 estimated_loc: 200
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

@@ -6,7 +6,7 @@ chapter_id: ch08-native-realtime-auth
 title: Native realtime authorization
 description: Run authorized LiveState WebSockets on the Vertebra ingress with an ingress-owned ticket store, per-connection Python authorization, and GIL-free fan-out, and fix the ASGI mount in place.
 status: draft
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -16,7 +16,7 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: null
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: 4341f381
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
 verified: []
@@ -405,7 +405,7 @@ In SHM mode with an initialized ring transport, `pubsub_publish_bytes` sends ord
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/5 files documented]
+[5/5 files documented]
 
 - `docs/usage/queues-and-realtime.md` — the authenticated LiveState section uses `App.mount` on the Vertebra ingress as the primary example; the third-party ASGI host becomes a short secondary note.
 - `docs/usage/native-webview.md` and `docs/usage/native-webview-identity.md` — links and wording match the new primary path.
@@ -430,17 +430,17 @@ In SHM mode with an initialized ring transport, `pubsub_publish_bytes` sends ord
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Fix the ASGI mount in place (tasks/t01-asgi-mount-in-place.md)
-- [ ] t02 — Grant record and shared grant table (tasks/t02-grant-record-and-shared-table.md)
-- [ ] t03 — Ingress grant store, handshake checks, private topics (tasks/t03-ingress-grant-store-and-handshake.md)
-- [ ] t04 — `realtime_grant_put` FFI and stubs (tasks/t04-grant-put-ffi.md)
-- [ ] t05 — Mount configuration, server state, and startup wiring (tasks/t05-mount-config-and-startup.md)
-- [ ] t06 — Authorized upgrade and connection task (tasks/t06-upgrade-and-connection-task.md)
-- [ ] t07 — Worker realtime operations and mount ingress methods (tasks/t07-worker-realtime-operations.md)
-- [ ] t08 — Offload plan registration (tasks/t08-offload-registration.md)
-- [ ] t09 — SHM publications above one slot (tasks/t09-shm-publication-stream.md)
-- [ ] t10 — Real-server test and fan-out measurement (tasks/t10-real-server-test-and-measurement.md)
-- [ ] t11 — Docs and knowledge (tasks/t11-docs-and-knowledge.md)
+- [x] [3dac329b] t01 — Fix the ASGI mount in place (tasks/t01-asgi-mount-in-place.md)
+- [x] [843fb8ec] t02 — Grant record and shared grant table (tasks/t02-grant-record-and-shared-table.md)
+- [x] [3dac329b] t03 — Ingress grant store, handshake checks, private topics (tasks/t03-ingress-grant-store-and-handshake.md)
+- [x] [3dac329b] t04 — `realtime_grant_put` FFI and stubs (tasks/t04-grant-put-ffi.md)
+- [x] [3dac329b] t05 — Mount configuration, server state, and startup wiring (tasks/t05-mount-config-and-startup.md)
+- [x] [4341f381] t06 — Authorized upgrade and connection task (tasks/t06-upgrade-and-connection-task.md)
+- [x] [3dac329b] t07 — Worker realtime operations and mount ingress methods (tasks/t07-worker-realtime-operations.md)
+- [x] [3dac329b] t08 — Offload plan registration (tasks/t08-offload-registration.md)
+- [x] [3dac329b] t09 — SHM publications above one slot (tasks/t09-shm-publication-stream.md)
+- [x] [3dac329b] t10 — Real-server test and fan-out measurement (tasks/t10-real-server-test-and-measurement.md)
+- [x] [3dac329b] t11 — Docs and knowledge (tasks/t11-docs-and-knowledge.md)
 
 Order: t01, t02, and t09 start together. t03 and t04 follow t02 and run together. t05 follows t03, t04, and t09, because t09 and t05 both edit `main.rs`. t06 follows t05. t07 follows t01 and t04. t08 follows t07. t10 follows t06, t08, and t09. t11 follows t10.
 
@@ -457,7 +457,7 @@ make lint-all
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The chapter is planned and no task is started. Eleven tasks cover every item of research section 9 and the SHM size limit and topic exposure found while reading the code. The embedded multi-process refusal and the stricter consume rule are recorded as open questions in `planner-notes.md`.
+All eleven tasks are completed. The grant table and ingress grant store are in `843fb8ec`, the authorized upgrade, worker operations, and real-server test in `3dac329b`, the per-request TLS marker in `4341f381`, and the macOS cross-process wait fix in `ba0cc261`. The embedded multi-process refusal and the stricter consume rule stay recorded as open questions in `planner-notes.md`.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 9.
 [^root-spec]: [Root spec](../../spec.md), requirement R8 and section 2.2.

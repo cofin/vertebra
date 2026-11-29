@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Register A2A methods as native routes
 description: Add mount_a2a_grpc, which serves all eleven lf.a2a.v1.A2AService methods through the native gRPC route helpers with the grpcio binding's metadata, identity, and status rules.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: stream-sink-unit-tests-against-real-service
 worksheet_format: full
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 280
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 9ca1c7e4
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch12-a2a-native-grpc/spec.md

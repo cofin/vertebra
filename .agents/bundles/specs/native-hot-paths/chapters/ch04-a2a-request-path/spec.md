@@ -6,7 +6,7 @@ chapter_id: ch04-a2a-request-path
 title: A2A request path
 description: Index the A2A task store, decode and encode A2A 1.0 JSON through ProtoJSON-shaped msgspec structs, make task streams event-driven, queue webhook delivery, memoize the agent card, and close stream buffers.
 status: draft
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -16,7 +16,7 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: null
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: fa1fc070
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:34:41Z"}
 verified: []
@@ -381,18 +381,18 @@ t12 writes the three updates after the code tasks land.
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Sorted-order JSON encode and card signing (tasks/t01-sorted-json-encode.md)
-- [ ] t02 — Task store indexes and listeners (tasks/t02-task-store-indexes.md)
-- [ ] t03 — ProtoJSON wire structs and golden fixtures (tasks/t03-protojson-wire-structs.md)
-- [ ] t04 — Chat controller stream expiry order (tasks/t04-controller-stream-expiry.md)
-- [ ] t05 — Event-driven task streams and buffer cleanup (tasks/t05-event-driven-task-streams.md)
-- [ ] t06 — Webhook delivery queue and pooled clients (tasks/t06-webhook-delivery-queue.md)
-- [ ] t07 — Digest, task listing, and 0.3 store costs (tasks/t07-service-request-costs.md)
-- [ ] t08 — Model operations and single-owner streams (tasks/t08-sdk-model-operations.md)
-- [ ] t09 — Route plumbing and request-task rule (tasks/t09-route-request-plumbing.md)
-- [ ] t10 — JSON bindings on wire structs (tasks/t10-json-bindings-on-wire-structs.md)
-- [ ] t11 — Agent card memo and early 304 (tasks/t11-agent-card-memo.md)
-- [ ] t12 — Plugin lifecycle and documentation (tasks/t12-plugin-lifecycle-and-docs.md)
+- [x] [b45d97e1] t01 — Sorted-order JSON encode and card signing (tasks/t01-sorted-json-encode.md)
+- [x] [b45d97e1] t02 — Task store indexes and listeners (tasks/t02-task-store-indexes.md)
+- [x] [60b84ac5] t03 — ProtoJSON wire structs and golden fixtures (tasks/t03-protojson-wire-structs.md)
+- [x] [60b84ac5] t04 — Chat controller stream expiry order (tasks/t04-controller-stream-expiry.md)
+- [x] [fa1fc070] t05 — Event-driven task streams and buffer cleanup (tasks/t05-event-driven-task-streams.md)
+- [x] [60b84ac5] t06 — Webhook delivery queue and pooled clients (tasks/t06-webhook-delivery-queue.md)
+- [x] [60b84ac5] t07 — Digest, task listing, and 0.3 store costs (tasks/t07-service-request-costs.md)
+- [x] [60b84ac5] t08 — Model operations and single-owner streams (tasks/t08-sdk-model-operations.md)
+- [x] [1e87eea3] t09 — Route plumbing and request-task rule (tasks/t09-route-request-plumbing.md)
+- [x] [9855de07] t10 — JSON bindings on wire structs (tasks/t10-json-bindings-on-wire-structs.md)
+- [x] [60b84ac5] t11 — Agent card memo and early 304 (tasks/t11-agent-card-memo.md)
+- [x] [60b84ac5] t12 — Plugin lifecycle and documentation (tasks/t12-plugin-lifecycle-and-docs.md)
 
 ### Task order
 
@@ -424,7 +424,7 @@ No Rust file changes in this chapter, so `make dev` is not needed.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All twelve tasks are pending. The chapter waits for ch01 and ch02. Three contracts leave this chapter: `encode_json_sorted` for ch03, the `_enter_request_task` rule for ch03, and the dispatcher's `_client` accessor for ch07. ch06 swaps the broker behind the methods in 2.7, ch09 calls `register_in_discovery_cache`, and ch12 keeps using the `on_*` protobuf methods.
+All twelve tasks are completed. The A2A request path is in `b45d97e1`, `60b84ac5`, and `1e87eea3`; the RPC span cost is in `ce1bae3b` and `9855de07`; event publication moves to the native hub in `fa1fc070` (ch06), which meets the t05 5× publish target. The residual t09 plumbing target (1.11 µs against 1.0 µs) needs router-matched path parameters on `Request`, which ch12 t06 owns.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 5.
 [^root-spec]: [Root spec](../../spec.md), requirements R4 and R13.

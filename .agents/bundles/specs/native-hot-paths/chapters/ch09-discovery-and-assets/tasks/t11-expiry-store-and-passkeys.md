@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Expiry store and passkey options
 description: Add a heap-ordered bounded expiry store, move the passkey challenge store onto it, and build passkey options without a JSON round trip.
 status: draft
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: unit-test
 worksheet_format: full
@@ -161,5 +161,8 @@ PY
 - `begin_authentication` costs 9.03 µs per call with the JSON round trip and 5.75 µs with `_request_options` (minimum of 25 interleaved rounds of 5,000 calls, `PasskeyMemoryStore(max_pending=10_000)`, host load average above 60). The saving is 3.3 µs. The 8 µs target exceeds what the round trip costs: `decode_json(options_to_json(options))` alone measures 2.4 µs and the whole call measures 8–9 µs.
 - `webauthn.options_to_json` emits `excludeCredentials: []` and `allowCredentials: []`, which `_CreationOptions` and `_RequestOptions` do not carry. `test_options_match_webauthn_json_encoding` asserts each list is empty, removes it, and compares the rest against the encoded JSON of `start.public_key`, because `msgspec.to_builtins` keeps `pub_key_cred_params` as a tuple.
 - `PasskeyMemoryStore._max_pending` is removed; the capacity lives in the `ExpiringStore`.
+
+- `put_challenge` at capacity meets its bound: 189.37 µs before and 0.71 µs after.
+- Remaining: the `begin_authentication` bound asks for 8 µs saved, and the JSON round trip this task removes costs 2.4 µs out of a 9 µs call, so no change can meet it as written. The measured saving is 3.3 µs. `/flow:revise ch09-discovery-and-assets` restates the bound, after which this task closes at `b45d97e1`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), sections 9 and 10.

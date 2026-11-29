@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Report client close to stream producers
 description: Tell the worker that owns a response stream when the client closes it, in embedded and SHM topologies, and expose it through GrpcResponseStream.closed.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: rust-registry-tests-and-live-topology-test
 worksheet_format: full
@@ -151,5 +151,6 @@ Verification: `cargo test -p vertebra-http --test it streaming_body` (31 pass, i
 
 Measured (debug extension, load average 9–12, 1,000,000 calls): `closed` before headers 151 ns; embedded `closed` after headers with a Python no-op sink 888 ns. The SHM release-build figure is not measured: an in-process SHM transport needs inherited ring descriptors, and release builds of the shared extension were not run on the shared machine.
 
+- Remaining: the SHM `closed` figure on a release build (bound: under 200 ns). Build the extension in release mode with inherited ring descriptors, time 1,000,000 `closed` calls on an open SHM stream, and record it here. The close-notice code is in `f77a6fe2`.
 
 [^chapter-spec]: [Chapter spec](../spec.md).

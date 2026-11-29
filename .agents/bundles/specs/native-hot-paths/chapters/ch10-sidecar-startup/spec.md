@@ -6,7 +6,7 @@ chapter_id: ch10-sidecar-startup
 title: Sidecar startup and build output
 description: Verify the Tauri sidecar cache against a build-time tree manifest with parallel hardware SHA-256, ship usable bytecode, stream and thread payload compression, precompress the static SPA natively, and lighten isolated dev rebuilds.
 status: draft
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -16,7 +16,7 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: null
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: 6136d5a6
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
 verified: []
@@ -317,16 +317,16 @@ Item 7 is real. The cost per change is small on this fixture and grows with the 
 
 The first task adds `tools/scripts/sidecar_startup_bench.py`. It builds a synthetic stage, links a real launcher, and times launches. The stage's `runtime/bin/python3` is a compiled stub that exits at once, so the time is the launcher's.
 
-| Measure | Before | Target after | Source of the before number |
-| --- | --- | --- | --- |
-| Warm launch, 78 MB, about 3,500 files, zlib | 0.90 s | at or below 0.10 s | Review brief |
-| SHA-256 throughput, one thread, aarch64 | 333 MB/s | at or above 1,500 MB/s | Planner probe; brief reports about 290 MB/s |
-| Hash 3,500 cached files, 78 MB, one thread, software | 0.37 s | at or below 0.06 s on 8 threads | Planner probe |
-| Framework import under the staged interpreter | 0.23 s | at or below 0.08 s | Review brief |
-| Application imports per server-kind launch | 2 | 1 | Code reading |
-| zstd level 19 payload build | 23.8 s | at or below 0.6 times the one-worker time on the same host | Review brief, which reports 12.6 s threaded |
-| Python-held payload buffers during build | Three full copies | None; `tracemalloc` peak below 16 MiB | Code reading |
-| Isolated dev rebuild, fixture in 2.11 | 64 ms | at or below 40 ms | Planner probe |
+| Measure | Before | Target after | Source of the before number | After (t11 host) |
+| --- | --- | --- | --- | --- |
+| Warm launch, 78 MB, about 3,500 files, zlib | 0.90 s | at or below 0.10 s | Review brief | 0.0562 s median (t01 baseline 1.0119 s) |
+| SHA-256 throughput, one thread, aarch64 | 333 MB/s | at or above 1,500 MB/s | Planner probe; brief reports about 290 MB/s | Not recorded separately; the warm launch row includes it |
+| Hash 3,500 cached files, 78 MB, one thread, software | 0.37 s | at or below 0.06 s on 8 threads | Planner probe | Not recorded separately; the warm launch row includes it |
+| Framework import under the staged interpreter | 0.23 s | at or below 0.08 s | Review brief | 0.0234 s (t01 host baseline 0.0678 s) |
+| Application imports per server-kind launch | 2 | 1 | Code reading | 1; the server-kind bootstrap imports no application module |
+| zstd level 19 payload build | 23.8 s | at or below 0.6 times the one-worker time on the same host | Review brief, which reports 12.6 s threaded | 18.71 s, 0.45 times the 41.65 s t01 baseline |
+| Python-held payload buffers during build | Three full copies | None; `tracemalloc` peak below 16 MiB | Code reading | 4,336,452 B (zstd), 2,376,811 B (zlib) |
+| Isolated dev rebuild, fixture in 2.11 | 64 ms | at or below 40 ms | Planner probe | 30.9 ms (t10 baseline 58.7 ms) |
 
 The planner probe hashed the same tree with `sha2 0.11.2` in 0.115 s on one thread and 0.045 s on eight. Each task records its own before and after on the executor's host, because the absolute numbers depend on the machine.
 
@@ -369,7 +369,7 @@ Output is identical for every worker count of one or more and differs from `thre
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/5 files documented]
+[5/5 files documented]
 
 - `docs/usage/native-webview.md`: zstd default and its build needs, per-file manifest wording for cache verification, bytecode, `--entry-kind`.
 - `docs/reference/cli.md`: regenerated from the CLI.
@@ -395,17 +395,17 @@ Output is identical for every worker count of one or more and differs from `thre
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Synthetic sidecar startup bench (tasks/t01-sidecar-startup-bench.md)
-- [ ] t02 — Launcher hash backend, inflate backend, and release profile (tasks/t02-launcher-crate-backends-and-profile.md)
-- [ ] t03 — Tree manifest emission (tasks/t03-tree-manifest-emission.md)
-- [ ] t04 — Launcher manifest verification (tasks/t04-launcher-manifest-verification.md)
-- [ ] t05 — Streamed payload and zstd sidecar default (tasks/t05-streamed-payload-and-zstd-default.md)
-- [ ] t06 — Sidecar bytecode (tasks/t06-sidecar-bytecode.md)
-- [ ] t07 — Build-time entry kind (tasks/t07-build-time-entry-kind.md)
-- [ ] t08 — Native precompression function (tasks/t08-native-precompress.md)
-- [ ] t09 — Precompressed static SPA output (tasks/t09-spa-precompressed-output.md)
-- [ ] t10 — Lighter isolated dev rebuild (tasks/t10-isolated-dev-rebuild.md)
-- [ ] t11 — Docs, knowledge, and measurement record (tasks/t11-docs-knowledge-measurements.md)
+- [x] [6136d5a6] t01 — Synthetic sidecar startup bench (tasks/t01-sidecar-startup-bench.md)
+- [x] [6136d5a6] t02 — Launcher hash backend, inflate backend, and release profile (tasks/t02-launcher-crate-backends-and-profile.md)
+- [x] [6136d5a6] t03 — Tree manifest emission (tasks/t03-tree-manifest-emission.md)
+- [x] [6136d5a6] t04 — Launcher manifest verification (tasks/t04-launcher-manifest-verification.md)
+- [x] [6136d5a6] t05 — Streamed payload and zstd sidecar default (tasks/t05-streamed-payload-and-zstd-default.md)
+- [x] [6136d5a6] t06 — Sidecar bytecode (tasks/t06-sidecar-bytecode.md)
+- [x] [6136d5a6] t07 — Build-time entry kind (tasks/t07-build-time-entry-kind.md)
+- [x] [6136d5a6] t08 — Native precompression function (tasks/t08-native-precompress.md)
+- [x] [6136d5a6] t09 — Precompressed static SPA output (tasks/t09-spa-precompressed-output.md)
+- [x] [6136d5a6] t10 — Lighter isolated dev rebuild (tasks/t10-isolated-dev-rebuild.md)
+- [x] [6136d5a6] t11 — Docs, knowledge, and measurement record (tasks/t11-docs-knowledge-measurements.md)
 
 Order: t01 first. Then three independent lines: t02 → t03 → t04 → t05, t06 alone, and t08 → t09 → t10. t07 follows t05 and t06. t11 is last.
 
@@ -422,7 +422,7 @@ uv run --no-sync pytest src/py/tests/unit/build/test_spa_export.py src/py/tests/
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Eleven tasks are planned and none is started. The chapter waits on ch01. No task is deferred. Open decisions are listed in `planner-notes.md`.
+All eleven tasks are completed in `6136d5a6`. Section 2.12 carries the measured After column from t11, taken on one Apple M1 Max host. The entry-kind decision from t07 stays listed for the user in `planner-notes.md`.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 11.
 [^root-spec]: [Root spec](../../spec.md), requirements R10 and R13.

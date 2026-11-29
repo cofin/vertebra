@@ -5,7 +5,7 @@ chapter_id: ch04-a2a-request-path
 title: Route plumbing and request-task rule
 description: Normalize headers once, resolve HTTP+JSON routes without regex scans, read the scope lazily, decode the 0.3 body once without mutating it, and narrow _enter_request_task to the requests that need a task.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: native-mount-and-handle-request-tests
 worksheet_format: compact
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 200
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 1e87eea3
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md
@@ -154,6 +154,6 @@ Second performance pass:
 
 Measured again (load average 15–20): `handle_request` to `_handle_rest` stays at 1.66–1.67 µs for the worksheet's mixed-case headers (1.8×). Breakdown: lowercasing six mixed-case keys 0.48 µs (0.20 µs when already lowercase), `_resolve_rest` 0.54 µs, path normalization 0.12 µs, `_route` 0.21 µs, two coroutine frames about 0.3 µs.
 
-The 3× target (about 1.0 µs) is out of reach in Python while the public entry must lowercase mixed-case keys and resolve the path again. The Rust work that reaches it on the native path belongs to the chapter that owns `src/rs/vertebra-py/src/request.rs` (ch12 for A2A gRPC, or ch06): expose the router's matched path parameters (`tenant`, `task_segment`, `task_id`, `config_id`) and a guaranteed-lowercase header view on `Request`, and let `mount` register one endpoint closure per operation template. The endpoint then skips `_resolve_rest` and lowercasing, leaving about 0.5 µs of Python.
+The 3× target (about 1.0 µs) is out of reach in Python while the public entry must lowercase mixed-case keys and resolve the path again. The native-path work belongs to ch12 t06, which owns `src/rs/vertebra-py/src/request.rs`. ch12 t06 lowercases header names in `Request.from_parts` and registers one endpoint per route template, which brings the plumbing to 1.11 µs. Router-matched path parameters on `Request` remain open there, and ch12 t06 tracks the rest of this target.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.11.

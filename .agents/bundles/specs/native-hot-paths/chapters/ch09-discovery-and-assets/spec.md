@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: Discovery documents and asset serving
 description: Serve discovery documents from the Rust cache, index production assets at startup, and remove lock and rebuild costs from OAuth discovery and passkey challenges.
 status: draft
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -15,7 +15,7 @@ depends_on_chapters: [ch03-mcp-request-path, ch04-a2a-request-path]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: null
+current_task: "native-hot-paths:ch09:t02"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:32:52Z"}
@@ -312,7 +312,7 @@ The cache budget is 64 MiB per `AssetManager`, set by `StaticAssetServeConfig.bo
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/6 files documented]
+[5/6 files documented]
 
 - `docs/reference/mcp.md` and `docs/usage/agent-protocols.md`: discovery documents are served by the ingress; Python routes cover other hosts (t06, t07).
 - `docs/usage/native-webview.md`: asset index, streaming, and cache budget (t09, t10).
@@ -340,18 +340,18 @@ The cache budget is 64 MiB per `AssetManager`, set by `StaticAssetServeConfig.bo
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Static and discovery serving benchmark (tasks/t01-static-serving-bench.md)
-- [ ] t02 — Discovery cache document contract (tasks/t02-discovery-cache-contract.md)
-- [ ] t03 — Discovery publish bridge and binding (tasks/t03-discovery-publish-bridge.md)
-- [ ] t04 — Ingress startup read and change sink (tasks/t04-ingress-discovery-wiring.md)
-- [ ] t05 — Discovery document and app associations (tasks/t05-discovery-document-and-associations.md)
-- [ ] t06 — MCP discovery documents (tasks/t06-mcp-discovery-documents.md)
-- [ ] t07 — A2A agent card publication (tasks/t07-a2a-agent-card-publication.md)
-- [ ] t08 — Asset path rules and header constants (tasks/t08-asset-path-rules.md)
-- [ ] t09 — Startup asset index and SPA response (tasks/t09-asset-startup-index.md)
-- [ ] t10 — Streamed and cached asset bodies (tasks/t10-asset-body-streaming.md)
-- [ ] t11 — Expiry store and passkey options (tasks/t11-expiry-store-and-passkeys.md)
-- [ ] t12 — OAuth discovery single-flight (tasks/t12-oauth-discovery-single-flight.md)
+- [x] [843fb8ec] t01 — Static and discovery serving benchmark (tasks/t01-static-serving-bench.md)
+- [~] t02 — Discovery cache document contract (tasks/t02-discovery-cache-contract.md)
+- [x] [766d0986] t03 — Discovery publish bridge and binding (tasks/t03-discovery-publish-bridge.md)
+- [~] t04 — Ingress startup read and change sink (tasks/t04-ingress-discovery-wiring.md)
+- [x] [766d0986] t05 — Discovery document and app associations (tasks/t05-discovery-document-and-associations.md)
+- [x] [766d0986] t06 — MCP discovery documents (tasks/t06-mcp-discovery-documents.md)
+- [x] [766d0986] t07 — A2A agent card publication (tasks/t07-a2a-agent-card-publication.md)
+- [x] [766d0986] t08 — Asset path rules and header constants (tasks/t08-asset-path-rules.md)
+- [~] t09 — Startup asset index and SPA response (tasks/t09-asset-startup-index.md)
+- [~] t10 — Streamed and cached asset bodies (tasks/t10-asset-body-streaming.md)
+- [~] t11 — Expiry store and passkey options (tasks/t11-expiry-store-and-passkeys.md)
+- [x] [b45d97e1] t12 — OAuth discovery single-flight (tasks/t12-oauth-discovery-single-flight.md)
 
 Order and file ownership:
 
@@ -377,7 +377,7 @@ uv run --no-sync ruff check src/py/vertebra/server/_discovery.py src/py/vertebra
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All twelve tasks are pending. The chapter waits on ch03 and ch04. It shares `response.rs`, `config.rs`, `server.rs`, `main.rs`, `bridge.rs`, `lib.rs`, `_vertebra.pyi`, `agent/mcp/routes.py`, `agent/a2a/routes.py`, and `agent/plugin.py` with other chapters. `planner-notes.md` lists each overlap.
+Seven of twelve tasks are completed, in `843fb8ec`, `b45d97e1`, `766d0986`, and `1210eaf4`. Five are in progress. t02 and t04: `discovery_get` and `discovery_not_modified` read 30 to 45 percent above the t01 baseline on a host at load average 26 to 46 and need a quiet-host comparison. t09: `frontend_miss` is 24 to 38 percent of t01 against a 10 percent bound that sits at the router floor. t10: the first burst after startup grows RSS by 22 MiB against 4 MiB, pending a release-build re-measurement. t11: the `begin_authentication` bound asks for more saving than the removed round trip costs, so it needs a revise. Section 3 is one file short: no task owns the `knowledge/domains/framework/subdomains.md` update for the OAuth discovery rules and `ExpiringStore`.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 10.
 [^root-spec]: [Native hot paths and protocol naming](../../spec.md).

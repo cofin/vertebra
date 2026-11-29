@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Decode once and keep one connection in the stdio bridge
 description: Decode each stdio line once, forward over one pooled httpx2 connection, and read SSE responses without a thread hop per line.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: tdd
 worksheet_format: compact
@@ -21,7 +21,7 @@ tests:
 estimated_loc: 230
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -121,10 +121,9 @@ uv run --no-sync pytest src/py/tests/unit/cli/test_mcp_cli.py -q
 - `_consume_sse_stream` splits lines with `iter_provider_lines`, which buffers across arbitrary chunks and handles a `\r\n` split between chunks. It needed no change.
 - `_run_bridge_async` selects and closes the transport and delegates the session to `_relay_stdio_session`, which holds `_send_http`, `_send_with_auth_retry`, `_handle_input_line`, and `_sse_relay_loop`.
 - `_streams_sse` holds the SSE rule for both transports. `PooledBridgeTransport` also requires a status below 400, which matches urllib, where an error status is read fully through `HTTPError`.
-- `PooledBridgeTransport` does not follow redirects; `UrllibBridgeTransport` follows them through `urllib`.
+- `PooledBridgeTransport` does not follow redirects. ch07 t14 moves it to the native client and removes `UrllibBridgeTransport`.
 - `PooledBridgeTransport.aclose` leaves an injected client open, as the t13 clients do.
 - A non-object line (invalid JSON or a batch array) reaches `mcp_request_headers` as an empty mapping, so it is not decoded a second time.
-- A read timeout or socket error inside a POST SSE relay (`_relay_post`) is not caught by either transport and ends the bridge task group. This behavior predates the task.
 - `agent/mcp/__init__.py` exports only `run_stdio_http_bridge` from this module, so `PooledBridgeTransport` is importable from `vertebra.agent.mcp.bridge` only. `docs/` and `knowledge/` do not name the bridge transports.
 - A before/after loop that opens more than a few thousand loopback connections with the urllib transport fails with `URLError: Operation timed out` on macOS once sockets pile up in `TIME_WAIT`.
 - `make lint-py` was not run; `ruff check`, `ruff format --check`, `mypy`, and `pyright` pass on `bridge.py`, and `ruff` and `mypy` pass on `test_mcp_cli.py`.

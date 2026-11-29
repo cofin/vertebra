@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: Gemini dialects and adapter
 description: Stream Gemini GenerateContent and Interactions over REST from Rust, keep thought-signature replay, and remove the google-genai SDK from GoogleGenAIProvider.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: Rust dialect tests, Python adapter tests on a loopback server, benchmark
 worksheet_format: full
@@ -30,7 +30,7 @@ tests:
 estimated_loc: 640
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: ff7215b3
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Shared mode for multi-ingress
 description: Let HubStreamBroker mirror events to a Redis or Valkey capped log and relay them between ingress processes with exact sequence-based resume.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -134,6 +134,8 @@ Done. `AsyncCacheStore.relay_listener(pattern)` yields `(channel, payload)` from
 Concurrent publishers on one topic keep every event: the hub records applied sequences in a 64-wide window rather than a high-water mark, so a local event whose store sequence is lower than a relayed one that arrived first is still retained in sequence order and delivered once to live subscribers. An event more than 64 sequences behind the newest applied one is dropped.
 
 Tests (fake Redis-like store in `test_core_and_observability.py`): store-sequence publish without I/O on the caller, relay delivery with the same sequence, prelude and `resume_seq` from the log, exceeded stream for a missing cursor, per-topic order under batching, append failure staying live, memory store refused; `test_relay_listener_rejects_non_driver_schemes`. No live Redis/Valkey run exists yet: Docker was unavailable when the live test was attempted.
+
+- Remaining: a live Redis and Valkey run of shared mode. It needs Docker, which this host lacks. The acceptance measurement is also open: time 1,000 `publish` calls with the fake store adding 100 µs per append and record the per-call cost on the caller (bound: under 2 µs). The shared-mode code is in `fa1fc070`, with the relayed-event fix in `01537719`.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.9.
 [^topologies]: [Runtime topologies and Python embedding](../../../../../knowledge/architecture/runtime/topologies-and-embedding.md).

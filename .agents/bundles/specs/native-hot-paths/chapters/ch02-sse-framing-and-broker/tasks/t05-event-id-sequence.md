@@ -5,7 +5,7 @@ chapter_id: ch02-sse-framing-and-broker
 title: Worker-unique event ids
 description: Add an event id sequence whose ids never collide across workers or restarts that share one replay cache.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: unit
 worksheet_format: full
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 90
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: a0ec13b2
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

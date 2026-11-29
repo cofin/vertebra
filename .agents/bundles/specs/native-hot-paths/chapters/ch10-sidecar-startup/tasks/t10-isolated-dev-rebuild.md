@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Lighter isolated dev rebuild
 description: Measure the isolated dev-mode rebuild, then skip minification and reuse one SDK client copy per dev session so each file change costs less.
 status: draft
-state: pending
+state: completed
 priority: low
 verification_strategy: measure-first-then-export-and-orchestrator-tests
 worksheet_format: compact
@@ -26,7 +26,7 @@ tests:
 estimated_loc: 90
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

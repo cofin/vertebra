@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Cache registry listings and compile templates once
 description: Keep sorted registry listings and projected tool mappings between mutations, compile resource templates at registration, and store completion callback shapes.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: compact
@@ -21,7 +21,7 @@ tests:
 estimated_loc: 170
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

@@ -5,7 +5,7 @@ chapter_id: ch10-sidecar-startup
 title: Synthetic sidecar startup bench
 description: Add a script that builds a synthetic 78 MB, 3,500-file sidecar stage, links the real launcher, and reports cold launch, warm launch, payload build time, and Python-held memory as JSON.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit-test-of-stage-generator-plus-recorded-baseline
 worksheet_format: compact
@@ -25,7 +25,7 @@ tests:
 estimated_loc: 220
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6136d5a6
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch10-sidecar-startup/spec.md

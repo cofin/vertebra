@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Broker attach and capped replay
 description: Add SseStreamBroker.attach for the Python transport and move CacheSseStreamBroker replay onto capped append.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 280
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: fa1fc070
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md
@@ -134,7 +134,7 @@ Partly as written. `SseStreamBroker` gains `publish(..., terminal=, pause=)`, `o
 
 Tests added to `test_core_and_observability.py`: prelude/replay/live order, exceeded cases, envelope, terminal, pause, owner limit, `on_detach` once with eviction, cache-broker resume with marks, object-store slot claims. The before/after `CacheSseStreamBroker.publish` timing was not rerun because its storage did not change.
 
-Verification: `pytest test_core_and_observability.py test_mcp_protocol_sessions_and_sse.py` passes (overlay run, see t05); ruff, mypy, and pyright clean on `agent/core`.
+Verification: `pytest test_core_and_observability.py test_mcp_protocol_sessions_and_sse.py` passes; ruff, mypy, and pyright clean on `agent/core`.
 
 [^chapter]: [Chapter spec](../spec.md), sections 2.7 and 2.8.
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), sections 3 and 7.

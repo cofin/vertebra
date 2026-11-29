@@ -5,7 +5,7 @@ chapter_id: ch02-sse-framing-and-broker
 title: Per-frame shared replay slots
 description: Replace the cache broker's whole-list rewrite with one atomically claimed cache slot per frame and resolve resume cursors from the shared log.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 420
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: c1bf5e7c
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

@@ -5,7 +5,7 @@ chapter_id: ch02-sse-framing-and-broker
 title: Byte framing in SseFrame.encode
 description: Carry SSE payloads as bytes, build the wire frame by concatenation, and split only on LF, CR, and CRLF.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: compact
@@ -21,7 +21,7 @@ tests:
 estimated_loc: 150
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

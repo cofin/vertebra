@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Linear Gemini accumulation and merged replay parts
 description: Accumulate Gemini Interactions text in fragment lists and merge adjacent unsigned text parts in GenerateContent replay state.
 status: draft
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: wire-level-provider-tests-plus-timing-script
 worksheet_format: compact
@@ -122,3 +122,5 @@ Run the script with `uv run --no-sync python <script>` from the scratch director
 - GenerateContent replay state for 1,000 plain text chunks of 6 characters: 18,025 encoded bytes and 1,000 parts before, 6,037 bytes and 1 part after (0.335x).
 - `step.start` drops any fragment list held for its index, so a restarted step index discards the earlier step's text as it did before the change.
 - A mergeable part dumped as `{"text": ..., "thought": false}` joins an unflagged run, and the flushed part omits the `thought` key.
+
+- Remaining: Interactions accumulation at 64,000 six-character deltas is 8.2 times faster, short of the 20 times bound; 48-character deltas reach 66.9 times. ch07 t11 replaces the Python accumulation with the native Gemini dialects (`ff7215b3`). Measure the native Interactions dialect at 32,000 and 64,000 six-character deltas against the 347.4 ms baseline and record it here, or restate the bound through `/flow:revise ch05-agent-turn-streaming`. The replay-state target (0.335 times) is met. The code is in `b45d97e1`.

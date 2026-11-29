@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Make the task store asynchronous and indexed
 description: Convert MCPTaskStore to an asynchronous API, replace prune scans with an expiry heap and an owner index, and update every caller.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: full
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 320
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -124,7 +124,6 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_tasks_wire.py src/py/te
 ## Notes & Discoveries
 
 - `require_input` has no caller in `src/py/vertebra`; tests and applications call it. It becomes a coroutine with the rest.
-- `MCPCore._emit_list_changed` reads `task_store._tasks`. Leave that line working in this task; t11 removes it.
 
 - t07 and t08 run as one pass because both rewrite `tasks.py`: the base store keeps the state rules and commits each transition against the record it read (`_load`, `_insert`, `_commit`), and `CacheMCPTaskStore` overrides those three on `AsyncCacheStore`. No interim `SyncCacheStore` version was written.
 - `MCPTaskStore` uses `threading.Lock`, a deadline heap with stale-entry checks, and a per-owner index in creation order. Waiter callbacks and status frames run after the lock is released. `_transition` retries three times and then raises `TaskStateError`.

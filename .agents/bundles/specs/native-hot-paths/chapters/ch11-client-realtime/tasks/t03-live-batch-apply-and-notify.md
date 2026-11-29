@@ -5,7 +5,7 @@ chapter_id: ch11-client-realtime
 title: LiveState batch apply and single notify
 description: Apply BatchPatch with one copy and one notification, skip no-op frames, and cache key to field id.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 170
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 8bb5661b
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

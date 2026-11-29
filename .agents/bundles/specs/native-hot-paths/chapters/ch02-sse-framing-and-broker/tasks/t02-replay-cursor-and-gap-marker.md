@@ -5,7 +5,7 @@ chapter_id: ch02-sse-framing-and-broker
 title: Sequence cursors and the replay gap marker
 description: Give the replay buffer sequence cursors, mark list replays that could not honor a cursor, and stop truncating queue replay at 128 frames.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: compact
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 190
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -126,7 +126,7 @@ print('replayed', count, 'of 498')
 - Measurement: the worksheet script prints `replayed 128 of 498` before the change and `replayed 498 of 498` after it.
 - `SseReplayBuffer` drops its `_evicted` flag. `first_seq > 1` carries the same fact.
 - `seq_of` scans newest first, so a duplicated event id resolves to its latest frame. The previous scan resolved it to the oldest.
-- `mypy src/py/vertebra/agent` reports errors only in files other chapters are editing in the shared working tree: `a2a/service.py:170` (a `_store` method added to `A2ATaskStore` in `a2a/tasks.py` collides with the `CacheA2ATaskStore._store` attribute) and the untracked `a2a/wire.py`. `mypy src/py/vertebra/agent/core` passes.
+- `mypy src/py/vertebra/agent/core` passes.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 3.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2 and 2.3.

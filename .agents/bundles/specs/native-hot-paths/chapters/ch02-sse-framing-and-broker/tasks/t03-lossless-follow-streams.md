@@ -5,7 +5,7 @@ chapter_id: ch02-sse-framing-and-broker
 title: Lossless follow and open_stream
 description: Add a cursor-based follow subscription with a typed gap error and rebuild open_stream on it with an explicit resync frame.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -23,7 +23,7 @@ tests:
 estimated_loc: 340
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -191,8 +191,8 @@ asyncio.run(main())
 - ch06 can map `SseByteStream.session_id`, `owner_id`, and `last_event_id` to a native topic-subscription marker without a caller change.
 
 - Measurement: with `N=2000` the worksheet script prints `delivered 128 of 2000` before the change and `delivered 2000 of 2000` after it. With `N=100` (best of 200 runs) the per-frame time is 17.75 µs before and 0.73 µs after.
-- Contradiction: this worksheet says a follower stops at once after `close_session`. `MCPCore.aclose` and `_ListenStreamWrapper` publish the final `resultType: complete` frame and then call `close_session`, and `test_stateless_subscription_acknowledges_requested_notifications_and_closes_with_result` reads that frame afterwards. The queue implementation delivered frames queued before the close. The code therefore keeps that behavior for `open_stream`: a byte stream delivers the frames published before `close_session` and then stops. A `follow` subscription stops at once, as specified. This needs a decision in `/flow:revise`.
-- `CacheSseStreamBroker` resume across workers went through its `_subscribe_raw` override, which `open_stream` no longer calls. `test_mcp_distributed_cache_stores_cross_worker_and_aclose` needs that resume before t06 lands, so the base broker has a `_replay_seed(session_id)` hook that the cache broker answers from the shared cache. A seed replaces the local buffer only while the session has no follower, because followers hold their buffer. t06 replaces the hook with `prefix_loader`.
+- Close semantics: `MCPCore.aclose` and `_ListenStreamWrapper` publish the final `resultType: complete` frame and then call `close_session`, and `test_stateless_subscription_acknowledges_requested_notifications_and_closes_with_result` reads that frame afterwards. The queue implementation delivered frames queued before the close. The code therefore keeps that behavior for `open_stream`: a byte stream delivers the frames published before `close_session` and then stops. A `follow` subscription stops at once, as specified. ch06 `SseAttachStream` follows the same rule as `open_stream`.
+- `CacheSseStreamBroker` resumes a session across workers from the shared replay slots (t06); `test_mcp_distributed_cache_stores_cross_worker_and_aclose` covers it.
 - `SseSubscription.__anext__` does not release the subscription when it is cancelled, so a caller can wrap it in a timeout and retry. Callers release it with `aclose` or `async with`. `SseByteStream.__anext__` releases on any exception, as `_ManagedSseStream` did.
 - `SseReplayGapError.last_event_id` carries the id of the last delivered frame when the gap appears while following, and the subscribe cursor otherwise.
 

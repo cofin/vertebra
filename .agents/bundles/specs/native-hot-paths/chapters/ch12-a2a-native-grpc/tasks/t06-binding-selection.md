@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Select the ingress binding in config and card
 description: Add A2ABindingsConfig.grpc_ingress, mount the native gRPC routes from A2AHttpHandler.mount when it is set, advertise the GRPC interface, and reject it on the Litestar mount.
 status: draft
-state: pending
+state: in_progress
 priority: high
 verification_strategy: mount-and-card-unit-tests
 worksheet_format: compact
@@ -106,10 +106,12 @@ Request plumbing (ch04 t09 follow-up, coordinator requirement):
 
 - `Request.from_parts` lowercases header names (`vertebra-py/src/request.rs`), so `Request.headers` keys are lowercase on every path; the HTTP/1.1, HTTP/2, and HTTP/3 ingress already delivers lowercase names. The native A2A endpoint no longer checks or lowercases keys.
 - `mount` registers one endpoint per HTTP+JSON route template. Each endpoint closes over `_rest_resolver(method, template)`, which reads path fields at fixed segment positions, and calls `_handle_rest` directly, skipping `_resolve_rest`, path normalization, and `_route`. Bound-context inline reads skip the shared `resolve` coroutine. Discovery, JSON-RPC, 0.3, and `OPTIONS` keep the shared endpoint. The test double `_EndpointCapture` routes through `RouterTable` to the registered endpoints.
-- Not done: router-matched path parameters on `Request`. matchit captures them in `vertebra-http/src/routing.rs`, but carrying them to SHM workers needs a slab wire-format change through `server.rs`, the batcher, and the dispatcher, which ch06 and ch08 are editing; the per-template resolver gets the same fields in Python.
+- Open: router-matched path parameters on `Request`. matchit captures them in `vertebra-http/src/routing.rs`, but carrying them to SHM workers needs a slab wire-format change through `server.rs`, the batcher, and the dispatcher, which ch06 and ch08 are editing; the per-template resolver gets the same fields in Python.
 
 Measured (`scratchpad/ch12/plumbing_bench.py`, `GET /a2a/http/tenant-a/tasks/{id}` to `_handle_rest` entry, 50,000 calls, best of 7, load average 12–16): Python plumbing with a plain-attribute request 1.11 µs (ch04 t09 recorded 1.67 µs for `handle_request`; target 1.0 µs); with a real debug-build `Request` 3.93–4.12 µs, where `Request.headers.as_dict()` alone costs 1.9 µs in the debug extension; `handle_request` with lowercase headers 1.43–1.49 µs.
 
-Verification: `pytest test_a2a_http_bindings.py test_a2a_grpc_binding.py` (63 pass with the six new tests; the card test is parametrized over four rows), ruff clean, mypy clean on the files this task changes. `mypy src/py/vertebra/agent/plugin.py` now reports four `TopicSubscription` errors from ch06's in-progress `HttpResponse` change. The importtime check could not run at the end: `vertebra.agent.plugin` fails to import (`NameError: ModelDelta`) during ch07's in-progress edits; `test_grpc_ingress_off_registers_no_grpc_routes` covers the no-import contract in a subprocess.
+Verification: `pytest test_a2a_http_bindings.py test_a2a_grpc_binding.py` (63 pass with the six new tests; the card test is parametrized over four rows), ruff clean, mypy clean on the files this task changes. ch06 t12 fixes the four `TopicSubscription` type errors in `agent/plugin.py`. `test_grpc_ingress_off_registers_no_grpc_routes` covers the no-import contract in a subprocess.
+
+- Remaining: router-matched path parameters on `Request`, which carry the ch04 t09 plumbing target. The plumbing measures 1.11 µs against the 1.0 µs bound. matchit captures `tenant`, `task_segment`, `task_id`, and `config_id` in `vertebra-http/src/routing.rs`; carrying them to SHM workers needs a slab wire-format change through `server.rs`, the batcher, and the dispatcher. Then record the plumbing figure here. The binding-selection code is in `9ca1c7e4`.
 
 [^chapter-spec]: [Chapter spec](../spec.md).

@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Cache verified tokens and identity assertions
 description: Add a short bounded cache of verified access tokens to MCPAuthPolicy.authorize and of verified identity assertions to MCPTokenProvider, with a lock-free hit path.
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: compact
@@ -20,7 +20,7 @@ tests:
 estimated_loc: 150
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -110,4 +110,4 @@ Timings on CPython 3.12 with the debug extension, HS256 verifier (PyJWT), 5000 a
 - `_loop_lock()` drops locks of closed event loops when it creates a lock for a new loop, so a long-lived provider does not retain closed loops.
 - The client-credentials profile stores its cache entry under an empty key; only the enterprise profile compares the assertion digest.
 - `docs/reference/mcp.md` gains an `Authorization` section that states the revocation bound and renders `MCPAuthPolicy` and `MCPTokenProvider`.
-- The test module imports `httpx` for `MockTransport`, as the existing tests in it do.
+- `MCPTokenProvider` requests tokens through the native client (ch07, `1c45da59`); the test module uses the native test doubles.

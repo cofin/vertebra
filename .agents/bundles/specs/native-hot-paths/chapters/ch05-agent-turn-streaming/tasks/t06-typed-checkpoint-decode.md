@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Typed checkpoint decode
 description: Decode workflow and plan-tree checkpoints straight into their structs instead of decoding to builtins and converting.
 status: draft
-state: pending
+state: completed
 priority: low
 verification_strategy: round-trip-tests-plus-decode-timing
 worksheet_format: compact
@@ -24,7 +24,7 @@ tests:
 estimated_loc: 45
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: b45d97e1
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md

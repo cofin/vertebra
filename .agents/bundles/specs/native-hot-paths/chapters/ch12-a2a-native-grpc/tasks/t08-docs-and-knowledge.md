@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Document the ingress binding
 description: Update user docs and OKF knowledge chapters for native gRPC routes with trailers, GrpcResponseStream, the close notice, and the A2A ingress binding.
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: docs-build-and-okf-validation
 worksheet_format: compact
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 140
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 9ca1c7e4
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch12-a2a-native-grpc/spec.md
@@ -89,6 +89,6 @@ Run `make docs` at `/flow:finish`; it exceeds the 60 second budget.
 
 Done. `docs/usage/a2a-and-workflows.md` gains a gRPC bindings section (`grpc_ingress` example with no `grpc.aio.Server`, HTTP/2 through TLS or `VERTEBRA_H2C=1`, `grpc_require_auth`, the choice table, Litestar rejection, no reflection or health service). `docs/usage/extensions.md` gains "Native gRPC routes" with a protobuf example and the trailer table. `knowledge/domains/extensions/grpc.md`, `knowledge/domains/agent/mcp-and-a2a-protocol-harness.md`, and `knowledge/architecture/http/protocol-and-offload-modules.md` describe the core codec, `GrpcResponseStream`, the route helpers, both A2A bindings, and the close sink and closed-stream ring, each with new `sources`, footnotes, and a `verified` entry.
 
-Verification: Flow `validate.py` passes. `pytest src/py/tests/unit/docs/test_examples.py`: 1 failure, in `docs/reference/agent.md`, from ch07's in-progress `agent/mcp/client.py` (`_close_owned_clients` import); no failure names a file this task changed. Root spec section 3 counts are left to the coordinator, since this worker does not edit chapter or root specs.
+Verification: Flow `validate.py` passes. `pytest src/py/tests/unit/docs/test_examples.py` passes (20 tests). Chapter spec section 3 reads `[5/5 files documented]`.
 
 [^chapter-spec]: [Chapter spec](../spec.md).
