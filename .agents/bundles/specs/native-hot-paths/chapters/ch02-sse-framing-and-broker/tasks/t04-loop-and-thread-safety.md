@@ -119,7 +119,14 @@ print(round(min(timeit.repeat(lambda: broker.publish('s', frame), number=100000,
 - `_subscribe_raw` prefills missed frames with `send_nowait`. To keep that outside the lock without losing a frame published in between, prefill first, then take the lock, read `buffer.read_after(seen_seq)`, and register only when that delta is empty; otherwise release, send the delta, and repeat.
 - A follower dropped because its loop is closed never runs `_release`, so its owner slot leaks unless `_Follower` carries `owner_id` and a counted flag that `_detach_follower` releases once. That also removes the `SseByteStream._release` override.
 - The wake helper returns false on `RuntimeError` from `call_soon_threadsafe` and the caller detaches; `_detach_follower` must not wake through the same path again for a closed loop.
-- Next step: add `import threading` and the six matrix tests after `test_sse_open_stream_exposes_cursor_attributes` in `test_core_and_observability.py` (spy on `loop.call_soon_threadsafe` and on `MemoryObjectSendStream.send_nowait` to record thread idents), run the first test against the current code to record its failure, then implement the lock, `_QueueSubscriber`, and the wake rule in `sse.py`.
+- Implemented. The six matrix tests are in `test_core_and_observability.py`. The cross-thread test spies on `asyncio.Event.set` rather than `call_soon_threadsafe`, which states the property directly: every wake runs on the follower's loop thread.
+- Observed failure before the fix (script `scratchpad/ch02/pre_t04_thread_check.py` against `sse_pre_t04_current.py`): all 500 frames arrive under the GIL, but all 500 `asyncio.Event.set` calls run on the publisher thread. After the fix, 0 of 498 run there.
+- `_replay_seed` is gone (t06 replaces it), so the note above about calling it before the lock no longer applies.
+- Every session-map mutation is copy-on-write, so `publish` reads the follower and subscriber lists it snapshots under the lock without copying them.
+- Base `publish` inlines the append instead of calling `_append_locked`; the method call costs about 30 ns. `CacheSseStreamBroker.publish` uses `_append_locked`.
+- Measurement (load average 5.0 to 7.8, debug build, interleaved in one process against the pre-t04 copy): 158 ns/publish before, 268 ns after, +110 ns.
+- No `.venv-ft` exists on this host, so the free-threaded run is not done.
+- `test_a2a_http_bindings.py::test_native_primed_stream_closes_if_client_disconnects_before_first_frame` now fails at `len(service.stream_broker._subscribers) == 1`. ch04 moved `A2AService` to `follow`, which registers in `_followers`, so the assertion needs `active_stream_ids()`. That file belongs to ch04.
 - A copy of the pre-t04 module for interleaved before/after `publish` timing is at `/private/tmp/claude-501/-Users-cody-Code-calderous-vertebra/6c09d0af-3245-4a3b-a96f-06a4ee324751/scratchpad/ch02/sse_pre_t04.py`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 3.

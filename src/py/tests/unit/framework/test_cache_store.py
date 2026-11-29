@@ -140,6 +140,24 @@ def test_missing_native_driver_raises_missing_dependency_error(
         reset_dependency_cache()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("backend_kind", "expected"),
+    [("memory", "memory"), ("shm", "shm"), ("file", "file"), ("memory+shm", "memory")],
+)
+async def test_cache_store_exposes_scheme(backend_kind: str, expected: str, tmp_path: Path) -> None:
+    """Sync and async stores report the URL scheme of their backing tier, not of the L1 tier."""
+    with ExitStack() as stack:
+        url, l1_url = _build_backend_url(backend_kind, tmp_path, stack)
+        sync_store = SyncCacheStore(url, l1_url=l1_url, capacity=16)
+        async_store = AsyncCacheStore(url, l1_url=l1_url, capacity=16)
+        try:
+            assert (sync_store.scheme, async_store.scheme) == (expected, expected)
+        finally:
+            sync_store.close()
+            await async_store.aclose()
+
+
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file", "memory+shm"])
 def test_sync_crud_across_backends(backend_kind: str, tmp_path: Path) -> None:
     """SyncCacheStore supports full CRUD, conditional add, batch ops, and stats across backends."""

@@ -199,6 +199,13 @@ Before this task the script needs the `scheme` line removed.
 - `SyncCacheStore` has no public way to tell an in-process tier from a network tier. The `scheme` property is the smallest addition that answers it.
 - The cross-worker tests in `test_mcp_skills_and_ui_extensions.py` and `test_a2a_protocol.py` share one `memory://` store and read right after a publish. They rely on inline writes for in-process stores.
 - `replay_after_checked` on an I/O store still does its `get` calls on the caller's thread. `A2AService._follow_frames` calls it every 50 ms until ch04 replaces the poll with `follow`.
+- Implemented. All eight broker tests and the parametrized `test_cache_store_exposes_scheme` pass. The scheme test covers `memory`, `shm`, `file`, and `memory` with an `shm` L1, for both store classes.
+- `_torn` maps a session to the `origin_seq` of its first lost frame. The writer writes the tombstone before the first later frame, or when its queue goes empty, so a queue overflow while earlier frames are still queued marks the slot after them and not before.
+- A store error inside `_persist` marks the session in both modes; an inline `publish` still raises it.
+- A close operation leaves `_pending` alone: each append operation removes its own entry, so the close never hides a frame published after it.
+- `close` takes an optional `timeout: float = 5.0`.
+- The two knowledge chapters are updated. Their `verified` lists gain the entry for this work when the coordinator commits it, because this worker does not commit.
+- Measurement (load average 7.7, debug build): 7591 µs per publish on the caller thread before (script without the `scheme` line), 4 µs after.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 3.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2, 2.4, and 3.

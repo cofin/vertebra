@@ -16,6 +16,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-29T04:22:58Z"
+    commit: dd43135e
+  - by: agent:flow-executor
     at: "2026-11-29T03:36:55Z"
     commit: dd43135e
   - by: agent:codex
@@ -57,7 +60,7 @@ sources:
     title: Shared A2A Protobuf handler
   - id: workflow-checkpoint-store
     resource: src/py/vertebra/agent/workflow_store.py
-    title: Owner-scoped workflow checkpoints with SQLite compare-and-swap
+    title: Revisioned owner-scoped workflow checkpoints on the native SQLite client
   - id: agent-runtime
     resource: src/py/vertebra/agent/runtime.py
     title: Shared agent turn runner, model replay, and approval gates
@@ -72,7 +75,7 @@ sources:
     title: IAP ES256, mTLS CIDR, and callable identity sources
   - id: mcp-sse
     resource: src/py/vertebra/agent/core/sse.py::CacheSseStreamBroker
-    title: SyncCacheStore-backed SSE replay broker alongside SseStreamBroker
+    title: SSE replay broker with per-frame SyncCacheStore slots alongside SseStreamBroker
   - id: mcp-tasks
     resource: src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore
     title: Exact-owner task access, TTL pruning, QueueService dispatch, and CacheMCPTaskStore
@@ -178,9 +181,15 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 - A2A 1.0.1 uses native JSON-RPC and HTTP+JSON with Vertebra SSE and the official Protobuf gRPC binding. Each transport uses version 1.0 and the same caller, tenant, task lifecycle, idempotency, and webhook configuration checks. Agent Cards use optional detached JWS after the active interface addresses are resolved. The 0.3 endpoint (`v03_path`) serves the slash-method dialect. [^native-a2a-bindings] [^a2a-sdk-binding] [^src-agent-a2a-service-py]
 - **Workflows, Planning, Agents & Native Caches ([`workflow.py`](../../../../../src/py/vertebra/agent/workflow.py)[^src-agent-workflow-py], [`planning.py`](../../../../../src/py/vertebra/agent/planning.py)[^src-agent-planning-py], [`agents.py`](../../../../../src/py/vertebra/agent/agents.py)[^src-agent-agents-py], [`agent.rs`](../../../../../src/rs/vertebra-py/src/agent.rs)[^src-vertebra-py-src-agent-rs], [`discovery.rs`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs])**: `Workflow`, `WorkflowStep`, `WorkflowStepResult`, `WorkflowEngine`, and `WorkflowLiveState` (`workflow.py`), hierarchical `PlanTree`/`PlanNode` (`planning.py`), multi-agent `Agent`/`AgentGroup`/`AgentMessage` (`agents.py`), and `AgentRuntime` (`runtime.py`) pair with PyO3 `classify_jsonrpc_frame`, `SchemaDigestCache`, and lock-free `WellKnownDiscoveryCache` `304` handling.
 
-The shared agent turn runner preserves ordered tool calls and results, resolves specialist providers at handoff, and coordinates approval resumption. The chat controller persists terminal transcripts before streaming outcomes, scopes background replay to the caller, and keeps provider replay and pending approvals out of public session history. Background turns run in the serving process. [^agent-runtime] [^agent-chat-controller]
+The shared agent turn runner preserves ordered tool calls and results, resolves specialist providers at handoff, and coordinates approval resumption. `run_turn` runs the turn in the caller's task. `stream_turn` runs it in one producer task that hands frames to the consumer through a deque relay, one wake per batch. A provider that defines `stream_chat_batches` (`BatchedModelProvider`) delivers every ready delta per wake. `ConfirmationGate` checks and consumes each ticket under one thread lock, so an approval is consumed once on free-threaded builds. `consume_call_approvals` consumes a tool batch all or nothing. [^agent-runtime]
 
-WorkflowPlanner validates model-authored steps against caller-visible actions. WorkflowEngine reserves and checkpoints each authored dispatch, preserves protected nodes across revisions, and requires reconciliation for uncertain side effects. SQLiteWorkflowCheckpointStore applies atomic owner-scoped compare-and-swap across executors. [^src-agent-workflow-py] [^src-agent-planning-py] [^workflow-checkpoint-store]
+The chat controller is the only owner of session persistence; `AgentRuntime` takes no session store. It persists terminal transcripts before streaming outcomes, scopes background replay to the caller, and keeps provider replay and pending approvals out of public session history. Background turns run in the serving process. [^agent-chat-controller]
+
+WorkflowPlanner validates model-authored steps against caller-visible actions. WorkflowEngine reserves and checkpoints each authored dispatch, preserves protected nodes across revisions, and requires reconciliation for uncertain side effects. [^src-agent-workflow-py] [^src-agent-planning-py]
+
+A plan run loads its checkpoint once per call and carries the decoded head between writes, reloading only after a lost swap. Each round reserves every ready step in one write, up to `max_concurrent_steps` (default 16), and dispatches them in one task group. Each step outcome is its own commit. Live notifications publish the committed checkpoint under a per-loop lock. [^src-agent-workflow-py]
+
+A checkpoint store swaps on an integer store revision. It keeps a state document, a plan document written only when the plan changes, and one row per step output written once. `SQLiteWorkflowCheckpointStore` holds one native `AsyncSQLiteClient` per store. Each write is one atomic pipeline, and output rows are guarded by `changes() = 1`, so a lost swap writes nothing. Loads read through a reader connection. [^workflow-checkpoint-store]
 
 ## 4. Knowledge Bundles & Publishing
 
@@ -204,7 +213,7 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 
 [^agent-context]: `src/py/vertebra/agent/core/context.py::AgentContext` — Trusted constructors, independent forks, and binding restoration.
 [^agent-identity]: `src/py/vertebra/agent/core/identity.py::IapIdentitySource` — ES256 IAP JWT, mTLS CIDR, and callable identity policies.
-[^mcp-sse]: `src/py/vertebra/agent/core/sse.py::CacheSseStreamBroker` — `SyncCacheStore`-backed SSE replay broker alongside `SseStreamBroker`.
+[^mcp-sse]: `src/py/vertebra/agent/core/sse.py::CacheSseStreamBroker` — SSE replay broker with per-frame `SyncCacheStore` slots alongside `SseStreamBroker`.
 [^mcp-tasks]: `src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore` — Owner-isolated task records, TTL pruning, `QueueService` dispatch, and `CacheMCPTaskStore`.
 [^mcp-sessions]: `src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore` — Owner-scoped sessions, subscriptions, and `CacheMCPSessionStore`.
 [^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin` — Native and host-framework MCP/A2A mounting.
@@ -232,7 +241,7 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 [^agent-runtime]: `src/py/vertebra/agent/runtime.py` — shared turn runner.
 [^agent-chat-controller]: `src/py/vertebra/agent/controller.py` — chat sessions and queued replay.
 
-[^workflow-checkpoint-store]: `src/py/vertebra/agent/workflow_store.py` — atomic workflow checkpoint persistence.
+[^workflow-checkpoint-store]: `src/py/vertebra/agent/workflow_store.py` — revisioned workflow checkpoints on the native SQLite client.
 
 [^native-a2a-bindings]: `src/py/vertebra/agent/a2a/routes.py` — native HTTP binding and SSE delivery.
 [^a2a-sdk-binding]: `src/py/vertebra/agent/a2a/sdk.py` — shared Protobuf and Agent Card adapter.

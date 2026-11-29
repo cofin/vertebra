@@ -70,6 +70,7 @@ from vertebra.agent.core.schema import (
 from vertebra.agent.core.sse import (
     SSE_RESYNC_EVENT,
     SseByteStream,
+    SseEventIdSequence,
     SseFrame,
     SseReplay,
     SseReplayBuffer,
@@ -115,6 +116,7 @@ __all__ = [
     "SchemaBuilder",
     "SchemaDigestCache",
     "SseByteStream",
+    "SseEventIdSequence",
     "SseFrame",
     "SseReplay",
     "SseReplayBuffer",

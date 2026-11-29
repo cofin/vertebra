@@ -2,14 +2,17 @@
 
 import ast
 import asyncio
+import contextlib
 import dataclasses
 import inspect
 import json
+import logging
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, TypedDict, cast
@@ -19,7 +22,9 @@ import httpx
 import jwt
 import msgspec
 import pytest
+from anyio.streams.memory import MemoryObjectSendStream
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 from starlette.requests import Request
 
 import vertebra.agent as agent_pkg
@@ -87,6 +92,7 @@ from vertebra.agent.core.sse import (
     SSE_RESYNC_EVENT,
     CacheSseStreamBroker,
     SseByteStream,
+    SseEventIdSequence,
     SseFrame,
     SseReplay,
     SseReplayBuffer,
@@ -718,6 +724,620 @@ async def test_sse_open_stream_exposes_cursor_attributes() -> None:
     assert broker.active_stream_ids() == ()
 
 
+def _run_threads(target: Callable[[int], None], count: int) -> None:
+    """Start ``count`` threads that call ``target(index)`` together and wait for all of them."""
+    barrier = threading.Barrier(count)
+
+    def run(index: int) -> None:
+        barrier.wait(5)
+        target(index)
+
+    threads = [threading.Thread(target=run, args=(index,)) for index in range(count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+
+
+@pytest.mark.anyio
+async def test_sse_follow_receives_frames_published_from_another_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Frames published on a plain thread arrive in order, and the follower's wake runs on its own loop."""
+    broker = SseStreamBroker(replay_capacity=1024)
+    set_threads: list[int] = []
+    original_set = asyncio.Event.set
+
+    def recording_set(event: asyncio.Event) -> None:
+        set_threads.append(threading.get_ident())
+        original_set(event)
+
+    monkeypatch.setattr(asyncio.Event, "set", recording_set)
+    loop_thread = threading.get_ident()
+
+    def publish_all() -> None:
+        for n in range(500):
+            broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    async with broker.follow("s") as subscription:
+        waiter = asyncio.ensure_future(anext(subscription))
+        await asyncio.sleep(0)
+        publisher = threading.Thread(target=publish_all)
+        publisher.start()
+        async with asyncio.timeout(5):
+            first = await waiter
+        frames = [first, *await _take(subscription, 499)]
+        publisher.join(5)
+
+    assert [f.id for f in frames] == [str(n) for n in range(500)]
+    assert set_threads
+    assert set(set_threads) == {loop_thread}
+
+
+@pytest.mark.anyio
+async def test_sse_follow_receives_frames_published_from_another_loop() -> None:
+    """A publisher running on a second event loop thread reaches a follower on the test loop."""
+    broker = SseStreamBroker(replay_capacity=1024)
+    other = asyncio.new_event_loop()
+    runner = threading.Thread(target=other.run_forever)
+    runner.start()
+
+    async def publish_all() -> None:
+        for n in range(300):
+            broker.publish("s", SseFrame(id=str(n), data=b"x"))
+            if n % 50 == 0:
+                await asyncio.sleep(0)
+
+    try:
+        async with broker.follow("s") as subscription:
+            waiter = asyncio.ensure_future(anext(subscription))
+            await asyncio.sleep(0)
+            published = asyncio.run_coroutine_threadsafe(publish_all(), other)
+            async with asyncio.timeout(5):
+                first = await waiter
+            frames = [first, *await _take(subscription, 299)]
+            await asyncio.wrap_future(published)
+    finally:
+        other.call_soon_threadsafe(other.stop)
+        runner.join(5)
+        other.close()
+
+    assert [f.id for f in frames] == [str(n) for n in range(300)]
+
+
+@pytest.mark.anyio
+async def test_sse_queue_subscriber_delivery_runs_on_owner_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Queue frames published from a thread are enqueued on the subscriber's loop, never on the publisher thread."""
+    broker = SseStreamBroker(replay_capacity=64)
+    send_threads: list[int] = []
+    original_send = MemoryObjectSendStream.send_nowait
+
+    def recording_send(stream: MemoryObjectSendStream[SseFrame], item: SseFrame) -> None:
+        send_threads.append(threading.get_ident())
+        original_send(stream, item)
+
+    monkeypatch.setattr(MemoryObjectSendStream, "send_nowait", recording_send)
+    publisher_threads: list[int] = []
+
+    def publish_all() -> None:
+        publisher_threads.append(threading.get_ident())
+        for n in range(20):
+            broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    with broker.replay_subscription("s") as (recv_stream, replay):
+        assert replay == []
+        publisher = threading.Thread(target=publish_all)
+        publisher.start()
+        async with asyncio.timeout(5):
+            frames = [await recv_stream.receive() for _ in range(20)]
+        publisher.join(5)
+
+    assert [f.id for f in frames] == [str(n) for n in range(20)]
+    assert send_threads
+    assert publisher_threads[0] not in send_threads
+
+
+def test_sse_publish_from_threads_keeps_every_frame() -> None:
+    """Eight threads publishing to one session keep every frame and every sequence number."""
+    broker = SseStreamBroker(replay_capacity=8192)
+
+    def publish_batch(worker: int) -> None:
+        for n in range(500):
+            broker.publish("s", SseFrame(id=f"{worker}-{n}", data=b"x"))
+
+    _run_threads(publish_batch, 8)
+
+    _, buffer = broker.subscribe("s")
+    assert buffer.last_seq == 4000
+    retained = broker.replay_after("s", "")
+    assert retained.gap is False
+    assert len({f.id for f in retained}) == 4000
+    for worker in range(8):
+        assert [f.id for f in retained if f.id.startswith(f"{worker}-")] == [f"{worker}-{n}" for n in range(500)]
+
+
+def test_sse_owner_quota_is_atomic_across_threads() -> None:
+    """Concurrent ``open_stream`` calls never let one owner exceed its stream quota."""
+    broker = SseStreamBroker()
+    outcomes: list[str] = []
+
+    def open_one(_: int) -> None:
+        try:
+            broker.open_stream("s", owner_id="owner", max_streams_per_owner=4)
+        except StreamLimitExceededError:
+            outcomes.append("limited")
+        else:
+            outcomes.append("opened")
+
+    _run_threads(open_one, 32)
+
+    assert (outcomes.count("opened"), outcomes.count("limited")) == (4, 28)
+    assert broker.owner_stream_count("owner") == 4
+
+
+def test_sse_publish_drops_subscriber_whose_loop_closed() -> None:
+    """Publishing to followers whose loop has closed removes them and releases their owner slot."""
+    broker = SseStreamBroker()
+    subscription = broker.follow("s")
+    stream = broker.open_stream("s", owner_id="owner", heartbeat_seconds=0.01)
+    loop = asyncio.new_event_loop()
+
+    async def bind() -> None:
+        assert await anext(stream) == b": keepalive\n\n"
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await anext(subscription)
+
+    loop.run_until_complete(bind())
+    loop.close()
+    assert broker.active_stream_ids() == ("s",)
+    assert broker.owner_stream_count("owner") == 1
+
+    assert broker.publish("s", SseFrame(id="1", data=b"x")) is False
+
+    assert broker.active_stream_ids() == ()
+    assert broker.owner_stream_count("owner") == 0
+
+
+def test_sse_event_ids_from_two_sequences_never_collide() -> None:
+    """Two sequences with one prefix, as two workers would hold, produce disjoint ids."""
+    first = SseEventIdSequence("mcp-evt")
+    second = SseEventIdSequence("mcp-evt")
+    ids = [sequence.next() for sequence in (first, second) for _ in range(1000)]
+
+    assert len(set(ids)) == 2000
+    assert all(event_id.startswith("mcp-evt-") for event_id in ids)
+    assert ids[0].endswith("-1")
+
+
+def test_sse_event_ids_are_unique_under_threads() -> None:
+    """One sequence shared by eight threads hands out 80,000 distinct ids."""
+    sequence = SseEventIdSequence("evt")
+    batches: list[list[str]] = [[] for _ in range(8)]
+
+    def allocate(worker: int) -> None:
+        batch = batches[worker]
+        for _ in range(10_000):
+            batch.append(sequence.next())
+
+    _run_threads(allocate, 8)
+
+    assert len({event_id for batch in batches for event_id in batch}) == 80_000
+
+
+@pytest.mark.parametrize("prefix", ["", "a\nb", "a\rb", "a\x00b"], ids=["empty", "lf", "cr", "nul"])
+def test_sse_event_id_sequence_rejects_invalid_prefix(prefix: str) -> None:
+    """A prefix that is empty or would break the ``id:`` line is rejected at construction."""
+    with pytest.raises(ValueError, match="prefix"):
+        SseEventIdSequence(prefix)
+
+
+def test_sse_shared_replay_resolves_ids_from_two_workers() -> None:
+    """Ids from two workers' sequences stay distinct in one shared log, so a cursor resolves to one frame."""
+    store = SyncCacheStore("memory://")
+    workers = [(CacheSseStreamBroker(store), SseEventIdSequence("evt")) for _ in range(2)]
+    published: list[str] = []
+    for _ in range(3):
+        for broker, sequence in workers:
+            frame = SseFrame(id=sequence.next(), data=b"x")
+            broker.publish("s", frame)
+            published.append(frame.id)
+
+    tail = workers[0][0].replay_after_checked("s", published[1])
+    assert tail is not None
+    assert [f.id for f in tail] == published[2:]
+
+
+class _CountingStore(SyncCacheStore):
+    """Memory store that counts calls and tracks the largest value written."""
+
+    def __init__(self, capacity: int = 65536) -> None:
+        super().__init__("memory://", capacity=capacity)
+        self.calls = 0
+        self.largest_write = 0
+
+    def get(self, key: str) -> bytes | None:
+        self.calls += 1
+        return super().get(key)
+
+    def has(self, key: str) -> bool:
+        self.calls += 1
+        return super().has(key)
+
+    def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
+        self.calls += 1
+        self.largest_write = max(self.largest_write, len(value))
+        super().set(key, value, ttl=ttl)
+
+    def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+        self.calls += 1
+        self.largest_write = max(self.largest_write, len(value))
+        return super().add(key, value, ttl=ttl)
+
+    def delete(self, key: str) -> bool:
+        self.calls += 1
+        return super().delete(key)
+
+
+class _SmallValueStore(SyncCacheStore):
+    """Memory store that refuses values over 64 bytes, as an SHM tier refuses oversized records."""
+
+    def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+        if len(value) > 64:
+            return False
+        return super().add(key, value, ttl=ttl)
+
+
+def _shared_ids(broker: CacheSseStreamBroker, session_id: str, cursor: str) -> list[str] | None:
+    """Return the ids a broker reads from the shared log after ``cursor``, or ``None`` for a gap."""
+    frames = broker.replay_after_checked(session_id, cursor)
+    return None if frames is None else [f.id for f in frames]
+
+
+def test_cache_sse_publish_uses_constant_store_calls() -> None:
+    """Each publish costs at most four small store calls however long the retained log is."""
+    store = _CountingStore()
+    broker = CacheSseStreamBroker(store, replay_capacity=1024)
+    frame = SseFrame(id="e", data=b'{"jsonrpc":"2.0","method":"notifications/progress"}')
+    broker.publish("s", frame)
+
+    per_publish: list[int] = []
+    for _ in range(2000):
+        before = store.calls
+        broker.publish("s", frame)
+        per_publish.append(store.calls - before)
+
+    assert max(per_publish) <= 4
+    assert store.largest_write <= 2 * len(frame.encode())
+
+
+def test_cache_sse_two_workers_keep_every_frame() -> None:
+    """Two workers appending alternately and from many threads keep every frame in per-producer order."""
+    store = SyncCacheStore("memory://", capacity=65536)
+    brokers = {name: CacheSseStreamBroker(store, replay_capacity=4096) for name in ("a", "b")}
+    for n in range(50):
+        for name, broker in brokers.items():
+            broker.publish("s", SseFrame(id=f"{name}-{n}", data=b"x"))
+
+    def publish_batch(index: int) -> None:
+        name = "ab"[index % 2]
+        producer = f"{name}{index // 2}-"
+        for n in range(200):
+            brokers[name].publish("s", SseFrame(id=f"{producer}{n}", data=b"x"))
+
+    _run_threads(publish_batch, 8)
+
+    ids = _shared_ids(CacheSseStreamBroker(store, replay_capacity=4096), "s", "")
+    assert ids is not None
+    assert len(ids) == len(set(ids)) == 1700
+    for producer, count in [("a-", 50), ("b-", 50), *((f"{name}{t}-", 200) for name in "ab" for t in range(4))]:
+        assert [i for i in ids if i.startswith(producer)] == [f"{producer}{n}" for n in range(count)]
+
+
+@pytest.mark.anyio
+async def test_cache_sse_resume_across_workers_is_complete() -> None:
+    """A follower and a byte stream on a second worker resume every frame after the cursor."""
+    store = SyncCacheStore("memory://", capacity=65536)
+    writer = CacheSseStreamBroker(store)
+    reader = CacheSseStreamBroker(store)
+    for n in range(499):
+        writer.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    async with reader.follow("s", "0") as subscription:
+        frames = await _take(subscription, 498)
+    assert [f.id for f in frames] == [str(n) for n in range(1, 499)]
+
+    stream = reader.open_stream("s", last_event_id="0", heartbeat_seconds=1.0)
+    chunks = await _take(stream, 498)
+    await stream.aclose()
+    assert chunks == [b"id: %d\ndata: x\n\n" % n for n in range(1, 499)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cursor", ["never-published", "1", ""], ids=["unknown", "evicted", "start-after-eviction"])
+async def test_cache_sse_gap_when_cursor_evicted_or_unknown(cursor: str) -> None:
+    """A shared-log cursor that is unknown or evicted reads as a gap through every replay surface."""
+    store = SyncCacheStore("memory://")
+    writer = CacheSseStreamBroker(store, replay_capacity=4)
+    reader = CacheSseStreamBroker(store, replay_capacity=4)
+    for n in range(1, 11):
+        writer.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    assert reader.replay_after_checked("s", cursor) is None
+    replay = reader.replay_after("s", cursor)
+    assert replay.gap is True
+    assert [f.id for f in replay] == ["7", "8", "9", "10"]
+    subscription = reader.follow("s", cursor)
+    with pytest.raises(SseReplayGapError):
+        await _take(subscription, 1)
+
+    stream = reader.open_stream("s", last_event_id=cursor, heartbeat_seconds=1.0)
+    chunks = await _take(stream, 5)
+    await stream.aclose()
+    assert chunks[0].startswith(b"event: resync\n")
+    assert chunks[1:] == [b"id: %d\ndata: x\n\n" % n for n in range(7, 11)]
+
+
+def test_cache_sse_tombstone_signals_gap() -> None:
+    """A frame the store refuses leaves a tombstone, and a read across it reports a gap."""
+    store = _SmallValueStore("memory://")
+    writer = CacheSseStreamBroker(store)
+    reader = CacheSseStreamBroker(store)
+    writer.publish("s", SseFrame(id="small-1", data=b"x"))
+    writer.publish("s", SseFrame(id="large", data=b"x" * 200))
+    writer.publish("s", SseFrame(id="small-3", data=b"x"))
+
+    assert _shared_ids(reader, "s", "small-1") is None
+    assert _shared_ids(reader, "s", "small-3") == []
+
+
+def test_cache_sse_new_epoch_after_head_loss() -> None:
+    """Losing the head key starts a new epoch, and cursors from the old one read as a gap."""
+    store = SyncCacheStore("memory://")
+    writer = CacheSseStreamBroker(store)
+    reader = CacheSseStreamBroker(store)
+    for n in range(3):
+        writer.publish("s", SseFrame(id=f"old-{n}", data=b"x"))
+    assert store.delete("vtb:sse:h:s") is True
+    for n in range(2):
+        writer.publish("s", SseFrame(id=f"new-{n}", data=b"x"))
+
+    assert _shared_ids(reader, "s", "old-0") is None
+    assert _shared_ids(reader, "s", "") == ["new-0", "new-1"]
+
+
+@pytest.mark.anyio
+async def test_cache_sse_follow_merges_shared_prefix_and_local_frames() -> None:
+    """A resuming follower yields other workers' frames from the shared log and its own from the local log, once each."""
+    store = SyncCacheStore("memory://")
+    remote = CacheSseStreamBroker(store)
+    local = CacheSseStreamBroker(store)
+    remote.publish("s", SseFrame(id="cursor", data=b"x"))
+
+    subscription = local.follow("s", "cursor")
+    remote.publish("s", SseFrame(id="remote-1", data=b"x"))
+    remote.publish("s", SseFrame(id="remote-2", data=b"x"))
+    local.publish("s", SseFrame(id="local-1", data=b"x"))
+    local.publish("s", SseFrame(id="local-2", data=b"x"))
+
+    frames = await _take(subscription, 4)
+    assert [f.id for f in frames] == ["remote-1", "remote-2", "local-1", "local-2"]
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await anext(subscription)
+    await subscription.aclose()
+
+
+def test_cache_sse_close_session_removes_shared_slots() -> None:
+    """Closing a session deletes its head and every retained slot from the shared store."""
+    store = SyncCacheStore("memory://")
+    broker = CacheSseStreamBroker(store)
+    for n in range(5):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+    head = store.get("vtb:sse:h:s")
+    assert head is not None
+    epoch = head.decode("ascii").partition(":")[0]
+    slots = [f"vtb:sse:f:s:{epoch}:{seq}" for seq in range(1, 6)]
+    assert all(store.get(key) is not None for key in slots)
+
+    broker.close_session("s")
+
+    assert store.get("vtb:sse:h:s") is None
+    assert all(store.get(key) is None for key in slots)
+
+
+def test_cache_sse_broadcast_targets_local_sessions() -> None:
+    """``broadcast`` without targets reaches only sessions this worker knows and writes nothing for others."""
+    store = SyncCacheStore("memory://")
+    first = CacheSseStreamBroker(store)
+    second = CacheSseStreamBroker(store)
+    first.publish("s1", SseFrame(id="1", data=b"x"))
+
+    assert second.broadcast(SseFrame(id="2", data=b"x")) == 0
+    assert _shared_ids(first, "s1", "") == ["1"]
+
+
+class _RemoteStore(SyncCacheStore):
+    """Memory store that reports the ``redis`` scheme, delays calls, can fail or hold writes, and records threads."""
+
+    def __init__(self, delay: float = 0.0) -> None:
+        super().__init__("memory://", capacity=65536)
+        self.delay = delay
+        self.threads: list[int] = []
+        self.write_gate = threading.Event()
+        self.write_gate.set()
+        self.failures = 0
+        self.failures_lock = threading.Lock()
+
+    @property
+    def scheme(self) -> str:
+        return "redis"
+
+    def _enter(self, *, write: bool) -> None:
+        self.threads.append(threading.get_ident())
+        if write:
+            self.write_gate.wait(10)
+        with self.failures_lock:
+            if self.failures:
+                self.failures -= 1
+                raise ConnectionError("store unavailable")
+        if self.delay:
+            time.sleep(self.delay)
+
+    def get(self, key: str) -> bytes | None:
+        self._enter(write=False)
+        return super().get(key)
+
+    def has(self, key: str) -> bool:
+        self._enter(write=False)
+        return super().has(key)
+
+    def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
+        self._enter(write=True)
+        super().set(key, value, ttl=ttl)
+
+    def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+        self._enter(write=True)
+        return super().add(key, value, ttl=ttl)
+
+    def delete(self, key: str) -> bool:
+        self._enter(write=True)
+        return super().delete(key)
+
+
+def _writer_threads_alive() -> int:
+    return sum(1 for thread in threading.enumerate() if thread.name == "vtb-sse-replay-writer" and thread.is_alive())
+
+
+@pytest.mark.anyio
+async def test_cache_sse_publish_does_not_call_slow_store_on_caller_thread() -> None:
+    """Publishing to a network-scheme store never calls the store on the event loop thread."""
+    store = _RemoteStore(delay=0.002)
+    broker = CacheSseStreamBroker(store)
+    start = time.perf_counter()
+    for n in range(20):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+    elapsed = time.perf_counter() - start
+    broker.close()
+
+    assert store.threads
+    assert threading.get_ident() not in store.threads
+    assert elapsed < 0.02
+
+
+def test_cache_sse_flush_persists_queued_frames_in_order() -> None:
+    """``flush`` returns once every queued frame is stored, in publish order."""
+    store = _RemoteStore(delay=0.0005)
+    broker = CacheSseStreamBroker(store)
+    for n in range(50):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    assert broker.flush() is True
+    assert _shared_ids(CacheSseStreamBroker(store), "s", "") == [str(n) for n in range(50)]
+    broker.close()
+
+
+def test_cache_sse_replay_reads_own_pending_frames() -> None:
+    """A broker reads its own frames back before the writer thread has stored them."""
+    store = _RemoteStore()
+    store.write_gate.clear()
+    broker = CacheSseStreamBroker(store)
+    for n in range(3):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    assert _shared_ids(broker, "s", "0") == ["1", "2"]
+    assert store.get("vtb:sse:h:s") is None
+    store.write_gate.set()
+    broker.close()
+
+
+@pytest.mark.anyio
+async def test_cache_sse_follow_resume_runs_shared_read_off_loop() -> None:
+    """A resuming follower over a network-scheme store reads the shared log on a worker thread."""
+    store = _RemoteStore(delay=0.0005)
+    writer = CacheSseStreamBroker(store)
+    for n in range(30):
+        writer.publish("s", SseFrame(id=str(n), data=b"x"))
+    assert writer.flush() is True
+    store.threads.clear()
+
+    reader = CacheSseStreamBroker(store)
+    async with reader.follow("s", "0") as subscription:
+        frames = await _take(subscription, 29)
+
+    assert [f.id for f in frames] == [str(n) for n in range(1, 30)]
+    assert store.threads
+    assert threading.get_ident() not in store.threads
+    writer.close()
+    reader.close()
+
+
+@pytest.mark.anyio
+async def test_cache_sse_pending_limit_marks_gap() -> None:
+    """Frames over the writer queue bound still fan out locally and leave a gap in the shared log."""
+    store = _RemoteStore()
+    store.write_gate.clear()
+    broker = CacheSseStreamBroker(store, max_pending_writes=4)
+    subscription = broker.follow("s")
+    for n in range(10):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    frames = await _take(subscription, 10)
+    assert [f.id for f in frames] == [str(n) for n in range(10)]
+    store.write_gate.set()
+    assert broker.flush() is True
+    assert _shared_ids(CacheSseStreamBroker(store), "s", "0") is None
+    await subscription.aclose()
+    broker.close()
+
+
+def test_cache_sse_writer_recovers_after_store_error(caplog: pytest.LogCaptureFixture) -> None:
+    """After store errors the writer marks the lost frames with a tombstone and keeps storing later ones."""
+    store = _RemoteStore()
+    broker = CacheSseStreamBroker(store)
+    reader = CacheSseStreamBroker(store)
+    broker.publish("s", SseFrame(id="kept-0", data=b"x"))
+    assert broker.flush() is True
+
+    store.failures = 3
+    with caplog.at_level(logging.ERROR, logger="vertebra.agent.core.sse"):
+        for n in range(3):
+            broker.publish("s", SseFrame(id=f"lost-{n}", data=b"x"))
+        assert broker.flush() is True
+    for n in range(1, 3):
+        broker.publish("s", SseFrame(id=f"kept-{n}", data=b"x"))
+    assert broker.flush() is True
+
+    assert len([record for record in caplog.records if record.levelno >= logging.ERROR]) == 1
+    assert _shared_ids(reader, "s", "kept-0") is None
+    assert _shared_ids(reader, "s", "kept-1") == ["kept-2"]
+    broker.close()
+
+
+def test_cache_sse_close_drains_and_stops_writer() -> None:
+    """``close`` stores every queued frame and stops the writer thread."""
+    store = _RemoteStore(delay=0.0005)
+    broker = CacheSseStreamBroker(store)
+    for n in range(10):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    broker.close()
+
+    assert _writer_threads_alive() == 0
+    assert _shared_ids(CacheSseStreamBroker(store), "s", "") == [str(n) for n in range(10)]
+
+
+def test_cache_sse_memory_store_writes_inline() -> None:
+    """A ``memory`` store is written on the publishing thread, so no writer thread starts."""
+    store = SyncCacheStore("memory://")
+    broker = CacheSseStreamBroker(store)
+    for n in range(5):
+        broker.publish("s", SseFrame(id=str(n), data=b"x"))
+
+    assert _writer_threads_alive() == 0
+    assert broker.flush() is True
+    assert _shared_ids(CacheSseStreamBroker(store), "s", "") == [str(n) for n in range(5)]
+    broker.close()
+
+
 @pytest.mark.anyio
 async def test_agent_context_identity_and_guard_chain_inheritance() -> None:
     """Test CallerIdentity resolution across headers and hierarchical GuardChain execution."""
@@ -1083,6 +1703,7 @@ def test_schema_digest_cache_combined_etag_tracks_entries(cache_type: Any) -> No
 @pytest.mark.skipif(_vertebra is None, reason="native extension is not built")
 def test_schema_digest_cache_native_and_python_digests_match() -> None:
     """The native cache and the Python cache return the same entry and combined digests."""
+    assert _vertebra is not None
     native = _vertebra.SchemaDigestCache()
     python = schema_mod._PySchemaDigestCache()
     for key, payload in _DIGEST_ENTRIES:
@@ -1126,6 +1747,7 @@ _LARGE_PARAMS = b'"' + b"x" * (100 * 1024) + b'"'
 )
 def test_classify_jsonrpc_frame_envelope_rows(payload: bytes, expected: tuple[int, str | None, str | None]) -> None:
     """The classifier reports the frame kind, method, and id text from the envelope alone."""
+    assert _vertebra is not None
     assert _vertebra.classify_jsonrpc_frame(payload) == expected
 
 
@@ -1149,6 +1771,7 @@ def test_classify_jsonrpc_frame_envelope_rows(payload: bytes, expected: tuple[in
 )
 def test_classify_jsonrpc_frame_rejects_invalid_envelopes(payload: bytes) -> None:
     """Malformed frames, composite ids, and repeated envelope keys raise ValueError."""
+    assert _vertebra is not None
     with pytest.raises(ValueError, match="JSON-RPC"):
         _vertebra.classify_jsonrpc_frame(payload)
 
@@ -1834,7 +2457,7 @@ def test_iap_identity_source_es256_verification(
     audience = "/projects/123456789/global/backendServices/987654321"
     valid_key = ec.generate_private_key(ec.SECP256R1())
     wrong_key = ec.generate_private_key(ec.SECP256R1())
-    public_jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(valid_key.public_key()))
+    public_jwk = json.loads(ECAlgorithm.to_jwk(valid_key.public_key()))
     public_jwk["kid"] = "iap-test-kid-1"
     source = IapIdentitySource(audience, jwks={"keys": [public_jwk]})
 
@@ -1907,7 +2530,7 @@ async def test_jwks_identity_source_agent_context_and_bearer_guard(
     """Verify JwksIdentitySource, AgentContext, and BearerAuthGuard propagate claims and reject invalid JWTs."""
     rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     other_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    jwk_doc = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(rsa_priv.public_key()))
+    jwk_doc = json.loads(RSAAlgorithm.to_jwk(rsa_priv.public_key()))
     jwk_doc["kid"] = "agent-rsa-1"
     jwk_doc["alg"] = "RS256"
     jwk_doc["use"] = "sig"

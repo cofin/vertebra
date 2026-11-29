@@ -456,6 +456,11 @@ class _BaseCacheStore:
             self._shm = ShmCache(segment, capacity_bytes=max(65536, capacity * 1024), max_entries=capacity)
         return scheme, validated_prefix
 
+    @property
+    def scheme(self) -> str:
+        """Return the URL scheme of the backing tier, such as ``memory`` or ``redis``."""
+        return self._scheme
+
     def _stats_snapshot(self) -> CacheStats:
         if self._state is not None:
             return self._state.stats()

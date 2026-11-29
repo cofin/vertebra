@@ -193,6 +193,11 @@ for capacity in (10, 1024):
 - `shm` stores cap a value at 856 bytes. The list layout dropped the whole replay once the list passed that size. The slot layout keeps every frame under the cap and marks larger ones with a tombstone.
 - Object-store schemes implement `add` as a read followed by a write. Two workers can claim one slot there. ch06 replaces this layout with a capped append in the cache driver.
 - No production call passes `session_ids=None` to `broadcast`. Both MCP call sites pass explicit lists.
+- Implemented. All nine blueprint tests pass, and so do `test_mcp_distributed_cache_stores_cross_worker_and_aclose` and the A2A cross-worker test, unchanged.
+- `CacheSseStreamBroker.publish` appends locally and fans out before it writes the shared slot. Each frame sits in `_pending[session_id]` keyed by `origin_seq` from the local append until its slot is stored, in both inline and write-behind modes. Reads merge pending frames, so a reader never misses this broker's own frame between the local append and the shared write. `origin_seq` and the local append share one critical section, so `mark` splits a follower's frames exactly between the prefix and the local log.
+- The private read helper is `_read_shared(session_id, last_event_id) -> tuple[bool, list[_StoredFrame] | None]`, where the flag reports whether a head exists. `replay_after_checked` returns the base result when it is false. `_read_window` returns every readable record for gap replays.
+- A gap with an empty cursor stays a gap even when pending frames exist; pending frames are consulted only for a non-empty cursor.
+- Measurement (load average 7.7, debug build): before 8.2 µs at capacity 10 and 385.1 µs at 1024; after 4.4 µs and 4.2 µs. Capacity 1024 is 92 times faster, and the 1024 to 10 ratio is 0.95.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 3.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4 and 2.5.

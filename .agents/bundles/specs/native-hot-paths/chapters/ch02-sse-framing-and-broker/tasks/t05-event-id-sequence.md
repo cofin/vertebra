@@ -116,6 +116,9 @@ print(round(min(timeit.repeat(seq.next, number=200000, repeat=5)) / 200000 * 1e9
 
 - `A2ATaskStore.next_event_id` returns `evt-{n}` from a per-store counter under a lock. It has the same cross-worker collision as the MCP counter when the cache-backed task store is shared.
 - The finding is closed for MCP and A2A only when ch03 and ch04 adopt the class.
+- Implemented as specified. `SseEventIdSequence` is exported from `sse.py` and `agent/core/__init__.py`, and the four blueprint tests pass; the invalid-prefix test is parametrized over empty, LF, CR, and NUL.
+- Measurement (load average 5.6, debug build): 215 ns per `next()`, against 111 ns for an increment plus f-string counter.
+- The class and method names match the `planner-notes.md` call-site entries for ch03 and ch04.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 3.
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.2.

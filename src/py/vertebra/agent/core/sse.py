@@ -2,13 +2,21 @@
 
 This module provides SSE frame formatting compliant with the W3C EventSource
 specification, bounded replay buffers supporting Last-Event-ID reconnection,
-and multi-subscriber stream brokers for streaming agentic responses.
+worker-unique event ids, and multi-subscriber stream brokers for streaming
+agentic responses. Brokers are safe to publish to from any thread or event
+loop: each subscriber is woken on the loop that owns it.
 """
 
 import asyncio
 import contextlib
+import logging
+import os
+import queue
+import secrets
+import threading
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
+from functools import partial
 from itertools import islice
 from typing import Final, Self
 
@@ -18,12 +26,21 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 
 from vertebra.cache import SyncCacheStore
 from vertebra.typing import VertebraError
-from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
+from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
 SSE_RESYNC_EVENT: Final = "resync"
 
 _QUEUE_SLOTS: Final = 128
 _KEEPALIVE: Final = b": keepalive\n\n"
+_TOMBSTONE: Final = b"\x00"
+_SLOT_PROBES: Final = 64
+_HEAD_ATTEMPTS: Final = 8
+_MAX_HINTS: Final = 4096
+_INLINE_SCHEMES: Final = frozenset({"memory", "shm"})
+_WRITER_THREAD_NAME: Final = "vtb-sse-replay-writer"
+_EVENT_ID_FORBIDDEN: Final = frozenset("\r\n\x00")
+
+logger = logging.getLogger(__name__)
 
 
 class StreamLimitExceededError(VertebraError):
@@ -83,15 +100,51 @@ class SseFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=T
         return b"".join((head, payload, b"\n\n"))
 
 
+class SseEventIdSequence:
+    """Allocate event ids that stay unique across workers and restarts.
+
+    Each instance draws a random token once, so two workers, or one worker
+    before and after a restart, never produce the same id for one prefix.
+    """
+
+    __slots__ = ("_count", "_lock", "_stem")
+
+    def __init__(self, prefix: str) -> None:
+        """Create a sequence whose ids read ``{prefix}-{token}-{n}``.
+
+        Args:
+            prefix: Leading id segment, such as ``"mcp-evt"``.
+
+        Raises:
+            ValueError: If ``prefix`` is empty or contains CR, LF, or NUL.
+        """
+        if not prefix or not _EVENT_ID_FORBIDDEN.isdisjoint(prefix):
+            raise ValueError("SSE event id prefix must be non-empty and free of CR, LF, and NUL")
+        self._stem = f"{prefix}-{secrets.token_hex(4)}-"
+        self._count = 0
+        self._lock = threading.Lock()
+
+    def next(self) -> str:
+        """Return the next id. Counts start at ``1``."""
+        with self._lock:
+            self._count += 1
+            count = self._count
+        return self._stem + str(count)
+
+
 class _StoredFrame(msgspec.Struct, frozen=True, gc=False, array_like=True):
-    """MessagePack record of one frame in the shared replay cache."""
+    """MessagePack record of one frame in a shared replay slot."""
 
     id: str
     event: str
     data: bytes
-    retry_ms: int | None = None
-    origin: str = ""
-    origin_seq: int = 0
+    retry_ms: int | None
+    origin: str
+    origin_seq: int
+
+    def to_frame(self) -> SseFrame:
+        """Return the wire frame this record stores."""
+        return SseFrame(id=self.id, event=self.event, data=self.data, retry_ms=self.retry_ms)
 
 
 class SseReplayBuffer:
@@ -179,10 +232,66 @@ class SseReplay(list[SseFrame]):
 _RESYNC_FRAME: Final = SseFrame(event=SSE_RESYNC_EVENT, data=b'{"reason":"replay_window_exceeded"}')
 
 
-class _Follower:
-    """Cursor of one ``follow`` or ``open_stream`` subscriber over a session replay log."""
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    """Return the event loop running on the calling thread, or ``None``."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
-    __slots__ = ("buffer", "closed", "cursor", "ended", "event", "gap", "loop", "prefix_loader")
+
+def _call_on_loop(
+    loop: asyncio.AbstractEventLoop | None,
+    current: asyncio.AbstractEventLoop | None,
+    callback: Callable[..., object],
+    *args: object,
+) -> bool:
+    """Run ``callback`` on ``loop``, directly when the caller already runs there.
+
+    Returns:
+        False when ``loop`` is closed and the callback could not be scheduled.
+    """
+    if loop is None or loop is current:
+        callback(*args)
+        return True
+    try:
+        loop.call_soon_threadsafe(callback, *args)
+    except RuntimeError:
+        return False
+    return True
+
+
+class _QueueSubscriber:
+    """Queue subscriber registered by ``subscribe`` or ``replay_subscription``."""
+
+    __slots__ = ("loop", "send_stream")
+
+    def __init__(self, send_stream: MemoryObjectSendStream[SseFrame], loop: asyncio.AbstractEventLoop | None) -> None:
+        self.send_stream = send_stream
+        self.loop = loop
+
+
+class _Follower:
+    """Cursor of one ``follow`` or ``open_stream`` subscriber over a session replay log.
+
+    ``loop`` and ``event`` are set once, under the broker lock, by the first
+    read. ``gap``, ``ended``, ``closed``, and ``counted`` change only under
+    the broker lock.
+    """
+
+    __slots__ = (
+        "buffer",
+        "closed",
+        "counted",
+        "cursor",
+        "ended",
+        "event",
+        "gap",
+        "loop",
+        "owner_id",
+        "prefix_blocking",
+        "prefix_loader",
+    )
 
     def __init__(self, buffer: SseReplayBuffer, cursor: int, *, gap: bool) -> None:
         self.buffer = buffer
@@ -190,9 +299,12 @@ class _Follower:
         self.gap = gap
         self.ended = False
         self.closed = False
+        self.counted = False
+        self.owner_id: str | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.event: asyncio.Event | None = None
         self.prefix_loader: Callable[[], list[SseFrame] | None] | None = None
+        self.prefix_blocking = False
 
 
 class SseStreamBroker:
@@ -202,12 +314,17 @@ class SseStreamBroker:
     cursor, so a slow subscriber never loses a frame while it stays inside the
     retained window. ``subscribe`` and ``replay_subscription`` return bounded
     queues that only wake their reader.
+
+    One lock guards every session map and replay buffer. ``publish`` may run
+    on any thread or event loop. Followers are woken, and queue subscribers
+    receive frames, on the loop that was running when they subscribed.
     """
 
     def __init__(self, replay_capacity: int = 1024) -> None:
         self.replay_capacity = replay_capacity
+        self._lock = threading.Lock()
         self._buffers: dict[str, SseReplayBuffer] = {}
-        self._subscribers: dict[str, list[MemoryObjectSendStream[SseFrame]]] = {}
+        self._subscribers: dict[str, list[_QueueSubscriber]] = {}
         self._followers: dict[str, list[_Follower]] = {}
         self._owner_stream_counts: dict[str | None, int] = {}
 
@@ -257,18 +374,22 @@ class SseStreamBroker:
         The result has ``gap`` set and holds every retained frame when the
         cursor was unknown or evicted.
         """
-        buffer = self._buffers.get(session_id)
-        if buffer is None:
-            return SseReplay(gap=bool(last_event_id))
-        frames = buffer.replay_since_checked(last_event_id)
-        if frames is None:
-            return SseReplay(buffer.all_frames(), gap=True)
+        with self._lock:
+            buffer = self._buffers.get(session_id)
+            if buffer is None:
+                return SseReplay(gap=bool(last_event_id))
+            frames = buffer.replay_since_checked(last_event_id)
+            if frames is None:
+                return SseReplay(buffer.all_frames(), gap=True)
         return SseReplay(frames)
 
     def replay_after_checked(self, session_id: str, last_event_id: str) -> list[SseFrame] | None:
         """Return events after a cursor and report when history no longer contains it."""
-        buffer = self._buffers.get(session_id)
-        return buffer.replay_since_checked(last_event_id) if buffer is not None else ([] if not last_event_id else None)
+        with self._lock:
+            buffer = self._buffers.get(session_id)
+            if buffer is None:
+                return [] if not last_event_id else None
+            return buffer.replay_since_checked(last_event_id)
 
     def follow(self, session_id: str, last_event_id: str | None = None) -> "SseSubscription":
         """Follow a session's frames through a lossless replay-log cursor.
@@ -310,7 +431,11 @@ class SseStreamBroker:
         if max_streams_per_owner < 0:
             raise ValueError("max_streams_per_owner must be non-negative")
         follower = self._attach_follower(
-            session_id, last_event_id, owner_id=owner_id, max_streams_per_owner=max_streams_per_owner
+            session_id,
+            last_event_id,
+            owner_id=owner_id,
+            max_streams_per_owner=max_streams_per_owner,
+            resync=True,
         )
         return SseByteStream(
             self,
@@ -327,41 +452,24 @@ class SseStreamBroker:
         Returns:
             True when the session has a follower or a live queue subscriber.
         """
-        replay_buf = self._buffers.get(session_id)
-        if replay_buf is None:
-            replay_buf = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
-        replay_buf.append(frame)
-
-        followers = self._followers.get(session_id)
-        if followers:
-            for follower in followers:
-                if follower.event is not None:
-                    follower.event.set()
-
-        streams = self._subscribers.get(session_id)
-        if not streams:
-            return bool(followers)
-        alive_streams: list[MemoryObjectSendStream[SseFrame]] = []
-        for send_stream in streams:
-            try:
-                send_stream.send_nowait(frame)
-            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
-                continue
-            except anyio.WouldBlock:
-                pass
-            alive_streams.append(send_stream)
-
-        if alive_streams:
-            self._subscribers[session_id] = alive_streams
-        else:
-            self._subscribers.pop(session_id, None)
-        return bool(followers) or bool(alive_streams)
+        with self._lock:
+            buffer = self._buffers.get(session_id)
+            if buffer is None:
+                buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
+            buffer.append(frame)
+            followers = self._followers.get(session_id)
+            subscribers = self._subscribers.get(session_id)
+        if not followers and not subscribers:
+            return False
+        return self._fan_out(session_id, frame, followers, subscribers)
 
     def broadcast(self, frame: SseFrame, session_ids: Sequence[str] | None = None) -> int:
-        """Broadcast a frame to all active sessions or a filtered subset."""
-        target_ids = session_ids if session_ids is not None else list(self._buffers.keys())
+        """Broadcast a frame to all sessions known to this broker or a filtered subset."""
+        if session_ids is None:
+            with self._lock:
+                session_ids = list(self._buffers)
         sent_count = 0
-        for sid in target_ids:
+        for sid in session_ids:
             if self.publish(sid, frame):
                 sent_count += 1
         return sent_count
@@ -372,13 +480,12 @@ class SseStreamBroker:
         Queue subscribers are closed. Followers yield the frames still after
         their cursor and then stop.
         """
-        for follower in self._followers.pop(session_id, ()):
-            follower.ended = True
-            if follower.event is not None:
-                follower.event.set()
-        for send_stream in self._subscribers.pop(session_id, ()):
-            with contextlib.suppress(Exception):
-                send_stream.close()
+        with self._lock:
+            followers = self._followers.pop(session_id, ())
+            for follower in followers:
+                follower.ended = True
+            subscribers = self._subscribers.pop(session_id, ())
+        self._end_subscribers(followers, subscribers)
 
     def close_session(self, session_id: str) -> None:
         """Close active SSE streams and delete replay buffers for a session.
@@ -386,46 +493,129 @@ class SseStreamBroker:
         A ``follow`` subscription stops at once. An ``open_stream`` byte stream
         delivers the frames published before the close and then stops.
         """
-        for follower in self._followers.pop(session_id, ()):
-            follower.closed = True
-            if follower.event is not None:
-                follower.event.set()
-        self.disconnect(session_id)
-        self._buffers.pop(session_id, None)
+        with self._lock:
+            followers = self._followers.pop(session_id, ())
+            for follower in followers:
+                follower.ended = True
+                follower.closed = True
+            subscribers = self._subscribers.pop(session_id, ())
+            self._buffers.pop(session_id, None)
+        self._end_subscribers(followers, subscribers)
 
     def active_stream_ids(self) -> tuple[str, ...]:
         """Return session IDs that currently have one or more active SSE subscribers."""
-        return tuple(dict.fromkeys((*self._subscribers, *self._followers)))
+        with self._lock:
+            return tuple(dict.fromkeys((*self._subscribers, *self._followers)))
 
     def owner_stream_count(self, owner_id: str | None = None) -> int:
         """Return the number of currently open SSE streams tracked for owner_id."""
-        return self._owner_stream_counts.get(owner_id, 0)
+        with self._lock:
+            return self._owner_stream_counts.get(owner_id, 0)
 
-    def _replay_seed(self, session_id: str) -> Sequence[SseFrame]:
-        """Return frames retained outside this process for a session that has no local followers."""
-        del session_id
-        return ()
+    def _append_locked(
+        self, session_id: str, frame: SseFrame
+    ) -> tuple[list[_Follower] | None, list[_QueueSubscriber] | None]:
+        """Append a frame to the session log and snapshot its subscribers. The caller holds the lock."""
+        buffer = self._buffers.get(session_id)
+        if buffer is None:
+            buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
+        buffer.append(frame)
+        return self._followers.get(session_id), self._subscribers.get(session_id)
+
+    def _fan_out(
+        self,
+        session_id: str,
+        frame: SseFrame,
+        followers: list[_Follower] | None,
+        subscribers: list[_QueueSubscriber] | None,
+    ) -> bool:
+        """Wake followers and deliver to queue subscribers on their own loops, outside the lock."""
+        current = _running_loop()
+        live = False
+        if followers:
+            for follower in followers:
+                event = follower.event
+                if event is None or _call_on_loop(follower.loop, current, event.set):
+                    live = True
+                else:
+                    self._detach_follower(session_id, follower, wake=False)
+        if subscribers:
+            for subscriber in subscribers:
+                loop = subscriber.loop
+                if loop is None or loop is current:
+                    if self._deliver(session_id, subscriber, frame):
+                        live = True
+                elif _call_on_loop(loop, current, self._deliver, session_id, subscriber, frame):
+                    live = True
+                else:
+                    self._drop_subscriber(session_id, subscriber)
+        return live
+
+    def _deliver(self, session_id: str, subscriber: _QueueSubscriber, frame: SseFrame) -> bool:
+        """Enqueue a frame on the subscriber's loop and drop a closed queue.
+
+        Returns:
+            False when the queue was closed and the subscriber was removed.
+        """
+        try:
+            subscriber.send_stream.send_nowait(frame)
+        except anyio.WouldBlock:
+            return True
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+            self._drop_subscriber(session_id, subscriber)
+            return False
+        return True
+
+    def _drop_subscriber(self, session_id: str, subscriber: _QueueSubscriber) -> None:
+        with self._lock:
+            subscribers = self._subscribers.get(session_id)
+            if subscribers is None:
+                return
+            remaining = [item for item in subscribers if item is not subscriber]
+            if remaining:
+                self._subscribers[session_id] = remaining
+            else:
+                self._subscribers.pop(session_id, None)
+
+    def _end_subscribers(self, followers: Sequence[_Follower], subscribers: Sequence[_QueueSubscriber]) -> None:
+        """Wake removed followers and close removed queues on their own loops."""
+        if not followers and not subscribers:
+            return
+        current = _running_loop()
+        for follower in followers:
+            if follower.event is not None:
+                _call_on_loop(follower.loop, current, follower.event.set)
+        for subscriber in subscribers:
+            if not _call_on_loop(subscriber.loop, current, _close_quietly, subscriber.send_stream):
+                _close_quietly(subscriber.send_stream)
 
     def _subscribe_raw(
         self,
         session_id: str,
         last_event_id: str | None = None,
     ) -> tuple[MemoryObjectSendStream[SseFrame], MemoryObjectReceiveStream[SseFrame], SseReplayBuffer]:
-        seed = self._replay_seed(session_id)
-        replay_buf = self._buffers.get(session_id)
-        if replay_buf is None or (seed and not self._followers.get(session_id)):
-            replay_buf = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
-            for frame in seed:
-                replay_buf.append(frame)
+        with self._lock:
+            replay_buf = self._buffers.get(session_id)
+            if replay_buf is None:
+                replay_buf = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
+            missed_frames = replay_buf.replay_since(last_event_id) if last_event_id else []
+            seen_seq = replay_buf.last_seq
 
-        missed_frames = replay_buf.replay_since(last_event_id) if last_event_id else []
         send_stream, recv_stream = anyio.create_memory_object_stream[SseFrame](
             max(_QUEUE_SLOTS, len(missed_frames) + _QUEUE_SLOTS)
         )
-        for frame in missed_frames:
-            send_stream.send_nowait(frame)
-        self._subscribers.setdefault(session_id, []).append(send_stream)
-
+        subscriber = _QueueSubscriber(send_stream, _running_loop())
+        while True:
+            for frame in missed_frames:
+                with contextlib.suppress(anyio.WouldBlock):
+                    send_stream.send_nowait(frame)
+            with self._lock:
+                missed_frames = replay_buf.read_after(seen_seq) or []
+                if not missed_frames:
+                    subscribers = self._subscribers.get(session_id)
+                    self._subscribers[session_id] = [*subscribers, subscriber] if subscribers else [subscriber]
+                    break
+                seen_seq = replay_buf.last_seq
         return send_stream, recv_stream, replay_buf
 
     def _unsubscribe(
@@ -434,21 +624,24 @@ class SseStreamBroker:
         send_stream: MemoryObjectSendStream[SseFrame],
         recv_stream: MemoryObjectReceiveStream[SseFrame],
     ) -> None:
-        subscribers = self._subscribers.get(session_id)
-        if subscribers is not None:
-            remaining = [stream for stream in subscribers if stream is not send_stream]
-            if remaining:
-                self._subscribers[session_id] = remaining
-            else:
-                self._subscribers.pop(session_id, None)
+        with self._lock:
+            subscribers = self._subscribers.get(session_id)
+            if subscribers is not None:
+                remaining = [item for item in subscribers if item.send_stream is not send_stream]
+                if remaining:
+                    self._subscribers[session_id] = remaining
+                else:
+                    self._subscribers.pop(session_id, None)
+            if (
+                session_id.startswith("anon-")
+                and session_id not in self._subscribers
+                and session_id not in self._followers
+            ):
+                self._buffers.pop(session_id, None)
 
-        with contextlib.suppress(Exception):
-            send_stream.close()
+        _close_quietly(send_stream)
         with contextlib.suppress(Exception):
             recv_stream.close()
-
-        if session_id.startswith("anon-") and session_id not in self._subscribers and session_id not in self._followers:
-            self._buffers.pop(session_id, None)
 
     def _attach_follower(
         self,
@@ -457,75 +650,100 @@ class SseStreamBroker:
         *,
         owner_id: str | None = None,
         max_streams_per_owner: int | None = None,
+        resync: bool = False,
     ) -> _Follower:
         """Register a follower at the cursor named by ``last_event_id``.
 
-        A ``max_streams_per_owner`` value counts the follower against ``owner_id``.
+        A ``max_streams_per_owner`` value counts the follower against
+        ``owner_id``. The quota check and the registration happen in one
+        critical section.
 
         Raises:
             StreamLimitExceededError: If the owner already holds ``max_streams_per_owner`` streams.
         """
-        seed = self._replay_seed(session_id)
-        if max_streams_per_owner is not None:
-            active_count = self._owner_stream_counts.get(owner_id, 0)
-            if active_count >= max_streams_per_owner:
-                raise StreamLimitExceededError(
-                    f"Maximum concurrent SSE streams ({max_streams_per_owner}) exceeded for owner"
-                )
-            self._owner_stream_counts[owner_id] = active_count + 1
-
-        followers = self._followers.get(session_id)
-        buffer = self._buffers.get(session_id)
-        if buffer is None or (seed and not followers):
-            buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
-            for frame in seed:
-                buffer.append(frame)
-
-        if last_event_id is None:
-            follower = _Follower(buffer, buffer.last_seq, gap=False)
-        elif not last_event_id:
-            follower = _Follower(buffer, buffer.first_seq - 1, gap=buffer.first_seq > 1)
-        else:
-            seq = buffer.seq_of(last_event_id)
-            follower = _Follower(buffer, buffer.first_seq - 1 if seq is None else seq, gap=seq is None)
-        self._followers[session_id] = [*followers, follower] if followers else [follower]
+        with self._lock:
+            if max_streams_per_owner is not None:
+                active_count = self._owner_stream_counts.get(owner_id, 0)
+                if active_count >= max_streams_per_owner:
+                    raise StreamLimitExceededError(
+                        f"Maximum concurrent SSE streams ({max_streams_per_owner}) exceeded for owner"
+                    )
+                self._owner_stream_counts[owner_id] = active_count + 1
+            buffer = self._buffers.get(session_id)
+            if buffer is None:
+                buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
+            follower = self._position_follower(session_id, buffer, last_event_id, resync=resync)
+            follower.owner_id = owner_id
+            follower.counted = max_streams_per_owner is not None
+            followers = self._followers.get(session_id)
+            self._followers[session_id] = [*followers, follower] if followers else [follower]
         return follower
 
-    def _detach_follower(
+    def _position_follower(
         self,
         session_id: str,
-        follower: _Follower,
+        buffer: SseReplayBuffer,
+        last_event_id: str | None,
         *,
-        release_owner: bool = False,
-        owner_id: str | None = None,
-    ) -> None:
-        """Close a follower, drop it from the session, and release its owner slot when it holds one."""
-        follower.closed = True
-        followers = self._followers.get(session_id)
-        if followers is not None:
-            remaining = [item for item in followers if item is not follower]
-            if remaining:
-                self._followers[session_id] = remaining
-            else:
-                self._followers.pop(session_id, None)
-        if release_owner:
-            current = self._owner_stream_counts.get(owner_id, 0)
-            if current <= 1:
-                self._owner_stream_counts.pop(owner_id, None)
-            else:
-                self._owner_stream_counts[owner_id] = current - 1
-        if session_id.startswith("anon-") and session_id not in self._subscribers and session_id not in self._followers:
-            self._buffers.pop(session_id, None)
-        if follower.event is not None:
-            follower.event.set()
+        resync: bool,
+    ) -> _Follower:
+        """Build a follower whose cursor follows the semantics of ``follow``. The caller holds the lock."""
+        del session_id, resync
+        if last_event_id is None:
+            return _Follower(buffer, buffer.last_seq, gap=False)
+        if not last_event_id:
+            return _Follower(buffer, buffer.first_seq - 1, gap=buffer.first_seq > 1)
+        seq = buffer.seq_of(last_event_id)
+        return _Follower(buffer, buffer.first_seq - 1 if seq is None else seq, gap=seq is None)
+
+    def _detach_follower(self, session_id: str, follower: _Follower, *, wake: bool = True) -> None:
+        """Close a follower, drop it from the session, and release its owner slot once.
+
+        Args:
+            session_id: Session the follower reads.
+            follower: Follower to remove.
+            wake: Wake a pending read of the follower. False when its loop is closed.
+        """
+        with self._lock:
+            follower.closed = True
+            followers = self._followers.get(session_id)
+            if followers is not None:
+                remaining = [item for item in followers if item is not follower]
+                if remaining:
+                    self._followers[session_id] = remaining
+                else:
+                    self._followers.pop(session_id, None)
+            if follower.counted:
+                follower.counted = False
+                owner_id = follower.owner_id
+                current = self._owner_stream_counts.get(owner_id, 0)
+                if current <= 1:
+                    self._owner_stream_counts.pop(owner_id, None)
+                else:
+                    self._owner_stream_counts[owner_id] = current - 1
+            if (
+                session_id.startswith("anon-")
+                and session_id not in self._subscribers
+                and session_id not in self._followers
+            ):
+                self._buffers.pop(session_id, None)
+        event = follower.event
+        if wake and event is not None:
+            _call_on_loop(follower.loop, _running_loop(), event.set)
 
     def _bind_follower(self, follower: _Follower) -> asyncio.Event:
         """Bind a follower to the running loop and return its wake event."""
-        event = follower.event
-        if event is None:
-            follower.loop = asyncio.get_running_loop()
-            event = follower.event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            event = follower.event
+            if event is None:
+                follower.loop = loop
+                event = follower.event = asyncio.Event()
         return event
+
+    def _mark_gap(self, follower: _Follower) -> None:
+        with self._lock:
+            follower.gap = True
 
     def _poll_follower(self, follower: _Follower, *, resync: bool) -> list[SseFrame] | None:
         """Advance a follower's cursor over the replay log.
@@ -537,19 +755,25 @@ class SseStreamBroker:
             retained frame, and a closed follower still returns the frames
             published before the close.
         """
-        if follower.closed and not resync:
-            return None
-        buffer = follower.buffer
-        frames = None if follower.gap else buffer.read_after(follower.cursor)
-        if frames is None:
-            follower.gap = not resync
-            if resync:
-                follower.cursor = buffer.first_seq - 1
-            return [_RESYNC_FRAME]
-        if frames:
-            follower.cursor += len(frames)
-            return frames
-        return None if follower.ended or follower.closed else frames
+        with self._lock:
+            if follower.closed and not resync:
+                return None
+            buffer = follower.buffer
+            frames = None if follower.gap else buffer.read_after(follower.cursor)
+            if frames is None:
+                follower.gap = not resync
+                if resync:
+                    follower.cursor = buffer.first_seq - 1
+                return [_RESYNC_FRAME]
+            if frames:
+                follower.cursor += len(frames)
+                return frames
+            return None if follower.ended or follower.closed else frames
+
+
+def _close_quietly(send_stream: MemoryObjectSendStream[SseFrame]) -> None:
+    with contextlib.suppress(Exception):
+        send_stream.close()
 
 
 class _FollowReader:
@@ -568,6 +792,9 @@ class _FollowReader:
     async def _next_frame(self, timeout: float | None) -> SseFrame | None:
         """Return the next frame, or ``None`` once the follower is finished.
 
+        The first call loads the follower's prefix, the frames retained outside
+        this broker's log, when it has one.
+
         Raises:
             TimeoutError: If ``timeout`` seconds pass without a frame.
         """
@@ -575,6 +802,15 @@ class _FollowReader:
         event = follower.event
         if event is None:
             event = self._broker._bind_follower(follower)
+        loader = follower.prefix_loader
+        if loader is not None:
+            prefix = await asyncio.to_thread(loader) if follower.prefix_blocking else loader()
+            follower.prefix_loader = None
+            if prefix is None:
+                self._broker._mark_gap(follower)
+            elif prefix:
+                prefix.reverse()
+                self._pending = prefix
         while True:
             if self._released or (follower.closed and not self._resync):
                 return None
@@ -706,15 +942,30 @@ class SseByteStream(_FollowReader, AsyncIterator[bytes]):
         """Close the stream subscription and release owner quota immediately."""
         self._release()
 
-    def _release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        self._broker._detach_follower(self.session_id, self._follower, release_owner=True, owner_id=self.owner_id)
+
+class _WriteOp(msgspec.Struct, frozen=True, gc=False, array_like=True):
+    """Shared-log operation queued for the writer thread. ``frame`` is ``None`` for a session close."""
+
+    session_id: str
+    frame: SseFrame | None
+    origin_seq: int
 
 
 class CacheSseStreamBroker(SseStreamBroker):
-    """SSE stream broker persisting bounded replay frames in SyncCacheStore across workers."""
+    """SSE stream broker that also keeps each session's replay log in a shared ``SyncCacheStore``.
+
+    Every frame takes one cache slot, claimed with ``SyncCacheStore.add`` so
+    two workers appending at once both keep their frames. Live fan-out stays
+    local to the worker; the shared log serves resume and
+    ``replay_after_checked``. Stores whose scheme is not ``memory`` or
+    ``shm`` are written from a writer thread, so ``publish`` never waits on
+    network or object I/O.
+
+    Shared keys under ``key_prefix``: ``h:{session_id}`` holds
+    ``"{epoch}:{seq}"`` of the last written slot, and
+    ``f:{session_id}:{epoch}:{seq}`` holds one MessagePack frame record or the
+    one-byte tombstone that marks a frame the log could not keep.
+    """
 
     def __init__(
         self,
@@ -724,124 +975,505 @@ class CacheSseStreamBroker(SseStreamBroker):
         key_prefix: str = "vtb:sse:",
         replay_capacity: int = 1024,
         ttl_seconds: float | None = 3600.0,
+        store_capacity: int | None = None,
+        max_pending_writes: int = 4096,
     ) -> None:
+        """Create a broker over ``store``, or over a store it builds from ``cache_url``.
+
+        Args:
+            store: Shared store. The broker closes only a store it built.
+            cache_url: Store URL used when ``store`` is ``None``.
+            key_prefix: Prefix of every shared key.
+            replay_capacity: Frames retained per session, locally and in the shared log.
+            ttl_seconds: Expiry of shared slots and heads, or ``None`` for none.
+            store_capacity: Entry capacity of a store built from ``cache_url``.
+                Defaults to ``max(2048, replay_capacity * 16)``.
+            max_pending_writes: Writer-thread queue bound. A frame published while
+                the queue is full fans out locally and leaves a tombstone in the shared log.
+
+        Raises:
+            ValueError: If ``max_pending_writes`` is less than ``1``.
+        """
+        if max_pending_writes < 1:
+            raise ValueError("max_pending_writes must be at least 1")
         super().__init__(replay_capacity=replay_capacity)
         self.key_prefix = key_prefix
         self.ttl_seconds = ttl_seconds
+        self.max_pending_writes = max_pending_writes
         self._owns_store = store is None
         self._store: SyncCacheStore = (
-            store if store is not None else SyncCacheStore(cache_url, key_prefix=key_prefix, default_ttl=ttl_seconds)
+            store
+            if store is not None
+            else SyncCacheStore(
+                cache_url,
+                key_prefix=key_prefix,
+                default_ttl=ttl_seconds,
+                capacity=store_capacity if store_capacity is not None else max(2048, replay_capacity * 16),
+            )
         )
+        self._write_behind = self._store.scheme not in _INLINE_SCHEMES
+        self._origin = secrets.token_hex(4)
+        self._origin_seq = 0
+        self._pending: dict[str, dict[int, SseFrame]] = {}
+        self._hints: dict[str, tuple[str, str, int]] = {}
+        self._torn: dict[str, int] = {}
+        self._warned: set[str] = set()
+        self._queued = 0
+        self._drained = threading.Condition(self._lock)
+        self._queue: queue.SimpleQueue[_WriteOp | None] | None = None
+        self._writer: threading.Thread | None = None
+        self._writer_pid = 0
+        self._writer_failing = False
 
     def publish(self, session_id: str, frame: SseFrame) -> bool:
-        """Publish a frame to local streams and persist it in the shared replay cache."""
-        frames = self._load_frames(session_id)
-        frames.append(frame)
-        if len(frames) > self.replay_capacity:
-            frames = frames[-self.replay_capacity :]
-        self._save_frames(session_id, frames)
-        self._register_session(session_id)
-        return super().publish(session_id, frame)
+        """Publish a frame to local streams and append it to the shared replay log."""
+        start_writer: threading.Thread | None = None
+        overflow = False
+        with self._lock:
+            followers, subscribers = self._append_locked(session_id, frame)
+            self._origin_seq += 1
+            origin_seq = self._origin_seq
+            if self._write_behind:
+                if self._queued >= self.max_pending_writes:
+                    self._torn.setdefault(session_id, origin_seq)
+                    overflow = session_id not in self._warned
+                    self._warned.add(session_id)
+                else:
+                    start_writer = self._enqueue_locked(_WriteOp(session_id, frame, origin_seq))
+                    self._pending.setdefault(session_id, {})[origin_seq] = frame
+            else:
+                self._pending.setdefault(session_id, {})[origin_seq] = frame
+        if start_writer is not None:
+            start_writer.start()
+        if overflow:
+            logger.warning("SSE replay writer queue is full; session %r has a gap in its shared log", session_id)
+        delivered = self._fan_out(session_id, frame, followers, subscribers) if followers or subscribers else False
+        if not self._write_behind:
+            try:
+                self._persist(session_id, frame, origin_seq)
+            finally:
+                with self._lock:
+                    self._forget_pending_locked(session_id, origin_seq)
+        return delivered
 
     def replay_after_checked(self, session_id: str, last_event_id: str) -> list[SseFrame] | None:
-        """Read the shared replay cursor, including frames published by another worker."""
-        frames = self._load_frames(session_id)
-        if not frames:
-            return super().replay_after_checked(session_id, last_event_id)
-        if not last_event_id:
-            return frames
-        for index, frame in enumerate(frames):
-            if frame.id == last_event_id:
-                return frames[index + 1 :]
-        return None
+        """Read the shared replay log after a cursor, including frames published by other workers.
 
-    def broadcast(self, frame: SseFrame, session_ids: Sequence[str] | None = None) -> int:
-        """Broadcast a frame to specified sessions or all locally and remotely known sessions."""
-        if session_ids is None:
-            merged = list(dict.fromkeys([*self._buffers.keys(), *self._load_sessions()]))
-            return super().broadcast(frame, merged)
-        return super().broadcast(frame, session_ids)
+        Frames this broker published that the writer thread has not stored yet
+        are included. ``None`` means the cursor is unknown or no longer retained.
+        """
+        with self._lock:
+            pending = list(self._pending.get(session_id, {}).items())
+        found, records = self._read_shared(session_id, last_event_id)
+        if not found:
+            return super().replay_after_checked(session_id, last_event_id)
+        if records is None:
+            return _pending_after(pending, last_event_id) if last_event_id else None
+        return self._merge(records, pending, last_event_id)
+
+    def replay_after(self, session_id: str, last_event_id: str) -> SseReplay:
+        """Return shared frames after a cursor, or every readable frame with ``gap`` set."""
+        frames = self.replay_after_checked(session_id, last_event_id)
+        if frames is not None:
+            return SseReplay(frames)
+        with self._lock:
+            pending = list(self._pending.get(session_id, {}).items())
+        window = self._read_window(session_id)
+        if window is None:
+            return super().replay_after(session_id, last_event_id)
+        return SseReplay(self._merge(window, pending, ""), gap=True)
 
     def close_session(self, session_id: str) -> None:
-        """Close active SSE streams and delete persisted replay state for a session."""
+        """Close active SSE streams and delete the session's shared replay log."""
         super().close_session(session_id)
-        self._store.delete(self._replay_key(session_id))
-        sessions = self._load_sessions()
-        if session_id in sessions:
-            updated = [sid for sid in sessions if sid != session_id]
-            self._save_sessions(updated)
+        start_writer: threading.Thread | None = None
+        with self._lock:
+            self._hints.pop(session_id, None)
+            self._warned.discard(session_id)
+            if self._write_behind:
+                start_writer = self._enqueue_locked(_WriteOp(session_id, None, 0))
+            else:
+                self._pending.pop(session_id, None)
+                self._torn.pop(session_id, None)
+        if start_writer is not None:
+            start_writer.start()
+        if not self._write_behind:
+            self._delete_shared(session_id)
 
-    def close(self) -> None:
-        """Release the backing SyncCacheStore if owned by this stream broker."""
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Block until queued shared-log writes are stored.
+
+        Returns:
+            True when the writer queue drained within ``timeout`` seconds.
+        """
+        if not self._write_behind:
+            return True
+        with self._drained:
+            return self._drained.wait_for(lambda: self._queued == 0, timeout)
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Drain and stop the writer thread, then release the store if this broker built it."""
+        self.flush(timeout)
+        with self._lock:
+            writer, work = self._writer, self._queue
+            self._writer = None
+            self._queue = None
+        if writer is not None and work is not None and writer.is_alive():
+            work.put(None)
+            writer.join(timeout)
         if self._owns_store:
             self._store.close()
 
-    def _replay_seed(self, session_id: str) -> Sequence[SseFrame]:
-        return self._load_frames(session_id)
+    def _position_follower(
+        self,
+        session_id: str,
+        buffer: SseReplayBuffer,
+        last_event_id: str | None,
+        *,
+        resync: bool,
+    ) -> _Follower:
+        """Start a resuming follower at the local log head with a shared-log prefix loader."""
+        if last_event_id is None:
+            return super()._position_follower(session_id, buffer, last_event_id, resync=resync)
+        follower = _Follower(buffer, buffer.last_seq, gap=False)
+        follower.prefix_loader = partial(self._load_prefix, session_id, last_event_id, self._origin_seq, resync)
+        follower.prefix_blocking = self._write_behind
+        return follower
 
-    def _replay_key(self, session_id: str) -> str:
-        return f"{self.key_prefix}replay:{session_id}"
+    def _load_prefix(self, session_id: str, last_event_id: str, mark: int, resync: bool) -> list[SseFrame] | None:
+        """Return the frames after a cursor that precede a follower's local cursor.
 
-    def _sessions_key(self) -> str:
-        return f"{self.key_prefix}sessions"
+        Records this broker published after ``mark`` are left out because they
+        arrive through the local log.
 
-    def _load_frames(self, session_id: str) -> list[SseFrame]:
-        raw = self._store.get(self._replay_key(session_id))
-        if raw is None:
-            return []
+        Returns:
+            The prefix, or ``None`` for a gap. With ``resync`` a gap returns the
+            resync frame followed by every readable frame.
+        """
+        with self._lock:
+            pending = [(seq, frame) for seq, frame in self._pending.get(session_id, {}).items() if seq <= mark]
+        origin = self._origin
+        found, records = self._read_shared(session_id, last_event_id)
+        if found and records is not None:
+            kept = [record for record in records if record.origin != origin or record.origin_seq <= mark]
+            return self._merge(kept, pending, last_event_id)
+        frames = _pending_after(pending, last_event_id) if last_event_id else None
+        if frames is not None or not resync:
+            return frames
+        window = self._read_window(session_id) or []
+        kept = [record for record in window if record.origin != origin or record.origin_seq <= mark]
+        return [_RESYNC_FRAME, *self._merge(kept, pending, "")]
+
+    def _merge(
+        self, records: Sequence[_StoredFrame], pending: Sequence[tuple[int, SseFrame]], last_event_id: str
+    ) -> list[SseFrame]:
+        """Append this broker's unstored frames to shared records, skipping those already stored."""
+        frames = [record.to_frame() for record in records]
+        if not pending:
+            return frames
+        after = _pending_after(pending, last_event_id) if last_event_id else None
+        stored = {record.origin_seq for record in records if record.origin == self._origin}
+        candidates = pending if after is None else pending[len(pending) - len(after) :]
+        frames.extend(frame for seq, frame in candidates if seq not in stored)
+        return frames
+
+    def _enqueue_locked(self, op: _WriteOp) -> threading.Thread | None:
+        """Queue a writer operation. The caller holds the lock and starts the returned thread, if any."""
+        pid = os.getpid()
+        created: threading.Thread | None = None
+        if self._queue is None or self._writer is None or self._writer_pid != pid:
+            if self._writer_pid and self._writer_pid != pid:
+                self._pending.clear()
+                self._torn.clear()
+                self._queued = 0
+            work: queue.SimpleQueue[_WriteOp | None] = queue.SimpleQueue()
+            created = threading.Thread(target=self._run_writer, args=(work,), name=_WRITER_THREAD_NAME, daemon=True)
+            self._queue, self._writer, self._writer_pid = work, created, pid
+        self._queued += 1
+        self._queue.put(op)
+        return created
+
+    def _run_writer(self, work: queue.SimpleQueue[_WriteOp | None]) -> None:
+        """Store queued operations in order until the stop sentinel arrives."""
+        while (op := work.get()) is not None:
+            session_id, frame = op.session_id, op.frame
+            try:
+                if frame is None:
+                    self._delete_shared(session_id)
+                else:
+                    self._persist(session_id, frame, op.origin_seq)
+                if work.empty():
+                    self._seal_torn()
+                self._writer_failing = False
+            except Exception:
+                if not self._writer_failing:
+                    self._writer_failing = True
+                    logger.exception("SSE replay writer failed to update the shared log for session %r", session_id)
+            finally:
+                with self._drained:
+                    if frame is None:
+                        self._torn.pop(session_id, None)
+                    else:
+                        self._forget_pending_locked(session_id, op.origin_seq)
+                    self._queued -= 1
+                    if self._queued == 0:
+                        self._drained.notify_all()
+
+    def _forget_pending_locked(self, session_id: str, origin_seq: int) -> None:
+        entries = self._pending.get(session_id)
+        if entries is not None:
+            entries.pop(origin_seq, None)
+            if not entries:
+                del self._pending[session_id]
+
+    def _seal_torn(self) -> None:
+        """Write one tombstone for every session that lost a frame."""
+        with self._lock:
+            torn = list(self._torn.items())
+            self._torn.clear()
+        for index, (session_id, _) in enumerate(torn):
+            try:
+                head = self._open_head(session_id)
+                if head is not None:
+                    self._claim(session_id, head[0], head[1], _TOMBSTONE)
+            except Exception:
+                with self._lock:
+                    for lost_session, lost_seq in torn[index:]:
+                        self._torn.setdefault(lost_session, lost_seq)
+                raise
+
+    def _persist(self, session_id: str, frame: SseFrame, origin_seq: int) -> None:
+        """Append one frame to the shared log, after a tombstone when the session lost a frame.
+
+        A store error marks the session so its next append starts with a tombstone.
+        """
         try:
-            stored: list[_StoredFrame] = decode_msgpack(raw, type=list[_StoredFrame])
-        except msgspec.DecodeError:
-            return []
-        return [SseFrame(id=item.id, event=item.event, data=item.data, retry_ms=item.retry_ms) for item in stored]
+            self._append_record(session_id, frame, origin_seq)
+        except BaseException:
+            with self._lock:
+                self._torn.setdefault(session_id, origin_seq)
+            raise
 
-    def _save_frames(self, session_id: str, frames: list[SseFrame]) -> None:
-        self._store.set(
-            self._replay_key(session_id),
-            encode_msgpack_bytes(
-                [
-                    _StoredFrame(
-                        frame.id,
-                        frame.event,
-                        frame.data.encode("utf-8") if isinstance(frame.data, str) else frame.data,
-                        frame.retry_ms,
-                    )
-                    for frame in frames
-                ]
-            ),
-            ttl=self.ttl_seconds,
+    def _append_record(self, session_id: str, frame: SseFrame, origin_seq: int) -> None:
+        data = frame.data
+        record = encode_msgpack_bytes(
+            _StoredFrame(
+                frame.id,
+                frame.event,
+                data.encode("utf-8") if isinstance(data, str) else data,
+                frame.retry_ms,
+                self._origin,
+                origin_seq,
+            )
         )
-
-    def _load_sessions(self) -> list[str]:
-        raw = self._store.get(self._sessions_key())
-        if raw is None:
-            return []
-        parsed = decode_json(raw)
-        if not isinstance(parsed, list):
-            return []
-        return [str(item) for item in parsed]
-
-    def _save_sessions(self, session_ids: list[str]) -> None:
-        if not session_ids:
-            self._store.delete(self._sessions_key())
+        head = self._open_head(session_id)
+        if head is None:
+            logger.error("SSE replay log for session %r has no head; frame left out of the shared log", session_id)
+            with self._lock:
+                self._torn.setdefault(session_id, origin_seq)
             return
-        self._store.set(
-            self._sessions_key(),
-            encode_json_bytes(list(dict.fromkeys(session_ids))),
-            ttl=self.ttl_seconds,
-        )
+        epoch, seq = head
+        with self._lock:
+            lost_seq = self._torn.get(session_id)
+            torn = lost_seq is not None and origin_seq > lost_seq
+            if torn:
+                del self._torn[session_id]
+        if torn:
+            seq = self._claim(session_id, epoch, seq, _TOMBSTONE) or seq
+        self._claim(session_id, epoch, seq, record)
 
-    def _register_session(self, session_id: str) -> None:
-        sessions = self._load_sessions()
-        if session_id not in sessions:
-            sessions.append(session_id)
-            self._save_sessions(sessions)
+    def _claim(self, session_id: str, epoch: str, after: int, value: bytes) -> int | None:
+        """Claim the first free slot after ``after``, store ``value`` there, and advance the head.
+
+        A value the store refuses becomes a tombstone in the same slot.
+
+        Returns:
+            The claimed sequence, or ``None`` when every probe found a taken slot.
+        """
+        store = self._store
+        ttl = self.ttl_seconds
+        seq = after + 1
+        for _ in range(_SLOT_PROBES):
+            key = self._slot_key(session_id, epoch, seq)
+            if store.add(key, value, ttl=ttl):
+                break
+            if store.has(key):
+                seq += 1
+                continue
+            if value == _TOMBSTONE:
+                break
+            with self._lock:
+                warn = session_id not in self._warned
+                self._warned.add(session_id)
+            if warn:
+                logger.warning("SSE replay store refused a frame for session %r; resume across it is a gap", session_id)
+            value = _TOMBSTONE
+        else:
+            logger.error("SSE replay log for session %r found no free slot after %d probes", session_id, _SLOT_PROBES)
+            return None
+        store.set(self._head_key(session_id), f"{epoch}:{seq}".encode("ascii"), ttl=ttl)
+        if seq > self.replay_capacity:
+            store.delete(self._slot_key(session_id, epoch, seq - self.replay_capacity))
+        return seq
+
+    def _head_key(self, session_id: str) -> str:
+        return f"{self.key_prefix}h:{session_id}"
+
+    def _slot_key(self, session_id: str, epoch: str, seq: int) -> str:
+        return f"{self.key_prefix}f:{session_id}:{epoch}:{seq}"
+
+    def _read_head(self, session_id: str) -> tuple[str, int] | None:
+        raw = self._store.get(self._head_key(session_id))
+        if raw is None:
+            return None
+        epoch, _, seq = raw.decode("ascii", "replace").partition(":")
+        return (epoch, int(seq)) if epoch and seq.isdigit() else None
+
+    def _open_head(self, session_id: str) -> tuple[str, int] | None:
+        """Return the session head, starting a new epoch when it is missing."""
+        for _ in range(_HEAD_ATTEMPTS):
+            head = self._read_head(session_id)
+            if head is not None:
+                return head
+            epoch = secrets.token_hex(4)
+            if self._store.add(self._head_key(session_id), f"{epoch}:0".encode("ascii"), ttl=self.ttl_seconds):
+                return epoch, 0
+        return None
+
+    def _find_top(self, session_id: str, epoch: str, head_seq: int) -> tuple[int, dict[int, bytes]]:
+        """Probe forward from the head, which out-of-order writers can leave behind the newest slot."""
+        top = head_seq
+        seen: dict[int, bytes] = {}
+        while (raw := self._store.get(self._slot_key(session_id, epoch, top + 1))) is not None:
+            top += 1
+            seen[top] = raw
+        return top, seen
+
+    def _read_shared(self, session_id: str, last_event_id: str) -> tuple[bool, list[_StoredFrame] | None]:
+        """Read the shared records after a cursor.
+
+        Returns:
+            Whether the session has a head, and the records after the cursor or
+            ``None`` when the cursor is unknown, evicted, or behind a tombstone.
+        """
+        head = self._read_head(session_id)
+        if head is None:
+            return False, None
+        epoch, head_seq = head
+        top, seen = self._find_top(session_id, epoch, head_seq)
+        floor = max(0, top - self.replay_capacity)
+        if not last_event_id:
+            if floor > 0:
+                return True, None
+            start = 1
+        else:
+            with self._lock:
+                hint = self._hints.get(session_id)
+            if hint is not None and hint[0] == last_event_id and hint[1] == epoch and floor <= hint[2] <= top:
+                start = hint[2] + 1
+            else:
+                found = self._scan_for(session_id, epoch, last_event_id, top, floor, seen)
+                if found is None:
+                    return True, None
+                start = found + 1
+        records: list[_StoredFrame] = []
+        for seq in range(start, top + 1):
+            raw = seen.get(seq)
+            if raw is None:
+                raw = self._store.get(self._slot_key(session_id, epoch, seq))
+            record = _decode_slot(raw)
+            if record is None:
+                return True, None
+            records.append(record)
+        self._remember(session_id, epoch, start - 1, records)
+        return True, records
+
+    def _scan_for(
+        self, session_id: str, epoch: str, event_id: str, top: int, floor: int, seen: dict[int, bytes]
+    ) -> int | None:
+        """Return the slot holding ``event_id``, scanning from the top down to the floor."""
+        for seq in range(top, floor, -1):
+            raw = seen.get(seq)
+            if raw is None:
+                raw = self._store.get(self._slot_key(session_id, epoch, seq))
+                if raw is None:
+                    return None
+                seen[seq] = raw
+            record = _decode_slot(raw)
+            if record is not None and record.id == event_id:
+                return seq
+        return None
+
+    def _remember(self, session_id: str, epoch: str, start_seq: int, records: Sequence[_StoredFrame]) -> None:
+        """Store the cursor hint for the newest returned record that has an id."""
+        for offset in range(len(records) - 1, -1, -1):
+            if records[offset].id:
+                with self._lock:
+                    if len(self._hints) >= _MAX_HINTS and session_id not in self._hints:
+                        self._hints.clear()
+                    self._hints[session_id] = (records[offset].id, epoch, start_seq + offset + 1)
+                return
+
+    def _read_window(self, session_id: str) -> list[_StoredFrame] | None:
+        """Return every readable record in the retained window, or ``None`` when the session has no head."""
+        head = self._read_head(session_id)
+        if head is None:
+            return None
+        epoch, head_seq = head
+        top, seen = self._find_top(session_id, epoch, head_seq)
+        records: list[_StoredFrame] = []
+        for seq in range(max(0, top - self.replay_capacity) + 1, top + 1):
+            raw = seen.get(seq)
+            if raw is None:
+                raw = self._store.get(self._slot_key(session_id, epoch, seq))
+            record = _decode_slot(raw)
+            if record is not None:
+                records.append(record)
+        return records
+
+    def _delete_shared(self, session_id: str) -> None:
+        """Delete the session head and every retained slot in one ``delete_many`` call."""
+        head = self._read_head(session_id)
+        if head is None:
+            return
+        epoch, head_seq = head
+        top, _ = self._find_top(session_id, epoch, head_seq)
+        keys = [self._head_key(session_id)]
+        keys.extend(
+            self._slot_key(session_id, epoch, seq) for seq in range(max(0, top - self.replay_capacity) + 1, top + 1)
+        )
+        self._store.delete_many(keys)
+
+
+def _decode_slot(raw: bytes | None) -> _StoredFrame | None:
+    """Decode a slot value, returning ``None`` for a missing slot, a tombstone, or a corrupt record."""
+    if raw is None or raw == _TOMBSTONE:
+        return None
+    try:
+        record: _StoredFrame = decode_msgpack(raw, type=_StoredFrame)
+    except msgspec.DecodeError:
+        return None
+    return record
+
+
+def _pending_after(pending: Sequence[tuple[int, SseFrame]], last_event_id: str) -> list[SseFrame] | None:
+    """Return pending frames after the one whose id is ``last_event_id``, or ``None`` when none matches.
+
+    An empty cursor returns every pending frame.
+    """
+    if not last_event_id:
+        return [frame for _, frame in pending]
+    for index in range(len(pending) - 1, -1, -1):
+        if pending[index][1].id == last_event_id:
+            return [frame for _, frame in pending[index + 1 :]]
+    return None
 
 
 __all__ = [
     "SSE_RESYNC_EVENT",
     "CacheSseStreamBroker",
     "SseByteStream",
+    "SseEventIdSequence",
     "SseFrame",
     "SseReplay",
     "SseReplayBuffer",

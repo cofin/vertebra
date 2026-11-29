@@ -35,7 +35,7 @@ sources:
   title: SyncCacheStore-backed distributed MCP task store
 - id: mcp-sse
   resource: src/py/vertebra/agent/core/sse.py::CacheSseStreamBroker
-  title: SyncCacheStore-backed SSE replay broker
+  title: SSE replay broker with per-frame SyncCacheStore slots
 - id: a2a-service
   resource: src/py/vertebra/agent/a2a/service.py::CacheA2ATaskStore
   title: SyncCacheStore-backed A2A task store and PushNotificationDispatcher
@@ -54,7 +54,7 @@ sources:
 
 <!-- truth: start -->
 - Default `MCPSessionStore`, `MCPTaskStore`, `SseStreamBroker`, and `A2ATaskStore` store state in per-process memory when `cache_url` is unset; multi-worker sharing requires `MCPConfig(cache_url=...)` (`CacheMCPSessionStore` over `AsyncCacheStore`, `CacheMCPTaskStore`, `CacheSseStreamBroker`) or `A2AConfig(cache_url=...)` (`CacheA2ATaskStore`, cache-backed `PushNotificationDispatcher`, `CacheSseStreamBroker`) [^mcp-sessions] [^mcp-tasks] [^a2a-service].
-- `CacheSseStreamBroker` persists bounded `Last-Event-ID` replay frames across workers via `SyncCacheStore`, while live push delivery to an already-open SSE stream remains local to the worker holding that subscriber stream unless clients reconnect with `Last-Event-ID` [^mcp-sse].
+- `CacheSseStreamBroker` keeps each session's replay log in `SyncCacheStore` as one slot per frame: `h:{session_id}` holds `"{epoch}:{seq}"` and `f:{session_id}:{epoch}:{seq}` holds one MessagePack record, claimed with `add` so concurrent workers never overwrite each other. A frame the store refuses (an SHM value over 856 bytes), a full writer queue, or a store error leaves a one-byte tombstone, and a lost head starts a new epoch. Resuming across a tombstone, an evicted slot, or an old epoch is a gap: `follow` raises `SseReplayGapError`, `open_stream` sends one `event: resync` frame, and `replay_after_checked` returns `None`. Stores outside `memory` and `shm` are written by the `vtb-sse-replay-writer` thread, so another worker sees a frame once that thread stores it. Live fan-out to an open stream stays local to the worker holding it; other workers' frames arrive only on resume with `Last-Event-ID`. Object-store schemes implement `add` as a read then a write, so two workers can claim one slot there [^mcp-sse].
 - Distributed cache-backed stores accept `vertebra.cache` URL schemes (`memory://`, `shm://`, `valkey(s)://`, `redis(s)://`, and object-store schemes `s3://`, `gs://`, `az://`, `r2://`, `oci://`, `file://`); SQL schemes are outside `vertebra.cache` [^mcp-sessions] [^a2a-service].
 - `McpClient` defaults to stateless MCP 2026-07-28. It selects session initialization with `mode: "session"` or through the opt-in discovery probe. The bridge owns the extra GET session relay. [^mcp-ts-client].
 - Native `App` routes constructed via `AgentPlugin.mount_native` supply headers without socket peer addresses, so `MtlsIdentitySource` refuses header identity on header-only native paths [^mcp-identity] [^agent-plugin].
@@ -74,7 +74,7 @@ Shared MCP continuations require a shared signing key and atomically consumed re
 
 [^mcp-sessions]: `src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore` — Per-process and `CacheMCPSessionStore` MCP session stores.
 [^mcp-tasks]: `src/py/vertebra/agent/mcp/tasks.py::CacheMCPTaskStore` — `SyncCacheStore`-backed distributed MCP task store.
-[^mcp-sse]: `src/py/vertebra/agent/core/sse.py::CacheSseStreamBroker` — `SyncCacheStore`-backed SSE replay broker.
+[^mcp-sse]: `src/py/vertebra/agent/core/sse.py::CacheSseStreamBroker` — SSE replay broker with per-frame `SyncCacheStore` slots.
 [^a2a-service]: `src/py/vertebra/agent/a2a/service.py::CacheA2ATaskStore` — `SyncCacheStore`-backed A2A task store and `PushNotificationDispatcher`.
 [^mcp-ts-client]: `src/ts/vertebra-client/src/agent/index.ts::McpClient` — Stateless MCP `2026-07-28` TypeScript client SDK.
 [^mcp-identity]: `src/py/vertebra/agent/core/identity.py::MtlsIdentitySource` — Immediate-peer proxy policy.
