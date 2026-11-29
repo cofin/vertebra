@@ -62,6 +62,7 @@ _SIDECAR_SERVER_ENV = (
     '    srv_env.pop("VIRTUAL_ENV", None)\n'
     '    srv_env["PYTHONHOME"] = str(runtime)\n'
     '    srv_env["PYTHONNOUSERSITE"] = "1"\n'
+    '    srv_env["PYTHONDONTWRITEBYTECODE"] = "1"\n'
     '    srv_env["PYTHONPATH"] = str(root / "site-packages")\n'
     '    srv_env["VERTEBRA_PYTHON_BIN"] = str(runtime / "bin" / "python3")\n'
     '    loader_path = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"\n'
@@ -118,6 +119,7 @@ class StandaloneBuilder:
         wheelhouse: Path,
         requirements_lock: Path,
         server_sha256: str,
+        excluded_paths: tuple[Path, ...] = (),
     ) -> Path:
         """Stage a verified native Python, offline wheels and matching server for a Tauri sidecar."""
         self.target.require_native_sidecar_staging()
@@ -146,7 +148,8 @@ class StandaloneBuilder:
             stage = scratch / "staged"
             _stage_python(archive, runtime_sha256, scratch / "unpacked", stage / "runtime")
             python_meta = _validate_python(stage, self.target)
-            skills_staged = self._build_app(stage, ignored=inputs | {output, scratch})
+            ignored = inputs | {output, scratch} | {path.resolve() for path in excluded_paths}
+            skills_staged = self._build_app(stage, ignored=ignored)
             server = stage / _RUNTIME_SERVER
             server.parent.mkdir()
             shutil.copyfile(server_input, server)
@@ -546,7 +549,9 @@ def _validate_python(stage: Path, target: BuildTarget) -> dict[str, Any]:
     ):
         raise ValueError("The staged Python executable does not load libpython relative to its runtime directory")
     payload = _run_checked(
-        [str(python), "-I", "-S", "-c", _PYTHON_METADATA], "Unable to run the staged Python runtime", env=_clean_env()
+        [str(python), "-I", "-S", "-B", "-c", _PYTHON_METADATA],
+        "Unable to run the staged Python runtime",
+        env=_clean_env(),
     )
     values: dict[str, Any] = decode_json(payload, type=dict[str, Any])
     version = ".".join(values["version"].split(".")[:2]) + ("t" if values["free_threaded"] else "")
@@ -658,6 +663,7 @@ def _compile_application(stage: Path) -> int:
         str(stage / _RUNTIME_PYTHON),
         "-I",
         "-S",
+        "-B",
         "-m",
         "compileall",
         "-q",
