@@ -6886,7 +6886,6 @@ dependencies = [
  "arrow-schema",
  "base64 0.22.1",
  "bytes",
- "getrandom 0.3.4",
  "http",
  "jsonwebtoken",
  "libc",

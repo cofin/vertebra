@@ -7,11 +7,11 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTraceback, PyTuple};
 
-use vertebra_core::transport::{BatchSnapshot, decode_headers_raw};
+use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
 use crate::asgi::{
     BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW, FlushedProtocolResponse, PreparedRawBody,
-    collect_batch_targets, encode_py_headers_into, log_app_exception, push_compact_header,
+    collect_batch_targets, encode_py_headers_into, log_app_exception,
 };
 use crate::response::{Response, extract_buffer_bytes};
 use crate::wsgi::environ::{WsgiEnviron, WsgiServerConfig};
@@ -395,7 +395,7 @@ fn execute_wsgi_into_raw(
         }
         if is_file_path && !st.has_content_length {
             let len_str = body_buf.len().to_string();
-            push_compact_header(&mut st.headers_raw, b"content-length", len_str.as_bytes());
+            push_compact_pair(&mut st.headers_raw, b"content-length", len_str.as_bytes());
             st.has_content_length = true;
         }
         return Ok(FlushedProtocolResponse {

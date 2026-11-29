@@ -190,8 +190,13 @@ fn shm_pubsub_message(
     payload: &[u8],
     idempotency_key: Option<&str>,
 ) -> PyResult<Vec<u8>> {
-    vertebra_core::ipc::encode_pubsub_message(topic, payload, idempotency_key)
-        .map_err(|err| PyValueError::new_err(err.to_string()))
+    vertebra_core::ipc::encode_pubsub_message(
+        topic,
+        payload,
+        idempotency_key,
+        vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES,
+    )
+    .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
 fn pubsub_publish_bytes(
@@ -219,13 +224,13 @@ fn pubsub_publish_bytes(
     }
 
     if is_shm || std::env::var_os("VERTEBRA_BROKER_SHM_FD").is_some() {
-        let frame = vertebra_core::bridge::encode_shm_pubsub_frame(topic, payload, idempotency_key)
-            .map_err(|len| {
-                PyValueError::new_err(format!(
-                    "SHM pubsub frame length {len} exceeds {} byte limit",
-                    vertebra_core::broker::CHAN_MAX_PAYLOAD_BYTES
-                ))
-            })?;
+        let frame = vertebra_core::ipc::encode_pubsub_message(
+            topic,
+            payload,
+            idempotency_key,
+            vertebra_core::broker::CHAN_MAX_PAYLOAD_BYTES,
+        )
+        .map_err(|err| PyValueError::new_err(format!("SHM {err}")))?;
         #[cfg(unix)]
         if let Some(table) = resolve_env_lease_table()? {
             table.publish_channel(

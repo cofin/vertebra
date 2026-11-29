@@ -7,37 +7,18 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 pub(crate) use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
 
+/// Return the lowercase `str` for a header name, interned when it is a common header.
 #[inline]
 fn intern_or_alloc_header_key<'py>(py: Python<'py>, name: &[u8]) -> Bound<'py, PyString> {
-    if name.eq_ignore_ascii_case(b"content-type") {
-        return pyo3::intern!(py, "content-type").clone();
+    if let Some(interned) = interned_header_name(py, name) {
+        return interned;
     }
-    if name.eq_ignore_ascii_case(b"content-length") {
-        return pyo3::intern!(py, "content-length").clone();
+    if !name.iter().any(u8::is_ascii_uppercase) {
+        return PyString::new(py, &String::from_utf8_lossy(name));
     }
-    if name.eq_ignore_ascii_case(b"authorization") {
-        return pyo3::intern!(py, "authorization").clone();
-    }
-    if name.eq_ignore_ascii_case(b"accept") {
-        return pyo3::intern!(py, "accept").clone();
-    }
-    if name.eq_ignore_ascii_case(b"host") {
-        return pyo3::intern!(py, "host").clone();
-    }
-    if name.eq_ignore_ascii_case(b"user-agent") {
-        return pyo3::intern!(py, "user-agent").clone();
-    }
-    if name.eq_ignore_ascii_case(b"cookie") {
-        return pyo3::intern!(py, "cookie").clone();
-    }
-    if name.eq_ignore_ascii_case(b"upgrade") {
-        return pyo3::intern!(py, "upgrade").clone();
-    }
-    if name.eq_ignore_ascii_case(b"connection") {
-        return pyo3::intern!(py, "connection").clone();
-    }
-    let name_str = String::from_utf8_lossy(name).to_ascii_lowercase();
-    PyString::new(py, &name_str)
+    let lower = name.to_ascii_lowercase();
+    interned_header_name(py, &lower)
+        .unwrap_or_else(|| PyString::new(py, &String::from_utf8_lossy(&lower)))
 }
 
 /// Return the interned Python string for a common lowercase header name, matched exactly.
@@ -52,6 +33,7 @@ fn interned_header_name<'py>(py: Python<'py>, name: &[u8]) -> Option<Bound<'py, 
         b"authorization" => pyo3::intern!(py, "authorization"),
         b"accept-encoding" => pyo3::intern!(py, "accept-encoding"),
         b"connection" => pyo3::intern!(py, "connection"),
+        b"upgrade" => pyo3::intern!(py, "upgrade"),
         b"cookie" => pyo3::intern!(py, "cookie"),
         b"origin" => pyo3::intern!(py, "origin"),
         b"traceparent" => pyo3::intern!(py, "traceparent"),

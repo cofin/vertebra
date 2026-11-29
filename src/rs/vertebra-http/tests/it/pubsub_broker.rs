@@ -142,8 +142,10 @@ async fn pubsub_broker_forwards_across_workers_via_shm_broadcast_ring() {
 #[tokio::test]
 async fn pubsub_broker_forwards_shm_lease_table_channel_frames_to_subscribers() {
     use tokio_util::sync::CancellationToken;
-    use vertebra_core::bridge::{SHM_PUBSUB_CHANNEL, encode_shm_pubsub_frame};
+    use vertebra_core::bridge::SHM_PUBSUB_CHANNEL;
+    use vertebra_core::broker::CHAN_MAX_PAYLOAD_BYTES;
     use vertebra_core::broker::ShmLeaseTable;
+    use vertebra_core::ipc::encode_pubsub_message;
     use vertebra_core::shm::ShmRegion;
 
     let size = ShmLeaseTable::required_size_with_statements(4, 2, 16);
@@ -159,9 +161,14 @@ async fn pubsub_broker_forwards_shm_lease_table_channel_frames_to_subscribers() 
     let shutdown = CancellationToken::new();
     let forwarder = broker.spawn_shm_channel_forwarder(Arc::clone(&lease_table), shutdown.clone());
 
-    let frame1 = encode_shm_pubsub_frame("orders", b"{\"id\":42}", Some("k1")).unwrap();
-    let dup_frame = encode_shm_pubsub_frame("orders", b"{\"id\":42}", Some("k1")).unwrap();
-    let frame2 = encode_shm_pubsub_frame("orders", b"{\"id\":43}", None).unwrap();
+    let frame1 =
+        encode_pubsub_message("orders", b"{\"id\":42}", Some("k1"), CHAN_MAX_PAYLOAD_BYTES)
+            .unwrap();
+    let dup_frame =
+        encode_pubsub_message("orders", b"{\"id\":42}", Some("k1"), CHAN_MAX_PAYLOAD_BYTES)
+            .unwrap();
+    let frame2 =
+        encode_pubsub_message("orders", b"{\"id\":43}", None, CHAN_MAX_PAYLOAD_BYTES).unwrap();
 
     assert!(lease_table.publish_channel(SHM_PUBSUB_CHANNEL, &frame1, 1, None));
     assert!(lease_table.publish_channel(SHM_PUBSUB_CHANNEL, &dup_frame, 2, None));

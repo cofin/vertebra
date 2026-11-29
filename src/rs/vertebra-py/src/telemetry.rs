@@ -391,81 +391,35 @@ impl RateLimiter {
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-struct IdSource {
-    pid: u32,
-    state: [u64; 4],
-}
-
-thread_local! {
-    static ID_SOURCE: std::cell::RefCell<Option<IdSource>> = const { std::cell::RefCell::new(None) };
-}
-
-fn seeded_state() -> [u64; 4] {
-    let mut bytes = [0u8; 32];
-    if getrandom::fill(&mut bytes).is_err() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        bytes[..16].copy_from_slice(&nanos.to_le_bytes());
-        bytes[16..20].copy_from_slice(&std::process::id().to_le_bytes());
-    }
-    let (chunks, _) = bytes.as_chunks::<8>();
-    let mut state = [0u64; 4];
-    for (word, chunk) in state.iter_mut().zip(chunks) {
-        *word = u64::from_le_bytes(*chunk);
-    }
-    if state.iter().all(|word| *word == 0) {
-        state[0] = 0x9e37_79b9_7f4a_7c15;
-    }
-    state
-}
-
-/// Draw `N` 64-bit words from a per-thread xoshiro256++ generator seeded from the OS.
+/// Fill `N` bytes from the fork-safe core id generator, redrawing any all-zero id.
 ///
-/// The generator reseeds when the process id changes, so a forked child never repeats its
-/// parent's ids.
-fn random_words<const N: usize>() -> [u64; N] {
-    let pid = std::process::id();
-    ID_SOURCE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let source = match slot.as_mut() {
-            Some(source) if source.pid == pid => source,
-            _ => slot.insert(IdSource {
-                pid,
-                state: seeded_state(),
-            }),
-        };
-        let mut out = [0u64; N];
-        for word in &mut out {
-            let s = &mut source.state;
-            let result = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
-            let t = s[1] << 17;
-            s[2] ^= s[0];
-            s[3] ^= s[1];
-            s[1] ^= s[2];
-            s[0] ^= s[3];
-            s[2] ^= t;
-            s[3] = s[3].rotate_left(45);
-            *word = if result == 0 { 1 } else { result };
+/// W3C trace context forbids all-zero trace and span ids, so each `id_len`-byte id in the
+/// buffer is redrawn until it has a nonzero byte.
+fn random_ids<const N: usize>(id_lens: &[usize]) -> [u8; N] {
+    let mut bytes = [0u8; N];
+    vertebra_core::id::fill_fast_random(&mut bytes);
+    let mut start = 0;
+    for len in id_lens {
+        let id = &mut bytes[start..start + len];
+        while id.iter().all(|byte| *byte == 0) {
+            vertebra_core::id::fill_fast_random(id);
         }
-        out
-    })
+        start += len;
+    }
+    bytes
 }
 
-fn hex_into(words: &[u64], out: &mut [u8]) {
-    for (index, word) in words.iter().enumerate() {
-        for (offset, byte) in word.to_be_bytes().iter().enumerate() {
-            let at = (index * 8 + offset) * 2;
-            out[at] = HEX[(byte >> 4) as usize];
-            out[at + 1] = HEX[(byte & 0x0f) as usize];
-        }
+fn hex_into(bytes: &[u8], out: &mut [u8]) {
+    for (index, byte) in bytes.iter().enumerate() {
+        out[index * 2] = HEX[(byte >> 4) as usize];
+        out[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
     }
 }
 
-fn hex_string<'py>(py: Python<'py>, words: &[u64]) -> Bound<'py, PyString> {
+fn hex_string<'py>(py: Python<'py>, bytes: &[u8]) -> Bound<'py, PyString> {
     let mut buffer = [0u8; 32];
-    let out = &mut buffer[..words.len() * 16];
-    hex_into(words, out);
+    let out = &mut buffer[..bytes.len() * 2];
+    hex_into(bytes, out);
     PyString::new(py, std::str::from_utf8(out).unwrap_or_default())
 }
 
@@ -497,14 +451,14 @@ pub fn has_trace_header(headers: &Bound<'_, PyAny>) -> bool {
 /// Return a new random W3C span id: 16 lowercase hex digits, never all zero.
 #[pyfunction]
 pub fn new_span_id(py: Python<'_>) -> Bound<'_, PyString> {
-    hex_string(py, &random_words::<1>())
+    hex_string(py, &random_ids::<8>(&[8]))
 }
 
 /// Return a new random W3C trace id (32 hex digits) and span id (16 hex digits), never all zero.
 #[pyfunction]
 pub fn new_trace_ids(py: Python<'_>) -> (Bound<'_, PyString>, Bound<'_, PyString>) {
-    let words = random_words::<3>();
-    (hex_string(py, &words[..2]), hex_string(py, &words[2..]))
+    let bytes = random_ids::<24>(&[16, 8]);
+    (hex_string(py, &bytes[..16]), hex_string(py, &bytes[16..]))
 }
 
 /// Bounded ring of completed span records shared across threads.
@@ -583,13 +537,16 @@ impl SpanRing {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn test_random_words_are_nonzero_and_distinct() {
-        let first = random_words::<3>();
-        let second = random_words::<3>();
-        assert!(first.iter().chain(second.iter()).all(|word| *word != 0));
+    fn test_random_ids_are_nonzero_and_distinct() {
+        let first = random_ids::<24>(&[16, 8]);
+        let second = random_ids::<24>(&[16, 8]);
+        for ids in [&first, &second] {
+            assert!(ids[..16].iter().any(|byte| *byte != 0));
+            assert!(ids[16..].iter().any(|byte| *byte != 0));
+        }
         assert_ne!(first, second);
         let mut out = [0u8; 16];
-        hex_into(&[0x00ff_10ab_0000_0001], &mut out);
+        hex_into(&[0x00, 0xff, 0x10, 0xab, 0x00, 0x00, 0x00, 0x01], &mut out);
         assert_eq!(&out, b"00ff10ab00000001");
     }
 

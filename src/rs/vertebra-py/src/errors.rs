@@ -4,6 +4,15 @@
 //! `GoogleCloudError(VertebraError)` and multi-inheritance subclasses (`NotFoundError`,
 //! `SpannerError`, `SpannerAbortedError`, `BigQueryError`, `BigQueryRowError`) using safe
 //! `PyType` construction (zero `unsafe` and zero `google-cloud-*` dependencies).
+//!
+//! The outbound HTTP hierarchy roots `HttpClientError(VertebraError)` and maps each
+//! `OutboundError` and provider stream failure to a subclass that also inherits the matching
+//! builtin (`ConnectionError`, `TimeoutError`, `ValueError`), so callers can catch either the
+//! Vertebra type or the standard one. `HttpStatusError` and `ProviderHTTPError` carry a
+//! `status_code` attribute set in `__init__`, and `ProviderHTTPError` builds its redacted message
+//! there. Those custom initializers are why this hierarchy is defined as Python source and
+//! executed once with `py.run` instead of through `type(name, bases, dict)`: a `type()` call
+//! cannot attach a Python `__init__` without writing it as a native function.
 
 use std::ffi::CStr;
 

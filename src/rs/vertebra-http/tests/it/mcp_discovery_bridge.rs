@@ -9,6 +9,7 @@ use vertebra_core::broker::ShmLeaseTable;
 use vertebra_core::shm::ShmRegion;
 use vertebra_http::discovery::{
     DiscoveryDocument, WellKnownDiscoveryCache, is_excluded_from_spa_fallback,
+    is_excluded_from_spa_fallback_custom,
 };
 use vertebra_http::mcp_bridge::extract_mcp_observability_headers;
 
@@ -78,6 +79,26 @@ fn test_well_known_discovery_cache_etag_and_304() {
 }
 
 #[test]
+fn test_well_known_discovery_cache_custom_version() {
+    let cache = WellKnownDiscoveryCache::new();
+    cache
+        .register_document(document(
+            "/.well-known/mcp.json",
+            br#"{"v":"next"}"#,
+            &[("mcp-protocol-version", "2026-10-01")],
+        ))
+        .expect("valid discovery document");
+    let resp = cache
+        .serve(&Method::GET, "/.well-known/mcp.json", None)
+        .expect("mcp manifest with custom version");
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(
+        resp.headers.get("mcp-protocol-version").unwrap(),
+        "2026-10-01"
+    );
+}
+
+#[test]
 fn test_spa_fallback_exclusions_for_agent_routes() {
     assert!(is_excluded_from_spa_fallback(
         "/.well-known/agent-card.json"
@@ -88,6 +109,14 @@ fn test_spa_fallback_exclusions_for_agent_routes() {
     assert!(is_excluded_from_spa_fallback("/a2a"));
     assert!(is_excluded_from_spa_fallback("/a2a/tasks"));
     assert!(!is_excluded_from_spa_fallback("/dashboard/settings"));
+
+    let custom = ["/custom-api", "/internal"];
+    assert!(is_excluded_from_spa_fallback_custom(
+        "/custom-api/v1",
+        &custom
+    ));
+    assert!(is_excluded_from_spa_fallback_custom("/internal", &custom));
+    assert!(!is_excluded_from_spa_fallback_custom("/public", &custom));
 }
 
 #[test]
@@ -114,16 +143,29 @@ fn lease_table() -> Arc<ShmLeaseTable> {
     Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 4, 2, 16).unwrap())
 }
 
+async fn await_withdrawn(cache: &WellKnownDiscoveryCache, path: &str) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while cache.serve(&Method::GET, path, None).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("changed document withdrawn within 1 s");
+}
+
 #[tokio::test]
 async fn shm_withdraw_forwarder_removes_changed_document() {
     const CARD: &str = "/mcp/server-card";
+    const MARKER: &str = "/.well-known/mcp.json";
     let cache = Arc::new(WellKnownDiscoveryCache::new());
-    cache
-        .register_document(DiscoveryDocument {
-            etag: "\"card-1\"".to_owned(),
-            ..document(CARD, b"{}", &[])
-        })
-        .unwrap();
+    for (path, etag) in [(CARD, "\"card-1\""), (MARKER, "\"marker-1\"")] {
+        cache
+            .register_document(DiscoveryDocument {
+                etag: etag.to_owned(),
+                ..document(path, b"{}", &[])
+            })
+            .unwrap();
+    }
     let table = lease_table();
     let shutdown = CancellationToken::new();
     let forwarder = cache.spawn_shm_withdraw_forwarder(Arc::clone(&table), shutdown.clone());
@@ -131,19 +173,15 @@ async fn shm_withdraw_forwarder_removes_changed_document() {
     let same = encode_shm_discovery_frame(CARD, "\"card-1\"").unwrap();
     assert!(table.publish_channel(SHM_DISCOVERY_CHANNEL, &same, 1, None));
     assert!(table.publish_channel(SHM_DISCOVERY_CHANNEL, b"\xff", 2, None));
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let marker = encode_shm_discovery_frame(MARKER, "\"marker-2\"").unwrap();
+    assert!(table.publish_channel(SHM_DISCOVERY_CHANNEL, &marker, 3, None));
+    await_withdrawn(&cache, MARKER).await;
     assert!(cache.serve(&Method::GET, CARD, None).is_some());
 
     let changed = encode_shm_discovery_frame(CARD, "\"card-2\"").unwrap();
-    assert!(table.publish_channel(SHM_DISCOVERY_CHANNEL, &changed, 3, None));
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while cache.may_serve(CARD) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("changed document withdrawn within 1 s");
-    assert!(cache.serve(&Method::GET, CARD, None).is_none());
+    assert!(table.publish_channel(SHM_DISCOVERY_CHANNEL, &changed, 4, None));
+    await_withdrawn(&cache, CARD).await;
+    assert!(!cache.may_serve(CARD));
 
     shutdown.cancel();
     forwarder.await.unwrap();

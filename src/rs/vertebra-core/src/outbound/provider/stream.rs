@@ -525,9 +525,18 @@ mod tests {
         steps.push(Step::Write(last_chunk()));
         let server = serve(steps).await;
         let client = client(OutboundClientConfig::default());
-        let handle = start(&client, server.url("/"), 4);
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let depth = 4;
+        let handle = start(&client, server.url("/"), depth);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handle.shared.lock().buffered < depth {
+                handle.shared.ready.notified().await;
+            }
+        })
+        .await
+        .expect("reader fills the queue to its depth");
         let first = handle.try_take().expect("batch");
+        let queued: usize = first.deltas.iter().map(|d| d.text.len()).sum();
+        assert!(queued <= depth, "{queued} bytes queued past depth {depth}");
         assert!(first.deltas.len() < 20);
         assert!(first.outcome.is_none());
         let (rest, outcome) = drain(&handle).await;

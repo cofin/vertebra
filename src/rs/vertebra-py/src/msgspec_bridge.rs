@@ -20,7 +20,7 @@ use pyo3::types::{
 };
 
 /// Length of the gRPC 5-byte Length-Prefixed Message (LPM) header.
-pub const GRPC_LPM_HEADER_LEN: usize = 5;
+pub use vertebra_core::grpc::GRPC_HEADER_LEN as GRPC_LPM_HEADER_LEN;
 
 static MSGSPEC_JSON_DECODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static MSGSPEC_MSGPACK_DECODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();

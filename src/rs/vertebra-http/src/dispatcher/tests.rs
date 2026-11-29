@@ -737,7 +737,13 @@ fn publish_pubsub_message(
     payload: &[u8],
     key: Option<&str>,
 ) {
-    let message = vertebra_core::ipc::encode_pubsub_message(topic, payload, key).unwrap();
+    let message = vertebra_core::ipc::encode_pubsub_message(
+        topic,
+        payload,
+        key,
+        vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES,
+    )
+    .unwrap();
     send_pubsub_chunks(pair, &message, pair.max_stream_frame_payload());
 }
 
@@ -745,9 +751,13 @@ fn publish_pubsub_message(
 async fn pubsub_stream_frames_reassemble_and_reach_sink() {
     let harness = PubSubReaderHarness::start();
     let payload: Vec<u8> = (0..5 * 1024).map(|i| (i % 251) as u8).collect();
-    let message =
-        vertebra_core::ipc::encode_pubsub_message("orders.created", &payload, Some("idem-1"))
-            .unwrap();
+    let message = vertebra_core::ipc::encode_pubsub_message(
+        "orders.created",
+        &payload,
+        Some("idem-1"),
+        vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES,
+    )
+    .unwrap();
     send_pubsub_chunks(&harness.pair, &message, message.len().div_ceil(3));
 
     let received = harness.wait_for(1).await;

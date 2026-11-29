@@ -44,32 +44,6 @@ impl SyntheticRequest {
         handler_id: u64,
         http_version: &str,
     ) -> Arc<BatchSnapshot> {
-        Self::build_with_flags(
-            method,
-            path,
-            query,
-            headers_raw,
-            body,
-            correlation_id,
-            handler_id,
-            http_version,
-            0,
-        )
-    }
-
-    /// Build a one-node batch whose node carries `request_flags` (`NODE_FLAG_TLS`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_with_flags(
-        method: &str,
-        path: &str,
-        query: Option<&str>,
-        headers_raw: &[u8],
-        body: &[u8],
-        correlation_id: u64,
-        handler_id: u64,
-        http_version: &str,
-        request_flags: u8,
-    ) -> Arc<BatchSnapshot> {
         Self::build_with_path_params(
             method,
             path,
@@ -79,7 +53,7 @@ impl SyntheticRequest {
             correlation_id,
             handler_id,
             http_version,
-            request_flags,
+            0,
             b"",
         )
     }

@@ -93,7 +93,13 @@ pub enum OutboundError {
     Protocol(String),
 }
 
-/// Client construction settings; see the chapter defaults table.
+/// Client construction settings.
+///
+/// [`Default`] negotiates HTTP/2 over TLS, pools up to 256 connections with 32 idle per host
+/// kept for 90 s, waits 10 s for a pool slot or a connect and 120 s between reads, sets no total
+/// timeout, pings HTTP/2 connections every 30 s, does not follow redirects (5 when enabled), caps
+/// response bodies at 64 MiB, honours proxy environment variables, allows any address, and sends
+/// `vertebra/<version>` as the user agent.
 #[derive(Clone, Debug)]
 pub struct OutboundClientConfig {
     pub http2: bool,

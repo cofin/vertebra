@@ -1885,6 +1885,20 @@ pub fn iter_raw_headers(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> + '
     })
 }
 
+/// Append one `[name_len: u8][name][value_len: u16 LE][value]` pair in the compact header format.
+///
+/// Truncates `name` to `u8::MAX` bytes and `value` to `u16::MAX` bytes, the widest lengths the
+/// format encodes.
+#[inline]
+pub fn push_compact_pair(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    let name_len = name.len().min(u8::MAX as usize);
+    let value_len = value.len().min(u16::MAX as usize);
+    buf.push(name_len as u8);
+    buf.extend_from_slice(&name[..name_len]);
+    buf.extend_from_slice(&(value_len as u16).to_le_bytes());
+    buf.extend_from_slice(&value[..value_len]);
+}
+
 /// Encode headers into the compact binary format.
 ///
 /// Format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`
@@ -1895,12 +1909,7 @@ pub fn encode_headers_compact(headers: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let estimated_size: usize = headers.iter().map(|(k, v)| 3 + k.len() + v.len()).sum();
     let mut buf = Vec::with_capacity(estimated_size);
     for (name, value) in headers {
-        let name_len = name.len().min(u8::MAX as usize);
-        let value_len = value.len().min(u16::MAX as usize);
-        buf.push(name_len as u8);
-        buf.extend_from_slice(&name[..name_len]);
-        buf.extend_from_slice(&(value_len as u16).to_le_bytes());
-        buf.extend_from_slice(&value[..value_len]);
+        push_compact_pair(&mut buf, name, value);
     }
     buf
 }
@@ -1919,14 +1928,7 @@ pub fn encode_path_params<'a>(
     }
     let mut buf = Vec::with_capacity(32);
     for (name, value) in params {
-        let name = name.as_bytes();
-        let value = value.as_bytes();
-        let name_len = name.len().min(u8::MAX as usize);
-        let value_len = value.len().min(u16::MAX as usize);
-        buf.push(name_len as u8);
-        buf.extend_from_slice(&name[..name_len]);
-        buf.extend_from_slice(&(value_len as u16).to_le_bytes());
-        buf.extend_from_slice(&value[..value_len]);
+        push_compact_pair(&mut buf, name.as_bytes(), value.as_bytes());
     }
     buf.into()
 }

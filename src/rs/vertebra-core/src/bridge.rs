@@ -183,54 +183,6 @@ pub trait WebTransportSessionOps: Send + Sync {
 /// Shared-memory broker channel name carrying worker pub/sub publish frames.
 pub const SHM_PUBSUB_CHANNEL: &[u8] = b"__vtb_pubsub__";
 
-/// Encode `[topic_len: u16][key_len: u16][topic][key][payload]` for the SHM broker channel.
-///
-/// Returns `Err(total_len)` when the framed payload exceeds [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`].
-pub fn encode_shm_pubsub_frame(
-    topic: &str,
-    payload: &[u8],
-    idempotency_key: Option<&str>,
-) -> Result<Vec<u8>, usize> {
-    let topic_bytes = topic.as_bytes();
-    let key_bytes = idempotency_key.map(str::as_bytes).unwrap_or(&[]);
-    let total_len = 4usize
-        .saturating_add(topic_bytes.len())
-        .saturating_add(key_bytes.len())
-        .saturating_add(payload.len());
-    if total_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES {
-        return Err(total_len);
-    }
-    let mut frame = Vec::with_capacity(total_len);
-    frame.extend_from_slice(&(topic_bytes.len() as u16).to_le_bytes());
-    frame.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
-    frame.extend_from_slice(topic_bytes);
-    frame.extend_from_slice(key_bytes);
-    frame.extend_from_slice(payload);
-    Ok(frame)
-}
-
-/// Decode `[topic_len: u16][key_len: u16][topic][key][payload]` from a raw SHM channel payload.
-pub fn decode_shm_pubsub_frame(raw: &[u8]) -> Option<(&str, &[u8], Option<&str>)> {
-    if raw.len() < 4 {
-        return None;
-    }
-    let topic_len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
-    let key_len = u16::from_le_bytes([raw[2], raw[3]]) as usize;
-    let topic_end = 4usize.checked_add(topic_len)?;
-    let key_end = topic_end.checked_add(key_len)?;
-    if key_end > raw.len() {
-        return None;
-    }
-    let topic = std::str::from_utf8(&raw[4..topic_end]).ok()?;
-    let key = if key_len > 0 {
-        Some(std::str::from_utf8(&raw[topic_end..key_end]).ok()?)
-    } else {
-        None
-    };
-    let payload = &raw[key_end..];
-    Some((topic, payload, key))
-}
-
 /// Shared-memory broker channel name carrying worker discovery withdraw frames.
 pub const SHM_DISCOVERY_CHANNEL: &[u8] = b"__vtb_discovery__";
 
@@ -1795,28 +1747,47 @@ mod tests {
 
     #[test]
     fn shm_pubsub_frame_codec_enforces_256_byte_limit() {
-        let frame = encode_shm_pubsub_frame("events", b"{\"ok\":true}", Some("k-1")).unwrap();
+        use crate::broker::CHAN_MAX_PAYLOAD_BYTES;
+        use crate::ipc::{PubSubMessageError, decode_pubsub_message, encode_pubsub_message};
+
+        let frame = encode_pubsub_message(
+            "events",
+            b"{\"ok\":true}",
+            Some("k-1"),
+            CHAN_MAX_PAYLOAD_BYTES,
+        )
+        .unwrap();
         assert_eq!(
-            decode_shm_pubsub_frame(&frame),
+            decode_pubsub_message(&frame),
             Some(("events", b"{\"ok\":true}".as_slice(), Some("k-1")))
         );
 
-        let no_key = encode_shm_pubsub_frame("events", b"ping", None).unwrap();
+        let no_key =
+            encode_pubsub_message("events", b"ping", None, CHAN_MAX_PAYLOAD_BYTES).unwrap();
         assert_eq!(
-            decode_shm_pubsub_frame(&no_key),
+            decode_pubsub_message(&no_key),
             Some(("events", b"ping".as_slice(), None))
         );
 
-        let max_payload = vec![b'a'; crate::broker::CHAN_MAX_PAYLOAD_BYTES - 5];
-        let at_limit = encode_shm_pubsub_frame("t", &max_payload, None).unwrap();
-        assert_eq!(at_limit.len(), crate::broker::CHAN_MAX_PAYLOAD_BYTES);
+        let max_payload = vec![b'a'; CHAN_MAX_PAYLOAD_BYTES - 5];
+        let at_limit =
+            encode_pubsub_message("t", &max_payload, None, CHAN_MAX_PAYLOAD_BYTES).unwrap();
+        assert_eq!(at_limit.len(), CHAN_MAX_PAYLOAD_BYTES);
 
-        let over_payload = vec![b'a'; crate::broker::CHAN_MAX_PAYLOAD_BYTES - 4];
+        let over_payload = vec![b'a'; CHAN_MAX_PAYLOAD_BYTES - 4];
         assert_eq!(
-            encode_shm_pubsub_frame("t", &over_payload, None),
-            Err(crate::broker::CHAN_MAX_PAYLOAD_BYTES + 1)
+            encode_pubsub_message("t", &over_payload, None, CHAN_MAX_PAYLOAD_BYTES),
+            Err(PubSubMessageError::TooLarge {
+                len: CHAN_MAX_PAYLOAD_BYTES + 1,
+                max: CHAN_MAX_PAYLOAD_BYTES,
+            })
         );
-        assert_eq!(decode_shm_pubsub_frame(&[1, 0, 0]), None);
+        let long_topic = "t".repeat(u16::MAX as usize + 1);
+        assert_eq!(
+            encode_pubsub_message(&long_topic, b"", None, CHAN_MAX_PAYLOAD_BYTES),
+            Err(PubSubMessageError::FieldTooLong(long_topic.len()))
+        );
+        assert_eq!(decode_pubsub_message(&[1, 0, 0]), None);
     }
 
     fn discovery_update(path: &str, etag: &str) -> DiscoveryUpdate {

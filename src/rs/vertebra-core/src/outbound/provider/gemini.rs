@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::{
     Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, is_object, is_set, is_true,
-    push_json_str, random_hex16, raw_str,
+    push_json_str, random_hex16, raw_str, truthy_raw,
 };
 
 #[derive(Deserialize)]
@@ -69,10 +69,6 @@ pub(super) struct GeminiGenerateContentState {
     calls: Vec<ToolCall>,
     call_ids: Vec<(String, Option<String>)>,
     continuation_token: Option<String>,
-}
-
-fn truthy_raw(raw: Option<&RawValue>) -> bool {
-    raw.is_some_and(|r| !matches!(r.get(), "null" | "false" | "0" | "\"\"" | "[]" | "{}"))
 }
 
 fn stream_error_status(raw: Option<&RawValue>, message: &'static str) -> ProviderError {

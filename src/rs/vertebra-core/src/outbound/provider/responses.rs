@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::{
-    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, is_object, raw_str,
+    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, is_object, raw_str, truthy,
 };
 
 #[derive(Deserialize)]
@@ -75,13 +75,6 @@ fn restore_reasoning(output: Vec<Value>, completed: &BTreeMap<i64, Value>) -> Ve
             item
         })
         .collect()
-}
-
-fn truthy(value: &Value) -> bool {
-    !matches!(value, Value::Null | Value::Bool(false))
-        && value.as_str() != Some("")
-        && value.as_array().is_none_or(|a| !a.is_empty())
-        && value.as_object().is_none_or(|o| !o.is_empty())
 }
 
 fn output_text(items: &[Value]) -> String {

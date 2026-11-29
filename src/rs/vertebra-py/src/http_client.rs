@@ -89,6 +89,11 @@ pub(crate) fn extract_headers(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<(S
     Ok(out)
 }
 
+/// Copy a `bytes` or buffer-protocol request body into [`Bytes`]; `None` sends no body.
+///
+/// A `str` body raises `TypeError` because `str` does not export the buffer protocol. The
+/// client refuses to pick a text encoding for the caller, so text bodies arrive already encoded
+/// and the bytes on the wire match what the caller set in `content-type`.
 fn extract_body(py: Python<'_>, body: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Bytes>> {
     let Some(body) = body.filter(|b| !b.is_none()) else {
         return Ok(None);
@@ -706,12 +711,6 @@ pub struct PyAsyncHttpClient {
     inner: Arc<OutboundClient>,
 }
 
-impl PyAsyncHttpClient {
-    pub fn inner(&self) -> &Arc<OutboundClient> {
-        &self.inner
-    }
-}
-
 client_methods!(PyAsyncHttpClient {
 
 
@@ -827,12 +826,6 @@ client_methods!(PyAsyncHttpClient {
 )]
 pub struct PySyncHttpClient {
     inner: Arc<OutboundClient>,
-}
-
-impl PySyncHttpClient {
-    pub fn inner(&self) -> &Arc<OutboundClient> {
-        &self.inner
-    }
 }
 
 client_methods!(PySyncHttpClient {

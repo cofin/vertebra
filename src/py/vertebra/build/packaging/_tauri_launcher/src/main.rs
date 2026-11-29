@@ -185,17 +185,21 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EntryKind {
+enum EntryKind<'a> {
     Directory,
-    File,
+    File { size: u64, digest: &'a [u8; 32] },
 }
 
 struct TreeEntry<'a> {
     path: &'a Path,
-    kind: EntryKind,
+    kind: EntryKind<'a>,
     mode: u32,
-    size: u64,
-    digest: Option<&'a [u8; 32]>,
+}
+
+impl TreeEntry<'_> {
+    fn is_file(&self) -> bool {
+        matches!(self.kind, EntryKind::File { .. })
+    }
 }
 
 struct Tree<'a> {
@@ -256,15 +260,14 @@ impl<'a> Tree<'a> {
                     path,
                     kind: EntryKind::Directory,
                     mode,
-                    size: 0,
-                    digest: None,
                 },
                 (TREE_FILE, 0o600 | 0o700) => TreeEntry {
                     path,
-                    kind: EntryKind::File,
+                    kind: EntryKind::File {
+                        size: u64::from_le_bytes(*take_array::<8>(&mut rest)?),
+                        digest: take_array::<32>(&mut rest)?,
+                    },
                     mode,
-                    size: u64::from_le_bytes(*take_array::<8>(&mut rest)?),
-                    digest: Some(take_array::<32>(&mut rest)?),
                 },
                 _ => return Err(malformed()),
             };
@@ -287,7 +290,7 @@ impl<'a> Tree<'a> {
         for required in [PYTHON, BOOTSTRAP, SERVER] {
             if self
                 .position(Path::new(required))
-                .is_none_or(|index| self.entries[index].kind != EntryKind::File)
+                .is_none_or(|index| !self.entries[index].is_file())
             {
                 return Err(invalid(format!(
                     "missing required archive file: {required}"
@@ -316,11 +319,15 @@ fn hash_workers(files: usize) -> usize {
 }
 
 fn verify_file(root: &Path, entry: &TreeEntry<'_>) -> io::Result<()> {
+    let EntryKind::File {
+        size,
+        digest: expected,
+    } = entry.kind
+    else {
+        return Ok(());
+    };
     let (file, metadata) = read_regular(&root.join(entry.path))?;
-    let expected = entry.digest.ok_or_else(malformed)?;
-    if metadata.len() != entry.size
-        || metadata.mode() & 0o777 != entry.mode
-        || digest(file)? != *expected
+    if metadata.len() != size || metadata.mode() & 0o777 != entry.mode || digest(file)? != *expected
     {
         return Err(invalid(format!(
             "cache integrity check failed: {}",
@@ -384,7 +391,7 @@ fn verify_cache(root: &Path, tree: &Tree<'_>) -> io::Result<()> {
                     private_directory(&path)?;
                     directories.push(path);
                 }
-                EntryKind::File if kind.is_file() => {}
+                EntryKind::File { .. } if kind.is_file() => {}
                 _ => {
                     return Err(invalid(format!(
                         "unsafe cache file type: {}",
@@ -399,7 +406,7 @@ fn verify_cache(root: &Path, tree: &Tree<'_>) -> io::Result<()> {
         return Err(invalid("missing expected cache path"));
     }
     let files: Vec<usize> = (0..tree.entries.len())
-        .filter(|&index| tree.entries[index].kind == EntryKind::File)
+        .filter(|&index| tree.entries[index].is_file())
         .collect();
     verify_files(root, tree, &files, hash_workers(files.len()))
 }
@@ -477,8 +484,14 @@ fn extract_tree(reader: impl Read, root: &Path, tree: &Tree<'_>) -> io::Result<(
             } else {
                 0o700
             };
-            let expected = entry.digest.ok_or_else(unlisted)?;
-            if entry.kind != EntryKind::File || entry.mode != mode || entry.size != member.size() {
+            let EntryKind::File {
+                size,
+                digest: expected,
+            } = entry.kind
+            else {
+                return Err(unlisted());
+            };
+            if entry.mode != mode || size != member.size() {
                 return Err(unlisted());
             }
             let parent = destination
@@ -488,7 +501,6 @@ fn extract_tree(reader: impl Read, root: &Path, tree: &Tree<'_>) -> io::Result<(
                 .recursive(true)
                 .mode(0o700)
                 .create(parent)?;
-            let size = member.size();
             write_member(member, &destination, mode, size, expected, &relative)?;
         }
         visited[index] = true;
@@ -597,19 +609,25 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    type Spec<'a> = (&'a str, EntryKind, u32, &'a [u8]);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Directory,
+        File,
+    }
+
+    type Spec<'a> = (&'a str, Kind, u32, &'a [u8]);
     type Tamper = fn(&Path, &Path);
 
     const FIXTURE: [Spec<'static>; 9] = [
-        (BOOTSTRAP, EntryKind::File, 0o600, b"print('bootstrap')\n"),
-        ("app", EntryKind::Directory, 0o700, b""),
-        ("app/app.py", EntryKind::File, 0o600, b"VALUE = 1\n"),
-        ("bin", EntryKind::Directory, 0o700, b""),
-        (SERVER, EntryKind::File, 0o700, b"server bytes"),
-        ("empty", EntryKind::Directory, 0o700, b""),
-        ("runtime", EntryKind::Directory, 0o700, b""),
-        ("runtime/bin", EntryKind::Directory, 0o700, b""),
-        (PYTHON, EntryKind::File, 0o700, b"python bytes"),
+        (BOOTSTRAP, Kind::File, 0o600, b"print('bootstrap')\n"),
+        ("app", Kind::Directory, 0o700, b""),
+        ("app/app.py", Kind::File, 0o600, b"VALUE = 1\n"),
+        ("bin", Kind::Directory, 0o700, b""),
+        (SERVER, Kind::File, 0o700, b"server bytes"),
+        ("empty", Kind::Directory, 0o700, b""),
+        ("runtime", Kind::Directory, 0o700, b""),
+        ("runtime/bin", Kind::Directory, 0o700, b""),
+        (PYTHON, Kind::File, 0o700, b"python bytes"),
     ];
 
     fn tree_bytes(entries: &[Spec<'_>]) -> Vec<u8> {
@@ -617,14 +635,14 @@ mod tests {
         bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         for (path, kind, mode, content) in entries {
             let tag = match kind {
-                EntryKind::Directory => TREE_DIRECTORY,
-                EntryKind::File => TREE_FILE,
+                Kind::Directory => TREE_DIRECTORY,
+                Kind::File => TREE_FILE,
             };
             bytes.push(tag);
             bytes.extend_from_slice(&(*mode as u16).to_le_bytes());
             bytes.extend_from_slice(&(path.len() as u16).to_le_bytes());
             bytes.extend_from_slice(path.as_bytes());
-            if *kind == EntryKind::File {
+            if *kind == Kind::File {
                 bytes.extend_from_slice(&(content.len() as u64).to_le_bytes());
                 bytes.extend_from_slice(&digest(*content).unwrap());
             }
@@ -638,13 +656,13 @@ mod tests {
             let mut header = tar::Header::new_gnu();
             header.set_mode(*mode);
             match kind {
-                EntryKind::Directory if *path == "empty" => {
+                Kind::Directory if *path == "empty" => {
                     header.set_size(0);
                     header.set_entry_type(tar::EntryType::Directory);
                     builder.append_data(&mut header, path, io::empty()).unwrap();
                 }
-                EntryKind::Directory => {}
-                EntryKind::File => {
+                Kind::Directory => {}
+                Kind::File => {
                     header.set_size(content.len() as u64);
                     header.set_entry_type(tar::EntryType::Regular);
                     builder.append_data(&mut header, path, *content).unwrap();
@@ -685,9 +703,9 @@ mod tests {
     #[test]
     fn parses_sorted_manifest_and_finds_paths() {
         let bytes = tree_bytes(&[
-            ("a", EntryKind::Directory, 0o700, b""),
-            ("a/b", EntryKind::File, 0o700, b"run"),
-            ("c", EntryKind::File, 0o600, b"data"),
+            ("a", Kind::Directory, 0o700, b""),
+            ("a/b", Kind::File, 0o700, b"run"),
+            ("c", Kind::File, 0o600, b"data"),
         ]);
         let tree = Tree::parse(&bytes).unwrap();
         assert_eq!(tree.entries.len(), 3);
@@ -695,9 +713,18 @@ mod tests {
             assert_eq!(tree.position(Path::new(path)), Some(index));
         }
         assert_eq!(tree.position(Path::new("b")), None);
-        assert_eq!(tree.entries[1].size, 3);
+        assert!(matches!(
+            tree.entries[1].kind,
+            EntryKind::File { size: 3, .. }
+        ));
         assert_eq!(tree.entries[2].mode, 0o600);
-        assert_eq!(tree.entries[2].digest, Some(&digest(&b"data"[..]).unwrap()));
+        assert_eq!(
+            tree.entries[2].kind,
+            EntryKind::File {
+                size: 4,
+                digest: &digest(&b"data"[..]).unwrap(),
+            }
+        );
         assert!(tree.require_runtime().is_err());
         Tree::parse(&tree_bytes(&FIXTURE))
             .unwrap()
@@ -707,7 +734,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_manifests() {
-        let file = |path| (path, EntryKind::File, 0o600, &b"x"[..]);
+        let file = |path| (path, Kind::File, 0o600, &b"x"[..]);
         let valid = tree_bytes(&[file("a")]);
         let mut bad_magic = valid.clone();
         bad_magic[7] = b'2';
@@ -726,8 +753,8 @@ mod tests {
             tree_bytes(&[file("a//b")]),
             tree_bytes(&[file("a/b")]),
             tree_bytes(&[file("a"), file("a/b")]),
-            tree_bytes(&[("a", EntryKind::File, 0o644, b"x")]),
-            tree_bytes(&[("a", EntryKind::Directory, 0o600, b"")]),
+            tree_bytes(&[("a", Kind::File, 0o644, b"x")]),
+            tree_bytes(&[("a", Kind::Directory, 0o600, b"")]),
             tree_bytes(&[file(COMPLETE)]),
         ] {
             assert!(Tree::parse(&bytes).is_err());
@@ -784,19 +811,19 @@ mod tests {
         let tree = Tree::parse(&manifest).unwrap();
         for (replacement, message) in [
             (
-                ("app/app.py", EntryKind::File, 0o600, &b"VALUE = 2\n"[..]),
+                ("app/app.py", Kind::File, 0o600, &b"VALUE = 2\n"[..]),
                 "archive integrity check failed: app/app.py",
             ),
             (
-                ("app/app.py", EntryKind::File, 0o600, &b"VALUE = 22\n"[..]),
+                ("app/app.py", Kind::File, 0o600, &b"VALUE = 22\n"[..]),
                 "archive path is not in the tree manifest: app/app.py",
             ),
             (
-                ("app/app.py", EntryKind::File, 0o700, &b"VALUE = 1\n"[..]),
+                ("app/app.py", Kind::File, 0o700, &b"VALUE = 1\n"[..]),
                 "archive path is not in the tree manifest: app/app.py",
             ),
             (
-                ("app/extra.py", EntryKind::File, 0o600, &b"VALUE = 1\n"[..]),
+                ("app/extra.py", Kind::File, 0o600, &b"VALUE = 1\n"[..]),
                 "archive path is not in the tree manifest: app/extra.py",
             ),
         ] {
@@ -874,7 +901,7 @@ mod tests {
         fs::write(stage.path().join(PYTHON), b"python bytez").unwrap();
         fs::write(stage.path().join("app/app.py"), b"VALUE = 2\n").unwrap();
         let files: Vec<usize> = (0..tree.entries.len())
-            .filter(|&index| tree.entries[index].kind == EntryKind::File)
+            .filter(|&index| tree.entries[index].is_file())
             .collect();
         for workers in [1, 8] {
             let error = verify_files(stage.path(), &tree, &files, workers).unwrap_err();

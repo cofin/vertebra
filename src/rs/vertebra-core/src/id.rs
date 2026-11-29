@@ -98,13 +98,81 @@ impl EntropyPool {
     }
 }
 
+/// Per-thread xoshiro256++ state seeded from [`EntropyPool`] and reseeded after `fork`.
+struct FastRng {
+    state: [u64; 4],
+    generation: u64,
+}
+
+impl FastRng {
+    fn seeded() -> Self {
+        let generation = FORK_GENERATION.load(Ordering::Relaxed);
+        let mut bytes = [0u8; 32];
+        fill_random(&mut bytes);
+        let (chunks, _) = bytes.as_chunks::<8>();
+        let mut state = [0u64; 4];
+        for (word, chunk) in state.iter_mut().zip(chunks) {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        if state.iter().all(|word| *word == 0) {
+            state[0] = 0x9e37_79b9_7f4a_7c15;
+        }
+        Self { state, generation }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let s = &mut self.state;
+        let result = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
+        let t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = s[3].rotate_left(45);
+        result
+    }
+}
+
 thread_local! {
     static THREAD_ENTROPY: RefCell<EntropyPool> = RefCell::new(EntropyPool::new());
+    static THREAD_FAST_RNG: RefCell<Option<FastRng>> = const { RefCell::new(None) };
 }
 
 fn fill_os_random(dest: &mut [u8]) {
     getrandom::fill(dest)
         .unwrap_or_else(|e| panic!("vertebra-core: OS entropy source unavailable: {e}"));
+}
+
+/// Fill `dest` from the calling thread's OS-seeded entropy pool.
+///
+/// The pool reseeds after `fork`, so a child process never repeats its parent's bytes.
+#[inline]
+pub fn fill_random(dest: &mut [u8]) {
+    THREAD_ENTROPY.with(|pool| pool.borrow_mut().fill_bytes(dest));
+}
+
+/// Fill `dest` from a per-thread non-cryptographic generator seeded by [`fill_random`].
+///
+/// Each OS entropy read costs about a microsecond, so ids minted on every request, such as W3C
+/// trace and span ids, draw from this xoshiro256++ stream instead. The generator reseeds from the
+/// entropy pool after `fork`, so a child process never repeats its parent's output. Use
+/// [`fill_random`] for anything that must be unpredictable.
+#[inline]
+pub fn fill_fast_random(dest: &mut [u8]) {
+    THREAD_FAST_RNG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let generation = FORK_GENERATION.load(Ordering::Relaxed);
+        let rng = match slot.as_mut() {
+            Some(rng) if rng.generation == generation => rng,
+            _ => slot.insert(FastRng::seeded()),
+        };
+        for chunk in dest.chunks_mut(8) {
+            let word = rng.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+    });
 }
 
 /// Generate an RFC 9562 Version 4 UUID as a 128-bit integer.
@@ -182,7 +250,7 @@ pub fn nanoid(size: usize) -> Result<String, String> {
         ));
     }
     let mut raw = vec![0u8; size];
-    THREAD_ENTROPY.with(|pool| pool.borrow_mut().fill_bytes(&mut raw));
+    fill_random(&mut raw);
     let mut out = String::with_capacity(size);
     for byte in raw {
         out.push(NANOID_ALPHABET[(byte & 63) as usize] as char);
@@ -266,6 +334,74 @@ mod tests {
         );
         assert!(nanoid(0).is_err());
         assert!(nanoid(1025).is_err());
+    }
+
+    #[test]
+    fn fill_fast_random_is_distinct_across_calls() {
+        let mut first = [0u8; 24];
+        let mut second = [0u8; 24];
+        fill_fast_random(&mut first);
+        fill_fast_random(&mut second);
+        assert_ne!(first, second);
+        let mut odd = [0u8; 5];
+        fill_fast_random(&mut odd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forked_child_reseeds_fast_random() {
+        let mut warm = [0u8; 8];
+        fill_fast_random(&mut warm);
+
+        let mut pipe_fds = [0_i32; 2];
+        // SAFETY: `pipe_fds` points to a valid two-element `c_int` array.
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+
+        // SAFETY: POSIX fork followed by async-signal-safe `write` and `_exit` in the child.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let mut bytes = [0u8; 16];
+            fill_fast_random(&mut bytes);
+            // SAFETY: Child writes 16 bytes of stack memory, closes the pipe, and `_exit`s
+            // without running Rust TLS or atexit destructors.
+            unsafe {
+                libc::close(pipe_fds[0]);
+                let written = libc::write(
+                    pipe_fds[1],
+                    bytes.as_ptr().cast::<libc::c_void>(),
+                    bytes.len(),
+                );
+                libc::close(pipe_fds[1]);
+                libc::_exit(i32::from(written != bytes.len() as isize));
+            }
+        }
+
+        // SAFETY: Parent closes the write end it does not use.
+        unsafe { libc::close(pipe_fds[1]) };
+        let mut parent = [0u8; 16];
+        fill_fast_random(&mut parent);
+        let mut child = [0u8; 16];
+        let mut offset = 0;
+        while offset < child.len() {
+            // SAFETY: `child[offset..]` is valid writable stack storage.
+            let n = unsafe {
+                libc::read(
+                    pipe_fds[0],
+                    child[offset..].as_mut_ptr().cast::<libc::c_void>(),
+                    child.len() - offset,
+                )
+            };
+            assert!(n > 0, "unexpected EOF reading child bytes");
+            offset += n as usize;
+        }
+        // SAFETY: Close the read end after draining the child's bytes.
+        unsafe { libc::close(pipe_fds[0]) };
+        let mut status = 0_i32;
+        // SAFETY: `status` points to valid writable stack memory.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert_ne!(child, parent);
     }
 
     #[cfg(unix)]

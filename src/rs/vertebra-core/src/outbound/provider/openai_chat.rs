@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::{
     Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, is_object, is_set,
-    push_json_array, push_json_str, raw_str, token_count,
+    push_json_array, push_json_str, raw_str, token_count, truthy, truthy_raw,
 };
 
 const STREAM_ERROR: &str = "Chat Completions returned a stream error";
@@ -82,26 +82,6 @@ struct Call {
     fragments: String,
     has_fragments: bool,
     native_arguments: Option<Box<RawValue>>,
-}
-
-fn truthy_raw(raw: Option<&RawValue>) -> bool {
-    raw.is_some_and(|r| {
-        !matches!(
-            r.get(),
-            "null" | "false" | "0" | "\"\"" | "[]" | "{}" | "0.0"
-        )
-    })
-}
-
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
 }
 
 fn exact_count(value: Option<&Value>) -> Option<u64> {

@@ -280,6 +280,34 @@ pub(crate) fn is_true(raw: Option<&RawValue>) -> bool {
     raw.is_some_and(|r| r.get() == "true")
 }
 
+/// Python truthiness of a JSON value: `null`, `false`, zero, `""`, `[]`, and `{}` are false.
+///
+/// The provider adapters this module replaces branched on Python truthiness, so the dialects
+/// keep those semantics for every field they test.
+pub(crate) fn truthy(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// [`truthy`] for a raw value without parsing it into a [`serde_json::Value`]; absent is false.
+pub(crate) fn truthy_raw(raw: Option<&RawValue>) -> bool {
+    let Some(text) = raw.map(RawValue::get) else {
+        return false;
+    };
+    match text.as_bytes().first() {
+        Some(b'-' | b'0'..=b'9') => text.parse::<f64>().is_ok_and(|f| f != 0.0),
+        Some(b'[' | b'{') => !text[1..text.len() - 1].trim().is_empty(),
+        _ => !matches!(text, "null" | "false" | "\"\""),
+    }
+}
+
 /// Whether `data` holds a JSON object.
 pub(crate) fn is_object(data: &[u8]) -> bool {
     data.iter()
@@ -307,13 +335,7 @@ pub(crate) fn push_json_array<'a>(out: &mut String, items: impl IntoIterator<Ite
 /// Sixteen random hex characters for generated call IDs.
 pub(crate) fn random_hex16() -> String {
     let mut bytes = [0_u8; 8];
-    if getrandom::fill(&mut bytes).is_err() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or_default();
-        bytes = nanos.to_le_bytes();
-    }
+    crate::id::fill_random(&mut bytes);
     hex::encode(bytes)
 }
 
@@ -355,5 +377,40 @@ pub(crate) mod test_support {
 
     pub(crate) fn replay_json(summary: &Summary) -> serde_json::Value {
         serde_json::from_slice(summary.replay.as_deref().expect("replay")).expect("replay json")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truthy_raw_matches_python_truthiness() {
+        let cases = [
+            ("null", false),
+            ("false", false),
+            ("true", true),
+            ("0", false),
+            ("-0", false),
+            ("0.0", false),
+            ("0e5", false),
+            ("1", true),
+            ("-0.5", true),
+            ("\"\"", false),
+            ("\"0\"", true),
+            ("[]", false),
+            ("[ ]", false),
+            ("[0]", true),
+            ("{}", false),
+            ("{ }", false),
+            ("{\"a\":null}", true),
+        ];
+        for (text, expected) in cases {
+            let raw = RawValue::from_string(text.to_owned()).expect("raw json");
+            let value: serde_json::Value = serde_json::from_str(text).expect("json");
+            assert_eq!(truthy_raw(Some(&raw)), expected, "{text}");
+            assert_eq!(truthy(&value), expected, "{text}");
+        }
+        assert!(!truthy_raw(None));
     }
 }

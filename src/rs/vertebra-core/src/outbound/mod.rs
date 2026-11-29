@@ -4,8 +4,8 @@
 //! an interpreter. `vertebra-py` binds it into `vertebra._vertebra`.
 
 mod client;
-pub mod eventstream;
-pub mod lines;
+mod eventstream;
+mod lines;
 pub mod provider;
 mod resolve;
 pub mod sigv4;
@@ -16,7 +16,5 @@ pub use client::{
     AddressPolicy, BodyChunks, BufferedResponse, OutboundClient, OutboundClientConfig,
     OutboundError, OutboundRequest, StreamingResponse, TimeoutPhase,
 };
-pub use eventstream::{EventStreamDecoder, EventStreamMessage};
-pub use lines::{FrameError, LineSplitter, SseDecoder};
-pub use resolve::{is_non_link_local, is_public};
+pub use lines::{FrameError, SseDecoder};
 pub use sigv4::{SigV4Credentials, sign_headers};

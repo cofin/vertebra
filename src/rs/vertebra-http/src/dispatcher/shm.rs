@@ -33,7 +33,7 @@ const SHM_CORRELATION_MASK: usize = SHM_CORRELATION_SHARDS - 1;
 /// Past this bound the oldest notice is dropped. A worker drains its ring only while a
 /// producer polls for close, so a full ring means no live producer is waiting on the
 /// oldest ids.
-pub const CLOSED_STREAM_PENDING_LIMIT: usize = 4096;
+pub(crate) const CLOSED_STREAM_PENDING_LIMIT: usize = 4096;
 
 type ClosedStreamBacklog = Arc<Mutex<VecDeque<(u32, u64)>>>;
 

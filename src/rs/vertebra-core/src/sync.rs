@@ -186,8 +186,12 @@ mod tests {
 
         if let Ok(name) = std::env::var("VERTEBRA_SYNC_WAIT_CHILD") {
             let region = ShmRegion::open_named(&name, 4096).unwrap();
-            // SAFETY: the parent created the region with at least 4 aligned bytes for the word.
-            let word = unsafe { &*(region.as_ptr() as *const AtomicU32) };
+            // SAFETY: the parent created the region with at least 8 aligned bytes for both words.
+            let (word, ready) = unsafe {
+                let base = region.as_ptr() as *const AtomicU32;
+                (&*base, &*base.add(1))
+            };
+            ready.store(1, Ordering::SeqCst);
             let started = Instant::now();
             while word.load(Ordering::SeqCst) == 0 {
                 let woke = wait_on_address_timeout(word, 0, Duration::from_secs(10)).unwrap();
@@ -199,9 +203,13 @@ mod tests {
 
         let name = unique_test_shm_name("/vtb-ulock");
         let region = ShmRegion::create_named(&name, 4096).unwrap();
-        // SAFETY: the mapping is page-aligned and at least 4 bytes long.
-        let word = unsafe { &*(region.as_ptr() as *const AtomicU32) };
+        // SAFETY: the mapping is page-aligned and at least 8 bytes long.
+        let (word, ready) = unsafe {
+            let base = region.as_ptr() as *const AtomicU32;
+            (&*base, &*base.add(1))
+        };
         word.store(0, Ordering::SeqCst);
+        ready.store(0, Ordering::SeqCst);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .env("VERTEBRA_SYNC_WAIT_CHILD", &name)
             .arg("--exact")
@@ -209,7 +217,17 @@ mod tests {
             .arg("--nocapture")
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        let spawned = Instant::now();
+        while ready.load(Ordering::SeqCst) == 0 {
+            assert!(
+                spawned.elapsed() < Duration::from_secs(30),
+                "the child never reached its wait"
+            );
+            std::thread::yield_now();
+        }
+        // The child calls `wait_on_address_timeout` right after publishing `ready`; the pause
+        // lets it block in the kernel so only a working `wake_all` can end its wait.
+        std::thread::sleep(Duration::from_millis(20));
         let started = Instant::now();
         word.store(1, Ordering::SeqCst);
         wake_all(word).unwrap();

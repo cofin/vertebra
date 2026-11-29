@@ -447,7 +447,7 @@ impl SseHub {
 }
 
 /// Keepalive comment for scoped subscribers; matches the Python broker's keepalive bytes.
-pub const SSE_SCOPED_KEEPALIVE: &[u8] = b": keepalive\n\n";
+pub(crate) const SSE_SCOPED_KEEPALIVE: &[u8] = b": keepalive\n\n";
 
 /// Replay-window signal sent when an attach carries no `exceeded_frame`.
 pub const SSE_DEFAULT_EXCEEDED_FRAME: &[u8] = b"event: resync\ndata:\n\n";

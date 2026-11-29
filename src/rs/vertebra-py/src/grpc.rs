@@ -12,16 +12,16 @@ use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use vertebra_core::bridge::StreamDelivery;
 use vertebra_core::grpc::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GRPC_HEADER_LEN, GrpcStatus, parse_grpc_timeout,
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcStatus, encode_grpc_frame, parse_grpc_timeout,
     percent_encode_grpc_message,
 };
 use vertebra_core::ipc::{FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS};
 
-use crate::asgi::push_compact_header;
 use crate::transport::{
     ResponseSubmitter, StreamFramePart, closed_streams, shm_transport_initialized,
     with_buffer_slice,
 };
+use vertebra_core::transport::push_compact_pair;
 
 const STATE_OPEN: u8 = 0;
 const STATE_HEADERS_SENT: u8 = 1;
@@ -33,40 +33,34 @@ const MESSAGE_FLAGS: u16 = FLAG_STREAMING;
 const FIRST_MESSAGE_FLAGS: u16 = FLAG_STREAMING | FLAG_HEADERS_SENT;
 const TRAILER_FLAGS: u16 = FLAG_STREAMING | FLAG_TRAILERS | FLAG_FINAL;
 
+/// `#[pyo3(signature)]` defaults must be literals, so `GrpcResponseStream::new` spells the
+/// `max_message_bytes` default as `4_194_304`; this assert fails the build if the core default
+/// drifts from that literal (and from the matching `_vertebra.pyi` default).
 const _: () = assert!(DEFAULT_MAX_GRPC_MESSAGE_SIZE == 4_194_304);
 
 /// Encode `grpc-status`, `grpc-message`, and `grpc-status-details-bin` as compact headers.
 fn encode_trailers(status: GrpcStatus, message: &str, details: Option<&[u8]>) -> Vec<u8> {
     let mut trailers = Vec::with_capacity(32 + message.len() + details.map_or(0, <[u8]>::len));
-    push_compact_header(
+    push_compact_pair(
         &mut trailers,
         b"grpc-status",
         status.as_code_str().as_bytes(),
     );
     if !message.is_empty() {
-        push_compact_header(
+        push_compact_pair(
             &mut trailers,
             b"grpc-message",
             percent_encode_grpc_message(message).as_bytes(),
         );
     }
     if let Some(details) = details {
-        push_compact_header(
+        push_compact_pair(
             &mut trailers,
             b"grpc-status-details-bin",
             STANDARD_NO_PAD.encode(details).as_bytes(),
         );
     }
     trailers
-}
-
-/// Write one uncompressed Length-Prefixed Message frame for `payload`.
-fn lpm_frame(payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(GRPC_HEADER_LEN + payload.len());
-    frame.push(0);
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
 }
 
 /// One gRPC call's response: messages, headers, and trailers, framed and sent in Rust.
@@ -171,7 +165,8 @@ impl GrpcResponseStream {
         if first && !finish {
             closed_streams::register_stream(self.request_id);
         }
-        let frame = lpm_frame(payload);
+        let mut frame = bytes::BytesMut::new();
+        encode_grpc_frame(payload, false, &mut frame);
         let trailers = if finish {
             encode_trailers(GrpcStatus::Ok, "", None)
         } else {
@@ -220,7 +215,7 @@ impl GrpcResponseStream {
     #[pyo3(signature = (request_id, content_type="application/grpc+proto", max_message_bytes=4_194_304))]
     fn new(request_id: u64, content_type: &str, max_message_bytes: usize) -> Self {
         let mut content_type_header = Vec::with_capacity(16 + content_type.len());
-        push_compact_header(
+        push_compact_pair(
             &mut content_type_header,
             b"content-type",
             content_type.as_bytes(),
@@ -421,11 +416,5 @@ mod tests {
                 ("grpc-status-details-bin".into(), "CAU".into()),
             ]
         );
-    }
-
-    #[test]
-    fn lpm_frame_prefixes_length_big_endian() {
-        assert_eq!(lpm_frame(b""), vec![0, 0, 0, 0, 0]);
-        assert_eq!(lpm_frame(b"ab"), vec![0, 0, 0, 0, 2, b'a', b'b']);
     }
 }
