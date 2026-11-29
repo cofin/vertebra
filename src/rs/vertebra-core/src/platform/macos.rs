@@ -1,4 +1,7 @@
 //! macOS-specific primitives (`__ulock_wait` / `__ulock_wake`).
+//!
+//! Every wait and wake uses the shared ulock operation because the words live in shared memory
+//! that the ingress and its worker processes map at different addresses.
 
 use core::sync::atomic::AtomicU32;
 use std::io;
@@ -6,7 +9,10 @@ use std::time::Duration;
 
 use crate::sync::SyncError;
 
-const UL_COMPARE_AND_WAIT: u32 = 1;
+/// `UL_COMPARE_AND_WAIT_SHARED`: key the wait on the physical page, not the process's address
+/// space, so a waker in another process that maps the same shared-memory word finds the waiter.
+/// The private `UL_COMPARE_AND_WAIT` (1) never matches a wake from another process.
+const UL_COMPARE_AND_WAIT_SHARED: u32 = 3;
 const ULF_WAKE_ALL: u32 = 0x0000_0100;
 const ULF_NO_ERRNO: u32 = 0x0100_0000;
 
@@ -42,7 +48,7 @@ pub(crate) fn wake_all(word: &AtomicU32) -> Result<(), SyncError> {
 
 fn ulock_wait(word: &AtomicU32, expected: u32) -> Result<(), SyncError> {
     let addr = word as *const AtomicU32 as *const u32;
-    let op = UL_COMPARE_AND_WAIT | ULF_NO_ERRNO;
+    let op = UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO;
     // SAFETY: `addr` points to a valid, 4-byte-aligned `AtomicU32` borrowed for this call.
     let rc = unsafe { __ulock_wait(op, addr, expected as u64, 0) };
     if rc >= 0 {
@@ -60,7 +66,7 @@ fn ulock_wait_timeout(
     timeout: Duration,
 ) -> Result<bool, SyncError> {
     let addr = word as *const AtomicU32 as *const u32;
-    let op = UL_COMPARE_AND_WAIT | ULF_NO_ERRNO;
+    let op = UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO;
     let micros = timeout.as_micros().min(u32::MAX as u128).max(1) as u32;
     // SAFETY: `addr` points to a valid, 4-byte-aligned `AtomicU32` borrowed for this call.
     let rc = unsafe { __ulock_wait(op, addr, expected as u64, micros) };
@@ -76,7 +82,7 @@ fn ulock_wait_timeout(
 
 fn ulock_wake(word: &AtomicU32, wake_all: bool) -> Result<(), SyncError> {
     let addr = word as *const AtomicU32 as *const u32;
-    let mut op = UL_COMPARE_AND_WAIT | ULF_NO_ERRNO;
+    let mut op = UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO;
     if wake_all {
         op |= ULF_WAKE_ALL;
     }

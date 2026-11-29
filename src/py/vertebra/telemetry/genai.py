@@ -23,14 +23,22 @@ __all__ = (
     "CostTable",
     "GEN_AI_AGENT_NAME",
     "GEN_AI_OPERATION_NAME",
+    "GEN_AI_PROVIDER_NAME",
     "GEN_AI_REQUEST_MODEL",
+    "GEN_AI_REQUEST_STREAM",
+    "GEN_AI_RESPONSE_FINISH_REASONS",
+    "GEN_AI_RESPONSE_MODEL",
+    "GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK",
     "GEN_AI_SYSTEM",
     "GEN_AI_TOOL_CALL_ID",
     "GEN_AI_TOOL_NAME",
+    "GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS",
+    "GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS",
     "GEN_AI_USAGE_CACHED_INPUT_TOKENS",
     "GEN_AI_USAGE_COST_USD",
     "GEN_AI_USAGE_INPUT_TOKENS",
     "GEN_AI_USAGE_OUTPUT_TOKENS",
+    "GEN_AI_USAGE_REASONING_OUTPUT_TOKENS",
     "GEN_AI_USAGE_THOUGHT_TOKENS",
     "GenAiUsage",
     "HistogramBucket",
@@ -44,11 +52,17 @@ __all__ = (
     "calculate_percentile",
     "extract_w3c_trace_context",
     "inject_w3c_trace_context",
+    "parse_w3c_trace_context",
 )
 
 GEN_AI_OPERATION_NAME: str = "gen_ai.operation.name"
+GEN_AI_PROVIDER_NAME: str = "gen_ai.provider.name"
 GEN_AI_SYSTEM: str = "gen_ai.system"
 GEN_AI_REQUEST_MODEL: str = "gen_ai.request.model"
+GEN_AI_REQUEST_STREAM: str = "gen_ai.request.stream"
+GEN_AI_RESPONSE_MODEL: str = "gen_ai.response.model"
+GEN_AI_RESPONSE_FINISH_REASONS: str = "gen_ai.response.finish_reasons"
+GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK: str = "gen_ai.response.time_to_first_chunk"
 GEN_AI_AGENT_NAME: str = "gen_ai.agent.name"
 GEN_AI_TOOL_NAME: str = "gen_ai.tool.name"
 GEN_AI_TOOL_CALL_ID: str = "gen_ai.tool.call.id"
@@ -56,6 +70,9 @@ GEN_AI_USAGE_INPUT_TOKENS: str = "gen_ai.usage.input_tokens"
 GEN_AI_USAGE_OUTPUT_TOKENS: str = "gen_ai.usage.output_tokens"
 GEN_AI_USAGE_THOUGHT_TOKENS: str = "gen_ai.usage.thought_tokens"
 GEN_AI_USAGE_CACHED_INPUT_TOKENS: str = "gen_ai.usage.cached_input_tokens"
+GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: str = "gen_ai.usage.cache_read.input_tokens"
+GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS: str = "gen_ai.usage.cache_write.input_tokens"
+GEN_AI_USAGE_REASONING_OUTPUT_TOKENS: str = "gen_ai.usage.reasoning.output_tokens"
 GEN_AI_USAGE_COST_USD: str = "gen_ai.usage.cost_usd"
 
 MCP_METHOD_NAME: str = "mcp.method.name"
@@ -72,10 +89,23 @@ def extract_w3c_trace_context(
     rpc_params: Mapping[str, Any] | None = None,
 ) -> TraceContext:
     """Extract or create a W3C TraceContext from HTTP headers or JSON-RPC _meta params."""
+    parsed = parse_w3c_trace_context(headers, rpc_params)
+    if parsed is not None:
+        return parsed
+    current = TraceContext.current()
+    return current.new_child() if current is not None else TraceContext.generate()
+
+
+def parse_w3c_trace_context(
+    headers: Mapping[str, str] | None = None,
+    rpc_params: Mapping[str, Any] | None = None,
+) -> TraceContext | None:
+    """Return the remote trace parent if present and valid."""
     if headers:
+        normalized = {key.lower(): value for key, value in headers.items()}
         for key in ("traceparent", "x-traceparent"):
-            if key in headers:
-                parsed = TraceContext.parse(headers[key])
+            if key in normalized:
+                parsed = TraceContext.parse(normalized[key])
                 if parsed is not None:
                     return parsed
 
@@ -86,11 +116,7 @@ def extract_w3c_trace_context(
             if parsed is not None:
                 return parsed
 
-    current = TraceContext.current()
-    if current is not None:
-        return current.new_child()
-
-    return TraceContext.generate()
+    return None
 
 
 def inject_w3c_trace_context(

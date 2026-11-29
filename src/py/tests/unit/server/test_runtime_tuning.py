@@ -79,7 +79,7 @@ def test_configure_worker_affinity_opt_in_and_safe() -> None:
     """Verify CPU affinity pinning is opt-in and succeeds on Linux when enabled."""
     assert configure_worker_affinity(0, enable_pinning=False) is False
 
-    if hasattr(os, "sched_setaffinity") and hasattr(os, "sched_getaffinity"):
+    if sys.platform == "linux":
         original_mask = os.sched_getaffinity(0)
         try:
             pinned = configure_worker_affinity(0, enable_pinning=True)

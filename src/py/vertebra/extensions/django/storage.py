@@ -71,7 +71,7 @@ class DjangoStorage(_StorageBase):
         expires_in: int = 3600,
     ) -> None:
         if _storage_module is None:
-            ensure_module("django.core.files.storage", package="django", extra="django")
+            ensure_module("django.core.files.storage", package="django")
         target = store if store is not None else async_store if async_store is not None else config
         if target is None or isinstance(target, str) and not target.strip():
             msg = "Django storage requires an explicit store, configuration, or URI"

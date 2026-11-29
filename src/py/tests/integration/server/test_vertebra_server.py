@@ -7,12 +7,13 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 import vertebra
-from tests.integration.server.conftest import LiveServerHandle, _reserve_ephemeral_port
+from tests.integration.server.conftest import LiveServerHandle, _reserve_ephemeral_port, launch_vertebra_server
 from vertebra.supervisor import EmbeddedPythonRuntime, find_server_binary
 
 
@@ -168,3 +169,417 @@ def test_vertebra_server_aborts_startup_when_lifespan_fails(
     combined_output = f"{stdout}\n{stderr}"
     assert "No module named '_socket'" not in combined_output
     assert "startup broken" in combined_output or "WorkerStartupError" in combined_output or "78" in combined_output
+
+
+_HUB_FIXTURE_MODULE = """
+from vertebra._vertebra import TopicSubscription, sse_drain_detached, sse_open_topic, sse_publish
+from vertebra.agent.core.sse import SseFrame, SseStreamBroker
+from vertebra.agent.core.sse_hub import scoped_topic
+from vertebra.framework import App
+
+app = App()
+
+
+@app.get("/health")
+def health() -> bytes:
+    return b"ok"
+
+
+@app.get("/hub/stream/{name}")
+async def hub_stream(name: str, owner: str = "o", cursor: str = "", cap: int = 8) -> object:
+    topic = scoped_topic("test", name)
+    sse_open_topic(topic, owner=owner, replay_capacity=cap)
+    return (
+        200,
+        {"x-hub": "1"},
+        TopicSubscription(
+            topic,
+            replay="cursor" if cursor else "live",
+            cursor=cursor,
+            owner=owner,
+            prelude=b": hello\\n\\n",
+            max_owner_streams=2,
+            rejection=(503, b'{"error":"full"}'),
+            notify_detach=True,
+        ),
+    )
+
+
+@app.post("/hub/publish/{name}")
+async def hub_publish(name: str, id: str, data: str, terminal: int = 0, burst: int = 0) -> bytes:
+    topic = scoped_topic("test", name)
+    if burst:
+        for index in range(burst):
+            sse_publish(topic, f"{id}-{index}", "", b"x")
+    else:
+        sse_publish(topic, id, "", data.encode("utf-8"), terminal=bool(terminal))
+    return b"ok"
+
+
+_PY_BROKER = SseStreamBroker()
+
+
+@app.get("/py/stream/{name}")
+async def py_stream(name: str) -> object:
+    stream = _PY_BROKER.attach(name, prelude=[SseFrame(data=b"ready")], heartbeat_seconds=0.05)
+    return (200, {"content-type": "text/event-stream"}, stream)
+
+
+@app.post("/py/publish/{name}")
+async def py_publish(name: str, id: str) -> bytes:
+    _PY_BROKER.publish(name, SseFrame(id=id, data=b"v"), terminal=True)
+    return b"ok"
+
+
+@app.get("/hub/detached")
+def hub_detached() -> bytes:
+    return ",".join(sse_drain_detached()).encode("utf-8")
+"""
+
+
+@pytest.fixture(scope="module", params=["embedded", "shm"])
+def hub_server(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveServerHandle]:
+    """Run the hub fixture app on vertebra-server in each topology."""
+    with launch_vertebra_server(_HUB_FIXTURE_MODULE, str(request.param), tmp_path_factory) as handle:
+        yield handle
+
+
+def _http(handle: LiveServerHandle, method: str, target: str) -> bytes:
+    """Send one request on a fresh connection and return the whole response."""
+    with socket.create_connection((handle.host, handle.port), timeout=5.0) as sock:
+        sock.settimeout(5.0)
+        sock.sendall(
+            f"{method} {target} HTTP/1.1\r\nHost: {handle.host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+        )
+        return _recv_until_eof(sock)
+
+
+def _publish(handle: LiveServerHandle, name: str, event_id: str, data: str, *, terminal: bool = False) -> None:
+    response = _http(handle, "POST", f"/hub/publish/{name}?id={event_id}&data={data}&terminal={int(terminal)}")
+    assert response.startswith(b"HTTP/1.1 200"), response
+
+
+@contextlib.contextmanager
+def _hub_stream(handle: LiveServerHandle, target: str) -> Iterator[socket.socket]:
+    sock = socket.create_connection((handle.host, handle.port), timeout=5.0)
+    sock.settimeout(5.0)
+    sock.sendall(
+        f"GET {target} HTTP/1.1\r\nHost: {handle.host}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n".encode()
+    )
+    try:
+        yield sock
+    finally:
+        sock.close()
+
+
+def _sse_body(raw: bytes) -> bytes:
+    """Return the event bytes of a chunked SSE response, without status line, headers, or chunk framing."""
+    body = raw.split(b"\r\n\r\n", 1)[1] if raw.startswith(b"HTTP/") else raw
+    out = bytearray()
+    while body:
+        size_line, sep, rest = body.partition(b"\r\n")
+        if not sep or len(rest) < int(size_line, 16):
+            break
+        size = int(size_line, 16)
+        out += rest[:size]
+        body = rest[size + 2 :]
+    return bytes(out)
+
+
+def _recv_events_until(sock: socket.socket, marker: bytes, seed: bytes = b"") -> bytes:
+    """Read until the de-chunked event bytes contain ``marker``; return all raw bytes read."""
+    buf = bytearray(seed)
+    while marker not in _sse_body(bytes(buf)):
+        chunk = sock.recv(4096)
+        if not chunk:
+            msg = f"Socket closed before {marker!r}; received={bytes(buf)!r}"
+            raise AssertionError(msg)
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _stream_name(handle: LiveServerHandle, label: str) -> str:
+    return f"{handle.topology}-{label}-{time.monotonic_ns()}"
+
+
+def test_hub_stream_delivers_prelude_then_published_events(hub_server: LiveServerHandle) -> None:
+    """A hub stream sends its prelude, then events published from separate requests, with SSE headers."""
+    name = _stream_name(hub_server, "order")
+    with _hub_stream(hub_server, f"/hub/stream/{name}") as sock:
+        head = _recv_until_contains(sock, b": hello\n\n")
+        headers = head.split(b"\r\n\r\n", 1)[0].lower()
+        assert head.startswith(b"HTTP/1.1 200")
+        assert b"content-type: text/event-stream" in headers
+        assert b"x-hub: 1" in headers
+        assert b"content-length" not in headers
+        for index in range(3):
+            _publish(hub_server, name, f"e{index}", f"v{index}")
+        body = _sse_body(_recv_events_until(sock, b"data: v2\n\n", head))
+        assert body == b": hello\n\nid: e0\ndata: v0\n\nid: e1\ndata: v1\n\nid: e2\ndata: v2\n\n"
+
+
+def test_hub_stream_replays_after_cursor_and_terminal_closes(hub_server: LiveServerHandle) -> None:
+    """A reconnect replays after its cursor; a terminal event ends the stream without a client close."""
+    name = _stream_name(hub_server, "replay")
+    with _hub_stream(hub_server, f"/hub/stream/{name}") as sock:
+        _recv_until_contains(sock, b": hello\n\n")
+        for index in range(1, 5):
+            _publish(hub_server, name, str(index), f"v{index}")
+        _recv_events_until(sock, b"data: v4\n\n")
+    with _hub_stream(hub_server, f"/hub/stream/{name}?cursor=2") as sock:
+        raw = _recv_events_until(sock, b"data: v4\n\n")
+        assert _sse_body(raw) == b": hello\n\nid: 3\ndata: v3\n\nid: 4\ndata: v4\n\n"
+        _publish(hub_server, name, "5", "done", terminal=True)
+        rest = _recv_until_eof(sock)
+        assert _sse_body(raw + rest).endswith(b"id: 5\ndata: done\n\n")
+
+
+def test_hub_stream_signals_replay_window_exceeded(hub_server: LiveServerHandle) -> None:
+    """A cursor that fell out of the ring yields the resync frame and the stream ends."""
+    name = _stream_name(hub_server, "window")
+    with _hub_stream(hub_server, f"/hub/stream/{name}") as sock:
+        _recv_until_contains(sock, b": hello")
+        response = _http(hub_server, "POST", f"/hub/publish/{name}?id=b&data=x&burst=20")
+        assert response.startswith(b"HTTP/1.1 200")
+        _recv_events_until(sock, b"id: b-19\n")
+    with _hub_stream(hub_server, f"/hub/stream/{name}?cursor=b-0") as sock:
+        body = _sse_body(_recv_until_eof(sock))
+    assert body == b": hello\n\nevent: resync\ndata:\n\n"
+
+
+def test_hub_owner_limit_and_other_owner(hub_server: LiveServerHandle) -> None:
+    """A third stream for one owner gets the 503 body; another owner on the topic gets 404."""
+    name = _stream_name(hub_server, "owner")
+    with (
+        _hub_stream(hub_server, f"/hub/stream/{name}?owner=lim") as first,
+        _hub_stream(hub_server, f"/hub/stream/{name}?owner=lim") as second,
+    ):
+        _recv_until_contains(first, b": hello")
+        _recv_until_contains(second, b": hello")
+        third = _http(hub_server, "GET", f"/hub/stream/{name}?owner=lim")
+        assert third.startswith(b"HTTP/1.1 503")
+        assert third.endswith(b'{"error":"full"}')
+        other = _http(hub_server, "GET", f"/hub/stream/{name}?owner=someone-else")
+        assert other.startswith(b"HTTP/1.1 404")
+
+
+def test_hub_detach_notice_reaches_worker(hub_server: LiveServerHandle) -> None:
+    """Closing a hub stream queues a detach notice that the worker drains."""
+    name = _stream_name(hub_server, "detach")
+    with _hub_stream(hub_server, f"/hub/stream/{name}") as sock:
+        _recv_until_contains(sock, b": hello")
+    deadline = time.monotonic() + 10.0
+    seen = b""
+    while time.monotonic() < deadline:
+        seen += _http(hub_server, "GET", "/hub/detached").split(b"\r\n\r\n", 1)[1]
+        if f"test:{name}".encode() in seen:
+            return
+        time.sleep(0.05)
+    msg = f"detach notice for {name} never reached the worker: {seen!r}"
+    raise AssertionError(msg)
+
+
+def test_public_sse_route_cannot_read_scoped_topic_and_u2028_is_one_line(hub_server: LiveServerHandle) -> None:
+    """The public SSE route never sees scoped events, and U+2028 stays inside one data line."""
+    name = _stream_name(hub_server, "public")
+    with (
+        _hub_stream(hub_server, f"/hub/stream/{name}") as scoped,
+        _hub_stream(hub_server, f"/__vertebra/sse/test:{name}") as public,
+    ):
+        _recv_until_contains(scoped, b": hello")
+        _publish(hub_server, name, "u", "a%E2%80%A8b")
+        body = _sse_body(_recv_events_until(scoped, b"data: a\xe2\x80\xa8b\n\n"))
+        assert body.endswith(b"id: u\ndata: a\xe2\x80\xa8b\n\n")
+        public.settimeout(0.5)
+        with contextlib.suppress(TimeoutError, socket.timeout):
+            leaked = public.recv(65536)
+            assert b"id: u" not in leaked
+
+
+_A2A_FIXTURE_MODULE = """
+import asyncio
+
+from vertebra.agent.a2a import A2AConfig, AgentCard
+from vertebra.agent.a2a.models import Artifact, Message, TaskStatus
+from vertebra.agent.core.schema import tool
+from vertebra.agent.mcp.models import MCPConfig
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.agent.runtime import AgentRuntime, ModelDelta
+from vertebra.framework import App
+
+
+async def execute(message: Message, context_id: str | None, task_id: str) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+    if message.message_id.startswith("slow-"):
+        await asyncio.sleep(0.2)
+    return TaskStatus(state="completed"), ()
+
+
+class ScriptedProvider:
+    async def stream_chat(self, messages, tools, system_instruction, *, context=None):
+        for index in range(5):
+            yield ModelDelta(event_type="delta", text=f"chunk {index}")
+
+
+plugin = AgentPlugin(
+    AgentPluginConfig(
+        mcp=MCPConfig(allowed_hosts=("127.0.0.1",)),
+        a2a=A2AConfig(agent_card=AgentCard(name="live-a2a")),
+        runtime=AgentRuntime(model_provider=ScriptedProvider()),
+    )
+)
+plugin.a2a_service.executor = execute
+app = App()
+
+
+@app.get("/health")
+def health() -> bytes:
+    return b"ok"
+
+
+@app.post("/mcp-tools/{name}")
+def add_tool(name: str) -> bytes:
+    @tool(name=name)
+    def added() -> str:
+        return name
+
+    plugin.mcp_registry.register_tool(added)
+    return b"ok"
+
+
+plugin.mount_native(app)
+"""
+
+
+@pytest.fixture(scope="module", params=["embedded", "shm"])
+def a2a_server(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveServerHandle]:
+    """Run a plain native A2A app on vertebra-server in each topology."""
+    with launch_vertebra_server(_A2A_FIXTURE_MODULE, str(request.param), tmp_path_factory) as handle:
+        yield handle
+
+
+def test_a2a_jsonrpc_send_message_replies_on_live_server(a2a_server: LiveServerHandle) -> None:
+    """A JSON-RPC SendMessage on a live server completes the task and answers within the timeout."""
+    body = (
+        b'{"jsonrpc":"2.0","id":"req","method":"SendMessage","params":{"message":'
+        b'{"role":"ROLE_USER","messageId":"live-m1","parts":[{"text":"hello"}]}}}'
+    )
+    with socket.create_connection((a2a_server.host, a2a_server.port), timeout=10.0) as sock:
+        sock.settimeout(10.0)
+        sock.sendall(
+            (
+                f"POST /a2a HTTP/1.1\r\nHost: {a2a_server.host}\r\nContent-Type: application/json\r\n"
+                f"A2A-Version: 1.0\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode()
+            + body
+        )
+        response = _recv_until_eof(sock)
+    assert response.startswith(b"HTTP/1.1 200"), response
+    assert b'"id":"req"' in response
+    assert b"TASK_STATE_COMPLETED" in response
+
+
+def _post_json(handle: LiveServerHandle, path: str, body: bytes, extra: dict[str, str] | None = None) -> socket.socket:
+    """Send a JSON POST and return the open socket."""
+    head = "".join(f"{key}: {value}\r\n" for key, value in (extra or {}).items())
+    sock = socket.create_connection((handle.host, handle.port), timeout=10.0)
+    sock.settimeout(10.0)
+    sock.sendall(
+        (
+            f"POST {path} HTTP/1.1\r\nHost: {handle.host}\r\nContent-Type: application/json\r\n{head}"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        + body
+    )
+    return sock
+
+
+def test_a2a_v1_streaming_message_over_hub(a2a_server: LiveServerHandle) -> None:
+    """A v1.0 JSON-RPC SendStreamingMessage streams the snapshot, then events, and ends at the terminal state."""
+    body = (
+        b'{"jsonrpc":"2.0","id":"s1","method":"SendStreamingMessage","params":{"message":'
+        b'{"role":"ROLE_USER","messageId":"slow-1","parts":[{"text":"hello"}]}}}'
+    )
+    with _post_json(a2a_server, "/a2a", body, {"A2A-Version": "1.0", "Accept": "text/event-stream"}) as sock:
+        raw = _recv_until_eof(sock)
+    assert raw.startswith(b"HTTP/1.1 200"), raw
+    events = [line for line in _sse_body(raw).split(b"\n") if line.startswith(b"data: ")]
+    assert b"TASK_STATE_WORKING" in events[0]
+    assert all(b'"id":"s1"' in event for event in events)
+    assert b"TASK_STATE_COMPLETED" in events[-1]
+
+
+def test_mcp_listen_stream_over_hub(a2a_server: LiveServerHandle) -> None:
+    """A subscriptions/listen stream starts with the acknowledgement and then receives a list_changed notification."""
+    from vertebra.agent.mcp.client import mcp_request_headers
+    from vertebra.agent.mcp.protocol import stateless_request_meta
+    from vertebra.utils.serializers import encode_json_bytes
+
+    frame = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "subscriptions/listen",
+        "params": {"_meta": stateless_request_meta(), "notifications": {"toolsListChanged": True}},
+    }
+    request_headers = {**mcp_request_headers(frame), "Accept": "application/json, text/event-stream"}
+    with _post_json(a2a_server, "/mcp", encode_json_bytes(frame), request_headers) as sock:
+        first = _recv_events_until(sock, b"notifications/subscriptions/acknowledged")
+        assert first.startswith(b"HTTP/1.1 200"), first
+        name = f"live_{a2a_server.topology}_{time.monotonic_ns()}"
+        assert _http(a2a_server, "POST", f"/mcp-tools/{name}").startswith(b"HTTP/1.1 200")
+        raw = _recv_events_until(sock, b"notifications/tools/list_changed", first)
+    assert b'"io.modelcontextprotocol/subscriptionId":5' in _sse_body(raw)
+
+
+def _get_stream(handle: LiveServerHandle, target: str, last_event_id: str = "") -> bytes:
+    cursor = f"Last-Event-ID: {last_event_id}\r\n" if last_event_id else ""
+    with socket.create_connection((handle.host, handle.port), timeout=10.0) as sock:
+        sock.settimeout(10.0)
+        sock.sendall(
+            f"GET {target} HTTP/1.1\r\nHost: {handle.host}\r\nAccept: text/event-stream\r\n{cursor}"
+            "Connection: close\r\n\r\n".encode()
+        )
+        return _sse_body(_recv_until_eof(sock))
+
+
+def test_controller_turn_stream_over_hub(a2a_server: LiveServerHandle) -> None:
+    """A queued turn streams to its terminal frame; a reconnect with Last-Event-ID reads only later frames."""
+    with _post_json(a2a_server, "/agent/turns/async", b'{"message":"hello"}') as sock:
+        ticket = _recv_until_eof(sock)
+    assert ticket.startswith(b"HTTP/1.1 202"), ticket
+    stream_url = ticket.split(b'"stream_url":"', 1)[1].split(b'"', 1)[0].decode()
+    everything = _get_stream(a2a_server, stream_url)
+    assert b"event: done\n" in everything
+    frames = [frame for frame in everything.split(b"\n\n") if frame]
+    later = [frame for frame in _get_stream(a2a_server, stream_url, "2").split(b"\n\n") if frame]
+    assert later == frames[2:]
+
+
+def test_hub_burst_keeps_order_under_slow_reader(hub_server: LiveServerHandle) -> None:
+    """A 2,000-event burst to a slow reader arrives in order, or as an in-order prefix ending in the resync frame."""
+    name = _stream_name(hub_server, "burst")
+    with _hub_stream(hub_server, f"/hub/stream/{name}?cap=4096") as sock:
+        _recv_until_contains(sock, b": hello")
+        assert _http(hub_server, "POST", f"/hub/publish/{name}?id=b&data=x&burst=2000").startswith(b"HTTP/1.1 200")
+        buf = bytearray()
+        body = b""
+        while True:
+            time.sleep(0.0005)
+            chunk = sock.recv(1024)
+            buf.extend(chunk)
+            body = _sse_body(bytes(buf))
+            if b"id: b-1999\n" in body or b"event: resync" in body or not chunk:
+                break
+    ids = [int(line.removeprefix(b"id: b-")) for line in body.split(b"\n") if line.startswith(b"id: b-")]
+    assert ids == list(range(len(ids)))
+    assert len(ids) == 2000 or body.endswith(b"event: resync\ndata:\n\n")
+
+
+def test_python_broker_stream_keeps_alive_and_delivers_on_native_route(hub_server: LiveServerHandle) -> None:
+    """A Python-broker stream on a native route sends keepalives while idle, then the published terminal event."""
+    name = _stream_name(hub_server, "py")
+    with _hub_stream(hub_server, f"/py/stream/{name}") as sock:
+        raw = _recv_events_until(sock, b": keepalive\n\n")
+        assert _http(hub_server, "POST", f"/py/publish/{name}?id=p1").startswith(b"HTTP/1.1 200")
+        body = _sse_body(raw + _recv_until_eof(sock))
+    assert body.startswith(b"data: ready\n\n: keepalive\n\n")
+    assert body.endswith(b"id: p1\ndata: v\n\n")

@@ -33,6 +33,7 @@ def test_micro_benchmarks_emit_expected_keys() -> None:
         "rsgi_scope_build",
         "response_construct",
         "serializers_msgpack_json",
+        "provider_stream_openai_chat",
     }
     assert set(suite.samples.keys()) == expected_samples
 

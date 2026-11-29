@@ -15,6 +15,8 @@ use tracing::info;
 use vertebra_core::broker::ShmLeaseTable;
 #[cfg(unix)]
 use vertebra_core::process;
+#[cfg(unix)]
+use vertebra_core::realtime::REALTIME_GRANTS_ENV;
 use vertebra_core::shm::ShmRegion;
 use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig, RingPairError};
 
@@ -48,6 +50,8 @@ pub struct WorkerLifecycle {
     pub broker_max_overflow: u32,
     pub broker_stmt_capacity: u32,
     pub lease_table: Option<Arc<ShmLeaseTable>>,
+    /// `VERTEBRA_REALTIME_GRANTS` value handed to the worker when realtime mounts exist.
+    pub realtime_grants_env: Option<String>,
 }
 
 impl WorkerLifecycle {
@@ -87,6 +91,7 @@ impl WorkerLifecycle {
             broker_max_overflow: 10,
             broker_stmt_capacity: 512,
             lease_table: None,
+            realtime_grants_env: None,
         }
     }
 
@@ -207,6 +212,10 @@ impl WorkerLifecycle {
 
         cmd.env("VERTEBRA_APP", &self.app_path);
 
+        if let Some(grants) = &self.realtime_grants_env {
+            cmd.env(REALTIME_GRANTS_ENV, grants);
+        }
+
         if let Ok(threads) = std::env::var("VERTEBRA_THREADS") {
             cmd.env("VERTEBRA_THREADS", threads);
         }
@@ -263,6 +272,7 @@ pub struct RingFactory {
     broker_shm_fd: std::os::fd::RawFd,
     broker_shm_size: usize,
     broker_stmt_capacity: u32,
+    realtime_grants_env: Option<String>,
 }
 
 impl RingFactory {
@@ -325,7 +335,13 @@ impl RingFactory {
             broker_shm_fd,
             broker_shm_size,
             broker_stmt_capacity: stmt_cap,
+            realtime_grants_env: None,
         })
+    }
+
+    /// Hand `VERTEBRA_REALTIME_GRANTS` to every worker spawned or respawned after this call.
+    pub fn set_realtime_grants_env(&mut self, value: Option<String>) {
+        self.realtime_grants_env = value;
     }
 
     /// Return a reference to the shared-memory connection broker lease table.
@@ -385,6 +401,10 @@ impl RingFactory {
         }
 
         cmd.env("VERTEBRA_APP", app_path);
+
+        if let Some(grants) = &self.realtime_grants_env {
+            cmd.env(REALTIME_GRANTS_ENV, grants);
+        }
 
         if let Ok(threads) = std::env::var("VERTEBRA_THREADS") {
             cmd.env("VERTEBRA_THREADS", threads);
@@ -474,6 +494,7 @@ impl RingFactory {
                 lc.broker_max_overflow = max_overflow;
                 lc.broker_stmt_capacity = self.broker_stmt_capacity;
                 lc.lease_table = Some(Arc::clone(&self.broker_table));
+                lc.realtime_grants_env = self.realtime_grants_env.clone();
                 lc
             })
             .collect();
@@ -493,6 +514,9 @@ impl RingFactory {
         lifecycle.broker_stmt_capacity = self.broker_stmt_capacity;
         if lifecycle.lease_table.is_none() {
             lifecycle.lease_table = Some(Arc::clone(&self.broker_table));
+        }
+        if lifecycle.realtime_grants_env.is_none() {
+            lifecycle.realtime_grants_env = self.realtime_grants_env.clone();
         }
         self.lifecycles.push(lifecycle);
     }

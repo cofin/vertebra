@@ -30,21 +30,25 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::access_log::AccessLogger;
-use crate::assets::{AssetManager, StaticAssetServeConfig};
+use crate::assets::{AssetDirectoryMode, AssetManager, StaticAssetServeConfig};
 use crate::batcher::PendingRequest;
 use crate::compression::CompressionOffloadConfig;
 use crate::config::{OpenApiCacheConfig, ServerConfig, StaticMountConfig};
 use crate::cors::CompiledCorsOffload;
-use crate::discovery::WellKnownDiscoveryCache;
+use crate::dev_proxy::DevAssetProxy;
+use crate::discovery::{DiscoveryDocument, WellKnownDiscoveryCache};
 use crate::dispatcher::Dispatcher;
 use crate::h2c::{CleartextProtocol, detect_cleartext_protocol};
 use crate::health::HealthEndpoint;
 use crate::hmr::HmrState;
 use crate::profile::ProfileEndpoint;
 use crate::pubsub::PubSubBroker;
+use crate::realtime::RealtimeIngress;
+#[cfg(feature = "tls")]
+use crate::response::handle_tls_with_peer_shard;
 use crate::response::handle_with_peer_shard;
 use crate::routing::Router;
-use crate::sse::SseHub;
+use crate::sse::{SseHub, SseHubConfig};
 use crate::ws_mount::{WsConfig, WsConnectionRegistry};
 use crate::zpages::ZPagesEndpoint;
 
@@ -60,7 +64,8 @@ pub struct StaticAssetMount {
 }
 
 impl StaticAssetMount {
-    pub fn from_config(cfg: &StaticMountConfig) -> Self {
+    /// Compile a static mount; outside dev mode a directory with a Vite manifest is indexed.
+    pub fn from_config(cfg: &StaticMountConfig, dev_mode: bool) -> Self {
         let trimmed = cfg.path_prefix.trim_matches('/');
         let path_prefix = if trimmed.is_empty() {
             "/".to_string()
@@ -69,6 +74,11 @@ impl StaticAssetMount {
         };
         let serve_cfg = StaticAssetServeConfig {
             spa_fallback: cfg.html_mode,
+            directory_mode: if dev_mode {
+                AssetDirectoryMode::Live
+            } else {
+                AssetDirectoryMode::IndexedWhenManifest
+            },
             ..StaticAssetServeConfig::default()
         };
         let managers = cfg
@@ -215,10 +225,12 @@ pub struct ServerState {
     pub cors: Option<CompiledCorsOffload>,
     pub compression: Option<CompressionOffloadConfig>,
     pub static_mounts: Vec<StaticAssetMount>,
+    pub(crate) frontend_assets: Option<AssetManager>,
+    pub(crate) frontend_dev_proxy: Option<DevAssetProxy>,
     pub openapi_cache: Option<CompiledOpenApiCache>,
     pub profile_endpoint: ProfileEndpoint,
     pub zpages_endpoint: ZPagesEndpoint,
-    pub discovery_cache: WellKnownDiscoveryCache,
+    pub discovery_cache: Arc<WellKnownDiscoveryCache>,
     pub access_logger: Option<Arc<AccessLogger>>,
     pub sse_hub: Arc<SseHub>,
     pub pubsub_broker: Arc<PubSubBroker>,
@@ -227,6 +239,8 @@ pub struct ServerState {
     pub ws_allowed_origins: Vec<String>,
     pub ws_supported_subprotocols: Vec<String>,
     pub ws_mounts: Vec<WsMount>,
+    /// Authorized realtime mounts and their grant store (`None` without a realtime mount).
+    pub realtime: Option<Arc<RealtimeIngress>>,
     /// Bound UDP port of the active HTTP/3 QUIC listener (`None` when inactive).
     pub http3_port: Option<u16>,
 }
@@ -244,8 +258,38 @@ impl ServerState {
         let static_mounts = config
             .static_mounts
             .iter()
-            .map(StaticAssetMount::from_config)
+            .map(|mount| StaticAssetMount::from_config(mount, config.dev_mode))
             .collect();
+        let frontend_assets = config
+            .frontend_asset_dir
+            .as_deref()
+            .filter(|directory| {
+                config.cross_origin_isolation.enabled() && std::path::Path::new(directory).is_dir()
+            })
+            .map(|directory| {
+                let directory_mode = if config.dev_mode {
+                    AssetDirectoryMode::Live
+                } else {
+                    AssetDirectoryMode::Indexed
+                };
+                AssetManager::with_config(
+                    Some(directory),
+                    None,
+                    StaticAssetServeConfig {
+                        directory_mode,
+                        ..StaticAssetServeConfig::default()
+                    },
+                )
+            });
+        let frontend_dev_proxy = config
+            .frontend_dev_proxy
+            .filter(|address| {
+                config.dev_mode
+                    && config.cross_origin_isolation.enabled()
+                    && address.ip().is_loopback()
+                    && address.port() != 0
+            })
+            .map(DevAssetProxy::new);
         let openapi_cache = config
             .openapi_cache
             .as_ref()
@@ -253,31 +297,33 @@ impl ServerState {
         let profile_endpoint = ProfileEndpoint::new(config.profile.clone());
         let zpages_endpoint =
             ZPagesEndpoint::new(config.zpages.clone(), config.bind.ip().is_loopback());
-        let discovery_cache = WellKnownDiscoveryCache::new();
-        for (doc_path, body_str) in &config.discovery {
-            let body_bytes = Bytes::copy_from_slice(body_str.as_bytes());
-            match doc_path.as_str() {
-                "/.well-known/agent-card.json" => discovery_cache.register_agent_card(body_bytes),
-                "/.well-known/mcp.json" => discovery_cache.register_mcp_manifest(body_bytes),
-                "/.well-known/oauth-protected-resource" => {
-                    discovery_cache.register_oauth_protected_resource(body_bytes);
-                }
-                other => {
-                    discovery_cache.register_document(other, "application/json", None, body_bytes);
-                }
+        let discovery_cache = Arc::new(WellKnownDiscoveryCache::new());
+        for document in &config.discovery {
+            if let Err(error) =
+                discovery_cache.register_document(DiscoveryDocument::from(document.clone()))
+            {
+                warn!(path = %document.path, ?error, "skipping rejected discovery document");
             }
         }
         let access_logger = config
             .access_log
             .clone()
             .map(|fmt| Arc::new(AccessLogger::new(fmt)));
-        let sse_hub = Arc::new(SseHub::new(256, std::time::Duration::from_secs(15)));
+        let sse_hub = Arc::new(SseHub::with_config(SseHubConfig::default()));
+        dispatcher.bind_sse_hub(Arc::clone(&sse_hub));
+        sse_hub.spawn_sweeper();
         let pubsub_broker = Arc::new(PubSubBroker::new(0, 256, Some(Arc::clone(&sse_hub)), None));
         if matches!(
             dispatcher.backend(),
             crate::dispatcher::DispatchBackend::Bridge(_)
         ) && let Some(bridge) = vertebra_core::bridge::BatchBridge::get()
         {
+            sse_hub.set_detach_sink(Arc::new(|_channel, topic| {
+                if let Some(bridge) = vertebra_core::bridge::BatchBridge::get() {
+                    bridge.push_sse_detached(topic);
+                }
+                true
+            }));
             let broker_weak = Arc::downgrade(&pubsub_broker);
             bridge.set_pubsub_sink(Arc::new(move |topic, payload, idempotency_key| {
                 broker_weak
@@ -290,6 +336,12 @@ impl ServerState {
                         )
                     })
                     .unwrap_or(0)
+            }));
+            let cache_weak = Arc::downgrade(&discovery_cache);
+            bridge.set_discovery_sink(Arc::new(move |update| {
+                cache_weak
+                    .upgrade()
+                    .is_some_and(|cache| cache.register_document(update.into()).is_ok())
             }));
         }
         let ws_registry = Arc::new(WsConnectionRegistry::new());
@@ -305,6 +357,8 @@ impl ServerState {
             cors,
             compression,
             static_mounts,
+            frontend_assets,
+            frontend_dev_proxy,
             openapi_cache,
             profile_endpoint,
             zpages_endpoint,
@@ -317,8 +371,15 @@ impl ServerState {
             ws_allowed_origins: Vec::new(),
             ws_supported_subprotocols: Vec::new(),
             ws_mounts: Vec::new(),
+            realtime: None,
             http3_port: None,
         }
+    }
+
+    /// Serve authorized realtime upgrades for the mounts in `realtime`.
+    pub fn with_realtime(mut self, realtime: Arc<RealtimeIngress>) -> Self {
+        self.realtime = Some(realtime);
+        self
     }
 
     /// Set the bound UDP HTTP/3 QUIC port on this `ServerState`.
@@ -914,7 +975,7 @@ async fn serve_tls(
         io,
         service_fn(move |req: Request<Incoming>| {
             let state = Arc::clone(&state);
-            async move { handle_with_peer_shard(req, peer, collector_shard, state).await }
+            async move { handle_tls_with_peer_shard(req, peer, collector_shard, state).await }
         }),
     );
     watcher.watch(conn.into_owned()).await?;

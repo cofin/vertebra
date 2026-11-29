@@ -39,24 +39,49 @@ export class WASMClient {
       throw new Error("Invalid WebAssembly binary magic header");
     }
     const module = await WebAssembly.compile(bytes as unknown as BufferSource);
+    this.validateImportedMemories();
     const instance = await WebAssembly.instantiate(module, this.baseImports);
+    this.validateMemories(Object.values(instance.exports));
+    return { module, instance };
+  }
 
-    for (const exp of Object.values(instance.exports)) {
-      if (exp instanceof WebAssembly.Memory && exp.buffer.byteLength > this.memoryLimitBytes) {
+  /**
+   * Instantiate a successful response, streaming compilation when the runtime
+   * and the response media type support it.
+   */
+  public async instantiateStreaming(
+    source: Response | PromiseLike<Response>,
+  ): Promise<WebAssembly.WebAssemblyInstantiatedSource> {
+    const response = await source;
+    if (!response.ok) {
+      throw new TypeError(`WebAssembly request failed: ${response.status}`);
+    }
+    if (
+      typeof WebAssembly.instantiateStreaming !== "function" ||
+      response.headers.get("content-type") !== "application/wasm"
+    ) {
+      return this.instantiateBytes(new Uint8Array(await response.arrayBuffer()));
+    }
+    this.validateImportedMemories();
+    const result = await WebAssembly.instantiateStreaming(response, this.baseImports);
+    this.validateMemories(Object.values(result.instance.exports));
+    return result;
+  }
+
+  private validateImportedMemories(): void {
+    for (const modImports of Object.values(this.baseImports)) {
+      if (typeof modImports === "object" && modImports !== null) {
+        this.validateMemories(Object.values(modImports));
+      }
+    }
+  }
+
+  private validateMemories(values: readonly unknown[]): void {
+    for (const value of values) {
+      if (value instanceof WebAssembly.Memory && value.buffer.byteLength > this.memoryLimitBytes) {
         throw new RangeError("WebAssembly memory exceeds configured maxMemoryPages");
       }
     }
-    for (const modImports of Object.values(this.baseImports)) {
-      if (typeof modImports === "object" && modImports !== null) {
-        for (const imp of Object.values(modImports)) {
-          if (imp instanceof WebAssembly.Memory && imp.buffer.byteLength > this.memoryLimitBytes) {
-            throw new RangeError("WebAssembly memory exceeds configured maxMemoryPages");
-          }
-        }
-      }
-    }
-
-    return { module, instance };
   }
 
   public callJson<TInput = unknown, TOutput = unknown>(

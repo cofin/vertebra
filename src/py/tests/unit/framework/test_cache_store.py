@@ -7,7 +7,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -18,6 +18,8 @@ from vertebra.typing import MissingDependencyError, reset_dependency_cache
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+    from tests.unit.conftest import Resp3FakeServer
 
 
 @contextmanager
@@ -138,6 +140,43 @@ def test_missing_native_driver_raises_missing_dependency_error(
     finally:
         monkeypatch.undo()
         reset_dependency_cache()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("backend_kind", "expected"),
+    [("memory", "memory"), ("shm", "shm"), ("file", "file"), ("memory+shm", "memory")],
+)
+async def test_cache_store_exposes_scheme(backend_kind: str, expected: str, tmp_path: Path) -> None:
+    """Sync and async stores report the URL scheme of their backing tier, not of the L1 tier."""
+    with ExitStack() as stack:
+        url, l1_url = _build_backend_url(backend_kind, tmp_path, stack)
+        sync_store = SyncCacheStore(url, l1_url=l1_url, capacity=16)
+        async_store = AsyncCacheStore(url, l1_url=l1_url, capacity=16)
+        try:
+            assert (sync_store.scheme, async_store.scheme) == (expected, expected)
+        finally:
+            sync_store.close()
+            await async_store.aclose()
+
+
+@pytest.mark.parametrize("scheme", ["redis", "valkey"])
+def test_get_many_pipelines_gets_on_resp_store(scheme: str, resp3_server: Resp3FakeServer) -> None:
+    """A Valkey or Redis store answers ``get_many`` with one pipelined ``GET`` per distinct key."""
+    url = resp3_server.redis_url if scheme == "redis" else resp3_server.valkey_url
+    store = SyncCacheStore(url, key_prefix="vtb:many:")
+    try:
+        store.set("alpha", b"one")
+        store.set("beta", b"two")
+        sent = len(resp3_server.commands)
+
+        assert store.get_many(["alpha", "missing", "beta", "alpha"]) == {"alpha": b"one", "beta": b"two"}
+        assert store.get_many([]) == {}
+
+        gets = [command for command in resp3_server.commands[sent:] if command[0].upper() == b"GET"]
+        assert [command[1] for command in gets] == [b"vtb:many:alpha", b"vtb:many:missing", b"vtb:many:beta"]
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("backend_kind", ["memory", "shm", "file", "memory+shm"])
@@ -474,3 +513,399 @@ async def test_oversize_shm_payloads_evict_stale_l1_and_pure_shm() -> None:
             await tiered_async.aclose()
             tiered_sync.close()
             pure_shm.close()
+
+
+class _RecordingDriver:
+    """Driver stand-in that records capped-log script calls and answers like Redis."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[str, ...], tuple[object, ...]]] = []
+
+    def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[object, ...]) -> object:
+        self.calls.append((script, tuple(keys), tuple(args)))
+        return [b"3", [b"a", b"b"]] if "LRANGE" in script else 7
+
+    def execute_command(self, *parts: object) -> int:
+        self.calls.append(("command", tuple(str(part) for part in parts), ()))
+        return 1
+
+
+class _AsyncRecordingDriver(_RecordingDriver):
+    async def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[object, ...]) -> object:
+        return _RecordingDriver.eval_script(self, script, keys, args)
+
+    async def execute_command(self, *parts: object) -> int:  # type: ignore[override]
+        return _RecordingDriver.execute_command(self, *parts)
+
+
+def _capped_stores(
+    backend_kind: str, tmp_path: Path, stack: ExitStack, clock: object | None = None
+) -> tuple[SyncCacheStore, AsyncCacheStore]:
+    url, _ = _build_backend_url(backend_kind, tmp_path, stack)
+    sync_store = SyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)  # type: ignore[arg-type]
+    async_store = (
+        AsyncCacheStore.from_sync(sync_store)
+        if backend_kind == "memory"
+        else AsyncCacheStore(url, key_prefix="vtb:capped:", _clock=clock)  # type: ignore[arg-type]
+    )
+    return sync_store, async_store
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "file"])
+async def test_append_capped_returns_increasing_sequence_and_trims(backend_kind: str, tmp_path: Path) -> None:
+    """``append_capped`` numbers entries from 1 and keeps the newest ``maxlen``, on both store flavors."""
+    with ExitStack() as stack:
+        sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
+        assert [sync_store.append_capped("log", b"e%d" % n, maxlen=3) for n in range(1, 4)] == [1, 2, 3]
+        assert await async_store.append_capped("log", b"e4", maxlen=3) == 4
+        assert await async_store.append_capped("log", b"line\n\x00", maxlen=3) == 5
+        expected = (5, [b"e3", b"e4", b"line\n\x00"])
+        assert sync_store.read_capped("log") == expected
+        assert await async_store.read_capped("log") == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "file"])
+async def test_read_capped_missing_key_returns_zero_and_empty(backend_kind: str, tmp_path: Path) -> None:
+    """A log that was never appended reads as ``(0, [])``."""
+    with ExitStack() as stack:
+        sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
+        assert sync_store.read_capped("absent") == (0, [])
+        assert await async_store.read_capped("absent") == (0, [])
+        assert sync_store.delete_capped("absent") is False
+
+
+@pytest.mark.parametrize("backend_kind", ["memory", "file"])
+def test_append_capped_refreshes_ttl_and_expired_log_restarts(backend_kind: str, tmp_path: Path) -> None:
+    """Each append refreshes the log TTL; an expired log reads as missing and restarts at 1."""
+    now = [1000.0]
+    with ExitStack() as stack:
+        sync_store, _ = _capped_stores(backend_kind, tmp_path, stack, clock=lambda: now[0])
+        sync_store.append_capped("log", b"a", maxlen=4, ttl=10.0)
+        now[0] += 8.0
+        sync_store.append_capped("log", b"b", maxlen=4, ttl=10.0)
+        now[0] += 8.0
+        assert sync_store.read_capped("log") == (2, [b"a", b"b"])
+        now[0] += 20.0
+        assert sync_store.read_capped("log") == (0, [])
+        assert sync_store.append_capped("log", b"c", maxlen=4, ttl=10.0) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "file"])
+async def test_delete_capped_removes_log_and_sequence(backend_kind: str, tmp_path: Path) -> None:
+    """Deleting a log removes its entries and restarts its sequence."""
+    with ExitStack() as stack:
+        sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack)
+        sync_store.append_capped("log", b"a", maxlen=2)
+        assert sync_store.delete_capped("log") is True
+        assert sync_store.read_capped("log") == (0, [])
+        assert await async_store.append_capped("log", b"b", maxlen=2) == 1
+        assert await async_store.delete_capped("log") is True
+
+
+def test_capped_calls_bypass_l1(tmp_path: Path) -> None:
+    """Capped logs never write the L1 tier."""
+    with ExitStack() as stack:
+        seg = stack.enter_context(_shm_segment("vtb-test-capl1"))
+        store = SyncCacheStore("memory://", l1_url=f"shm://{seg}", key_prefix="vtb:capped:")
+        store.append_capped("log", b"a", maxlen=2)
+        assert store.read_capped("log") == (1, [b"a"])
+        assert store._l1 is not None
+        assert store._l1.stats().hits == 0
+        assert store._l1.get("log") is None
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_append_capped_rejects_shm_and_non_positive_maxlen(tmp_path: Path) -> None:
+    """``shm://`` cannot hold a capped log, and ``maxlen`` must be positive."""
+    with _shm_segment("vtb-test-capshm") as seg:
+        store = SyncCacheStore(f"shm://{seg}")
+        with pytest.raises(ValueError, match="capped append requires"):
+            store.append_capped("log", b"a", maxlen=2)
+        with pytest.raises(ValueError, match="capped append requires"):
+            store.read_capped("log")
+        async_store = AsyncCacheStore(f"shm://{seg}")
+        with pytest.raises(ValueError, match="capped append requires"):
+            await async_store.append_capped("log", b"a", maxlen=2)
+        store.close()
+        await async_store.aclose()
+    memory = SyncCacheStore("memory://")
+    with pytest.raises(ValueError, match="maxlen"):
+        memory.append_capped("log", b"a", maxlen=0)
+
+
+def test_append_capped_with_non_positive_default_ttl_is_noop() -> None:
+    """A store whose default TTL is not positive stores nothing and returns sequence 0."""
+    store = SyncCacheStore("memory://", default_ttl=0)
+    assert store.append_capped("log", b"a", maxlen=2) == 0
+    assert store.read_capped("log") == (0, [])
+
+
+@pytest.mark.anyio
+async def test_append_capped_driver_script_arguments() -> None:
+    """Redis and Valkey stores append with one script call over hash-tagged keys and relay to ``channel``."""
+    sync_store = SyncCacheStore("memory://", key_prefix="vtb:capped:", default_ttl=2.5)
+    driver = _RecordingDriver()
+    sync_store._state = None
+    sync_store._driver = driver  # type: ignore[assignment]
+    assert sync_store.append_capped("log", b"v", maxlen=8, channel="relay:t") == 7
+    script, keys, args = driver.calls[-1]
+    assert "INCR" in script and "PUBLISH" in script
+    assert keys == ("{vtb:capped:log}:log", "{vtb:capped:log}:seq")
+    assert args == (b"v", 8, 2500, "relay:t")
+    assert sync_store.read_capped("log") == (3, [b"a", b"b"])
+    assert len([call for call in driver.calls if call[0] != "command"]) == 2
+    assert sync_store.delete_capped("log") is True
+    assert driver.calls[-1][1] == ("DEL", "{vtb:capped:log}:log", "{vtb:capped:log}:seq")
+
+    async_store = AsyncCacheStore("memory://", key_prefix="vtb:capped:")
+    async_driver = _AsyncRecordingDriver()
+    async_store._state = None
+    async_store._driver = async_driver  # type: ignore[assignment]
+    assert await async_store.append_capped("log", b"v", maxlen=4) == 7
+    assert async_driver.calls[-1][2] == (b"v", 4, 0, "")
+    assert await async_store.read_capped("log") == (3, [b"a", b"b"])
+
+
+def test_append_capped_is_atomic_across_threads() -> None:
+    """Eight threads appending 1,000 entries each get distinct sequences and a correctly trimmed log."""
+    import threading
+
+    store = SyncCacheStore("memory://")
+    seqs: list[list[int]] = [[] for _ in range(8)]
+
+    def worker(index: int) -> None:
+        for n in range(1000):
+            seqs[index].append(store.append_capped("log", b"%d:%d" % (index, n), maxlen=64))
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    flat = sorted(seq for chunk in seqs for seq in chunk)
+    assert flat == list(range(1, 8001))
+    last, entries = store.read_capped("log")
+    assert last == 8000
+    assert len(entries) == 64
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flavor", ["sync", "async"])
+async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: Path) -> None:
+    """Object-store ``add`` uses a conditional create, so a second claim of a live key fails."""
+    root = tmp_path / f"store-{uuid.uuid4().hex[:8]}"
+    root.mkdir()
+    now = [100.0]
+    if flavor == "sync":
+        store = SyncCacheStore(f"file://{root}", _clock=lambda: now[0])
+        assert store.add("slot", b"a", ttl=5.0) is True
+        assert store.add("slot", b"b", ttl=5.0) is False
+        now[0] += 10.0
+        assert store.add("slot", b"c", ttl=5.0) is True
+        assert store.get("slot") == b"c"
+        return
+    async_store = AsyncCacheStore(f"file://{root}", _clock=lambda: now[0])
+    assert await async_store.add("slot", b"a", ttl=5.0) is True
+    assert await async_store.add("slot", b"b", ttl=5.0) is False
+    now[0] += 10.0
+    assert await async_store.add("slot", b"c", ttl=5.0) is True
+    assert await async_store.get("slot") == b"c"
+
+
+@pytest.mark.anyio
+async def test_relay_listener_rejects_non_driver_schemes(tmp_path: Path) -> None:
+    """Only Redis and Valkey stores can relay; memory and object stores refuse."""
+    for url in ("memory://", f"file://{tmp_path}"):
+        store = AsyncCacheStore(url)
+        with pytest.raises(ValueError, match="relay_listener"):
+            await anext(store.relay_listener("vtb:*"))
+
+
+class _RacingSyncObjectStore:
+    """Object-store proxy forcing two threads to reclaim one expired object in the losing order.
+
+    Both threads read the expired object before either writes; every write by the ``loser``
+    thread except its first ``if_not_exists`` attempt waits until the ``winner`` has returned.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        import threading
+
+        self._inner = inner
+        self._reads = threading.Barrier(2, timeout=5.0)
+        self._seen: set[str] = set()
+        self.winner_done = threading.Event()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _thread(self) -> str:
+        import threading
+
+        return threading.current_thread().name
+
+    def get(self, path: str, **kwargs: Any) -> bytes:
+        name = self._thread()
+        if name in {"winner", "loser"} and name not in self._seen:
+            self._seen.add(name)
+            self._reads.wait()
+        return cast("bytes", self._inner.get(path, **kwargs))
+
+    def put(self, path: str, data: bytes, **kwargs: Any) -> Any:
+        if self._thread() == "loser" and not kwargs.get("if_not_exists"):
+            self.winner_done.wait(timeout=5.0)
+        return self._inner.put(path, data, **kwargs)
+
+    def delete(self, path: str) -> None:
+        if self._thread() == "loser":
+            self.winner_done.wait(timeout=5.0)
+        self._inner.delete(path)
+
+
+class _RacingAsyncObjectStore:
+    """Async counterpart of ``_RacingSyncObjectStore`` keyed by task name."""
+
+    def __init__(self, inner: Any) -> None:
+        import asyncio
+
+        self._inner = inner
+        self._reads = asyncio.Barrier(2)
+        self._seen: set[str] = set()
+        self.winner_done = asyncio.Event()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _task(self) -> str:
+        import asyncio
+
+        task = asyncio.current_task()
+        return task.get_name() if task is not None else ""
+
+    async def get(self, path: str, **kwargs: Any) -> bytes:
+        import asyncio
+
+        name = self._task()
+        if name in {"winner", "loser"} and name not in self._seen:
+            self._seen.add(name)
+            await asyncio.wait_for(self._reads.wait(), 5.0)
+        return cast("bytes", await self._inner.get(path, **kwargs))
+
+    async def put(self, path: str, data: bytes, **kwargs: Any) -> Any:
+        import asyncio
+
+        if self._task() == "loser" and not kwargs.get("if_not_exists"):
+            await asyncio.wait_for(self.winner_done.wait(), 5.0)
+        return await self._inner.put(path, data, **kwargs)
+
+    async def delete(self, path: str) -> None:
+        import asyncio
+
+        if self._task() == "loser":
+            await asyncio.wait_for(self.winner_done.wait(), 5.0)
+        await self._inner.delete(path)
+
+
+@pytest.mark.parametrize("object_backend", ["file", "memory"])
+def test_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: Path) -> None:
+    """Two threads reclaiming one expired key: exactly one ``add`` wins and its value survives."""
+    import threading
+
+    from vertebra.storage import SyncObjectStore
+
+    root = tmp_path / "store"
+    root.mkdir()
+    now = [100.0]
+    store = SyncCacheStore(f"file://{root}", _clock=lambda: now[0])
+    if object_backend == "memory":
+        store._store = SyncObjectStore(f"memory://race-{uuid.uuid4().hex[:8]}")
+    assert store.add("slot", b"old", ttl=5.0) is True
+    now[0] += 10.0
+    racing = _RacingSyncObjectStore(store._store)
+    store._store = racing  # type: ignore[assignment]
+    results: dict[str, bool] = {}
+
+    def claim(name: str) -> None:
+        results[name] = store.add("slot", name.encode(), ttl=60.0)
+        if name == "winner":
+            racing.winner_done.set()
+
+    threads = [threading.Thread(target=claim, args=(name,), name=name) for name in ("loser", "winner")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert results == {"winner": True, "loser": False}
+    assert store.get("slot") == b"winner"
+    store.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("object_backend", ["file", "memory"])
+async def test_async_object_store_add_race_on_expired_key_has_one_winner(object_backend: str, tmp_path: Path) -> None:
+    """Two tasks reclaiming one expired key: exactly one ``add`` wins and its value survives."""
+    import asyncio
+
+    from vertebra.storage import AsyncObjectStore
+
+    root = tmp_path / "store"
+    root.mkdir()
+    now = [100.0]
+    store = AsyncCacheStore(f"file://{root}", _clock=lambda: now[0])
+    if object_backend == "memory":
+        store._store = AsyncObjectStore(f"memory://race-{uuid.uuid4().hex[:8]}")
+    assert await store.add("slot", b"old", ttl=5.0) is True
+    now[0] += 10.0
+    racing = _RacingAsyncObjectStore(store._store)
+    store._store = racing  # type: ignore[assignment]
+
+    async def claim(name: str) -> bool:
+        added = await store.add("slot", name.encode(), ttl=60.0)
+        if name == "winner":
+            racing.winner_done.set()
+        return added
+
+    loser = asyncio.create_task(claim("loser"), name="loser")
+    winner = asyncio.create_task(claim("winner"), name="winner")
+    assert list(await asyncio.wait_for(asyncio.gather(winner, loser), 10.0)) == [True, False]
+    assert await store.get("slot") == b"winner"
+    await store.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flavor", ["sync", "async"])
+@pytest.mark.parametrize("backend_kind", ["memory", "resp", "file"])
+async def test_append_capped_keeps_retained_entries_while_log_ttl_is_refreshed(
+    backend_kind: str, flavor: str, tmp_path: Path, resp3_server: Resp3FakeServer
+) -> None:
+    """Appends at t=0 and t=50 with ``ttl=60`` both read back at t=70 and expire together at t=111."""
+    now = [1000.0]
+    resp3_server.clock = lambda: now[0]
+    with ExitStack() as stack:
+        if backend_kind == "resp":
+            sync_store = SyncCacheStore(resp3_server.redis_url, key_prefix="vtb:capped:")
+            async_store = AsyncCacheStore(resp3_server.redis_url, key_prefix="vtb:capped:")
+        else:
+            sync_store, async_store = _capped_stores(backend_kind, tmp_path, stack, clock=lambda: now[0])
+        if flavor == "sync":
+            sync_store.append_capped("log", b"a", maxlen=4, ttl=60.0)
+            now[0] += 50.0
+            sync_store.append_capped("log", b"b", maxlen=4, ttl=60.0)
+            now[0] += 20.0
+            assert sync_store.read_capped("log") == (2, [b"a", b"b"])
+            now[0] += 41.0
+            assert sync_store.read_capped("log") == (0, [])
+        else:
+            await async_store.append_capped("log", b"a", maxlen=4, ttl=60.0)
+            now[0] += 50.0
+            await async_store.append_capped("log", b"b", maxlen=4, ttl=60.0)
+            now[0] += 20.0
+            assert await async_store.read_capped("log") == (2, [b"a", b"b"])
+            now[0] += 41.0
+            assert await async_store.read_capped("log") == (0, [])
+        sync_store.close()
+        await async_store.aclose()

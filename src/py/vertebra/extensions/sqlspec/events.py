@@ -32,7 +32,7 @@ try:
     from sqlspec.migrations.schema import ensure_schema_async, ensure_schema_sync
     from sqlspec.utils.serializers import from_json, to_json
 except ImportError as exc:
-    raise MissingDependencyError("sqlspec", install_package="sqlspec", extra="sqlspec") from exc
+    raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence

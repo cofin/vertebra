@@ -24,7 +24,7 @@ __all__ = ("Command",)
 def __getattr__(name: str) -> Any:
     """Lazily resolve optional Django management base classes on demand."""
     if name == "BaseCommand":
-        return ensure_module("django.core.management.base", package="django", extra="django").BaseCommand
+        return ensure_module("django.core.management.base", package="django").BaseCommand
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 
@@ -45,7 +45,7 @@ class Command(_BaseCommand):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if _base_cmd_mod is None:
-            ensure_module("django.core.management.base", package="django", extra="django")
+            ensure_module("django.core.management.base", package="django")
         super().__init__(*args, **kwargs)
 
     def add_arguments(self, parser: Any) -> None:
@@ -81,7 +81,7 @@ class Command(_BaseCommand):
     def handle(self, *args: Any, **options: Any) -> None:
         """Execute the worker command with configured options."""
         _ = args
-        tasks_mod = ensure_module("django.tasks", package="django", extra="django")
+        tasks_mod = ensure_module("django.tasks", package="django")
         backend_alias = options.get("backend", "default")
         backend = tasks_mod.task_backends[backend_alias]
         explicit_queues: list[str] | None = options.get("queues")
@@ -155,7 +155,7 @@ class Command(_BaseCommand):
             backend.update_task_running(env.task_id, worker_id=worker_id)
             if env.task_name not in backend.queue_service.registered_tasks:
                 try:
-                    mod_loader = ensure_module("django.utils.module_loading", package="django", extra="django")
+                    mod_loader = ensure_module("django.utils.module_loading", package="django")
                     obj = mod_loader.import_string(env.task_name)
                     func = getattr(obj, "func", obj)
                     backend.queue_service.register(TaskDef(name=env.task_name, fn=func, lane=env.lane))

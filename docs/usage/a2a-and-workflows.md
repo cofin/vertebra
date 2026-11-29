@@ -4,18 +4,21 @@ Vertebra supports peer-to-peer Agent-to-Agent (A2A 1.0) discovery and streaming 
 
 ## Agent-to-Agent Protocol
 
-Serve an A2A 1.0 discovery card at `/.well-known/agent-card.json` (with optional JWS signing) alongside JSON-RPC and SSE task endpoints.
+Install `vertebra-core[a2a]` to serve A2A 1.0.1. Requests use `A2A-Version: 1.0`. The native handler publishes the Agent Card and serves JSON-RPC and HTTP+JSON with Vertebra's streaming response path.
 
-When `supported_interfaces` is omitted, Vertebra adds a default JSON-RPC interface and resolves its public URL from incoming Forwarded, X-Forwarded-*, or Host headers and the configured path, or from an explicit `base_url`:
+Configure the public origin used for discovery and mount the two HTTP bindings on the same task service.
 
 ```python
 from vertebra.agent.a2a import (
+    A2ABindingsConfig,
     A2AConfig,
+    A2AHttpHandler,
     A2AService,
     AgentCapabilities,
     AgentCard,
     AgentSkill,
 )
+from vertebra.framework import App
 
 skill = AgentSkill(
     id="order-lookup",
@@ -28,13 +31,104 @@ card = AgentCard(
     capabilities=AgentCapabilities(streaming=True),
     skills=(skill,),
 )
-a2a = A2AService(A2AConfig(path="/a2a", agent_card=card))
+service = A2AService(
+    A2AConfig(path="/a2a", base_url="https://orders.example.com", agent_card=card)
+)
+handler = A2AHttpHandler(
+    service, bindings=A2ABindingsConfig(http_json_path="/a2a/http")
+)
+app = App()
+handler.mount(app)
 ```
+
+A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant.
+
+### gRPC bindings
+
+Two bindings serve `lf.a2a.v1.A2AService`. They differ in where they listen.
+
+- `grpc_ingress=True` serves all eleven methods as native routes on the Vertebra listener. Rust frames each
+  message and writes the HTTP/2 trailers, so gRPC shares the port, TLS, and worker pool with the HTTP bindings.
+  The listener speaks HTTP/2 through TLS, or in cleartext with `VERTEBRA_H2C=1`.
+- `register_a2a_grpc` registers the same request handler on a `grpc.aio.Server` that the host runs on its own port.
+
+```python
+from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard
+from vertebra.agent.core.identity import CallableIdentitySource
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.framework import App
+
+plugin = AgentPlugin(
+    AgentPluginConfig(
+        mcp=None,
+        a2a=A2AConfig(agent_card=AgentCard(name="OrderSupportAgent")),
+        a2a_bindings=A2ABindingsConfig(grpc_ingress=True, grpc_require_auth=True),
+        identity_source=CallableIdentitySource(resolver=lambda request: None),
+    )
+)
+app = App()
+plugin.mount_native(app)
+```
+
+`grpc_require_auth=True` ends calls without an authenticated identity with status `16` and needs an identity
+source. The card advertises one `GRPC` interface:
+
+| `grpc_ingress` | `grpc_target` | Routes | Advertised `GRPC` URL |
+| --- | --- | --- | --- |
+| false | unset | none | none |
+| false | set | none; the host runs `register_a2a_grpc` | `grpc_target` |
+| true | unset | native routes | the request authority (`host[:port]`) |
+| true | set | native routes | `grpc_target`, for a public name behind a proxy |
+
+The Litestar mount has no native route table and rejects `grpc_ingress`; serve gRPC there with `register_a2a_grpc`.
+Both bindings read metadata through `call_metadata`, map A2A errors to the same status codes with
+`google.rpc.Status` details, and pass the caller's `traceparent` to the RPC span. Neither registers gRPC reflection
+or health services. Pass the same identity source to HTTP and gRPC so callers reach their tasks on every binding.
+
+The service reserves message IDs before starting task execution and returns the existing state or outcome for an identical retry.
+An application can inject an atomic task store for a shared deployment. The built-in memory store is scoped to one process.
+Set `v03_path` to publish the A2A 0.3 slash-method JSON-RPC dialect on a separate endpoint.
+`AgentPluginConfig(a2a_v03_only=True)` mounts only the 0.3 dialect and does not need the optional A2A SDK.
+
+Set `card_signer=create_a2a_card_signer(...)` on the bindings configuration to attach a detached JWS to the published card. The
+signing key and its key ID come from the application. Supply an explicit public origin for a signed card.
+
+### Webhook delivery
+
+Task updates reach webhooks through a background queue, so `send_message` and `cancel_task` return without waiting
+for delivery. Delivery is best-effort: events of one task arrive in order, a full queue drops new events, and
+`PushNotificationDispatcher.dropped` counts them. Deliveries share one native `AsyncHttpClient` across hosts and event
+loops and go to the configured URL, so TLS verifies the webhook hostname. Each URL is validated when it is registered
+and again before delivery, with a validated DNS answer reused for `dns_ttl_seconds`. The client then refuses to
+connect to a private, loopback, or link-local address and does not follow redirects, so a DNS answer that changes
+after validation cannot reach an internal service. `allow_insecure_webhooks=True` allows private and loopback
+addresses for local development; link-local addresses such as `169.254.169.254` stay refused at connect time. An
+injected `http_client` must be an `AsyncHttpClient` with `address_policy="public"`; with insecure webhooks allowed it
+may be any `AsyncHttpRequester`.
+
+```python
+from vertebra.agent.a2a import A2AConfig, A2AService, PushNotificationDispatcher
+
+dispatcher = PushNotificationDispatcher(
+    max_pending=1024,
+    delivery_shards=4,
+    dns_ttl_seconds=60.0,
+)
+service = A2AService(A2AConfig(push_dispatcher=dispatcher))
+
+await dispatcher.drain()
+await service.aclose()
+await dispatcher.aclose()
+```
+
+`drain()` waits for the events queued on the running loop. `aclose()` stops intake, drains for up to five seconds,
+and closes the client the dispatcher built. `A2AService.aclose` closes a dispatcher the service built itself, and
+`AgentPlugin.mount_native` registers `aclose` as an app shutdown hook. Close a dispatcher you pass in yourself.
 
 ## Browser WebMCP & Protocol Bridges
 
 - **Browser WebMCP**: Use `@vertebra/client/webmcp` to register client-side tools on `document.modelContext` (falling back to `navigator.modelContext`) via `registerWebMCPTools`. Mark server tools with `@mcp_tool(webmcp=True)` to publish them in `/.well-known/webmcp.json`, including confirmation hints when `requires_confirmation=True`.
-- **Protocol bridges**: Convert between MCP tools and A2A agents in either direction using `vertebra.agent.bridges`.
+- **Protocol bridges**: Convert between MCP tools and A2A agents in either direction using `vertebra.agent.bridges`. `a2a_card_to_mcp_tools` calls the A2A 1.0 interface by default; pass `dialect="0.3"` for an agent that publishes the 0.3 interface.
 
 ## PlanTree Decomposition & DAG Workflows
 
@@ -75,8 +169,115 @@ workflow = Workflow(
 engine = WorkflowEngine()
 ```
 
+### Model-authored workflows
+
+Give `WorkflowPlanner` a dedicated agent without executable tools and an application-owned action catalog. The planner proposes a typed `WorkflowPlan`. `WorkflowEngine` validates the plan again before executing its registered actions, including dependencies and output bindings.
+
+```python
+from vertebra.agent import (
+    Agent,
+    AgentRuntime,
+    GoogleGenAIProvider,
+    SQLiteWorkflowCheckpointStore,
+    Tool,
+    WorkflowAction,
+    WorkflowEngine,
+    WorkflowPlanner,
+)
+
+
+def describe_order(order_id: str) -> dict[str, str]:
+    """Return a sample order's status."""
+    return {"order_id": order_id, "status": "shipped"}
+
+
+actions = {
+    "describe_order": WorkflowAction(
+        tool=Tool(describe_order), version="1", side_effecting=False
+    )
+}
+planner = WorkflowPlanner(
+    AgentRuntime(
+        agent=Agent(name="planner"),
+        model_provider=GoogleGenAIProvider(thinking=True),
+    ),
+    actions,
+)
+store = SQLiteWorkflowCheckpointStore("workflows.db")
+engine = WorkflowEngine()
+plan = await planner.create_plan(
+    "Describe order A-23", name="order-status", context=context
+)
+checkpoint = await engine.run_plan(
+    plan, actions=actions, store=store, context=context
+)
+await store.aclose()
+```
+
+Pass the authenticated caller's `AgentContext` to plan execution and resume. Register MCP tools, skill actions, and A2A calls as application-owned `WorkflowAction` entries, with a visibility predicate when their availability varies by caller. A revision preserves started and completed steps. Use `plan_live_room` to resolve a LiveState room for each owner and run.
+
+Supply a `ConfirmationGate` for side-effecting actions. Use the gate that issued the token to approve it as the run owner and call `resume_plan`. If dispatch leaves the outcome uncertain, check the destination system using the action's `context.metadata["idempotency_key"]` before calling `reconcile_plan`. For a reservation left by a crashed worker, wait for its lease to expire and confirm the worker stopped. SQLite checkpoints survive process restarts.
+
+Steps that become ready in the same round run concurrently. `WorkflowEngine(max_concurrent_steps=16)` caps how many steps one round reserves, and each step keeps its own lease, reservation, and approval. Dependent steps start in the next round.
+
+### Checkpoint stores
+
+`SQLiteWorkflowCheckpointStore` requires the `vertebra-core[sqlite]` extra. It keeps one native SQLite client per store, which serves every event loop, so create one store per database file and close it at shutdown with `await store.aclose()`. `MemoryWorkflowCheckpointStore` serves process-local workflows.
+
+A store keeps each run as a small state document with an integer store revision, the plan document, and one row per step output. A write succeeds only when the caller's revision matches, and it carries only the outputs that changed. To persist checkpoints elsewhere, implement `load` and `compare_and_swap` from `WorkflowCheckpointStore`, returning a `StoredCheckpoint` from `load`.
+
 ## Agent Runtime, Confirmation Gates & Sessions
 
 Combine `AgentRuntime`, guard chains, turn budgets, and human-in-the-loop confirmation gates with memory, cache, SQL, or object-store session backends.
 
+Configure `AgentRuntime(model_provider=...)` with a default model provider. Pass `model_providers` keyed by agent name to select a specialist's provider when an `AgentGroup` transfers control.
+
+Buffered turns, SSE chat, and background turns use the same tool execution loop. Session history keeps each assistant tool call next to its correlated tool result so the next model step can use the structured output. Subscribe to a background turn from the same server process and with the same caller identity that started it. Each turn publishes one terminal event, `done`, `error`, or `confirmation_required`.
+
+For an agent turn paused at a confirmation gate, approve the ticket through `/agent/confirmations/{token}`. Submit another turn with the same `session_id`, the approved `confirmation_token`, and an empty `message` to resume the stored call.
+
 When an MCP tool sets `requires_confirmation=True`, unconfirmed calls fail and return a confirmation token. Approve the token once (for example through `/agent/confirmations/{token}` with `AgentPlugin`) and repeat the exact call with `_meta["vertebra/confirmationToken"]`. Confirmations are single-use, expire after `ttl_seconds`, and reject mismatched callers or modified arguments.
+
+### Gemini and Vertex AI
+
+Give `AgentRuntime` a `GoogleGenAIProvider`; it needs no extra. The adapter calls the Gemini REST API on the native provider stream, streams model output, sends structured tool results, and preserves the signed response parts needed for later model calls. Fast mode defaults to `gemini-4-hydrogen` with low thinking. Pass `thinking=True` to default to `gemini-4-neon` with high thinking. An explicit `model` overrides the preset. [Gemini 4 model guide](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4)
+
+```python
+from vertebra.agent import AgentRuntime, GoogleGenAIProvider
+
+provider = GoogleGenAIProvider(vertexai=True, project="my-project", location="us")
+runtime = AgentRuntime(model_provider=provider)
+```
+
+For the Gemini Developer API, pass `api_key` or set `GOOGLE_API_KEY` (checked first) or `GEMINI_API_KEY`. Vertex AI uses Application Default Credentials through `AsyncGcpTokenCache` when configured with a project and location; pass `token_cache=` to share a cache. `base_url` replaces the scheme and host for a gateway or emulator. Set `api_mode="interactions"` for the stateless Interactions API. On Vertex AI, that mode requires `global`, `us`, or `eu`. With `generate_content`, choose a location that serves your configured model. [Google Cloud model locations](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations)
+
+Reuse the provider across turns and close its client at application shutdown with `await provider.aclose()`. Pass `client=AsyncHttpClient(...)` from `vertebra.utils.http_client` to share one pool; the adapter never closes an injected client. Replay state written by the earlier SDK-based adapter is ignored, and the visible history is sent instead.
+
+### Other model providers
+
+Pass any of these adapters as the default `model_provider` or in the `model_providers` mapping for individual agents. Every adapter streams on the native provider stream and needs no extra. Each accepts `client=AsyncHttpClient(...)` to share a connection pool, and leaves an injected client open.
+
+| Adapter | Transport and configuration |
+| --- | --- |
+| `OpenAIProvider` | OpenAI Responses with an API key and application-owned conversation state. |
+| `AzureOpenAIProvider` | Azure Responses v1 with a deployment name, endpoint, and API key or Entra token provider. |
+| `AnthropicProvider` | Anthropic Messages with an API key and configurable output-token limit. |
+| `OpenRouterProvider` | OpenRouter Chat Completions with gateway-reported cost and optional provider routing policy. |
+| `OpenAICompatibleProvider` | OpenAI Chat Completions or the `groq`, `deepseek`, `mistral`, `xai`, and `vllm` profiles. Set `base_url` for a self-hosted endpoint. |
+| `OllamaProvider` | Native Ollama NDJSON chat with a configurable server endpoint and thinking setting. |
+| `BedrockProvider` | ConverseStream over REST with an AWS model or inference profile ID, signed with SigV4 in Rust. |
+
+`BedrockProvider` resolves credentials per request, in this order: `api_key` or `AWS_BEARER_TOKEN_BEDROCK` (sent as a bearer token without a signature); a `credentials_provider` callable that returns `AwsCredentials`, sync or async; constructor `access_key_id`, `secret_access_key`, and `session_token`; the `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` environment variables; then the botocore credential chain (profiles, SSO, web identity, container and instance roles) when `vertebra-core[aws]` is installed. Pass one explicit source at most. The region comes from `region`, `AWS_REGION`, or `AWS_DEFAULT_REGION`.
+
+Run the live smoke test with a model identifier and the endpoint's usual credentials. For example, set
+`VERTEBRA_LIVE_OPENAI_MODEL`, then run:
+
+```bash
+uv run --no-sync pytest src/py/tests/unit/agent/test_provider_live.py -k openai
+```
+
+Each case makes one model turn when its `VERTEBRA_LIVE_<ENDPOINT>_MODEL` variable is present.
+
+A custom provider implements `ModelProvider.stream_chat`. It may also define `stream_chat_batches` from `BatchedModelProvider` to hand the runtime every delta ready at one wake as a sequence. The runtime then drives that method instead of `stream_chat`.
+
+The adapters preserve native tool and reasoning replay within the configured provider and endpoint. For xAI, the Chat Completions profile supports the endpoint's text and tool contract. Encrypted reasoning across turns requires xAI Responses. Close owned provider clients with `await provider.aclose()` when the application shuts down. [xAI reasoning behavior](https://docs.x.ai/developers/advanced-api-usage/troubleshooting-reasoning#using-chat-completions-for-multi-turn-conversations)

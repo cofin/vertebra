@@ -118,7 +118,7 @@ def _record_to_bytes(record: QueuedTaskRecord) -> bytes:
 
 
 def _bytes_to_record(raw: bytes) -> QueuedTaskRecord:
-    models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
     data = decode_json(raw)
     if not isinstance(data, dict):
         msg = "Corrupt SHM queue task payload"
@@ -169,7 +169,7 @@ def _reservation_to_bytes(res: TaskReservation) -> bytes:
 
 
 def _bytes_to_reservation(raw: bytes) -> TaskReservation:
-    models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+    models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
     data = decode_json(raw)
     return cast(
         "TaskReservation",
@@ -256,7 +256,7 @@ class _SHMQueueBackendImpl:
         slot_bytes: int = 8192,
     ) -> None:
         """Initialize the shared-memory queue backend with adaptive wakeup clamping bounds."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         base_mod.BaseQueueBackend.__init__(self, config=config)
         if backend_config is not None:
             min_wakeup_timeout = backend_config.min_wakeup_timeout
@@ -324,7 +324,7 @@ class _SHMQueueBackendImpl:
     @property
     def capabilities(self) -> QueueBackendCapabilities:
         """Return shared-memory backend capabilities."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         return cast(
             "QueueBackendCapabilities",
             models_mod.QueueBackendCapabilities(
@@ -383,7 +383,7 @@ class _SHMQueueBackendImpl:
         id: UUID | None = None,
     ) -> QueuedTaskRecord:
         """Persist a queued task in SHM and wake waiting workers when due."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         ring = self.ring
         if key is not None:
             key_ref = ring.get_record(f"key:{key}")
@@ -427,7 +427,7 @@ class _SHMQueueBackendImpl:
         """Persist multiple queued tasks in SHM and emit a coalesced wakeup."""
         if not requests:
             return []
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         ring = self.ring
         records: list[QueuedTaskRecord] = []
         now = _utc_now()
@@ -577,7 +577,7 @@ class _SHMQueueBackendImpl:
         execution_backend: str | None = None,
     ) -> list[QueuedTaskRecord]:
         """Return due pending or scheduled tasks ordered for execution."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         due_records = [
             record
             for _, _, record in self._all_records_with_raw()
@@ -614,7 +614,7 @@ class _SHMQueueBackendImpl:
         expected_execution_ref: str | None = None,
     ) -> tuple[QueuedTaskRecord | None, QueuedTaskRecord | None]:
         """Claim one task or transition it to expired under atomic CAS."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         ring = self.ring
         rec_key = f"task:{task_id}"
         raw = ring.get_record(rec_key)
@@ -681,7 +681,7 @@ class _SHMQueueBackendImpl:
         """Claim records and expire overdue tasks using per-record SHM CAS."""
         if limit <= 0:
             return [], []
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         ring = self.ring
         now = _utc_now()
         eligible: list[tuple[str, bytes, QueuedTaskRecord]] = []
@@ -772,7 +772,7 @@ class _SHMQueueBackendImpl:
         queued_at: datetime | None = None,
     ) -> QueuedTaskRecord | None:
         """Record a task failure in SHM and either schedule retry or mark failed."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         ring = self.ring
         rec_key = f"task:{task_id}"
         for _ in range(4):
@@ -845,7 +845,7 @@ class _SHMQueueBackendImpl:
         queued_at: datetime,
     ) -> QueuedTaskRecord | None:
         """Return an owned running task interrupted during worker shutdown to pending."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         ring = self.ring
         rec_key = f"task:{task_id}"
         for _ in range(4):
@@ -884,7 +884,7 @@ class _SHMQueueBackendImpl:
         include_running: bool = False,
     ) -> int:
         """Cancel all tasks matching the provided filter predicates."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         ring = self.ring
         cancellable = {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
         cancelled = 0
@@ -911,7 +911,7 @@ class _SHMQueueBackendImpl:
 
     async def touch_heartbeats(self, touches: Sequence[HeartbeatTouch]) -> HeartbeatTouchResult:
         """Refresh heartbeat_at for active fenced running task attempts."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         result = cast("HeartbeatTouchResult", models_mod.HeartbeatTouchResult())
         if not touches:
             return result
@@ -962,8 +962,8 @@ class _SHMQueueBackendImpl:
         limit: int | None = None,
     ) -> StaleTaskRecoveryResult:
         """Recover running tasks whose heartbeats are older than stale_after."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
+        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         ring = self.ring
         cutoff = _utc_now() - stale_after
         result = cast("StaleTaskRecoveryResult", models_mod.StaleTaskRecoveryResult())
@@ -1066,8 +1066,8 @@ class _SHMQueueBackendImpl:
         limit: int,
     ) -> DispatchRepairCandidates:
         """Select and mark a bounded, fair page of pending external deliveries."""
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
-        exc_mod = ensure_module("litestar_queues.exceptions", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
+        exc_mod = ensure_module("litestar_queues.exceptions", package="litestar-queues")
         if limit < 0:
             msg = "Dispatch repair limit must be non-negative."
             raise exc_mod.QueueConfigurationError(msg)
@@ -1317,7 +1317,7 @@ class _SHMQueueBackendImpl:
 
     async def get_statistics(self, *, queue: str | None = None) -> QueueStatistics:
         """Return aggregate task counts grouped by lifecycle status."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         statistics = cast("QueueStatistics", models_mod.QueueStatistics())
         for _, _, record in self._all_records_with_raw():
             if queue is not None and record.queue != queue:
@@ -1373,7 +1373,7 @@ class _SHMQueueBackendImpl:
         task_name: str,
     ) -> TaskReservation | None:
         """Atomically reserve a forever identity in SHM."""
-        models_mod = ensure_module("litestar_queues.models", package="litestar-queues", extra="queues")
+        models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         ring = self.ring
         res_key = f"res:{key}"
         reservation = cast(
@@ -1527,7 +1527,7 @@ class _SHMExecutionBackendImpl:
 
     def __init__(self) -> None:
         """Initialize the shared-memory execution backend."""
-        exec_mod = ensure_module("litestar_queues.execution.base", package="litestar-queues", extra="queues")
+        exec_mod = ensure_module("litestar_queues.execution.base", package="litestar-queues")
         exec_mod.BaseExecutionBackend.__init__(self)
         self._warm_contexts: dict[str, Any] = {}
 
@@ -1554,8 +1554,8 @@ if TYPE_CHECKING:
 def _get_shm_queue_backend_cls() -> type[SHMQueueBackend]:
     global _CACHED_SHM_QUEUE_BACKEND_CLS
     if _CACHED_SHM_QUEUE_BACKEND_CLS is None:
-        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues", extra="queues")
-        factory_mod = ensure_module("litestar_queues.backends.factory", package="litestar-queues", extra="queues")
+        base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
+        factory_mod = ensure_module("litestar_queues.backends.factory", package="litestar-queues")
         cls = type(
             "SHMQueueBackend",
             (_SHMQueueBackendImpl, base_mod.BaseQueueBackend),
@@ -1573,7 +1573,7 @@ def _get_shm_queue_backend_cls() -> type[SHMQueueBackend]:
 def _get_shm_execution_backend_cls() -> type[SHMExecutionBackend]:
     global _CACHED_SHM_EXECUTION_BACKEND_CLS
     if _CACHED_SHM_EXECUTION_BACKEND_CLS is None:
-        exec_mod = ensure_module("litestar_queues.execution.base", package="litestar-queues", extra="queues")
+        exec_mod = ensure_module("litestar_queues.execution.base", package="litestar-queues")
         _CACHED_SHM_EXECUTION_BACKEND_CLS = type(
             "SHMExecutionBackend",
             (_SHMExecutionBackendImpl, exec_mod.BaseExecutionBackend),

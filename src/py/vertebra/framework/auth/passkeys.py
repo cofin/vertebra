@@ -1,0 +1,614 @@
+"""WebAuthn ceremonies with application-owned challenge and credential storage."""
+
+import base64
+import hashlib
+import hmac
+import re
+import secrets
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from functools import partial, wraps
+from typing import Annotated, Any, Concatenate, Literal, Protocol
+from urllib.parse import urlsplit
+
+import msgspec
+from anyio import to_thread
+
+from vertebra.framework._expiry import ExpiringStore
+from vertebra.framework.security import Principal
+from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.serializers import decode_json
+
+__all__ = (
+    "PasskeyAssertion",
+    "PasskeyAssertionResponse",
+    "PasskeyAuthenticationStart",
+    "PasskeyChallenge",
+    "PasskeyConfig",
+    "PasskeyCredential",
+    "PasskeyError",
+    "PasskeyMemoryStore",
+    "PasskeyRegistrationCredential",
+    "PasskeyRegistrationResponse",
+    "PasskeyRegistrationStart",
+    "PasskeyService",
+    "PasskeyStore",
+)
+
+_RP_ID = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
+
+type _Operation = Literal["registration", "authentication"]
+_ClientData = Annotated[str, msgspec.Meta(min_length=2, max_length=8192)]
+_CredentialID = Annotated[str, msgspec.Meta(min_length=2, max_length=1364)]
+
+
+class PasskeyError(ValueError):
+    """Raised when a WebAuthn ceremony cannot be completed."""
+
+
+class PasskeyConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Configure a relying party, exact browser or Android origins, and challenge lifetime."""
+
+    rp_id: str
+    rp_name: str
+    origins: tuple[str, ...]
+    challenge_ttl_seconds: int = 300
+
+    def __post_init__(self) -> None:
+        """Reject an invalid relying party or origin before serving ceremonies."""
+        if not self.rp_name.strip() or len(self.rp_id) > 253 or not _RP_ID.fullmatch(self.rp_id):
+            raise ValueError("Passkeys require a relying party name and canonical domain")
+        if self.challenge_ttl_seconds <= 0 or not self.origins or len(set(self.origins)) != len(self.origins):
+            raise ValueError("Passkeys require a positive challenge lifetime and unique origins")
+        for origin in self.origins:
+            if _ANDROID_ORIGIN.fullmatch(origin):
+                continue
+            parts = urlsplit(origin)
+            host = parts.hostname
+            authority = host if parts.port is None else f"{host}:{parts.port}"
+            if (
+                host is None
+                or (host != self.rp_id and not host.endswith(f".{self.rp_id}"))
+                or (parts.scheme != "https" and (parts.scheme, host) != ("http", "localhost"))
+                or origin != f"{parts.scheme}://{authority}"
+            ):
+                raise ValueError("Passkey origins must be exact origins under the relying party domain")
+
+
+class PasskeyRegistrationResponse(msgspec.Struct, frozen=True, kw_only=True, rename="camel", omit_defaults=True):
+    """Browser or native registration response bytes encoded as base64url."""
+
+    client_data_json: _ClientData = msgspec.field(name="clientDataJSON")
+    attestation_object: Annotated[str, msgspec.Meta(min_length=2, max_length=131072)]
+    transports: tuple[str, ...] = ()
+
+
+class PasskeyRegistrationCredential(msgspec.Struct, frozen=True, kw_only=True, rename="camel"):
+    """Registration credential returned by a platform authenticator."""
+
+    id: _CredentialID
+    raw_id: _CredentialID
+    response: PasskeyRegistrationResponse
+    type: Literal["public-key"] = "public-key"
+
+
+class PasskeyAssertionResponse(msgspec.Struct, frozen=True, kw_only=True, rename="camel", omit_defaults=True):
+    """Authenticator assertion with the discoverable credential's opaque user handle."""
+
+    client_data_json: _ClientData = msgspec.field(name="clientDataJSON")
+    authenticator_data: Annotated[str, msgspec.Meta(min_length=2, max_length=16384)]
+    signature: Annotated[str, msgspec.Meta(min_length=2, max_length=4096)]
+    user_handle: Annotated[str, msgspec.Meta(min_length=2, max_length=86)] | None = None
+
+
+class PasskeyAssertion(msgspec.Struct, frozen=True, kw_only=True, rename="camel"):
+    """Assertion credential returned by a platform authenticator."""
+
+    id: _CredentialID
+    raw_id: _CredentialID
+    response: PasskeyAssertionResponse
+    type: Literal["public-key"] = "public-key"
+
+
+class _RelyingParty(msgspec.Struct, frozen=True):
+    id: str
+    name: str
+
+
+class _User(msgspec.Struct, frozen=True, rename="camel"):
+    id: str
+    name: str
+    display_name: str
+
+
+class _Algorithm(msgspec.Struct, frozen=True):
+    type: Literal["public-key"]
+    alg: int
+
+
+class _Selection(msgspec.Struct, frozen=True, rename="camel"):
+    resident_key: Literal["required"]
+    require_resident_key: Literal[True]
+    user_verification: Literal["required"]
+
+
+class _CreationOptions(msgspec.Struct, frozen=True, rename="camel", kw_only=True):
+    rp: _RelyingParty
+    user: _User
+    challenge: str
+    pub_key_cred_params: tuple[_Algorithm, ...]
+    timeout: int
+    authenticator_selection: _Selection
+    attestation: Literal["none"]
+
+
+class _RequestOptions(msgspec.Struct, frozen=True, rename="camel", kw_only=True):
+    challenge: str
+    timeout: int
+    rp_id: str
+    user_verification: Literal["required"]
+
+
+class PasskeyRegistrationStart(msgspec.Struct, frozen=True, rename="camel"):
+    """Opaque registration transaction ID and platform WebAuthn creation options."""
+
+    challenge_id: str
+    public_key: _CreationOptions
+
+
+class PasskeyAuthenticationStart(msgspec.Struct, frozen=True, rename="camel"):
+    """Opaque authentication transaction ID and platform WebAuthn assertion options."""
+
+    challenge_id: str
+    public_key: _RequestOptions
+
+
+class PasskeyChallenge(msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=True):
+    """Server-side challenge and the trusted context allowed to finish the ceremony."""
+
+    challenge_id: str
+    operation: _Operation
+    challenge: bytes
+    origin: str
+    rp_id: str
+    binding_digest: bytes
+    tenant_id: str | None
+    subject: str | None
+    expires_at: float
+    user_handle: bytes | None = None
+
+
+class PasskeyCredential(msgspec.Struct, frozen=True, kw_only=True):
+    """Verified credential and the owner, public key, and counter state to persist."""
+
+    id: bytes
+    rp_id: str
+    tenant_id: str | None
+    subject: str
+    user_handle: bytes
+    public_key: bytes
+    sign_count: int
+    device_type: str
+    backed_up: bool
+    revision: int = 0
+
+
+class PasskeyStore(Protocol):
+    """Persistence contract for shareable challenge and credential storage."""
+
+    async def get_or_create_user_handle(self, rp_id: str, tenant_id: str | None, subject: str) -> bytes:
+        """Atomically return the stable random handle for an account in this relying party."""
+        ...
+
+    async def put_challenge(self, challenge: PasskeyChallenge, *, now: float) -> None:
+        """Store a grant without replacing an existing challenge ID."""
+
+    async def consume_challenge(
+        self,
+        challenge_id: str,
+        *,
+        operation: _Operation,
+        rp_id: str,
+        binding_digest: bytes,
+        tenant_id: str | None,
+        subject: str | None,
+        now: float,
+    ) -> PasskeyChallenge | None:
+        """Atomically return and remove an unexpired grant matching every supplied field."""
+
+    async def add_credential(self, credential: PasskeyCredential) -> bool:
+        """Insert a credential only if its relying party and ID are unused."""
+        ...
+
+    async def get_credential(self, rp_id: str, credential_id: bytes) -> PasskeyCredential | None:
+        """Look up a credential by relying party and ID."""
+
+    async def update_credential(self, previous: PasskeyCredential, credential: PasskeyCredential) -> bool:
+        """Atomically replace the credential if its current revision matches the previous record."""
+        ...
+
+
+class PasskeyMemoryStore:
+    """Process-local passkey storage for testing and single-process applications."""
+
+    def __init__(self, *, max_pending: int = 4096) -> None:
+        """Limit the number of outstanding challenges."""
+        if max_pending <= 0:
+            raise ValueError("Passkey challenge capacity must be positive")
+        self._lock = threading.Lock()
+        self._challenges = ExpiringStore[str, PasskeyChallenge](max_entries=max_pending)
+        self._credentials: dict[tuple[str, bytes], PasskeyCredential] = {}
+        self._user_handles: dict[tuple[str, str | None, str], bytes] = {}
+
+    async def get_or_create_user_handle(self, rp_id: str, tenant_id: str | None, subject: str) -> bytes:
+        """Create a random handle once for each account and reuse it across credentials."""
+        key = (rp_id, tenant_id, subject)
+        with self._lock:
+            handle = self._user_handles.get(key)
+            if handle is None:
+                handle = secrets.token_bytes(32)
+                self._user_handles[key] = handle
+            return handle
+
+    async def put_challenge(self, challenge: PasskeyChallenge, *, now: float) -> None:
+        """Reserve a slot after expired grants leave in expiry order."""
+        if not self._challenges.put(challenge.challenge_id, challenge, expires_at=challenge.expires_at, now=now):
+            raise PasskeyError("Passkey challenge could not be created")
+
+    async def consume_challenge(
+        self,
+        challenge_id: str,
+        *,
+        operation: _Operation,
+        rp_id: str,
+        binding_digest: bytes,
+        tenant_id: str | None,
+        subject: str | None,
+        now: float,
+    ) -> PasskeyChallenge | None:
+        """Consume the grant under a lock after validating all trusted context."""
+
+        def matches(grant: PasskeyChallenge) -> bool:
+            return (grant.operation, grant.rp_id, grant.tenant_id, grant.subject) == (
+                operation,
+                rp_id,
+                tenant_id,
+                subject,
+            ) and hmac.compare_digest(grant.binding_digest, binding_digest)
+
+        return self._challenges.take(challenge_id, now=now, match=matches)
+
+    async def add_credential(self, credential: PasskeyCredential) -> bool:
+        """Reject duplicate credentials across subjects and tenants of a relying party."""
+        key = (credential.rp_id, credential.id)
+        with self._lock:
+            if key in self._credentials:
+                return False
+            self._credentials[key] = credential
+            return True
+
+    async def get_credential(self, rp_id: str, credential_id: bytes) -> PasskeyCredential | None:
+        """Return the current stored record."""
+        with self._lock:
+            return self._credentials.get((rp_id, credential_id))
+
+    async def update_credential(self, previous: PasskeyCredential, credential: PasskeyCredential) -> bool:
+        """Persist authenticator state if no verification changed it concurrently."""
+        key = (previous.rp_id, previous.id)
+        with self._lock:
+            if self._credentials.get(key) != previous:
+                return False
+            self._credentials[key] = credential
+            return True
+
+
+def _record_ceremony[**P, T](
+    name: str,
+) -> Callable[
+    [Callable[Concatenate["PasskeyService", P], Awaitable[T]]],
+    Callable[Concatenate["PasskeyService", P], Awaitable[T]],
+]:
+    def decorate(
+        operation: Callable[Concatenate["PasskeyService", P], Awaitable[T]],
+    ) -> Callable[Concatenate["PasskeyService", P], Awaitable[T]]:
+        @wraps(operation)
+        async def measured(service: "PasskeyService", /, *args: P.args, **kwargs: P.kwargs) -> T:
+            try:
+                result = await operation(service, *args, **kwargs)
+            except PasskeyError:
+                service._count(name, "rejected")
+                raise
+            except Exception:
+                service._count(name, "error")
+                raise
+            service._count(name, "success")
+            return result
+
+        return measured
+
+    return decorate
+
+
+class PasskeyService:
+    """Generate discoverable passkeys and verify one-time registration and sign-in proofs."""
+
+    def __init__(self, config: PasskeyConfig, store: PasskeyStore, *, clock: Callable[[], float] = time.time) -> None:
+        """Use the optional WebAuthn verifier and the caller's persistence backend."""
+        self._webauthn = ensure_module("webauthn", extra="passkeys", install_package="webauthn")
+        self._webauthn_types = ensure_module("webauthn.helpers.structs", extra="passkeys", install_package="webauthn")
+        self._invalid_proof: type[Exception] = ensure_module(
+            "webauthn.helpers.exceptions", extra="passkeys", install_package="webauthn"
+        ).WebAuthnException
+        self._config = config
+        self._store = store
+        self._clock = clock
+        metrics = import_optional("opentelemetry.metrics")
+        self._counter = None
+        if metrics is not None:
+            with suppress(Exception):
+                self._counter = metrics.get_meter("vertebra.auth").create_counter(
+                    "vertebra.auth.passkeys.ceremonies", unit="{ceremony}"
+                )
+
+    @_record_ceremony("registration_options")
+    async def begin_registration(
+        self, principal: Principal, origin: str, *, binding: str, user_name: str, display_name: str | None = None
+    ) -> PasskeyRegistrationStart:
+        """Issue creation options to an already authenticated account."""
+        if not principal.subject or not user_name.strip():
+            raise PasskeyError("Passkey registration requires an authenticated account and user name")
+        grant = self._challenge("registration", origin, binding, principal.tenant_id, principal.subject)
+        user_handle = await self._store.get_or_create_user_handle(grant.rp_id, principal.tenant_id, principal.subject)
+        grant = msgspec.structs.replace(grant, user_handle=user_handle)
+        options = self._webauthn.generate_registration_options(
+            rp_id=grant.rp_id,
+            rp_name=self._config.rp_name,
+            user_name=user_name,
+            user_display_name=display_name,
+            user_id=user_handle,
+            challenge=grant.challenge,
+            timeout=self._config.challenge_ttl_seconds * 1000,
+            authenticator_selection=self._webauthn_types.AuthenticatorSelectionCriteria(
+                resident_key=self._webauthn_types.ResidentKeyRequirement.REQUIRED,
+                require_resident_key=True,
+                user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
+            ),
+        )
+        result = _creation_options(options)
+        await self._store.put_challenge(grant, now=self._clock())
+        return PasskeyRegistrationStart(grant.challenge_id, result)
+
+    @_record_ceremony("registration_verify")
+    async def finish_registration(
+        self, challenge_id: str, credential: PasskeyRegistrationCredential, principal: Principal, *, binding: str
+    ) -> PasskeyCredential:
+        """Consume a registration grant, verify attestation, then insert the credential."""
+        grant = await self._consume(challenge_id, "registration", binding, principal.tenant_id, principal.subject)
+        if grant.user_handle is None:
+            raise PasskeyError("Passkey challenge is invalid or expired")
+        try:
+            _validate_client_data(credential.response.client_data_json)
+            credential_id = _decode_base64url(credential.raw_id, max_length=1364)
+            verified = await to_thread.run_sync(
+                partial(
+                    self._webauthn.verify_registration_response,
+                    credential=msgspec.to_builtins(credential),
+                    expected_challenge=grant.challenge,
+                    expected_rp_id=grant.rp_id,
+                    expected_origin=grant.origin,
+                    require_user_verification=True,
+                )
+            )
+        except (self._invalid_proof, ValueError, TypeError):
+            raise PasskeyError("Passkey registration proof is invalid") from None
+        if verified.credential_id != credential_id:
+            raise PasskeyError("Passkey registration proof is invalid")
+        saved = PasskeyCredential(
+            id=verified.credential_id,
+            rp_id=grant.rp_id,
+            tenant_id=principal.tenant_id,
+            subject=principal.subject,
+            user_handle=grant.user_handle,
+            public_key=verified.credential_public_key,
+            sign_count=verified.sign_count,
+            device_type=verified.credential_device_type.value,
+            backed_up=verified.credential_backed_up,
+        )
+        if not await self._store.add_credential(saved):
+            raise PasskeyError("Passkey registration proof is invalid")
+        return saved
+
+    @_record_ceremony("authentication_options")
+    async def begin_authentication(
+        self, origin: str, *, binding: str, tenant_id: str | None = None, subject: str | None = None
+    ) -> PasskeyAuthenticationStart:
+        """Issue assertion options for discoverable sign-in within the selected tenant."""
+        grant = self._challenge("authentication", origin, binding, tenant_id, subject)
+        options = self._webauthn.generate_authentication_options(
+            rp_id=grant.rp_id,
+            challenge=grant.challenge,
+            timeout=self._config.challenge_ttl_seconds * 1000,
+            user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
+        )
+        result = _request_options(options)
+        await self._store.put_challenge(grant, now=self._clock())
+        return PasskeyAuthenticationStart(grant.challenge_id, result)
+
+    @_record_ceremony("authentication_verify")
+    async def finish_authentication(
+        self,
+        challenge_id: str,
+        assertion: PasskeyAssertion,
+        *,
+        binding: str,
+        tenant_id: str | None = None,
+        subject: str | None = None,
+    ) -> Principal:
+        """Verify a single-use assertion and return the stored subject and tenant."""
+        grant = await self._consume(challenge_id, "authentication", binding, tenant_id, subject)
+        try:
+            _validate_client_data(assertion.response.client_data_json)
+            credential_id = _decode_base64url(assertion.raw_id, max_length=1364)
+            user_handle = _decode_base64url(assertion.response.user_handle, max_length=86)
+        except (ValueError, TypeError):
+            raise PasskeyError("Passkey assertion is invalid") from None
+        saved = await self._store.get_credential(grant.rp_id, credential_id)
+        if (
+            saved is None
+            or saved.tenant_id != grant.tenant_id
+            or (subject is not None and saved.subject != subject)
+            or not hmac.compare_digest(user_handle, saved.user_handle)
+        ):
+            raise PasskeyError("Passkey assertion is invalid")
+        try:
+            verified = await to_thread.run_sync(
+                partial(
+                    self._webauthn.verify_authentication_response,
+                    credential=msgspec.to_builtins(assertion),
+                    expected_challenge=grant.challenge,
+                    expected_rp_id=grant.rp_id,
+                    expected_origin=grant.origin,
+                    credential_public_key=saved.public_key,
+                    credential_current_sign_count=saved.sign_count,
+                    require_user_verification=True,
+                )
+            )
+        except (self._invalid_proof, ValueError, TypeError):
+            raise PasskeyError("Passkey assertion is invalid") from None
+        if verified.credential_device_type.value != saved.device_type:
+            raise PasskeyError("Passkey assertion is invalid")
+        updated = msgspec.structs.replace(
+            saved,
+            sign_count=verified.new_sign_count,
+            backed_up=verified.credential_backed_up,
+            revision=saved.revision + 1,
+        )
+        if not await self._store.update_credential(saved, updated):
+            raise PasskeyError("Passkey assertion is invalid")
+        return Principal(subject=saved.subject, tenant_id=saved.tenant_id)
+
+    def _count(self, ceremony: str, outcome: str) -> None:
+        if self._counter is not None:
+            with suppress(Exception):
+                self._counter.add(1, {"ceremony": ceremony, "outcome": outcome})
+
+    def _challenge(
+        self, operation: _Operation, origin: str, binding: str, tenant_id: str | None, subject: str | None
+    ) -> PasskeyChallenge:
+        if origin not in self._config.origins:
+            raise PasskeyError("Passkey origin is not configured")
+        return PasskeyChallenge(
+            challenge_id=secrets.token_urlsafe(32),
+            operation=operation,
+            challenge=secrets.token_bytes(32),
+            origin=origin,
+            rp_id=self._config.rp_id,
+            binding_digest=_binding_digest(binding),
+            tenant_id=tenant_id,
+            subject=subject,
+            expires_at=self._clock() + self._config.challenge_ttl_seconds,
+        )
+
+    async def _consume(
+        self, challenge_id: str, operation: _Operation, binding: str, tenant_id: str | None, subject: str | None
+    ) -> PasskeyChallenge:
+        grant = await self._store.consume_challenge(
+            challenge_id,
+            operation=operation,
+            rp_id=self._config.rp_id,
+            binding_digest=_binding_digest(binding),
+            tenant_id=tenant_id,
+            subject=subject,
+            now=self._clock(),
+        )
+        if grant is None or grant.origin not in self._config.origins:
+            raise PasskeyError("Passkey challenge is invalid or expired")
+        return grant
+
+
+def _binding_digest(binding: str) -> bytes:
+    if not binding:
+        raise PasskeyError("Passkey ceremonies require a session binding")
+    return hashlib.sha256(binding.encode()).digest()
+
+
+def _encode_base64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _decode_base64url(value: str | None, *, max_length: int) -> bytes:
+    if value is None or len(value) > max_length or not _BASE64URL.fullmatch(value):
+        raise ValueError("Invalid base64url field")
+    data = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if _encode_base64url(data) != value:
+        raise ValueError("Invalid base64url field")
+    return data
+
+
+def _creation_options(options: Any) -> _CreationOptions:
+    """Build browser creation options from the WebAuthn library's registration options.
+
+    Args:
+        options: Object returned by ``webauthn.generate_registration_options``.
+
+    Returns:
+        Creation options with byte fields encoded as unpadded URL-safe base64.
+
+    Raises:
+        PasskeyError: If a field holds a value outside the discoverable, user-verified ceremony.
+    """
+    selection = options.authenticator_selection
+    parameters = options.pub_key_cred_params
+    if (
+        selection is None
+        or selection.resident_key is None
+        or selection.resident_key.value != "required"
+        or selection.require_resident_key is not True
+        or selection.user_verification is None
+        or selection.user_verification.value != "required"
+        or options.attestation is None
+        or options.attestation.value != "none"
+        or any(parameter.type != "public-key" for parameter in parameters)
+    ):
+        raise PasskeyError("Passkey options are unsupported")
+    return _CreationOptions(
+        rp=_RelyingParty(options.rp.id, options.rp.name),
+        user=_User(_encode_base64url(options.user.id), options.user.name, options.user.display_name),
+        challenge=_encode_base64url(options.challenge),
+        pub_key_cred_params=tuple(_Algorithm("public-key", int(parameter.alg)) for parameter in parameters),
+        timeout=options.timeout,
+        authenticator_selection=_Selection("required", True, "required"),
+        attestation="none",
+    )
+
+
+def _request_options(options: Any) -> _RequestOptions:
+    """Build browser assertion options from the WebAuthn library's authentication options.
+
+    Args:
+        options: Object returned by ``webauthn.generate_authentication_options``.
+
+    Returns:
+        Assertion options with the challenge encoded as unpadded URL-safe base64.
+
+    Raises:
+        PasskeyError: If the options do not require user verification.
+    """
+    if options.user_verification is None or options.user_verification.value != "required":
+        raise PasskeyError("Passkey options are unsupported")
+    return _RequestOptions(
+        challenge=_encode_base64url(options.challenge),
+        timeout=options.timeout,
+        rp_id=options.rp_id,
+        user_verification="required",
+    )
+
+
+def _validate_client_data(value: str) -> None:
+    client_data = decode_json(_decode_base64url(value, max_length=8192), type=dict[str, object])
+    if client_data.get("crossOrigin", False) is not False:
+        raise ValueError("Cross-origin frames are not eligible for this passkey ceremony")

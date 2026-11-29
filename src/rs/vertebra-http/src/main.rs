@@ -27,6 +27,7 @@ use vertebra_http::{
     batcher::{BatchLimit, RequestBatcher},
     config::{ServerConfig, Topology},
     dispatcher::Dispatcher,
+    realtime::{GrantStore, LocalGrantTable, RealtimeIngress},
     routing::{RouteTable, Router},
     server,
 };
@@ -99,6 +100,54 @@ fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResul
     }
 
     Ok(table)
+}
+
+/// Read `app.discovery_documents` into ingress discovery configs.
+///
+/// An app without the attribute yields no documents. An item whose fields cannot be read, or
+/// whose body is not UTF-8, is logged and skipped.
+#[cfg(feature = "python")]
+fn collect_discovery_documents(
+    app: &Bound<'_, PyAny>,
+) -> Vec<vertebra_http::discovery::DiscoveryDocumentConfig> {
+    use vertebra_http::discovery::DiscoveryDocumentConfig;
+
+    fn read_item(item: &Bound<'_, PyAny>) -> PyResult<(String, Vec<u8>, DiscoveryDocumentConfig)> {
+        let path: String = item.getattr("path")?.extract()?;
+        let body: Vec<u8> = item.getattr("body")?.extract()?;
+        let config = DiscoveryDocumentConfig {
+            content_type: item.getattr("content_type")?.extract()?,
+            etag: item.getattr("etag")?.extract()?,
+            headers: item.getattr("headers")?.extract()?,
+            preflight_headers: item.getattr("preflight_headers")?.extract()?,
+            ..DiscoveryDocumentConfig::default()
+        };
+        Ok((path, body, config))
+    }
+
+    let Ok(documents) = app.getattr("discovery_documents") else {
+        return Vec::new();
+    };
+    let Ok(items) = documents.try_iter() else {
+        tracing::warn!("app.discovery_documents is not iterable");
+        return Vec::new();
+    };
+    let mut collected = Vec::new();
+    for item in items {
+        let read = item.and_then(|item| read_item(&item));
+        match read {
+            Ok((path, body, config)) => match String::from_utf8(body) {
+                Ok(body) => collected.push(DiscoveryDocumentConfig {
+                    path,
+                    body,
+                    ..config
+                }),
+                Err(_) => tracing::warn!(%path, "skipping discovery document with non-UTF-8 body"),
+            },
+            Err(error) => tracing::warn!(%error, "skipping unreadable discovery document"),
+        }
+    }
+    collected
 }
 
 /// Spawn the fallback response reader task when running without the Python feature.
@@ -440,6 +489,16 @@ fn extract_offload_json_from_app(app_obj: &Bound<'_, PyAny>) -> Option<String> {
     val.extract::<String>().ok()
 }
 
+const REALTIME_SINGLE_INGRESS_ERROR: &str =
+    "authorized realtime mounts need one ingress process; use --topology shm or --workers 1";
+
+/// Return `true` when realtime mounts would be split across `SO_REUSEPORT` embedded processes.
+fn realtime_needs_single_ingress(config: &ServerConfig) -> bool {
+    !config.realtime_mounts.is_empty()
+        && config.topology == Topology::Embedded
+        && config.workers.count > 1
+}
+
 async fn run_server(
     #[allow(unused_mut)] mut config: ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -455,8 +514,8 @@ async fn run_server(
     #[cfg(feature = "python")]
     let (table, app_path) = {
         let app_path = std::env::var("VERTEBRA_APP").unwrap_or_else(|_| "app:app".to_string());
-        let (table, offload_json) =
-            Python::attach(|py| -> PyResult<(RouteTable, Option<String>)> {
+        let (table, offload_json, discovery_documents) =
+            Python::attach(|py| -> PyResult<(RouteTable, Option<String>, _)> {
                 ensure_embedded_python_path(py)?;
                 let native_mod = py.import("_vertebra")?;
                 let sys = py.import("sys")?;
@@ -477,7 +536,8 @@ async fn run_server(
                 let app_obj = module.getattr(parts[1])?;
                 let extracted_offload = extract_offload_json_from_app(&app_obj);
                 let route_table = build_route_table_from_app(py, &app_obj)?;
-                Ok((route_table, extracted_offload))
+                let documents = collect_discovery_documents(&app_obj);
+                Ok((route_table, extracted_offload, documents))
             })?;
         if std::env::var_os("VERTEBRA_OFFLOAD_CONFIG").is_none()
             && let Some(raw_json) = offload_json
@@ -485,10 +545,18 @@ async fn run_server(
         {
             error!("failed to apply extracted Litestar offload config: {e}");
         }
+        config.discovery.extend(discovery_documents);
         (table, app_path)
     };
 
+    if realtime_needs_single_ingress(&config) {
+        error!("{REALTIME_SINGLE_INGRESS_ERROR}");
+        return Err(REALTIME_SINGLE_INGRESS_ERROR.into());
+    }
+
     let config = Arc::new(config);
+    let realtime_capacity = RealtimeIngress::capacity(&config.realtime_mounts);
+    let mut realtime_grants: Option<Arc<GrantStore>> = None;
 
     #[cfg(not(feature = "python"))]
     let table = {
@@ -558,6 +626,16 @@ async fn run_server(
                     Arc::clone(&dispatcher),
                     server_shutdown_token.clone(),
                 );
+
+                if !config.realtime_mounts.is_empty() {
+                    let table = vertebra_core::realtime::SharedGrantTable::create(
+                        &format!("vertebra-rtg-{}", std::process::id()),
+                        realtime_capacity,
+                    )
+                    .map_err(|err| format!("failed to create realtime grant region: {err}"))?;
+                    factory.set_realtime_grants_env(Some(table.env_value()));
+                    realtime_grants = Some(Arc::new(GrantStore::Shared(table)));
+                }
 
                 let children = factory
                     .spawn_all(&app_path, &config.workers.python_bin)
@@ -634,6 +712,21 @@ async fn run_server(
         info!(bind = %config.bind, "vertebra-server starting (no python)");
     }
 
+    if realtime_grants.is_none() && !config.realtime_mounts.is_empty() {
+        let store = Arc::new(GrantStore::Local(LocalGrantTable::new(realtime_capacity)));
+        if let Some(bridge) = BatchBridge::get() {
+            let sink_store = Arc::downgrade(&store);
+            bridge.set_realtime_grant_sink(Arc::new(move |record| {
+                sink_store
+                    .upgrade()
+                    .map_or(vertebra_core::realtime::GrantPut::Full, |store| {
+                        store.put(record, vertebra_core::realtime::unix_now_ms())
+                    })
+            }));
+        }
+        realtime_grants = Some(store);
+    }
+
     #[cfg(feature = "python")]
     let embedded_consumers = embedded_workers
         .as_ref()
@@ -653,7 +746,41 @@ async fn run_server(
         16384,
     );
 
-    let state = server::ServerState::new(router, dispatcher, Arc::clone(&config), collector_shards);
+    let mut state =
+        server::ServerState::new(router, dispatcher, Arc::clone(&config), collector_shards);
+    if let Some(grants) = realtime_grants.as_ref() {
+        state = state.with_realtime(Arc::new(RealtimeIngress::new(
+            &config.realtime_mounts,
+            Arc::clone(grants),
+        )));
+    }
+
+    #[cfg(all(feature = "python", unix))]
+    if let Some(shm) = state.dispatcher.shm_dispatcher() {
+        let broker = Arc::downgrade(&state.pubsub_broker);
+        shm.set_pubsub_sink(Arc::new(
+            move |topic: &str, payload: bytes::Bytes, idempotency_key: Option<&str>| {
+                if let Some(broker) = broker.upgrade() {
+                    broker.pubsub_publish(topic, payload, idempotency_key);
+                }
+            },
+        ));
+    }
+
+    #[cfg(all(feature = "python", unix))]
+    if let Some(factory) = shm_factory.as_ref() {
+        let lease_table = Arc::clone(factory.lock().unwrap().broker_table());
+        state
+            .sse_hub
+            .set_detach_sink(Arc::new(move |channel: &str, topic: &str| {
+                lease_table.publish_channel(
+                    channel.as_bytes(),
+                    topic.as_bytes(),
+                    vertebra_core::broker::monotonic_now_ns(),
+                    None,
+                )
+            }));
+    }
 
     #[cfg(all(feature = "python", unix))]
     let pubsub_forwarder = shm_factory.as_ref().map(|factory| {
@@ -661,6 +788,14 @@ async fn run_server(
         state
             .pubsub_broker
             .spawn_shm_channel_forwarder(broker_table, server_shutdown_token.clone())
+    });
+
+    #[cfg(all(feature = "python", unix))]
+    let discovery_forwarder = shm_factory.as_ref().map(|factory| {
+        let broker_table = Arc::clone(factory.lock().unwrap().broker_table());
+        state
+            .discovery_cache
+            .spawn_shm_withdraw_forwarder(broker_table, server_shutdown_token.clone())
     });
 
     let shutdown_token_for_loop = server_shutdown_token.clone();
@@ -680,10 +815,24 @@ async fn run_server(
         && let Some(bridge) = BatchBridge::get()
     {
         bridge.clear_webtransport_sink();
+        bridge.clear_discovery_sink();
+    }
+    if let Some(bridge) = BatchBridge::get() {
+        bridge.clear_realtime_grant_sink();
+    }
+    if let Some(grants) = realtime_grants
+        && let GrantStore::Shared(table) = &*grants
+    {
+        table.unlink();
     }
 
     #[cfg(all(feature = "python", unix))]
     if let Some(handle) = pubsub_forwarder {
+        let _ = handle.await;
+    }
+
+    #[cfg(all(feature = "python", unix))]
+    if let Some(handle) = discovery_forwarder {
         let _ = handle.await;
     }
 
@@ -745,6 +894,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     config
         .validate_http3()
         .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+
+    #[cfg(all(feature = "python", unix))]
+    if realtime_needs_single_ingress(&config) && !is_embedded_child {
+        error!("{REALTIME_SINGLE_INGRESS_ERROR}");
+        return Err(REALTIME_SINGLE_INGRESS_ERROR.into());
+    }
 
     #[cfg(all(feature = "python", unix))]
     if config.topology == Topology::Embedded && config.workers.count > 1 && !is_embedded_child {

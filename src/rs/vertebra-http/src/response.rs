@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
-use http_body_util::{Either, Full};
+use http_body_util::Either;
 use hyper::Request;
 use hyper::body::{Body, Incoming};
 use hyper::upgrade::OnUpgrade;
@@ -23,6 +23,7 @@ use tracing::{debug, warn};
 use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
 
 use crate::access_log::AccessLogEntry;
+use crate::assets::{AssetBody, StaticAssetResponse, stream_file};
 use crate::backpressure::{BackpressureMetricsSnapshot, CircuitState, RejectionReason};
 use crate::batcher::{PendingRequest, PendingResponse, http_version_tag, method_tag};
 use crate::compression::CompressionOffloadConfig;
@@ -39,8 +40,10 @@ use crate::multipart::parse_multipart_body;
 use crate::payload::{
     PayloadError, collect_bounded_body, decode_buffered_body, is_active_content_encoding,
 };
-use crate::routing::{RouterError, ZPAGES_HANDLER_ID};
-use crate::server::ServerState;
+use crate::pubsub::is_private_topic;
+use crate::realtime::handle_realtime_upgrade;
+use crate::routing::{RouteResolution, ZPAGES_HANDLER_ID};
+use crate::server::{ServerState, StaticAssetMount};
 use crate::ws_mount::{
     WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_handshake_response,
     client_offers_permessage_deflate, is_websocket_upgrade_parts, negotiate_subprotocol,
@@ -77,7 +80,7 @@ pub async fn handle_with_peer(
     peer: SocketAddr,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, None, state).await
+    handle_with_peer_inner(req, peer, None, false, state).await
 }
 
 /// Top-level request handler pinned to a per-connection collector shard.
@@ -87,13 +90,26 @@ pub async fn handle_with_peer_shard(
     collector_shard: usize,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, Some(collector_shard), state).await
+    handle_with_peer_inner(req, peer, Some(collector_shard), false, state).await
+}
+
+/// Top-level request handler for a TLS connection pinned to a per-connection collector shard.
+///
+/// Requests carry [`vertebra_core::protocol::flags::TLS`], so Python sees `https`/`wss`.
+pub async fn handle_tls_with_peer_shard(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    collector_shard: usize,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
+    handle_with_peer_inner(req, peer, Some(collector_shard), true, state).await
 }
 
 async fn handle_with_peer_inner(
     mut req: Request<Incoming>,
     peer: SocketAddr,
     collector_shard: Option<usize>,
+    secure: bool,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
     if state.config.dev_mode && hmr::is_hmr_path(req.uri().path()) {
@@ -112,12 +128,15 @@ async fn handle_with_peer_inner(
         on_upgrade,
         peer.ip(),
         collector_shard,
+        secure,
         state,
     )
     .await
 }
 
 /// Shared ingress request handler for protocols supplying pre-buffered request bodies (HTTP/3 QUIC).
+///
+/// HTTP/3 always runs over TLS, so every request carries [`vertebra_core::protocol::flags::TLS`].
 pub async fn handle_buffered(
     req: Request<Bytes>,
     state: Arc<ServerState>,
@@ -129,6 +148,7 @@ pub async fn handle_buffered(
         None,
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         None,
+        true,
         state,
     )
     .await
@@ -140,10 +160,19 @@ async fn dispatch_request(
     on_upgrade: Option<OnUpgrade>,
     peer_ip: IpAddr,
     collector_shard: Option<usize>,
+    secure: bool,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    let mut resp =
-        dispatch_request_inner(parts, body, on_upgrade, peer_ip, collector_shard, &state).await;
+    let mut resp = dispatch_request_inner(
+        parts,
+        body,
+        on_upgrade,
+        peer_ip,
+        collector_shard,
+        secure,
+        &state,
+    )
+    .await;
     if let Some(port) = state.http3_port {
         crate::http3::inject_alt_svc_header(
             resp.headers_mut(),
@@ -154,12 +183,91 @@ async fn dispatch_request(
     Ok(resp)
 }
 
+fn static_asset_response(
+    asset: StaticAssetResponse,
+    request: &http::request::Parts,
+    mount: Option<&StaticAssetMount>,
+    is_frontend: bool,
+    state: &ServerState,
+) -> HttpResponse {
+    let (mut parts, body) = asset.response.into_parts();
+    if let Some(mount) = mount {
+        for (name, value) in &mount.headers {
+            parts.headers.insert(name.clone(), value.clone());
+        }
+        if mount.send_as_attachment {
+            parts.headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment"),
+            );
+        }
+    }
+    if let Some(cors) = &state.cors
+        && let Some(origin) = request
+            .headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+    {
+        cors.apply_response_headers(origin, &mut parts.headers);
+    }
+    if is_frontend {
+        state.config.cross_origin_isolation.apply(
+            request.uri.path(),
+            asset.mime,
+            &request.headers,
+            parts.status,
+            &mut parts.headers,
+        );
+    }
+    let body = match body {
+        _ if request.method == Method::HEAD => full_body(Bytes::new()),
+        AssetBody::Empty => full_body(Bytes::new()),
+        AssetBody::Bytes(bytes) => full_body(bytes),
+        AssetBody::File { path, start, len } => stream_file(path, start, len),
+    };
+    Response::from_parts(parts, body)
+}
+
+fn accepts_spa_fallback(path: &str, headers: &http::HeaderMap) -> bool {
+    if path == "/" {
+        return true;
+    }
+    if path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.contains('.'))
+    {
+        return false;
+    }
+    if let Some(destination) = headers
+        .get("sec-fetch-dest")
+        .and_then(|value| value.to_str().ok())
+    {
+        return matches!(destination, "document" | "frame" | "iframe");
+    }
+    headers.get_all(header::ACCEPT).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value.split(',').any(|range| {
+                let mut parameters = range.split(';');
+                parameters
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/html"))
+                    && !parameters
+                        .filter_map(|parameter| parameter.trim().strip_prefix("q="))
+                        .any(|quality| quality.parse::<f32>().is_ok_and(|quality| quality <= 0.0))
+            })
+        })
+    })
+}
+
 async fn dispatch_request_inner(
     mut parts: http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
     peer_ip: IpAddr,
     collector_shard: Option<usize>,
+    secure: bool,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
     // Health endpoint sits above routing and backpressure so probes always
@@ -204,25 +312,22 @@ async fn dispatch_request_inner(
         };
     }
 
-    // Zero-GIL `/.well-known/*` discovery cache.
-    if req_path.starts_with("/.well-known/") && matches!(parts.method, Method::GET | Method::HEAD) {
-        let inm = parts
-            .headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok());
-        if let Some(disc) = state.discovery_cache.serve(req_path, inm) {
-            let resp_body = if parts.method == Method::HEAD {
-                Bytes::new()
-            } else {
-                disc.body
-            };
-            let mut resp = Response::builder()
-                .status(disc.status)
-                .body(full_body(resp_body))
-                .unwrap();
-            *resp.headers_mut() = disc.headers;
-            return resp;
-        }
+    // Zero-GIL discovery document cache; `If-None-Match` is read only for paths it may serve.
+    if state.discovery_cache.may_serve(req_path)
+        && matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && let Some(disc) = state.discovery_cache.serve(
+            &parts.method,
+            req_path,
+            parts
+                .headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok()),
+        )
+    {
+        let mut resp = Response::new(full_body(disc.body));
+        *resp.status_mut() = disc.status;
+        *resp.headers_mut() = disc.headers;
+        return resp;
     }
 
     // Native Rust SSE topic subscription fastpath (`/__vertebra/sse/{topic}`).
@@ -230,6 +335,9 @@ async fn dispatch_request_inner(
         && let Some(topic) = req_path.strip_prefix("/__vertebra/sse/")
         && !topic.is_empty()
     {
+        if names_private_topic(topic) {
+            return error_response(StatusCode::NOT_FOUND, "Not Found");
+        }
         let last_event_id = parts
             .headers
             .get("last-event-id")
@@ -241,6 +349,14 @@ async fn dispatch_request_inner(
 
     // Native Rust RFC 6455 WebSocket pub/sub mount (`/__vertebra/ws/{topic}` and `ServerState::ws_mounts`).
     if parts.headers.contains_key(header::UPGRADE) {
+        if let Some(realtime) = state.realtime.as_ref()
+            && let Some((mount, topic)) = realtime.match_mount(req_path)
+        {
+            return Box::pin(handle_realtime_upgrade(
+                &parts, on_upgrade, peer_ip, secure, mount, topic, state,
+            ))
+            .await;
+        }
         if let Some(ws_mount) = match_ws_mount(req_path, state) {
             if is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers) {
                 return handle_ws_upgrade(&parts, on_upgrade, ws_mount, state).await;
@@ -325,36 +441,28 @@ async fn dispatch_request_inner(
 
     // Zero-GIL static asset mount offload.
     if !state.static_mounts.is_empty() && matches!(parts.method, Method::GET | Method::HEAD) {
+        let policy = &state.config.cross_origin_isolation;
         for mount in &state.static_mounts {
             if let Some(rel_path) = mount.match_relative_path(req_path) {
+                let is_frontend = policy.enabled() && mount.path_prefix == policy.frontend_prefix;
                 for manager in &mount.managers {
-                    if let Some(static_resp) =
-                        manager.serve_static_request(rel_path, &parts.headers).await
+                    if let Some(asset) = manager
+                        .serve_static_representation(
+                            rel_path,
+                            &parts.headers,
+                            true,
+                            is_frontend,
+                            parts.method == Method::HEAD,
+                        )
+                        .await
                     {
-                        let (mut resp_parts, full) = static_resp.into_parts();
-                        for (name, val) in &mount.headers {
-                            resp_parts.headers.insert(name.clone(), val.clone());
-                        }
-                        if mount.send_as_attachment {
-                            resp_parts.headers.insert(
-                                header::CONTENT_DISPOSITION,
-                                HeaderValue::from_static("attachment"),
-                            );
-                        }
-                        if let Some(ref cors) = state.cors
-                            && let Some(origin) = parts
-                                .headers
-                                .get(header::ORIGIN)
-                                .and_then(|v| v.to_str().ok())
-                        {
-                            cors.apply_response_headers(origin, &mut resp_parts.headers);
-                        }
-                        let resp_body = if parts.method == Method::HEAD {
-                            Either::Left(Full::new(Bytes::new()))
-                        } else {
-                            Either::Left(full)
-                        };
-                        return Response::from_parts(resp_parts, resp_body);
+                        return static_asset_response(
+                            asset,
+                            &parts,
+                            Some(mount),
+                            is_frontend,
+                            state,
+                        );
                     }
                 }
             }
@@ -399,15 +507,44 @@ async fn dispatch_request_inner(
     let path = parts.uri.path();
 
     // 1. Route lookup.
-    let route_match = match state.router.lookup_method(method, path) {
-        Ok(m) => m,
-        Err(RouterError::NotFound { .. }) => {
+    let route_match = match state.router.resolve_method(method, path) {
+        RouteResolution::Matched(m) => m,
+        RouteResolution::NotFound => {
+            let policy = &state.config.cross_origin_isolation;
+            if let Some(proxy) = state.frontend_dev_proxy.as_ref()
+                && let Some(relative) = policy.relative_path(path)
+                && let Some(asset) = proxy
+                    .serve(
+                        &parts,
+                        relative,
+                        !policy.is_shared(path) && accepts_spa_fallback(relative, &parts.headers),
+                        policy,
+                    )
+                    .await
+            {
+                return static_asset_response(asset, &parts, None, false, state);
+            }
+            if matches!(parts.method, Method::GET | Method::HEAD)
+                && let Some(manager) = state.frontend_assets.as_ref()
+                && let Some(relative) = policy.relative_path(path)
+                && let Some(asset) = manager
+                    .serve_static_representation(
+                        relative,
+                        &parts.headers,
+                        !policy.is_shared(path) && accepts_spa_fallback(relative, &parts.headers),
+                        true,
+                        parts.method == Method::HEAD,
+                    )
+                    .await
+            {
+                return static_asset_response(asset, &parts, None, true, state);
+            }
             return Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .body(full_body(Bytes::from_static(b"Not Found")))
                 .unwrap();
         }
-        Err(RouterError::MethodNotAllowed { allowed, .. }) => {
+        RouteResolution::MethodNotAllowed(allowed) => {
             return Response::builder()
                 .status(StatusCode::METHOD_NOT_ALLOWED)
                 .header("allow", allowed.join(", "))
@@ -417,6 +554,7 @@ async fn dispatch_request_inner(
     };
 
     let handler_id = route_match.handler_id;
+    let path_params = route_match.encoded_params();
     debug!(handler_id, method = %method, path, "routed request");
 
     // 2. Collect bounded body and optionally decompress Content-Encoding.
@@ -595,10 +733,15 @@ async fn dispatch_request_inner(
         handler_id,
         method_tag: method_tag(method),
         http_version_tag: http_version_tag(parts.version),
-        flags: vertebra_core::protocol::flags::NONE,
+        flags: if secure {
+            vertebra_core::protocol::flags::TLS
+        } else {
+            vertebra_core::protocol::flags::NONE
+        },
         path_and_query,
         headers_mp,
         body: body_bytes,
+        path_params,
         reply: reply_tx,
     };
 
@@ -821,10 +964,21 @@ struct ResolvedWsMount<'a> {
     config: &'a WsConfig,
 }
 
+/// Return `true` when a raw or percent-encoded request topic names the private namespace.
+fn names_private_topic(topic: &str) -> bool {
+    is_private_topic(topic)
+        || topic
+            .get(..3)
+            .is_some_and(|escape| escape.eq_ignore_ascii_case("%00"))
+}
+
 fn match_ws_mount<'a>(req_path: &'a str, state: &'a ServerState) -> Option<ResolvedWsMount<'a>> {
     if let Some(topic) = req_path.strip_prefix("/__vertebra/ws/")
         && !topic.is_empty()
     {
+        if names_private_topic(topic) {
+            return None;
+        }
         return Some(ResolvedWsMount {
             topic,
             allowed_origins: &state.ws_allowed_origins,
@@ -1075,37 +1229,39 @@ fn build_zpage_pending(path: &'static str) -> (PendingRequest, oneshot::Receiver
         path_and_query: PathAndQuery::from_static(path),
         headers_mp: Bytes::new(),
         body: Bytes::new(),
+        path_params: Bytes::new(),
         reply: tx,
     };
     (pending, rx)
 }
 
-enum CancelTarget<'a> {
+pub(crate) enum CancelTarget<'a> {
     Bridge(&'a BridgeCorrelation),
     Shm(&'a ShmDispatcher),
 }
 
-struct CorrelationCancelGuard<'a> {
+/// Cancels an in-flight correlation on drop unless disarmed after its reply arrives.
+pub(crate) struct CorrelationCancelGuard<'a> {
     target: CancelTarget<'a>,
     cid: Option<u64>,
 }
 
 impl<'a> CorrelationCancelGuard<'a> {
-    fn bridge(corr: &'a BridgeCorrelation, cid: u64) -> Self {
+    pub(crate) fn bridge(corr: &'a BridgeCorrelation, cid: u64) -> Self {
         Self {
             target: CancelTarget::Bridge(corr),
             cid: Some(cid),
         }
     }
 
-    fn shm(shm: &'a ShmDispatcher, cid: u64) -> Self {
+    pub(crate) fn shm(shm: &'a ShmDispatcher, cid: u64) -> Self {
         Self {
             target: CancelTarget::Shm(shm),
             cid: Some(cid),
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.cid = None;
     }
 }
@@ -1379,9 +1535,11 @@ mod tests {
     use vertebra_core::transport::BatchSnapshot;
     use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
 
+    use crate::assets::{CrossOriginIsolationMode, CrossOriginIsolationPolicy};
     use crate::backpressure::BackpressureConfig;
     use crate::batcher::Batch;
-    use crate::config::ServerConfig;
+    use crate::config::{ServerConfig, StaticMountConfig};
+    use crate::discovery::DiscoveryDocumentConfig;
     use crate::dispatcher::{Dispatcher, ShmDispatcher};
     use crate::routing::{RouteEntry, Router, ZPAGES_HANDLER_ID, handler_id};
     use crate::zpages::{ZPagesConfig, ZPagesRequest};
@@ -1392,6 +1550,436 @@ mod tests {
             .await
             .expect("collect response body")
             .to_bytes()
+    }
+
+    fn isolation_state(config: ServerConfig, entries: Vec<RouteEntry>) -> Arc<ServerState> {
+        let (dispatcher, _) = Dispatcher::new_direct(16);
+        Arc::new(ServerState::new(
+            Arc::new(Router::from_entries(entries).unwrap()),
+            Arc::new(dispatcher),
+            Arc::new(config),
+            Vec::new(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn discovery_documents_answer_get_head_options_and_conditional_requests() {
+        let preflight = vec![
+            ("access-control-allow-origin".to_owned(), "*".to_owned()),
+            ("allow".to_owned(), "GET, HEAD, OPTIONS".to_owned()),
+        ];
+        let documents = [
+            (
+                "/mcp/server-card",
+                r#"{"name":"vertebra"}"#,
+                "application/mcp-server-card+json",
+            ),
+            (
+                "/.well-known/ai-catalog.json",
+                r#"{"entries":[]}"#,
+                "application/json",
+            ),
+        ];
+        let state = isolation_state(
+            ServerConfig {
+                discovery: documents
+                    .iter()
+                    .map(|(path, body, content_type)| DiscoveryDocumentConfig {
+                        path: (*path).to_owned(),
+                        body: (*body).to_owned(),
+                        content_type: (*content_type).to_owned(),
+                        headers: vec![("access-control-allow-origin".to_owned(), "*".to_owned())],
+                        preflight_headers: preflight.clone(),
+                        ..DiscoveryDocumentConfig::default()
+                    })
+                    .chain([DiscoveryDocumentConfig {
+                        path: "/rejected?query".to_owned(),
+                        ..DiscoveryDocumentConfig::default()
+                    }])
+                    .collect(),
+                ..ServerConfig::default()
+            },
+            Vec::new(),
+        );
+        let send = |method: Method, path: &'static str, if_none_match: Option<String>| {
+            let state = Arc::clone(&state);
+            async move {
+                let mut request = Request::builder().method(method).uri(path);
+                if let Some(value) = if_none_match {
+                    request = request.header(header::IF_NONE_MATCH, value);
+                }
+                handle_buffered(request.body(Bytes::new()).unwrap(), state)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        for (path, body, content_type) in documents {
+            let get = send(Method::GET, path, None).await;
+            assert_eq!(get.status(), StatusCode::OK, "{path}");
+            assert_eq!(get.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(get.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+            assert_eq!(
+                get.headers()[header::CACHE_CONTROL],
+                "public, max-age=60, must-revalidate"
+            );
+            let etag = get.headers()[header::ETAG].to_str().unwrap().to_owned();
+            assert_eq!(read_http_body(get).await, body.as_bytes());
+
+            let head = send(Method::HEAD, path, None).await;
+            assert_eq!(head.status(), StatusCode::OK, "{path}");
+            assert_eq!(head.headers()[header::ETAG], etag.as_str());
+            assert!(read_http_body(head).await.is_empty());
+
+            let options = send(Method::OPTIONS, path, None).await;
+            assert_eq!(options.status(), StatusCode::NO_CONTENT, "{path}");
+            assert_eq!(options.headers()[header::ALLOW], "GET, HEAD, OPTIONS");
+            assert!(!options.headers().contains_key(header::ETAG));
+            assert!(read_http_body(options).await.is_empty());
+
+            let conditional = send(Method::GET, path, Some(format!("\"other\", W/{etag}"))).await;
+            assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED, "{path}");
+            assert_eq!(conditional.headers()[header::ETAG], etag.as_str());
+            assert!(read_http_body(conditional).await.is_empty());
+        }
+
+        for (method, path) in [
+            (Method::GET, "/rejected"),
+            (Method::GET, "/mcp/unregistered"),
+            (Method::GET, "/.well-known/unregistered"),
+        ] {
+            let miss = send(method, path, None).await;
+            assert_eq!(miss.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_cross_origin_isolation_applies_to_native_assets_and_conditional_replies() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("index.html"), "<html>Frontend</html>").unwrap();
+        std::fs::write(
+            directory.path().join("worker.js"),
+            "self.onmessage = () => {};",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("script.js"), "export {};").unwrap();
+        std::fs::write(directory.path().join("module.wasm"), b"wasm").unwrap();
+        for suffix in ["gz", "br", "zst"] {
+            std::fs::write(
+                directory.path().join(format!("module.wasm.{suffix}")),
+                b"compressed wasm",
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(directory.path().join("shared")).unwrap();
+        std::fs::write(directory.path().join("shared/style.css"), "body {}").unwrap();
+
+        for (mode, coep) in [
+            (CrossOriginIsolationMode::RequireCorp, "require-corp"),
+            (CrossOriginIsolationMode::Credentialless, "credentialless"),
+        ] {
+            let config = ServerConfig {
+                frontend_asset_dir: Some(directory.path().to_string_lossy().into_owned()),
+                cross_origin_isolation: CrossOriginIsolationPolicy {
+                    mode,
+                    frontend_prefix: "/site".into(),
+                    worker_paths: vec!["/site/worker.js".into()],
+                    shared_asset_prefixes: vec!["/site/shared".into()],
+                },
+                ..ServerConfig::default()
+            };
+            let state = isolation_state(
+                config,
+                vec![RouteEntry {
+                    method: "POST".into(),
+                    path: "/site/api".into(),
+                    handler_id: handler_id("POST", "/site/api"),
+                }],
+            );
+
+            for (method, path) in [("GET", "/site/index.html"), ("HEAD", "/site/nested")] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Bytes::new())
+                    .unwrap();
+                let response = handle_buffered(request, Arc::clone(&state)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.headers()["cross-origin-opener-policy"],
+                    "same-origin"
+                );
+                assert_eq!(response.headers()["cross-origin-embedder-policy"], coep);
+                assert_eq!(
+                    response.headers()["cross-origin-resource-policy"],
+                    "same-origin"
+                );
+                let etag = response.headers()[header::ETAG].clone();
+                if method == "HEAD" {
+                    assert!(read_http_body(response).await.is_empty());
+                }
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::ACCEPT, "text/html")
+                    .header(header::IF_NONE_MATCH, etag)
+                    .body(Bytes::new())
+                    .unwrap();
+                let response = handle_buffered(request, Arc::clone(&state)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(
+                    response.headers()["cross-origin-opener-policy"],
+                    "same-origin"
+                );
+                assert_eq!(response.headers()["cross-origin-embedder-policy"], coep);
+                assert_eq!(
+                    response.headers()["cross-origin-resource-policy"],
+                    "same-origin"
+                );
+            }
+
+            for (path, destination, expect_coep) in [
+                ("/site/worker.js", "empty", true),
+                ("/site/script.js", "worker", true),
+                ("/site/script.js", "script", false),
+            ] {
+                let request = Request::builder()
+                    .uri(path)
+                    .header("sec-fetch-dest", destination)
+                    .body(Bytes::new())
+                    .unwrap();
+                let response = handle_buffered(request, Arc::clone(&state)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("cross-origin-opener-policy")
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("cross-origin-embedder-policy")
+                        .and_then(|v| v.to_str().ok()),
+                    expect_coep.then_some(coep)
+                );
+                assert_eq!(
+                    response.headers()["cross-origin-resource-policy"],
+                    "same-origin"
+                );
+                if path == "/site/script.js" {
+                    assert!(
+                        response
+                            .headers()
+                            .get_all(header::VARY)
+                            .iter()
+                            .any(|v| v == "Sec-Fetch-Dest")
+                    );
+                }
+            }
+
+            for (encoding, expected) in [
+                ("identity", None),
+                ("gzip", Some("gzip")),
+                ("br", Some("br")),
+                ("zstd", Some("zstd")),
+            ] {
+                let request = Request::builder()
+                    .uri("/site/module.wasm")
+                    .header(header::ACCEPT_ENCODING, encoding)
+                    .body(Bytes::new())
+                    .unwrap();
+                let response = handle_buffered(request, Arc::clone(&state)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "application/wasm");
+                assert_eq!(
+                    response.headers()["cross-origin-resource-policy"],
+                    "same-origin"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CONTENT_ENCODING)
+                        .and_then(|v| v.to_str().ok()),
+                    expected
+                );
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("cross-origin-embedder-policy")
+                );
+            }
+
+            for (path, expected) in [
+                ("/site/shared/style.css", StatusCode::OK),
+                ("/site/api", StatusCode::METHOD_NOT_ALLOWED),
+                ("/site/missing.json", StatusCode::NOT_FOUND),
+                ("/site-admin/index.html", StatusCode::NOT_FOUND),
+            ] {
+                let request = Request::builder()
+                    .uri(path)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Bytes::new())
+                    .unwrap();
+                let response = handle_buffered(request, Arc::clone(&state)).await.unwrap();
+                assert_eq!(response.status(), expected);
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("cross-origin-resource-policy")
+                );
+            }
+        }
+    }
+
+    fn frontend_state(directory: &std::path::Path, dev_mode: bool) -> Arc<ServerState> {
+        isolation_state(
+            ServerConfig {
+                frontend_asset_dir: Some(directory.to_string_lossy().into_owned()),
+                cross_origin_isolation: CrossOriginIsolationPolicy {
+                    mode: CrossOriginIsolationMode::RequireCorp,
+                    frontend_prefix: "/site".into(),
+                    ..CrossOriginIsolationPolicy::default()
+                },
+                dev_mode,
+                ..ServerConfig::default()
+            },
+            Vec::new(),
+        )
+    }
+
+    async fn frontend_get(
+        state: &Arc<ServerState>,
+        method: Method,
+        path: &str,
+        accept: &str,
+    ) -> HttpResponse {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::ACCEPT, accept)
+            .body(Bytes::new())
+            .unwrap();
+        handle_buffered(request, Arc::clone(state)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn frontend_miss_does_not_fall_back_for_asset_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join(".vite")).unwrap();
+        std::fs::write(
+            directory.path().join(".vite/manifest.json"),
+            r#"{"index.html":{"file":"assets/index-a1.js","css":["assets/index-a1.css"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("index.html"), "<html>Frontend</html>").unwrap();
+        let state = frontend_state(directory.path(), false);
+        assert!(state.frontend_assets.as_ref().unwrap().is_indexed());
+
+        let miss = frontend_get(&state, Method::GET, "/site/missing.json", "text/html").await;
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+        let navigation = frontend_get(&state, Method::GET, "/site/nested", "text/html").await;
+        assert_eq!(navigation.status(), StatusCode::OK);
+        assert_eq!(navigation.headers().get_all(header::LINK).iter().count(), 2);
+        assert_eq!(
+            read_http_body(navigation).await,
+            Bytes::from_static(b"<html>Frontend</html>")
+        );
+    }
+
+    #[tokio::test]
+    async fn dev_mode_serves_files_created_after_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("index.html"), "<html></html>").unwrap();
+        let state = frontend_state(directory.path(), true);
+        assert!(!state.frontend_assets.as_ref().unwrap().is_indexed());
+        std::fs::write(directory.path().join("late.js"), "export {};").unwrap();
+        let late = frontend_get(&state, Method::GET, "/site/late.js", "*/*").await;
+        assert_eq!(late.status(), StatusCode::OK);
+        assert_eq!(
+            read_http_body(late).await,
+            Bytes::from_static(b"export {};")
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_asset_body_matches_file_and_content_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
+        std::fs::write(directory.path().join("module.wasm"), &payload).unwrap();
+        let state = frontend_state(directory.path(), false);
+
+        let response = frontend_get(&state, Method::GET, "/site/module.wasm", "*/*").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            payload.len().to_string().as_str()
+        );
+        assert!(matches!(response.body(), Either::Right(_)));
+        assert_eq!(read_http_body(response).await, payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn head_on_large_asset_has_headers_and_empty_body() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("module.wasm"),
+            vec![7u8; 4 * 1024 * 1024],
+        )
+        .unwrap();
+        let state = frontend_state(directory.path(), false);
+
+        let response = frontend_get(&state, Method::HEAD, "/site/module.wasm", "*/*").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "4194304");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/wasm");
+        assert!(response.headers().contains_key(header::ETAG));
+        assert!(read_http_body(response).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn static_mount_conflicts_use_one_scoped_policy_and_leave_default_headers_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("index.html"), "<html>Frontend</html>").unwrap();
+        let mount = StaticMountConfig {
+            path_prefix: "/site".into(),
+            directories: vec![directory.path().to_string_lossy().into_owned()],
+            headers: [("cross-origin-embedder-policy".into(), "unsafe-none".into())].into(),
+            ..StaticMountConfig::default()
+        };
+        for (mode, expected) in [
+            (CrossOriginIsolationMode::Off, "unsafe-none"),
+            (CrossOriginIsolationMode::RequireCorp, "require-corp"),
+        ] {
+            let state = isolation_state(
+                ServerConfig {
+                    cross_origin_isolation: CrossOriginIsolationPolicy {
+                        mode,
+                        frontend_prefix: "/site".into(),
+                        ..CrossOriginIsolationPolicy::default()
+                    },
+                    static_mounts: vec![mount.clone()],
+                    ..ServerConfig::default()
+                },
+                Vec::new(),
+            );
+            let request = Request::builder().uri("/site").body(Bytes::new()).unwrap();
+            let response = handle_buffered(request, state).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let embedder: Vec<_> = response
+                .headers()
+                .get_all("cross-origin-embedder-policy")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            assert_eq!(embedder, vec![expected]);
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key("cross-origin-opener-policy"),
+                mode != CrossOriginIsolationMode::Off
+            );
+        }
     }
 
     fn make_direct_state(
@@ -1846,6 +2434,7 @@ mod tests {
             None,
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             Some(1),
+            false,
             Arc::clone(&state),
         ));
         let pending = rx1

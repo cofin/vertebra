@@ -1,6 +1,7 @@
 //! Bounded progressive response delivery shared by embedded and SHM dispatchers.
 
 use std::convert::Infallible;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -10,9 +11,17 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
+use vertebra_core::sse_control::{decode_attach_request, decode_topic_op};
 
 use crate::body::PendingResponse;
 use crate::response::encode_response_headers;
+use crate::sse::{AttachOutcome, SseHub};
+
+const SSE_DEFAULT_HEADERS: [(&[u8], &[u8]); 3] = [
+    (b"content-type", b"text/event-stream"),
+    (b"cache-control", b"no-cache, no-transform"),
+    (b"x-accel-buffering", b"no"),
+];
 
 type FrameSender = mpsc::Sender<Result<Frame<Bytes>, Infallible>>;
 
@@ -23,6 +32,9 @@ struct StreamEntry {
     cancelled: CancellationToken,
 }
 
+/// Receiver of `(worker, request_id)` for a worker-owned stream whose client went away.
+pub type StreamCloseSink = Arc<dyn Fn(u32, u64) + Send + Sync>;
+
 /// Default bounded per-stream frame queue capacity.
 pub const DEFAULT_STREAM_QUEUE_DEPTH: usize = 64;
 
@@ -30,6 +42,8 @@ pub const DEFAULT_STREAM_QUEUE_DEPTH: usize = 64;
 pub struct ResponseStreamRegistry {
     streams: DashMap<u64, StreamEntry>,
     capacity: usize,
+    close_sink: RwLock<Option<StreamCloseSink>>,
+    hub: OnceLock<Arc<SseHub>>,
 }
 
 impl Default for ResponseStreamRegistry {
@@ -44,6 +58,108 @@ impl ResponseStreamRegistry {
         Self {
             streams: DashMap::new(),
             capacity: capacity.max(1),
+            close_sink: RwLock::new(None),
+            hub: OnceLock::new(),
+        }
+    }
+
+    /// Route SSE hub control frames to `hub`. Returns `false` when a hub is already bound.
+    pub fn bind_hub(&self, hub: Arc<SseHub>) -> bool {
+        self.hub.set(hub).is_ok()
+    }
+
+    /// Apply a hub publish frame, or complete an attach frame with a hub subscription.
+    fn route_hub(
+        &self,
+        frame: ResponseStreamFrame,
+        complete: impl FnOnce(u64, PendingResponse) -> bool,
+    ) -> StreamDelivery {
+        let hub = self.hub.get();
+        if frame.is_sse_publish() {
+            let Some(hub) = hub else {
+                debug!("SSE hub publish dropped: no hub bound");
+                return StreamDelivery::Accepted;
+            };
+            match decode_topic_op(&frame.headers_raw) {
+                Some(op) => hub.apply(op, frame.body),
+                None => warn!("SSE hub publish dropped: undecodable topic operation"),
+            }
+            return StreamDelivery::Accepted;
+        }
+        let response = match hub {
+            None => Self::status_only(503),
+            Some(hub) => match decode_attach_request(&frame.body) {
+                None => {
+                    warn!(
+                        id = frame.request_id,
+                        "SSE hub attach failed: undecodable request"
+                    );
+                    Self::status_only(500)
+                }
+                Some(request) => match hub.attach(request) {
+                    AttachOutcome::Stream(rx) => {
+                        let mut headers = frame
+                            .iter_headers()
+                            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                            .collect::<Vec<_>>();
+                        for (name, value) in SSE_DEFAULT_HEADERS {
+                            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                                headers.push((name.to_vec(), value.to_vec()));
+                            }
+                        }
+                        PendingResponse::streaming(
+                            frame.status,
+                            encode_response_headers(&headers),
+                            rx,
+                        )
+                    }
+                    AttachOutcome::Rejected { status, body } => PendingResponse::unary(
+                        status,
+                        encode_response_headers(&[(
+                            b"content-type".to_vec(),
+                            b"application/json".to_vec(),
+                        )]),
+                        body,
+                    ),
+                    AttachOutcome::NotFound => Self::status_only(404),
+                },
+            },
+        };
+        if complete(frame.request_id, response) {
+            StreamDelivery::Accepted
+        } else {
+            StreamDelivery::Closed
+        }
+    }
+
+    fn status_only(status: u16) -> PendingResponse {
+        PendingResponse::unary(status, encode_response_headers(&[]), Bytes::new())
+    }
+
+    /// Report each worker-owned stream removed because its client went away.
+    ///
+    /// The sink runs for a dropped receiver found on delivery, a failed delivery, and
+    /// the periodic sweep. It does not run for `close_worker` or a terminal frame.
+    pub fn set_close_sink(&self, sink: StreamCloseSink) {
+        if let Ok(mut registered) = self.close_sink.write() {
+            *registered = Some(sink);
+        }
+    }
+
+    fn notify_closed(&self, request_id: u64, entry: &StreamEntry) {
+        let Some(worker) = entry.worker else {
+            return;
+        };
+        if let Ok(sink) = self.close_sink.read()
+            && let Some(sink) = sink.as_ref()
+        {
+            sink(worker, request_id);
+        }
+    }
+
+    fn remove_closed(&self, request_id: u64) {
+        if let Some(entry) = self.remove(request_id) {
+            self.notify_closed(request_id, &entry);
         }
     }
 
@@ -63,6 +179,9 @@ impl ResponseStreamRegistry {
         frame: ResponseStreamFrame,
         complete: impl FnOnce(u64, PendingResponse) -> bool,
     ) -> StreamDelivery {
+        if frame.is_sse_publish() || frame.is_sse_attach() {
+            return self.route_hub(frame, complete);
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             error!("blocking response stream delivery attempted inside Tokio runtime");
             return StreamDelivery::Closed;
@@ -74,7 +193,7 @@ impl ResponseStreamRegistry {
             return StreamDelivery::Closed;
         };
         if sender.sender.is_closed() {
-            self.remove(frame.request_id);
+            self.remove_closed(frame.request_id);
             return StreamDelivery::Closed;
         }
         if frame.is_error() {
@@ -103,6 +222,9 @@ impl ResponseStreamRegistry {
         frame: ResponseStreamFrame,
         complete: impl FnOnce(u64, PendingResponse) -> bool,
     ) -> StreamDelivery {
+        if frame.is_sse_publish() || frame.is_sse_attach() {
+            return self.route_hub(frame, complete);
+        }
         if frame.is_first() {
             return self.route_first(frame, complete);
         }
@@ -110,7 +232,7 @@ impl ResponseStreamRegistry {
             return StreamDelivery::Closed;
         };
         if sender.sender.is_closed() {
-            self.remove(frame.request_id);
+            self.remove_closed(frame.request_id);
             return StreamDelivery::Closed;
         }
         if frame.is_error() {
@@ -159,14 +281,28 @@ impl ResponseStreamRegistry {
 
     /// Reclaim dropped receivers during the dispatcher's existing periodic sweep.
     pub fn sweep_closed(&self) {
-        self.streams.retain(|_, entry| {
+        let mut closed = Vec::new();
+        self.streams.retain(|request_id, entry| {
             if entry.sender.is_closed() {
                 entry.cancelled.cancel();
+                if let Some(worker) = entry.worker {
+                    closed.push((worker, *request_id));
+                }
                 false
             } else {
                 true
             }
         });
+        if closed.is_empty() {
+            return;
+        }
+        if let Ok(sink) = self.close_sink.read()
+            && let Some(sink) = sink.as_ref()
+        {
+            for (worker, request_id) in closed {
+                sink(worker, request_id);
+            }
+        }
     }
 
     fn remove(&self, request_id: u64) -> Option<StreamEntry> {
@@ -263,7 +399,9 @@ impl ResponseStreamRegistry {
     }
 
     fn finish(&self, request_id: u64, terminal: bool, delivered: bool) -> StreamDelivery {
-        if terminal || !delivered {
+        if !delivered {
+            self.remove_closed(request_id);
+        } else if terminal {
             self.remove(request_id);
         }
         if delivered {

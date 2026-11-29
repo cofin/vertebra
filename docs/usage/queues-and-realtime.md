@@ -84,6 +84,148 @@ shows how to deliver decoded frames to the UI.
 Inertia supplies page props on navigation. Live updates arrive through the
 application's event stream or another transport.
 
+### Public and scoped SSE topics
+
+`/__vertebra/sse/{topic}` serves public topics that `pubsub_publish` and the
+pub/sub broker feed. Agent streams use a second, scoped topic map in the same
+ingress hub that the public route cannot read: a handler opens a scoped topic
+with `sse_open_topic`, publishes with `sse_publish`, and hands the connection
+to the ingress by returning a `TopicSubscription`. A scoped topic records its
+owner at creation and refuses attaches from another owner. The hub drops a
+topic with no subscribers after its idle TTL (one hour by default) and also
+drops idle public topics.
+
+### Authenticated LiveState for a native webview
+
+Mount `LiveStateTicketMount` on a Vertebra `App` and serve it with
+`vtb run`. Mounted at `/live`, it serves `POST /live/ticket` and the room
+sockets at `wss://api.example.com/live/<topic>`. Its authentication
+callback takes the request headers and returns a `RealtimeSession`
+containing a verified `Principal` and its absolute expiry. The room
+resolver receives the same `SecurityContext` for ticket and cookie
+sessions and authorizes the specific tenant and topic.
+
+```python
+from vertebra import App
+from vertebra.framework.live import LiveStateRoom
+from vertebra.framework.realtime_auth import (
+    LiveStateTicketMount,
+    WebViewOriginPolicy,
+)
+
+origins = WebViewOriginPolicy(
+    tauri=True, browser_origins=("https://app.example.com",)
+)
+live = LiveStateTicketMount(
+    audience="inventory",
+    origins=origins,
+    authenticate=verify_api_bearer,
+    resolve_room=resolve_authorized_room,
+)
+inventory = LiveStateRoom("inventory", Inventory(), publish_fn=live.publish)
+
+app = App()
+app.mount("/live", live)
+```
+
+The Vertebra ingress and Python split the work:
+
+- Rust checks the transport, the `Origin`, the ticket, and the session
+  expiry, picks the subprotocol, and closes the socket with 1008 when the
+  session expires. It writes every room frame to every socket without
+  the GIL.
+- Python authenticates the ticket POST, resolves the room once per
+  connection and once per recheck, and handles each client frame.
+- `publish_fn=live.publish` sends room changes to the ingress on a
+  private topic. The public `/__vertebra/ws/` and `/__vertebra/sse/`
+  endpoints cannot read it.
+
+Pass the mount to `app.mount` as an object; an import-string mount is not
+served by the ingress. The ingress routes sockets by a non-root path prefix,
+so a mount at `/` serves its tickets and sockets over ASGI. The `Shm` topology and the single-process `Embedded`
+topology serve these sockets. `Embedded` with several worker processes
+refuses to start while a `LiveStateTicketMount` is mounted; use
+`--topology shm` or `--workers 1`. In `Shm` one worker serves every socket
+of a topic, and the ticket POST may run `resolve_room` on another worker as
+an authorization check.
+
+The resolver may return a new `LiveStateRoom` on each call. The socket
+stays open while the returned room has the same `channel`. A ticket
+lives at most 300 seconds and its session encodes to at most 4,096 bytes.
+`max_pending` (default 4,096) bounds outstanding tickets. A ticket that is
+presented for another topic, origin, or mount is spent.
+
+Reuse the application's existing JWT or session verifier in the
+authentication callback. A cookie-based socket can use
+`socket_authenticate` and `allow_credentials=True` on the origin policy.
+A native socket implementation that sets HTTP headers can also
+authenticate through `socket_authenticate`. Supply a publication stream
+through `subscribe` if a room publishes updates to multiple sockets.
+
+`WebViewOriginPolicy` accepts explicit `tauri://localhost`,
+`http://tauri.localhost`, `https://tauri.localhost`, and
+`capacitor://localhost` presets, plus configured browser and development
+origins. Enable the preset corresponding to the webview's actual
+`Origin`. Use its `cors()` descriptor for matching HTTP CORS settings.
+The ticket route allows explicit `Authorization` and `Content-Type`
+headers on preflight and emits `Cache-Control: no-store` on ticket responses.
+
+```typescript
+import { HttpClient, LiveStateClient } from "@vertebra/client";
+
+const http = new HttpClient({
+  baseURL: "https://api.example.com",
+  getAccessToken,
+  onUnauthorized: refreshAccessToken,
+});
+const state = new LiveStateClient("Inventory", { count: 0 });
+const disconnect = state.connectTransport({
+  url: "wss://api.example.com/live/inventory",
+  topic: "inventory",
+  ticket: { client: http, path: "/live/ticket" },
+  codec: messagePackCodec,
+});
+```
+
+Use a codec that preserves 64-bit fields as `bigint`. The client obtains a
+fresh one-use ticket on every connection attempt. The WebSocket offer
+carries the ticket in a reserved subprotocol; the server selects the
+ordinary application protocol. Configure reverse-proxy header logging to
+omit `Sec-WebSocket-Protocol` so it never captures the ticket offer.
+
+When the socket opens, the client sends its queued offline writes first
+and then a `SyncRequest`. The queue holds the newest write per field, up to
+`maxOfflineDeltas` fields (default 256). A snapshot keeps the local value of
+any field written after the matching request, so an in-flight local write is
+never replaced by older server state. The client then sends one more
+`SyncRequest`, and that snapshot carries the value the server settled on.
+
+The transport probes liveness with a `SyncRequest` after each 20 second
+interval with no inbound frame. After 45 seconds of silence it closes the
+socket locally with code 4000 and reconnects with a new ticket. Set
+`heartbeatIntervalMs` and `heartbeatTimeoutMs` on the transport options to
+change either period. Each probe costs the server one snapshot encode.
+
+Reconnect delays double from `baseDelayMs` up to `maxDelayMs`, with equal
+jitter over the upper half of each delay. The attempt count returns to zero
+after a connection stays open for `stableConnectionMs` (default 5000). A
+server that accepts each socket and closes it inside that period uses up
+`maxReconnectAttempts`, and the client stops.
+
+#### Other ASGI servers
+
+On another WebSocket-capable ASGI server the mount serves the socket in
+Python and keeps tickets in `store`, a process-local
+`MemoryRealtimeTicketStore` by default. Supply `subscribe` to stream room
+publications to each socket. For several workers, implement
+`RealtimeTicketStore` with an atomic conditional consume and one shared
+namespace per deployment.
+
+The Apple arm64 Tauri fixture sends `tauri://localhost` from WKWebView.
+It shares one refresh across concurrent HTTP 401s, negotiates
+`vertebra.livestate.v1`, and synchronizes binary room state again after an
+expired socket obtains a new ticket.
+
 ## Key-Value Stores & Email
 
 Store cached responses or application state in memory, Redis, or Valkey, and send transactional email through `EmailService` over memory, SMTP, Resend, SendGrid, Mailgun, or SES transports.

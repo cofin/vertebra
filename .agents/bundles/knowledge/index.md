@@ -20,6 +20,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [HTTP Ingress, Request Pipeline & Native Routing](architecture/http/ingress-and-routing.md) — Accept loop, TLS/HTTP/3 termination, ordered ingress offloads, and Rust radix routing.
   - [Request Batching, Dispatch & Backpressure](architecture/http/batching-dispatch-and-backpressure.md) — Sharded request batchers, bridge and SHM dispatchers, correlation slabs, stream pumps, and atomic admission control.
   - [Protocol and Offload Modules in vertebra-http](architecture/http/protocol-and-offload-modules.md) — Inventory of wired HTTP offloads, wire protocols, realtime bridges, and crate helpers.
+  - [Native Outbound HTTP Client and Provider Streams](architecture/http/outbound-http-client.md) — Pooled Rust HTTP client, provider stream dialects, delivery, bounds, and error mapping.
 - **Python Worker & Protocols (`architecture/worker/`)**:
   - [PyO3 FFI & Vectorized Batch Dispatch](architecture/worker/pyo3-ffi-and-batch-dispatch.md) — Zero-copy request and response bindings, inline sync batching, mount routing, and event-loop wakeups.
   - [ASGI, RSGI & WSGI Runners](architecture/worker/asgi-and-wsgi-runners.md) — Rust-driven ASGI 3.0, RSGI 1.6, and PEP 3333 WSGI batch execution, lazy scopes, and framework fastpaths.
@@ -109,3 +110,4 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [ADR-004: Optional Driver Wheels and Shared-Memory Ownership](decisions/adr-004-optional-driver-wheels-and-shm-ownership.md)
   - [ADR-005: Persistent Object-Store TTL Envelopes](decisions/adr-005-persistent-object-store-ttl-envelopes.md)
   - [ADR-006: Native Cursor and Connection-Scoped Leases](decisions/adr-006-native-cursor-and-connection-scoped-leases.md)
+  - [ADR-007: Agent Streams on the Ingress SSE Hub](decisions/adr-007-agent-streams-on-the-ingress-sse-hub.md)

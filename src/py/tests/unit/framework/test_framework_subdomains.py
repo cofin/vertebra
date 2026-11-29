@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -22,7 +23,15 @@ from vertebra.framework.email import EmailConfig, EmailMessage, EmailService
 from vertebra.framework.htmx import HTMXRequest, HTMXResponse
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.procedures import Procedure, ProcedureRouter, mutation, query
-from vertebra.framework.queues import CronSchedule, QueueConfig, QueueService, TaskRetryPolicy, task
+from vertebra.framework.queues import (
+    CronSchedule,
+    QueueBackendSettings,
+    QueueConfig,
+    QueueService,
+    SHMQueueBackend,
+    TaskRetryPolicy,
+    task,
+)
 from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
@@ -190,15 +199,20 @@ def test_security_principal_and_guards() -> None:
 @pytest.mark.anyio
 async def test_queues_channels_stores_email_and_procedures() -> None:
     """Verify QueueService, ChannelsBackend, NamespacedStore, EmailService, and ProcedureRouter."""
-    qsvc = QueueService()
+    qsvc = QueueService(QueueBackendSettings(kind="shm", dsn=f"shm://vtb-q-{uuid.uuid4().hex[:12]}"))
+    queue_backend = cast("SHMQueueBackend", qsvc.backend)
 
     async def compute_square(n: int) -> int:
         return n * n
 
-    qsvc.register(task(lane="cpu")(compute_square))
-    env = await qsvc.enqueue("compute_square", 9)
-    assert env.lane == "cpu"
-    assert await qsvc.drain_once() == [81]
+    try:
+        qsvc.register(task(lane="cpu")(compute_square))
+        env = await qsvc.enqueue("compute_square", 9)
+        assert env.lane == "cpu"
+        assert await qsvc.drain_once() == [81]
+    finally:
+        await queue_backend.close()
+        queue_backend.unlink()
 
     bus = ChannelBus(history=5)
     await bus.on_startup()
@@ -261,8 +275,10 @@ def test_htmx_ssr_openapi_and_asyncapi() -> None:
     assert aa_doc["channels"]["orders"]["address"] == "/ws/orders"
 
 
-def test_wasm_module_config_and_litestar_mcp_a2a_delegation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify WASMSandboxPolicy bounds, WASMModuleConfig validation, and LitestarPlugin MCP/A2A delegation."""
+def test_wasm_module_config_and_litestar_mcp_optional_dependency(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify WASM validation and the missing optional Litestar MCP dependency."""
     with pytest.raises(ValueError, match="max_memory_bytes must be > 0"):
         WASMSandboxPolicy(max_memory_bytes=0)
     with pytest.raises(ValueError, match="max_fuel must be > 0"):
@@ -295,17 +311,7 @@ def test_wasm_module_config_and_litestar_mcp_a2a_delegation(monkeypatch: pytest.
     with pytest.raises(MissingDependencyError, match="litestar-mcp") as mcp_exc:
         plugin.on_app_init(fake_app_config)
     assert mcp_exc.value.package == "litestar-mcp"
-    assert mcp_exc.value.install_package == "vertebra-core[mcp]"
-
-    fake_mcp_mod = SimpleNamespace(
-        LitestarMCP=lambda cfg_obj: ("LitestarMCP", cfg_obj),
-        LitestarA2A=lambda cfg_obj: ("LitestarA2A", cfg_obj),
-    )
-    monkeypatch.setattr("vertebra.extensions.litestar.plugin.import_optional", lambda _mod: fake_mcp_mod)
-    plugin_ok = VertebraPlugin(VertebraConfig(mcp_config={"name": "demo"}, a2a_config={"agent": "orders"}))
-    plugin_ok.on_app_init(fake_app_config)
-    assert fake_app_config.state["litestar_mcp_plugin"] == ("LitestarMCP", {"name": "demo"})
-    assert fake_app_config.state["litestar_a2a_plugin"] == ("LitestarA2A", {"agent": "orders"})
+    assert mcp_exc.value.install_package == "litestar-mcp"
 
 
 def test_guard_requires_and_security_middleware() -> None:
@@ -395,36 +401,41 @@ async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pyte
     with pytest.raises(UnsupportedBackendError, match="Unsupported queue backend URL scheme"):
         QueueService(QueueConfig(backend_url="amqp://localhost:5672"))
 
-    qsvc = QueueService()
-    attempts = 0
+    qsvc = QueueService(QueueBackendSettings(kind="shm", dsn=f"shm://vtb-q-{uuid.uuid4().hex[:12]}"))
+    backend = cast("SHMQueueBackend", qsvc.backend)
+    try:
+        attempts = 0
 
-    async def flaky_task() -> str:
-        nonlocal attempts
-        attempts += 1
-        if attempts < 2:
-            msg = "transient failure"
-            raise RuntimeError(msg)
-        return "success"
+        async def flaky_task() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 2:
+                msg = "transient failure"
+                raise RuntimeError(msg)
+            return "success"
 
-    qsvc.register(task(retry=TaskRetryPolicy(max_retries=2, initial_backoff_seconds=0.0))(flaky_task))
-    await qsvc.enqueue("flaky_task")
-    assert await qsvc.run_next() == "success"
-    assert attempts == 2
+        qsvc.register(task(retry=TaskRetryPolicy(max_retries=2, initial_backoff_seconds=0.0))(flaky_task))
+        await qsvc.enqueue("flaky_task")
+        assert await qsvc.run_next() == "success"
+        assert attempts == 2
 
-    cron_ran = False
+        cron_ran = False
 
-    def daily_report() -> str:
-        nonlocal cron_ran
-        cron_ran = True
-        return "report_done"
+        def daily_report() -> str:
+            nonlocal cron_ran
+            cron_ran = True
+            return "report_done"
 
-    qsvc.register(task(cron=CronSchedule(expression="15 10 * * *"))(daily_report))
-    due_results = await qsvc.run_due_schedules(minute=15, hour=10)
-    assert due_results == ["report_done"]
-    assert cron_ran is True
+        qsvc.register(task(cron=CronSchedule(expression="15 10 * * *"))(daily_report))
+        due_results = await qsvc.run_due_schedules(minute=15, hour=10)
+        assert due_results == ["report_done"]
+        assert cron_ran is True
 
-    not_due_results = await qsvc.run_due_schedules(minute=16, hour=10)
-    assert not_due_results == []
+        not_due_results = await qsvc.run_due_schedules(minute=16, hour=10)
+        assert not_due_results == []
+    finally:
+        await backend.close()
+        backend.unlink()
 
     with pytest.raises(UnsupportedBackendError, match="Unsupported email backend"):
         EmailService(EmailConfig(backend=cast("Any", "postmark")))

@@ -1,0 +1,736 @@
+"""First-party browser and native authorization for LiveState WebSocket sessions."""
+
+import hashlib
+import logging
+import math
+import re
+import secrets
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping
+from typing import Annotated, Any, Protocol
+from urllib.parse import urlsplit
+
+import anyio
+import msgspec
+
+from vertebra._vertebra import realtime_grant_put
+from vertebra.framework._expiry import ExpiringStore
+from vertebra.framework.live import LiveStateRoom, StateOpcode
+from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
+from vertebra.server._channels import pubsub_publish
+from vertebra.server._offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
+from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
+
+__all__ = (
+    "LIVE_STATE_PROTOCOL",
+    "LiveStateTicketMount",
+    "MemoryRealtimeTicketStore",
+    "RealtimeSession",
+    "RealtimeTicket",
+    "RealtimeTicketStore",
+    "RoomSocket",
+    "WebViewOriginPolicy",
+)
+
+logger = logging.getLogger(__name__)
+
+LIVE_STATE_PROTOCOL = "vertebra.livestate.v1"
+_TICKET_PREFIX = "vertebra.ticket."
+_TICKET = re.compile(r"[A-Za-z0-9_-]{43}")
+_TOPIC = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
+_PROTOCOL = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+_LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+_DIRECT_OPCODE_BYTES: frozenset[int] = frozenset({StateOpcode.SYNC_RESPONSE, StateOpcode.ACTION_RESULT})
+_PRIVATE_TOPIC_PREFIX = "\x00rt:"
+
+type _Message = MutableMapping[str, Any]
+type _Receive = Callable[[], Awaitable[_Message]]
+type _Send = Callable[[_Message], Awaitable[None]]
+type _Authenticate = Callable[[Mapping[str, str]], Awaitable["RealtimeSession | None"]]
+type _ResolveRoom = Callable[[SecurityContext, str], Awaitable[LiveStateRoom | None]]
+
+
+class WebViewOriginPolicy(msgspec.Struct, frozen=True, kw_only=True):
+    """Exact browser and platform origins shared by CORS and WebSocket admission."""
+
+    browser_origins: tuple[str, ...] = ()
+    dev_origins: tuple[str, ...] = ()
+    tauri: bool = False
+    tauri_http: bool = False
+    tauri_https: bool = False
+    capacitor: bool = False
+    allow_credentials: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate explicitly configured browser and loopback development origins."""
+        for origin in self.browser_origins:
+            _validate_web_origin(origin, allow_loopback=False)
+        for origin in self.dev_origins:
+            _validate_web_origin(origin, allow_loopback=True)
+        if len(set(self.origins)) != len(self.origins):
+            raise ValueError("WebView origins must be unique")
+
+    @property
+    def origins(self) -> tuple[str, ...]:
+        """Return enabled serialized origins as seen by HTTP and WebSocket clients."""
+        selected = (
+            (self.tauri, "tauri://localhost"),
+            (self.tauri_http, "http://tauri.localhost"),
+            (self.tauri_https, "https://tauri.localhost"),
+            (self.capacitor, "capacitor://localhost"),
+        )
+        return (*self.browser_origins, *self.dev_origins, *(origin for enabled, origin in selected if enabled))
+
+    def cors(
+        self,
+        *,
+        methods: tuple[str, ...] = ("POST",),
+        headers: tuple[str, ...] = ("Authorization", "Content-Type"),
+        expose_headers: tuple[str, ...] = (),
+        max_age: int = 600,
+    ) -> CorsOffloadSpec:
+        """Build Vertebra's shared CORS configuration using explicit methods and headers."""
+        if (
+            max_age < 0
+            or not methods
+            or any(not _PROTOCOL.fullmatch(item) or item == "*" for item in (*methods, *headers))
+        ):
+            raise ValueError("WebView CORS requires explicit methods and headers")
+        return CorsOffloadSpec(self.origins, methods, headers, self.allow_credentials, expose_headers, max_age)
+
+
+class RealtimeSession(msgspec.Struct, frozen=True):
+    """A verified principal and the absolute expiry of their session."""
+
+    principal: Principal
+    expires_at: float
+
+    def __repr__(self) -> str:
+        """Omit credentials and identity data from diagnostics."""
+        return "RealtimeSession(<redacted>)"
+
+
+class RealtimeTicket(msgspec.Struct, frozen=True, kw_only=True):
+    """A server-side grant bound to the same application, mount, browser origin, and topic."""
+
+    digest: bytes
+    audience: str
+    mount: str
+    origin: str
+    topic: str
+    session: RealtimeSession
+    expires_at: float
+
+    def __repr__(self) -> str:
+        """Omit ticket binding data from diagnostics."""
+        return "RealtimeTicket(<redacted>)"
+
+
+class RealtimeTicketStore(Protocol):
+    """Atomic grant storage model for worker-local or shared backends."""
+
+    async def put(self, ticket: RealtimeTicket, *, now: float) -> bool:
+        """Insert a grant only if its digest is unused."""
+        ...
+
+    async def consume(
+        self, digest: bytes, *, audience: str, mount: str, origin: str, topic: str, now: float
+    ) -> RealtimeTicket | None:
+        """Return and delete a valid matching grant atomically."""
+        ...
+
+
+class MemoryRealtimeTicketStore:
+    """Bounded in-process ticket storage for a single worker."""
+
+    def __init__(self, *, max_pending: int = 4096) -> None:
+        """Configure a positive limit for concurrent outstanding grants."""
+        if max_pending <= 0:
+            raise ValueError("Ticket capacity must be positive")
+        self._tickets = ExpiringStore[bytes, RealtimeTicket](max_entries=max_pending)
+
+    async def put(self, ticket: RealtimeTicket, *, now: float) -> bool:
+        """Store a fresh digest after expired grants leave in expiry order."""
+        return self._tickets.put(ticket.digest, ticket, expires_at=ticket.expires_at, now=now)
+
+    async def consume(
+        self, digest: bytes, *, audience: str, mount: str, origin: str, topic: str, now: float
+    ) -> RealtimeTicket | None:
+        """Consume only when the audience, mount, origin, and topic match the issued grant."""
+        binding = (audience, mount, origin, topic)
+
+        def matches(saved: RealtimeTicket) -> bool:
+            return (saved.audience, saved.mount, saved.origin, saved.topic) == binding
+
+        return self._tickets.take(digest, now=now, match=matches)
+
+
+class RoomSocket(msgspec.Struct, frozen=True, gc=False):
+    """An authorized room connection served by the Vertebra ingress."""
+
+    room: LiveStateRoom
+    context: SecurityContext
+    session: RealtimeSession
+    topic: str
+
+    def __repr__(self) -> str:
+        """Omit the principal and request headers from diagnostics."""
+        return f"RoomSocket(topic={self.topic!r})"
+
+
+class _TicketRequest(msgspec.Struct, forbid_unknown_fields=True):
+    topic: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
+
+
+class _UpgradeHeaders(msgspec.Struct, frozen=True, gc=False):
+    """Request headers split once into credentials and the fields a room policy may read."""
+
+    origin: str | None
+    authorization: str
+    cookie: str | None
+    fields: dict[str, str]
+
+
+class _CredentialView(Mapping[str, str]):
+    """Read-only headers for an authenticate callback: policy fields plus the allowed credentials."""
+
+    __slots__ = ("_cookie", "_headers")
+
+    def __init__(self, headers: _UpgradeHeaders, *, allow_cookie: bool) -> None:
+        self._headers = headers
+        self._cookie = headers.cookie if allow_cookie else None
+
+    def __getitem__(self, name: str) -> str:
+        if name == "authorization":
+            if self._headers.authorization:
+                return self._headers.authorization
+            raise KeyError(name)
+        if name == "cookie":
+            if self._cookie is not None:
+                return self._cookie
+            raise KeyError(name)
+        return self._headers.fields[name]
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self._headers.fields
+        if self._headers.authorization:
+            yield "authorization"
+        if self._cookie is not None:
+            yield "cookie"
+
+    def __len__(self) -> int:
+        return len(self._headers.fields) + bool(self._headers.authorization) + (self._cookie is not None)
+
+
+class LiveStateTicketMount:
+    """Ticket route and authorized LiveState room sockets.
+
+    Mounted on a Vertebra `App`, the ingress serves the room WebSockets and holds the ticket
+    grants; Python authenticates, resolves rooms, rechecks, and handles client frames. On any
+    other ASGI server the mount serves the WebSocket itself and keeps grants in `store`.
+    """
+
+    def __init__(
+        self,
+        *,
+        audience: str,
+        origins: WebViewOriginPolicy,
+        authenticate: _Authenticate,
+        resolve_room: _ResolveRoom,
+        socket_authenticate: _Authenticate | None = None,
+        subscribe: Callable[[LiveStateRoom], AsyncIterator[bytes]] | None = None,
+        protocols: tuple[str, ...] = (),
+        ticket_ttl: float = 30,
+        recheck_seconds: float = 30,
+        allow_insecure_loopback: bool = False,
+        clock: Callable[[], float] = time.time,
+        store: RealtimeTicketStore | None = None,
+        max_pending: int = 4096,
+    ) -> None:
+        """Configure verified credential and room policies and an optional room publication stream.
+
+        Args:
+            audience: Application audience every ticket is bound to.
+            origins: Exact origins allowed to mint tickets and open sockets.
+            authenticate: Resolves a bearer credential to a session on the ticket POST.
+            resolve_room: Returns the room a security context may join, or `None`.
+            socket_authenticate: Resolves socket credentials when no ticket is offered.
+            subscribe: Room publication stream for the ASGI WebSocket path.
+            protocols: Application subprotocols, in server preference order.
+            ticket_ttl: Ticket lifetime in seconds, at most 300.
+            recheck_seconds: Interval between room authorization rechecks.
+            allow_insecure_loopback: Accept plain HTTP on a loopback server address.
+            clock: Unix time source.
+            store: Ticket grants for the ASGI WebSocket path; defaults to a worker-local store.
+            max_pending: Bound on outstanding tickets in the default store and the ingress store.
+
+        Raises:
+            ValueError: When a policy value is out of range.
+        """
+        if not audience.strip() or not origins.origins:
+            raise ValueError("A LiveState mount requires an application audience and allowed origins")
+        if not math.isfinite(ticket_ttl) or not 0 < ticket_ttl <= 300:
+            raise ValueError("Ticket lifetime must be between zero and 300 seconds")
+        if not math.isfinite(recheck_seconds) or recheck_seconds <= 0:
+            raise ValueError("Socket policy recheck interval must be positive")
+        if any(not _PROTOCOL.fullmatch(item) or item.startswith(_TICKET_PREFIX) for item in protocols):
+            raise ValueError("Invalid LiveState application subprotocol")
+        if max_pending <= 0:
+            raise ValueError("Ticket capacity must be positive")
+        self._audience = audience
+        self._cors = origins.cors()
+        self._origin_list = origins.origins
+        self._origins = frozenset(origins.origins)
+        self._store: RealtimeTicketStore = (
+            store if store is not None else MemoryRealtimeTicketStore(max_pending=max_pending)
+        )
+        self._max_pending = max_pending
+        self._ingress_prefix: str | None = None
+        self._grant_error_logged = False
+        self._authenticate = authenticate
+        self._socket_authenticate = socket_authenticate
+        self._resolve_room = resolve_room
+        self._subscribe = subscribe
+        self._protocols = (*protocols, LIVE_STATE_PROTOCOL)
+        self._ticket_ttl = ticket_ttl
+        self._recheck_seconds = recheck_seconds
+        self._allow_insecure_loopback = allow_insecure_loopback
+        self._clock = clock
+
+    async def __call__(self, scope: _Message, receive: _Receive, send: _Send) -> None:
+        """Serve ASGI lifespan, ticket POST/preflight, and pre-upgrade WebSocket authorization."""
+        root = str(scope.get("root_path", "")).rstrip("/")
+        path = str(scope.get("path", ""))
+        if root and path.startswith(root + "/"):
+            path = path[len(root) :]
+        kind = scope["type"]
+        if kind == "http":
+            await self._http(scope, root, path, receive, send)
+        elif kind == "websocket":
+            await self._websocket(scope, root, path, receive, send)
+        elif kind == "lifespan":
+            while True:
+                event = await receive()
+                if event["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif event["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+
+    async def _http(self, scope: _Message, root: str, path: str, receive: _Receive, send: _Send) -> None:
+        upgrade = _upgrade_headers(scope)
+        headers = upgrade.fields
+        method = scope["method"]
+        origin = upgrade.origin
+        cors = evaluate_cors_response_headers(self._cors, origin=origin)
+        headers_out = [*cors, ("cache-control", "no-store")]
+        if not cors:
+            headers_out.append(("vary", "Origin"))
+        if path != "/ticket":
+            await _response(send, 404, headers_out)
+            return
+        if method == "OPTIONS":
+            requested = {item.strip().lower() for item in headers.get("access-control-request-headers", "").split(",")}
+            preflight = evaluate_cors_preflight(self._cors, list(headers.items()), origin=origin)
+            explicit_headers = {header.lower() for header in self._cors.allow_headers}
+            status, policy_headers = preflight or (403, [])
+            if requested - explicit_headers - {""}:
+                status, policy_headers = 403, []
+            vary = ("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+            await _response(send, status, [*(item for item in policy_headers if item[0] != "vary"), vary])
+            return
+        if method != "POST":
+            await _response(send, 405, [*headers_out, ("allow", "POST, OPTIONS")])
+            return
+        if origin is None or origin not in self._origins or not self._secure(scope):
+            await _response(send, 403, headers_out)
+            return
+        session = (
+            await _authenticate_session(self._authenticate, _CredentialView(upgrade, allow_cookie=False))
+            if _is_bearer(upgrade.authorization)
+            else None
+        )
+        if session is None or not _active(session, self._clock()):
+            await _response(send, 401, [*headers_out, ("www-authenticate", "Bearer")])
+            return
+        try:
+            request = decode_json(await _read_body(receive), type=_TicketRequest)
+        except (msgspec.DecodeError, ValueError):
+            await _response(send, 400, headers_out)
+            return
+        topic = request.topic
+        if not _TOPIC.fullmatch(topic) or await self._authorized_room(_context(session, headers, scope), topic) is None:
+            await _response(send, 403, headers_out)
+            return
+        ticket = secrets.token_urlsafe(32)
+        now = self._clock()
+        expires_at = min(now + self._ticket_ttl, session.expires_at)
+        if expires_at <= now:
+            await _response(send, 401, [*headers_out, ("www-authenticate", "Bearer")])
+            return
+        if self._ingress_prefix is not None:
+            stored = self._put_ingress_grant(_digest(ticket), origin, topic, session, expires_at)
+        else:
+            record = RealtimeTicket(
+                digest=_digest(ticket),
+                audience=self._audience,
+                mount=root,
+                origin=origin,
+                topic=topic,
+                session=session,
+                expires_at=expires_at,
+            )
+            stored = await self._store.put(record, now=now)
+        if not stored:
+            await _response(send, 503, headers_out)
+            return
+        await _response(send, 200, headers_out, encode_json_bytes({"ticket": ticket}))
+
+    def _put_ingress_grant(
+        self, digest: bytes, origin: str, topic: str, session: RealtimeSession, expires_at: float
+    ) -> bool:
+        try:
+            return realtime_grant_put(
+                digest,
+                self._ingress_prefix or "",
+                self._audience,
+                origin,
+                topic,
+                encode_msgpack_bytes(session),
+                int(expires_at * 1000),
+                int(session.expires_at * 1000),
+            )
+        except RuntimeError:
+            return False
+        except ValueError as exc:
+            if not self._grant_error_logged:
+                self._grant_error_logged = True
+                logger.warning("LiveState ticket grant rejected by the ingress store: %s", exc)
+            return False
+
+    def ingress_config(self, prefix: str) -> dict[str, Any]:
+        """Return the `realtime_mounts` offload entry for this mount at `prefix`.
+
+        Raises:
+            ValueError: When `prefix` is the application root.
+        """
+        return {
+            "path_prefix": _ingress_prefix(prefix),
+            "audience": self._audience,
+            "origins": list(self._origin_list),
+            "protocols": list(self._protocols),
+            "socket_credentials": self._socket_authenticate is not None,
+            "cookie_credentials": self._cors.allow_credentials,
+            "recheck_ms": math.ceil(self._recheck_seconds * 1000),
+            "max_pending": self._max_pending,
+            "allow_insecure_loopback": self._allow_insecure_loopback,
+        }
+
+    def attach_ingress(self, prefix: str) -> None:
+        """Serve this mount's sockets and ticket grants through the Vertebra ingress at `prefix`.
+
+        Raises:
+            ValueError: When the mount is attached at another prefix or at the application root.
+        """
+        normalized = _ingress_prefix(prefix)
+        if self._ingress_prefix not in {None, normalized}:
+            raise ValueError("A LiveState mount is attached to the ingress at one prefix only")
+        self._ingress_prefix = normalized
+
+    def _room_topic(self, channel: str) -> str:
+        if self._ingress_prefix is None:
+            raise RuntimeError("LiveState mount is not attached to a Vertebra ingress")
+        return f"{_PRIVATE_TOPIC_PREFIX}{self._ingress_prefix}:{channel}"
+
+    async def publish(self, channel: str, payload: bytes) -> None:
+        """Publish a room frame to every ingress socket of `channel`; use as a room `publish_fn`.
+
+        Raises:
+            RuntimeError: When the mount is not attached to a Vertebra ingress.
+        """
+        pubsub_publish(self._room_topic(channel), payload)
+
+    async def open_socket(
+        self,
+        *,
+        topic: str,
+        origin: str | None,
+        client_ip: str,
+        headers: Mapping[str, str],
+        session: bytes | None,
+    ) -> RoomSocket | int:
+        """Authorize a socket the ingress admitted and return it, or the HTTP status that denies it.
+
+        Args:
+            topic: Room topic from the request path.
+            origin: The request `Origin`, when present.
+            client_ip: Peer address of the connection.
+            headers: Request headers the ingress forwarded.
+            session: MessagePack session from a ticket grant, or `None` for socket credentials.
+
+        Returns:
+            The connected room socket, or 401 without an active session and 403 when the room
+            is denied.
+        """
+        upgrade = _split_headers(headers.items())
+        if session is not None:
+            try:
+                realtime_session: RealtimeSession | None = decode_msgpack(session, type=RealtimeSession)
+            except (msgspec.DecodeError, msgspec.ValidationError):
+                return 401
+        elif self._socket_authenticate is None:
+            return 401
+        else:
+            realtime_session = await _authenticate_session(
+                self._socket_authenticate,
+                _CredentialView(upgrade, allow_cookie=origin is not None and self._cors.allow_credentials),
+            )
+        if realtime_session is None or not _active(realtime_session, self._clock()):
+            return 401
+        context = SecurityContext(principal=realtime_session.principal, client_ip=client_ip, headers=upgrade.fields)
+        room = await self._authorized_room(context, topic)
+        if room is None or not _active(realtime_session, self._clock()):
+            return 403
+        return RoomSocket(room=room, context=context, session=realtime_session, topic=topic)
+
+    async def socket_frame(self, socket: RoomSocket, payload: bytes) -> tuple[list[bytes], list[bytes]]:
+        """Handle one client frame and split the replies into direct sends and room publications.
+
+        A room with a publish function has already published its frames, so only rooms without
+        one return publications.
+
+        Raises:
+            ValueError: When the frame is malformed.
+        """
+        frames = await socket.room.handle_client_frame(payload)
+        direct: list[bytes] = []
+        publications: list[bytes] = []
+        publish = not socket.room.has_publisher
+        for frame in frames:
+            if _is_direct_frame(frame):
+                direct.append(frame)
+            elif publish:
+                publications.append(frame)
+        return direct, publications
+
+    async def recheck_socket(self, socket: RoomSocket) -> bool:
+        """Return whether the session is active and the resolver still grants a room with the same channel."""
+        return _active(socket.session, self._clock()) and _same_room(
+            socket.room, await self._authorized_room(socket.context, socket.topic)
+        )
+
+    def room_topic(self, socket: RoomSocket) -> str:
+        """Return the private ingress pub/sub topic of the socket's room.
+
+        Raises:
+            RuntimeError: When the mount is not attached to a Vertebra ingress.
+        """
+        return self._room_topic(socket.room.channel)
+
+    async def _websocket(self, scope: _Message, root: str, path: str, receive: _Receive, send: _Send) -> None:
+        if (await receive())["type"] != "websocket.connect":
+            return
+        topic = path.removeprefix("/")
+        upgrade = _upgrade_headers(scope)
+        origin = upgrade.origin
+        if (
+            not _TOPIC.fullmatch(topic)
+            or not self._secure(scope)
+            or (origin is not None and origin not in self._origins)
+        ):
+            await _deny(scope, send, 403)
+            return
+        offered = scope.get("subprotocols", ())
+        tickets = [item.removeprefix(_TICKET_PREFIX) for item in offered if item.startswith(_TICKET_PREFIX)]
+        protocol = next((name for name in self._protocols if name in offered), None)
+        session = None
+        if tickets:
+            if origin is None or protocol is None or len(tickets) != 1 or not _TICKET.fullmatch(tickets[0]):
+                await _deny(scope, send, 403)
+                return
+            grant = await self._store.consume(
+                _digest(tickets[0]), audience=self._audience, mount=root, origin=origin, topic=topic, now=self._clock()
+            )
+            if grant is not None:
+                session = grant.session
+        elif self._socket_authenticate is not None and (origin is not None or _is_bearer(upgrade.authorization)):
+            session = await _authenticate_session(
+                self._socket_authenticate,
+                _CredentialView(upgrade, allow_cookie=origin is not None and self._cors.allow_credentials),
+            )
+        if session is None or not _active(session, self._clock()):
+            await _deny(scope, send, 401)
+            return
+        context = _context(session, upgrade.fields, scope)
+        room = await self._authorized_room(context, topic)
+        if room is None or not _active(session, self._clock()):
+            await _deny(scope, send, 403)
+            return
+        await send({"type": "websocket.accept", "subprotocol": protocol})
+        revoked = False
+        with anyio.move_on_after(max(0, session.expires_at - self._clock())) as validity:
+            async with anyio.create_task_group() as tasks:
+
+                async def watch_authority() -> None:
+                    nonlocal revoked
+                    while True:
+                        await anyio.sleep(self._recheck_seconds)
+                        if not _same_room(room, await self._authorized_room(context, topic)):
+                            revoked = True
+                            tasks.cancel_scope.cancel()
+                            return
+
+                tasks.start_soon(watch_authority)
+                if self._subscribe is not None:
+                    tasks.start_soon(self._forward_publications, room, send)
+                try:
+                    await self._handle_frames(room, receive, send)
+                finally:
+                    tasks.cancel_scope.cancel()
+        if revoked or validity.cancelled_caught:
+            await send({"type": "websocket.close", "code": 1008})
+
+    async def _handle_frames(self, room: LiveStateRoom, receive: _Receive, send: _Send) -> None:
+        while True:
+            event = await receive()
+            if event["type"] == "websocket.disconnect":
+                return
+            payload = event.get("bytes")
+            if not isinstance(payload, bytes):
+                await send({"type": "websocket.close", "code": 1003})
+                return
+            try:
+                frames = await room.handle_client_frame(payload)
+            except ValueError:
+                await send({"type": "websocket.close", "code": 1007})
+                return
+            for frame in frames:
+                if self._subscribe is None or _is_direct_frame(frame):
+                    await send({"type": "websocket.send", "bytes": frame})
+
+    async def _forward_publications(self, room: LiveStateRoom, send: _Send) -> None:
+        if self._subscribe is not None:
+            async for payload in self._subscribe(room):
+                await send({"type": "websocket.send", "bytes": payload})
+
+    async def _authorized_room(self, context: SecurityContext, topic: str) -> LiveStateRoom | None:
+        try:
+            return await self._resolve_room(context, topic)
+        except PermissionDeniedError:
+            return None
+
+    def _secure(self, scope: _Message) -> bool:
+        scheme = scope.get("scheme")
+        if scheme in {"https", "wss"}:
+            return True
+        server = scope.get("server")
+        return bool(self._allow_insecure_loopback and scheme in {"http", "ws"} and server and server[0] in _LOOPBACK)
+
+
+def _validate_web_origin(origin: str, *, allow_loopback: bool) -> None:
+    parts = urlsplit(origin)
+    host = parts.hostname
+    canonical = f"[{host}]" if host and ":" in host else host
+    if parts.port is not None:
+        canonical = f"{canonical}:{parts.port}"
+    if (
+        not host
+        or "*" in host
+        or origin != f"{parts.scheme}://{canonical}"
+        or (allow_loopback and host not in _LOOPBACK)
+        or (parts.scheme != "https" and not (allow_loopback and parts.scheme == "http"))
+    ):
+        raise ValueError("WebView browser origins must be exact HTTPS or explicit loopback origins")
+
+
+def _ingress_prefix(prefix: str) -> str:
+    normalized = "/" + prefix.strip("/")
+    if normalized == "/":
+        raise ValueError("A LiveState mount on the Vertebra ingress needs a non-root prefix")
+    return normalized
+
+
+def _upgrade_headers(scope: _Message) -> _UpgradeHeaders:
+    return _split_headers(
+        (name_raw.decode("ascii").lower(), value_raw.decode("latin-1"))
+        for name_raw, value_raw in scope.get("headers", ())
+    )
+
+
+def _split_headers(pairs: Iterable[tuple[str, str]]) -> _UpgradeHeaders:
+    origin: str | None = None
+    authorization: str | None = None
+    cookie: str | None = None
+    fields: dict[str, str] = {}
+    for name, value in pairs:
+        if name == "authorization":
+            authorization = value if authorization is None else ""
+        elif name == "cookie":
+            cookie = value
+        elif name == "origin":
+            origin = fields[name] = value if origin is None else ""
+        elif name != "sec-websocket-protocol":
+            fields[name] = value
+    return _UpgradeHeaders(origin, authorization or "", cookie, fields)
+
+
+def _is_direct_frame(frame: bytes) -> bool:
+    return len(frame) >= 2 and 0x92 <= frame[0] <= 0x9F and frame[1] in _DIRECT_OPCODE_BYTES
+
+
+def _same_room(current: LiveStateRoom, resolved: LiveStateRoom | None) -> bool:
+    return resolved is not None and resolved.channel == current.channel
+
+
+async def _authenticate_session(authenticate: _Authenticate, headers: Mapping[str, str]) -> RealtimeSession | None:
+    try:
+        return await authenticate(headers)
+    except (PermissionDeniedError, ValueError):
+        return None
+
+
+def _is_bearer(value: str) -> bool:
+    prefix, _, token = value.partition(" ")
+    return prefix.lower() == "bearer" and bool(token.strip())
+
+
+def _context(session: RealtimeSession, fields: dict[str, str], scope: _Message) -> SecurityContext:
+    client = scope.get("client")
+    return SecurityContext(principal=session.principal, client_ip=client[0] if client else "", headers=fields)
+
+
+def _active(session: RealtimeSession, now: float) -> bool:
+    return bool(session.principal.subject) and math.isfinite(session.expires_at) and session.expires_at > now
+
+
+def _digest(ticket: str) -> bytes:
+    return hashlib.sha256(ticket.encode("ascii")).digest()
+
+
+async def _read_body(receive: _Receive) -> bytes:
+    body = bytearray()
+    while True:
+        message = await receive()
+        if message["type"] != "http.request" or len(body) + len(message.get("body", b"")) > 2048:
+            raise ValueError("Invalid ticket request")
+        body.extend(message.get("body", b""))
+        if not message.get("more_body"):
+            return bytes(body)
+
+
+async def _response(send: _Send, status: int, headers: list[tuple[str, str]], body: bytes = b"") -> None:
+    fields = [(name.encode("ascii"), value.encode("ascii")) for name, value in headers]
+    if body:
+        fields.append((b"content-type", b"application/json"))
+    await send({"type": "http.response.start", "status": status, "headers": fields})
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _deny(scope: _Message, send: _Send, status: int) -> None:
+    if "websocket.http.response" in scope.get("extensions", {}):
+        await send(
+            {"type": "websocket.http.response.start", "status": status, "headers": [(b"cache-control", b"no-store")]}
+        )
+        await send({"type": "websocket.http.response.body", "body": b""})
+    else:
+        await send({"type": "websocket.close", "code": 1008})

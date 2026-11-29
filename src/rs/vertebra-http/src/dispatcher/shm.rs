@@ -2,8 +2,9 @@
 //! MPMC rings with warm-worker affinity, Dekker sleep notifications, and sharded
 //! O(1) correlation releasing shard locks before `oneshot::send`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -27,6 +28,33 @@ use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
 const SHM_CORRELATION_SHARDS: usize = 8;
 const SHM_CORRELATION_MASK: usize = SHM_CORRELATION_SHARDS - 1;
 
+/// Closed-stream notices kept for retry while a worker's closed-stream ring is full.
+///
+/// Past this bound the oldest notice is dropped. A worker drains its ring only while a
+/// producer polls for close, so a full ring means no live producer is waiting on the
+/// oldest ids.
+pub(crate) const CLOSED_STREAM_PENDING_LIMIT: usize = 4096;
+
+type ClosedStreamBacklog = Arc<Mutex<VecDeque<(u32, u64)>>>;
+
+fn push_closed_stream(
+    rings: &[Arc<RingPair>],
+    backlog: &mut VecDeque<(u32, u64)>,
+    worker: u32,
+    request_id: u64,
+) {
+    let Some(ring_pair) = rings.get(worker as usize) else {
+        return;
+    };
+    if ring_pair.push_closed_stream(request_id) {
+        return;
+    }
+    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
+        backlog.pop_front();
+    }
+    backlog.push_back((worker, request_id));
+}
+
 /// Failure reason when dispatching a targeted single request to a specific SHM worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShmTargetError {
@@ -49,6 +77,7 @@ struct StagedShmRequest {
     path_and_query: http::uri::PathAndQuery,
     headers_mp: bytes::Bytes,
     body: bytes::Bytes,
+    path_params: bytes::Bytes,
 }
 
 /// Reusable per-batcher scratch storage for `ShmDispatcher` to avoid per-batch heap allocations.
@@ -85,6 +114,9 @@ fn recycle_slice_vec<'a, 'b>(mut v: Vec<&'a [u8]>) -> Vec<&'b [u8]> {
     v.into_iter().map(|_| -> &'b [u8] { &[] }).collect()
 }
 
+/// Receiver of worker pub/sub publications as `(topic, payload, idempotency_key)`.
+pub type PubSubMessageSink = Arc<dyn Fn(&str, bytes::Bytes, Option<&str>) + Send + Sync>;
+
 /// SharedMemory dispatcher with whole-batch routing, warm-worker affinity, and sharded O(1) correlation.
 pub struct ShmDispatcher {
     workers: Vec<WorkerState>,
@@ -94,7 +126,9 @@ pub struct ShmDispatcher {
     active_requests: CacheLine<AtomicUsize>,
     correlation_shards: [Mutex<InFlightRequests>; SHM_CORRELATION_SHARDS],
     streams: ResponseStreamRegistry,
+    closed_backlog: ClosedStreamBacklog,
     lease_table: Mutex<Option<Arc<vertebra_core::broker::ShmLeaseTable>>>,
+    pubsub_sink: RwLock<Option<PubSubMessageSink>>,
 }
 
 impl ShmDispatcher {
@@ -118,6 +152,19 @@ impl ShmDispatcher {
             })
             .collect();
 
+        let streams = ResponseStreamRegistry::with_capacity(stream_queue_depth);
+        let closed_backlog: ClosedStreamBacklog = Arc::new(Mutex::new(VecDeque::new()));
+        let rings: Vec<Arc<RingPair>> = workers
+            .iter()
+            .map(|worker| Arc::clone(&worker.ring_pair))
+            .collect();
+        let backlog = Arc::clone(&closed_backlog);
+        streams.set_close_sink(Arc::new(move |worker, request_id| {
+            if let Ok(mut backlog) = backlog.lock() {
+                push_closed_stream(&rings, &mut backlog, worker, request_id);
+            }
+        }));
+
         let shard_capacity = max_inflight / SHM_CORRELATION_SHARDS;
         let correlation_shards =
             std::array::from_fn(|_| Mutex::new(InFlightRequests::new(shard_capacity)));
@@ -129,8 +176,10 @@ impl ShmDispatcher {
             next_batch: AtomicUsize::new(0),
             active_requests: CacheLine(AtomicUsize::new(0)),
             correlation_shards,
-            streams: ResponseStreamRegistry::with_capacity(stream_queue_depth),
+            streams,
+            closed_backlog,
             lease_table: Mutex::new(None),
+            pubsub_sink: RwLock::new(None),
         })
     }
 
@@ -191,6 +240,7 @@ impl ShmDispatcher {
             path_and_query,
             headers_mp,
             body,
+            path_params,
             reply,
         } = req;
 
@@ -201,6 +251,7 @@ impl ShmDispatcher {
             query: query_str,
             headers_mp: &headers_mp,
             body: &body,
+            path_params: &path_params,
         });
         let max_payload = worker.ring_pair.request_ring.payload_capacity();
         if batch_snapshot_serialized_size(1, req_slab_bytes) > max_payload {
@@ -236,7 +287,9 @@ impl ShmDispatcher {
         let node = TransportNode {
             method_tag,
             http_version_tag,
-            _pad: [0; 2],
+            request_flags: vertebra_core::transport::node_request_flags(req_flags),
+            _pad: 0,
+            path_params_len: path_params.len() as u32,
             handler_id,
             correlation_id,
             path_offset: 0,
@@ -249,13 +302,16 @@ impl ShmDispatcher {
             body_len: body.len() as u32,
         };
 
-        let mut components = Vec::with_capacity(4);
+        let mut components = Vec::with_capacity(5);
         components.push(path_str.as_bytes());
         if let Some(q) = query_str {
             components.push(q.as_bytes());
         }
         components.push(headers_mp.as_ref());
         components.push(body.as_ref());
+        if !path_params.is_empty() {
+            components.push(path_params.as_ref());
+        }
 
         let mut writer = ShmBatchWriter {
             nodes: vec![node],
@@ -343,6 +399,22 @@ impl ShmDispatcher {
     #[inline]
     pub fn in_flight(&self) -> usize {
         self.active_requests.0.load(Ordering::Relaxed)
+    }
+
+    /// Register the receiver of publications that workers send on `PUBSUB_STREAM_ID`.
+    pub fn set_pubsub_sink(&self, sink: PubSubMessageSink) {
+        *self
+            .pubsub_sink
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Return the registered publication receiver, if any.
+    pub(crate) fn pubsub_sink(&self) -> Option<PubSubMessageSink> {
+        self.pubsub_sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Attach a shared-memory lease table for dead-worker lease reclamation.
@@ -533,6 +605,7 @@ impl ShmDispatcher {
                     path_and_query,
                     headers_mp,
                     body,
+                    path_params,
                     reply,
                 } = req;
 
@@ -543,6 +616,7 @@ impl ShmDispatcher {
                     query: query_str,
                     headers_mp: &headers_mp,
                     body: &body,
+                    path_params: &path_params,
                 });
 
                 let is_fnf = (req_flags & flags::FIRE_AND_FORGET) != 0;
@@ -595,7 +669,9 @@ impl ShmDispatcher {
                 let node = TransportNode {
                     method_tag,
                     http_version_tag,
-                    _pad: [0; 2],
+                    request_flags: vertebra_core::transport::node_request_flags(req_flags),
+                    _pad: 0,
+                    path_params_len: path_params.len() as u32,
                     handler_id,
                     correlation_id,
                     path_offset: 0,
@@ -614,6 +690,7 @@ impl ShmDispatcher {
                     path_and_query,
                     headers_mp,
                     body,
+                    path_params,
                 });
             }
         }
@@ -675,6 +752,9 @@ impl ShmDispatcher {
                 }
                 components.push(item.headers_mp.as_ref());
                 components.push(item.body.as_ref());
+                if !item.path_params.is_empty() {
+                    components.push(item.path_params.as_ref());
+                }
             }
             let mut writer = ShmBatchWriter {
                 nodes,
@@ -768,6 +848,7 @@ impl ShmDispatcher {
     /// Sweep for expired entries across all shards, sending `504` outside shard locks.
     pub fn sweep_expired(&self, timeout: Duration) -> usize {
         self.streams.sweep_closed();
+        self.retry_closed_streams();
         let mut total = 0;
         for shard in &self.correlation_shards {
             let expired = {
@@ -789,6 +870,25 @@ impl ShmDispatcher {
             }
         }
         total
+    }
+
+    /// Retry closed-stream notices that found their worker's ring full.
+    fn retry_closed_streams(&self) {
+        let Ok(mut backlog) = self.closed_backlog.lock() else {
+            return;
+        };
+        backlog.retain(|&(worker, request_id)| {
+            self.workers
+                .get(worker as usize)
+                .is_some_and(|state| !state.ring_pair.push_closed_stream(request_id))
+        });
+    }
+
+    /// Count closed-stream notices waiting for room in a worker's ring.
+    pub fn closed_stream_backlog(&self) -> usize {
+        self.closed_backlog
+            .lock()
+            .map_or(0, |backlog| backlog.len())
     }
 
     /// Sweep for entries targeting a specific dead worker, sending `502` outside shard locks.
@@ -960,6 +1060,11 @@ impl ShmDispatcher {
         self.streams.active_streams()
     }
 
+    /// Route SSE hub control frames from worker response rings to `hub`.
+    pub fn bind_sse_hub(&self, hub: Arc<crate::sse::SseHub>) -> bool {
+        self.streams.bind_hub(hub)
+    }
+
     fn fail_staged_slice(&self, slice: &[StagedShmRequest]) {
         use vertebra_core::protocol::flags;
         for item in slice {
@@ -994,6 +1099,7 @@ mod tests {
                 path_and_query: PathAndQuery::from_static(path),
                 headers_mp: Bytes::new(),
                 body: Bytes::from_static(b"payload"),
+                path_params: bytes::Bytes::new(),
                 reply: tx,
             },
             rx,

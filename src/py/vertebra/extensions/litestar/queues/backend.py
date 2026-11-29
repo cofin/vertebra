@@ -49,7 +49,6 @@ except ImportError as exc:
     raise MissingDependencyError(
         "litestar-queues",
         install_package="litestar-queues",
-        extra="queues",
     ) from exc
 
 if TYPE_CHECKING:
@@ -333,7 +332,6 @@ class StoreQueueBackend(BaseQueueBackend):
         ensure_module(
             "litestar_queues",
             package="litestar-queues",
-            extra="queues",
         )
         super().__init__(config=config)
         if backend_config is not None:

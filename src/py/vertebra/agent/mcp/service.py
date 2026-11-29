@@ -1,7 +1,7 @@
 """Full Model Context Protocol (MCP) JSON-RPC and Streamable HTTP core engine.
 
 This module provides MCPCore implementing transport-agnostic MCP 2026-07-28
-and legacy Streamable HTTP handling, version negotiation, session lifecycle,
+and session Streamable HTTP handling, version negotiation, session lifecycle,
 server/discover, tools/*, resources/*, prompts/*, skills/*, tasks/*, logging,
 and completions with OpenTelemetry observability.
 """
@@ -12,18 +12,22 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import functools
 import inspect
 import logging
 import mimetypes
 import secrets
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from typing import Any, NoReturn, cast
+import threading
+import time
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from typing import Any, Final, NoReturn, cast
 
 import anyio
 import msgspec
 
 from vertebra.agent.core.context import (
     AgentContext,
+    LoweredHeaders,
     ProgressReporter,
     bind_agent_context,
     current_agent_context,
@@ -32,31 +36,46 @@ from vertebra.agent.core.context import (
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
 from vertebra.agent.core.jsonrpc import (
+    INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    UNKNOWN_CALL_SHAPE,
+    CallableShape,
     JSONRPCError,
     JSONRPCException,
     JSONRPCRequest,
     JSONRPCRouter,
+    callable_shape,
 )
-from vertebra.agent.core.schema import ToolArgumentError, is_app_only_tool
-from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame, SseStreamBroker, StreamLimitExceededError
-from vertebra.agent.mcp.client import MCP_NAME_FIELDS, decode_mcp_header_value
+from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolExposure, ToolSpec
+from vertebra.agent.core.sse import (
+    CacheSseStreamBroker,
+    SseEventIdSequence,
+    SseFrame,
+    SseStreamBroker,
+    StreamLimitExceededError,
+)
+from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
+from vertebra.agent.mcp._catalog_pages import CatalogPage, CatalogPageCache, page_etag
+from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,
-    LEGACY_ONLY_METHODS,
-    LEGACY_PROTOCOL_VERSIONS,
-    MCP_FALLBACK_SESSION_VERSION,
     MCP_LOG_LEVELS,
     MCP_PROTOCOL_VERSION,
+    MCP_SESSION_PROTOCOL_VERSION,
     SESSION_CAPACITY_EXHAUSTED,
+    SESSION_ONLY_METHODS,
+    SESSION_PROTOCOL_VERSIONS,
     SKILLS_EXTENSION,
     SUPPORTED_PROTOCOL_VERSIONS,
     UI_EXTENSION,
+    UI_MIME_TYPE,
     UNSUPPORTED_PROTOCOL_VERSION,
     BlobContent,
+    ContentBlock,
+    EmbeddedResourceContent,
     MCPConfig,
     MCPHttpRequest,
     MCPHttpResponse,
@@ -70,9 +89,25 @@ from vertebra.agent.mcp.models import (
     TextContent,
     ToolCallOutput,
 )
+from vertebra.agent.mcp.mrtr import MCPInputRequired
+from vertebra.agent.mcp.protocol import (
+    CLIENT_CAPABILITIES_META,
+    CLIENT_INFO_META,
+    LOG_LEVEL_META,
+    MCP_NAME_FIELDS,
+    PROTOCOL_VERSION_META,
+    SERVER_INFO_META,
+    SESSION_NAME_FIELDS,
+    MCPParameterHeaders,
+    compile_mcp_parameter_headers,
+    decode_mcp_header_value,
+    decode_session_header_value,
+    mcp_parameter_headers,
+)
 from vertebra.agent.mcp.registry import RegistryChangeKind, ToolRegistry
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSession, MCPSessionStore, SessionLimitExceededError
-from vertebra.agent.mcp.skills import SKILL_FILE_NAME, SkillAccessError, SkillCatalog
+from vertebra.agent.mcp.skills import SKILL_FILE_NAME, Skill, SkillAccessError, SkillCatalog
+from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskStore, TaskLookupError, TaskRecord, TaskStateError
 from vertebra.agent.runtime import ConfirmationGate
 from vertebra.agent.telemetry import AgentTelemetryRecorder
@@ -80,6 +115,42 @@ from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 logger = logging.getLogger(__name__)
+
+_MCP_ROUTING_HEADERS: Final = frozenset({"mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id"})
+
+
+def _has_mcp_param_header(headers: Mapping[str, str]) -> bool:
+    """Return whether any lower-case header name starts with ``mcp-param-``."""
+    return any(key.startswith("mcp-param-") for key in headers)
+
+
+@functools.lru_cache(maxsize=64)
+def _parse_accept_header(accept_header: str | None) -> tuple[str, ...]:
+    """Return the media types an ``Accept`` header admits, in order, without ``q=0`` entries.
+
+    Clients repeat a handful of distinct values, so results are cached per header string.
+    """
+    if not accept_header:
+        return ()
+    accepted: list[str] = []
+    for raw_part in accept_header.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        segments = [seg.strip().lower() for seg in part.split(";")]
+        media_type = segments[0]
+        if not media_type:
+            continue
+        excluded = False
+        for param in segments[1:]:
+            if param.startswith("q="):
+                with contextlib.suppress(ValueError):
+                    if float(param[2:]) <= 0.0:
+                        excluded = True
+        if not excluded:
+            accepted.append(media_type)
+    return tuple(accepted)
+
 
 __all__ = [
     "CACHEABLE_METHODS",
@@ -105,7 +176,24 @@ CACHEABLE_METHODS: frozenset[str] = frozenset(
     }
 )
 MCP_LOG_LEVEL_INDEX: dict[MCPLogLevel, int] = {lvl: idx for idx, lvl in enumerate(MCP_LOG_LEVELS)}
-_REGISTRY_CHANGE_KINDS: tuple[RegistryChangeKind, ...] = ("tools", "resources", "prompts")
+_LISTEN_FILTERS: dict[str, RegistryChangeKind] = {
+    "toolsListChanged": "tools",
+    "resourcesListChanged": "resources",
+    "promptsListChanged": "prompts",
+}
+_SUBSCRIPTION_ID_META = "io.modelcontextprotocol/subscriptionId"
+_TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+_EXTENSION_OWNABLE_METHODS = frozenset(
+    {
+        "skills/list",
+        "skills/get",
+        "resources/directory/read",
+        "tasks/get",
+        "tasks/update",
+        "tasks/cancel",
+        "tasks/list",
+    }
+)
 
 
 class MCPCore:
@@ -132,28 +220,20 @@ class MCPCore:
         self._owns_task_store = False
         self._owns_session_store = False
 
-        resolved_broker = stream_broker if stream_broker is not None else self.config.stream_broker
-        if resolved_broker is None:
-            if self.config.cache_url is not None:
-                sync_cache = self._ensure_owned_sync_cache()
-                resolved_broker = CacheSseStreamBroker(store=sync_cache, key_prefix="vtb:mcp:sse:")
-                self._owns_stream_broker = True
-            else:
-                resolved_broker = SseStreamBroker()
-        self.stream_broker: SseStreamBroker = resolved_broker
+        self._configured_broker = stream_broker if stream_broker is not None else self.config.stream_broker
+        self._resolved_broker: SseStreamBroker | None = None
+        self._broker_lock = threading.Lock()
+        self._native_mount = False
+        self._python_streams = False
 
         resolved_task_store = task_store if task_store is not None else self.config.task_store
         if resolved_task_store is None:
             if self.config.cache_url is not None:
-                sync_cache = self._ensure_owned_sync_cache()
-                resolved_task_store = CacheMCPTaskStore(
-                    store=sync_cache,
-                    key_prefix="vtb:mcp:task:",
-                    stream_broker=self.stream_broker,
-                )
+                resolved_task_store = CacheMCPTaskStore(cache_url=self.config.cache_url, key_prefix="vtb:mcp:task:")
                 self._owns_task_store = True
             else:
-                resolved_task_store = MCPTaskStore(stream_broker=self.stream_broker)
+                resolved_task_store = MCPTaskStore()
+            resolved_task_store.bind_stream_broker(lambda: self.stream_broker)
         self.task_store: MCPTaskStore = resolved_task_store
 
         self.skill_catalog: SkillCatalog | None = SkillCatalog.coerce(skill_catalog, telemetry=self.telemetry)
@@ -180,16 +260,107 @@ class MCPCore:
                 )
         self.session_store: MCPSessionStore | CacheMCPSessionStore = resolved_session_store
         self.router = JSONRPCRouter()
+        self._extension_router = JSONRPCRouter()
+        self._bindings = MCPExtensionRegistry()
+        self._apps_binding = self.registry.apps_binding(self.config.ui_mime_types)
+        self._skills_binding = (
+            SkillsBinding(self.skill_catalog, authorize=self.config.skill_resource_authorizer)
+            if self.skill_catalog is not None and self.config.skills_enabled
+            else None
+        )
         self._extensions: dict[str, dict[str, Any]] = {}
+        self._parameter_headers: dict[str, tuple[ToolSpec, MCPParameterHeaders]] = {}
         self._listen_registrations: dict[str, _ListenRegistration] = {}
-        self._event_counter: int = 0
+        self._session_skill_subscribers: dict[tuple[str, str], tuple[int, AgentContext]] = {}
+        self._session_skill_cleanup_at = 0
+        self._event_ids = SseEventIdSequence("mcp-evt")
+        self._session_streams: set[str] = set()
         self._task_runs: dict[str, tuple[asyncio.Task[None], AgentContext]] = {}
+        self._dispatch_runs: dict[str, asyncio.Task[None]] = {}
         self._task_contexts: dict[str, AgentContext] = {}
+        self._pages = CatalogPageCache()
+        self._binding_generation = 0
+        self._prompts_map: tuple[tuple[int, int], dict[str, PromptEntry]] | None = None
+        authorizer = self.config.subscription_authorizer
+        self._subscription_authorizer_shape: CallableShape | None = (
+            callable_shape(authorizer) if authorizer is not None else None
+        )
 
         self._register_handlers()
+        for binding in self.config.extensions:
+            self.register_binding(binding)
+        if self._skills_binding is not None and self.config.resources_enabled:
+            self.register_binding(self._skills_binding.binding())
         self.registry.add_listener(self._on_registry_changed)
         if self.skill_catalog is not None:
             self.skill_catalog.add_listener(self._on_skills_changed)
+
+    @property
+    def stream_broker(self) -> SseStreamBroker:
+        """Broker for every MCP stream, resolved on first use inside a worker.
+
+        A configured broker wins. A core served only through ``MCPHttpHandler.mount``
+        on a native route uses the ingress hub when its transport is ready, sharing
+        its stream logs across ingress processes when ``cache_url`` is Redis or
+        Valkey; any other core uses ``CacheSseStreamBroker`` when ``cache_url`` is set and
+        ``SseStreamBroker`` otherwise.
+        """
+        broker = self._resolved_broker
+        if broker is not None:
+            return broker
+        with self._broker_lock:
+            broker = self._resolved_broker
+            if broker is None:
+                broker = self._resolve_broker()
+                self._resolved_broker = broker
+        return broker
+
+    @stream_broker.setter
+    def stream_broker(self, broker: SseStreamBroker) -> None:
+        with self._broker_lock:
+            self._resolved_broker = broker
+            self._owns_stream_broker = False
+
+    def _resolve_broker(self) -> SseStreamBroker:
+        if self._configured_broker is not None:
+            return self._configured_broker
+        if self._native_mount and not self._python_streams and hub_transport_ready():
+            cache = self._ensure_owned_sync_cache() if self.config.cache_url is not None else None
+            return hub_stream_broker(namespace="mcp", cache_store=cache)
+        if self.config.cache_url is not None:
+            self._owns_stream_broker = True
+            return CacheSseStreamBroker(store=self._ensure_owned_sync_cache(), key_prefix="vtb:mcp:sse:")
+        return SseStreamBroker()
+
+    def mark_native_mount(self) -> None:
+        """Record that a native Vertebra route serves this core, so its streams may use the ingress hub.
+
+        Raises:
+            RuntimeError: If the broker already resolved to a Python transport for another mount.
+        """
+        with self._broker_lock:
+            self._native_mount = True
+            broker = self._resolved_broker
+        if (
+            broker is not None
+            and self._configured_broker is None
+            and not self._python_streams
+            and not isinstance(broker, HubStreamBroker)
+            and hub_transport_ready()
+        ):
+            raise RuntimeError("MCPCore streams already resolved to a Python broker; mount natively before serving")
+
+    def require_python_streams(self) -> None:
+        """Record that an ASGI, WSGI, framework, or stdio host serves this core; its streams stay in Python.
+
+        Raises:
+            RuntimeError: If the broker already resolved to the ingress hub.
+        """
+        with self._broker_lock:
+            self._python_streams = True
+            broker = self._resolved_broker
+        if isinstance(broker, HubStreamBroker) and self._configured_broker is None:
+            raise RuntimeError("MCPCore streams already resolved to the ingress hub; a Python host cannot serve them")
 
     def _ensure_owned_sync_cache(self) -> SyncCacheStore:
         if self._owned_sync_cache is None:
@@ -204,20 +375,37 @@ class MCPCore:
             run.cancel()
             self._task_runs.pop(task_id, None)
         self._task_contexts.clear()
+        for registration in tuple(self._listen_registrations.values()):
+            subscription_id = registration.subscription_id
+            result = {
+                "resultType": "complete",
+                "_meta": {
+                    _SUBSCRIPTION_ID_META: subscription_id,
+                    SERVER_INFO_META: {"name": self.config.server_name, "version": self.config.server_version},
+                },
+            }
+            frame = self._make_sse_frame(
+                {"jsonrpc": "2.0", "id": subscription_id, "result": result},
+                stateless=True,
+            )
+            self.stream_broker.publish(registration.stream_id, frame)
+            self.stream_broker.close_session(registration.stream_id)
+        self._listen_registrations.clear()
+        self._session_skill_subscribers.clear()
         if self._owns_session_store:
             aclose_fn = getattr(self.session_store, "aclose", None)
             if callable(aclose_fn):
                 res = aclose_fn()
                 if inspect.isawaitable(res):
                     await res
-        if self._owns_task_store:
-            close_fn = getattr(self.task_store, "close", None)
+        if self._owns_task_store and isinstance(self.task_store, CacheMCPTaskStore):
+            await self.task_store.aclose()
+        if self._owns_stream_broker and self._resolved_broker is not None:
+            close_fn = getattr(self._resolved_broker, "close", None)
             if callable(close_fn):
                 close_fn()
-        if self._owns_stream_broker:
-            close_fn = getattr(self.stream_broker, "close", None)
-            if callable(close_fn):
-                close_fn()
+        if isinstance(self._resolved_broker, HubStreamBroker) and self._configured_broker is None:
+            await self._resolved_broker.aclose()
         if self._owned_async_cache is not None:
             await self._owned_async_cache.aclose()
             self._owned_async_cache = None
@@ -227,27 +415,84 @@ class MCPCore:
 
     def validate(self) -> None:
         """Validate tool and resource cross-references including SEP-1865 ``ui://`` links."""
-        self.registry.validate_ui_links(allowed_mime_types=self.config.ui_mime_types)
+        active_mimes = self.config.ui_mime_types or (UI_MIME_TYPE,)
+        self.registry.validate_ui_links(allowed_mime_types=active_mimes)
+        for spec in self.registry.list_specs(exposure="mcp"):
+            self._tool_parameter_headers(spec)
 
     def register_extension(self, name: str, payload: Mapping[str, Any] | None = None) -> None:
-        """Register an MCP capability extension under ``capabilities.extensions``."""
+        """Expose session-revision custom capability metadata without enabling executable methods."""
+        if MCPExtensionRegistry.reserved_capability_id(name):
+            raise ValueError("Register official MCP extensions with an explicit binding")
         self._extensions[name] = dict(payload) if payload is not None else {}
+        self._binding_generation += 1
+        self._pages.clear()
 
-    async def handle(self, request: MCPHttpRequest) -> MCPHttpResponse:
-        """Process an HTTP request under its caller context and restore the prior binding."""
-        context = request.context if isinstance(request.context, AgentContext) else AgentContext()
+    def register_binding(self, binding: ExtensionBinding) -> None:
+        """Install an explicit extension with one owner for each registered RPC."""
+        if binding.identifier == UI_EXTENSION:
+            raise ValueError("Configure MCP Apps through the tool registry and ui_mime_types")
+        if binding.identifier == _TASKS_EXTENSION and not self.config.tasks_enabled:
+            raise ValueError("Enable tasks before registering the MCP Tasks binding")
+        if any(not self._is_method_enabled(method) for method in binding.methods):
+            raise ValueError("Enable the MCP capability family before registering its extension")
+        if any(
+            method == "subscriptions/listen"
+            or (self.router.has_method(method) and method not in _EXTENSION_OWNABLE_METHODS)
+            for method in binding.methods
+        ):
+            raise ValueError("An MCP extension cannot replace a core protocol method")
+        self._bindings = self._bindings.with_binding(binding)
+        for method, handler in binding.methods.items():
+            self._extension_router.register(method, handler)
+        self._binding_generation += 1
+        self._pages.clear()
+
+    async def handle(self, request: MCPHttpRequest, *, adopt_context: bool = False) -> MCPHttpResponse:
+        """Process an HTTP request under its caller context and restore the prior binding.
+
+        Args:
+            request: HTTP request to process.
+            adopt_context: Use the request's ``AgentContext`` object itself instead of a copy.
+                Edges that build a request-local context pass ``True``; a caller that shares
+                its context leaves it ``False`` so its metadata is not mutated.
+
+        Returns:
+            The HTTP response.
+        """
+        context = request.context
+        if not isinstance(context, AgentContext):
+            context = AgentContext()
+        elif not adopt_context:
+            context = AgentContext(
+                identity=context.identity,
+                turn_id=context.turn_id,
+                progress_reporter=context.progress_reporter,
+                cancellation_token=context.cancellation_token,
+                trace_context=context.trace_context,
+                metadata=dict(context.metadata),
+            )
+        context.metadata["mcp_http_transport"] = True
         token = bind_agent_context(context)
         try:
             return await self._handle_http(request, context)
         finally:
             reset_agent_context(token)
 
-    async def handle_tool_call(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+    async def handle_tool_call(
+        self, params: Any = None, context: Any = None, *, exposure: ToolExposure = "mcp"
+    ) -> dict[str, Any]:
         """Execute a tool invocation with parameter validation and structured outputs."""
-        return await self._handle_tools_call(params, context=context)
+        return await self._handle_tools_call(params, context=context, exposure=exposure)
 
     async def log(self, level: MCPLogLevel, data: Any, *, logger: str | None = None) -> int:
-        """Broadcast a level-gated notifications/message SSE frame to active legacy streams."""
+        """Broadcast a level-gated notifications/message SSE frame to session streams.
+
+        On the ingress hub transport every live session in the session store is a
+        target, so a stream held through another worker receives the message; the
+        count is the number of sessions published to. On a Python broker the
+        targets are the session streams open on this worker.
+        """
         if level not in MCP_LOG_LEVEL_INDEX:
             raise ValueError(f"Invalid MCP log level {level!r}; expected one of {', '.join(MCP_LOG_LEVELS)}")
         if not self.config.logging:
@@ -256,26 +501,43 @@ class MCPCore:
         log_params: dict[str, Any] = {"level": level, "data": data}
         if logger is not None:
             log_params["logger"] = logger
-        frame = self._make_sse_frame({"jsonrpc": "2.0", "method": "notifications/message", "params": log_params})
-        delivered = 0
-        seen_sessions: set[str] = set()
-        for session in await self.session_store.active_sessions():
-            seen_sessions.add(session.session_id)
-            if level_rank >= MCP_LOG_LEVEL_INDEX[session.log_level] and self.stream_broker.publish(
-                session.session_id, frame
-            ):
-                delivered += 1
+        open_ids = self._open_session_stream_ids()
+        if isinstance(self.stream_broker, HubStreamBroker):
+            open_ids |= set(await self.session_store.active_session_ids())
+        if not open_ids:
+            return 0
+        levels = await self.session_store.log_levels(tuple(open_ids))
         default_rank = MCP_LOG_LEVEL_INDEX[self.config.default_log_level]
-        if level_rank >= default_rank:
-            for sid in self.stream_broker.active_stream_ids():
-                if sid not in seen_sessions and sid.startswith("anon-") and self.stream_broker.publish(sid, frame):
-                    delivered += 1
-        return delivered
+        targets = [
+            sid
+            for sid in sorted(open_ids)
+            if (
+                level_rank >= MCP_LOG_LEVEL_INDEX[levels[sid]]
+                if sid in levels
+                else sid.startswith("anon-") and level_rank >= default_rank
+            )
+        ]
+        if not targets:
+            return 0
+        frame = self._make_sse_frame({"jsonrpc": "2.0", "method": "notifications/message", "params": log_params})
+        return sum(1 for sid in targets if self.stream_broker.publish(sid, frame))
 
     async def notify_resource_updated(self, uri: str) -> int:
-        """Push notifications/resources/updated to subscribed legacy sessions and listen streams."""
+        """Push notifications/resources/updated to subscribed sessions and listen streams.
+
+        On the ingress hub transport the count is the number of streams published to,
+        not the number of clients that received the frame.
+        """
         delivered = 0
-        session_ids = await self.session_store.subscribed_session_ids(uri)
+        session_ids: Sequence[str] = await self.session_store.subscribed_session_ids(uri)
+        binding = self._skills_binding
+        if uri.startswith("skill://") and binding is not None and binding.has_authorization:
+            authorized_sessions: list[str] = []
+            for session_id in session_ids:
+                subscriber = self._session_skill_subscribers.get((session_id, uri))
+                if subscriber is not None and await binding.can_read_slug_resource(uri, subscriber[1]):
+                    authorized_sessions.append(session_id)
+            session_ids = authorized_sessions
         if session_ids:
             payload = {"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": uri}}
             frame = self._make_sse_frame(payload)
@@ -283,6 +545,10 @@ class MCPCore:
 
         for reg in list(self._listen_registrations.values()):
             if uri in reg.resource_uris:
+                if uri.startswith("skill://") and (
+                    binding is None or not await binding.can_read_resource(uri, reg.context)
+                ):
+                    continue
                 listen_payload = {
                     "jsonrpc": "2.0",
                     "method": "notifications/resources/updated",
@@ -291,7 +557,7 @@ class MCPCore:
                         "_meta": {"io.modelcontextprotocol/subscriptionId": reg.subscription_id},
                     },
                 }
-                if self.stream_broker.publish(reg.stream_id, self._make_sse_frame(listen_payload)):
+                if self.stream_broker.publish(reg.stream_id, self._make_sse_frame(listen_payload, stateless=True)):
                     delivered += 1
         return delivered
 
@@ -318,21 +584,76 @@ class MCPCore:
                         "error": {"code": PARSE_ERROR, "message": "Parse error: invalid JSON"},
                     }
                 )
-            modern = bool(context.metadata.get("mcp_modern_mode", False))
-            return await self._dispatch_decoded(parsed, context, modern=modern)
+            stateless = bool(context.metadata.get("mcp_stateless_mode", False))
+            return await self._dispatch_decoded(parsed, context, stateless=stateless)
         finally:
             reset_agent_context(token)
 
     def _next_event_id(self) -> str:
-        self._event_counter += 1
-        return f"mcp-evt-{self._event_counter}"
+        """Return an event id unique across workers that share one replay cache."""
+        return self._event_ids.next()
 
-    def _make_sse_frame(self, payload: Mapping[str, Any], *, event: str = "message") -> SseFrame:
+    def _make_sse_frame(
+        self, payload: Mapping[str, Any], *, event: str = "message", stateless: bool = False
+    ) -> SseFrame:
         return SseFrame(
-            id=self._next_event_id(),
+            id="" if stateless else self._next_event_id(),
             event=event,
-            data=encode_json_bytes(payload).decode("utf-8"),
+            data=encode_json_bytes(payload),
         )
+
+    async def open_session_stream(
+        self, stream_id: str, *, owner_id: str | None, last_event_id: str | None = None
+    ) -> StreamBody:
+        """Attach a session-mode notification stream and record it as an MCP session stream.
+
+        Session-wide notifications (list changes and log messages) go only to streams opened
+        here, so other streams on a shared broker never receive them. A ``last_event_id``
+        outside the replay window yields the resync frame and ends the stream. The attach
+        goes through ``attach_async``, so a hub broker in shared mode resumes the cursor from
+        the shared log written by every ingress process.
+
+        Raises:
+            StreamLimitExceededError: When the owner already holds the configured stream limit
+                on a Python broker. The ingress hub answers the same case with a 503.
+        """
+        stream = await self.stream_broker.attach_async(
+            stream_id,
+            owner_id=owner_id,
+            replay="cursor" if last_event_id else "live",
+            cursor=last_event_id or "",
+            heartbeat_seconds=self.config.sse_heartbeat_seconds,
+            max_streams_per_owner=self.config.max_streams_per_owner,
+            rejection=self._stream_capacity_rejection(None),
+            evict_on_detach=stream_id.startswith("anon-"),
+        )
+        self._session_streams.add(stream_id)
+        return stream
+
+    def _stream_capacity_rejection(self, req_id: Any) -> tuple[int, bytes]:
+        """Return the response the ingress sends when an owner is at its stream limit."""
+        body = encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": SESSION_CAPACITY_EXHAUSTED,
+                    "message": f"Maximum concurrent SSE streams ({self.config.max_streams_per_owner}) exceeded for owner",
+                },
+            }
+        )
+        return 503, body
+
+    def close_session_stream(self, stream_id: str) -> None:
+        """Close a session's notification streams and stop targeting it."""
+        self._session_streams.discard(stream_id)
+        self.stream_broker.close_session(stream_id)
+
+    def _open_session_stream_ids(self) -> set[str]:
+        """Return recorded session streams that are still open, dropping closed ones."""
+        open_ids = self._session_streams & set(self.stream_broker.active_stream_ids())
+        self._session_streams = open_ids
+        return open_ids
 
     def _is_family_enabled(self, kind: RegistryChangeKind) -> bool:
         if kind == "tools":
@@ -342,16 +663,11 @@ class MCPCore:
         return self.config.prompts_enabled
 
     def _emit_list_changed(self, method: str, *, kind: RegistryChangeKind | None = None) -> None:
-        legacy_frame = self._make_sse_frame({"jsonrpc": "2.0", "method": method})
-        task_ids = self.task_store._tasks if self.task_store is not None else {}
-        listen_stream_ids = {reg.stream_id for reg in self._listen_registrations.values()}
-        legacy_targets = [
-            sid
-            for sid in self.stream_broker.active_stream_ids()
-            if sid not in listen_stream_ids and sid not in task_ids
-        ]
-        if legacy_targets:
-            self.stream_broker.broadcast(legacy_frame, legacy_targets)
+        session_targets = self._open_session_stream_ids()
+        if session_targets:
+            self.stream_broker.broadcast(
+                self._make_sse_frame({"jsonrpc": "2.0", "method": method}), sorted(session_targets)
+            )
         if kind is not None:
             for reg in list(self._listen_registrations.values()):
                 if kind in reg.list_changed_kinds:
@@ -359,18 +675,27 @@ class MCPCore:
                         {
                             "jsonrpc": "2.0",
                             "method": method,
-                            "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": reg.subscription_id}},
-                        }
+                            "params": {"_meta": {_SUBSCRIPTION_ID_META: reg.subscription_id}},
+                        },
+                        stateless=True,
                     )
                     self.stream_broker.publish(reg.stream_id, stamped)
 
     def _on_registry_changed(self, kind: RegistryChangeKind) -> None:
+        self._pages.clear()
+        if kind == "tools":
+            self._parameter_headers.clear()
+        elif kind == "resources":
+            self._apps_binding = self.registry.apps_binding(self.config.ui_mime_types)
         if not self._is_family_enabled(kind):
             return
         self._emit_list_changed(f"notifications/{kind}/list_changed", kind=kind)
 
     def _on_skills_changed(self) -> None:
+        self._pages.clear()
         if not self.config.skills_enabled or self.skill_catalog is None:
+            return
+        if self._skills_binding is not None and self._skills_binding.has_authorization:
             return
         if self.skill_catalog.list_changed:
             self._emit_list_changed("notifications/skills/list_changed")
@@ -381,7 +706,7 @@ class MCPCore:
 
     def _server_capabilities(self, *, protocol_version: str = MCP_PROTOCOL_VERSION) -> dict[str, Any]:
         """Build the unified MCP capability map shared by server/discover and initialize."""
-        _ = protocol_version
+        stateless = protocol_version == MCP_PROTOCOL_VERSION
         capabilities: dict[str, Any] = {}
         if self.config.tools_enabled:
             capabilities["tools"] = {"listChanged": True}
@@ -392,29 +717,34 @@ class MCPCore:
             }
         if self.config.prompts_enabled:
             capabilities["prompts"] = {"listChanged": True}
-        if self.config.tasks_enabled:
-            capabilities["tasks"] = {
-                "list": {},
-                "cancel": {},
-                "requests": {"tools": {"call": {}}},
-            }
         if self.config.logging:
             capabilities["logging"] = {}
         capabilities["completions"] = {}
 
-        extensions: dict[str, Any] = {}
-        if self.config.ui_mime_types:
-            extensions[UI_EXTENSION] = {"mimeTypes": list(self.config.ui_mime_types)}
-        if self.config.skills_enabled and self.skill_catalog is not None:
-            extensions[SKILLS_EXTENSION] = {
-                "listChanged": bool(self.skill_catalog.list_changed),
-                "directoryRead": bool(self.skill_catalog.directory_read),
-            }
-        for name, payload in self._extensions.items():
-            extensions[name] = dict(payload)
+        extensions = self._bindings.advertised_capabilities(protocol_version)
+        if self._apps_binding is not None:
+            extensions[UI_EXTENSION] = dict(self._apps_binding.advertised_settings)
+        if not stateless:
+            if self.config.skills_enabled and self.skill_catalog is not None:
+                extensions[SKILLS_EXTENSION] = {
+                    "listChanged": bool(self.skill_catalog.list_changed),
+                    "directoryRead": bool(self.skill_catalog.directory_read),
+                }
+            extensions.update(self._extensions)
         if extensions:
             capabilities["extensions"] = extensions
         return capabilities
+
+    def _session_tasks_admitted(self, context: AgentContext | None) -> bool:
+        if not self.config.tasks_enabled or not self.task_store.config.enabled:
+            return False
+        if context is None or not context.metadata.get("mcp_http_transport"):
+            return True
+        return (
+            self.config.session_task_dialect
+            and context.metadata.get("mcp_protocol_version") == MCP_SESSION_PROTOCOL_VERSION
+            and bool(context.metadata.get("mcp_session_id"))
+        )
 
     def _is_method_enabled(self, method: str) -> bool:
         """Return True when configuration enables the capability family owning method."""
@@ -424,12 +754,14 @@ class MCPCore:
             return self.config.resources_enabled and self.config.resource_subscriptions
         if method.startswith("tools/"):
             return self.config.tools_enabled
-        if method.startswith(("resources/", "subscriptions/")):
+        if method == "subscriptions/listen":
+            return self.config.resources_enabled or self.config.tools_enabled or self.config.prompts_enabled
+        if method.startswith("resources/"):
             return self.config.resources_enabled
         if method.startswith("prompts/"):
             return self.config.prompts_enabled
         if method.startswith("tasks/"):
-            return self.config.tasks_enabled
+            return self.config.tasks_enabled and self.task_store.config.enabled
         if method.startswith("skills/"):
             return self.config.skills_enabled
         if method.startswith("logging/"):
@@ -464,11 +796,7 @@ class MCPCore:
         session_version: str | None = None,
         req_id: Any = None,
     ) -> NegotiatedProtocol | MCPHttpResponse:
-        """Validate protocol version headers and metadata and resolve modern vs legacy mode."""
-        if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
-            return self._unsupported_version_response(header_version, req_id=req_id)
-        if meta_version is not None and meta_version not in SUPPORTED_PROTOCOL_VERSIONS:
-            return self._unsupported_version_response(meta_version, req_id=req_id)
+        """Validate protocol version headers and metadata and resolve stateless vs session mode."""
         if header_version is not None and meta_version is not None and header_version != meta_version:
             return self._jsonrpc_http_error(
                 status=400,
@@ -479,24 +807,33 @@ class MCPCore:
                 ),
                 req_id=req_id,
             )
+        if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            return self._unsupported_version_response(header_version, req_id=req_id)
+        if meta_version is not None and meta_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            return self._unsupported_version_response(meta_version, req_id=req_id)
 
         explicit_version = header_version or meta_version
         if explicit_version == MCP_PROTOCOL_VERSION:
-            return NegotiatedProtocol(version=MCP_PROTOCOL_VERSION, modern=True)
+            return NegotiatedProtocol(version=MCP_PROTOCOL_VERSION, stateless=True)
         if explicit_version is not None:
-            return NegotiatedProtocol(version=explicit_version, modern=False)
+            return NegotiatedProtocol(version=explicit_version, stateless=False)
         if session_version is not None:
-            return NegotiatedProtocol(version=session_version, modern=False)
+            return NegotiatedProtocol(version=session_version, stateless=False)
         if session_id is not None or frame_method in ("initialize", "ping", "notifications/initialized"):
-            return NegotiatedProtocol(version=MCP_FALLBACK_SESSION_VERSION, modern=False)
-        return NegotiatedProtocol(version=MCP_PROTOCOL_VERSION, modern=True)
+            return NegotiatedProtocol(version=MCP_SESSION_PROTOCOL_VERSION, stateless=False)
+        return NegotiatedProtocol(version=MCP_PROTOCOL_VERSION, stateless=True)
+
+    @staticmethod
+    def _client_capabilities(context: AgentContext) -> Mapping[str, Any]:
+        value = context.metadata.get("mcp_client_capabilities")
+        return value if type(value) is dict or isinstance(value, Mapping) else {}
 
     async def _dispatch_request(
         self,
         req: JSONRPCRequest,
         context: AgentContext,
         *,
-        modern: bool,
+        stateless: bool,
         in_batch: bool = False,
     ) -> dict[str, Any] | None:
         if in_batch and req.method == "initialize":
@@ -510,13 +847,41 @@ class MCPCore:
                     "message": "initialize cannot be called inside a JSON-RPC batch",
                 },
             }
+        version = str(
+            context.metadata.get(
+                "mcp_protocol_version", MCP_PROTOCOL_VERSION if stateless else MCP_SESSION_PROTOCOL_VERSION
+            )
+        )
+        client_caps = self._client_capabilities(context)
+        binding = self._bindings.binding_for_method(req.method, version)
+        if binding is not None and not binding.accepts(version, client_caps):
+            if req.is_notification:
+                return None
+            context.metadata["mcp_http_status"] = 400
+            return {
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "error": {
+                    "code": -32021,
+                    "message": "Missing required client capability",
+                    "data": {"requiredCapabilities": {"extensions": {binding.identifier: {}}}},
+                },
+            }
         if (
-            (modern and req.method in LEGACY_ONLY_METHODS)
-            or (not modern and req.method == "subscriptions/listen")
+            (
+                stateless
+                and (
+                    req.method in SESSION_ONLY_METHODS or (binding is None and req.method in _EXTENSION_OWNABLE_METHODS)
+                )
+            )
+            or (not stateless and req.method == "subscriptions/listen")
+            or (not stateless and req.method.startswith("tasks/") and not self._session_tasks_admitted(context))
             or not self._is_method_enabled(req.method)
         ):
             if req.is_notification:
                 return None
+            if stateless:
+                context.metadata["mcp_http_status"] = 404
             return {
                 "jsonrpc": "2.0",
                 "id": req.id,
@@ -525,10 +890,23 @@ class MCPCore:
                     "message": f"Method not found: {req.method}",
                 },
             }
-        req_meta = req.params.get("_meta") if isinstance(req.params, Mapping) else None
-        req_progress_token = req_meta.get("progressToken") if isinstance(req_meta, Mapping) else None
+        page_key: Hashable | None = None
+        if stateless and req.method in CACHEABLE_METHODS and not req.is_notification:
+            page_key = self._page_key(req.method, req.params, context)
+            if page_key is not None and (cached := self._pages.get(page_key)) is not None:
+                context.metadata["mcp_response_etag"] = page_etag(cached, self._caller_owner(context))
+                return {"jsonrpc": "2.0", "id": req.id, "result": msgspec.Raw(cached.body)}
+        router = self._extension_router if binding is not None else self.router
+        req_params = req.params
+        params_mapping = type(req_params) is dict or isinstance(req_params, Mapping)
+        if binding is not None and not params_mapping:
+            req = msgspec.structs.replace(req, params={})
+        req_meta = req_params.get("_meta") if params_mapping else None
+        req_progress_token = (
+            req_meta.get("progressToken") if type(req_meta) is dict or isinstance(req_meta, Mapping) else None
+        )
         if (
-            not modern
+            not stateless
             and isinstance(req_progress_token, (str, int))
             and not isinstance(req_progress_token, bool)
             and context.progress_reporter.callback is None
@@ -553,17 +931,79 @@ class MCPCore:
                 progress_token=req_progress_token,
             )
             try:
-                return await self.router.dispatch(req, context)
+                return await router.dispatch(req, context)
             finally:
                 context.progress_reporter = prior_reporter
-        return await self.router.dispatch(req, context)
+        result = await router.dispatch(req, context)
+        if stateless and result is not None:
+            code = result.get("error", {}).get("code")
+            if code == -32021:
+                context.metadata["mcp_http_status"] = 400
+            elif code == METHOD_NOT_FOUND:
+                context.metadata["mcp_http_status"] = 404
+        if stateless and result is not None and isinstance(result.get("result"), dict):
+            payload = self._with_meta(req.method, result["result"], context=context)
+            if req.method in CACHEABLE_METHODS:
+                body = encode_json_bytes(payload)
+                page = self._pages.put(page_key, body) if page_key is not None else CatalogPage.from_body(body)
+                context.metadata["mcp_response_etag"] = page_etag(page, self._caller_owner(context))
+                result["result"] = msgspec.Raw(body)
+            else:
+                result["result"] = payload
+        return result
+
+    def _page_key(self, method: str, params: Any, context: AgentContext) -> Hashable | None:
+        """Return the page-cache key of a stateless list request, or ``None`` to bypass the cache.
+
+        The cache is bypassed when skills are protected by an authorizer, ``params`` carries a
+        field other than ``cursor`` and ``_meta``, a catalog scope applies or rejects the
+        request (the handler then reports the rejection), or an active binding
+        projects ``tools/list`` entries. The key holds every input that shapes the page,
+        including the registry, skill-catalog, and binding generations, so a page built across
+        a catalog change is never served.
+        """
+        if self._has_protected_skills:
+            return None
+        fields: Mapping[str, Any] = params if isinstance(params, Mapping) else {}
+        if any(name != "cursor" and name != "_meta" for name in fields):
+            return None
+        cursor = fields.get("cursor")
+        if cursor is not None and not isinstance(cursor, str):
+            return None
+        try:
+            if self._catalog_scopes(fields, context):
+                return None
+        except JSONRPCException:
+            return None
+        active = self._active_tool_bindings(context)
+        if method == "tools/list" and any(item.project_tool is not None for item in active):
+            return None
+        capabilities = context.metadata.get("mcp_client_capabilities")
+        audience = context.metadata.get("mcp_app_audience")
+        return (
+            method,
+            context.metadata.get("mcp_protocol_version"),
+            cursor,
+            context.identity.is_authenticated or bool(capabilities),
+            self._client_supports_ui(context),
+            audience if audience in ("host", "model", "app") else "host",
+            tuple(item.identifier for item in active),
+            self.registry.generation,
+            self.skill_catalog.generation if self.skill_catalog is not None else 0,
+            self._binding_generation,
+        )
+
+    def _cached_page(self, method: str, params: Any, context: AgentContext) -> CatalogPage | None:
+        """Return the stored page for a stateless list request, if one exists."""
+        key = self._page_key(method, params, context)
+        return self._pages.get(key) if key is not None else None
 
     async def _dispatch_decoded(
         self,
         parsed: Any,
         context: AgentContext,
         *,
-        modern: bool,
+        stateless: bool,
     ) -> bytes | None:
         if isinstance(parsed, list):
             if not parsed:
@@ -591,7 +1031,7 @@ class MCPCore:
                     params=item.get("params"),
                     id=item.get("id"),
                 )
-                batch_results[index] = await self._dispatch_request(req, context, modern=modern, in_batch=True)
+                batch_results[index] = await self._dispatch_request(req, context, stateless=stateless, in_batch=True)
 
             async with anyio.create_task_group() as tg:
                 for idx, entry in enumerate(parsed):
@@ -617,7 +1057,7 @@ class MCPCore:
                 params=parsed.get("params"),
                 id=parsed.get("id"),
             )
-            resp = await self._dispatch_request(req, context, modern=modern, in_batch=False)
+            resp = await self._dispatch_request(req, context, stateless=stateless, in_batch=False)
             if resp is None:
                 return None
             return encode_json_bytes(resp)
@@ -630,18 +1070,56 @@ class MCPCore:
             }
         )
 
-    async def _handle_http(self, request: MCPHttpRequest, context: AgentContext) -> MCPHttpResponse:
-        """Validate HTTP metadata and dispatch with the bound caller context."""
-        lower_headers = {k.lower(): v for k, v in request.headers.items()}
-        origin = lower_headers.get("origin")
-        host = lower_headers.get("host")
+    def reject_early(self, method: str, headers: LoweredHeaders) -> MCPHttpResponse | None:
+        """Return the response for a request rejected from its method and headers alone.
 
-        if not self._is_origin_allowed(origin, host):
+        It covers a disallowed host or origin, an unsupported ``MCP-Protocol-Version`` on
+        ``GET`` or ``DELETE``, and ``GET`` or ``DELETE`` in stateless mode. It awaits nothing and
+        binds no context, so an edge can call it before entering a task.
+
+        Args:
+            method: HTTP method.
+            headers: Request headers with lower-case names.
+
+        Returns:
+            The rejection response, or ``None`` when the request needs full handling.
+        """
+        host = headers.get("host")
+        if self.config.allowed_hosts and (
+            not host or host.lower() not in self.config.allowed_hosts or "host" in headers.duplicates
+        ):
+            return MCPHttpResponse(
+                status=403,
+                headers={"Content-Type": "text/plain"},
+                body=b"Forbidden: Disallowed Host",
+            )
+        if not self._is_origin_allowed(headers.get("origin"), host):
             return MCPHttpResponse(
                 status=403,
                 headers={"Content-Type": "text/plain"},
                 body=b"Forbidden: Disallowed Origin",
             )
+        verb = method.upper()
+        if verb == "GET" or verb == "DELETE":
+            header_version = headers.get("mcp-protocol-version")
+            if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
+                return self._unsupported_version_response(header_version)
+            if header_version == MCP_PROTOCOL_VERSION or (header_version is None and not headers.get("mcp-session-id")):
+                return self._stateless_method_not_allowed()
+        return None
+
+    async def _handle_http(self, request: MCPHttpRequest, context: AgentContext) -> MCPHttpResponse:
+        """Validate HTTP metadata and dispatch with the bound caller context."""
+        lower_headers = (
+            request.headers
+            if type(request.headers) is LoweredHeaders
+            else LoweredHeaders.from_pairs(request.headers.items())
+        )
+        early = self.reject_early(request.method, lower_headers)
+        if early is not None:
+            return early
+        duplicated_headers = lower_headers.duplicates
+        origin = lower_headers.get("origin")
 
         method = request.method.upper()
         if method == "OPTIONS":
@@ -658,8 +1136,6 @@ class MCPCore:
 
         if method == "DELETE":
             header_version = lower_headers.get("mcp-protocol-version")
-            if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
-                return self._unsupported_version_response(header_version)
             session_id = lower_headers.get("mcp-session-id")
             if not session_id:
                 return self._jsonrpc_http_error(
@@ -667,14 +1143,22 @@ class MCPCore:
                     code=INVALID_PARAMS,
                     message="Missing Mcp-Session-Id header",
                 )
-            deleted = await self.session_store.delete(session_id, self._caller_owner(context))
+            owner = self._caller_owner(context)
+            if header_version is not None:
+                active_session = await self.session_store.get(session_id, owner)
+                if active_session is not None and active_session.protocol_version != header_version:
+                    return self._header_error("Protocol version does not match the session", None)
+            deleted = await self.session_store.delete(session_id, owner)
             if deleted is None:
                 return self._jsonrpc_http_error(
                     status=404,
                     code=INVALID_PARAMS,
                     message="Session not found or expired",
                 )
-            self.stream_broker.close_session(session_id)
+            self.close_session_stream(session_id)
+            for subscription_key in tuple(self._session_skill_subscribers):
+                if subscription_key[0] == session_id:
+                    self._session_skill_subscribers.pop(subscription_key, None)
             return MCPHttpResponse(
                 status=204,
                 headers={"MCP-Protocol-Version": deleted.protocol_version},
@@ -692,48 +1176,62 @@ class MCPCore:
             )
 
         try:
-            frame_kind, frame_method, frame_id = _classify_jsonrpc_frame(request.body)
-        except Exception as exc:
-            return self._jsonrpc_http_error(
-                status=400,
-                code=PARSE_ERROR,
-                message=f"Parse error: {exc}",
-            )
+            decoded_body = decode_json(request.body)
+        except (ValueError, msgspec.DecodeError):
+            return self._jsonrpc_http_error(status=400, code=PARSE_ERROR, message="Parse error: invalid JSON")
 
-        try:
-            decoded_body = decode_json(request.body) if request.body else {}
-        except Exception as exc:
-            return self._jsonrpc_http_error(
-                status=400,
-                code=PARSE_ERROR,
-                message=f"Parse error: {exc}",
-                req_id=frame_id,
-            )
+        body_type = type(decoded_body)
+        if body_type is list:
+            frame_kind, frame_method, frame_id = 2, None, None
+        elif body_type is dict:
+            frame_id = decoded_body.get("id")
+            frame_method = decoded_body.get("method")
+            if (
+                decoded_body.get("jsonrpc") != "2.0"
+                or type(frame_method) is not str
+                or not frame_method
+                or (
+                    "id" in decoded_body
+                    and type(frame_id) is not str
+                    and type(frame_id) is not int
+                    and (isinstance(frame_id, bool) or not isinstance(frame_id, (str, int)))
+                )
+            ):
+                return self._jsonrpc_http_error(status=400, code=INVALID_REQUEST, message="Invalid request envelope")
+            frame_kind = 1 if frame_id is not None else 0
+        else:
+            return self._jsonrpc_http_error(status=400, code=INVALID_REQUEST, message="Invalid request envelope")
 
-        raw_params = decoded_body.get("params") if isinstance(decoded_body, dict) else None
+        raw_params = decoded_body.get("params") if frame_kind != 2 else None
         params = raw_params if isinstance(raw_params, dict) else {}
         raw_meta = params.get("_meta")
-        meta_version_raw = (
-            raw_meta.get("io.modelcontextprotocol/protocolVersion") if isinstance(raw_meta, Mapping) else None
+        request_meta: Mapping[str, Any] | None = (
+            raw_meta if type(raw_meta) is dict or isinstance(raw_meta, Mapping) else None
         )
-        meta_version = str(meta_version_raw) if meta_version_raw is not None else None
+        meta_version_raw = request_meta.get(PROTOCOL_VERSION_META) if request_meta is not None else None
+        meta_version = meta_version_raw if isinstance(meta_version_raw, str) else None
         header_version = lower_headers.get("mcp-protocol-version")
         session_id = lower_headers.get("mcp-session-id")
 
-        prelim = self._negotiate_protocol(
+        if duplicated_headers and any(
+            header in _MCP_ROUTING_HEADERS or header.startswith("mcp-param-") for header in duplicated_headers
+        ):
+            return self._header_error("Duplicate MCP routing headers", frame_id)
+        preliminary = self._negotiate_protocol(
             header_version=header_version,
             meta_version=meta_version,
             session_id=session_id,
             frame_method=frame_method,
             req_id=frame_id,
         )
-        if isinstance(prelim, MCPHttpResponse):
-            return prelim
+        if isinstance(preliminary, MCPHttpResponse):
+            return preliminary
 
         mcp_method_header = lower_headers.get("mcp-method")
         mcp_name_header = lower_headers.get("mcp-name")
-        has_mcp_param_header = any(key.startswith("mcp-param-") for key in lower_headers)
-        if frame_kind == 2 and (mcp_method_header is not None or mcp_name_header is not None or has_mcp_param_header):
+        if frame_kind == 2 and (
+            mcp_method_header is not None or mcp_name_header is not None or _has_mcp_param_header(lower_headers)
+        ):
             return self._jsonrpc_http_error(
                 status=400,
                 code=HEADER_MISMATCH,
@@ -741,7 +1239,7 @@ class MCPCore:
             )
 
         session: MCPSession | None = None
-        if not prelim.modern and session_id is not None and frame_method != "initialize":
+        if not preliminary.stateless and session_id is not None and frame_method != "initialize":
             session = await self.session_store.get(session_id, self._caller_owner(context))
             if session is None:
                 return self._jsonrpc_http_error(
@@ -750,17 +1248,23 @@ class MCPCore:
                     message="Session not found or expired",
                     req_id=frame_id,
                 )
+            if header_version is not None and header_version != session.protocol_version:
+                return self._header_error("Protocol version does not match the session", frame_id)
 
-        negotiated = self._negotiate_protocol(
-            header_version=header_version,
-            meta_version=meta_version,
-            session_id=session_id,
-            frame_method=frame_method,
-            session_version=session.protocol_version if session is not None else None,
-            req_id=frame_id,
-        )
-        if isinstance(negotiated, MCPHttpResponse):
-            return negotiated
+        if session is None:
+            negotiated = preliminary
+        else:
+            renegotiated = self._negotiate_protocol(
+                header_version=header_version,
+                meta_version=meta_version,
+                session_id=session_id,
+                frame_method=frame_method,
+                session_version=session.protocol_version,
+                req_id=frame_id,
+            )
+            if isinstance(renegotiated, MCPHttpResponse):
+                return renegotiated
+            negotiated = renegotiated
 
         if frame_kind == 2:
             if negotiated.version != "2025-03-26":
@@ -769,52 +1273,102 @@ class MCPCore:
                     code=INVALID_REQUEST,
                     message=f"JSON-RPC batch arrays are not supported in MCP {negotiated.version}",
                 )
-            if isinstance(decoded_body, list) and not decoded_body:
+            if not decoded_body:
                 return self._jsonrpc_http_error(
                     status=400,
                     code=INVALID_REQUEST,
                     message="Invalid request: empty batch",
                 )
 
-        if mcp_method_header is not None and frame_method is not None and mcp_method_header != frame_method:
-            return self._jsonrpc_http_error(
-                status=400,
-                code=HEADER_MISMATCH,
-                message=f"Header Mcp-Method '{mcp_method_header}' does not match body method '{frame_method}'",
-                req_id=frame_id,
+        accept_types = _parse_accept_header(lower_headers.get("accept"))
+        if negotiated.stateless:
+            if not header_version or not mcp_method_header:
+                return self._header_error("Missing MCP-Protocol-Version or Mcp-Method", frame_id)
+            name_field = MCP_NAME_FIELDS.get(frame_method or "") or self._bindings.routing_target(
+                frame_method or "", negotiated.version
             )
-
-        if mcp_name_header is not None and frame_method in MCP_NAME_FIELDS:
-            decoded_name = decode_mcp_header_value(mcp_name_header)
-            field_name = MCP_NAME_FIELDS[frame_method]
-            target_val = params.get(field_name)
-            if target_val is None and field_name == "taskId":
-                target_val = params.get("task_id")
-            if target_val is None or str(target_val) != decoded_name:
+            if name_field is not None and mcp_name_header is None:
+                return self._header_error("Missing Mcp-Name", frame_id)
+            if meta_version is None or request_meta is None:
                 return self._jsonrpc_http_error(
                     status=400,
-                    code=HEADER_MISMATCH,
-                    message=f"Header Mcp-Name '{decoded_name}' does not match body parameter {field_name!r}",
+                    code=INVALID_PARAMS,
+                    message=f"Missing or invalid {PROTOCOL_VERSION_META}",
                     req_id=frame_id,
                 )
+            caps = request_meta.get(CLIENT_CAPABILITIES_META)
+            raw_client_info = request_meta.get(CLIENT_INFO_META)
+            log_level = request_meta.get(LOG_LEVEL_META)
+            client_info: Mapping[str, Any] | None = (
+                raw_client_info if type(raw_client_info) is dict or isinstance(raw_client_info, Mapping) else None
+            )
+            if (
+                not (type(caps) is dict or isinstance(caps, Mapping))
+                or (
+                    CLIENT_INFO_META in request_meta
+                    and (
+                        client_info is None
+                        or not all(isinstance(client_info.get(key), str) for key in ("name", "version"))
+                    )
+                )
+                or (
+                    LOG_LEVEL_META in request_meta
+                    and (not isinstance(log_level, str) or log_level not in MCP_LOG_LEVEL_INDEX)
+                )
+            ):
+                return self._jsonrpc_http_error(
+                    status=400, code=INVALID_PARAMS, message="Missing or invalid MCP request metadata", req_id=frame_id
+                )
+            context.metadata["mcp_client_capabilities"] = dict(caps)
+            if client_info is not None:
+                context.metadata["mcp_client_info"] = dict(client_info)
+            if log_level is not None:
+                context.metadata["mcp_log_level"] = log_level
+        else:
+            name_field = SESSION_NAME_FIELDS.get(frame_method or "")
 
-        param_mismatch = self._validate_mcp_param_headers(
-            request.headers,
-            frame_method=frame_method,
-            params=params,
-            req_id=frame_id,
-        )
-        if param_mismatch is not None:
-            return param_mismatch
+        if mcp_method_header is not None and frame_method is not None and mcp_method_header != frame_method:
+            return self._header_error("Mcp-Method does not match the JSON-RPC method", frame_id)
+        if mcp_name_header is not None and name_field is not None:
+            try:
+                decoded_name = (
+                    decode_mcp_header_value(mcp_name_header)
+                    if negotiated.stateless
+                    else decode_session_header_value(mcp_name_header)
+                )
+            except ValueError:
+                return self._header_error("Malformed Mcp-Name", frame_id)
+            target = params.get(name_field)
+            if not negotiated.stateless and name_field == "taskId" and target is None:
+                target = params.get("task_id")
+            if not isinstance(target, str) or target != decoded_name:
+                return self._header_error("Mcp-Name does not match the JSON-RPC target", frame_id)
 
+        if negotiated.stateless:
+            param_error = self._validate_stateless_parameter_headers(lower_headers, frame_method, params)
+            if param_error is not None:
+                return self._header_error(param_error, frame_id)
+        elif _has_mcp_param_header(lower_headers):
+            param_mismatch = self._validate_mcp_param_headers(
+                lower_headers, frame_method=frame_method, params=params, req_id=frame_id
+            )
+            if param_mismatch is not None:
+                return param_mismatch
+
+        if negotiated.stateless and ("application/json" not in accept_types or "text/event-stream" not in accept_types):
+            return MCPHttpResponse(
+                status=406,
+                headers={"Content-Type": "text/plain"},
+                body=b"Not Acceptable: application/json and text/event-stream are required",
+            )
         context.metadata["mcp_protocol_version"] = negotiated.version
-        context.metadata["mcp_modern_mode"] = negotiated.modern
+        context.metadata["mcp_stateless_mode"] = negotiated.stateless
         explicit_version = header_version or meta_version
         if explicit_version is not None:
             context.metadata["mcp_explicit_protocol_version"] = explicit_version
-        if isinstance(raw_meta, Mapping):
-            client_caps = raw_meta.get("io.modelcontextprotocol/clientCapabilities")
-            if isinstance(client_caps, Mapping):
+        if not negotiated.stateless and request_meta is not None:
+            client_caps = request_meta.get(CLIENT_CAPABILITIES_META)
+            if type(client_caps) is dict or isinstance(client_caps, Mapping):
                 context.metadata["mcp_client_capabilities"] = dict(client_caps)
         if session is not None:
             context.session_id = session.session_id
@@ -823,37 +1377,44 @@ class MCPCore:
             context.metadata.setdefault("mcp_client_capabilities", dict(session.client_capabilities))
             context.metadata["mcp_client_info"] = dict(session.client_info)
 
-        current_etag = self.registry.etag()
+        cacheable_frame = frame_method in CACHEABLE_METHODS and self._is_method_enabled(frame_method)
+        if_none_match = lower_headers.get("if-none-match")
+        if cacheable_frame and negotiated.stateless and frame_kind == 1 and if_none_match:
+            cached = self._cached_page(cast("str", frame_method), params, context)
+            if cached is not None:
+                cached_etag = page_etag(cached, self._caller_owner(context))
+                if self._match_etag(if_none_match, cached_etag):
+                    return MCPHttpResponse(
+                        status=304, headers={"ETag": cached_etag, "MCP-Protocol-Version": negotiated.version}
+                    )
+        current_etag = self.registry.etag() if cacheable_frame else None
         if (
-            frame_method in CACHEABLE_METHODS
-            and self._is_method_enabled(frame_method)
-            and self._match_etag(lower_headers.get("if-none-match"), current_etag)
+            current_etag is not None
+            and not negotiated.stateless
+            and not self._has_protected_skills
+            and self._match_etag(if_none_match, current_etag)
         ):
             not_mod_headers: dict[str, str] = {
                 "ETag": current_etag,
                 "MCP-Protocol-Version": negotiated.version,
             }
-            if not negotiated.modern and session is not None:
+            if not negotiated.stateless and session is not None:
                 not_mod_headers["Mcp-Session-Id"] = session.session_id
             return MCPHttpResponse(status=304, headers=not_mod_headers, body=b"")
 
-        accept_types = self._parse_accept_header(lower_headers.get("accept"))
         if (
             frame_kind == 1
             and frame_method == "subscriptions/listen"
-            and negotiated.modern
+            and negotiated.stateless
             and self._is_method_enabled("subscriptions/listen")
         ):
             return await self._handle_subscriptions_listen(
-                decoded_body=decoded_body,
-                lower_headers=lower_headers,
-                accept_types=accept_types,
+                params=params,
                 context=context,
-                negotiated=negotiated,
-                frame_id=frame_id,
+                frame_id=cast("str | int", frame_id),
             )
 
-        progress_token = raw_meta.get("progressToken") if isinstance(raw_meta, Mapping) else None
+        progress_token = request_meta.get("progressToken") if request_meta is not None else None
         if (
             frame_kind == 1
             and frame_method != "initialize"
@@ -871,50 +1432,88 @@ class MCPCore:
                 current_etag=current_etag,
             )
 
-        resp_bytes = await self._dispatch_decoded(decoded_body, context, modern=negotiated.modern)
+        resp_bytes = await self._dispatch_decoded(decoded_body, context, stateless=negotiated.stateless)
         final_version = str(context.metadata.get("mcp_negotiated_protocol_version", negotiated.version))
         resp_headers: dict[str, str] = {
             "Content-Type": "application/json",
             "MCP-Protocol-Version": final_version,
         }
-        if frame_method in CACHEABLE_METHODS and self._is_method_enabled(frame_method):
-            resp_headers["ETag"] = current_etag
+        if cacheable_frame and resp_bytes is not None:
+            if negotiated.stateless:
+                response_etag = context.metadata.get("mcp_response_etag")
+                current_etag = str(response_etag) if response_etag else None
+                if current_etag is not None and self._match_etag(if_none_match, current_etag):
+                    return MCPHttpResponse(
+                        status=304, headers={"ETag": current_etag, "MCP-Protocol-Version": negotiated.version}
+                    )
+            if current_etag and (negotiated.stateless or not self._has_protected_skills):
+                resp_headers["ETag"] = current_etag
 
-        if not negotiated.modern:
+        if not negotiated.stateless:
             created_sid = context.metadata.get("mcp_created_session_id")
             if isinstance(created_sid, str) and created_sid:
                 resp_headers["Mcp-Session-Id"] = created_sid
             elif session is not None:
                 resp_headers["Mcp-Session-Id"] = session.session_id
 
-        if frame_kind == 0 or resp_bytes is None:
+        if resp_bytes is None:
             return MCPHttpResponse(status=202, headers=resp_headers, body=b"")
 
         status = int(context.metadata.get("mcp_http_status", 200))
         return MCPHttpResponse(status=status, headers=resp_headers, body=resp_bytes)
 
     @staticmethod
-    def _parse_accept_header(accept_header: str | None) -> list[str]:
-        if not accept_header:
-            return []
-        accepted: list[str] = []
-        for raw_part in accept_header.split(","):
-            part = raw_part.strip()
-            if not part:
-                continue
-            segments = [seg.strip().lower() for seg in part.split(";")]
-            media_type = segments[0]
-            if not media_type:
-                continue
-            excluded = False
-            for param in segments[1:]:
-                if param.startswith("q="):
-                    with contextlib.suppress(ValueError):
-                        if float(param[2:]) <= 0.0:
-                            excluded = True
-            if not excluded:
-                accepted.append(media_type)
-        return accepted
+    def _header_error(message: str, req_id: str | int | None) -> MCPHttpResponse:
+        return MCPCore._jsonrpc_http_error(status=400, code=HEADER_MISMATCH, message=message, req_id=req_id)
+
+    @staticmethod
+    def _stateless_method_not_allowed() -> MCPHttpResponse:
+        return MCPHttpResponse(status=405, headers={"Allow": "POST, OPTIONS"}, body=b"Method Not Allowed")
+
+    def _tool_parameter_headers(self, spec: ToolSpec) -> MCPParameterHeaders:
+        cached = self._parameter_headers.get(spec.name)
+        if cached is not None and cached[0] is spec:
+            return cached[1]
+        declarations = compile_mcp_parameter_headers(spec.input_schema)
+        self._parameter_headers[spec.name] = (spec, declarations)
+        return declarations
+
+    def _validate_stateless_parameter_headers(
+        self, headers: Mapping[str, str], method: str | None, params: Mapping[str, Any]
+    ) -> str | None:
+        if method is None or not isinstance(target := params.get("name"), str):
+            return None
+        arguments = params.get("arguments")
+        try:
+            if method == "tools/call":
+                spec = self.registry.get_spec(target)
+                if spec is None or "mcp" not in spec.exposure:
+                    return None
+                declarations = self._tool_parameter_headers(spec)
+            else:
+                binding = self._bindings.binding_for_method(method, MCP_PROTOCOL_VERSION)
+                if binding is None or binding.parameter_headers is None:
+                    return None
+                declarations = binding.parameter_headers(method, target)
+            if not declarations:
+                return None
+            expected = mcp_parameter_headers(
+                declarations, arguments if type(arguments) is dict or isinstance(arguments, Mapping) else {}
+            )
+            for name, _, _ in declarations:
+                provided = headers.get(name.lower())
+                wanted = expected.get(name)
+                if provided is None and wanted is None:
+                    continue
+                if (
+                    provided is None
+                    or wanted is None
+                    or decode_mcp_header_value(provided) != decode_mcp_header_value(wanted)
+                ):
+                    return f"Missing or mismatched {name}"
+        except ValueError:
+            return "Invalid MCP parameter header or schema"
+        return None
 
     async def _handle_get(self, lower_headers: Mapping[str, str], context: AgentContext) -> MCPHttpResponse:
         header_version = lower_headers.get("mcp-protocol-version")
@@ -930,14 +1529,16 @@ class MCPCore:
         )
         if isinstance(negotiated, MCPHttpResponse):
             return negotiated
-        if negotiated.modern or not self.config.enable_get_sse:
+        if negotiated.stateless:
+            return self._stateless_method_not_allowed()
+        if not self.config.enable_get_sse:
             return MCPHttpResponse(
                 status=405,
                 headers={"Content-Type": "text/plain", "Allow": "POST, DELETE, OPTIONS"},
                 body=b"Method Not Allowed",
             )
 
-        accept_types = self._parse_accept_header(lower_headers.get("accept"))
+        accept_types = _parse_accept_header(lower_headers.get("accept"))
         if "text/event-stream" not in accept_types:
             if not accept_types or "*/*" in accept_types:
                 return MCPHttpResponse(
@@ -961,21 +1562,17 @@ class MCPCore:
                     code=INVALID_PARAMS,
                     message="Session not found or expired",
                 )
+            if header_version is not None and header_version != session.protocol_version:
+                return self._header_error("Protocol version does not match the session", None)
             stream_session_id = session.session_id
-            stream_version = header_version if header_version is not None else session.protocol_version
+            stream_version = session.protocol_version
         else:
             stream_session_id = f"anon-{secrets.token_hex(8)}"
             stream_version = negotiated.version
 
         last_event_id = lower_headers.get("last-event-id") or None
         try:
-            stream = self.stream_broker.open_stream(
-                stream_session_id,
-                owner_id=owner_id,
-                last_event_id=last_event_id,
-                heartbeat_seconds=self.config.sse_heartbeat_seconds,
-                max_streams_per_owner=self.config.max_streams_per_owner,
-            )
+            stream = await self.open_session_stream(stream_session_id, owner_id=owner_id, last_event_id=last_event_id)
         except StreamLimitExceededError as exc:
             return self._jsonrpc_http_error(
                 status=503,
@@ -1002,9 +1599,12 @@ class MCPCore:
         progress_token: str | int,
         session: MCPSession | None,
         frame_method: str | None,
-        current_etag: str,
+        current_etag: str | None,
     ) -> MCPHttpResponse:
-        send_chan, recv_chan = anyio.create_memory_object_stream[bytes](128)
+        broker = self.stream_broker
+        owner_id = self._caller_owner(context)
+        stream_id = f"req-{secrets.token_hex(12)}"
+        broker.open_topic(stream_id, owner_id=owner_id)
 
         async def _emit_post_progress(progress_payload: dict[str, Any]) -> None:
             frame = self._make_sse_frame(
@@ -1012,46 +1612,50 @@ class MCPCore:
                     "jsonrpc": "2.0",
                     "method": "notifications/progress",
                     "params": progress_payload,
-                }
+                },
+                stateless=negotiated.stateless,
             )
-            with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
-                await send_chan.send(frame.encode())
+            broker.publish(stream_id, frame)
 
         context.progress_reporter = ProgressReporter(
             callback=_emit_post_progress,
             progress_token=progress_token,
         )
 
-        async def _post_sse_stream() -> AsyncIterator[bytes]:
-            async def _run_dispatch() -> None:
-                try:
-                    token = bind_agent_context(context)
-                    try:
-                        resp_bytes = await self._dispatch_decoded(decoded_body, context, modern=negotiated.modern)
-                    finally:
-                        reset_agent_context(token)
-                    if resp_bytes is not None:
-                        final_frame = SseFrame(
-                            id=self._next_event_id(),
-                            event="message",
-                            data=resp_bytes.decode("utf-8"),
-                        )
-                        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
-                            await send_chan.send(final_frame.encode())
-                finally:
-                    with contextlib.suppress(Exception):
-                        await send_chan.aclose()
-
+        async def _run_dispatch() -> None:
+            token = bind_agent_context(context)
             try:
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(_run_dispatch)
-                    async for chunk in recv_chan:
-                        yield chunk
+                resp_bytes = await self._dispatch_decoded(decoded_body, context, stateless=negotiated.stateless)
+            except Exception as exc:
+                logger.exception("MCP POST stream dispatch failed")
+                req_id = decoded_body.get("id") if isinstance(decoded_body, Mapping) else None
+                resp_bytes = encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": INTERNAL_ERROR, "message": str(exc)}}
+                )
             finally:
-                with contextlib.suppress(Exception):
-                    await send_chan.aclose()
-                with contextlib.suppress(Exception):
-                    await recv_chan.aclose()
+                reset_agent_context(token)
+            final_frame = SseFrame(
+                id="" if negotiated.stateless else self._next_event_id(),
+                event="message",
+                data=resp_bytes if resp_bytes is not None else b"",
+            )
+            broker.publish(stream_id, final_frame, terminal=True)
+
+        try:
+            stream = broker.attach(
+                stream_id,
+                owner_id=owner_id,
+                replay="retained",
+                heartbeat_seconds=self.config.sse_heartbeat_seconds,
+                evict_on_detach=True,
+                on_detach=self._cancel_dispatch,
+            )
+        except BaseException:
+            broker.close_session(stream_id)
+            raise
+        run = asyncio.get_running_loop().create_task(_run_dispatch())
+        self._dispatch_runs[stream_id] = run
+        run.add_done_callback(lambda _: self._dispatch_runs.pop(stream_id, None))
 
         sse_headers: dict[str, str] = {
             "Content-Type": "text/event-stream",
@@ -1059,11 +1663,17 @@ class MCPCore:
             "Connection": "keep-alive",
             "MCP-Protocol-Version": negotiated.version,
         }
-        if frame_method in CACHEABLE_METHODS and self._is_method_enabled(frame_method):
+        if current_etag is not None:
             sse_headers["ETag"] = current_etag
-        if not negotiated.modern and session is not None:
+        if not negotiated.stateless and session is not None:
             sse_headers["Mcp-Session-Id"] = session.session_id
-        return MCPHttpResponse(status=200, headers=sse_headers, body=b"", stream=_post_sse_stream())
+        return MCPHttpResponse(status=200, headers=sse_headers, body=b"", stream=stream)
+
+    def _cancel_dispatch(self, stream_id: str) -> None:
+        """Cancel a POST stream's dispatch task once its client is gone."""
+        run = self._dispatch_runs.pop(stream_id, None)
+        if run is not None and not run.done():
+            run.cancel()
 
     def _is_resolvable_resource_uri(self, uri: str) -> bool:
         if self.registry.get_resource(uri) is not None:
@@ -1085,19 +1695,30 @@ class MCPCore:
         return False
 
     async def _authorize_subscription(self, uri: str, context: Any) -> None:
+        if uri.startswith("skill://"):
+            caller = context if isinstance(context, AgentContext) else AgentContext()
+            binding = self._skills_binding
+            stateless = caller.metadata.get("mcp_stateless_mode") is True
+            if stateless or (binding is not None and binding.has_authorization):
+                allowed = binding is not None and (
+                    await binding.can_read_resource(uri, caller)
+                    if stateless
+                    else await binding.can_read_slug_resource(uri, caller)
+                )
+                if not allowed:
+                    raise JSONRPCException(
+                        JSONRPCError(code=PERMISSION_DENIED, message="Skill resource is unavailable")
+                    )
         authorizer = self.config.subscription_authorizer
         if authorizer is None:
             return
+        shape = self._subscription_authorizer_shape
         try:
-            sig = inspect.signature(authorizer)
-            positional = [
-                param
-                for param in sig.parameters.values()
-                if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            ]
-            has_varargs = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
-            if has_varargs or len(positional) >= 2:
-                if positional and positional[0].name in ("ctx", "context"):
+            if shape is None:
+                shape = callable_shape(authorizer)
+            positional = shape.positional
+            if shape.has_varargs or len(positional) >= 2:
+                if positional and positional[0] in ("ctx", "context"):
                     outcome = authorizer(context, uri)
                 else:
                     outcome = authorizer(uri, context)
@@ -1127,173 +1748,128 @@ class MCPCore:
     async def _handle_subscriptions_listen(
         self,
         *,
-        decoded_body: Any,
-        lower_headers: Mapping[str, str],
-        accept_types: list[str],
+        params: Mapping[str, Any],
         context: AgentContext,
-        negotiated: NegotiatedProtocol,
-        frame_id: str | None,
+        frame_id: str | int,
     ) -> MCPHttpResponse:
-        if "text/event-stream" not in accept_types:
-            return MCPHttpResponse(
-                status=406,
-                headers={"Content-Type": "text/plain"},
-                body=b"Not Acceptable: text/event-stream required",
-            )
-        raw_req_id = decoded_body.get("id") if isinstance(decoded_body, Mapping) else frame_id
-        raw_params = decoded_body.get("params") if isinstance(decoded_body, Mapping) else None
-        if raw_params is not None and not isinstance(raw_params, Mapping):
+        notifications = params.get("notifications")
+        if not isinstance(notifications, Mapping):
             return self._jsonrpc_http_error(
                 status=200,
                 code=INVALID_PARAMS,
-                message="Invalid params in subscriptions/listen",
-                req_id=raw_req_id,
+                message="Missing subscriptions/listen notifications filter",
+                req_id=frame_id,
             )
-        params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
+        task_ids = notifications.get("taskIds")
+        if task_ids is not None and (
+            not isinstance(task_ids, list) or any(not isinstance(task_id, str) or not task_id for task_id in task_ids)
+        ):
+            return self._jsonrpc_http_error(
+                status=200, code=INVALID_PARAMS, message="taskIds must be a list of task identifiers", req_id=frame_id
+            )
+        if task_ids:
+            task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
+            if task_binding is not None and not task_binding.accepts(
+                MCP_PROTOCOL_VERSION, self._client_capabilities(context)
+            ):
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=-32021,
+                    message="Missing required client capability",
+                    req_id=frame_id,
+                    data={"requiredCapabilities": {"extensions": {_TASKS_EXTENSION: {}}}},
+                )
+        if any(key in notifications and not isinstance(notifications[key], bool) for key in _LISTEN_FILTERS):
+            return self._jsonrpc_http_error(
+                status=200, code=INVALID_PARAMS, message="Invalid list change notification filter", req_id=frame_id
+            )
+        raw_uris = notifications.get("resourceSubscriptions", [])
+        if not isinstance(raw_uris, list) or any(not isinstance(uri, str) or not uri for uri in raw_uris):
+            return self._jsonrpc_http_error(
+                status=200,
+                code=INVALID_PARAMS,
+                message="resourceSubscriptions must be a list of URI strings",
+                req_id=frame_id,
+            )
+        try:
+            scopes = self._catalog_scopes(params, context)
+        except JSONRPCException as exc:
+            return self._jsonrpc_http_error(
+                status=400 if exc.error.code == -32021 else 200,
+                code=exc.error.code,
+                message=exc.error.message,
+                data=exc.error.data,
+                req_id=frame_id,
+            )
 
+        acknowledged: dict[str, Any] = {}
+        for key, kind in _LISTEN_FILTERS.items():
+            if notifications.get(key) and self._is_family_enabled(kind):
+                acknowledged[key] = True
         resource_uris: list[str] = []
-        raw_subs = params.get("resourceSubscriptions")
-        if raw_subs is not None:
-            if not isinstance(raw_subs, (list, tuple)) or isinstance(raw_subs, (str, bytes, Mapping)):
-                return self._jsonrpc_http_error(
-                    status=200,
-                    code=INVALID_PARAMS,
-                    message="resourceSubscriptions must be a list of URIs",
-                    req_id=raw_req_id,
-                )
-            if raw_subs and not self.config.resource_subscriptions:
-                return self._jsonrpc_http_error(
-                    status=200,
-                    code=METHOD_NOT_FOUND,
-                    message="Resource subscriptions are disabled",
-                    req_id=raw_req_id,
-                )
-            for item in raw_subs:
-                uri = item.get("uri") if isinstance(item, Mapping) else item
-                if not isinstance(uri, str) or not uri:
-                    return self._jsonrpc_http_error(
-                        status=200,
-                        code=INVALID_PARAMS,
-                        message="Each resourceSubscriptions entry must be a non-empty URI string",
-                        req_id=raw_req_id,
-                    )
-                if not self._is_resolvable_resource_uri(uri):
-                    return self._jsonrpc_http_error(
-                        status=200,
-                        code=INVALID_PARAMS,
-                        message=f"Unknown or unresolvable resource URI: {uri}",
-                        req_id=raw_req_id,
-                    )
+        if self.config.resources_enabled and self.config.resource_subscriptions:
+            for uri in dict.fromkeys(raw_uris):
+                if any(uri not in scope.resources for scope in scopes):
+                    continue
+                if not uri.startswith("skill://") and not self._is_resolvable_resource_uri(uri):
+                    continue
                 try:
                     await self._authorize_subscription(uri, context)
-                except JSONRPCException as exc:
-                    return self._jsonrpc_http_error(
-                        status=200,
-                        code=exc.error.code,
-                        message=exc.error.message,
-                        req_id=raw_req_id,
-                        data=exc.error.data,
-                    )
+                except JSONRPCException:
+                    continue
+                if len(resource_uris) >= self.config.max_subscriptions_per_session:
+                    break
                 resource_uris.append(uri)
+            if resource_uris:
+                acknowledged["resourceSubscriptions"] = resource_uris
 
-        list_changed_kinds: set[RegistryChangeKind] = set()
-        if "listChanged" not in params:
-            if not resource_uris:
-                list_changed_kinds = {kind for kind in _REGISTRY_CHANGE_KINDS if self._is_family_enabled(kind)}
-        else:
-            raw_lc = params["listChanged"]
-            if raw_lc is True:
-                list_changed_kinds = {kind for kind in _REGISTRY_CHANGE_KINDS if self._is_family_enabled(kind)}
-            elif raw_lc is False or raw_lc is None:
-                list_changed_kinds = set()
-            elif isinstance(raw_lc, (list, tuple, set, frozenset)):
-                for item in raw_lc:
-                    if item not in _REGISTRY_CHANGE_KINDS:
-                        return self._jsonrpc_http_error(
-                            status=200,
-                            code=INVALID_PARAMS,
-                            message=f"Invalid listChanged family {item!r}",
-                            req_id=raw_req_id,
-                        )
-                    if self._is_family_enabled(item):
-                        list_changed_kinds.add(item)
-            elif isinstance(raw_lc, Mapping):
-                for key, enabled in raw_lc.items():
-                    if key not in _REGISTRY_CHANGE_KINDS:
-                        return self._jsonrpc_http_error(
-                            status=200,
-                            code=INVALID_PARAMS,
-                            message=f"Invalid listChanged family {key!r}",
-                            req_id=raw_req_id,
-                        )
-                    if enabled and self._is_family_enabled(key):
-                        list_changed_kinds.add(key)
-            else:
-                return self._jsonrpc_http_error(
-                    status=200,
-                    code=INVALID_PARAMS,
-                    message="Invalid listChanged parameter in subscriptions/listen",
-                    req_id=raw_req_id,
-                )
-
-        sub_id_raw = params.get("subscriptionId")
-        if sub_id_raw is not None and (not isinstance(sub_id_raw, str) or not sub_id_raw):
-            return self._jsonrpc_http_error(
-                status=200,
-                code=INVALID_PARAMS,
-                message="subscriptionId must be a non-empty string",
-                req_id=raw_req_id,
-            )
-        subscription_id = sub_id_raw if isinstance(sub_id_raw, str) else f"sub_{secrets.token_hex(12)}"
-        stream_id = f"listen-{subscription_id}-{secrets.token_hex(6)}"
+        stream_id = f"listen-{secrets.token_hex(12)}"
         owner_id = self._caller_owner(context)
+        first = self._make_sse_frame(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {"_meta": {_SUBSCRIPTION_ID_META: frame_id}, "notifications": acknowledged},
+            },
+            stateless=True,
+        )
         try:
-            raw_stream = self.stream_broker.open_stream(
+            stream = self.stream_broker.attach(
                 stream_id,
                 owner_id=owner_id,
-                last_event_id=lower_headers.get("last-event-id") or None,
+                prelude=(first,),
                 heartbeat_seconds=self.config.sse_heartbeat_seconds,
                 max_streams_per_owner=self.config.max_streams_per_owner,
+                rejection=self._stream_capacity_rejection(frame_id),
+                on_detach=self._end_listen,
+                evict_on_detach=True,
             )
         except StreamLimitExceededError as exc:
             return self._jsonrpc_http_error(
-                status=503,
-                code=SESSION_CAPACITY_EXHAUSTED,
-                message=str(exc),
-                req_id=raw_req_id,
+                status=503, code=SESSION_CAPACITY_EXHAUSTED, message=str(exc), req_id=frame_id
             )
-
         self._listen_registrations[stream_id] = _ListenRegistration(
-            subscription_id=subscription_id,
+            subscription_id=frame_id,
             stream_id=stream_id,
             resource_uris=frozenset(resource_uris),
-            list_changed_kinds=frozenset(list_changed_kinds),
+            list_changed_kinds=frozenset(kind for key, kind in _LISTEN_FILTERS.items() if key in acknowledged),
             owner_id=owner_id,
+            context=context,
         )
-        if raw_req_id is not None:
-            init_payload = {
-                "jsonrpc": "2.0",
-                "id": raw_req_id,
-                "result": self._with_meta(
-                    "subscriptions/listen",
-                    {"subscriptionId": subscription_id},
-                    context=context,
-                ),
-            }
-            self.stream_broker.publish(stream_id, self._make_sse_frame(init_payload))
-
-        wrapped_stream = _ListenStreamWrapper(self, stream_id, stream_id, raw_stream)
         return MCPHttpResponse(
             status=200,
             headers={
                 "Content-Type": "text/event-stream",
                 "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "MCP-Protocol-Version": negotiated.version,
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
             },
-            body=b"",
-            stream=wrapped_stream,
+            stream=stream,
         )
+
+    def _end_listen(self, stream_id: str) -> None:
+        """Drop a subscriptions/listen registration once its stream ends."""
+        if self._listen_registrations.pop(stream_id, None) is not None:
+            self.stream_broker.close_session(stream_id)
 
     def _validate_mcp_param_headers(
         self,
@@ -1303,10 +1879,11 @@ class MCPCore:
         params: Mapping[str, Any],
         req_id: Any = None,
     ) -> MCPHttpResponse | None:
-        """Validate every Mcp-Param-<name> header against decoded JSON-RPC body parameters."""
-        param_headers = [
-            (raw_key, raw_val) for raw_key, raw_val in headers.items() if raw_key.lower().startswith("mcp-param-")
-        ]
+        """Validate every Mcp-Param-<name> header against decoded JSON-RPC body parameters.
+
+        ``headers`` carries lower-case names.
+        """
+        param_headers = [(raw_key, raw_val) for raw_key, raw_val in headers.items() if raw_key.startswith("mcp-param-")]
         if not param_headers:
             return None
 
@@ -1325,7 +1902,7 @@ class MCPCore:
                     message="Empty parameter name in Mcp-Param-* header",
                     req_id=req_id,
                 )
-            decoded_expected = decode_mcp_header_value(raw_val)
+            decoded_expected = decode_session_header_value(raw_val)
             norm_slug = param_slug.lower().replace("-", "_")
             matched_values = [
                 val
@@ -1428,27 +2005,40 @@ class MCPCore:
         )
         return MCPHttpResponse(status=status, headers={"Content-Type": "application/json"}, body=err_body)
 
-    @staticmethod
     def _with_meta(
+        self,
         method: str,
         payload: dict[str, Any],
         *,
         cacheable: bool = False,
         context: Any = None,
     ) -> dict[str, Any]:
-        resolved_ctx = context if isinstance(context, AgentContext) else current_agent_context()
-        proto_version = (
-            str(resolved_ctx.metadata.get("mcp_protocol_version", MCP_PROTOCOL_VERSION))
-            if resolved_ctx is not None
-            else MCP_PROTOCOL_VERSION
-        )
-        meta: dict[str, Any] = {
-            "io.modelcontextprotocol/protocolVersion": proto_version,
-            "resultType": method,
-        }
-        if cacheable:
-            meta["ttlMs"] = 60000
-            meta["cacheScope"] = "public"
+        resolved = context if isinstance(context, AgentContext) else current_agent_context()
+        existing = payload.get("_meta")
+        meta = dict(existing) if type(existing) is dict or isinstance(existing, Mapping) else {}
+        if resolved is not None and resolved.metadata.get("mcp_stateless_mode"):
+            meta.setdefault(SERVER_INFO_META, {"name": self.config.server_name, "version": self.config.server_version})
+            payload.setdefault("resultType", "complete")
+            if method == "resources/read":
+                payload.setdefault("ttlMs", 0)
+                payload.setdefault("cacheScope", "private")
+            elif cacheable:
+                capabilities = resolved.metadata.get("mcp_client_capabilities", {})
+                private = resolved.identity.is_authenticated or bool(capabilities) or self._has_protected_skills
+                payload.setdefault("ttlMs", 0 if private else 60_000)
+                payload.setdefault("cacheScope", "private" if private else "public")
+        else:
+            version = (
+                str(resolved.metadata.get("mcp_protocol_version", MCP_PROTOCOL_VERSION))
+                if resolved
+                else MCP_PROTOCOL_VERSION
+            )
+            meta.setdefault(PROTOCOL_VERSION_META, version)
+            meta.setdefault("resultType", method)
+            if cacheable:
+                private = self._has_protected_skills
+                meta.setdefault("ttlMs", 0 if private else 60_000)
+                meta.setdefault("cacheScope", "private" if private else "public")
         payload["_meta"] = meta
         return payload
 
@@ -1482,7 +2072,7 @@ class MCPCore:
         self.router.register("notifications/initialized", self._handle_initialized_notif)
         self.router.register("server/discover", self._handle_discover)
         self.router.register("tools/list", self._handle_tools_list)
-        self.router.register("tools/call", self._handle_tools_call)
+        self.router.register("tools/call", self._route_tools_call)
         self.router.register("resources/list", self._handle_resources_list)
         self.router.register("resources/read", self._handle_resources_read)
         self.router.register("resources/subscribe", self._handle_resources_subscribe)
@@ -1500,17 +2090,17 @@ class MCPCore:
         self.router.register("completion/complete", self._handle_completion)
 
     async def _handle_initialize(self, params: Any = None, context: Any = None) -> dict[str, Any]:
-        """Negotiate a legacy MCP protocol revision and issue an owner-scoped session."""
+        """Negotiate a session MCP protocol revision and issue an owner-scoped session."""
         requested = params.get("protocolVersion") if isinstance(params, Mapping) else None
         explicit_header = (
             context.metadata.get("mcp_explicit_protocol_version") if isinstance(context, AgentContext) else None
         )
-        if isinstance(requested, str) and requested in LEGACY_PROTOCOL_VERSIONS:
+        if isinstance(requested, str) and requested in SESSION_PROTOCOL_VERSIONS:
             negotiated_version = requested
-        elif isinstance(explicit_header, str) and explicit_header in LEGACY_PROTOCOL_VERSIONS:
+        elif isinstance(explicit_header, str) and explicit_header in SESSION_PROTOCOL_VERSIONS:
             negotiated_version = explicit_header
         else:
-            negotiated_version = MCP_FALLBACK_SESSION_VERSION
+            negotiated_version = MCP_SESSION_PROTOCOL_VERSION
 
         raw_caps = params.get("capabilities") if isinstance(params, Mapping) else None
         client_caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else {}
@@ -1530,6 +2120,7 @@ class MCPCore:
                 context.metadata["mcp_http_status"] = 503
             raise JSONRPCException(JSONRPCError(code=SESSION_CAPACITY_EXHAUSTED, message=str(exc))) from exc
 
+        self.stream_broker.open_topic(session.session_id, owner_id=session.owner_id)
         if isinstance(context, AgentContext):
             context.session_id = session.session_id
             context.metadata["mcp_created_session_id"] = session.session_id
@@ -1548,12 +2139,12 @@ class MCPCore:
         return result
 
     async def _handle_ping(self, params: Any = None, context: Any = None) -> dict[str, Any]:
-        """Respond to legacy MCP ping liveness probes."""
+        """Respond to session MCP ping liveness probes."""
         _ = (params, context)
         return {}
 
     async def _handle_logging_set_level(self, params: Any = None, context: Any = None) -> dict[str, Any]:
-        """Validate and persist a legacy session minimum log severity level."""
+        """Validate and persist a session minimum log severity level."""
         level_map: dict[str, MCPLogLevel] = {lvl: lvl for lvl in MCP_LOG_LEVELS}
         raw_level = params.get("level") if isinstance(params, Mapping) else None
         typed_level = level_map.get(raw_level) if isinstance(raw_level, str) else None
@@ -1579,27 +2170,66 @@ class MCPCore:
         """Process notifications/initialized confirmation."""
         return None
 
-    @staticmethod
-    def _client_supports_ui(context: Any) -> bool:
-        if not isinstance(context, AgentContext):
+    def _client_supports_ui(self, context: AgentContext | None) -> bool:
+        if context is None or self._apps_binding is None:
             return False
-        caps = context.metadata.get("mcp_client_capabilities")
-        if not isinstance(caps, Mapping):
-            return False
-        exts = caps.get("extensions")
-        if isinstance(exts, Mapping) and UI_EXTENSION in exts:
-            ui_val = exts[UI_EXTENSION]
-            return ui_val is not False and ui_val is not None
-        if UI_EXTENSION in caps:
-            direct_val = caps[UI_EXTENSION]
-            return direct_val is not False and direct_val is not None
-        return False
+        version = str(context.metadata.get("mcp_protocol_version", MCP_SESSION_PROTOCOL_VERSION))
+        return self._apps_binding.accepts(version, self._client_capabilities(context))
 
-    def _combined_resources(self) -> list[ResourceEntry]:
+    def _mcp_tool_visible(self, spec: ToolSpec, context: AgentContext | None) -> bool:
+        audience = context.metadata.get("mcp_app_audience") if context is not None else None
+        return self.registry.mcp_tool_visible(
+            spec,
+            apps_enabled=self._client_supports_ui(context),
+            hide_app_only=self.config.hide_app_only_tools,
+            audience=audience if audience in ("host", "model", "app") else "host",
+        )
+
+    def _active_tool_bindings(self, context: AgentContext | None) -> tuple[ExtensionBinding, ...]:
+        if context is None or not context.metadata.get("mcp_stateless_mode"):
+            return ()
+        return self._bindings.active_bindings(MCP_PROTOCOL_VERSION, self._client_capabilities(context))
+
+    def _catalog_scopes(self, params: Any, context: AgentContext | None) -> tuple[ExtensionCatalogScope, ...]:
+        if context is None or not context.metadata.get("mcp_stateless_mode"):
+            return ()
+        capabilities = self._client_capabilities(context)
+        fields = params if type(params) is dict or isinstance(params, Mapping) else {}
+        return tuple(
+            scope
+            for binding in self._bindings.bindings
+            if binding.catalog_scope is not None
+            and MCP_PROTOCOL_VERSION in binding.protocol_versions
+            and (scope := binding.catalog_scope(fields, context, binding.accepts(MCP_PROTOCOL_VERSION, capabilities)))
+            is not None
+        )
+
+    @staticmethod
+    async def _project_tool_result(
+        bindings: tuple[ExtensionBinding, ...], name: str, result: dict[str, Any], caller: AgentContext
+    ) -> dict[str, Any]:
+        for binding in bindings:
+            if binding.project_tool_result is not None:
+                projection = binding.project_tool_result(name, result, caller)
+                result = await projection if inspect.isawaitable(projection) else projection
+        return result
+
+    @property
+    def _has_protected_skills(self) -> bool:
+        return self._skills_binding is not None and self._skills_binding.has_authorization
+
+    async def _combined_resources(self, context: AgentContext | None) -> list[ResourceEntry]:
         merged: dict[str, ResourceEntry] = {}
+        binding = self._skills_binding
         if self.config.skills_enabled and self.skill_catalog is not None:
+            caller = context or AgentContext()
             for entry in self.skill_catalog.resource_entries():
-                merged[entry.uri] = entry
+                if (
+                    binding is None
+                    or not binding.has_authorization
+                    or await binding.can_read_slug_resource(entry.uri, caller)
+                ):
+                    merged[entry.uri] = entry
         for entry in self.registry.list_resources():
             merged[entry.uri] = entry
         return [merged[k] for k in sorted(merged.keys())]
@@ -1607,7 +2237,12 @@ class MCPCore:
     def _combined_resource_templates(self) -> list[ResourceTemplateEntry]:
         merged: dict[str, ResourceTemplateEntry] = {t.uriTemplate: t for t in self.registry.list_resource_templates()}
         skill_template_uri = "skill://{name}/{path}"
-        if self.config.skills_enabled and self.skill_catalog is not None and skill_template_uri not in merged:
+        if (
+            self.config.skills_enabled
+            and self.skill_catalog is not None
+            and skill_template_uri not in merged
+            and (self._skills_binding is None or not self._skills_binding.has_authorization)
+        ):
             merged[skill_template_uri] = ResourceTemplateEntry(
                 uriTemplate=skill_template_uri,
                 name="skill_file",
@@ -1617,8 +2252,21 @@ class MCPCore:
         return [merged[k] for k in sorted(merged.keys())]
 
     def _combined_prompts_map(self) -> dict[str, PromptEntry]:
+        """Return registry and skill prompts by name, rebuilt only when either catalog changes."""
+        generations = (
+            self.registry.generation,
+            self.skill_catalog.generation if self.skill_catalog is not None else 0,
+        )
+        stored = self._prompts_map
+        if stored is not None and stored[0] == generations:
+            return stored[1]
         merged: dict[str, PromptEntry] = {p.name: p for p in self.registry.list_prompts()}
-        if self.config.skills_enabled and self.skill_catalog is not None and self.skill_catalog.expose_as_prompts:
+        if (
+            self.config.skills_enabled
+            and self.skill_catalog is not None
+            and self.skill_catalog.expose_as_prompts
+            and (self._skills_binding is None or not self._skills_binding.has_authorization)
+        ):
             for skill in self.skill_catalog.list_skills():
                 if skill.name in merged:
                     continue
@@ -1632,6 +2280,7 @@ class MCPCore:
                     arguments=(),
                     getter=_skill_getter,
                 )
+        self._prompts_map = (generations, merged)
         return merged
 
     @staticmethod
@@ -1683,10 +2332,18 @@ class MCPCore:
             if resolved_ctx is not None
             else MCP_PROTOCOL_VERSION
         )
+        if resolved_ctx is not None and resolved_ctx.metadata.get("mcp_stateless_mode"):
+            payload: dict[str, Any] = {
+                "supportedVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
+                "capabilities": self._server_capabilities(protocol_version=proto_version),
+            }
+            if self.config.instructions:
+                payload["instructions"] = self.config.instructions
+            return self._with_meta("server/discover", payload, cacheable=True, context=resolved_ctx)
         tools_list = self.registry.list_specs(exposure="mcp")
-        resources_list = self._combined_resources()
+        resources_list = await self._combined_resources(resolved_ctx)
         prompts_list = self._combined_prompts_map()
-        skills_list = self.skill_catalog.list_skills() if self.skill_catalog is not None else ()
+        skills_list = await self._slug_skills(resolved_ctx)
         return self._with_meta(
             "server/discover",
             {
@@ -1710,25 +2367,27 @@ class MCPCore:
         resolved_ctx = context if isinstance(context, AgentContext) else current_agent_context()
         cursor = params.get("cursor") if isinstance(params, Mapping) else None
         specs = self.registry.list_specs(exposure="mcp")
-        if self.config.hide_app_only_tools and not self._client_supports_ui(resolved_ctx):
-            specs = [s for s in specs if not is_app_only_tool(s)]
+        scopes = self._catalog_scopes(params, resolved_ctx)
+        specs = [
+            spec
+            for spec in specs
+            if self._mcp_tool_visible(spec, resolved_ctx) and all(spec.name in scope.tools for scope in scopes)
+        ]
         page = paginate_sequence(specs, cursor=cursor, page_size=50)
-
+        supported_ui = self._client_supports_ui(resolved_ctx)
+        bindings = self._active_tool_bindings(resolved_ctx)
         tool_dicts: list[dict[str, Any]] = []
-        for s in page.items:
-            item: dict[str, Any] = {
-                "name": s.name,
-                "title": s.title,
-                "description": s.description,
-                "inputSchema": s.input_schema,
-            }
-            if s.output_schema is not None:
-                item["outputSchema"] = s.output_schema
-            annotations_dict = s.annotations.to_mcp_dict()
-            if annotations_dict:
-                item["annotations"] = annotations_dict
-            if s.meta:
-                item["_meta"] = dict(s.meta)
+        for spec in page.items:
+            item = self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
+            if scopes or bindings:
+                item = dict(item)
+            for scoped in scopes:
+                if (description := scoped.tools.get(spec.name)) is not None:
+                    item["description"] = description
+            if resolved_ctx is not None:
+                for binding in bindings:
+                    if binding.project_tool is not None:
+                        item = binding.project_tool(item, resolved_ctx)
             tool_dicts.append(item)
 
         res: dict[str, Any] = {"tools": tool_dicts}
@@ -1736,9 +2395,31 @@ class MCPCore:
             res["nextCursor"] = page.next_cursor
         return self._with_meta("tools/list", res, cacheable=True, context=resolved_ctx)
 
-    async def _handle_tools_call(self, params: Any = None, context: Any = None) -> dict[str, Any]:
-        """Execute a tool invocation with parameter validation and structured outputs."""
-        if not isinstance(params, Mapping) or "name" not in params:
+    async def _route_tools_call(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+        """Run ``tools/call`` for the router, whose caller stamps stateless results once."""
+        return await self._handle_tools_call(params, context=context, defer_stateless_meta=True)
+
+    async def _handle_tools_call(
+        self,
+        params: Any = None,
+        context: Any = None,
+        *,
+        exposure: ToolExposure = "mcp",
+        defer_stateless_meta: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a tool invocation with parameter validation and structured outputs.
+
+        Args:
+            params: ``tools/call`` parameters.
+            context: Caller context; the bound context when omitted.
+            exposure: Surface the tool must be exposed on.
+            defer_stateless_meta: Leave a stateless result unstamped because the caller,
+                ``_dispatch_request``, stamps every stateless result with ``_with_meta``.
+
+        Returns:
+            The ``tools/call`` result.
+        """
+        if not (type(params) is dict or isinstance(params, Mapping)) or "name" not in params:
             msg = "Missing required 'name' in tools/call parameters"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
@@ -1749,53 +2430,83 @@ class MCPCore:
 
         target_tool = self.registry.get_tool(tool_name)
         spec = self.registry.get_spec(tool_name)
-        if target_tool is None or (spec is not None and "mcp" not in spec.exposure):
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        scopes = self._catalog_scopes(params, caller) if exposure == "mcp" else ()
+        if (
+            target_tool is None
+            or spec is None
+            or exposure not in spec.exposure
+            or (exposure == "mcp" and not self._mcp_tool_visible(spec, caller))
+            or (scopes and any(tool_name not in scope.tools for scope in scopes))
+        ):
             msg = f"Unknown tool: {tool_name}"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
         try:
-            await target_tool.authorize(context)
+            await target_tool.authorize(caller)
         except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
             self._raise_guard_error(tool_name, exc)
 
+        stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
+        active_bindings = self._active_tool_bindings(caller) if exposure == "mcp" else ()
+        for binding in active_bindings:
+            if binding.before_tool_call is not None and caller is not None:
+                updated = binding.before_tool_call(tool_name, arguments, caller)
+                if inspect.isawaitable(updated):
+                    updated = await updated
+                if updated is not None:
+                    arguments = dict(updated)
         meta = params.get("_meta", {})
         call_id = str(params.get("callId", "call_0"))
         if target_tool.requires_confirmation:
             self._require_confirmation(tool_name, call_id, arguments, meta, context)
 
-        if isinstance(meta, dict) and meta.get("io.modelcontextprotocol/task") and self.task_store is not None:
-            owner_id = context.identity.owner_key() if context and getattr(context, "identity", None) else None
-            task = self.task_store.create(tool_name=tool_name, owner_id=owner_id)
-
-            task_context = (context if isinstance(context, AgentContext) else AgentContext()).fork()
-
-            if self.task_store.queue_service is not None:
-                self._task_contexts[task.task_id] = task_context
-                await self.task_store.enqueue_execution(
-                    task.task_id,
-                    self._execute_queued_tool_task,
-                    tool_name=tool_name,
-                    arguments=dict(arguments),
-                    owner_id=owner_id,
+        consumed_request_state = False
+        allow_background = True
+        allow_continuation = True
+        if caller is not None and exposure == "mcp":
+            for binding in self._bindings.bindings:
+                if binding.prepare_tool_call is None or MCP_PROTOCOL_VERSION not in binding.protocol_versions:
+                    continue
+                preparation = binding.prepare_tool_call(
+                    tool_name, arguments, params, caller, binding in active_bindings
                 )
-            else:
-
-                async def _run_async_tool() -> None:
-                    token = bind_agent_context(task_context)
-                    try:
-                        res = await target_tool.call(arguments, context=task_context)
-                        formatted = self._format_tool_output(res, is_error=False)
-                        self.task_store.complete(task.task_id, formatted)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        self.task_store.fail(task.task_id, {"message": str(exc)})
-                    finally:
-                        reset_agent_context(token)
-
-                bg_task = asyncio.create_task(_run_async_tool())
-                self._task_runs[task.task_id] = (bg_task, task_context)
-                bg_task.add_done_callback(lambda _run: self._task_runs.pop(task.task_id, None))
+                step = await preparation if inspect.isawaitable(preparation) else preparation
+                if step is None:
+                    continue
+                if step.result is not None:
+                    return step.result
+                consumed_request_state |= step.consumed_request_state
+                allow_background &= step.allow_background
+                allow_continuation &= step.allow_continuation
+        if (
+            not consumed_request_state
+            and (continuation := self._consume_continuation("tools/call", params, caller)) is not None
+        ):
+            return continuation
+        if stateless and caller is not None and allow_background and self.config.task_promoter is not None:
+            task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
+            if task_binding is not None and task_binding.format_task is not None:
+                promote = self.config.task_promoter(spec, arguments, caller)
+                selected = await promote if inspect.isawaitable(promote) else promote
+                if selected and task_binding in active_bindings:
+                    task = await self.start_tool_task(target_tool, arguments, caller)
+                    return task_binding.format_task(task)
+                if selected == "required":
+                    raise JSONRPCException(
+                        JSONRPCError(
+                            code=-32021,
+                            message="Tool requires MCP Tasks support",
+                            data={"requiredCapabilities": {"extensions": {task_binding.identifier: {}}}},
+                        )
+                    )
+        elif (
+            not stateless
+            and self._session_tasks_admitted(caller)
+            and isinstance(meta, dict)
+            and meta.get("io.modelcontextprotocol/task")
+        ):
+            task = await self.start_tool_task(target_tool, arguments, caller)
             return self._with_meta(
                 "tools/call",
                 {"task": {"taskId": task.task_id, "status": task.status, "pollInterval": task.poll_interval_ms}},
@@ -1803,8 +2514,21 @@ class MCPCore:
 
         with self.telemetry.span_tool(tool_name, call_id):
             try:
-                raw_result = await target_tool.call(arguments, context=context)
-                return self._with_meta("tools/call", self._format_tool_output(raw_result, is_error=False))
+                raw_result = await target_tool.call(arguments, context=caller)
+                if isinstance(raw_result, MCPInputRequired):
+                    if not allow_continuation:
+                        raise JSONRPCException(
+                            JSONRPCError(code=INVALID_PARAMS, message="This tool cannot issue a follow-up request")
+                        )
+                    return self._issue_continuation("tools/call", params, caller, raw_result)
+                result = self._format_tool_output(raw_result, is_error=False)
+                if caller is not None and active_bindings:
+                    result = await self._project_tool_result(active_bindings, tool_name, result, caller)
+                if defer_stateless_meta and stateless:
+                    return result
+                return self._with_meta("tools/call", result)
+            except JSONRPCException:
+                raise
             except ToolArgumentError as exc:
                 msg = f"Invalid arguments for tool '{tool_name}': {exc.message}"
                 raise JSONRPCException(
@@ -1822,37 +2546,161 @@ class MCPCore:
                     },
                 )
 
+    async def start_tool_task(
+        self,
+        tool: Tool,
+        arguments: dict[str, Any],
+        context: AgentContext | None,
+    ) -> TaskRecord:
+        """Schedule a tool that the calling operation has already authorized."""
+        owner_id = self._caller_owner(context)
+        task_context = (context or AgentContext()).fork()
+        session_id = task_context.metadata.get("mcp_session_id")
+        task = await self.task_store.create(
+            tool_name=tool.name,
+            owner_id=owner_id,
+            notification_session=session_id if isinstance(session_id, str) else None,
+        )
+        if task_context.metadata.get("mcp_stateless_mode"):
+            task_context.metadata["mcp.task_id"] = task.task_id
+        if self.task_store.queue_service is not None:
+            self._task_contexts[task.task_id] = task_context
+            try:
+                await self.task_store.enqueue_execution(
+                    task.task_id,
+                    self._execute_queued_tool_task,
+                    tool_name=tool.name,
+                    arguments=arguments,
+                    owner_id=owner_id,
+                )
+            except BaseException:
+                self._task_contexts.pop(task.task_id, None)
+                await self.task_store.fail(
+                    task.task_id, {"code": INTERNAL_ERROR, "message": "Task could not be scheduled"}
+                )
+                raise
+        else:
+            background = asyncio.create_task(self._run_task_tool(task.task_id, tool, arguments, task_context))
+            self._task_runs[task.task_id] = (background, task_context)
+            background.add_done_callback(lambda _: self._task_runs.pop(task.task_id, None))
+        return task
+
+    def cancel_task_execution(self, task_id: str, reason: str | None = None) -> None:
+        """Signal cancellation for a task whose owned record has already been cancelled."""
+        detail = reason or "Task cancelled by client"
+        queued = self._task_contexts.pop(task_id, None)
+        if queued is not None:
+            queued.cancellation_token.cancel(detail)
+        running = self._task_runs.get(task_id)
+        if running is not None:
+            run, context = running
+            context.cancellation_token.cancel(detail)
+            run.cancel()
+
+    async def _run_task_tool(
+        self,
+        task_id: str,
+        tool: Tool,
+        arguments: dict[str, Any],
+        context: AgentContext,
+    ) -> None:
+        token = bind_agent_context(context)
+        try:
+            with contextlib.suppress(TaskLookupError):
+                try:
+                    result = await tool.call(arguments, context=context)
+                    output = self._format_tool_output(result)
+                    bindings = self._active_tool_bindings(context)
+                    if bindings:
+                        output = await self._project_tool_result(bindings, tool.name, output, context)
+                except JSONRPCException as exc:
+                    await self.task_store.fail(task_id, exc.error.to_dict())
+                except ToolArgumentError:
+                    await self.task_store.fail(task_id, {"code": INVALID_PARAMS, "message": "Invalid tool arguments"})
+                except (asyncio.CancelledError, TaskLookupError):
+                    raise
+                except Exception as exc:
+                    logger.warning("MCP task tool execution failed: %s", type(exc).__name__)
+                    output = self._format_tool_output("Tool execution failed", is_error=True)
+                    await self.task_store.complete(task_id, output)
+                else:
+                    await self.task_store.complete(task_id, output)
+        finally:
+            reset_agent_context(token)
+
+    def _consume_continuation(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext | None,
+    ) -> dict[str, Any] | None:
+        if "requestState" not in params and "inputResponses" not in params:
+            return None
+        manager = self.config.continuation
+        if context is None or not context.metadata.get("mcp_stateless_mode") or manager is None:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
+        continuation = manager.consume(method, params, context, self._client_capabilities(context))
+        if isinstance(continuation, MCPInputRequired):
+            return self._issue_continuation(method, params, context, continuation)
+        if continuation is not None:
+            context.metadata["mcp.continuation"] = continuation
+        return None
+
+    def _issue_continuation(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext | None,
+        requested: MCPInputRequired,
+    ) -> dict[str, Any]:
+        manager = self.config.continuation
+        if context is None or not context.metadata.get("mcp_stateless_mode") or manager is None:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="MCP continuation is not available"))
+        return manager.issue(method, params, context, self._client_capabilities(context), requested)
+
+    @staticmethod
+    def _format_content(content: ContentBlock) -> dict[str, Any]:
+        if isinstance(content, TextContent):
+            return {"type": "text", "text": content.text}
+        if isinstance(content, BlobContent):
+            return {"type": content.type, "data": content.data, "mimeType": content.mimeType}
+        if isinstance(content, EmbeddedResourceContent):
+            return content.to_mcp_dict()
+        link = {"type": "resource_link", "uri": content.uri, "name": content.name or content.uri}
+        if content.description is not None:
+            link["description"] = content.description
+        return link
+
     def _format_tool_output(self, raw_result: Any, is_error: bool = False) -> dict[str, Any]:
         """Format arbitrary Python tool return values into MCP ToolCallOutput dictionaries."""
+        result_type = type(raw_result)
+        if result_type is str:
+            return {"content": [{"type": "text", "text": raw_result}], "isError": is_error}
+        if result_type is dict:
+            return {
+                "content": [{"type": "text", "text": encode_json_bytes(raw_result).decode("utf-8")}],
+                "isError": is_error,
+                "structuredContent": raw_result,
+            }
         content: list[dict[str, Any]] = []
         structured: dict[str, Any] | None = None
 
         if isinstance(raw_result, ToolCallOutput):
-            for c in raw_result.content:
-                if isinstance(c, TextContent):
-                    content.append({"type": "text", "text": c.text})
-                elif isinstance(c, BlobContent):
-                    content.append({"type": c.type, "data": c.data, "mimeType": c.mimeType})
-                elif isinstance(c, ResourceLinkContent):
-                    content.append({"type": "resource_link", "uri": c.uri, "name": c.name})
-            return {
-                "content": content,
-                "structuredContent": raw_result.structuredContent,
+            output = {
+                "content": [self._format_content(entry) for entry in raw_result.content],
                 "isError": raw_result.isError,
             }
+            if raw_result.structuredContent is not None:
+                output["structuredContent"] = raw_result.structuredContent
+            return output
 
-        if isinstance(raw_result, (TextContent, BlobContent, ResourceLinkContent)):
-            if isinstance(raw_result, TextContent):
-                content.append({"type": "text", "text": raw_result.text})
-            elif isinstance(raw_result, BlobContent):
-                content.append({"type": raw_result.type, "data": raw_result.data, "mimeType": raw_result.mimeType})
-            elif isinstance(raw_result, ResourceLinkContent):
-                content.append({"type": "resource_link", "uri": raw_result.uri, "name": raw_result.name})
-            return {"content": content, "isError": is_error}
+        if isinstance(raw_result, (TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent)):
+            return {"content": [self._format_content(raw_result)], "isError": is_error}
 
         if isinstance(raw_result, msgspec.Struct):
-            structured = decode_json(encode_json_bytes(raw_result))
-            content.append({"type": "text", "text": encode_json_bytes(raw_result).decode("utf-8")})
+            encoded = encode_json_bytes(raw_result)
+            structured = decode_json(encoded)
+            content.append({"type": "text", "text": encoded.decode("utf-8")})
         elif dataclasses.is_dataclass(raw_result) and not isinstance(raw_result, type):
             structured = dataclasses.asdict(raw_result)
             content.append({"type": "text", "text": encode_json_bytes(structured).decode("utf-8")})
@@ -1874,7 +2722,21 @@ class MCPCore:
     async def _handle_resources_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
         """List registered static resources and projected skill entries with cursor pagination."""
         cursor = params.get("cursor") if isinstance(params, Mapping) else None
-        resources = self._combined_resources()
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        if caller is not None and caller.metadata.get("mcp_stateless_mode"):
+            combined = {
+                entry.uri: entry
+                for entry in (
+                    await self._skills_binding.resource_entries(caller) if self._skills_binding is not None else []
+                )
+            }
+            combined.update({entry.uri: entry for entry in self.registry.list_resources()})
+            resources = [combined[uri] for uri in sorted(combined)]
+        else:
+            resources = await self._combined_resources(caller)
+        scopes = self._catalog_scopes(params, caller)
+        if scopes:
+            resources = [entry for entry in resources if all(entry.uri in scope.resources for scope in scopes)]
         page = paginate_sequence(resources, cursor=cursor, page_size=50)
 
         res_dicts = [self._serialize_resource_entry(r) for r in page.items]
@@ -1891,8 +2753,22 @@ class MCPCore:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
         uri = str(params["uri"])
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        if any(uri not in scope.resources for scope in self._catalog_scopes(params, caller)):
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Resource is unavailable"))
+        if uri.startswith("skill://") and caller is not None and caller.metadata.get("mcp_stateless_mode"):
+            if self._skills_binding is None:
+                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill resources are not available"))
+            return await self._skills_binding.read_resource(params, caller)
 
-        if uri.startswith("skill://") and self.skill_catalog is not None:
+        if uri.startswith("skill://") and self.config.skills_enabled and self.skill_catalog is not None:
+            binding = self._skills_binding
+            if (
+                binding is not None
+                and binding.has_authorization
+                and not await binding.can_read_slug_resource(uri, caller or AgentContext())
+            ):
+                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill resource is unavailable"))
             try:
                 descriptor = self.skill_catalog.get_file_descriptor(uri)
                 file_bytes = await self.skill_catalog.read_file(uri)
@@ -1927,16 +2803,19 @@ class MCPCore:
         with self.telemetry.span_resource(uri):
             res_entry = self.registry.get_resource(uri)
             if res_entry is not None:
-                content_text = ""
+                if (next_round := self._consume_continuation("resources/read", params, caller)) is not None:
+                    return next_round
+                res_val: Any = ""
                 if res_entry.reader is not None:
                     res_val = res_entry.reader()
                     if inspect.isawaitable(res_val):
                         res_val = await res_val
-                    content_text = res_val if isinstance(res_val, str) else str(res_val)
+                    if isinstance(res_val, MCPInputRequired):
+                        return self._issue_continuation("resources/read", params, caller, res_val)
                 item: dict[str, Any] = {
                     "uri": res_entry.uri,
                     "mimeType": res_entry.mimeType,
-                    "text": content_text,
+                    **self._encode_resource_value(res_val),
                 }
                 if res_entry.meta:
                     item["_meta"] = dict(res_entry.meta)
@@ -1944,26 +2823,40 @@ class MCPCore:
 
             matched = self.registry.match_resource_template(uri)
             if matched is not None:
+                if (next_round := self._consume_continuation("resources/read", params, caller)) is not None:
+                    return next_round
                 tmpl, variables = matched
-                content_text = ""
+                res_val = ""
                 if tmpl.reader is not None:
                     res_val = tmpl.reader(**variables)
                     if inspect.isawaitable(res_val):
                         res_val = await res_val
-                    content_text = res_val if isinstance(res_val, str) else str(res_val)
+                    if isinstance(res_val, MCPInputRequired):
+                        return self._issue_continuation("resources/read", params, caller, res_val)
                 tmpl_item: dict[str, Any] = {
                     "uri": uri,
                     "mimeType": tmpl.mimeType,
-                    "text": content_text,
+                    **self._encode_resource_value(res_val),
                 }
                 if tmpl.meta:
                     tmpl_item["_meta"] = dict(tmpl.meta)
                 return self._with_meta("resources/read", {"contents": [tmpl_item]}, context=context)
 
         msg = f"Resource not found: {uri}"
-        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
+        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg, data={"uri": uri}))
 
-    async def _require_legacy_session(self, context: Any) -> tuple[MCPSession, str | None]:
+    def _encode_resource_value(self, value: Any) -> dict[str, str]:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            size = value.nbytes if isinstance(value, memoryview) else len(value)
+            if size > self.config.max_blob_bytes:
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Resource binary payload is too large")
+                )
+            content = value.tobytes() if isinstance(value, memoryview) and not value.contiguous else value
+            return {"blob": base64.b64encode(content).decode("ascii")}
+        return {"text": value if isinstance(value, str) else str(value)}
+
+    async def _require_initialized_session(self, context: Any) -> tuple[MCPSession, str | None]:
         owner_id = self._caller_owner(context)
         session_id = None
         if isinstance(context, AgentContext):
@@ -1974,7 +2867,7 @@ class MCPCore:
             raise JSONRPCException(
                 JSONRPCError(
                     code=INVALID_PARAMS,
-                    message="Resource subscriptions require an initialized legacy MCP session",
+                    message="Resource subscriptions require an initialized MCP session",
                 )
             )
         session = await self.session_store.get(session_id, owner_id)
@@ -1988,8 +2881,8 @@ class MCPCore:
         return session, owner_id
 
     async def _handle_resources_subscribe(self, params: Any = None, context: Any = None) -> dict[str, Any]:
-        """Subscribe an initialized legacy session to updates for a resolvable, authorized resource URI."""
-        session, owner_id = await self._require_legacy_session(context)
+        """Subscribe an initialized session to updates for a resolvable, authorized resource URI."""
+        session, owner_id = await self._require_initialized_session(context)
         if not isinstance(params, Mapping) or not isinstance(params.get("uri"), str) or not params["uri"]:
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message="Missing required 'uri' in resources/subscribe parameters")
@@ -2013,16 +2906,29 @@ class MCPCore:
                 owner_id,
                 subscriptions=session.subscriptions | {uri},
             )
+        if (
+            uri.startswith("skill://")
+            and isinstance(context, AgentContext)
+            and (self._skills_binding is not None and self._skills_binding.has_authorization)
+        ):
+            now = time.time_ns() // 1_000_000
+            if now >= self._session_skill_cleanup_at:
+                self._session_skill_subscribers = {
+                    key: item for key, item in self._session_skill_subscribers.items() if item[0] > now
+                }
+                self._session_skill_cleanup_at = now + 60_000
+            self._session_skill_subscribers[(session.session_id, uri)] = (session.expires_at_unix_ms, context)
         return {}
 
     async def _handle_resources_unsubscribe(self, params: Any = None, context: Any = None) -> dict[str, Any]:
-        """Unsubscribe a legacy session from resource updates idempotently."""
-        session, owner_id = await self._require_legacy_session(context)
+        """Unsubscribe a session from resource updates idempotently."""
+        session, owner_id = await self._require_initialized_session(context)
         if not isinstance(params, Mapping) or not isinstance(params.get("uri"), str) or not params["uri"]:
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message="Missing required 'uri' in resources/unsubscribe parameters")
             )
         uri = str(params["uri"])
+        self._session_skill_subscribers.pop((session.session_id, uri), None)
         if uri in session.subscriptions:
             await self.session_store.update(
                 session.session_id,
@@ -2035,6 +2941,10 @@ class MCPCore:
         """List registered resource URI templates and skill templates with cursor pagination."""
         cursor = params.get("cursor") if isinstance(params, Mapping) else None
         templates = self._combined_resource_templates()
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        scopes = self._catalog_scopes(params, caller)
+        if scopes:
+            templates = [entry for entry in templates if all(entry.uriTemplate in scope.resources for scope in scopes)]
         page = paginate_sequence(templates, cursor=cursor, page_size=50)
 
         tmpl_dicts = [self._serialize_template_entry(t) for t in page.items]
@@ -2085,15 +2995,19 @@ class MCPCore:
                 msg = f"Prompt not found: {prompt_name}"
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
+            caller = context if isinstance(context, AgentContext) else current_agent_context()
+            if (next_round := self._consume_continuation("prompts/get", params, caller)) is not None:
+                return next_round
             messages: list[dict[str, Any]] = []
             if prompt_entry.getter is not None:
                 raw_messages = prompt_entry.getter(**arguments)
                 if inspect.isawaitable(raw_messages):
                     raw_messages = await raw_messages
+                if isinstance(raw_messages, MCPInputRequired):
+                    return self._issue_continuation("prompts/get", params, caller, raw_messages)
                 for m in raw_messages:
                     if isinstance(m, PromptMessage):
-                        content_dict = {"type": m.content.type, "text": getattr(m.content, "text", "")}
-                        messages.append({"role": m.role, "content": content_dict})
+                        messages.append({"role": m.role, "content": self._format_content(m.content)})
                     elif isinstance(m, dict):
                         messages.append(m)
 
@@ -2105,6 +3019,22 @@ class MCPCore:
                 },
                 context=context,
             )
+
+    async def _slug_skills(
+        self,
+        context: AgentContext | None,
+        *,
+        tags: Sequence[str] | None = None,
+        query: str | None = None,
+    ) -> list[Skill]:
+        if not self.config.skills_enabled or self.skill_catalog is None:
+            return []
+        skills = self.skill_catalog.list_skills(tags=tags, query=query)
+        binding = self._skills_binding
+        if binding is None or not binding.has_authorization:
+            return skills
+        caller = context or AgentContext()
+        return [skill for skill in skills if await binding.can_view_slug_skill(skill, caller)]
 
     async def _handle_skills_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
         """List discovered skills from the configured skill catalog with filtering and pagination."""
@@ -2135,7 +3065,8 @@ class MCPCore:
                     )
                 parsed_query = raw_query
 
-        skills = self.skill_catalog.list_skills(tags=parsed_tags, query=parsed_query)
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        skills = await self._slug_skills(caller, tags=parsed_tags, query=parsed_query)
         page = paginate_sequence(skills, cursor=cursor, page_size=50)
         skill_items: list[dict[str, Any]] = []
         for s in page.items:
@@ -2173,8 +3104,14 @@ class MCPCore:
             msg = "Skill catalog not configured"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
         skill = self.skill_catalog.get_skill(str(skill_name))
-        if skill is None:
-            msg = f"Skill not found: {skill_name}"
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        binding = self._skills_binding
+        if skill is None or (
+            binding is not None
+            and binding.has_authorization
+            and not await binding.can_view_slug_skill(skill, caller or AgentContext())
+        ):
+            msg = "Skill is unavailable"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
         files_summary = {
             k: {"digest": f.digest, "sizeBytes": f.size_bytes, "mimeType": f.mime_type} for k, f in skill.files.items()
@@ -2204,6 +3141,14 @@ class MCPCore:
         if self.skill_catalog is None:
             return self._with_meta("resources/directory/read", {"files": []}, context=context)
         uri = str(params["uri"])
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        binding = self._skills_binding
+        if (
+            binding is not None
+            and binding.has_authorization
+            and not await binding.can_read_slug_resource(uri, caller or AgentContext())
+        ):
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill directory is unavailable"))
         try:
             files = self.skill_catalog.read_directory(uri)
         except SkillAccessError as exc:
@@ -2257,7 +3202,7 @@ class MCPCore:
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
         try:
-            task = self.task_store.get(str(task_id), self._caller_owner(context))
+            task = await self.task_store.get(str(task_id), self._caller_owner(context))
             return self._with_meta("tasks/get", {"task": self._task_to_dict(task)})
         except TaskLookupError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -2271,7 +3216,7 @@ class MCPCore:
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
         try:
-            task = self.task_store.submit_input(str(task_id), self._caller_owner(context), inputs)
+            task = await self.task_store.submit_input(str(task_id), self._caller_owner(context), inputs)
             return self._with_meta("tasks/update", {"task": self._task_to_dict(task)})
         except (TaskLookupError, TaskStateError) as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -2285,15 +3230,9 @@ class MCPCore:
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
         try:
-            task = self.task_store.cancel(str(task_id), self._caller_owner(context), reason)
-            if task.status == "cancelled":
-                queued_ctx = self._task_contexts.pop(str(task_id), None)
-                if queued_ctx is not None:
-                    queued_ctx.cancellation_token.cancel(reason or "Task cancelled by client")
-                if str(task_id) in self._task_runs:
-                    run, task_context = self._task_runs[str(task_id)]
-                    task_context.cancellation_token.cancel(reason or "Task cancelled by client")
-                    run.cancel()
+            task, changed = await self.task_store.cancel_if_active(str(task_id), self._caller_owner(context), reason)
+            if changed:
+                self.cancel_task_execution(str(task_id), reason)
             return self._with_meta("tasks/cancel", {"task": self._task_to_dict(task)})
         except TaskLookupError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -2306,7 +3245,7 @@ class MCPCore:
         owner_id: str | None = None,
     ) -> None:
         try:
-            current = self.task_store.get(task_id, owner_id)
+            current = await self.task_store.get(task_id, owner_id)
         except TaskLookupError:
             self._task_contexts.pop(task_id, None)
             return
@@ -2316,28 +3255,24 @@ class MCPCore:
         target_tool = self.registry.get_tool(tool_name)
         if target_tool is None:
             self._task_contexts.pop(task_id, None)
-            self.task_store.fail(task_id, {"message": f"Tool not found: {tool_name}"})
+            await self.task_store.fail(task_id, {"code": INVALID_PARAMS, "message": f"Tool not found: {tool_name}"})
             return
-        task_context = self._task_contexts.pop(task_id, None) or AgentContext()
-        if task_context.cancellation_token.is_cancelled:
-            return
-        token = bind_agent_context(task_context)
+        task_context = self._task_contexts.get(task_id) or AgentContext()
+        if task_context.metadata.get("mcp_stateless_mode"):
+            task_context.metadata["mcp.task_id"] = task_id
         try:
-            res = await target_tool.call(arguments, context=task_context)
-            formatted = self._format_tool_output(res, is_error=False)
-            self.task_store.complete(task_id, formatted)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self.task_store.fail(task_id, {"message": str(exc)})
+            if not task_context.cancellation_token.is_cancelled:
+                await self._run_task_tool(task_id, target_tool, arguments, task_context)
         finally:
-            reset_agent_context(token)
+            self._task_contexts.pop(task_id, None)
 
     async def _handle_tasks_list(self, params: Any = None, context: Any = None) -> dict[str, Any]:
         """List tasks owned by caller."""
         cursor = params.get("cursor") if isinstance(params, Mapping) else None
         limit = int(params.get("limit", 50)) if isinstance(params, Mapping) else 50
-        tasks, next_cursor = self.task_store.list_for_owner(self._caller_owner(context), cursor=cursor, limit=limit)
+        tasks, next_cursor = await self.task_store.list_for_owner(
+            self._caller_owner(context), cursor=cursor, limit=limit
+        )
         res: dict[str, Any] = {"tasks": [self._task_to_dict(t) for t in tasks]}
         if next_cursor is not None:
             res["nextCursor"] = next_cursor
@@ -2368,12 +3303,13 @@ class MCPCore:
         if not isinstance(arg_name, str) or not arg_name:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing completion argument 'name'"))
         arg_value = str(argument.get("value", ""))
-        callback = self.registry.get_completion(ref_name)
-        if callback is None:
+        completion = self.registry.get_completion_shape(ref_name)
+        if completion is None:
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message=f"Unknown completion reference: {ref_name}")
             )
-        raw_result = await self._invoke_completion_callback(callback, ref_name, arg_name, arg_value, context)
+        callback, shape = completion
+        raw_result = await self._invoke_completion_callback(callback, shape, ref_name, arg_name, arg_value, context)
         if isinstance(raw_result, Mapping):
             raw_values = [str(v) for v in raw_result.get("values", ())]
             total_raw = raw_result.get("total")
@@ -2397,26 +3333,20 @@ class MCPCore:
     async def _invoke_completion_callback(
         self,
         callback: Callable[..., Any],
+        shape: CallableShape,
         ref_name: str,
         arg_name: str,
         arg_value: str,
         context: Any,
     ) -> Any:
-        try:
-            sig = inspect.signature(callback)
-        except (TypeError, ValueError):
-            sig = None
-        if sig is None:
+        """Call a completion callback in the form its stored call shape accepts."""
+        if shape is UNKNOWN_CALL_SHAPE:
             raw = callback(arg_name, arg_value)
         else:
-            positional = [
-                param
-                for param in sig.parameters.values()
-                if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            ]
-            has_varargs = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
+            positional = shape.positional
+            has_varargs = shape.has_varargs
             if len(positional) >= 3:
-                if positional[2].name in ("ctx", "context"):
+                if positional[2] in ("ctx", "context"):
                     raw = callback(arg_name, arg_value, context)
                 else:
                     raw = callback(ref_name, arg_name, arg_value)
@@ -2434,83 +3364,9 @@ class MCPCore:
 class _ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Active 2026-07-28 stateless subscriptions/listen SSE registration."""
 
-    subscription_id: str
+    subscription_id: str | int
     stream_id: str
     resource_uris: frozenset[str]
     list_changed_kinds: frozenset[RegistryChangeKind]
+    context: AgentContext
     owner_id: str | None = None
-
-
-class _ListenStreamWrapper(AsyncIterator[bytes]):
-    """Wrap an SSE stream to unregister subscriptions/listen state on close."""
-
-    def __init__(
-        self,
-        core: MCPCore,
-        subscription_id: str,
-        stream_id: str,
-        inner: AsyncIterator[bytes],
-    ) -> None:
-        self._core = core
-        self._subscription_id = subscription_id
-        self._stream_id = stream_id
-        self._inner = inner
-        self._closed = False
-
-    def __aiter__(self) -> _ListenStreamWrapper:
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self._closed:
-            self._cleanup()
-            raise StopAsyncIteration
-        try:
-            return await self._inner.__anext__()
-        except StopAsyncIteration:
-            await self.aclose()
-            raise
-        except BaseException:
-            await self.aclose()
-            raise
-
-    async def aclose(self) -> None:
-        """Close the underlying stream and remove the listen registration."""
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            aclose = getattr(self._inner, "aclose", None)
-            if callable(aclose):
-                with contextlib.suppress(BaseException):
-                    await cast("Awaitable[Any]", aclose())
-        finally:
-            self._cleanup()
-
-    def _cleanup(self) -> None:
-        self._core._listen_registrations.pop(self._subscription_id, None)
-        self._core.stream_broker.close_session(self._stream_id)
-
-
-_native_classify_jsonrpc_frame: Callable[[bytes], tuple[int, str | None, str | None]] | None = None
-try:
-    from vertebra._vertebra import classify_jsonrpc_frame as _native_classify_jsonrpc_frame
-except ImportError:
-    _native_classify_jsonrpc_frame = None
-
-
-def _classify_jsonrpc_frame(payload: bytes) -> tuple[int, str | None, str | None]:
-    if _native_classify_jsonrpc_frame is not None:
-        return _native_classify_jsonrpc_frame(payload)
-    data = decode_json(payload)
-    if isinstance(data, list):
-        return 2, None, None
-    if not isinstance(data, dict):
-        raise ValueError("Expected object or list")
-    method = data.get("method")
-    req_id = data.get("id")
-    id_str = str(req_id) if req_id is not None else None
-    if method is not None:
-        if req_id is not None:
-            return 1, method, id_str
-        return 0, method, None
-    return 3, None, id_str

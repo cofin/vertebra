@@ -151,12 +151,12 @@ def test_public_typing_facade_exports_structs_exceptions_and_sentinels(attr: str
     ("kwargs", "expected_install", "expected_hint"),
     [
         (
-            {"extra": "sqlspec"},
-            "vertebra-core[sqlspec]",
-            "Install it with: uv add vertebra-core[sqlspec]",
+            {"extra": "embeddings"},
+            "vertebra-core[embeddings]",
+            "Install it with: uv add vertebra-core[embeddings]",
         ),
         (
-            {"install_package": "pkg", "extra": "sqlspec"},
+            {"install_package": "pkg", "extra": "embeddings"},
             "pkg",
             "Install it with: uv add pkg",
         ),
@@ -210,25 +210,26 @@ def test_module_loader_caches_imported_modules_and_ensure_module(monkeypatch: py
 
 
 @pytest.mark.parametrize(
-    ("pkg_name", "loader_fn"),
+    ("pkg_name", "expected_install", "loader_fn"),
     [
-        ("numpy", ensure_numpy),
-        ("pandas", ensure_pandas),
+        ("numpy", "vertebra-core[numpy]", ensure_numpy),
+        ("pandas", "pandas", ensure_pandas),
     ],
 )
 def test_optional_array_loaders_raise_missing_dependency_error(
     monkeypatch: pytest.MonkeyPatch,
     pkg_name: str,
+    expected_install: str,
     loader_fn: Any,
 ) -> None:
-    """Optional numpy and pandas loaders report their package and extra install hint when absent."""
+    """Optional numpy and pandas loaders report their package and install hint when absent."""
     monkeypatch.setitem(sys.modules, pkg_name, None)
     reset_dependency_cache(pkg_name)
     try:
         with pytest.raises(MissingDependencyError) as pkg_exc:
             loader_fn()
         assert pkg_exc.value.package == pkg_name
-        assert pkg_exc.value.install_package == f"vertebra-core[{pkg_name}]"
+        assert pkg_exc.value.install_package == expected_install
     finally:
         reset_dependency_cache(pkg_name)
 

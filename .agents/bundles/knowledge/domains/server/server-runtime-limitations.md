@@ -74,8 +74,8 @@ sources:
   resource: src/rs/vertebra-py/src/broker.rs::pubsub_publish
   title: Worker pubsub_publish Embedded and SHM bridge routing
 - id: core-bridge-rs
-  resource: src/rs/vertebra-core/src/bridge.rs::encode_shm_pubsub_frame
-  title: SHM pub/sub 256-byte CHAN_MAX_PAYLOAD_BYTES frame encoding
+  resource: src/rs/vertebra-core/src/ipc.rs::encode_pubsub_message
+  title: Pub/sub message encoding bounded by the transport limit (256-byte CHAN_MAX_PAYLOAD_BYTES on the SHM broker channel)
 - id: http-profile-rs
   resource: src/rs/vertebra-http/src/profile.rs::ProfileEndpoint
   title: Diagnostic /debug/pprof/* authorization and 404 guards
@@ -128,7 +128,7 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^ora-notify-py]: `src/py/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource` — Oracle `TxEventQ` and `DBMS_AQ` notification transport.
 [^wt-bridge-py]: `src/rs/vertebra-py/src/webtransport.rs::register_webtransport_handler` — Embedded-only WebTransport `BatchBridge` session dispatch and `Shm` `501` guard.
 [^broker-py]: `src/rs/vertebra-py/src/broker.rs::pubsub_publish` — Worker `pubsub_publish` Embedded and SHM bridge routing.
-[^core-bridge-rs]: `src/rs/vertebra-core/src/bridge.rs::encode_shm_pubsub_frame` — SHM pub/sub 256-byte `CHAN_MAX_PAYLOAD_BYTES` frame encoding.
+[^core-bridge-rs]: `src/rs/vertebra-core/src/ipc.rs::encode_pubsub_message` — Pub/sub message encoding bounded by the caller's limit; the SHM broker channel passes the 256-byte `CHAN_MAX_PAYLOAD_BYTES`.
 [^http-profile-rs]: `src/rs/vertebra-http/src/profile.rs::ProfileEndpoint` — Diagnostic `/debug/pprof/*` authorization and `404` guards.
 [^server-loops-py]: `src/py/vertebra/server/_loops.py::EventLoopPool` — Inline `EventLoopPool` exit hook and fast-loop eager task factory.
 [^server-platform-py]: `src/py/vertebra/server/platform.py::ZPagesRegistry` — Diagnostic `/taskz` cross-shard call-graph timeout and fallback boundaries.

@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 
     from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
 else:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk", extra="adk")
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 __all__ = (
     "MySQLADKConfig",

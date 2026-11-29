@@ -1753,7 +1753,7 @@ def test_bigquery_adk_stores_subclass_upstream_no_python_ranking_and_require_goo
         "try:\n"
         "    import vertebra.extensions.sqlspec.adapters.bigquery.adk\n"
         "except MissingDependencyError as exc:\n"
-        "    assert exc.install_package == 'vertebra-core[adk]'\n"
+        "    assert exc.install_package == 'google-adk'\n"
         "else:\n"
         "    raise AssertionError('Expected MissingDependencyError when google.adk is absent')\n"
     )

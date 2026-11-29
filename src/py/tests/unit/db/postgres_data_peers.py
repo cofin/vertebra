@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
+from tests.unit.shm_test_support import shm_exists
 from vertebra.db.adapters.postgres.core import PGCOPY_BINARY_SIGNATURE, PostgreSQLCore
 from vertebra.db.arrow import ArrowCursor
 
@@ -1376,13 +1377,60 @@ def _running_sync_arrow_peer(
             w.join(timeout=2.0)
 
 
+_ARROW_SHM_PROBE_WINDOW = 1 << 16
+
+
+@dataclass
+class _ArrowShmProbe:
+    """Sequence-probe state for VTBARROW segments on platforms without a `/dev/shm` mount.
+
+    `vertebra-postgres` names segments `/vtb-pg-<pid:x>-<seq:x>` from a process-wide monotonic
+    counter and never reuses a sequence. Once sequence `s` is seen linked, every lower sequence was
+    already allocated, so a lower sequence that probes missing stays unlinked for good. Each probe
+    therefore rechecks the known-live sequences and scans a fixed window above the highest sequence
+    ever seen linked.
+
+    Attributes:
+        highest_live: Highest sequence ever observed linked in this process.
+        live: Sequences at or below `highest_live` that were linked at the last probe.
+    """
+
+    highest_live: int = 0
+    live: set[int] = field(default_factory=set)
+
+    def linked_names(self) -> set[str]:
+        """Return the names of VTBARROW segments currently linked by this process.
+
+        Returns:
+            Segment names without the leading `/`, matching `/dev/shm` entry names on Linux.
+        """
+        prefix = f"vtb-pg-{os.getpid():x}-"
+        self.live = {seq for seq in self.live if shm_exists(f"{prefix}{seq:x}")}
+        scan_start = self.highest_live + 1
+        for seq in range(scan_start, scan_start + _ARROW_SHM_PROBE_WINDOW):
+            if shm_exists(f"{prefix}{seq:x}"):
+                self.live.add(seq)
+                self.highest_live = seq
+        return {f"{prefix}{seq:x}" for seq in self.live}
+
+
+_ARROW_SHM_PROBE = _ArrowShmProbe()
+
+
 def _process_arrow_shm_files() -> set[str]:
-    """Return active `/dev/shm` VTBARROW segment filenames created by this OS process."""
+    """Return linked VTBARROW segment names created by this OS process.
+
+    Linux lists `/dev/shm` directly. macOS keeps POSIX shared memory in a kernel namespace that
+    cannot be enumerated, so segments are probed by name through `shm_open`.
+
+    Returns:
+        Segment names without the leading `/`.
+    """
     shm_dir = Path("/dev/shm")
-    if not shm_dir.is_dir():
-        return set()
-    prefix = f"vtb-pg-{os.getpid():x}-"
-    return {entry.name for entry in shm_dir.iterdir() if entry.name.startswith(prefix)}
+    if shm_dir.is_dir():
+        prefix = f"vtb-pg-{os.getpid():x}-"
+        return {entry.name for entry in shm_dir.iterdir() if entry.name.startswith(prefix)}
+    return _ARROW_SHM_PROBE.linked_names()
 
 
 def _find_loop_drainer_fd(loop: asyncio.AbstractEventLoop, drainer: Any) -> int:

@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-archive
+    at: "2026-11-29T00:00:00Z"
+    commit: ba0cc261
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -77,7 +80,7 @@ sources:
 
 <!-- truth: start -->
 - Never block Tokio worker threads on bounded `BatchBridge` channels, release `SlotView` borrows before polling again, and maintain `Ordering::SeqCst` barriers across Dekker sleep/wake handshakes.
-- Keep `shm_open` names within macOS's 31-byte `PSHMNAMLEN` limit, clear `FD_CLOEXEC` on inherited worker ring/pipe descriptors, and keep `matchit 0.9` and Python `_router.py` FNV-1a normalization identical.
+- Keep `shm_open` names within macOS's 31-byte `PSHMNAMLEN` limit, use `UL_COMPARE_AND_WAIT_SHARED` for every macOS `__ulock` wait and wake, clear `FD_CLOEXEC` on inherited worker ring/pipe descriptors, and keep `matchit 0.9` and Python `_router.py` FNV-1a normalization identical.
 <!-- truth: end -->
 
 ## 1. `BatchBridge` Deadlock Prevention, `SlotView` Borrow Flag & Dekker `SeqCst` Barriers
@@ -99,7 +102,7 @@ sources:
 
 1. **31-Byte `PSHMNAMLEN` Limit**: macOS XNU (and the Linux fallback when `memfd_create` fails) rejects `shm_open` names longer than 31 bytes (including `/`) with `EINVAL`. [`shm.rs`](../../../../src/rs/vertebra-core/src/shm.rs)[^src-vertebra-core-src-shm-rs] formats names as `/vtb-{pid:x}-{seq:x}-{attempt:x}` and enforces `validate_shm_name` / `validate_name`. Orphaned `/dev/shm/vtb-*` segments from interrupted server runs can be removed with `rm -f /dev/shm/vtb-*`.
 2. **Inherited Notifier & memfd Descriptors**: On non-Linux Unix (`pipe(2)`), child workers must inherit **both** `read_fd` (`VERTEBRA_REQ_NOTIFY_FD`) and `write_fd` (`VERTEBRA_REQ_NOTIFY_WRITE_FD`) via [`Notifier::from_raw_fds`](../../../../src/rs/vertebra-core/src/notify.rs)[^src-vertebra-core-src-notify-rs]. On Linux, `eventfd` (`EFD_NONBLOCK`, no `EFD_CLOEXEC`) and `memfd` (`MFD_CLOEXEC`, cleared via `make_inheritable` right before spawning workers) remain open across `exec`.
-3. **`__ulock_wait` with `ULF_NO_ERRNO` (`0x0100_0000`)**: On macOS ([`macos.rs`](../../../../src/rs/vertebra-core/src/platform/macos.rs)[^src-vertebra-core-src-platform-macos-rs]), unconditional `__ulock_wait` returns `rc >= 0` on success and `-errno` on failure (`-ETIMEDOUT` $\to$ timeout; `-EINTR`/`-EAGAIN`/`-EFAULT` $\to$ retry; `-ENOENT` on `__ulock_wake` $\to$ no waiters).
+3. **`__ulock_wait` with `UL_COMPARE_AND_WAIT_SHARED` and `ULF_NO_ERRNO` (`0x0100_0000`)**: On macOS ([`macos.rs`](../../../../src/rs/vertebra-core/src/platform/macos.rs)[^src-vertebra-core-src-platform-macos-rs]), unconditional `__ulock_wait` returns `rc >= 0` on success and `-errno` on failure (`-ETIMEDOUT` $\to$ timeout; `-EINTR`/`-EAGAIN`/`-EFAULT` $\to$ retry; `-ENOENT` on `__ulock_wake` $\to$ no waiters). Every wait, timed wait, and wake uses `UL_COMPARE_AND_WAIT_SHARED` (3), which keys the wait on the physical page. The private `UL_COMPARE_AND_WAIT` (1) keys it on the calling process's address space, so a wake from the ingress never reaches a worker parked on a shared ring and streamed responses hang; the cross-process wake test in `macos.rs` guards it.
 4. **Apple Silicon 128-Byte Cache Lines**: [`CacheLine<T>`](../../../../src/rs/vertebra-core/src/buffer.rs)[^src-vertebra-core-src-buffer-rs] uses 128-byte alignment on `aarch64` macOS and 64-byte alignment elsewhere.
 5. **gVisor Sandbox `SO_REUSEPORT` Constraint**: [`server::bind_listener`](../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] sets `SO_REUSEADDR`, `SO_REUSEPORT`, and `TCP_NODELAY` so multi-worker `EmbeddedSupervisor` processes bind independent accept loops on the same port. Container sandboxes (such as gVisor) that reject a second `listen()` on a `SO_REUSEPORT` socket with `EADDRINUSE` require running multi-worker `SO_REUSEPORT` benchmarks on a native host kernel.
 

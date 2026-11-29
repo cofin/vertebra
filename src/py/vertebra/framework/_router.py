@@ -58,13 +58,15 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     guards: tuple[Callable[..., Any], ...] = ()
     tags: tuple[str, ...] = ()
     status_code: int = 200
+    preserve_trailing_slash: bool = False
+    """Register the supplied trailing slash as part of the exact path."""
 
     def __post_init__(self) -> None:
         """Normalize method and path and compile path segments if not pre-supplied."""
         norm_method = self.method.upper()
         if norm_method != self.method:
             msgspec.structs.force_setattr(self, "method", norm_method)
-        norm_path = _normalize_path(self.path)
+        norm_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if norm_path != self.path:
             msgspec.structs.force_setattr(self, "path", norm_path)
         if not self.segments and norm_path != "/":
@@ -86,7 +88,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     ) -> "Route":
         """Return a copy of this Route merging parent prefix, dependencies, guards, and tags."""
         normalized_prefix = _normalize_prefix(prefix)
-        normalized_path = _normalize_path(self.path)
+        normalized_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if normalized_prefix:
             new_path = normalized_prefix if normalized_path == "/" else f"{normalized_prefix}{normalized_path}"
         else:
@@ -108,6 +110,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             guards=merged_guards,
             tags=merged_tags,
             status_code=self.status_code,
+            preserve_trailing_slash=self.preserve_trailing_slash,
         )
 
 
@@ -509,13 +512,13 @@ def normalize_prefix(prefix: str) -> str:
 _normalize_prefix = normalize_prefix
 
 
-def normalize_path(path: str) -> str:
+def normalize_path(path: str, *, preserve_trailing_slash: bool = False) -> str:
     """Normalize a route path to start with '/'."""
     if not path:
         return "/"
     if not path.startswith("/"):
         return f"/{path}"
-    if len(path) > 1 and path.endswith("/"):
+    if len(path) > 1 and path.endswith("/") and not preserve_trailing_slash:
         return path.rstrip("/")
     return path
 
@@ -612,6 +615,58 @@ def _extract_params_from_segments(segments: "tuple[str | ParamSpec, ...]", path:
         raise ValueError(msg)
 
     return params
+
+
+def _path_remainder(value: str) -> str:
+    """Return a router-matched catch-all value in the form `_extract_params_from_segments` gives."""
+    if "//" in value or value.startswith("/") or value.endswith("/"):
+        return "/".join(part for part in value.split("/") if part)
+    return value
+
+
+def _param_converter(param_type: str) -> "Callable[[str], Any] | None":
+    """Return the converter `_coerce_param` applies for `param_type`, or `None` for text."""
+    if param_type in {"str", "string"}:
+        return None
+    if param_type == "path":
+        return _path_remainder
+    if param_type in {"int", "i64", "u64"}:
+        return int
+    if param_type in {"float", "f64"}:
+        return float
+    if param_type == "bool":
+        return _parse_bool
+    if param_type == "uuid":
+        return UUID
+    return functools.partial(_coerce_param, param_type)
+
+
+def _compile_path_extractor(segments: "tuple[str | ParamSpec, ...]") -> "Callable[[Any], dict[str, Any]]":
+    """Return a per-request path parameter extractor for one compiled route template.
+
+    A request from the native router carries its matched values on `Request.path_params`; the
+    extractor converts those without splitting the path. Requests that lack any of the
+    template's names, such as synthetic or ASGI-built requests, are parsed from `path` with
+    `_extract_params_from_segments`. Both give the same values and raise the same errors.
+    """
+    specs = tuple(
+        (segment.name, _param_converter(segment.param_type)) for segment in segments if isinstance(segment, ParamSpec)
+    )
+
+    def extract(request: Any) -> dict[str, Any]:
+        matched = getattr(request, "path_params", None)
+        if matched:
+            params: dict[str, Any] = {}
+            for name, convert in specs:
+                raw = matched.get(name)
+                if raw is None:
+                    break
+                params[name] = raw if convert is None else convert(raw)
+            else:
+                return params
+        return _extract_params_from_segments(segments, getattr(request, "path", "/"))
+
+    return extract
 
 
 def _coerce_param(param_type: str, value: str) -> Any:

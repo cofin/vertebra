@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import io
@@ -586,6 +587,7 @@ async def test_cloud_dialers_async_connect_uses_cached_cert_bundle() -> None:
                 tls_conn.sendall(SyncAlloyDBDialer.encode_metadata_exchange_response(1, ""))
             else:
                 tls_conn.sendall(b"ASYNC_MTLS")
+            _await_tls_peer_close(tls_conn)
         finally:
             tls_conn.close()
 
@@ -1694,12 +1696,29 @@ def _build_tls13_server_context(cert_pem: str, key_pem: str) -> ssl.SSLContext:
     return server_ctx
 
 
+def _await_tls_peer_close(tls_conn: ssl.SSLSocket) -> None:
+    """Read until the client closes its side of a TLS connection.
+
+    Closing the server socket while the client is still sending its `close_notify` makes macOS
+    answer with a TCP reset, which surfaces as `ConnectionResetError` from the client's
+    `StreamWriter.wait_closed()`. Draining to EOF keeps the shutdown orderly on every platform.
+
+    Args:
+        tls_conn: Server-side TLS socket that has finished writing its response.
+    """
+    tls_conn.settimeout(2.0)
+    with contextlib.suppress(OSError):
+        while tls_conn.recv(1024):
+            pass
+
+
 def _serve_single_tls_greeting(server_sock: socket.socket, server_ctx: ssl.SSLContext, greeting: bytes) -> None:
     """Accept one TCP connection, complete or absorb a TLS 1.3 handshake, and write a greeting."""
     raw_conn, _ = server_sock.accept()
     try:
         with server_ctx.wrap_socket(raw_conn, server_side=True) as tls_conn:
             tls_conn.sendall(greeting)
+            _await_tls_peer_close(tls_conn)
     except OSError:
         raw_conn.close()
 

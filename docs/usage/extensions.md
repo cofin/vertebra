@@ -2,8 +2,10 @@
 
 `vertebra.extensions` connects Vertebra's HTTP server, worker pools, database drivers, and object storage to Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, gRPC, and Oracle APEX.
 
+Install the frameworks and libraries your app uses; Vertebra has no extras for them:
+
 ```bash
-uv add "vertebra-core[sqlspec,alchemy]"
+uv add vertebra-core sqlspec advanced-alchemy
 ```
 
 ## Litestar Integration
@@ -76,7 +78,7 @@ app = Litestar(
 `vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.74.1+, statement pipelining, shared-memory connection proxying, and ADK, Events, and Litestar stores.
 
 ```bash
-uv add "vertebra-core[sqlspec,adk]"
+uv add sqlspec google-adk
 ```
 
 - **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres, each paired with sync and async data dictionaries for schema introspection.
@@ -102,10 +104,10 @@ sqlspec_plugin = create_sqlspec_plugin(sqlite_cfg, pg_cfg)
 
 `vertebra.extensions.alchemy` and `vertebra.extensions.sqlalchemy` support SQLAlchemy 2.1+, Alembic 1.18+, and Advanced Alchemy 1.12+ on top of Vertebra's native drivers and caching backends.
 
-For DuckDB or GCP SQLAlchemy dialects, add the matching extra:
+For DuckDB or GCP SQLAlchemy dialects, add the upstream dialect packages:
 
 ```bash
-uv add "vertebra-core[sqlalchemy-duckdb,sqlalchemy-gcp]"
+uv add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
 ```
 
 - **URL schemes and pooling**: Registers sync and async `+vertebra` and `+vtb` dialect schemes across PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres over [`vertebra.db.dbapi`](../reference/db.md).
@@ -140,7 +142,7 @@ backend = ObjectStoreBackend(store=store, prefix="uploads")
 
 ## Django Integration
 
-Install the `django` extra for Django 6.0+ integration across databases, caching, background tasks, and channels:
+With Django 6.0+ installed in your project, Vertebra integrates across databases, caching, background tasks, and channels:
 
 - **Databases**: Native backends for PostgreSQL, MySQL, Oracle, SQLite, and Spanner (requires `django-google-spanner`). BigQuery, DuckDB, and SQL Server are not supported as Django database backends and raise `ImproperConfigurationError` at startup; use SQLAlchemy or SQLSpec for those engines.
 - **Caching**: `CacheBackend` supports shared memory, Valkey, Redis, object storage, and in-memory stores.
@@ -214,6 +216,52 @@ registry.register(lookup)
 schema_gen = ProtobufSchemaGenerator(package="inventory")
 proto_source = schema_gen.generate_from_registry(registry)
 ```
+
+### Native gRPC routes
+
+`grpc_unary_route` and `grpc_stream_route` serve protobuf methods from native routes. The endpoint decodes one
+Length-Prefixed request message with the protobuf class's `FromString`, calls your coroutine or async iterator,
+and returns a `GrpcResponseStream`. Rust frames each reply message and sends the response headers and the
+`grpc-status` trailers, so Python handles only serialized bytes.
+
+```python
+from collections.abc import AsyncIterator
+
+from google.protobuf.wrappers_pb2 import StringValue
+
+from vertebra._vertebra import Request
+from vertebra.extensions.grpc import GrpcError, GrpcStatus
+from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
+from vertebra.framework import App
+
+
+async def echo(message: StringValue, request: Request) -> bytes:
+    if not message.value:
+        raise GrpcError(GrpcStatus.INVALID_ARGUMENT, "value is required")
+    return StringValue(value=message.value.upper()).SerializeToString()
+
+
+async def count(message: StringValue, request: Request) -> AsyncIterator[bytes]:
+    for index in range(3):
+        yield StringValue(value=f"{message.value}-{index}").SerializeToString()
+
+
+app = App()
+app.add_route(grpc_unary_route("/echo.Echo/Say", StringValue, echo))
+app.add_route(grpc_stream_route("/echo.Echo/Count", StringValue, count))
+```
+
+| Outcome | Trailers |
+| --- | --- |
+| Call returns or the stream ends | `grpc-status: 0` |
+| `GrpcError(status, details, status_details=...)` | `status`, the percent-encoded message, and `grpc-status-details-bin` |
+| `grpc-timeout` elapses | `4`; the source iterator is closed |
+| Request carries no single decodable message | `3` |
+| A reply message exceeds `max_message_bytes` | `8` |
+| Any other exception | `2` with the exception type name; the exception is logged |
+
+A client that closes a streaming call stops the source iterator within `close_poll_seconds` in both runtime
+topologies, and no trailers are written. Serve the routes over HTTP/2 through TLS or `VERTEBRA_H2C=1`.
 
 ## Oracle APEX Gateway
 

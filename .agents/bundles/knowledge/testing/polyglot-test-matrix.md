@@ -13,6 +13,12 @@ generated:
   by: flow/0.29.1
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-11-29T03:36:55Z"
+    commit: dd43135e
+  - by: agent:codex
+    at: '2026-11-29T02:53:38.051053+00:00'
+    commit: 4a66a64f
   - by: agent:codex
     at: "2026-11-28T04:11:05Z"
     commit: 1b934b31942f637a62633a0b768ea2e1613b488b
@@ -241,6 +247,15 @@ The docs example harness imports native `App` entry points or runs workflow `mai
   - Agent and MCP suites cover core dispatch, protocol sessions, SSE, skills, UI extensions, registry, and provider regressions[^src-tests-unit-agent-mcp-core-py][^src-tests-unit-agent-mcp-sessions-py][^src-tests-unit-agent-mcp-skills-py][^src-agent-mcp-registry-py][^src-provider-regressions][^src-provider-schema-regressions][^src-provider-snapshot-regressions].
 - **Rust & TypeScript**: Integration harnesses in `vertebra-core`, `vertebra-http`, `vertebra-storage`[^src-storage-native-tests], and `vertebra-db`[^src-storage-shm-tests]; Vitest suites in [`tests/agent.test.ts`](../../../../src/ts/vertebra-client/tests/agent.test.ts)[^src-ts-tests-agent-test-ts], [`tests/unit/react_vue_svelte.test.ts`](../../../../src/ts/vertebra-client/tests/unit/react_vue_svelte.test.ts)[^src-ts-tests-react-vue-svelte-ts], [`tests/unit/angular_htmx_vite.test.ts`](../../../../src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts)[^src-ts-tests-angular-htmx-vite-ts], and sibling client modules; and zero-skip cross-engine SQL/Arrow conformance in [`test_driver_conformance.py`](../../../../src/py/tests/integration/db/test_driver_conformance.py)[^src-db-conformance].
 - **SHM Hygiene**: [`conftest.py`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] pins AnyIO to `asyncio` and generates `test-<uuid8>` SHM names. An xdist worker (`PYTEST_XDIST_WORKER` set) removes only the names `shm_name` handed out in that test. A single-process run sweeps `/dev/shm/{test-*,vtb-*,*vertebra*}` after each test, and the controller sweeps once at session end. Use targeted `cargo test -p <crate>` during parallel runs to avoid `make rs-test` SHM sweeps. Limitation: two separate `pytest` commands running at the same time each act as a controller and can remove each other's segments, so run them one after the other or use one command with `-n`.
+
+## Protocol and browser verification
+
+- Run `npx --yes @modelcontextprotocol/conformance@0.2.0-alpha.12 server --url "$VERTEBRA_MCP_TEST_URL" --requirements 2026-07-28` against the native listener for `src/py/tests/integration/agent/mcp_conformance_app.py`. The frozen scored set reports 118 successful checks, zero failures, and two warnings. `input-required-result-missing-input-response` and `input-required-result-ignore-extra-params` send a response without the server-issued signed state. The native endpoint rejects it. Record the unscored extension and pending fixture results separately. In particular this native fixture does not advertise the Tasks extension or its named fixture tools. [Pinned conformance runner](https://github.com/modelcontextprotocol/conformance/tree/96a6f9478b7f2e125cf0360a213383cf57533893)
+- The pinned runner's Python and TypeScript client lane passes `tools_call` on 2026-07-28 and 2025-11-25, `sep-2322-client-request-state`, the three HTTP header cases, and `json-schema-ref-no-deref`. The post-release `json-schema-2020-12-preservation` case also passes. The 2026-07-28 standard-header runs skip the two session initialization checks. Official OAuth profiles are outside this lane. Signed Python grant and issuer behavior has local fixture evidence. [Pinned conformance runner](https://github.com/modelcontextprotocol/conformance/tree/96a6f9478b7f2e125cf0360a213383cf57533893)
+- Reproduce the version warning with the pinned `client --command "$MCP_CLIENT_DRIVER" --scenario request-metadata --spec-version 2026-07-28`. The fixture rejects the first stateless `discover()` using `-32022` while listing the rejected 2026-07-28 revision as its sole supported version. Both clients surface the error. Catch it in the driver and explicitly repeat `discover()` with the same instance to observe eight checks passing. The default driver records seven successes and a warning, and the child exits with status 1. Keep the SDK behavior visible when reporting this result. [Versioning contract](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+
+
+- Browser verification covers real WebAuthn register/assert in Chromium, Firefox SPA navigation and reload, and both isolation modes in Chrome through Vite `vtb dev` and native `vtb run`. Apple arm64 Tauri verifies the bundled SPA, offline sidecar cold and warm launches, bearer refresh and ticket-authenticated LiveState. Cross-target Tauri verification is separate from host verification. [Native webview guide](../../../../docs/usage/native-webview.md)
 
 [^src-makefile]: `Makefile` — Canonical polyglot build, test, lint, docs, and benchmark targets.
 [^src-tools-scripts-setup-env-sh]: `tools/scripts/setup-env.sh` — Repository tooling module (tools/scripts/setup-env.sh).

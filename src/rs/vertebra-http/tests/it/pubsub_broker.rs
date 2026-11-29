@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use vertebra_http::pubsub::{PubSubBroker, ShmBroadcastRing};
+use vertebra_http::pubsub::{
+    PRIVATE_TOPIC_PREFIX, PubSubBroker, ShmBroadcastRing, is_private_topic,
+};
 use vertebra_http::sse::SseHub;
 
 #[tokio::test]
@@ -140,8 +142,10 @@ async fn pubsub_broker_forwards_across_workers_via_shm_broadcast_ring() {
 #[tokio::test]
 async fn pubsub_broker_forwards_shm_lease_table_channel_frames_to_subscribers() {
     use tokio_util::sync::CancellationToken;
-    use vertebra_core::bridge::{SHM_PUBSUB_CHANNEL, encode_shm_pubsub_frame};
+    use vertebra_core::bridge::SHM_PUBSUB_CHANNEL;
+    use vertebra_core::broker::CHAN_MAX_PAYLOAD_BYTES;
     use vertebra_core::broker::ShmLeaseTable;
+    use vertebra_core::ipc::encode_pubsub_message;
     use vertebra_core::shm::ShmRegion;
 
     let size = ShmLeaseTable::required_size_with_statements(4, 2, 16);
@@ -157,9 +161,14 @@ async fn pubsub_broker_forwards_shm_lease_table_channel_frames_to_subscribers() 
     let shutdown = CancellationToken::new();
     let forwarder = broker.spawn_shm_channel_forwarder(Arc::clone(&lease_table), shutdown.clone());
 
-    let frame1 = encode_shm_pubsub_frame("orders", b"{\"id\":42}", Some("k1")).unwrap();
-    let dup_frame = encode_shm_pubsub_frame("orders", b"{\"id\":42}", Some("k1")).unwrap();
-    let frame2 = encode_shm_pubsub_frame("orders", b"{\"id\":43}", None).unwrap();
+    let frame1 =
+        encode_pubsub_message("orders", b"{\"id\":42}", Some("k1"), CHAN_MAX_PAYLOAD_BYTES)
+            .unwrap();
+    let dup_frame =
+        encode_pubsub_message("orders", b"{\"id\":42}", Some("k1"), CHAN_MAX_PAYLOAD_BYTES)
+            .unwrap();
+    let frame2 =
+        encode_pubsub_message("orders", b"{\"id\":43}", None, CHAN_MAX_PAYLOAD_BYTES).unwrap();
 
     assert!(lease_table.publish_channel(SHM_PUBSUB_CHANNEL, &frame1, 1, None));
     assert!(lease_table.publish_channel(SHM_PUBSUB_CHANNEL, &dup_frame, 2, None));
@@ -195,4 +204,56 @@ async fn pubsub_broker_forwards_shm_lease_table_channel_frames_to_subscribers() 
         .await
         .expect("forwarder shutdown timeout")
         .expect("forwarder join");
+}
+
+#[tokio::test]
+async fn private_topics_skip_pattern_and_sse_fanout() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let sse_hub = Arc::new(SseHub::new(32, Duration::from_secs(30)));
+    let broker = PubSubBroker::new(1, 32, Some(Arc::clone(&sse_hub)), None);
+    let room = format!("{PRIVATE_TOPIC_PREFIX}/live:room-1");
+    assert!(is_private_topic(&room));
+    assert!(!is_private_topic("rt:/live:room-1"));
+
+    let mut all_rx = broker.subscribe_pattern("*");
+    let mut prefix_rx = broker.subscribe_pattern(&format!("{PRIVATE_TOPIC_PREFIX}*"));
+    let mut exact_rx = broker.subscribe_pattern(&room);
+    let mut raw_rx = broker.subscribe_raw(&room);
+    let (_, mut envelope_rx) = broker.subscribe_with_replay(&room, None);
+    let mut private_sse = sse_hub.subscribe_response(&room, None).into_body();
+    let mut public_sse = sse_hub.subscribe_response("orders", None).into_body();
+
+    let frame = Bytes::from_static(&[0x92, 0x03, 0xff, 0xfe]);
+    assert_eq!(broker.pubsub_publish(&room, frame.clone(), None), Some(1));
+    assert_eq!(raw_rx.recv().await.unwrap(), frame);
+    assert_eq!(envelope_rx.recv().await.unwrap().payload, frame);
+    let (replayed, _rx) = broker.subscribe_with_replay(&room, Some(0));
+    assert_eq!(replayed.len(), 1);
+
+    broker
+        .pubsub_publish("orders", Bytes::from_static(b"public"), None)
+        .expect("public event id");
+    assert_eq!(all_rx.recv().await.unwrap(), Bytes::from_static(b"public"));
+    assert_eq!(all_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(prefix_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(exact_rx.try_recv(), Err(TryRecvError::Empty));
+
+    let public_frame = tokio::time::timeout(Duration::from_secs(10), public_sse.frame())
+        .await
+        .expect("timed out waiting for the public SSE frame")
+        .expect("sse frame")
+        .expect("infallible")
+        .into_data()
+        .expect("data");
+    assert_eq!(
+        public_frame,
+        Bytes::from_static(b"id: 1\r\nevent: orders\r\ndata: public\r\n\r\n")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), private_sse.frame())
+            .await
+            .is_err(),
+        "the SSE hub received a private topic event"
+    );
 }

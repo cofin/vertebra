@@ -43,6 +43,7 @@ from vertebra.server._dispatch import (
     _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS,
     _JSON_CONTENT_TYPE_COMPACT,
     _RAW_BUFFER_TYPES,
+    _REALTIME_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
     HandlerSpec,
     _AsyncErrorStub,
@@ -67,6 +68,13 @@ from vertebra.server._loops import (
 )
 from vertebra.server._mounts import resolve_mount_target
 from vertebra.server._protocol import InterfaceMode, detect_interface
+from vertebra.server._realtime import (
+    RealtimeConnections,
+    RealtimeRequest,
+    ingress_realtime_prefixes,
+    served_realtime_mounts,
+    shared_connections,
+)
 from vertebra.server._rsgi._adapter import RsgiAdapter
 from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
@@ -78,7 +86,7 @@ from vertebra.server.platform import (
 )
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import VertebraError
-from vertebra.utils.module_loader import import_app, import_optional
+from vertebra.utils.module_loader import ensure_module, import_app, import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -97,6 +105,8 @@ logger = logging.getLogger(__name__)
 _INLINE_DRAIN_BUDGET = 16
 _LOOP_POOL_ZPAGES_NAME = "worker"
 _DEFAULT_LOOP_TELEMETRY_INTERVAL_SECONDS = 1.0
+_RESERVED_HANDLER_IDS = frozenset({_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID})
+_REALTIME_TASK_NAME = "vertebra.realtime.operation"
 
 
 class WorkerStartupError(VertebraError, RuntimeError):
@@ -374,6 +384,7 @@ class Worker:
         "_max_batches",
         "_mounts",
         "_queue_service",
+        "_realtime",
         "_shm_policy",
         "_stop_event",
         "_worker_count",
@@ -431,6 +442,7 @@ class Worker:
         self._loop_recorder = loop_recorder
         self._loop_pool_name = loop_pool_name or _LOOP_POOL_ZPAGES_NAME
         self._zpage_tasks: set[asyncio.Task[Any]] = set()
+        self._realtime: RealtimeConnections | None = None
         self._cgroup_quota: CgroupQuota | None = None
         self._gil_report: GilAuditReport | None = None
         self._zpages.register_worker(self._loop_pool_name, self._lame_duck, state="starting")
@@ -520,14 +532,16 @@ class Worker:
                 logger.exception("Failed to resolve mount %r target %r", prefix, app_obj)
                 raise WorkerStartupError(prefix, "import") from exc
             if was_lazy:
-                from vertebra.cli.plugin_registry import ensure_vertebra_integration
-
-                ensure_vertebra_integration(resolved_obj, native=native_mode)
+                integrations = ensure_module("vertebra.cli.plugin_registry")
+                integrations.ensure_vertebra_integration(resolved_obj, native=native_mode)
             resolved_mounts.append((prefix, resolved_obj, protocol))
         resolved_mount_protocols = [
             detect_interface(app_obj, configured=configured_iface) if protocol == "auto" else protocol
             for _prefix, app_obj, protocol in resolved_mounts
         ]
+        served_realtime = ingress_realtime_prefixes()
+        realtime_mounts = served_realtime_mounts(resolved_mounts, served_realtime) if served_realtime else []
+        self._realtime = shared_connections(realtime_mounts) if realtime_mounts else None
         has_async_handlers = any(spec.is_async for spec in compiled_handlers.values())
         has_sync_thread = any(spec.sync_to_thread for spec in compiled_handlers.values())
         has_async_mounts = any(proto in {"asgi", "rsgi"} for proto in resolved_mount_protocols)
@@ -931,15 +945,15 @@ class Worker:
         batch_len = len(batch)
         self._lame_duck.acquire_request(batch_len)
         try:
-            if batch_len == 1 and batch[0].handler_id == _ZPAGES_HANDLER_ID:
-                self._handle_zpage_request(batch[0], loop_pool)
+            if batch_len == 1 and batch[0].handler_id in _RESERVED_HANDLER_IDS:
+                self._handle_reserved_request(batch[0], loop_pool)
                 return
 
-            if not isinstance(batch, RequestBatch) and any(req.handler_id == _ZPAGES_HANDLER_ID for req in batch):
+            if not isinstance(batch, RequestBatch) and any(req.handler_id in _RESERVED_HANDLER_IDS for req in batch):
                 remaining: list[Any] = []
                 for req in batch:
-                    if req.handler_id == _ZPAGES_HANDLER_ID:
-                        self._handle_zpage_request(req, loop_pool)
+                    if req.handler_id in _RESERVED_HANDLER_IDS:
+                        self._handle_reserved_request(req, loop_pool)
                     else:
                         remaining.append(req)
                 if not remaining:
@@ -956,8 +970,8 @@ class Worker:
                 async_native_items: list[tuple[int, Any, int]] | None = None
                 async_coros: list[Coroutine[Any, Any, None]] | None = None
                 for req in batch:
-                    if req.handler_id == _ZPAGES_HANDLER_ID:
-                        self._handle_zpage_request(req, loop_pool)
+                    if req.handler_id in _RESERVED_HANDLER_IDS:
+                        self._handle_reserved_request(req, loop_pool)
                         continue
                     req_id = req.request_id
                     spec = get_spec(req.handler_id)
@@ -1075,6 +1089,37 @@ class Worker:
             )
         finally:
             self._lame_duck.release_request(batch_len)
+
+    def _handle_reserved_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+        """Route a reserved-handler request to the realtime registry or the z-page renderer."""
+        if req.handler_id == _REALTIME_HANDLER_ID:
+            self._handle_realtime_request(req, loop_pool)
+        else:
+            self._handle_zpage_request(req, loop_pool)
+
+    def _handle_realtime_request(self, req: Any, loop_pool: EventLoopPool) -> None:
+        """Schedule a realtime operation from the ingress and reply with its status and records."""
+        req_id = int(req.request_id)
+        realtime = self._realtime
+        if realtime is None:
+            submit_response_raw(req_id, 404, b"")
+            return
+        operation = RealtimeRequest(path=req.path, body=bytes(req.body or b""), headers=req.headers)
+        coro = self._submit_realtime_async(realtime, operation, req_id)
+        running_loop = ZPagesRegistry._running_loop_or_none()
+        if running_loop is not None:
+            task = running_loop.create_task(coro, name=_REALTIME_TASK_NAME)
+            self._zpage_tasks.add(task)
+            task.add_done_callback(self._zpage_tasks.discard)
+            return
+        loop_pool.spawn(coro, name=_REALTIME_TASK_NAME)
+
+    async def _submit_realtime_async(
+        self, realtime: RealtimeConnections, operation: RealtimeRequest, request_id: int
+    ) -> None:
+        """Answer one realtime operation and submit the reply."""
+        status, body = await realtime.handle(operation)
+        submit_response_raw(request_id, status, body)
 
     def _handle_zpage_request(self, req: Any, loop_pool: EventLoopPool) -> None:
         """Render a diagnostic z-page request without blocking background or remote event loops."""

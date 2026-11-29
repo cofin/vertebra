@@ -31,7 +31,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, run_wsgi_callable
+from vertebra.agent.mcp.client import mcp_request_headers
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.models import MCPConfig as CanonicalMCPConfig
+from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.routes import WsgiMCPApp
 from vertebra.cache import SyncCacheStore
 from vertebra.db.driver import NotificationEvent, SyncNotificationSource
@@ -249,12 +252,8 @@ def test_convert_werkzeug_rule_and_flask_fastpath(tmp_path: Any) -> None:
     assert "vite_asset" in ctx_vars
 
     assert plugin.mcp_registry is not None
-    mcp_req = Request.from_parts(
-        method="POST",
-        path="/mcp",
-        headers=[(b"content-type", b"application/json")],
-        body=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
-    )
+    mcp_headers, mcp_body = _stateless_mcp_request("tools/list")
+    mcp_req = Request.from_parts(method="POST", path="/mcp", headers=mcp_headers, body=mcp_body)
     mcp_resp = plugin.handle_request(mcp_req)
     assert mcp_resp.status == 200
     mcp_payload = decode_json(bytes(mcp_resp.body))
@@ -432,67 +431,65 @@ async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response()
     }
 
 
+def _stateless_mcp_request(
+    method: str,
+    *,
+    request_id: int | None = 1,
+    params: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[list[tuple[bytes, bytes]], bytes]:
+    frame: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": {**(params or {}), "_meta": stateless_request_meta()},
+    }
+    if request_id is not None:
+        frame["id"] = request_id
+    headers = {**mcp_request_headers(frame), **(extra_headers or {})}
+    return [(key.lower().encode(), value.encode()) for key, value in headers.items()], encode_json_bytes(frame)
+
+
 @pytest.mark.parametrize(
-    ("method", "headers", "body", "expected_status", "check_kind", "expected_value"),
+    ("method", "packet", "expected_status", "check_kind", "expected_value"),
     [
+        ("POST", _stateless_mcp_request("server/discover"), 200, "supportedVersions", MCP_PROTOCOL_VERSION),
+        ("POST", _stateless_mcp_request("initialize", request_id=2), 404, "error_code", -32601),
+        ("GET", ([], b""), 405, None, None),
         (
             "POST",
-            [(b"content-type", b"application/json")],
-            b'{"jsonrpc":"2.0","id":1,"method":"server/discover"}',
-            200,
-            "protocolVersion",
-            "2026-07-28",
-        ),
-        (
-            "POST",
-            [
-                (b"content-type", b"application/json"),
-                (b"mcp-protocol-version", b"2026-07-28"),
-            ],
-            b'{"jsonrpc":"2.0","id":2,"method":"initialize"}',
-            None,
-            "error_code",
-            -32601,
-        ),
-        ("GET", [], b"", 405, None, None),
-        (
-            "POST",
-            [
-                (b"content-type", b"application/json"),
-                (b"host", b"api.example.com"),
-                (b"origin", b"https://evil.example.com"),
-            ],
-            b'{"jsonrpc":"2.0","id":3,"method":"tools/list"}',
+            _stateless_mcp_request(
+                "tools/list",
+                request_id=3,
+                extra_headers={"host": "api.example.com", "origin": "https://evil.example.com"},
+            ),
             403,
             None,
             None,
         ),
         (
             "POST",
-            [(b"content-type", b"application/json")],
-            b'{"jsonrpc":"2.0","method":"notifications/cancelled"}',
+            _stateless_mcp_request("notifications/cancelled", request_id=None, params={"requestId": 1}),
             202,
             "empty_body",
             b"",
         ),
     ],
-    ids=["discover", "initialize-error", "get-405", "forbidden-origin", "notification-202"],
+    ids=["discover", "initialize-404", "get-405", "forbidden-origin", "notification-202"],
 )
 def test_flask_mcp_protocol_request_cases(
     method: str,
-    headers: list[tuple[bytes, bytes]],
-    body: bytes,
-    expected_status: int | None,
+    packet: tuple[list[tuple[bytes, bytes]], bytes],
+    expected_status: int,
     check_kind: str | None,
     expected_value: Any,
 ) -> None:
     """Flask MCP endpoint handles discovery, method validation, origin checks, and notifications."""
     plugin = VertebraPlugin(_MockFlaskApp(), config=VertebraConfig(mcp=MCPConfig(server_name="flask-mcp")))
+    headers, body = packet
     resp = plugin.handle_request(Request.from_parts(method=method, path="/mcp", headers=headers, body=body))
-    if expected_status is not None:
-        assert resp.status == expected_status
-    if check_kind == "protocolVersion":
-        assert decode_json(bytes(resp.body))["result"]["protocolVersion"] == expected_value
+    assert resp.status == expected_status
+    if check_kind == "supportedVersions":
+        assert expected_value in decode_json(bytes(resp.body))["result"]["supportedVersions"]
     elif check_kind == "error_code":
         assert decode_json(bytes(resp.body))["error"]["code"] == expected_value
     elif check_kind == "empty_body":
@@ -519,12 +516,15 @@ def test_flask_mcp_shares_wsgi_mcp_app_and_reuses_persistent_portal() -> None:
     assert isinstance(getattr(plugin, "_mcp_app", None), WsgiMCPApp)
 
     def _call_tool(seq: int) -> None:
+        headers, body = _stateless_mcp_request(
+            "tools/call", request_id=seq, params={"name": "probe_loop", "arguments": {"seq": seq}}
+        )
         call_resp = plugin.handle_request(
             Request.from_parts(
                 method="POST",
                 path="/mcp",
-                headers=[(b"content-type", b"application/json")],
-                body=f'{{"jsonrpc":"2.0","id":{seq},"method":"tools/call","params":{{"name":"probe_loop","arguments":{{"seq":{seq}}}}}}}'.encode(),
+                headers=headers,
+                body=body,
             )
         )
         assert call_resp.status == 200

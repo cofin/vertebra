@@ -340,7 +340,9 @@ fn tiered_ring_set_default_absorbs_256_burst_active_mask_and_zero_copy_drain() {
     let node = TransportNode {
         method_tag: 1,
         http_version_tag: 1,
-        _pad: [0; 2],
+        request_flags: 0,
+        _pad: 0,
+        path_params_len: 0,
         handler_id: 99,
         correlation_id: 777,
         path_offset: 0,

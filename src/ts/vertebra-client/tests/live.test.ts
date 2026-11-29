@@ -1,12 +1,53 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HttpClient } from "../src/client/client";
 import {
   fnv1aFieldId,
   fnv1aStateId,
   HybridLogicalClock,
   LiveStateClient,
+  type LiveStateTransportOptions,
+  OfflineDeltaQueue,
   type StateDeltaMessage,
   StateOpcode,
 } from "../src/live/index";
+
+class LiveSocket {
+  static instances: LiveSocket[] = [];
+  readonly sent: unknown[] = [];
+  binaryType: BinaryType = "blob";
+  readyState = 0;
+  protocol = "";
+  onopen: ((event: Event) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+
+  constructor(
+    readonly url: string,
+    readonly protocols?: string[],
+  ) {
+    LiveSocket.instances.push(this);
+  }
+
+  open(protocol = "vertebra.livestate.v1"): void {
+    this.readyState = 1;
+    this.protocol = protocol;
+    this.onopen?.(new Event("open"));
+  }
+
+  close(code = 1000): void {
+    this.readyState = 3;
+    this.onclose?.({ code } as CloseEvent);
+  }
+
+  send(value: unknown): void {
+    this.sent.push(value);
+  }
+
+  receive(value: ArrayBuffer): void {
+    this.onmessage?.(new MessageEvent("message", { data: value }));
+  }
+}
 
 describe("LiveStateClient and HLC synchronization", () => {
   it("computes FNV-1a state and field IDs matching Rust core", () => {
@@ -46,6 +87,76 @@ describe("LiveStateClient and HLC synchronization", () => {
     expect(client.pendingOfflineCount).toBe(0);
   });
 
+  it("keeps one queued delta per field across repeated offline writes", () => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient("GameState", { score: 0 }, { connected: false, onSend: (d) => sent.push(d) });
+
+    for (let n = 1; n <= 1000; n++) client.mutate("score", n);
+    expect(client.pendingOfflineCount).toBe(1);
+
+    client.setConnected(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.value).toBe(1000);
+    expect(client.pendingOfflineCount).toBe(0);
+  });
+
+  it("evicts the oldest field when the offline queue reaches maxOfflineDeltas", () => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient(
+      "GameState",
+      { a: 0, b: 0, c: 0 },
+      { connected: false, maxOfflineDeltas: 2, onSend: (d) => sent.push(d) },
+    );
+
+    client.mutate("a", 1);
+    client.mutate("b", 2);
+    client.mutate("c", 3);
+    expect(client.pendingOfflineCount).toBe(2);
+
+    client.setConnected(true);
+    expect(sent.map((d) => d.fieldId)).toEqual([fnv1aFieldId("b"), fnv1aFieldId("c")]);
+  });
+
+  it("evicts the first 44 of 300 fields at the default offline capacity", () => {
+    const queue = new OfflineDeltaQueue();
+    for (let fieldId = 0; fieldId < 300; fieldId++) {
+      queue.enqueue({ opcode: StateOpcode.FieldSet, stateId: 1n, fieldId, timestampNs: BigInt(fieldId + 1) });
+    }
+    expect(queue.size).toBe(256);
+    const drained = queue.drain();
+    expect(drained[0]?.fieldId).toBe(44);
+    expect(drained.at(-1)?.fieldId).toBe(299);
+    expect(queue.size).toBe(0);
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "rejects an offline queue capacity of %s",
+    (maxEntries) => {
+      expect(() => new OfflineDeltaQueue(maxEntries)).toThrow(TypeError);
+      expect(() => new LiveStateClient("GameState", { score: 0 }, { maxOfflineDeltas: maxEntries })).toThrow(TypeError);
+    },
+  );
+
+  it("keeps every queued action delta that has no field id, in order", () => {
+    const queue = new OfflineDeltaQueue();
+    queue.enqueue({ opcode: StateOpcode.ActionCall, stateId: 1n, callId: 1n, value: "first" });
+    queue.enqueue({ opcode: StateOpcode.ActionCall, stateId: 1n, callId: 2n, value: "second" });
+    expect(queue.size).toBe(2);
+    expect(queue.drain().map((d) => d.value)).toEqual(["first", "second"]);
+  });
+
+  it.each([
+    { name: "keeps the newer delta when an older one arrives later", first: 20n, second: 10n, kept: "first" },
+    { name: "lets the new delta win a timestamp tie", first: 10n, second: 10n, kept: "second" },
+    { name: "replaces an older delta with a newer one", first: 10n, second: 20n, kept: "second" },
+  ])("$name", ({ first, second, kept }) => {
+    const queue = new OfflineDeltaQueue();
+    queue.enqueue({ opcode: StateOpcode.FieldSet, stateId: 1n, fieldId: 7, timestampNs: first, value: "first" });
+    queue.enqueue({ opcode: StateOpcode.FieldSet, stateId: 1n, fieldId: 8, timestampNs: 1n, value: "other" });
+    queue.enqueue({ opcode: StateOpcode.FieldSet, stateId: 1n, fieldId: 7, timestampNs: second, value: "second" });
+    expect(queue.drain().map((d) => d.value)).toEqual([kept, "other"]);
+  });
+
   it("maintains monotonic HLC timestamps across ticks", () => {
     const hlc = new HybridLogicalClock(5000n, 0);
     const t1 = hlc.tick(5000n);
@@ -67,8 +178,614 @@ describe("LiveStateClient and HLC synchronization", () => {
     expect("title" in client.getSnapshot()).toBe(false);
   });
 
+  it("accepts the server echo of a local write without copying state or notifying", () => {
+    const client = new LiveStateClient("GameState", { score: 0, title: "lobby" });
+    const listener = vi.fn();
+    client.subscribe(listener);
+
+    const delta = client.mutate("score", 5);
+    const afterWrite = client.getSnapshot();
+    expect(client.applyServerDelta(delta)).toBe(true);
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(client.getSnapshot()).toBe(afterWrite);
+  });
+
+  it("sends a repeated local write of the same value without notifying", () => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient("GameState", { score: 5 }, { onSend: (d) => sent.push(d) });
+    const listener = vi.fn();
+    client.subscribe(listener);
+    const before = client.getSnapshot();
+
+    const first = client.mutate("score", 5, 1000n);
+    const second = client.mutate("score", 5, 1000n);
+
+    expect(sent).toEqual([first, second]);
+    expect((second.timestampNs ?? 0n) > (first.timestampNs ?? 0n)).toBe(true);
+    expect(listener).not.toHaveBeenCalled();
+    expect(client.getSnapshot()).toBe(before);
+  });
+
+  it.each([
+    {
+      name: "a FieldSet carrying the current value",
+      delta: { opcode: StateOpcode.FieldSet, fieldId: fnv1aFieldId("score"), timestampNs: 2000n, value: 10 },
+    },
+    {
+      name: "an ObjectReplace carrying the current value",
+      delta: { opcode: StateOpcode.ObjectReplace, fieldId: fnv1aFieldId("score"), timestampNs: 2000n, value: 10 },
+    },
+    {
+      name: "a FieldDelete for an absent key",
+      delta: { opcode: StateOpcode.FieldDelete, fieldId: fnv1aFieldId("title"), timestampNs: 2000n },
+    },
+  ])("accepts $name without copying state or notifying", ({ delta }) => {
+    const client = new LiveStateClient<{ score: number; title?: string }>("GameState", { score: 10, title: "x" });
+    client.applyServerDelta({
+      opcode: StateOpcode.FieldDelete,
+      stateId: client.stateId,
+      fieldId: fnv1aFieldId("title"),
+      timestampNs: 1000n,
+    });
+    const listener = vi.fn();
+    client.subscribe(listener);
+    const before = client.getSnapshot();
+
+    expect(client.applyServerDelta({ ...delta, stateId: client.stateId })).toBe(true);
+
+    expect(listener).not.toHaveBeenCalled();
+    expect(client.getSnapshot()).toBe(before);
+  });
+
+  it("applies a 50-field BatchPatch with one notification, adding unknown fields", () => {
+    const client = new LiveStateClient<Record<string, number>>("GameState", { f0: -1 });
+    const listener = vi.fn();
+    client.subscribe(listener);
+    const value = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`f${i}`, i]));
+
+    const accepted = client.applyServerDelta({
+      opcode: StateOpcode.BatchPatch,
+      stateId: client.stateId,
+      timestampNs: 2000n,
+      value,
+    });
+
+    expect(accepted).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(client.getSnapshot()).toEqual(value);
+    expect(listener).toHaveBeenLastCalledWith(client.getSnapshot());
+  });
+
+  it("keeps fields written locally after a BatchPatch timestamp and applies the rest", () => {
+    const client = new LiveStateClient("GameState", { score: 0, lives: 3, title: "lobby", level: 1 });
+    const scoreDelta = client.mutate("score", 9, 2000n);
+    client.mutate("lives", 2, 2000n);
+    const listener = vi.fn();
+    client.subscribe(listener);
+
+    const accepted = client.applyServerDelta({
+      opcode: StateOpcode.BatchPatch,
+      stateId: client.stateId,
+      timestampNs: (scoreDelta.timestampNs ?? 1n) - 1n,
+      value: { score: 1, lives: 1, title: "arena", level: 2 },
+    });
+
+    expect(accepted).toBe(true);
+    expect(client.getSnapshot()).toEqual({ score: 9, lives: 2, title: "arena", level: 2 });
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns false without notifying when a BatchPatch loses on every field", () => {
+    const client = new LiveStateClient("GameState", { score: 0, title: "lobby" });
+    const scoreDelta = client.mutate("score", 9, 2000n);
+    client.mutate("title", "arena", 2000n);
+    const listener = vi.fn();
+    client.subscribe(listener);
+    const before = client.getSnapshot();
+
+    const accepted = client.applyServerDelta({
+      opcode: StateOpcode.BatchPatch,
+      stateId: client.stateId,
+      timestampNs: (scoreDelta.timestampNs ?? 1n) - 1n,
+      value: { score: 1, title: "stale" },
+    });
+
+    expect(accepted).toBe(false);
+    expect(listener).not.toHaveBeenCalled();
+    expect(client.getSnapshot()).toBe(before);
+  });
+
+  it.each([
+    { name: "an array value", patch: { timestampNs: 2000n, value: [1, 2] } },
+    { name: "a null value", patch: { timestampNs: 2000n, value: null } },
+    { name: "a missing value", patch: { timestampNs: 2000n } },
+    { name: "a scalar value", patch: { timestampNs: 2000n, value: "score" } },
+    { name: "a missing timestamp", patch: { value: { score: 1 } } },
+    { name: "another stateId", patch: { stateId: 1n, timestampNs: 2000n, value: { score: 1 } } },
+  ])("rejects a BatchPatch with $name and leaves state untouched", ({ patch }) => {
+    const client = new LiveStateClient("GameState", { score: 0 });
+    const listener = vi.fn();
+    client.subscribe(listener);
+    const before = client.getSnapshot();
+
+    const accepted = client.applyServerDelta({ opcode: StateOpcode.BatchPatch, stateId: client.stateId, ...patch });
+
+    expect(accepted).toBe(false);
+    expect(listener).not.toHaveBeenCalled();
+    expect(client.getSnapshot()).toBe(before);
+  });
+
+  it("notifies for a SyncResponse only when it changes state", () => {
+    const client = new LiveStateClient<Record<string, unknown>>("GameState", { score: 0, title: "lobby" });
+    const listener = vi.fn();
+    client.subscribe(listener);
+    const before = client.getSnapshot();
+    const sync = (value: Record<string, unknown>) =>
+      client.applyServerDelta({ opcode: StateOpcode.SyncResponse, stateId: client.stateId, value });
+
+    expect(sync({ score: 0, title: "lobby" })).toBe(true);
+    expect(sync({ title: "lobby" })).toBe(true);
+    expect(listener).not.toHaveBeenCalled();
+    expect(client.getSnapshot()).toBe(before);
+
+    expect(sync({ score: 1 })).toBe(true);
+    expect(sync({ extra: undefined })).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(client.getSnapshot()).toEqual({ score: 1, title: "lobby", extra: undefined });
+    expect(Object.keys(client.getSnapshot())).toEqual(["score", "title", "extra"]);
+  });
+
+  it("stamps 1000 writes to one key with the same field id", () => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient<Record<string, number>>("GameState", {}, { onSend: (d) => sent.push(d) });
+
+    for (let n = 0; n < 1000; n++) client.mutate("unseeded", n);
+
+    expect(sent).toHaveLength(1000);
+    expect(new Set(sent.map((d) => d.fieldId))).toEqual(new Set([fnv1aFieldId("unseeded")]));
+  });
+
   it("produces state and field IDs matching expected hex representation", () => {
     expect(fnv1aStateId("GameState").toString(16)).toBe("374157f8ddd4c9a8");
     expect(fnv1aFieldId("score").toString(16)).toBe("d22f9095");
+  });
+});
+
+describe("LiveState ticket transport", () => {
+  beforeEach(() => {
+    LiveSocket.instances = [];
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", LiveSocket);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("rotates the bearer through HttpClient and reconnects with fresh binary LiveState tickets", async () => {
+    const live = new LiveStateClient("GameState", { score: 0, retired: "deleted while offline" });
+    const decode = vi.fn(() => ({
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 9 },
+    }));
+    const encode = vi.fn((delta: StateDeltaMessage) => Uint8Array.of(delta.opcode));
+    let token = "initial-secret";
+    const onUnauthorized = vi.fn(async () => {
+      token = "rotated-secret";
+      return true;
+    });
+    const responses = [
+      Response.json({ ticket: "first" }),
+      Response.json({}, { status: 401 }),
+      Response.json({ ticket: "second" }),
+    ];
+    const authorizations: (string | null)[] = [];
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+      authorizations.push(new Headers(init.headers).get("Authorization"));
+      const response = responses.shift();
+      if (!response) throw new Error("unexpected ticket request");
+      return response;
+    });
+    vi.stubGlobal("fetch", fetch);
+    const client = new HttpClient({
+      baseURL: "https://api.example.com",
+      getAccessToken: () => token,
+      onUnauthorized,
+    });
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      codec: { encode, decode },
+      ticket: { client, path: "/live/ticket" },
+      baseDelayMs: 10,
+    });
+    live.mutate("score", 2);
+    expect(live.pendingOfflineCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(0);
+    const first = LiveSocket.instances[0];
+    if (!first) throw new Error("expected first LiveState socket");
+    expect(first.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.first"]);
+    first.open();
+    expect(first.binaryType).toBe("arraybuffer");
+    expect(first.sent).toEqual([Uint8Array.of(StateOpcode.FieldSet), Uint8Array.of(StateOpcode.SyncRequest)]);
+    first.receive(new ArrayBuffer(1));
+    expect(live.getSnapshot()).toEqual({ score: 9 });
+    first.close(4001);
+    await vi.advanceTimersByTimeAsync(50);
+    const second = LiveSocket.instances[1];
+    if (!second) throw new Error("expected second LiveState socket");
+    expect(second.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.second"]);
+    expect(second.url).toBe("wss://api.example.com/live/game");
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(authorizations).toEqual(["Bearer initial-secret", "Bearer initial-secret", "Bearer rotated-secret"]);
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toBe("https://api.example.com/live/ticket");
+      expect(init.method).toBe("POST");
+      expect(init.credentials).toBe("omit");
+      expect(init.redirect).toBe("manual");
+      expect(JSON.parse(String(init.body))).toEqual({ topic: "game" });
+    }
+    dispose();
+    expect(second.readyState).toBe(3);
+    expect(second.onmessage).toBeNull();
+  });
+
+  it.each([
+    ["vertebra.livestate.v1", true],
+    ["vertebra.ticket.first", false],
+  ])("opens on server protocol %s only when it is the LiveState protocol", async (selected, accepted) => {
+    const live = new LiveStateClient("GameState", { score: 0 });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ ticket: "first" })),
+    );
+    const client = new HttpClient({ baseURL: "https://api.example.com", getAccessToken: () => "secret" });
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      codec: { encode: (delta: StateDeltaMessage) => Uint8Array.of(delta.opcode), decode: vi.fn() },
+      ticket: { client, path: "/live/ticket" },
+      baseDelayMs: 10,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = LiveSocket.instances[0];
+    if (!socket) throw new Error("expected a LiveState socket");
+    expect(socket.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.first"]);
+    socket.open(selected);
+    expect(socket.sent).toEqual(accepted ? [Uint8Array.of(StateOpcode.SyncRequest)] : []);
+    expect(socket.readyState).toBe(accepted ? 1 : 3);
+    dispose();
+  });
+
+  it("replaces state from a transport snapshot and stays silent when the snapshot repeats", async () => {
+    const live = new LiveStateClient<Record<string, unknown>>("GameState", { score: 0, retired: "gone" });
+    let snapshot: Record<string, unknown> = { score: 9 };
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      codec: {
+        encode: (delta) => Uint8Array.of(delta.opcode),
+        decode: () => ({ opcode: StateOpcode.SyncResponse, stateId: live.stateId, value: snapshot }),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = LiveSocket.instances[0];
+    if (!socket) throw new Error("expected LiveState socket");
+    socket.open();
+    const listener = vi.fn();
+    live.subscribe(listener);
+
+    socket.receive(new ArrayBuffer(1));
+    expect(live.getSnapshot()).toEqual({ score: 9 });
+    expect(listener).toHaveBeenCalledTimes(1);
+    const replaced = live.getSnapshot();
+
+    snapshot = { score: 9 };
+    socket.receive(new ArrayBuffer(1));
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(live.getSnapshot()).toBe(replaced);
+
+    snapshot = { level: 9 };
+    socket.receive(new ArrayBuffer(1));
+    expect(live.getSnapshot()).toEqual({ level: 9 });
+    expect(listener).toHaveBeenCalledTimes(2);
+    dispose();
+  });
+
+  async function openScoreRoom<TState extends Record<string, unknown>>(
+    initialState: TState,
+    beforeOpen?: (live: LiveStateClient<TState>) => void,
+    transportOptions: Partial<LiveStateTransportOptions> = {},
+  ) {
+    const live = new LiveStateClient<TState>("GameState", initialState);
+    const inbound: StateDeltaMessage[] = [];
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      baseDelayMs: 10,
+      ...transportOptions,
+      codec: {
+        encode: (delta) => delta as unknown as ArrayBuffer,
+        decode: () => inbound.shift() ?? null,
+      },
+    });
+    beforeOpen?.(live);
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = LiveSocket.instances.at(-1);
+    if (!socket) throw new Error("expected LiveState socket");
+    socket.open();
+    const deliver = (target: LiveSocket, message: StateDeltaMessage): void => {
+      inbound.push(message);
+      target.receive(new ArrayBuffer(1));
+    };
+    const snapshot = (target: LiveSocket, value: Record<string, unknown>): void =>
+      deliver(target, { opcode: StateOpcode.SyncResponse, stateId: live.stateId, value });
+    return { live, socket, deliver, snapshot, dispose };
+  }
+
+  function sentOpcodes(socket: LiveSocket): number[] {
+    return (socket.sent as StateDeltaMessage[]).map((delta) => delta.opcode);
+  }
+
+  it("flushes an offline write before SyncRequest so the snapshot never reverts it", async () => {
+    const seen: number[] = [];
+    const { live, socket, deliver, snapshot, dispose } = await openScoreRoom({ score: 0 }, (client) => {
+      client.subscribe((state) => seen.push(state.score));
+      client.mutate("score", 5);
+    });
+
+    const server = { score: 0 };
+    for (const frame of [...socket.sent] as StateDeltaMessage<number>[]) {
+      if (frame.opcode === StateOpcode.SyncRequest) {
+        snapshot(socket, { ...server });
+      } else if (frame.opcode === StateOpcode.FieldSet && frame.value !== undefined) {
+        server.score = frame.value;
+        deliver(socket, frame);
+      }
+    }
+
+    expect(seen.filter((score) => score < 5)).toHaveLength(0);
+    expect(sentOpcodes(socket)).toEqual([StateOpcode.FieldSet, StateOpcode.SyncRequest]);
+    expect(live.getSnapshot()).toEqual({ score: 5 });
+    dispose();
+  });
+
+  it("keeps a write made during the sync and converges on the follow-up snapshot", async () => {
+    const { live, socket, snapshot, dispose } = await openScoreRoom({ score: 0 });
+    const request = StateOpcode.SyncRequest;
+    const write = StateOpcode.FieldSet;
+    expect(sentOpcodes(socket)).toEqual([request]);
+
+    live.mutate("score", 7);
+    snapshot(socket, { score: 1 });
+    expect(live.getSnapshot()).toEqual({ score: 7 });
+    expect(sentOpcodes(socket)).toEqual([request, write, request]);
+
+    live.mutate("score", 8);
+    snapshot(socket, { score: 7 });
+    expect(live.getSnapshot()).toEqual({ score: 8 });
+    expect(sentOpcodes(socket)).toEqual([request, write, request, write, request]);
+
+    snapshot(socket, { score: 9 });
+    expect(live.getSnapshot()).toEqual({ score: 9 });
+    expect(sentOpcodes(socket)).toHaveLength(5);
+    dispose();
+  });
+
+  it.each([
+    {
+      name: "removes a retired field that has no newer local write",
+      write: undefined,
+      expected: { score: 3 },
+      requests: 1,
+    },
+    {
+      name: "keeps a field the snapshot omits when it was written after the request",
+      write: "b",
+      expected: { score: 3, draft: "b" },
+      requests: 2,
+    },
+  ])("$name", async ({ write, expected, requests }) => {
+    const initial: Record<string, unknown> = { score: 0, draft: "a" };
+    const { live, socket, snapshot, dispose } = await openScoreRoom(initial);
+    if (write !== undefined) live.mutate("draft", write);
+
+    snapshot(socket, { score: 3 });
+
+    expect(live.getSnapshot()).toEqual(expected);
+    expect(sentOpcodes(socket).filter((opcode) => opcode === StateOpcode.SyncRequest)).toHaveLength(requests);
+    dispose();
+  });
+
+  it("drops the pending sync mark when the socket closes before its snapshot", async () => {
+    const { live, socket, snapshot, dispose } = await openScoreRoom({ score: 0 });
+    live.mutate("score", 7);
+    socket.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const reopened = LiveSocket.instances[1];
+    if (!reopened) throw new Error("expected reconnected LiveState socket");
+    reopened.open();
+
+    snapshot(reopened, { score: 1 });
+
+    expect(live.getSnapshot()).toEqual({ score: 1 });
+    expect(sentOpcodes(reopened)).toEqual([StateOpcode.SyncRequest]);
+    dispose();
+  });
+
+  it("probes a quiet room with a SyncRequest whose unchanged snapshot notifies no listener", async () => {
+    const heartbeat = { heartbeatIntervalMs: 100, heartbeatTimeoutMs: 1000 };
+    const { live, socket, snapshot, dispose } = await openScoreRoom({ score: 0 }, undefined, heartbeat);
+    const request = StateOpcode.SyncRequest;
+    snapshot(socket, { score: 4 });
+    const listener = vi.fn();
+    live.subscribe(listener);
+    expect(sentOpcodes(socket)).toEqual([request]);
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sentOpcodes(socket)).toEqual([request, request]);
+    const before = live.getSnapshot();
+    snapshot(socket, { score: 4 });
+
+    expect(listener).not.toHaveBeenCalled();
+    expect(live.getSnapshot()).toBe(before);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(LiveSocket.instances).toHaveLength(1);
+    dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("queues writes and mints a fresh ticket after a silent room passes the heartbeat timeout", async () => {
+    const tickets = ["first", "second"];
+    const fetch = vi.fn(async () => Response.json({ ticket: tickets.shift() }));
+    vi.stubGlobal("fetch", fetch);
+    const client = new HttpClient({ baseURL: "https://api.example.com", getAccessToken: () => "token" });
+    const { live, socket, dispose } = await openScoreRoom({ score: 0 }, undefined, {
+      ticket: { client, path: "/live/ticket" },
+      heartbeatIntervalMs: 100,
+      heartbeatTimeoutMs: 250,
+    });
+    live.mutate("score", 1);
+    expect(live.pendingOfflineCount).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(socket.readyState).toBe(3);
+    expect(sentOpcodes(socket)).toEqual([
+      StateOpcode.SyncRequest,
+      StateOpcode.FieldSet,
+      StateOpcode.SyncRequest,
+      StateOpcode.SyncRequest,
+    ]);
+    live.mutate("score", 2);
+    expect(live.pendingOfflineCount).toBe(1);
+    expect(sentOpcodes(socket)).toHaveLength(4);
+
+    await vi.advanceTimersByTimeAsync(50);
+    const reopened = LiveSocket.instances[1];
+    if (!reopened) throw new Error("expected reconnected LiveState socket");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(reopened.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.second"]);
+    reopened.open();
+    expect(sentOpcodes(reopened)).toEqual([StateOpcode.FieldSet, StateOpcode.SyncRequest]);
+    expect(live.pendingOfflineCount).toBe(0);
+    dispose();
+  });
+
+  it("matches each snapshot to the oldest outstanding sync request", async () => {
+    const initial: Record<string, unknown> = { score: 0, draft: "a" };
+    const heartbeat = { heartbeatIntervalMs: 100, heartbeatTimeoutMs: 60_000 };
+    const { live, socket, snapshot, dispose } = await openScoreRoom(initial, undefined, heartbeat);
+    const requests = (): number => sentOpcodes(socket).filter((opcode) => opcode === StateOpcode.SyncRequest).length;
+
+    live.mutate("score", 7);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests()).toBe(2);
+    live.mutate("draft", "b");
+
+    snapshot(socket, { score: 1, draft: "a" });
+    expect(live.getSnapshot()).toEqual({ score: 7, draft: "b" });
+    expect(requests()).toBe(3);
+
+    snapshot(socket, { score: 3, draft: "a" });
+    expect(live.getSnapshot()).toEqual({ score: 3, draft: "b" });
+    expect(requests()).toBe(4);
+
+    snapshot(socket, { score: 4, draft: "c" });
+    expect(live.getSnapshot()).toEqual({ score: 4, draft: "c" });
+    snapshot(socket, { score: 5, draft: "d" });
+    expect(live.getSnapshot()).toEqual({ score: 5, draft: "d" });
+    expect(requests()).toBe(4);
+    dispose();
+  });
+
+  it("does not retry prohibited ticket issuance or open a socket with a malformed ticket", async () => {
+    const client = new HttpClient({ baseURL: "https://api.example.com", getAccessToken: () => "token" });
+    const live = new LiveStateClient("GameState", { score: 0 });
+    const codec = { encode: () => new ArrayBuffer(0), decode: () => null };
+    const ticket = { client, path: "/live/ticket" };
+    const options = { url: "wss://api.example.com/live/game", topic: "game", codec, ticket };
+    expect(() => live.connectTransport({ ...options, url: "wss://other.example.com/live/game" })).toThrow();
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({}, { status: 403 }));
+    vi.stubGlobal("fetch", fetch);
+    const dispose = live.connectTransport(options);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(LiveSocket.instances).toHaveLength(0);
+    dispose();
+    fetch.mockResolvedValueOnce(Response.json({ ticket: "malformed.ticket" }));
+    const disposeMalicious = live.connectTransport(options);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(LiveSocket.instances).toHaveLength(0);
+    disposeMalicious();
+  });
+
+  it("does not open or replay a pending ticket request after logout during token refresh", async () => {
+    let finishRefresh: (refreshed: boolean) => void = () => {};
+    let token: string | null = "expired-token";
+    const onUnauthorized = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finishRefresh = resolve;
+        }),
+    );
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({}, { status: 401 }));
+    vi.stubGlobal("fetch", fetch);
+    const client = new HttpClient({ baseURL: "https://api.example.com", getAccessToken: () => token, onUnauthorized });
+    const live = new LiveStateClient("GameState", { score: 0 });
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      codec: { encode: () => new ArrayBuffer(0), decode: () => null },
+      ticket: { client, path: "/live/ticket" },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    const signal = fetch.mock.calls[0]?.[1].signal;
+    expect(signal?.aborted).toBe(false);
+    token = null;
+    dispose();
+    expect(signal?.aborted).toBe(true);
+    finishRefresh(true);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(LiveSocket.instances).toHaveLength(0);
+  });
+
+  it("does not follow a ticket redirect or replay a POST without refresh permission", async () => {
+    const token = vi.fn().mockReturnValue("token");
+    const onUnauthorized = vi.fn().mockResolvedValue(true);
+    const client = new HttpClient({ baseURL: "https://api.example.com", getAccessToken: token, onUnauthorized });
+    const options = {
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      codec: { encode: () => new ArrayBuffer(0), decode: () => null },
+      ticket: { client, path: "/live/ticket", retryUnauthorized: false },
+    };
+    const live = new LiveStateClient("GameState", { score: 0 });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.redirect("https://other.example.com/live/ticket", 307))
+      .mockResolvedValueOnce(Response.json({}, { status: 401 }));
+    vi.stubGlobal("fetch", fetch);
+    expect(() =>
+      live.connectTransport({ ...options, ticket: { client, path: "//other.example.com/ticket" } }),
+    ).toThrow();
+    const disposeRedirected = live.connectTransport(options);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[1].redirect).toBe("manual");
+    disposeRedirected();
+    const disposeUnauthorized = live.connectTransport(options);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(LiveSocket.instances).toHaveLength(0);
+    disposeUnauthorized();
   });
 });

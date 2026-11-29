@@ -13,7 +13,6 @@ except ImportError as exc:
     raise MissingDependencyError(
         "litestar-htmx",
         install_package="litestar-htmx",
-        extra="htmx",
     ) from exc
 
 
@@ -22,7 +21,7 @@ def create_htmx_plugin(
     **kwargs: Any,
 ) -> HTMXPlugin:
     """Create an HTMXPlugin instance configured for Vertebra applications."""
-    ensure_module("litestar_htmx", extra="htmx")
+    ensure_module("litestar_htmx", package="litestar-htmx")
     if config is not None:
         return HTMXPlugin(config)
 

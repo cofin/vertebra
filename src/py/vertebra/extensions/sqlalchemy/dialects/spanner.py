@@ -23,9 +23,7 @@ if TYPE_CHECKING:
 else:
     _BaseSpannerDialect = ensure_module(
         "google.cloud.sqlalchemy_spanner",
-        package="vertebra-core[sqlalchemy-gcp]",
-        extra="sqlalchemy-gcp",
-        install_package="vertebra-core[sqlalchemy-gcp]",
+        package="sqlalchemy-spanner",
     ).SpannerDialect
 
 __all__ = (

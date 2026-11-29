@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:codex
+    at: '2026-11-29T02:53:38.051053+00:00'
+    commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
@@ -68,6 +71,12 @@ executes the import-free `add` export. The [SDK guide](../../../../../docs/usage
 loads the same module using `WASMClient.instantiateBytes()`.
 
 Provenance sources: [^src-tests-wasm-test-ts].
+
+## Scoped cross-origin isolation and WASM
+
+`CrossOriginIsolationPolicy` defaults to `off`. The `require-corp` and `credentialless` modes scope COOP and COEP to frontend documents, COEP to selected workers, and CORP to private assets. API routes and separate mounts retain their response policies. Shared asset prefixes use the serving origin’s own CORS or CORP policy. The Vite dev proxy and native static delivery preserve `application/wasm` for identity and precompressed WASM. `WASMClient.instantiateStreaming()` uses the streaming API for an eligible response and falls back to consuming the same response as bytes when streaming is unavailable or MIME is ineligible. [HTML embedder policy](https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy-checks) · [WebAssembly Web API](https://www.w3.org/TR/wasm-web-api-2/)
+
+`src/py/vertebra/framework/_app.py`, `src/rs/vertebra-http/src/assets.rs`, `src/rs/vertebra-http/src/dev_proxy.rs`, and `src/ts/vertebra-client/src/wasm.ts` define the serving and SDK boundaries. Chrome for Testing on macOS verifies both isolation modes through Vite-backed `vtb dev` and native `vtb run`. An isolated page and worker update the same WASM memory, and the API outside the frontend scope stays non-isolated. Tauri’s bundled asset protocol owns its headers through `app.security.headers`. Each target WebView needs independent measurement of its origin, secure context, and isolation. WebGPU capability depends separately on adapter and device availability. [Tauri response headers](https://v2.tauri.app/reference/config/#headers-1) · [WebGPU](https://www.w3.org/TR/webgpu/)
 
 [^src-wasm-init-py]: `src/py/vertebra/wasm/__init__.py` — Python implementation module (src/py/vertebra/wasm/__init__.py).
 [^src-src-wasm-ts]: `src/ts/vertebra-client/src/wasm.ts` — TypeScript client module (src/ts/vertebra-client/src/wasm.ts).

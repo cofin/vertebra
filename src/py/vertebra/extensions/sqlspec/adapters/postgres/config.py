@@ -416,19 +416,16 @@ class PostgresSyncConfig(
         "vertebra.extensions.sqlspec.adapters.postgres.adk",
         "PostgresSyncADKStore",
         package="google-adk",
-        extra="adk",
     )
     adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
         "vertebra.extensions.sqlspec.adapters.postgres.adk",
         "PostgresSyncADKMemoryStore",
         package="google-adk",
-        extra="adk",
     )
     adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
         "vertebra.extensions.sqlspec.adapters.postgres.adk",
         "PostgresSyncADKArtifactStore",
         package="google-adk",
-        extra="adk",
     )
     events_store_class: ClassVar[type[Any] | None] = PostgresEventQueueStore
     events_backend_class: ClassVar[type[PostgresSyncEventsBackend]] = PostgresSyncEventsBackend
@@ -436,7 +433,6 @@ class PostgresSyncConfig(
         "vertebra.extensions.sqlspec.adapters.postgres.litestar",
         "PostgresLitestarStore",
         package="litestar",
-        extra="litestar",
     )
 
     def __init__(
@@ -552,19 +548,16 @@ class PostgresAsyncConfig(
         "vertebra.extensions.sqlspec.adapters.postgres.adk",
         "PostgresAsyncADKStore",
         package="google-adk",
-        extra="adk",
     )
     adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
         "vertebra.extensions.sqlspec.adapters.postgres.adk",
         "PostgresAsyncADKMemoryStore",
         package="google-adk",
-        extra="adk",
     )
     adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
         "vertebra.extensions.sqlspec.adapters.postgres.adk",
         "PostgresAsyncADKArtifactStore",
         package="google-adk",
-        extra="adk",
     )
     events_store_class: ClassVar[type[Any] | None] = PostgresEventQueueStore
     events_backend_class: ClassVar[type[PostgresAsyncEventsBackend]] = PostgresAsyncEventsBackend
@@ -572,7 +565,6 @@ class PostgresAsyncConfig(
         "vertebra.extensions.sqlspec.adapters.postgres.litestar",
         "PostgresLitestarStore",
         package="litestar",
-        extra="litestar",
     )
 
     def __init__(

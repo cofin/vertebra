@@ -126,7 +126,7 @@ def ensure_numpy() -> Any:
 
 def ensure_pandas() -> Any:
     """Ensure ``pandas`` is installed and return the imported module."""
-    return ensure_module("pandas", package="pandas", extra="pandas")
+    return ensure_module("pandas", package="pandas")
 
 
 def import_string(dotted_path: str) -> Any:

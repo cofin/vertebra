@@ -69,7 +69,7 @@ if TYPE_CHECKING:
 def _get_channels_backend_cls() -> type[ChannelsBackend]:
     global _CACHED_CHANNELS_BACKEND_CLS
     if _CACHED_CHANNELS_BACKEND_CLS is None:
-        base_mod = ensure_module("litestar.channels.backends.base", extra="litestar")
+        base_mod = ensure_module("litestar.channels.backends.base", package="litestar")
         base_cls = base_mod.ChannelsBackend
         _CACHED_CHANNELS_BACKEND_CLS = type(
             "ChannelsBackend",
@@ -114,7 +114,7 @@ def create_channels_plugin(
     **kwargs: Any,
 ) -> Any:
     """Create a Litestar ChannelsPlugin backed by Vertebra ChannelsBackend across 5 notification transports."""
-    ch_mod = ensure_module("litestar.channels", extra="litestar")
+    ch_mod = ensure_module("litestar.channels", package="litestar")
     plugin_cls = ch_mod.ChannelsPlugin
     channels_backend_cls = _get_channels_backend_cls()
 

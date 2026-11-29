@@ -8,6 +8,7 @@
 //! callback on the submitting worker thread or through an unbounded lock-free
 //! `tokio::sync::mpsc` channel.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
@@ -15,6 +16,7 @@ use std::time::Duration;
 use crate::layout::CacheLine;
 use crate::notify::Notifier;
 use crate::protocol::codec::CompressionCodec;
+use crate::realtime::{GrantPut, GrantRecord};
 use crate::transport::{
     BatchSnapshot, BufferPool, DataSlab, InProcessRequest, Transport, TransportArena,
     TransportError, TransportNode, iter_raw_headers,
@@ -53,6 +55,16 @@ impl ResponseStreamFrame {
         self.flags & crate::ipc::FLAG_ERROR != 0
     }
 
+    /// Frame carries an SSE hub topic operation instead of response data.
+    pub fn is_sse_publish(&self) -> bool {
+        self.flags & crate::ipc::FLAG_SSE_PUBLISH != 0
+    }
+
+    /// Frame completes its request with an SSE hub subscription.
+    pub fn is_sse_attach(&self) -> bool {
+        self.flags & crate::ipc::FLAG_SSE_ATTACH != 0
+    }
+
     pub fn iter_headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
         iter_raw_headers(&self.headers_raw)
     }
@@ -74,6 +86,37 @@ pub type StreamSink = Arc<dyn Fn(ResponseStreamFrame) -> StreamDelivery + Send +
 /// Returns `0` when suppressed (for example by idempotency deduplication) and a non-zero
 /// event ID when delivered.
 pub type PubSubSink = Arc<dyn Fn(&str, &[u8], Option<&str>) -> u64 + Send + Sync>;
+
+/// Discovery document handed from a Python worker to the embedded HTTP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryUpdate {
+    pub path: String,
+    pub body: bytes::Bytes,
+    pub content_type: String,
+    pub etag: String,
+    pub headers: Vec<(String, String)>,
+    pub preflight_headers: Vec<(String, String)>,
+}
+
+/// Discovery document callback registered by the embedded HTTP server.
+///
+/// Returns `true` when the server holds the document after the call.
+pub type DiscoverySink = Arc<dyn Fn(DiscoveryUpdate) -> bool + Send + Sync>;
+
+/// Ticket grant insert callback registered by the embedded HTTP server.
+///
+/// Returns the outcome of the insert into the ingress grant store.
+pub type RealtimeGrantSink = Arc<dyn Fn(GrantRecord) -> GrantPut + Send + Sync>;
+
+/// Distinct discovery paths [`BatchBridge`] holds before a sink is registered.
+const DISCOVERY_PENDING_MAX_PATHS: usize = 64;
+
+/// Discovery sink and the updates published before it was registered, guarded together.
+#[derive(Default)]
+struct DiscoveryState {
+    sink: Option<DiscoverySink>,
+    pending: Vec<DiscoveryUpdate>,
+}
 
 /// Boxed `Send + 'static` future returned by transport-agnostic WebTransport trait methods.
 pub type WebTransportFuture<T> =
@@ -140,52 +183,42 @@ pub trait WebTransportSessionOps: Send + Sync {
 /// Shared-memory broker channel name carrying worker pub/sub publish frames.
 pub const SHM_PUBSUB_CHANNEL: &[u8] = b"__vtb_pubsub__";
 
-/// Encode `[topic_len: u16][key_len: u16][topic][key][payload]` for the SHM broker channel.
+/// Shared-memory broker channel name carrying worker discovery withdraw frames.
+pub const SHM_DISCOVERY_CHANNEL: &[u8] = b"__vtb_discovery__";
+
+/// Longest discovery document path a withdraw frame carries.
+pub const SHM_DISCOVERY_MAX_PATH_BYTES: usize = 180;
+
+/// Encode `[path_len: u8][path][etag]` for the SHM broker channel.
 ///
-/// Returns `Err(total_len)` when the framed payload exceeds [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`].
-pub fn encode_shm_pubsub_frame(
-    topic: &str,
-    payload: &[u8],
-    idempotency_key: Option<&str>,
-) -> Result<Vec<u8>, usize> {
-    let topic_bytes = topic.as_bytes();
-    let key_bytes = idempotency_key.map(str::as_bytes).unwrap_or(&[]);
-    let total_len = 4usize
-        .saturating_add(topic_bytes.len())
-        .saturating_add(key_bytes.len())
-        .saturating_add(payload.len());
-    if total_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES {
+/// Returns `Err(total_len)` when the path exceeds [`SHM_DISCOVERY_MAX_PATH_BYTES`] or the frame
+/// exceeds [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`].
+pub fn encode_shm_discovery_frame(path: &str, etag: &str) -> Result<Vec<u8>, usize> {
+    let path_bytes = path.as_bytes();
+    let etag_bytes = etag.as_bytes();
+    let total_len = 1usize
+        .saturating_add(path_bytes.len())
+        .saturating_add(etag_bytes.len());
+    if path_bytes.len() > SHM_DISCOVERY_MAX_PATH_BYTES
+        || total_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES
+    {
         return Err(total_len);
     }
     let mut frame = Vec::with_capacity(total_len);
-    frame.extend_from_slice(&(topic_bytes.len() as u16).to_le_bytes());
-    frame.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
-    frame.extend_from_slice(topic_bytes);
-    frame.extend_from_slice(key_bytes);
-    frame.extend_from_slice(payload);
+    frame.push(path_bytes.len() as u8);
+    frame.extend_from_slice(path_bytes);
+    frame.extend_from_slice(etag_bytes);
     Ok(frame)
 }
 
-/// Decode `[topic_len: u16][key_len: u16][topic][key][payload]` from a raw SHM channel payload.
-pub fn decode_shm_pubsub_frame(raw: &[u8]) -> Option<(&str, &[u8], Option<&str>)> {
-    if raw.len() < 4 {
-        return None;
-    }
-    let topic_len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
-    let key_len = u16::from_le_bytes([raw[2], raw[3]]) as usize;
-    let topic_end = 4usize.checked_add(topic_len)?;
-    let key_end = topic_end.checked_add(key_len)?;
-    if key_end > raw.len() {
-        return None;
-    }
-    let topic = std::str::from_utf8(&raw[4..topic_end]).ok()?;
-    let key = if key_len > 0 {
-        Some(std::str::from_utf8(&raw[topic_end..key_end]).ok()?)
-    } else {
-        None
-    };
-    let payload = &raw[key_end..];
-    Some((topic, payload, key))
+/// Decode `[path_len: u8][path][etag]` from a raw SHM channel payload into `(path, etag)`.
+pub fn decode_shm_discovery_frame(raw: &[u8]) -> Option<(&str, &str)> {
+    let (&path_len, rest) = raw.split_first()?;
+    let (path, etag) = rest.split_at_checked(path_len as usize)?;
+    Some((
+        std::str::from_utf8(path).ok()?,
+        std::str::from_utf8(etag).ok()?,
+    ))
 }
 
 /// Response data sent from Python workers back to the HTTP server.
@@ -216,6 +249,9 @@ pub struct WriteRequest<'a> {
     pub body: &'a [u8],
 }
 
+/// Most SSE hub detach notices held for embedded workers before the oldest is dropped.
+pub const SSE_DETACH_QUEUE_CAP: usize = 65_536;
+
 /// Global batch bridge singleton.
 static BRIDGE: OnceLock<BatchBridge> = OnceLock::new();
 
@@ -238,6 +274,9 @@ pub struct BatchBridge {
     override_batch_sink: RwLock<Option<BatchResponseSink>>,
     stream_sink: RwLock<Option<StreamSink>>,
     pubsub_sink: RwLock<Option<PubSubSink>>,
+    sse_detached: Mutex<VecDeque<String>>,
+    discovery: Mutex<DiscoveryState>,
+    realtime_grant_sink: RwLock<Option<RealtimeGrantSink>>,
     webtransport_sink: RwLock<Option<WebTransportSink>>,
     request_notifier: Option<Notifier>,
     consumer_sleeping: CacheLine<AtomicBool>,
@@ -298,6 +337,9 @@ impl BatchBridge {
                 override_batch_sink: RwLock::new(None),
                 stream_sink: RwLock::new(None),
                 pubsub_sink: RwLock::new(None),
+                sse_detached: Mutex::new(VecDeque::new()),
+                discovery: Mutex::new(DiscoveryState::default()),
+                realtime_grant_sink: RwLock::new(None),
                 webtransport_sink: RwLock::new(None),
                 request_notifier: Notifier::new().ok(),
                 consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
@@ -439,6 +481,29 @@ impl BatchBridge {
         Ok(sink(frame))
     }
 
+    /// Whether an embedded stream sink is registered, so stream frames have a delivery path.
+    pub fn has_stream_sink(&self) -> bool {
+        self.stream_sink.read().is_ok_and(|sink| sink.is_some())
+    }
+
+    /// Queue an SSE hub detach notice for embedded workers, dropping the oldest past the cap.
+    pub fn push_sse_detached(&self, topic: &str) {
+        if let Ok(mut queue) = self.sse_detached.lock() {
+            if queue.len() >= SSE_DETACH_QUEUE_CAP {
+                queue.pop_front();
+            }
+            queue.push_back(topic.to_owned());
+        }
+    }
+
+    /// Take every queued SSE hub detach notice in arrival order.
+    pub fn drain_sse_detached(&self) -> Vec<String> {
+        self.sse_detached
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default()
+    }
+
     /// Register a direct pub/sub publish callback for embedded workers.
     pub fn set_pubsub_sink(&self, sink: PubSubSink) {
         if let Ok(mut registered) = self.pubsub_sink.write() {
@@ -463,6 +528,90 @@ impl BatchBridge {
         let sink = self.pubsub_sink.read().ok()?.clone()?;
         let event_id = sink(topic, payload, idempotency_key);
         (event_id != 0).then_some(event_id)
+    }
+
+    /// Register the discovery document callback and deliver pending updates in insertion order.
+    ///
+    /// The swap and the replay run under the discovery lock, so an update published
+    /// concurrently either joins the replay or reaches the sink after it, never before an
+    /// older pending update. The sink must not call [`Self::publish_discovery`].
+    pub fn set_discovery_sink(&self, sink: DiscoverySink) {
+        let mut state = self.lock_discovery();
+        state.sink = Some(Arc::clone(&sink));
+        for update in std::mem::take(&mut state.pending) {
+            sink(update);
+        }
+    }
+
+    /// Clear any registered discovery document callback and drop pending updates.
+    pub fn clear_discovery_sink(&self) {
+        let mut state = self.lock_discovery();
+        state.sink = None;
+        state.pending.clear();
+    }
+
+    /// Hand a discovery document to the registered sink, calling it after releasing the lock.
+    ///
+    /// Without a sink the update waits for [`Self::set_discovery_sink`], replacing any pending
+    /// update for the same path. Returns `false` when the sink rejects the document or the
+    /// pending list already holds its maximum of distinct paths.
+    pub fn publish_discovery(&self, update: DiscoveryUpdate) -> bool {
+        let mut state = self.lock_discovery();
+        if let Some(sink) = state.sink.clone() {
+            drop(state);
+            return sink(update);
+        }
+        if let Some(existing) = state
+            .pending
+            .iter_mut()
+            .find(|held| held.path == update.path)
+        {
+            *existing = update;
+            return true;
+        }
+        if state.pending.len() >= DISCOVERY_PENDING_MAX_PATHS {
+            return false;
+        }
+        state.pending.push(update);
+        true
+    }
+
+    fn lock_discovery(&self) -> MutexGuard<'_, DiscoveryState> {
+        self.discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Register the ticket grant insert callback for embedded workers.
+    pub fn set_realtime_grant_sink(&self, sink: RealtimeGrantSink) {
+        if let Ok(mut registered) = self.realtime_grant_sink.write() {
+            *registered = Some(sink);
+        }
+    }
+
+    /// Clear any registered ticket grant insert callback.
+    pub fn clear_realtime_grant_sink(&self) {
+        if let Ok(mut registered) = self.realtime_grant_sink.write() {
+            *registered = None;
+        }
+    }
+
+    /// Insert a ticket grant through the registered sink without holding the sink lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the boxed record when no sink is registered, so the caller can store it
+    /// elsewhere without copying the session.
+    pub fn put_realtime_grant(&self, record: GrantRecord) -> Result<GrantPut, Box<GrantRecord>> {
+        let sink = self
+            .realtime_grant_sink
+            .read()
+            .ok()
+            .and_then(|registered| registered.clone());
+        match sink {
+            Some(sink) => Ok(sink(record)),
+            None => Err(Box::new(record)),
+        }
     }
 
     /// Register a direct WebTransport session handler callback for embedded workers.
@@ -546,7 +695,9 @@ impl BatchBridge {
             self.arena.push(TransportNode {
                 method_tag: req.method_tag,
                 http_version_tag: req.http_version_tag,
-                _pad: [0; 2],
+                request_flags: 0,
+                _pad: 0,
+                path_params_len: 0,
                 handler_id: req.handler_id,
                 correlation_id: req.correlation_id,
                 path_offset: path_off,
@@ -771,6 +922,9 @@ mod tests {
             override_batch_sink: RwLock::new(None),
             stream_sink: RwLock::new(None),
             pubsub_sink: RwLock::new(None),
+            sse_detached: Mutex::new(VecDeque::new()),
+            discovery: Mutex::new(DiscoveryState::default()),
+            realtime_grant_sink: RwLock::new(None),
             webtransport_sink: RwLock::new(None),
             request_notifier: Notifier::new().ok(),
             consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
@@ -883,6 +1037,44 @@ mod tests {
             *unary.lock().unwrap(),
             vec![bytes::Bytes::from_static(b"u")]
         );
+    }
+
+    #[test]
+    fn sse_detach_queue_drains_in_order_and_drops_oldest_past_cap() {
+        let bridge = make_bridge();
+        assert!(bridge.drain_sse_detached().is_empty());
+        bridge.push_sse_detached("mcp:a");
+        bridge.push_sse_detached("mcp:b");
+        assert_eq!(bridge.drain_sse_detached(), vec!["mcp:a", "mcp:b"]);
+        assert!(bridge.drain_sse_detached().is_empty());
+        for index in 0..=SSE_DETACH_QUEUE_CAP {
+            bridge.push_sse_detached(&index.to_string());
+        }
+        let drained = bridge.drain_sse_detached();
+        assert_eq!(drained.len(), SSE_DETACH_QUEUE_CAP);
+        assert_eq!(drained[0], "1");
+    }
+
+    #[test]
+    fn sse_flag_helpers_and_stream_sink_presence() {
+        use crate::ipc::{
+            FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_SSE_ATTACH, FLAG_SSE_PUBLISH, FLAG_STREAMING,
+        };
+        let publish = stream_frame(b"data", FLAG_STREAMING | FLAG_SSE_PUBLISH);
+        assert!(publish.is_sse_publish() && !publish.is_sse_attach());
+        assert!(!publish.is_first());
+        let attach = stream_frame(
+            b"",
+            FLAG_STREAMING | FLAG_HEADERS_SENT | FLAG_FINAL | FLAG_SSE_ATTACH,
+        );
+        assert!(attach.is_sse_attach() && !attach.is_sse_publish());
+        assert!(attach.is_first() && attach.is_terminal());
+        let bridge = make_bridge();
+        assert!(!bridge.has_stream_sink());
+        bridge.set_stream_sink(Arc::new(|_| StreamDelivery::Accepted));
+        assert!(bridge.has_stream_sink());
+        bridge.clear_stream_sink();
+        assert!(!bridge.has_stream_sink());
     }
 
     #[test]
@@ -1257,7 +1449,7 @@ mod tests {
             bytes::Bytes::from_static(b"stream=0"),
             headers_raw.clone(),
             payload.clone(),
-            bytes::Bytes::from_static(b"id\x0042"),
+            crate::transport::encode_path_params([("id", "42")]),
         );
 
         bridge.submit_inprocess_batch(vec![req]).unwrap();
@@ -1272,7 +1464,7 @@ mod tests {
         assert_eq!(snap.headers_raw(0), headers_raw.as_ref());
         assert_eq!(snap.body(0).len(), 2 * 1024 * 1024);
         assert_eq!(snap.body_bytes_owned(0), payload);
-        assert_eq!(snap.path_params_raw(0), b"id\x0042");
+        assert_eq!(snap.path_params_raw(0), b"\x02id\x02\x0042");
 
         let mut wire = vec![0u8; snap.serialized_size()];
         let written = snap.serialize_into(&mut wire);
@@ -1281,6 +1473,7 @@ mod tests {
         assert_eq!(roundtripped.path(0), "/large");
         assert_eq!(roundtripped.query(0), Some("stream=0"));
         assert_eq!(roundtripped.body(0).len(), 2 * 1024 * 1024);
+        assert_eq!(roundtripped.path_params_raw(0), b"\x02id\x02\x0042");
 
         bridge
             .submit_response(BridgeResponse {
@@ -1334,6 +1527,9 @@ mod tests {
             override_batch_sink: RwLock::new(None),
             stream_sink: RwLock::new(None),
             pubsub_sink: RwLock::new(None),
+            sse_detached: Mutex::new(VecDeque::new()),
+            discovery: Mutex::new(DiscoveryState::default()),
+            realtime_grant_sink: RwLock::new(None),
             webtransport_sink: RwLock::new(None),
             request_notifier: Notifier::new().ok(),
             consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
@@ -1551,28 +1747,240 @@ mod tests {
 
     #[test]
     fn shm_pubsub_frame_codec_enforces_256_byte_limit() {
-        let frame = encode_shm_pubsub_frame("events", b"{\"ok\":true}", Some("k-1")).unwrap();
+        use crate::broker::CHAN_MAX_PAYLOAD_BYTES;
+        use crate::ipc::{PubSubMessageError, decode_pubsub_message, encode_pubsub_message};
+
+        let frame = encode_pubsub_message(
+            "events",
+            b"{\"ok\":true}",
+            Some("k-1"),
+            CHAN_MAX_PAYLOAD_BYTES,
+        )
+        .unwrap();
         assert_eq!(
-            decode_shm_pubsub_frame(&frame),
+            decode_pubsub_message(&frame),
             Some(("events", b"{\"ok\":true}".as_slice(), Some("k-1")))
         );
 
-        let no_key = encode_shm_pubsub_frame("events", b"ping", None).unwrap();
+        let no_key =
+            encode_pubsub_message("events", b"ping", None, CHAN_MAX_PAYLOAD_BYTES).unwrap();
         assert_eq!(
-            decode_shm_pubsub_frame(&no_key),
+            decode_pubsub_message(&no_key),
             Some(("events", b"ping".as_slice(), None))
         );
 
-        let max_payload = vec![b'a'; crate::broker::CHAN_MAX_PAYLOAD_BYTES - 5];
-        let at_limit = encode_shm_pubsub_frame("t", &max_payload, None).unwrap();
-        assert_eq!(at_limit.len(), crate::broker::CHAN_MAX_PAYLOAD_BYTES);
+        let max_payload = vec![b'a'; CHAN_MAX_PAYLOAD_BYTES - 5];
+        let at_limit =
+            encode_pubsub_message("t", &max_payload, None, CHAN_MAX_PAYLOAD_BYTES).unwrap();
+        assert_eq!(at_limit.len(), CHAN_MAX_PAYLOAD_BYTES);
 
-        let over_payload = vec![b'a'; crate::broker::CHAN_MAX_PAYLOAD_BYTES - 4];
+        let over_payload = vec![b'a'; CHAN_MAX_PAYLOAD_BYTES - 4];
         assert_eq!(
-            encode_shm_pubsub_frame("t", &over_payload, None),
+            encode_pubsub_message("t", &over_payload, None, CHAN_MAX_PAYLOAD_BYTES),
+            Err(PubSubMessageError::TooLarge {
+                len: CHAN_MAX_PAYLOAD_BYTES + 1,
+                max: CHAN_MAX_PAYLOAD_BYTES,
+            })
+        );
+        let long_topic = "t".repeat(u16::MAX as usize + 1);
+        assert_eq!(
+            encode_pubsub_message(&long_topic, b"", None, CHAN_MAX_PAYLOAD_BYTES),
+            Err(PubSubMessageError::FieldTooLong(long_topic.len()))
+        );
+        assert_eq!(decode_pubsub_message(&[1, 0, 0]), None);
+    }
+
+    fn discovery_update(path: &str, etag: &str) -> DiscoveryUpdate {
+        DiscoveryUpdate {
+            path: path.to_owned(),
+            body: bytes::Bytes::from_static(b"{}"),
+            content_type: "application/json".to_owned(),
+            etag: etag.to_owned(),
+            headers: Vec::new(),
+            preflight_headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn discovery_sink_delivers_pending_then_live() {
+        let bridge = make_bridge();
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/a.json", "\"a1\"")));
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/b.json", "\"b1\"")));
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/a.json", "\"a2\"")));
+
+        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_ref = Arc::clone(&captured);
+        bridge.set_discovery_sink(Arc::new(move |update| {
+            let accepted = update.etag != "\"rejected\"";
+            captured_ref
+                .lock()
+                .unwrap()
+                .push((update.path, update.etag));
+            accepted
+        }));
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/c.json", "\"c1\"")));
+        assert!(!bridge.publish_discovery(discovery_update("/.well-known/c.json", "\"rejected\"")));
+
+        let delivered = |path: &str, etag: &str| (path.to_owned(), etag.to_owned());
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![
+                delivered("/.well-known/a.json", "\"a2\""),
+                delivered("/.well-known/b.json", "\"b1\""),
+                delivered("/.well-known/c.json", "\"c1\""),
+                delivered("/.well-known/c.json", "\"rejected\""),
+            ]
+        );
+
+        bridge.clear_discovery_sink();
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/d.json", "\"d1\"")));
+        bridge.clear_discovery_sink();
+        bridge.set_discovery_sink(Arc::new(|_| panic!("cleared updates are not delivered")));
+    }
+
+    #[test]
+    fn discovery_updates_racing_sink_install_arrive_once_in_order() {
+        const UPDATES: usize = 64;
+        for _ in 0..300 {
+            let bridge = Arc::new(make_bridge());
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let publisher = {
+                let bridge = Arc::clone(&bridge);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for index in 0..UPDATES {
+                        assert!(
+                            bridge.publish_discovery(discovery_update("/p", &index.to_string()))
+                        );
+                    }
+                })
+            };
+            let received: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+            let sink_received = Arc::clone(&received);
+            barrier.wait();
+            bridge.set_discovery_sink(Arc::new(move |update| {
+                sink_received
+                    .lock()
+                    .unwrap()
+                    .push(update.etag.parse().unwrap());
+                true
+            }));
+            publisher.join().unwrap();
+            let received = received.lock().unwrap();
+            assert!(
+                received.windows(2).all(|pair| pair[0] < pair[1]),
+                "out of order: {received:?}"
+            );
+            assert_eq!(received.last(), Some(&(UPDATES - 1)), "lost: {received:?}");
+        }
+    }
+
+    fn grant_record(digest_byte: u8) -> GrantRecord {
+        GrantRecord {
+            digest: [digest_byte; crate::realtime::GRANT_DIGEST_BYTES],
+            mount: "/rooms".to_owned(),
+            audience: "app".to_owned(),
+            origin: "https://app.example".to_owned(),
+            topic: "lobby".to_owned(),
+            session: vec![digest_byte; 8],
+            expires_at_ms: 1_000,
+            session_expires_at_ms: 2_000,
+        }
+    }
+
+    #[test]
+    fn realtime_grant_sink_roundtrips_and_clears() {
+        let bridge = make_bridge();
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(1)),
+            Err(Box::new(grant_record(1)))
+        );
+
+        let captured: Arc<Mutex<Vec<GrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_ref = Arc::clone(&captured);
+        bridge.set_realtime_grant_sink(Arc::new(move |record| {
+            let mut held = captured_ref.lock().unwrap();
+            if held.iter().any(|stored| stored.digest == record.digest) {
+                return GrantPut::Duplicate;
+            }
+            if held.len() == 2 {
+                return GrantPut::Full;
+            }
+            held.push(record);
+            GrantPut::Stored
+        }));
+
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(1)),
+            Ok(GrantPut::Stored)
+        );
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(1)),
+            Ok(GrantPut::Duplicate)
+        );
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(2)),
+            Ok(GrantPut::Stored)
+        );
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(3)),
+            Ok(GrantPut::Full)
+        );
+
+        bridge.clear_realtime_grant_sink();
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(4)),
+            Err(Box::new(grant_record(4)))
+        );
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![grant_record(1), grant_record(2)]
+        );
+    }
+
+    #[test]
+    fn discovery_pending_is_bounded() {
+        let bridge = make_bridge();
+        for index in 0..DISCOVERY_PENDING_MAX_PATHS {
+            assert!(bridge.publish_discovery(discovery_update(&format!("/doc/{index}"), "\"e\"")));
+        }
+        assert!(!bridge.publish_discovery(discovery_update("/doc/overflow", "\"e\"")));
+        assert!(bridge.publish_discovery(discovery_update("/doc/0", "\"replaced\"")));
+    }
+
+    #[test]
+    fn shm_discovery_frame_roundtrips_and_rejects_oversize() {
+        let frame = encode_shm_discovery_frame("/.well-known/x.json", "\"abc\"").unwrap();
+        assert_eq!(
+            decode_shm_discovery_frame(&frame),
+            Some(("/.well-known/x.json", "\"abc\""))
+        );
+        let no_etag = encode_shm_discovery_frame("/x", "").unwrap();
+        assert_eq!(decode_shm_discovery_frame(&no_etag), Some(("/x", "")));
+
+        let max_path = format!("/{}", "p".repeat(SHM_DISCOVERY_MAX_PATH_BYTES - 1));
+        let max_etag = "e".repeat(crate::broker::CHAN_MAX_PAYLOAD_BYTES - 1 - max_path.len());
+        let at_limit = encode_shm_discovery_frame(&max_path, &max_etag).unwrap();
+        assert_eq!(at_limit.len(), crate::broker::CHAN_MAX_PAYLOAD_BYTES);
+        assert_eq!(
+            decode_shm_discovery_frame(&at_limit),
+            Some((max_path.as_str(), max_etag.as_str()))
+        );
+
+        assert_eq!(
+            encode_shm_discovery_frame(&max_path, &format!("{max_etag}e")),
             Err(crate::broker::CHAN_MAX_PAYLOAD_BYTES + 1)
         );
-        assert_eq!(decode_shm_pubsub_frame(&[1, 0, 0]), None);
+        assert_eq!(
+            encode_shm_discovery_frame(&format!("{max_path}p"), ""),
+            Err(SHM_DISCOVERY_MAX_PATH_BYTES + 2)
+        );
+
+        assert_eq!(decode_shm_discovery_frame(&[]), None);
+        assert_eq!(decode_shm_discovery_frame(&[4, b'/', b'x']), None);
+        assert_eq!(decode_shm_discovery_frame(&[2, b'/', 0xff]), None);
+        assert_eq!(decode_shm_discovery_frame(&[1, b'/', 0xff]), None);
     }
 
     struct MockWtStream {

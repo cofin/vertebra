@@ -60,7 +60,7 @@ class SecurityBridge:
 
     def create_middleware(self, get_response: Callable[[Any], Any]) -> Callable[[Any], Any]:
         """Build a Django middleware enforcing rate limits and Bearer JWT verification."""
-        django_http = ensure_module("django.http", package="django", extra="django")
+        django_http = ensure_module("django.http", package="django")
 
         def _middleware(request: Any) -> Any:
             meta = getattr(request, "META", {}) or {}

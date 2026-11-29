@@ -6574,7 +6574,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vertebra-bigquery"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6600,10 +6600,12 @@ dependencies = [
 
 [[package]]
 name = "vertebra-bundler"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "brotli",
  "criterion",
  "crossbeam-channel",
+ "flate2",
  "oxc_allocator",
  "oxc_ast",
  "oxc_codegen",
@@ -6618,14 +6620,17 @@ dependencies = [
  "rquickjs",
  "tempfile",
  "thiserror 2.0.21",
+ "zstd",
 ]
 
 [[package]]
 name = "vertebra-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "crc32fast",
  "criterion",
  "crossbeam-channel",
  "crossbeam-utils",
@@ -6633,18 +6638,24 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "libc",
  "lz4_flex",
  "proptest",
  "pyo3",
+ "rcgen",
  "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "twox-hash",
  "url",
  "windows-sys 0.61.2",
@@ -6653,7 +6664,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-db"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -6685,7 +6696,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-duckdb"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6703,7 +6714,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-http"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -6721,6 +6732,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "matchit",
+ "memchr",
  "mimalloc",
  "multer",
  "pprof",
@@ -6734,6 +6746,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2",
  "tempfile",
  "thiserror 2.0.21",
@@ -6751,7 +6764,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-mssql"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6776,7 +6789,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-mysql"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6805,7 +6818,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-oracle"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6828,7 +6841,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-postgres"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6865,17 +6878,20 @@ dependencies = [
 
 [[package]]
 name = "vertebra-py"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
+ "base64 0.22.1",
  "bytes",
+ "http",
  "jsonwebtoken",
  "libc",
  "pyo3",
  "pyo3-build-config",
+ "serde",
  "serde_json",
  "tokio",
  "vertebra-core",
@@ -6884,7 +6900,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-redis"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "parking_lot",
@@ -6897,7 +6913,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-resp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "lru 0.16.4",
@@ -6916,7 +6932,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-spanner"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6947,7 +6963,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-sqlite"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6967,7 +6983,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6996,7 +7012,7 @@ dependencies = [
 
 [[package]]
 name = "vertebra-valkey"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "parking_lot",

@@ -1,7 +1,7 @@
 """Build orchestrator for Vertebra frontend integration.
 
-Defaults to the native bundler (Rolldown via vertebra._bundler) with
-automatic fallback to Vite when the native extension is unavailable.
+Defaults to the native bundler (Rolldown via vertebra._bundler) and
+runs Vite when the native extension is unavailable.
 """
 
 import atexit
@@ -14,13 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from vertebra.build._config import BuildConfig
-from vertebra.build._fallback import DevServerProcess, run_vite_build
 from vertebra.build._import_map import ImportMapGenerator
+from vertebra.build._vite import DevServerProcess, run_vite_build
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen._typescript import TypeScriptGenerator
 from vertebra.build.codegen._watch import HmrNotifier
 from vertebra.build.codegen.zod import ZodGenerator
+from vertebra.build.spa import export_static_spa
 from vertebra.utils.module_loader import ensure_module, import_app
 from vertebra.utils.serializers import encode_json, format_json
 
@@ -30,7 +31,7 @@ logger = logging.getLogger("vertebra.build")
 
 
 class BuildOrchestrator:
-    """Orchestrate frontend builds with native-first, Vite-fallback strategy."""
+    """Orchestrate frontend builds native-first, then Vite."""
 
     def __init__(
         self,
@@ -39,14 +40,17 @@ class BuildOrchestrator:
         *,
         app_path: str | None = None,
         hmr_base_url: str | None = None,
+        frontend_prefix: str | None = None,
     ) -> None:
         self.project_dir = project_dir.resolve()
         self.config = config or BuildConfig.load(self.project_dir)
         self._app_path = app_path or self.config.app
         self._hmr_base_url = hmr_base_url
+        self._frontend_base = frontend_prefix.rstrip("/") + "/" if frontend_prefix is not None else None
         self._dev_port: int | None = None
         self._vite_server: DevServerProcess | None = None
         self._native_bundler: Any = None
+        self._dev_sdk_client: Path | None = None
         self._dev_watch_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
 
@@ -59,6 +63,11 @@ class BuildOrchestrator:
             and self._dev_watch_thread is not None
             and self._dev_watch_thread.is_alive()
         )
+
+    @property
+    def dev_proxy_url(self) -> str | None:
+        """Return the upstream selected after Vite is ready."""
+        return self._vite_server.proxy_url if self._vite_server is not None else None
 
     def stop(self) -> None:
         """Stop background dev watchers, dev threads, and Vite server processes."""
@@ -85,6 +94,24 @@ class BuildOrchestrator:
             self._resolve_js_deps()
         self._run_bundler(dev=False)
         return True
+
+    def build_static(
+        self,
+        *,
+        entry: str | None = None,
+        api_base_url: str | None = None,
+        asset_base_url: str | None = None,
+    ) -> Path:
+        """Build a browser module graph and publish a portable static SPA."""
+        if self.config.codegen:
+            self._run_codegen()
+        return export_static_spa(
+            self.project_dir,
+            self.config,
+            entry=entry,
+            api_base_url=api_base_url,
+            asset_base_url=asset_base_url,
+        )
 
     def dev(self) -> None:
         """Start dev mode with native watcher and HMR."""
@@ -159,37 +186,67 @@ class BuildOrchestrator:
         return port
 
     def _run_bundler(self, *, dev: bool) -> None:
-        if not self.config.entry:
+        if not self.config.entry and not (dev and self._frontend_base is not None and self.config.has_frontend):
             return
         if self.config.bundler == "native":
             try:
                 self._run_native(dev=dev)
             except ImportError:
                 logger.warning("Native bundler unavailable, falling back to Vite")
-                self._run_vite_fallback(dev=dev)
+                self._run_vite(dev=dev)
         else:
-            self._run_vite_fallback(dev=dev)
+            self._run_vite(dev=dev)
 
     def _run_native(self, *, dev: bool) -> None:
         bundler_mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+        entry = self.config.entry or (self.config.entries[0] if self.config.entries else "")
         bundle_config = bundler_mod.BundleConfig(
-            entry=str(self.project_dir / self.config.entry),
+            entry=str(self.project_dir / entry),
             outdir=str(self.project_dir / self.config.outdir),
             minify=True,
             sourcemap=True,
         )
-        dev_config = (
-            bundler_mod.BundleDevConfig(
-                entry=str(self.project_dir / self.config.entry),
-                watch_dirs=[str(self.project_dir / "src")],
+        dev_config = None
+        if dev:
+            watch_dirs = [str(self.project_dir / "src")]
+            if self._frontend_base is not None:
+                roots = {self.project_dir / "src", self.project_dir / "public", (self.project_dir / entry).parent}
+                watch_dirs = sorted(str(directory) for directory in roots if directory.is_dir())
+            dev_config = bundler_mod.BundleDevConfig(
+                entry=str(self.project_dir / entry),
+                watch_dirs=watch_dirs,
                 hmr_port=self._dev_port or 5173,
             )
-            if dev
-            else None
-        )
+            if self._frontend_base is not None:
+                dev_config.extensions = [
+                    *dev_config.extensions,
+                    "wasm",
+                    "html",
+                    "css",
+                    "json",
+                    "svg",
+                    "png",
+                    "jpg",
+                    "webp",
+                ]
         bundler = bundler_mod.Bundler(bundle_config, dev_config=dev_config)
-        result = bundler.build()
-        logger.info("Build: %d files in %dms", len(result.outputs), result.duration_ms)
+        if dev and self._frontend_base is not None:
+            self._dev_sdk_client = ImportMapGenerator.sync_wheel_client(self.project_dir / ".vertebra" / "dev-sdk")
+
+        def build() -> None:
+            if dev and self._frontend_base is not None:
+                export_static_spa(
+                    self.project_dir,
+                    self.config,
+                    asset_base_url=self._frontend_base,
+                    development=True,
+                    sdk_client=self._dev_sdk_client,
+                )
+            else:
+                result = bundler.build()
+                logger.info("Build: %d files in %dms", len(result.outputs), result.duration_ms)
+
+        build()
 
         if dev:
             self._stop_event.clear()
@@ -209,7 +266,7 @@ class BuildOrchestrator:
                     if not changed:
                         continue
                     try:
-                        bundler.build()
+                        build()
                         if self._hmr_base_url:
                             HmrNotifier(self._hmr_base_url).notify_reload(reason=changed[0])
                     except Exception:
@@ -222,11 +279,12 @@ class BuildOrchestrator:
             )
             self._dev_watch_thread.start()
 
-    def _run_vite_fallback(self, *, dev: bool) -> None:
+    def _run_vite(self, *, dev: bool) -> None:
         if dev:
-            self._vite_server = DevServerProcess(self.project_dir, self._dev_port or 5173)
+            self._vite_server = DevServerProcess(self.project_dir, self._dev_port or 5173, base=self._frontend_base)
             self._vite_server.start()
-            os.environ["VERTEBRA_VITE_PROXY"] = self._vite_server.proxy_url
+            if self._frontend_base is None:
+                os.environ["VERTEBRA_VITE_PROXY"] = self._vite_server.proxy_url
             atexit.register(self.stop)
         else:
             run_vite_build(self.project_dir)

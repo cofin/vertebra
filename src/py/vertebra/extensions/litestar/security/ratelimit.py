@@ -28,7 +28,7 @@ class RateLimitGuard:
         key_func: Callable[[ASGIConnection[Any, Any, Any, Any]], str] | None = None,
     ) -> None:
         """Initialize the token bucket rate limiter guard with capacity and refill rate."""
-        exc_mod = ensure_module("litestar.exceptions", extra="litestar")
+        exc_mod = ensure_module("litestar.exceptions", package="litestar")
         self._permission_denied_cls = exc_mod.PermissionDeniedException
         self._guard = _NeutralRateLimitGuard(capacity, refill_rate_per_sec)
         self._key_func = key_func

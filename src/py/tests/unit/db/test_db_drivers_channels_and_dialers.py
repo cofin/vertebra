@@ -28,6 +28,7 @@ from tests.unit.db.test_db_capabilities_and_purity_gates import (
     _ConformingAsyncChangeSource,
     _ConformingNotificationSource,
 )
+from tests.unit.shm_test_support import shm_exists
 from vertebra.db import (
     AlloyDBAuthType,
     AlloyDBClusterURI,
@@ -1050,8 +1051,8 @@ def test_arrow_cursor_from_shm_capsule_zero_copy_and_unlink_on_release() -> None
     assert bytes(mv) == payload
 
     assert cursor.release() is True
-    if sys.platform.startswith("linux") and not norm_name.startswith("/tmp/"):
-        assert not Path(f"/dev/shm{norm_name}").exists()
+    if not norm_name.startswith("/tmp/"):
+        assert not shm_exists(norm_name)
     assert bytes(mv) == payload
     assert cursor.release() is False
     mv.release()

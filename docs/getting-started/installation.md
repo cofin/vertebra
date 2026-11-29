@@ -31,7 +31,7 @@ Prebuilt wheels include the `vertebra-server` binary. On Linux and macOS, the pa
 
 ## Optional Extras
 
-The base package keeps dependencies small (`anyio`, `msgspec`, `rich`, `rich-click`). Add extras for the drivers, frameworks, or tools you use.
+The base package keeps dependencies small (`anyio`, `msgspec`, `pyyaml`, `rich`, `rich-click`). Add extras for the drivers and tools Vertebra runs for you.
 
 ### Databases & Caches
 
@@ -55,34 +55,11 @@ The base package keeps dependencies small (`anyio`, `msgspec`, `rich`, `rich-cli
 | `storage` | Cloud and local object storage (S3, GCS, Azure, R2, OCI, HTTP, local, memory) |
 | `bundler` | Embedded JavaScript/TypeScript bundler and QuickJS SSR |
 
-### Web Frameworks & Data Tools
+### Data Tools
 
 | Extra | What it adds |
 | --- | --- |
-| `litestar` | Litestar plugin, route compiler, and middleware offload |
-| `starlette` | Starlette route compiler and middleware offload |
-| `fastapi` | FastAPI dependency plan compiler and fast validation path |
-| `flask` | Flask route compiler and WSGI bridge |
-| `django` | Django route compiler, database backends, cache, storage, email, and channels |
-| `sqlspec` | SQLSpec adapters, stores, and Arrow integration |
-| `alchemy` | SQLAlchemy, Advanced Alchemy, and Alembic integration |
 | `arrow` | PyArrow table materialization and Parquet helpers |
-| `polars` | Polars DataFrame and LazyFrame integration |
-| `pydantic` | Pydantic schema integration |
-| `attrs` | `attrs` schema integration |
-
-### Litestar Ecosystem
-
-| Extra | What it adds |
-| --- | --- |
-| `queues` | `litestar-queues` integration |
-| `security` | `litestar-security` integration with JWT and mTLS helpers |
-| `autowire` | `litestar-autowire` controller discovery |
-| `email` | `litestar-email` integration with AWS SES signing |
-| `mcp` | `litestar-mcp` tools, resources, and agent cards |
-| `vite` | `litestar-vite` bundling and client integration |
-| `asyncapi` | `litestar-asyncapi` specification and channel support |
-| `htmx` | `litestar-htmx` fragment and header helpers |
 
 ### AI, Auth, Telemetry & Event Loops
 
@@ -96,7 +73,17 @@ The base package keeps dependencies small (`anyio`, `msgspec`, `rich`, `rich-cli
 | `rloop` | `rloop` event loop on Linux and macOS |
 | `zuvloop` | `zuvloop` event loop on Python 3.14+ |
 
-Database drivers export Arrow C Stream PyCapsules without requiring `pyarrow`. Install `[arrow]` only when you need `pyarrow.Table` objects or Parquet helpers, or `[polars]` on its own.
+Database drivers export Arrow C Stream PyCapsules without requiring `pyarrow`. Install `[arrow]` only when you need `pyarrow.Table` objects or Parquet helpers.
+
+### Framework and Library Integrations
+
+Vertebra integrates with packages your application already installs, so they have no extras. Add the package itself:
+
+- Web frameworks: Litestar, Starlette, FastAPI, Flask, and Django (including `django-google-spanner`).
+- Litestar plugins: `litestar-queues`, `litestar-security`, `litestar-autowire`, `litestar-email`, `litestar-mcp`, `litestar-vite`, `litestar-asyncapi`, and `litestar-htmx`.
+- Data and models: SQLSpec, Google ADK, SQLAlchemy with Advanced Alchemy and Alembic, `duckdb-engine`, `sqlalchemy-bigquery`, `sqlalchemy-spanner`, Polars, pandas, Pydantic, and `attrs`.
+
+Using an integration without its package raises `MissingDependencyError` with the command that installs it, for example `uv add litestar-mcp`.
 
 Install any extra with your package manager (shown with `postgres`):
 

@@ -1,74 +1,89 @@
-"""MCP HTTP client and header derivation utilities for Model Context Protocol 2026-07-28.
+"""Model Context Protocol Streamable HTTP client and routing header helpers."""
 
-This module provides encode/decode helpers for MCP headers, mcp_request_headers derivation,
-and MCPStreamableHttpClient for querying remote MCP servers over HTTP/SSE.
-"""
-
-import base64
-import email.header
+import inspect
 import secrets
-import urllib.error
-import urllib.request
-from collections.abc import Callable, Mapping
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from typing import Any, Literal, NotRequired, Self, TypedDict, cast
 
 import anyio
-import anyio.to_thread
+import msgspec
 
+from vertebra import __version__
 from vertebra.agent.core.context import current_agent_context
-from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp._sse_text import sse_events
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
+from vertebra.agent.mcp.mrtr import MCPInputRequest, _check_request, _check_response
+from vertebra.agent.mcp.protocol import (
+    MCP_HTTP_ACCEPT,
+    SESSION_NAME_FIELDS,
+    MCPParameterHeaders,
+    compile_mcp_parameter_headers,
+    decode_mcp_header_value,
+    encode_mcp_header_value,
+    mcp_parameter_headers,
+    stateless_request_meta,
+)
+from vertebra.agent.mcp.protocol import (
+    MCP_NAME_FIELDS as CORE_NAME_FIELDS,
+)
 from vertebra.telemetry.genai import inject_w3c_trace_context
+from vertebra.utils.http_client import AsyncHttpClient, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
-MCP_NAME_FIELDS: dict[str, str] = {
-    "tools/call": "name",
-    "prompts/get": "name",
-    "skills/get": "name",
-    "resources/read": "uri",
-    "resources/subscribe": "uri",
-    "resources/unsubscribe": "uri",
-    "tasks/get": "taskId",
-    "tasks/update": "taskId",
-    "tasks/cancel": "taskId",
-}
+__all__ = [
+    "MCPClientError",
+    "MCPInputPending",
+    "MCPStreamableHttpClient",
+    "MCPTask",
+    "decode_mcp_header_value",
+    "encode_mcp_header_value",
+    "mcp_request_headers",
+]
+
+_TASK_METHODS = {f"tasks/{operation}": "taskId" for operation in ("get", "update", "cancel")}
+MCP_NAME_FIELDS = {**CORE_NAME_FIELDS, **_TASK_METHODS}
+_INPUT_METHODS = {"tools/call", "prompts/get", "resources/read"}
+_INPUT_CAPABILITIES = {"roots/list": "roots", "sampling/createMessage": "sampling", "elicitation/create": "elicitation"}
+_STATELESS_ERRORS = {-32020, -32021, -32022}
+_TASKS = "io.modelcontextprotocol/tasks"
+_SKILLS = "io.modelcontextprotocol/skills"
+
+type MCPMode = Literal["stateless", "session", "auto"]
+type _InputHandler = Callable[[dict[str, Any]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
+type _Observer = Callable[[dict[str, Any]], Any]
 
 
-def encode_mcp_header_value(value: str) -> str:
-    """Encode an MCP header value using RFC 2047 Base64 format if non-ASCII."""
-    if value.isascii():
-        return value
-    b64 = base64.b64encode(value.encode("utf-8")).decode("ascii")
-    return f"=?utf-8?B?{b64}?="
+class MCPTask(TypedDict):
+    """Validated wire snapshot returned by an MCP task poll."""
+
+    taskId: str
+    """Opaque identifier for the task."""
+    status: Literal["working", "input_required", "completed", "failed", "cancelled"]
+    """Current task lifecycle state."""
+    pollIntervalMs: NotRequired[int]
+    """Minimum time between poll requests in milliseconds."""
+    inputRequests: NotRequired[dict[str, Any]]
+    """Outstanding input requests keyed by server-assigned IDs."""
+    result: NotRequired[dict[str, Any]]
+    """Terminal operation result, when the task completes successfully."""
 
 
-def decode_mcp_header_value(value: str) -> str:
-    """Decode an RFC 2047 or Base64-encoded MCP header value."""
-    if not (value.startswith("=?") and value.endswith("?=")):
-        return value
-    inner = value[2:-2]
-    parts = inner.split("?")
-    if len(parts) == 2 and parts[0].lower() in ("base64", "b"):
-        try:
-            return base64.b64decode(parts[1]).decode("utf-8")
-        except Exception:
-            return value
-    if len(parts) == 3 and parts[1].upper() == "B":
-        charset = parts[0]
-        try:
-            return base64.b64decode(parts[2]).decode(charset)
-        except Exception:
-            return value
-    try:
-        decoded_parts = email.header.decode_header(value)
-        out: list[str] = []
-        for piece, encoding in decoded_parts:
-            if isinstance(piece, bytes):
-                out.append(piece.decode(encoding or "utf-8", errors="replace"))
-            else:
-                out.append(piece)
-        return "".join(out)
-    except Exception:
-        return value
+class MCPClientError(RuntimeError):
+    """A transport, protocol, or JSON-RPC error received by the MCP client."""
+
+    def __init__(self, message: str, *, code: int | None = None, status: int | None = None, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.data = data
+
+
+class MCPInputPending(MCPClientError):
+    """A remote operation needs input the client has not been configured to supply."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        super().__init__("MCP operation requires client input")
+        self.result = result
 
 
 def mcp_request_headers(
@@ -79,55 +94,119 @@ def mcp_request_headers(
     bearer_token: str | None = None,
     trace_context: Any | None = None,
 ) -> dict[str, str]:
-    """Derive standard MCP 2026-07-28 or legacy request headers from a JSON-RPC frame."""
-    headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
+    """Derive Streamable HTTP headers from the request and selected protocol era."""
+    headers = {"Content-Type": "application/json", "Accept": MCP_HTTP_ACCEPT}
     if protocol_version is not None:
         headers["MCP-Protocol-Version"] = protocol_version
-    if session_id:
+    if session_id and protocol_version in SESSION_PROTOCOL_VERSIONS:
         headers["Mcp-Session-Id"] = session_id
     if bearer_token:
         headers["Authorization"] = f"Bearer {bearer_token}"
 
-    data: dict[str, Any] | None = None
+    data: Any = payload
     if isinstance(payload, bytes):
         try:
-            raw_decoded = decode_json(payload)
-            if isinstance(raw_decoded, dict):
-                data = raw_decoded
-        except Exception:
-            pass
-    elif isinstance(payload, Mapping):
-        data = dict(payload)
+            data = decode_json(payload)
+        except ValueError:
+            data = None
+    if isinstance(data, Mapping) and isinstance(method := data.get("method"), str) and method:
+        headers["Mcp-Method"] = method
+        fields = SESSION_NAME_FIELDS if protocol_version in SESSION_PROTOCOL_VERSIONS else MCP_NAME_FIELDS
+        if (field := fields.get(method)) and isinstance(params := data.get("params"), Mapping):
+            value = params.get(field, params.get("task_id") if field == "taskId" else None)
+            if isinstance(value, str) and value:
+                headers["Mcp-Name"] = encode_mcp_header_value(value)
 
-    if data is not None:
-        method = data.get("method")
-        if isinstance(method, str) and method:
-            headers["Mcp-Method"] = method
-            target_field = MCP_NAME_FIELDS.get(method)
-            if target_field:
-                params = data.get("params")
-                if isinstance(params, Mapping):
-                    val = params.get(target_field)
-                    if val is None and target_field == "taskId":
-                        val = params.get("task_id")
-                    if val is not None:
-                        headers["Mcp-Name"] = encode_mcp_header_value(str(val))
-
-    if trace_context is not None and hasattr(trace_context, "format"):
-        inject_w3c_trace_context(trace_context, headers=headers)
-    else:
-        curr = current_agent_context()
-        if curr is not None and getattr(curr, "trace_context", None) is not None:
-            inject_w3c_trace_context(curr.trace_context, headers=headers)
-
+    trace = trace_context
+    if trace is None and (current := current_agent_context()) is not None:
+        trace = current.trace_context
+    if trace is not None and hasattr(trace, "format"):
+        inject_w3c_trace_context(trace, headers=headers)
     return headers
 
 
+def _header(headers: Mapping[str, str], name: str) -> str | None:
+    return next((value for key, value in headers.items() if key.lower() == name), None)
+
+
+async def _events(response: bytes | HttpResponseStream) -> AsyncIterator[tuple[str | None, str]]:
+    if isinstance(response, bytes):
+        for item in sse_events(response):
+            yield item
+        return
+    while (batch := await response.next_events()) is not None:
+        for item in batch:
+            yield item
+
+
+async def _result(
+    response: bytes | HttpResponseStream,
+    *,
+    status: int,
+    headers: Mapping[str, str],
+    req_id: str | int | None,
+    observer: _Observer | None,
+    allow_requests: bool = False,
+) -> dict[str, Any]:
+    if req_id is None and 200 <= status < 300:
+        return {}
+    if "text/event-stream" in (_header(headers, "content-type") or "").lower():
+        async for _, event in _events(response):
+            frame = decode_json(event)
+            if isinstance(frame, dict) and "method" in frame:
+                if (
+                    frame.get("jsonrpc") != "2.0"
+                    or not isinstance(frame["method"], str)
+                    or ("id" in frame and not allow_requests)
+                ):
+                    raise MCPClientError("Unexpected MCP server request", status=status)
+                if observer is not None:
+                    observed = observer(frame)
+                    if inspect.isawaitable(observed):
+                        await observed
+                continue
+            return _response_envelope(frame, status, req_id)
+        raise MCPClientError("MCP event stream ended without a response", status=status)
+    body = response if isinstance(response, bytes) else await response.read()
+    try:
+        envelope = decode_json(body)
+    except ValueError:
+        raise MCPClientError("Invalid MCP response body", status=status) from None
+    return _response_envelope(envelope, status, req_id)
+
+
+def _response_envelope(frame: Any, status: int, req_id: str | int | None) -> dict[str, Any]:
+    if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+        raise MCPClientError("Invalid MCP JSON-RPC envelope", status=status)
+    if "error" in frame:
+        error = frame["error"]
+        if (
+            not isinstance(error, dict)
+            or type(error.get("code")) is not int
+            or not isinstance(error.get("message"), str)
+            or frame.get("id") not in (None, req_id)
+            or "result" in frame
+        ):
+            raise MCPClientError("Invalid MCP JSON-RPC error", status=status)
+        raise MCPClientError(error["message"], code=error["code"], status=status, data=error.get("data"))
+    if not 200 <= status < 300:
+        raise MCPClientError(f"MCP HTTP error {status}", status=status)
+    if (
+        type(frame.get("id")) is not type(req_id)
+        or frame.get("id") != req_id
+        or not isinstance(result := frame.get("result"), dict)
+    ):
+        raise MCPClientError("Invalid MCP JSON-RPC response", status=status)
+    return result
+
+
 class MCPStreamableHttpClient:
-    """Async client for interacting with remote MCP servers."""
+    """Call stateless MCP by default and negotiate session revisions explicitly.
+
+    Without ``transport`` or ``client`` the instance owns one native pooled HTTP client shared by
+    every event loop. Call ``aclose`` or use the instance as an asynchronous context manager to
+    release it.
+    """
 
     def __init__(
         self,
@@ -136,134 +215,492 @@ class MCPStreamableHttpClient:
         bearer_token: str | None = None,
         timeout_s: float = 30.0,
         transport: Callable[..., Any] | None = None,
+        *,
+        mode: MCPMode | None = None,
+        session_id: str | None = None,
+        client: AsyncHttpClient | None = None,
+        client_info: Mapping[str, Any] | None = None,
+        client_capabilities: Mapping[str, Any] | None = None,
+        input_handlers: Mapping[str, _InputHandler] | None = None,
+        max_input_rounds: int = 10,
+        on_notification: _Observer | None = None,
+        token_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
+        if protocol_version not in (MCP_PROTOCOL_VERSION, *SESSION_PROTOCOL_VERSIONS):
+            raise ValueError("Unsupported MCP client protocol version")
+        if client is not None and client.follow_redirects:
+            raise ValueError("MCP client requires an HTTP client that does not follow redirects")
+        if max_input_rounds < 0 or timeout_s <= 0:
+            raise ValueError("MCP client requires a positive timeout and nonnegative input round limit")
         self.base_url = base_url
-        self.protocol_version = protocol_version
+        mode = mode or ("session" if protocol_version in SESSION_PROTOCOL_VERSIONS or session_id else "stateless")
+        if mode not in ("stateless", "session", "auto"):
+            raise ValueError("Unknown MCP client mode")
+        self._mode = mode
+        self._session_mode = mode == "session"
+        self.protocol_version = (
+            MCP_SESSION_PROTOCOL_VERSION
+            if self._session_mode and protocol_version == MCP_PROTOCOL_VERSION
+            else protocol_version
+        )
+        if not self._session_mode and protocol_version != MCP_PROTOCOL_VERSION:
+            raise ValueError("Use session mode with an MCP revision before 2026-07-28")
         self.bearer_token = bearer_token
         self.timeout_s = timeout_s
         self.transport = transport
-        self.session_id: str | None = None
+        self.session_id = session_id if self._session_mode else None
+        self._client = client
+        self._owned_client: AsyncHttpClient | None = None
+        self._client_info = (
+            dict(client_info) if client_info is not None else {"name": "vertebra", "version": __version__}
+        )
+        self._capabilities = dict(client_capabilities or {})
+        self._handlers = dict(input_handlers or {})
+        for method, capability in _INPUT_CAPABILITIES.items():
+            if method in self._handlers:
+                self._capabilities.setdefault(capability, {"form": {}} if capability == "elicitation" else {})
+        self._max_input_rounds = max_input_rounds
+        self._on_notification = on_notification
+        self._token_provider = token_provider
+        self._headers = dict(headers or {})
+        self._initial_result: dict[str, Any] | None = {} if self.session_id else None
+        self._connected = mode == "stateless" or self.session_id is not None
+        self._start_lock = anyio.Lock()
+        self._tool_headers: dict[str, MCPParameterHeaders] = {}
+        self._invalid_tools: set[str] = set()
+        self._server_capabilities: dict[str, Any] | None = None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    def _http_client(self) -> AsyncHttpClient:
+        """Return the injected client or the one native client this instance owns."""
+        if self._client is not None:
+            return self._client
+        if self._owned_client is None:
+            self._owned_client = AsyncHttpClient(
+                connect_timeout_s=self.timeout_s, read_timeout_s=self.timeout_s, follow_redirects=False
+            )
+        return self._owned_client
+
+    async def _current_bearer_token(self) -> str | None:
+        token = self._token_provider() if self._token_provider is not None else self.bearer_token
+        return await token if inspect.isawaitable(token) else token
+
+    async def _exchange(
+        self,
+        method: str,
+        params: dict[str, Any],
+        req_id: str | int | None,
+        *,
+        handshake: bool = False,
+    ) -> tuple[dict[str, Any], str | None]:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
+        if req_id is not None:
+            payload["id"] = req_id
+        version = None if handshake else self.protocol_version
+        token = await self._current_bearer_token()
+        headers = mcp_request_headers(payload, protocol_version=version, session_id=self.session_id, bearer_token=token)
+        if not self._session_mode:
+            if "_meta" in params and not isinstance(params["_meta"], dict):
+                raise ValueError("MCP request metadata must be an object")
+            meta = stateless_request_meta(
+                client_info=self._client_info or None,
+                capabilities=self._capabilities,
+                protocol_version=self.protocol_version,
+            )
+            params = {**params, "_meta": {**params.get("_meta", {}), **meta}}
+            if "traceparent" in headers:
+                params["_meta"]["traceparent"] = headers["traceparent"]
+            payload["params"] = params
+            if method == "tools/call" and isinstance(name := params.get("name"), str):
+                if name in self._invalid_tools:
+                    raise MCPClientError("Cannot call a tool with invalid MCP tool header annotations")
+                headers.update(mcp_parameter_headers(self._tool_headers.get(name, ()), params.get("arguments") or {}))
+        headers = self._wire_headers(headers)
+        body = encode_json_bytes(payload)
+        if self.transport is not None:
+            raw = self.transport(self.base_url, headers, body)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
+            result = await self._read(content, status, response_headers, req_id)
+            return result, _header(response_headers, "mcp-session-id")
+        return await self._request_stream(self._http_client(), headers, body, req_id)
+
+    def _wire_headers(self, protocol_headers: dict[str, str]) -> dict[str, str]:
+        names = {key.lower() for key in protocol_headers}
+        return {
+            **{
+                key: value
+                for key, value in self._headers.items()
+                if key.lower() not in names
+                and key.lower() not in {"mcp-session-id", "mcp-protocol-version", "mcp-name"}
+                and not key.lower().startswith("mcp-param-")
+            },
+            **protocol_headers,
+        }
+
+    async def _request_stream(
+        self,
+        client: AsyncHttpClient,
+        headers: dict[str, str],
+        body: bytes,
+        req_id: str | int | None,
+    ) -> tuple[dict[str, Any], str | None]:
+        async with await client.stream("POST", self.base_url, headers=headers, body=body) as response:
+            response_headers = dict(response.headers)
+            result = await self._read(response, response.status, response_headers, req_id)
+            return result, _header(response_headers, "mcp-session-id")
+
+    async def _read(
+        self,
+        response: bytes | HttpResponseStream,
+        status: int,
+        headers: Mapping[str, str],
+        req_id: str | int | None,
+    ) -> dict[str, Any]:
+        return await _result(
+            response,
+            status=status,
+            headers=headers,
+            req_id=req_id,
+            observer=self._on_notification,
+            allow_requests=self._session_mode,
+        )
+
+    async def _prepare(self) -> dict[str, Any] | None:
+        if self._connected:
+            return None
+        async with self._start_lock:
+            if self._connected:
+                return None
+            if not self._session_mode:
+                try:
+                    discovery, _ = await self._exchange("server/discover", {}, secrets.token_hex(8))
+                except MCPClientError as error:
+                    supported = error.data.get("supported", ()) if isinstance(error.data, dict) else ()
+                    session_version = (
+                        next((v for v in SESSION_PROTOCOL_VERSIONS if v in supported), None)
+                        if isinstance(supported, (list, tuple))
+                        else None
+                    )
+                    if error.code == -32022 and session_version:
+                        self.protocol_version = session_version
+                    elif error.status == 400 and error.code not in _STATELESS_ERRORS:
+                        self.protocol_version = MCP_SESSION_PROTOCOL_VERSION
+                    else:
+                        raise
+                    self._session_mode = True
+                else:
+                    self._set_server_capabilities(discovery, discovery=True)
+                    self._connected = True
+                    return discovery
+            result, session = await self._exchange(
+                "initialize",
+                {
+                    "protocolVersion": self.protocol_version,
+                    "capabilities": {
+                        name: value
+                        for name, value in self._capabilities.items()
+                        if name not in _INPUT_CAPABILITIES.values()
+                    },
+                    "clientInfo": self._client_info or {"name": "vertebra", "version": __version__},
+                },
+                secrets.token_hex(8),
+                handshake=True,
+            )
+            negotiated = result.get("protocolVersion")
+            if negotiated not in SESSION_PROTOCOL_VERSIONS:
+                raise MCPClientError("Unsupported session MCP revision selected by server")
+            self.protocol_version = negotiated
+            self.session_id = session
+            await self._exchange("notifications/initialized", {}, None)
+            self._set_server_capabilities(result)
+            self._initial_result = result
+            self._connected = True
+            return result
 
     async def call(
         self,
         method: str,
         params: dict[str, Any] | None = None,
-        req_id: Any = None,
+        req_id: str | int | None = None,
+        *,
+        drive_inputs: bool = True,
     ) -> dict[str, Any]:
-        """Send a JSON-RPC 2.0 request frame to the MCP server."""
-        actual_id = req_id if req_id is not None else secrets.token_hex(8)
-        payload_dict: dict[str, Any] = {
-            "jsonrpc": "2.0",
-            "id": actual_id,
-            "method": method,
-            "params": params or {},
-        }
-        body_bytes = encode_json_bytes(payload_dict)
-        headers = mcp_request_headers(
-            payload_dict,
-            protocol_version=self.protocol_version,
-            session_id=self.session_id,
-            bearer_token=self.bearer_token,
-        )
+        """Send a JSON-RPC request and drive its request-local input continuations."""
+        with anyio.fail_after(self.timeout_s):
+            discovery = await self._prepare()
+            if method == "server/discover" and (discovery is not None or self._session_mode):
+                return discovery if discovery is not None else self._initial_result or {}
+            return await self._call_ready(method, params or {}, req_id, drive_inputs)
 
-        if self.transport is not None:
-            resp = self.transport(self.base_url, headers, body_bytes)
-            if hasattr(resp, "__await__"):
-                resp = await resp
-            if isinstance(resp, tuple):
-                _, resp_headers, resp_body = resp
-            else:
-                resp_headers, resp_body = {}, resp
-        else:
-            _, resp_headers, resp_body = await anyio.to_thread.run_sync(
-                _default_http_request,
-                self.base_url,
-                headers,
-                body_bytes,
-                self.timeout_s,
-            )
+    async def _call_ready(
+        self,
+        method: str,
+        base: dict[str, Any],
+        req_id: str | int | None,
+        drive_inputs: bool,
+    ) -> dict[str, Any]:
+        params = base
+        refreshed_schema = False
+        for attempt in range(self._max_input_rounds + 1):
+            try:
+                result, _ = await self._exchange(
+                    method, params, req_id if attempt == 0 and req_id is not None else secrets.token_hex(8)
+                )
+            except MCPClientError as error:
+                if self._session_mode or method != "tools/call" or error.code != -32020 or refreshed_schema:
+                    raise
+                refreshed_schema = True
+                await self._refresh_tool(base.get("name"))
+                result, _ = await self._exchange(method, params, secrets.token_hex(8))
+            kind = result.get("resultType", "complete")
+            if kind == "complete":
+                if method == "tools/list":
+                    self._remember_tools(result)
+                elif method == "server/discover":
+                    self._set_server_capabilities(result, discovery=True)
+                return result
+            if kind == "task" and self._has_client_extension(_TASKS):
+                self._task_record(result)
+                return result
+            if kind != "input_required" or method not in _INPUT_METHODS or self._session_mode:
+                raise MCPClientError("Unexpected MCP result type")
+            if not drive_inputs:
+                return result
+            if attempt == self._max_input_rounds:
+                raise MCPClientError("MCP input round limit exceeded")
+            if "requestState" in result and not isinstance(result["requestState"], str):
+                raise MCPClientError("Invalid MCP requestState")
+            if "requestState" not in result and not result.get("inputRequests"):
+                raise MCPClientError("MCP input result is missing continuation data")
+            params = {key: value for key, value in base.items() if key not in {"requestState", "inputResponses"}}
+            if "inputRequests" in result:
+                params["inputResponses"] = await self._resolve_inputs(result["inputRequests"], result)
+            if "requestState" in result:
+                params["requestState"] = result["requestState"]
+        raise AssertionError("unreachable")
 
-        sid = resp_headers.get("Mcp-Session-Id") or resp_headers.get("mcp-session-id")
-        if sid:
-            self.session_id = sid
+    async def _resolve_inputs(self, raw: Any, result: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise MCPClientError("Invalid MCP inputRequests")
+        requests: dict[str, MCPInputRequest] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str) or not isinstance(value, dict) or "id" in value or "jsonrpc" in value:
+                raise MCPClientError("Invalid MCP input request")
+            request = msgspec.convert(value, MCPInputRequest)
+            if request.method not in self._handlers:
+                raise MCPInputPending(result)
+            _check_request(request, self._capabilities)
+            requests[key] = request
+        responses = {}
+        for key, request in requests.items():
+            reply = self._handlers[request.method](request.params or {})
+            if inspect.isawaitable(reply):
+                reply = await reply
+            responses[key] = _check_response(request, dict(reply))
+        return responses
 
-        parsed = decode_json(resp_body)
-        if isinstance(parsed, dict) and "error" in parsed:
-            raise RuntimeError(f"MCP error {parsed['error'].get('code')}: {parsed['error'].get('message')}")
-        if isinstance(parsed, dict) and "result" in parsed:
-            res_val = parsed["result"]
-            return dict(res_val) if isinstance(res_val, dict) else {"value": res_val}
-        return dict(parsed) if isinstance(parsed, dict) else {}
+    def _remember_tools(self, result: dict[str, Any]) -> None:
+        if not isinstance(tools := result.get("tools"), list):
+            raise MCPClientError("MCP tools/list did not return a tool array")
+        if self._session_mode:
+            return
+        valid = []
+        for tool in tools:
+            if not isinstance(tool, dict) or not isinstance(name := tool.get("name"), str):
+                continue
+            try:
+                self._tool_headers[name] = compile_mcp_parameter_headers(tool.get("inputSchema") or {})
+            except (ValueError, AttributeError):
+                self._tool_headers.pop(name, None)
+                self._invalid_tools.add(name)
+                continue
+            self._invalid_tools.discard(name)
+            valid.append(tool)
+        result["tools"] = valid
+
+    async def _refresh_tool(self, name: Any) -> None:
+        if isinstance(name, str):
+            self._tool_headers.pop(name, None)
+        cursor: str | None = None
+        seen: set[str] = set()
+        while True:
+            page, _ = await self._exchange("tools/list", {"cursor": cursor} if cursor else {}, secrets.token_hex(8))
+            self._remember_tools(page)
+            cursor = page.get("nextCursor")
+            if name in self._tool_headers or not isinstance(cursor, str) or not cursor or cursor in seen:
+                return
+            seen.add(cursor)
+
+    def _set_server_capabilities(self, result: dict[str, Any], *, discovery: bool = False) -> None:
+        versions = result.get("supportedVersions")
+        value = result.get("capabilities")
+        if discovery and (
+            result.get("resultType", "complete") != "complete"
+            or not isinstance(versions, list)
+            or self.protocol_version not in versions
+            or not isinstance(value, dict)
+        ):
+            raise MCPClientError("Invalid MCP server/discover result")
+        if isinstance(value, dict):
+            self._server_capabilities = value
+
+    def _has_client_extension(self, extension: str) -> bool:
+        extensions = self._capabilities.get("extensions")
+        return isinstance(extensions, dict) and isinstance(extensions.get(extension), dict)
+
+    async def discover(self) -> dict[str, Any]:
+        """Read the server's advertised protocol revisions and capabilities."""
+        return await self.call("server/discover")
 
     async def initialize(self) -> dict[str, Any]:
-        """Perform initialize protocol handshake."""
-        return await self.call("initialize", {"protocolVersion": self.protocol_version})
+        """Discover a stateless peer or initialize the selected session transport."""
+        return await self.discover()
+
+    async def aclose(self) -> None:
+        """Terminate an initialized session, then close the native client this instance created.
+
+        An injected client is never closed. A later call creates a new owned client, and a second
+        ``aclose`` does nothing.
+        """
+        try:
+            await self._end_session()
+        finally:
+            owned, self._owned_client = self._owned_client, None
+            if owned is not None:
+                owned.close()
+
+    async def _end_session(self) -> None:
+        session = self.session_id if self._session_mode else None
+        if session is None:
+            return
+        client = None if self.transport is not None and self._client is None else self._http_client()
+        token = await self._current_bearer_token() if client is not None else None
+        headers = self._wire_headers(
+            mcp_request_headers({}, protocol_version=self.protocol_version, session_id=session, bearer_token=token)
+        )
+        if client is not None:
+            response = await client.request("DELETE", self.base_url, headers=headers)
+            if response.status not in (404, 405):
+                response.raise_for_status()
+        self.session_id = None
+        self._connected = False
+        self._initial_result = None
 
     async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
-        """Retrieve list of registered tools."""
-        params = {"cursor": cursor} if cursor else {}
-        return await self.call("tools/list", params)
+        """Retrieve registered tools and their routing annotations."""
+        return await self.call("tools/list", {"cursor": cursor} if cursor else {})
 
     async def call_tool(
         self,
         name: str,
         arguments: dict[str, Any] | None = None,
         _meta: dict[str, Any] | None = None,
+        *,
+        input_schema: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Execute a tool call on the remote server."""
+        """Execute a named remote tool."""
+        if input_schema is not None:
+            self._tool_headers[name] = compile_mcp_parameter_headers(input_schema)
         params: dict[str, Any] = {"name": name, "arguments": arguments or {}}
         if _meta:
             params["_meta"] = _meta
         return await self.call("tools/call", params)
 
     async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
-        """Retrieve list of static resources."""
-        params = {"cursor": cursor} if cursor else {}
-        return await self.call("resources/list", params)
+        """Retrieve available resources."""
+        return await self.call("resources/list", {"cursor": cursor} if cursor else {})
 
     async def read_resource(self, uri: str) -> dict[str, Any]:
-        """Read content of a resource URI."""
+        """Read a resource by URI."""
         return await self.call("resources/read", {"uri": uri})
 
     async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
-        """Retrieve list of prompt templates."""
-        params = {"cursor": cursor} if cursor else {}
-        return await self.call("prompts/list", params)
+        """Retrieve available prompts."""
+        return await self.call("prompts/list", {"cursor": cursor} if cursor else {})
 
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Instantiate a prompt template."""
+        """Get a prompt with optional arguments."""
         return await self.call("prompts/get", {"name": name, "arguments": arguments or {}})
 
-    async def list_skills(self) -> dict[str, Any]:
-        """Retrieve list of available progressive skills."""
-        return await self.call("skills/list", {})
+    async def _require_skills(self) -> None:
+        if self._mode == "auto" and not self._connected:
+            await self.discover()
+        if self._session_mode:
+            return
+        if self._server_capabilities is None:
+            await self.discover()
+        extensions = (self._server_capabilities or {}).get("extensions")
+        if not isinstance(extensions, dict) or not isinstance(extensions.get(_SKILLS), dict):
+            raise MCPClientError("The MCP peer did not advertise the Skills extension")
+
+    async def list_skills(self, cursor: str | None = None) -> dict[str, Any]:
+        """List the peer's advertised skills."""
+        await self._require_skills()
+        return await self.call("skills/list", {"cursor": cursor} if cursor else {})
 
     async def get_skill(self, name: str) -> dict[str, Any]:
-        """Retrieve full details of a specific skill."""
-        return await self.call("skills/get", {"name": name})
+        """Get a skill by its SKILL.md URI, or by name on a session revision."""
+        await self._require_skills()
+        return await self.call("skills/get", {"name" if self._session_mode else "uri": name})
 
+    @staticmethod
+    def _task_record(value: dict[str, Any]) -> MCPTask:
+        task = value.get("task", value)
+        if (
+            not isinstance(task, dict)
+            or not isinstance(task.get("taskId"), str)
+            or task.get("status")
+            not in {
+                "working",
+                "input_required",
+                "completed",
+                "failed",
+                "cancelled",
+            }
+        ):
+            raise MCPClientError("Invalid MCP task result")
+        return cast(MCPTask, task)
 
-def _default_http_request(
-    url: str,
-    headers: dict[str, str],
-    body: bytes,
-    timeout_s: float,
-) -> tuple[int, dict[str, str], bytes]:
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            resp_headers = dict(resp.headers)
-            resp_bytes = resp.read()
-            return resp.status, resp_headers, resp_bytes
-    except urllib.error.HTTPError as exc:
-        resp_headers = dict(exc.headers)
-        resp_bytes = exc.read()
-        return exc.code, resp_headers, resp_bytes
+    async def get_task(self, task_id: str) -> MCPTask:
+        """Get the structured state of an MCP task."""
+        return self._task_record(await self.call("tasks/get", {"taskId": task_id}))
 
+    async def update_task(self, task_id: str, input_responses: dict[str, Any]) -> dict[str, Any]:
+        """Submit task input and return the server acknowledgement."""
+        if self._mode == "auto" and not self._connected:
+            await self.discover()
+        key = "inputs" if self._session_mode else "inputResponses"
+        return await self.call("tasks/update", {"taskId": task_id, key: input_responses})
 
-__all__ = [
-    "MCPStreamableHttpClient",
-    "decode_mcp_header_value",
-    "encode_mcp_header_value",
-    "mcp_request_headers",
-]
+    async def cancel_task(self, task_id: str) -> dict[str, Any]:
+        """Cancel a task and return the server acknowledgement."""
+        return await self.call("tasks/cancel", {"taskId": task_id})
+
+    async def poll_task(self, task_id: str, *, on_task: Callable[[MCPTask], Any] | None = None) -> MCPTask:
+        """Poll to termination and answer each advertised input key at most once."""
+        submitted: set[str] = set()
+        with anyio.fail_after(self.timeout_s):
+            while True:
+                task = await self.get_task(task_id)
+                if on_task is not None:
+                    observed = on_task(task)
+                    if inspect.isawaitable(observed):
+                        await observed
+                if task["status"] in {"completed", "failed", "cancelled"}:
+                    return task
+                requests = task.get("inputRequests") if task["status"] == "input_required" else None
+                if isinstance(requests, dict):
+                    outstanding = {key: request for key, request in requests.items() if key not in submitted}
+                    if outstanding:
+                        await self.update_task(task_id, await self._resolve_inputs(outstanding, dict(task)))
+                        submitted.update(outstanding)
+                interval = task.get("pollIntervalMs")
+                await anyio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)

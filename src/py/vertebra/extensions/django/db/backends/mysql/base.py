@@ -23,30 +23,16 @@ if TYPE_CHECKING:
     from django.db.backends.mysql.schema import DatabaseSchemaEditor as MySQLDatabaseSchemaEditor
     from django.db.backends.mysql.validation import DatabaseValidation as MySQLDatabaseValidation
 else:
-    BaseDatabaseWrapper = ensure_module(
-        "django.db.backends.base.base", package="django", extra="django"
-    ).BaseDatabaseWrapper
-    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django", extra="django")
+    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
+    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django")
     BaseDatabaseIntrospection = _introspection_mod.BaseDatabaseIntrospection
     TableInfo = _introspection_mod.TableInfo
-    MySQLDatabaseClient = ensure_module(
-        "django.db.backends.mysql.client", package="django", extra="django"
-    ).DatabaseClient
-    MySQLDatabaseCreation = ensure_module(
-        "django.db.backends.mysql.creation", package="django", extra="django"
-    ).DatabaseCreation
-    MySQLDatabaseFeatures = ensure_module(
-        "django.db.backends.mysql.features", package="django", extra="django"
-    ).DatabaseFeatures
-    MySQLDatabaseOperations = ensure_module(
-        "django.db.backends.mysql.operations", package="django", extra="django"
-    ).DatabaseOperations
-    MySQLDatabaseSchemaEditor = ensure_module(
-        "django.db.backends.mysql.schema", package="django", extra="django"
-    ).DatabaseSchemaEditor
-    MySQLDatabaseValidation = ensure_module(
-        "django.db.backends.mysql.validation", package="django", extra="django"
-    ).DatabaseValidation
+    MySQLDatabaseClient = ensure_module("django.db.backends.mysql.client", package="django").DatabaseClient
+    MySQLDatabaseCreation = ensure_module("django.db.backends.mysql.creation", package="django").DatabaseCreation
+    MySQLDatabaseFeatures = ensure_module("django.db.backends.mysql.features", package="django").DatabaseFeatures
+    MySQLDatabaseOperations = ensure_module("django.db.backends.mysql.operations", package="django").DatabaseOperations
+    MySQLDatabaseSchemaEditor = ensure_module("django.db.backends.mysql.schema", package="django").DatabaseSchemaEditor
+    MySQLDatabaseValidation = ensure_module("django.db.backends.mysql.validation", package="django").DatabaseValidation
 
 __all__ = ("DatabaseWrapper",)
 

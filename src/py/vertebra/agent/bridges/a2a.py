@@ -106,7 +106,7 @@ class A2AAgentBridge:
                 target_name = str(message.metadata["skill_id"])
 
             for part in message.parts:
-                if isinstance(part, DataPart) and part.data:
+                if isinstance(part, DataPart) and isinstance(part.data, dict):
                     if "tool" in part.data:
                         target_name = str(part.data["tool"])
                     if "arguments" in part.data and isinstance(part.data["arguments"], dict):
@@ -116,8 +116,8 @@ class A2AAgentBridge:
                 elif isinstance(part, TextPart) and not target_args and part.text:
                     target_args = {"prompt": part.text}
 
-            if not target_name and mcp_service.registry.list_tools():
-                target_name = mcp_service.registry.list_tools()[0].name
+            if not target_name and (available_tools := mcp_service.registry.list_tools(exposure="a2a")):
+                target_name = available_tools[0].name
 
             if not target_name:
                 reply = Message(
@@ -159,10 +159,12 @@ class A2AAgentBridge:
                 )
                 return status, (artifact,)
 
-            if mcp_service.registry.get_tool(target_name) is not None:
+            spec = mcp_service.registry.get_spec(target_name)
+            if spec is not None and "a2a" in spec.exposure:
                 resp = await mcp_service.handle_tool_call(
                     {"name": target_name, "arguments": target_args, "callId": f"call_{task_id}"},
                     context=context,
+                    exposure="a2a",
                 )
                 artifact = Artifact(
                     artifact_id=f"art-{secrets.token_hex(4)}",
@@ -201,7 +203,6 @@ class A2AAgentBridge:
             path=path,
             base_url=base_url,
             agent_card=card,
-            allow_insecure_webhooks=True,
         )
 
         return A2AService(

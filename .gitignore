@@ -91,3 +91,4 @@ tools/pgo/.profiles/
 # POC archive — local reference only
 scratch/
 src/py/vertebra/server/_js/bundle/
+.litestar.json

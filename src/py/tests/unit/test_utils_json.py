@@ -31,6 +31,7 @@ from vertebra.typing import (
     ImproperConfigurationError,
     MissingDependencyError,
 )
+from vertebra.utils import serializers
 from vertebra.utils.serializers import (
     MsgPackSerializer,
     ZeroCopyCodecRegistry,
@@ -42,6 +43,7 @@ from vertebra.utils.serializers import (
     encode_grpc_frame_into,
     encode_json,
     encode_json_bytes,
+    encode_json_sorted,
     encode_msgpack_bytes,
     encode_msgpack_into,
     get_default_json_serializer,
@@ -141,6 +143,55 @@ def test_decode_json_string() -> None:
     data = '{"a":1}'
     decoded = decode_json(data)
     assert decoded == {"a": 1}
+
+
+class _UnorderedStruct(msgspec.Struct):
+    b: int
+    a: dict[str, int]
+
+
+def _recursively_key_sorted(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _recursively_key_sorted(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_recursively_key_sorted(item) for item in value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"b": 1, "a": 2},
+        {"z": {"y": {"x": 1, "w": 2}, "b": [3, 2, 1]}, "a": None},
+        {"items": [{"b": 1, "a": [{"d": 1, "c": 2}]}, {"z": 0, "m": {"k": 1, "j": 2}}]},
+        [{"b": 1, "a": 2}, [{"d": 3, "c": 4}]],
+        {"é": 1, "z": 2, "a": 3, "Z": 4, "ß": 5, "日本": 6, "\U0001f600": 7, "￿": 8, "": 9},
+        {"outer": {"ñ": {"β": 1, "α": 2}, "n": [{"ж": 1, "д": 2}]}},
+    ],
+    ids=["flat", "nested-dicts", "dicts-in-lists", "top-level-list", "non-ascii-keys", "nested-non-ascii"],
+)
+def test_encode_json_sorted_matches_recursive_key_sort(data: Any) -> None:
+    """Verify encode_json_sorted equals encode_json_bytes of a recursively key-sorted copy."""
+    encoded = encode_json_sorted(data)
+    assert encoded == encode_json_bytes(_recursively_key_sorted(data))
+    assert decode_json(encoded) == data
+
+
+def test_encode_json_sorted_orders_struct_fields() -> None:
+    """Verify struct fields and nested mapping keys encode in sorted order."""
+    value = _UnorderedStruct(b=1, a={"d": 2, "c": 3})
+    assert encode_json_bytes(value) == b'{"b":1,"a":{"d":2,"c":3}}'
+    assert encode_json_sorted(value) == b'{"a":{"c":3,"d":2},"b":1}'
+    assert encode_json_sorted({"z": MyData(name="ada", age=36)}) == b'{"z":{"age":36,"name":"ada"}}'
+
+
+def test_encode_json_sorted_is_exported() -> None:
+    """Verify the serializers package exports encode_json_sorted and shares the enc_hook error."""
+    assert "encode_json_sorted" in serializers.__all__
+    assert serializers.encode_json_sorted is encode_json_sorted
+    assert get_default_json_serializer().encode_sorted({"b": 1, "a": 2}) == b'{"a":2,"b":1}'
+    with pytest.raises(TypeError, match="unsupported JSON value: object"):
+        encode_json_sorted({"value": object()})
 
 
 def test_msgpack_roundtrip_basic_and_memoryview() -> None:

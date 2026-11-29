@@ -91,15 +91,59 @@ class JSONRPCException(Exception):
 type HandlerCallable = Callable[..., Coroutine[Any, Any, Any] | Any]
 
 
+class CallableShape(msgspec.Struct, frozen=True, gc=False):
+    """Call shape of a handler or callback, computed once at registration."""
+
+    positional: tuple[str, ...] = ()
+    """Names of parameters that accept a positional argument, in order."""
+    has_varargs: bool = False
+    """Whether the callable declares ``*args``."""
+    parameters: frozenset[str] = frozenset()
+    """Names of every declared parameter."""
+    context_names: tuple[str, ...] = ()
+    """Parameters named ``context`` or annotated with a class named ``AgentContext``."""
+
+
+UNKNOWN_CALL_SHAPE = CallableShape()
+"""Shape ``callable_shape`` returns when the signature is unavailable; compare with ``is``."""
+_POSITIONAL_KINDS = frozenset({inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD})
+
+
+def callable_shape(fn: Callable[..., Any]) -> CallableShape:
+    """Return the call shape of ``fn`` from one ``inspect.signature`` call.
+
+    Args:
+        fn: Handler or callback to inspect.
+
+    Returns:
+        The call shape, or ``UNKNOWN_CALL_SHAPE`` itself when the signature is unavailable.
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return UNKNOWN_CALL_SHAPE
+    params = sig.parameters
+    return CallableShape(
+        positional=tuple(name for name, p in params.items() if p.kind in _POSITIONAL_KINDS),
+        has_varargs=any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params.values()),
+        parameters=frozenset(params),
+        context_names=tuple(
+            name
+            for name, p in params.items()
+            if name == "context" or getattr(p.annotation, "__name__", None) == "AgentContext"
+        ),
+    )
+
+
 class JSONRPCRouter:
     """Dispatches JSON-RPC 2.0 single and batch requests to registered handlers."""
 
     def __init__(self) -> None:
-        self._handlers: dict[str, HandlerCallable] = {}
+        self._handlers: dict[str, tuple[HandlerCallable, CallableShape]] = {}
 
     def register(self, method: str, handler: HandlerCallable) -> None:
-        """Register a handler function for a JSON-RPC method."""
-        self._handlers[method] = handler
+        """Register a handler function for a JSON-RPC method and store its call shape."""
+        self._handlers[method] = (handler, callable_shape(handler))
 
     def has_method(self, method: str) -> bool:
         """Return True when a handler is registered for the specified method."""
@@ -111,8 +155,8 @@ class JSONRPCRouter:
         context: Any = None,
     ) -> dict[str, Any] | None:
         """Dispatch a single JSON-RPC request and return the response dictionary or None."""
-        handler = self._handlers.get(request.method)
-        if handler is None:
+        entry = self._handlers.get(request.method)
+        if entry is None:
             if request.is_notification:
                 return None
             return {
@@ -125,7 +169,7 @@ class JSONRPCRouter:
             }
 
         try:
-            result = await self._invoke_handler(handler, request.params, context)
+            result = await self._invoke_handler(entry[0], entry[1], request.params, context)
             if request.is_notification:
                 return None
             return {"jsonrpc": "2.0", "id": request.id, "result": result}
@@ -244,6 +288,7 @@ class JSONRPCRouter:
     async def _invoke_handler(
         self,
         handler: HandlerCallable,
+        shape: CallableShape,
         params: Any,
         context: Any,
     ) -> Any:
@@ -253,25 +298,14 @@ class JSONRPCRouter:
         parameter and unpacked as keyword arguments otherwise. Nested ``params`` keys are never
         unwrapped.
         """
-        sig = inspect.signature(handler)
-        kwargs: dict[str, Any] = {}
-        accepts_context = "context" in sig.parameters or any(
-            p.annotation.__name__ == "AgentContext"
-            for p in sig.parameters.values()
-            if hasattr(p.annotation, "__name__")
+        kwargs: dict[str, Any] = (
+            dict.fromkeys(shape.context_names, context) if context is not None and shape.context_names else {}
         )
-
-        if accepts_context and context is not None:
-            for p_name, p in sig.parameters.items():
-                if p_name == "context" or (
-                    hasattr(p.annotation, "__name__") and p.annotation.__name__ == "AgentContext"
-                ):
-                    kwargs[p_name] = context
 
         if params is None:
             result = handler(**kwargs) if kwargs else handler()
         elif isinstance(params, dict):
-            if "params" in sig.parameters:
+            if "params" in shape.parameters:
                 result = handler(params=params, **kwargs)
             else:
                 call_kwargs = dict(params)
@@ -288,6 +322,7 @@ class JSONRPCRouter:
 
 
 __all__ = [
+    "CallableShape",
     "FRAME_KIND_BATCH_REQUEST",
     "FRAME_KIND_NOTIFICATION",
     "FRAME_KIND_RESPONSE",
@@ -302,4 +337,6 @@ __all__ = [
     "JSONRPCRouter",
     "METHOD_NOT_FOUND",
     "PARSE_ERROR",
+    "UNKNOWN_CALL_SHAPE",
+    "callable_shape",
 ]

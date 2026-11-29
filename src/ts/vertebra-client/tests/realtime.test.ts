@@ -3,6 +3,12 @@ import { HttpClient } from "../src/client/client";
 import { HotReloadClient, initHotReload } from "../src/hmr/index";
 import { SseClient, WebSocketClient } from "../src/index";
 import { BoundedKeySet } from "../src/internal/lru_set";
+import type {
+  PubSubWireFrame,
+  WebSocketClientOptions,
+  WebSocketConnection,
+  WebSocketConnectOptions,
+} from "../src/websocket";
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -101,6 +107,10 @@ class MockWebSocket {
 
   simulateMessage(payload: unknown): void {
     const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+    this.onmessage?.(new MessageEvent("message", { data }));
+  }
+
+  simulateBinary(data: ArrayBuffer = new ArrayBuffer(1)): void {
     this.onmessage?.(new MessageEvent("message", { data }));
   }
 }
@@ -224,6 +234,99 @@ describe("SseClient & WebSocketClient", () => {
     wsClient.close();
   });
 
+  it("acquires one fresh ticket for an attempt and never exposes it as the negotiated protocol", async () => {
+    const getAuthTicket = vi.fn().mockResolvedValueOnce("first_123").mockResolvedValueOnce("second-456");
+    const client = new WebSocketClient("wss://api.example.com/live/room", {
+      getAuthTicket,
+      protocols: ["custom.v1"],
+      baseDelayMs: 10,
+    });
+    client.subscribe("room", () => {});
+    client.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getAuthTicket).toHaveBeenCalledTimes(1);
+    const first = MockWebSocket.instances[0];
+    if (!first) throw new Error("expected the first ticket connection");
+    expect(first.url).toBe("wss://api.example.com/live/room");
+    expect(first.protocols).toEqual(["custom.v1", "vertebra.livestate.v1", "vertebra.ticket.first_123"]);
+    first.simulateOpen("custom.v1");
+    expect(client.getNegotiatedSubprotocol()).toBe("custom.v1");
+    first.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const second = MockWebSocket.instances[1];
+    if (!second) throw new Error("expected a reconnected WebSocket");
+    expect(second.protocols).toEqual(["custom.v1", "vertebra.livestate.v1", "vertebra.ticket.second-456"]);
+    second.simulateOpen("vertebra.ticket.second-456");
+    expect(client.isConnected()).toBe(false);
+    expect(client.getNegotiatedSubprotocol()).toBe("");
+    client.close();
+  });
+
+  it("aborts pending tickets on close and prevents a late obsolete connection", async () => {
+    let release: (ticket: string) => void = () => {};
+    const getAuthTicket = vi.fn(
+      (_signal: AbortSignal) =>
+        new Promise<string>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const client = new WebSocketClient("wss://api.example.com/live/room", { getAuthTicket });
+    client.connect();
+    const signal = getAuthTicket.mock.calls[0]?.[0];
+    expect(signal?.aborted).toBe(false);
+    client.close();
+    expect(signal?.aborted).toBe(true);
+    release("expired");
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(getAuthTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds acquisition and handshake attempts by the timeout and reconnect limit", async () => {
+    const getAuthTicket = vi.fn((_signal: AbortSignal) => new Promise<string>(() => {}));
+    const client = new WebSocketClient("wss://api.example.com/live/room", {
+      getAuthTicket,
+      connectTimeoutMs: 20,
+      baseDelayMs: 10,
+      maxReconnectAttempts: 1,
+    });
+    client.connect();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(getAuthTicket).toHaveBeenCalledTimes(2);
+    expect(getAuthTicket.mock.calls.every(([signal]) => signal.aborted)).toBe(true);
+    expect(MockWebSocket.instances).toHaveLength(0);
+    client.close();
+  });
+
+  it("injects a native bearer header per attempt and closes a socket that completes after logout", async () => {
+    let complete: (socket: WebSocketConnection) => void = () => {};
+    const connectSocket = vi.fn(
+      (_url: string, _options: WebSocketConnectOptions) =>
+        new Promise<WebSocketConnection>((resolve) => {
+          complete = resolve;
+        }),
+    );
+    const getAccessToken = vi.fn().mockResolvedValue("native-secret");
+    const options = { connectSocket, getAccessToken, authOrigin: "https://api.example.com" };
+    expect(() => new WebSocketClient("ws://api.example.com/live/room", options)).toThrow();
+    expect(() => new WebSocketClient("wss://other.example.com/live/room", options)).toThrow();
+    const client = new WebSocketClient("wss://api.example.com/live/room", options);
+    client.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    const [url, params] = connectSocket.mock.calls[0] ?? [];
+    expect(url).toBe("wss://api.example.com/live/room");
+    expect(params?.headers).toEqual({ Authorization: "Bearer native-secret" });
+    expect(params?.protocols).toBeUndefined();
+    client.close();
+    expect(params?.signal.aborted).toBe(true);
+    const stale = new MockWebSocket("wss://api.example.com/live/room");
+    complete(stale as unknown as WebSocketConnection);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stale.readyState).toBe(MockWebSocket.CLOSED);
+    expect(stale.onopen).toBeNull();
+    expect(client.isConnected()).toBe(false);
+  });
+
   it("HotReloadClient handles both msg.type and msg.event for css-update and full-reload", () => {
     const reloadSpy = vi.fn();
     vi.stubGlobal("window", {
@@ -315,5 +418,361 @@ describe("SseClient & WebSocketClient", () => {
     expect(fakeWindow.__vertebra_hmr).toBe(hmr);
     expect(MockWebSocket.instances.length).toBeGreaterThan(0);
     hmr.destroy();
+  });
+
+  describe("reconnect backoff and stable-open reset", () => {
+    const LIVESTATE = "vertebra.livestate.v1";
+
+    beforeEach(() => {
+      vi.spyOn(Math, "random").mockReturnValue(0.5);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    async function msUntilNext(instances: readonly unknown[], limitMs: number): Promise<number | null> {
+      const before = instances.length;
+      for (let elapsed = 1; elapsed <= limitMs; elapsed++) {
+        if (vi.getTimerCount() === 0) return null;
+        await vi.advanceTimersByTimeAsync(1);
+        if (instances.length > before) return elapsed;
+      }
+      return null;
+    }
+
+    function socketAt(index: number): MockWebSocket {
+      const socket = MockWebSocket.instances[index];
+      if (!socket) throw new Error(`expected WebSocket instance ${index}`);
+      return socket;
+    }
+
+    function expectGrowingGaps(gaps: Array<number | null>, baseDelayMs: number): void {
+      gaps.forEach((gap, attempt) => {
+        expect(gap).toBeGreaterThanOrEqual((baseDelayMs / 2) * 2 ** attempt);
+        expect(gap).toBeLessThanOrEqual(baseDelayMs * 2 ** attempt);
+        if (attempt > 0) expect(gap).toBeGreaterThan(gaps[attempt - 1] ?? Number.POSITIVE_INFINITY);
+      });
+    }
+
+    it.each([
+      { mode: "pubsub", ticketed: false },
+      { mode: "ticketed", ticketed: true },
+    ])("grows the delay and stops at the limit when a $mode server accepts then closes", async ({ ticketed }) => {
+      const maxReconnectAttempts = 4;
+      const getAuthTicket = vi.fn(async (_signal: AbortSignal) => "ticket_1");
+      const client = new WebSocketClient("wss://api.example.com/live/room", {
+        baseDelayMs: 100,
+        maxDelayMs: 10_000,
+        maxReconnectAttempts,
+        ...(ticketed ? { getAuthTicket } : {}),
+      });
+      client.subscribe("room", () => {});
+      await vi.advanceTimersByTimeAsync(0);
+
+      const gaps: Array<number | null> = [];
+      for (let cycle = 0; cycle <= maxReconnectAttempts; cycle++) {
+        const socket = socketAt(cycle);
+        socket.simulateOpen(ticketed ? LIVESTATE : "");
+        expect(client.isConnected()).toBe(true);
+        await vi.advanceTimersByTimeAsync(100);
+        socket.close(4001, "rejected");
+        gaps.push(await msUntilNext(MockWebSocket.instances, 60_000));
+      }
+
+      expect(gaps.pop()).toBeNull();
+      expect(gaps).toHaveLength(maxReconnectAttempts);
+      expectGrowingGaps(gaps, 100);
+      expect(MockWebSocket.instances).toHaveLength(maxReconnectAttempts + 1);
+      expect(getAuthTicket).toHaveBeenCalledTimes(ticketed ? maxReconnectAttempts + 1 : 0);
+      client.close();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      { stableConnectionMs: 1000, openForMs: 1001, low: 50, high: 100 },
+      { stableConnectionMs: 1000, openForMs: 999, low: 100, high: 200 },
+      { stableConnectionMs: 0, openForMs: 0, low: 50, high: 100 },
+    ])(
+      "waits $low to $high ms after a socket stays open $openForMs of $stableConnectionMs stable ms",
+      async ({ stableConnectionMs, openForMs, low, high }) => {
+        const client = new WebSocketClient("wss://api.example.com/ws", {
+          baseDelayMs: 100,
+          stableConnectionMs,
+          heartbeatTimeoutMs: 60_000,
+        });
+        client.subscribe("room", () => {});
+        socketAt(0).close(4001);
+        expect(await msUntilNext(MockWebSocket.instances, 1000)).toBe(75);
+
+        socketAt(1).simulateOpen();
+        await vi.advanceTimersByTimeAsync(openForMs);
+        socketAt(1).close(4001);
+        const gap = await msUntilNext(MockWebSocket.instances, 1000);
+        expect(gap).toBeGreaterThanOrEqual(low);
+        expect(gap).toBeLessThanOrEqual(high);
+        client.close();
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it("keeps the SseClient delay growing when a stream opens then errors inside the stable period", async () => {
+      const maxReconnectAttempts = 3;
+      const client = new SseClient("https://api.example.com/events", {
+        baseDelayMs: 100,
+        maxDelayMs: 10_000,
+        maxReconnectAttempts,
+      });
+      client.connect();
+
+      const gaps: Array<number | null> = [];
+      for (let cycle = 0; cycle <= maxReconnectAttempts; cycle++) {
+        const source = MockEventSource.instances[cycle];
+        if (!source) throw new Error(`expected EventSource instance ${cycle}`);
+        source.emitOpen();
+        await vi.advanceTimersByTimeAsync(100);
+        source.emitError();
+        gaps.push(await msUntilNext(MockEventSource.instances, 60_000));
+      }
+
+      expect(gaps.pop()).toBeNull();
+      expectGrowingGaps(gaps, 100);
+      expect(MockEventSource.instances).toHaveLength(maxReconnectAttempts + 1);
+      client.close();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("resets the SseClient delay once a stream stays open past stableConnectionMs", async () => {
+      const client = new SseClient("https://api.example.com/events", { baseDelayMs: 100, stableConnectionMs: 1000 });
+      client.connect();
+      MockEventSource.instances[0]?.emitError();
+      expect(await msUntilNext(MockEventSource.instances, 1000)).toBe(75);
+      MockEventSource.instances[1]?.emitOpen();
+      await vi.advanceTimersByTimeAsync(1001);
+      MockEventSource.instances[1]?.emitError();
+      expect(await msUntilNext(MockEventSource.instances, 1000)).toBe(75);
+      client.close();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("keeps the HotReloadClient delay growing across accept-then-close cycles", async () => {
+      vi.stubGlobal("window", {
+        location: { protocol: "http:", host: "localhost:8000", reload: vi.fn() },
+        dispatchEvent: vi.fn(),
+      });
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const hmr = new HotReloadClient("/__vertebra/hmr");
+      hmr.connect();
+
+      const gaps: Array<number | null> = [];
+      for (let cycle = 0; cycle < 3; cycle++) {
+        socketAt(cycle).simulateOpen();
+        await vi.advanceTimersByTimeAsync(100);
+        socketAt(cycle).close(1006);
+        gaps.push(await msUntilNext(MockWebSocket.instances, 60_000));
+      }
+
+      expectGrowingGaps(gaps, 1000);
+      hmr.destroy();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      { ending: "close() during the stable period", code: null },
+      { ending: "a clean server close with code 1000", code: 1000 },
+    ])("leaves no timer and opens no socket after $ending", async ({ code }) => {
+      const client = new WebSocketClient("wss://api.example.com/ws", { baseDelayMs: 100 });
+      client.subscribe("room", () => {});
+      socketAt(0).simulateOpen();
+      await vi.advanceTimersByTimeAsync(100);
+      if (code === null) client.close();
+      else socketAt(0).close(code);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(MockWebSocket.instances).toHaveLength(1);
+      expect(client.isConnected()).toBe(false);
+    });
+  });
+
+  describe("topic pruning and connection liveness", () => {
+    const PROBE = Uint8Array.of(4);
+
+    function socketAt(index: number): MockWebSocket {
+      const socket = MockWebSocket.instances[index];
+      if (!socket) throw new Error(`expected WebSocket instance ${index}`);
+      return socket;
+    }
+
+    function probesSent(socket: MockWebSocket): number {
+      return (socket.sent as unknown[]).filter((frame) => frame === PROBE).length;
+    }
+
+    function event(topic: string, eventId: string): PubSubWireFrame {
+      return { type: "event", topic, eventId };
+    }
+
+    function openBinaryClient(options: WebSocketClientOptions = {}) {
+      const onConnectionChange = vi.fn();
+      const binaryHeartbeat = vi.fn(() => PROBE);
+      const client = new WebSocketClient("wss://api.example.com/live/room", {
+        onBinaryMessage: () => {},
+        binaryHeartbeat,
+        onConnectionChange,
+        baseDelayMs: 100,
+        stableConnectionMs: 0,
+        ...options,
+      });
+      client.connect();
+      const socket = socketAt(0);
+      socket.simulateOpen();
+      return { client, socket, onConnectionChange, binaryHeartbeat };
+    }
+
+    it("forgets the last event id of a topic once its last subscriber leaves", () => {
+      const client = new WebSocketClient("wss://api.example.com/ws");
+      const leaveOrders = client.subscribe("orders", () => {});
+      client.subscribe("chat", () => {});
+      const socket = socketAt(0);
+      socket.simulateOpen();
+      socket.simulateMessage(event("orders", "7"));
+      socket.simulateMessage(event("chat", "3"));
+      expect(client.getLastEventId("orders")).toBe("7");
+      expect(client.getLastEventId("chat")).toBe("3");
+
+      leaveOrders();
+      expect(client.getLastEventId("orders")).toBeNull();
+      expect(client.getLastEventId("chat")).toBe("3");
+
+      socket.simulateMessage(event("orders", "8"));
+      expect(client.getLastEventId("orders")).toBeNull();
+
+      client.subscribe("orders", () => {});
+      expect(JSON.parse(socket.sent.at(-1) ?? "null")).toEqual({
+        type: "subscribe",
+        topic: "orders",
+        channels: ["orders"],
+        lastEventId: null,
+      });
+      client.close();
+    });
+
+    it("holds one event id after 9999 of 10000 topics unsubscribe", () => {
+      const client = new WebSocketClient("wss://api.example.com/ws");
+      const topics = Array.from({ length: 10_000 }, (_, index) => `topic-${index}`);
+      const leave = topics.map((topic) => client.subscribe(topic, () => {}));
+      const socket = socketAt(0);
+      socket.simulateOpen();
+      for (const topic of topics) socket.simulateMessage(event(topic, "1"));
+      expect(topics.filter((topic) => client.getLastEventId(topic) !== null)).toHaveLength(10_000);
+
+      for (const unsubscribe of leave.slice(1)) unsubscribe();
+
+      expect(topics.filter((topic) => client.getLastEventId(topic) !== null)).toEqual(["topic-0"]);
+      client.close();
+    });
+
+    it("replaces a binary socket that stays silent for ten minutes", async () => {
+      const { client, onConnectionChange } = openBinaryClient();
+
+      await vi.advanceTimersByTimeAsync(600_000);
+
+      expect(client.isConnected()).toBe(false);
+      expect(MockWebSocket.instances).toHaveLength(2);
+      expect(onConnectionChange.mock.calls).toEqual([[true], [false]]);
+      client.close();
+    });
+
+    it.each([
+      { mode: "binary", binary: true },
+      { mode: "pubsub", binary: false },
+    ])("ends a $mode attempt heartbeatTimeoutMs after the last frame without a close event", async ({ binary }) => {
+      const onConnectionChange = vi.fn();
+      const options = { heartbeatIntervalMs: 100, heartbeatTimeoutMs: 250, baseDelayMs: 100, onConnectionChange };
+      let client: WebSocketClient;
+      if (binary) {
+        client = openBinaryClient(options).client;
+      } else {
+        client = new WebSocketClient("wss://api.example.com/ws", options);
+        client.subscribe("room", () => {});
+        socketAt(0).simulateOpen();
+      }
+      const socket = socketAt(0);
+      socket.close = vi.fn();
+
+      await vi.advanceTimersByTimeAsync(30);
+      if (binary) socket.simulateBinary();
+      else socket.simulateMessage({ type: "pong" });
+      await vi.advanceTimersByTimeAsync(249);
+      expect(client.isConnected()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(client.isConnected()).toBe(false);
+      expect(onConnectionChange.mock.calls).toEqual([[true], [false]]);
+      expect(socket.close).toHaveBeenCalledWith(4000);
+      expect(MockWebSocket.instances).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(MockWebSocket.instances).toHaveLength(2);
+      client.close();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      { room: "quiet", frameEveryMs: null, probes: 10 },
+      { room: "busy", frameEveryMs: 50, probes: 0 },
+    ])("sends $probes probes in ten intervals to a $room binary room", async ({ frameEveryMs, probes }) => {
+      const { client, socket } = openBinaryClient({ heartbeatIntervalMs: 100, heartbeatTimeoutMs: 60_000 });
+
+      for (let elapsed = 50; elapsed <= 1000; elapsed += 50) {
+        await vi.advanceTimersByTimeAsync(50);
+        if (frameEveryMs !== null && elapsed % frameEveryMs === 0) socket.simulateBinary();
+      }
+
+      expect(probesSent(socket)).toBe(probes);
+      expect(client.isConnected()).toBe(true);
+      client.close();
+    });
+
+    it("clears both heartbeat timers on close()", async () => {
+      const { client } = openBinaryClient({ heartbeatIntervalMs: 100, heartbeatTimeoutMs: 250 });
+      expect(vi.getTimerCount()).toBe(2);
+      await vi.advanceTimersByTimeAsync(150);
+
+      client.close();
+
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("runs no timer in binary mode without binaryHeartbeat", async () => {
+      const { client, socket } = openBinaryClient({ binaryHeartbeat: undefined });
+      expect(vi.getTimerCount()).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+
+      expect(client.isConnected()).toBe(true);
+      expect(socket.sent).toHaveLength(0);
+      expect(MockWebSocket.instances).toHaveLength(1);
+      client.close();
+    });
+
+    it("fails the attempt and reconnects when binaryHeartbeat throws", async () => {
+      const binaryHeartbeat = vi.fn(() => {
+        throw new Error("codec failure");
+      });
+      const { client, socket, onConnectionChange } = openBinaryClient({
+        binaryHeartbeat,
+        heartbeatIntervalMs: 100,
+        heartbeatTimeoutMs: 60_000,
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(binaryHeartbeat).toHaveBeenCalledTimes(1);
+      expect(client.isConnected()).toBe(false);
+      expect(socket.readyState).toBe(MockWebSocket.CLOSED);
+      expect(onConnectionChange.mock.calls).toEqual([[true], [false]]);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(MockWebSocket.instances).toHaveLength(2);
+      client.close();
+    });
   });
 });

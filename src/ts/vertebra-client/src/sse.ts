@@ -8,6 +8,8 @@ export interface SseClientOptions {
   maxReconnectAttempts?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** Time a stream must stay open before reconnect attempts reset. Defaults to 5 seconds; 0 resets on open. */
+  stableConnectionMs?: number;
 }
 
 export interface SseMessageMeta {
@@ -45,6 +47,7 @@ export class SseClient {
       options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS,
       options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS,
       options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
+      options.stableConnectionMs,
     );
   }
 
@@ -101,7 +104,7 @@ export class SseClient {
     this.es = es;
 
     es.onopen = () => {
-      this.reconnect.reset();
+      this.reconnect.opened();
     };
 
     es.onerror = () => {
@@ -170,6 +173,7 @@ export class SseClient {
 
   private cleanupEventSource(): void {
     if (!this.es) return;
+    this.reconnect.closed();
     for (const [eventName, listener] of this.boundDomListeners.entries()) {
       this.es.removeEventListener(eventName, listener as EventListener);
     }

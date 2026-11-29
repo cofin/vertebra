@@ -1,20 +1,33 @@
 """Unit tests for the vtb ai mcp bridge CLI and MCP JSON-RPC observability extraction."""
 
+import contextlib
 import io
 import json
 import sys
-from collections.abc import AsyncIterator, Mapping
+import threading
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import anyio
+import anyio.to_thread
 import pytest
 from click.testing import CliRunner
 
 from vertebra._vertebra import AsyncGcpIdTokenCache, GcpIdTokenSnapshot
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import tool
-from vertebra.agent.mcp.bridge import BridgeResponse, OidcTokenSource, run_stdio_http_bridge
+from vertebra.agent.mcp.bridge import (
+    BridgeResponse,
+    BridgeTokenSource,
+    BridgeTransport,
+    OidcTokenSource,
+    PooledBridgeTransport,
+    StaticTokenSource,
+    _run_bridge_async,
+    run_stdio_http_bridge,
+)
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.service import MCPCore
@@ -27,6 +40,7 @@ from vertebra.cli.ai import (
     run_mcp_stdio_bridge,
 )
 from vertebra.framework._app import App
+from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -112,11 +126,11 @@ def test_extract_mcp_headers_resources_and_tasks() -> None:
 
 
 def test_extract_mcp_headers_base64_non_ascii() -> None:
-    """Verify non-ASCII parameter names are encoded using RFC 2047 format."""
+    """Verify non-ASCII parameter names use the MCP UTF-8 Base64 sentinel."""
     line = '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"тест_инструмент"}}'.encode()
     headers = extract_mcp_headers_from_jsonrpc(line)
     assert headers["Mcp-Method"] == "tools/call"
-    assert headers["Mcp-Name"].startswith("=?utf-8?B?")
+    assert headers["Mcp-Name"].startswith("=?base64?")
     assert headers["Mcp-Name"].endswith("?=")
 
 
@@ -139,8 +153,8 @@ def test_run_mcp_stdio_bridge_sse_unwrapping() -> None:
     assert stdout_buf.getvalue().strip() == '{"jsonrpc":"2.0","id":1,"result":"hello"}'
 
 
-def test_run_mcp_stdio_bridge_session_id_propagation() -> None:
-    """Verify Mcp-Session-Id from response headers is propagated to subsequent requests."""
+def test_run_mcp_stdio_bridge_ignores_unsolicited_stateless_session_id() -> None:
+    """A stateless response cannot convert the proxy into a stateful connection."""
     stdin_buf = io.StringIO(
         '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n{"jsonrpc":"2.0","id":2,"method":"prompts/list"}\n'
     )
@@ -160,7 +174,56 @@ def test_run_mcp_stdio_bridge_session_id_propagation() -> None:
     assert exit_code == 0
     assert len(received_headers) == 2
     assert "Mcp-Session-Id" not in received_headers[0]
-    assert received_headers[1]["Mcp-Session-Id"] == "sess-xyz-987"
+    assert "Mcp-Session-Id" not in received_headers[1]
+
+
+def test_mcp_stdio_bridge_multiplexes_stateless_post_streams() -> None:
+    """SSE notifications cross stdin before the outstanding POST finishes."""
+    progress = anyio.Event()
+    second_call = anyio.Event()
+    first_done = anyio.Event()
+    frames: list[dict[str, Any]] = []
+
+    async def stdin() -> AsyncIterator[bytes]:
+        yield b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+        with anyio.fail_after(2):
+            await progress.wait()
+        yield b'{"jsonrpc":"2.0","id":2,"method":"prompts/list"}'
+        with anyio.fail_after(2):
+            await first_done.wait()
+
+    async def output(payload: bytes) -> None:
+        frame = decode_json(payload)
+        frames.append(frame)
+        if frame.get("method") == "notifications/progress":
+            progress.set()
+        if frame.get("id") == 1:
+            first_done.set()
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}\r'
+        yield b"\n\r\n"
+        await second_call.wait()
+        yield b'data: {"jsonrpc":"2.0","id":1,\r\ndata: "result":{"tools":[]}}\r\n\r\n'
+
+    class Peer:
+        async def request(
+            self, method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_s: float
+        ) -> BridgeResponse:
+            assert method == "POST"
+            request = decode_json(body)
+            meta = request["params"]["_meta"]
+            assert meta["io.modelcontextprotocol/protocolVersion"] == headers["MCP-Protocol-Version"]
+            assert meta["io.modelcontextprotocol/clientCapabilities"] == {}
+            if request["id"] == 1:
+                return BridgeResponse(
+                    status=200, headers={"Content-Type": "text/event-stream"}, body=b"", stream=stream()
+                )
+            second_call.set()
+            return BridgeResponse(status=200, headers={}, body=b'{"jsonrpc":"2.0","id":2,"result":{"prompts":[]}}')
+
+    assert run_stdio_http_bridge(url="https://mcp.example", stdin=stdin(), stdout=output, transport=Peer()) == 0
+    assert [item.get("id") for item in frames] == [None, 2, 1]
 
 
 def test_run_mcp_stdio_bridge_max_message_bytes_enforcement() -> None:
@@ -278,7 +341,7 @@ def test_vtb_mcp_serve_litestar_delegation(monkeypatch: pytest.MonkeyPatch) -> N
     """Verify vtb ai mcp serve delegates Litestar apps with LitestarMCP plugin to litestar_mcp stdio."""
     called: list[Any] = []
     litestar_plugin = type("LitestarMCP", (), {})()
-    litestar_plugin.__class__.__module__ = "litestar_mcp.plugin"
+    type(litestar_plugin).__module__ = "litestar_mcp.plugin"
     fake_litestar_app = SimpleNamespace(state={"litestar_mcp_plugin": litestar_plugin}, plugins=(litestar_plugin,))
 
     async def fake_litestar_run_stdio(target_app: Any) -> int:
@@ -358,7 +421,7 @@ async def test_run_stdio_server_incremental_pre_eof_and_cancellation() -> None:
 
 
 @pytest.mark.anyio
-async def test_run_stdio_server_legacy_notification_relay_and_eof_cleanup() -> None:
+async def test_run_stdio_server_session_notification_relay_and_eof_cleanup() -> None:
     """Verify stdio initialize relays session progress notifications to stdout and deletes session at EOF."""
     service = MCPCore()
     init_done = anyio.Event()
@@ -417,7 +480,7 @@ def test_mcp_request_headers_omits_protocol_version_when_none() -> None:
 
 
 @pytest.mark.parametrize("stop_status", [405, 404])
-def test_bridge_dual_mode_legacy_sse_reconnect_and_eof_delete(stop_status: int) -> None:
+def test_bridge_dual_mode_session_sse_reconnect_and_eof_delete(stop_status: int) -> None:
     """Verify bridge omits MCP-Protocol-Version on initialize, relays GET SSE with Last-Event-ID, stops on 404/405, and DELETEs at EOF."""
     calls: list[tuple[str, dict[str, str], bytes]] = []
     get_count = 0
@@ -440,7 +503,7 @@ def test_bridge_dual_mode_legacy_sse_reconnect_and_eof_delete(stop_status: int) 
                 if decoded["method"] == "initialize":
                     return BridgeResponse(
                         status=200,
-                        headers={"Mcp-Session-Id": "sess-legacy-1", "MCP-Protocol-Version": "2025-11-25"},
+                        headers={"Mcp-Session-Id": "sess-1", "MCP-Protocol-Version": "2025-11-25"},
                         body=encode_json_bytes(
                             {"jsonrpc": "2.0", "id": decoded["id"], "result": {"protocolVersion": "2025-11-25"}}
                         ),
@@ -496,7 +559,7 @@ def test_bridge_dual_mode_legacy_sse_reconnect_and_eof_delete(stop_status: int) 
     assert len(get_calls) == 2
     assert get_calls[1][1]["Last-Event-ID"] == "ev-1"
     assert len(del_calls) == 1
-    assert del_calls[0][1]["Mcp-Session-Id"] == "sess-legacy-1"
+    assert del_calls[0][1]["Mcp-Session-Id"] == "sess-1"
     assert any(decode_json(item).get("method") == "notifications/tools/list_changed" for item in out_frames)
 
 
@@ -608,3 +671,396 @@ def test_oidc_token_source_real_cache_audience_validation() -> None:
     _ = (json, cache)
     with pytest.raises(ValueError):
         OidcTokenSource("   ", cache=AsyncGcpIdTokenCache(allow_ambient_adc=False))
+
+
+def _sse_events(request_id: int, count: int) -> bytes:
+    """Encode ``count`` SSE events: progress notifications followed by the JSON-RPC result."""
+    frames: list[dict[str, Any]] = [
+        {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"n": n}} for n in range(count - 1)
+    ]
+    frames.append({"jsonrpc": "2.0", "id": request_id, "result": {"tools": []}})
+    return b"".join(b"data: " + encode_json_bytes(frame) + b"\n\n" for frame in frames)
+
+
+@contextlib.contextmanager
+def _bridge_peer(*, events: int = 5, unauthorized: int = 0) -> Iterator[SimpleNamespace]:
+    """Serve MCP over local HTTP/1.1, recording TCP connections and request bodies."""
+    state = SimpleNamespace(connections=0, requests=[], url="")
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            state.connections += 1
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state.requests.append((self.headers.get("Authorization"), body))
+            if len(state.requests) <= unauthorized:
+                self._send(401, "text/plain", b"unauthorized")
+                return
+            frame = decode_json(body)
+            if frame["method"] == "tools/list":
+                self._send(200, "text/event-stream", _sse_events(frame["id"], events))
+                return
+            result = {"jsonrpc": "2.0", "id": frame["id"], "result": {"method": frame["method"]}}
+            self._send(200, "application/json", encode_json_bytes(result))
+
+        def _send(self, status: int, content_type: str, payload: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    state.url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+async def _drive_bridge(
+    lines: Sequence[bytes],
+    *,
+    url: str = "https://mcp.example/mcp",
+    transport: BridgeTransport | None = None,
+    token_source: BridgeTokenSource | None = None,
+    expected: int | None = None,
+) -> list[dict[str, Any]]:
+    """Run the bridge over in-memory stdio and hold stdin open until ``expected`` frames arrive."""
+    frames: list[dict[str, Any]] = []
+    target = len(lines) if expected is None else expected
+    done = anyio.Event()
+
+    async def stdin() -> AsyncIterator[bytes]:
+        for line in lines:
+            yield line
+        with anyio.fail_after(30):
+            await done.wait()
+
+    async def stdout(raw: bytes) -> None:
+        frames.append(decode_json(raw))
+        if len(frames) >= target:
+            done.set()
+
+    exit_code = await _run_bridge_async(
+        url=url,
+        token_source=token_source if token_source is not None else StaticTokenSource(None),
+        timeout_s=30.0,
+        max_message_bytes=4_194_304,
+        stdin=stdin(),
+        stdout=stdout,
+        transport=transport,
+        reconnect_base_delay_s=0.001,
+    )
+    assert exit_code == 0
+    return frames
+
+
+def _progress_order(frames: Sequence[Mapping[str, Any]]) -> list[int]:
+    return [frame["params"]["n"] for frame in frames if frame.get("method") == "notifications/progress"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "lines",
+    [
+        pytest.param(
+            [
+                b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}',
+                b'{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"review"}}',
+                b'{"jsonrpc":"2.0","id":3,"method":"ping"}',
+            ],
+            id="requests",
+        ),
+        pytest.param(
+            [b'{"jsonrpc":"2.0","id":1,"method":"ping"}', b"not-json", b'[{"jsonrpc":"2.0","id":3,"method":"ping"}]'],
+            id="invalid-and-batch",
+        ),
+    ],
+)
+async def test_bridge_decodes_each_input_line_once(monkeypatch: pytest.MonkeyPatch, lines: list[bytes]) -> None:
+    """Each stdin line is decoded once by the bridge and never again for header derivation."""
+    bridge_decodes: list[bytes] = []
+    header_decodes: list[Any] = []
+    sent: list[tuple[dict[str, str], bytes]] = []
+
+    def bridge_decode(data: Any, **kwargs: Any) -> Any:
+        bridge_decodes.append(bytes(data))
+        return decode_json(data, **kwargs)
+
+    def header_decode(data: Any, **kwargs: Any) -> Any:
+        header_decodes.append(data)
+        return decode_json(data, **kwargs)
+
+    class Recorder:
+        def request(
+            self, method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_s: float
+        ) -> BridgeResponse:
+            sent.append((dict(headers), body))
+            return BridgeResponse(status=200, headers={}, body=b'{"jsonrpc":"2.0","id":0,"result":{}}')
+
+    monkeypatch.setattr("vertebra.agent.mcp.bridge.decode_json", bridge_decode)
+    monkeypatch.setattr("vertebra.agent.mcp.client.decode_json", header_decode)
+    frames = await _drive_bridge(lines, transport=Recorder())
+
+    assert len(frames) == len(lines)
+    assert [bridge_decodes.count(line) for line in lines] == [1] * len(lines)
+    assert header_decodes == []
+    for line, (headers, body) in zip(lines, sent, strict=True):
+        try:
+            request = decode_json(line)
+        except ValueError:
+            request = None
+        if isinstance(request, dict):
+            assert headers["Mcp-Method"] == request["method"]
+            assert decode_json(body)["id"] == request["id"]
+        else:
+            assert "Mcp-Method" not in headers
+            assert body == line
+    if lines[0].startswith(b'{"jsonrpc":"2.0","id":1,"method":"tools/call"'):
+        assert sent[0][0]["Mcp-Name"] == "echo"
+        assert sent[1][0]["Mcp-Name"] == "review"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("injected", [False, True])
+async def test_pooled_bridge_transport_keeps_one_connection(injected: bool) -> None:
+    """Three requests through PooledBridgeTransport share one TCP connection; only an owned client is closed."""
+    lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in (1, 2, 3)]
+    client = AsyncHttpClient(trust_env=False) if injected else None
+    transport = PooledBridgeTransport(client=client)
+    with _bridge_peer() as peer:
+        try:
+            frames = await _drive_bridge(lines, url=peer.url, transport=transport)
+            assert [frame["id"] for frame in frames] == [1, 2, 3]
+            assert len(peer.requests) == 3
+            assert peer.connections == 1
+            await transport.aclose()
+            await transport.aclose()
+            if client is not None:
+                assert not client.closed
+        finally:
+            if client is not None:
+                client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("delivery", ["whole", "three-byte-chunks", "pooled"])
+async def test_bridge_relays_sse_events_in_order(delivery: str) -> None:
+    """Five SSE events reach stdout as five ordered lines however the transport chunks the bytes."""
+    line = b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}'
+
+    class Chunked:
+        def __init__(self, size: int | None) -> None:
+            self.size = size
+
+        async def request(
+            self, method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_s: float
+        ) -> BridgeResponse:
+            payload = _sse_events(7, 5)
+            size = self.size or len(payload)
+
+            async def stream() -> AsyncIterator[bytes]:
+                for offset in range(0, len(payload), size):
+                    yield payload[offset : offset + size]
+
+            return BridgeResponse(status=200, headers={"Content-Type": "text/event-stream"}, body=b"", stream=stream())
+
+    with _bridge_peer(events=5) as peer:
+        transport: BridgeTransport
+        if delivery == "pooled":
+            transport = PooledBridgeTransport()
+        else:
+            transport = Chunked(3 if delivery == "three-byte-chunks" else None)
+        try:
+            frames = await _drive_bridge([line], url=peer.url, transport=transport, expected=5)
+        finally:
+            if isinstance(transport, PooledBridgeTransport):
+                await transport.aclose()
+
+    assert len(frames) == 5
+    assert _progress_order(frames) == [0, 1, 2, 3]
+    assert frames[-1] == {"jsonrpc": "2.0", "id": 7, "result": {"tools": []}}
+
+
+@pytest.mark.anyio
+async def test_pooled_bridge_transport_reads_sse_without_thread_hops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 200-event SSE response is relayed with no worker-thread hop per line."""
+    hops = 0
+    run_sync = anyio.to_thread.run_sync
+
+    async def counting_run_sync(*args: Any, **kwargs: Any) -> Any:
+        nonlocal hops
+        hops += 1
+        return await run_sync(*args, **kwargs)
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", counting_run_sync)
+    transport = PooledBridgeTransport()
+    with _bridge_peer(events=200) as peer:
+        try:
+            frames = await _drive_bridge(
+                [b'{"jsonrpc":"2.0","id":7,"method":"tools/list"}'],
+                url=peer.url,
+                transport=transport,
+                expected=200,
+            )
+        finally:
+            await transport.aclose()
+
+    assert len(frames) == 200
+    assert _progress_order(frames) == list(range(199))
+    assert hops < 5
+
+
+@pytest.mark.anyio
+async def test_pooled_bridge_transport_retries_401_on_same_connection() -> None:
+    """A 401 invalidates the token and the single retry reuses the pooled connection."""
+    issued: list[str] = []
+    invalidated: list[str] = []
+
+    class Rotating:
+        def get_token(self) -> str:
+            issued.append(f"token-{len(issued) + 1}")
+            return issued[-1]
+
+        def invalidate(self) -> None:
+            invalidated.append(issued[-1])
+
+    transport = PooledBridgeTransport()
+    with _bridge_peer(unauthorized=1) as peer:
+        try:
+            frames = await _drive_bridge(
+                [b'{"jsonrpc":"2.0","id":9,"method":"ping"}'],
+                url=peer.url,
+                transport=transport,
+                token_source=Rotating(),
+            )
+        finally:
+            await transport.aclose()
+        assert [authorization for authorization, _ in peer.requests] == ["Bearer token-1", "Bearer token-2"]
+        assert peer.connections == 1
+
+    assert invalidated == ["token-1"]
+    assert frames == [{"jsonrpc": "2.0", "id": 9, "result": {"method": "ping"}}]
+
+
+@pytest.mark.anyio
+async def test_bridge_selects_and_closes_the_pooled_transport() -> None:
+    """Without a transport the bridge owns one native client and closes it on exit."""
+    lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in (1, 2, 3)]
+    with _bridge_peer() as peer:
+        frames = await _drive_bridge(lines, url=peer.url)
+        assert peer.connections == 1
+
+    assert [frame["id"] for frame in frames] == [1, 2, 3]
+
+
+@pytest.mark.anyio
+async def test_bridge_cancelled_notification_closes_the_active_post_stream() -> None:
+    """notifications/cancelled cancels the matching POST relay and closes its response stream."""
+    progress = anyio.Event()
+    closed = anyio.Event()
+    frames: list[dict[str, Any]] = []
+    sent: list[bytes] = []
+
+    class Stalled:
+        def __init__(self) -> None:
+            self.started = False
+
+        def __aiter__(self) -> "Stalled":
+            return self
+
+        async def __anext__(self) -> bytes:
+            if self.started:
+                await anyio.sleep_forever()
+            self.started = True
+            return b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"n":0}}\n\n'
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    class Peer:
+        async def request(
+            self, method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_s: float
+        ) -> BridgeResponse:
+            sent.append(body)
+            return BridgeResponse(status=200, headers={"Content-Type": "text/event-stream"}, body=b"", stream=Stalled())
+
+    async def stdin() -> AsyncIterator[bytes]:
+        yield b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+        with anyio.fail_after(30):
+            await progress.wait()
+        yield b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}'
+        with anyio.fail_after(30):
+            await closed.wait()
+
+    async def stdout(raw: bytes) -> None:
+        frames.append(decode_json(raw))
+        progress.set()
+
+    exit_code = await _run_bridge_async(
+        url="https://mcp.example/mcp",
+        token_source=StaticTokenSource(None),
+        timeout_s=30.0,
+        max_message_bytes=4_194_304,
+        stdin=stdin(),
+        stdout=stdout,
+        transport=Peer(),
+        reconnect_base_delay_s=0.001,
+    )
+
+    assert exit_code == 0
+    assert closed.is_set()
+    assert len(sent) == 1
+    assert _progress_order(frames) == [0]
+
+
+@pytest.mark.parametrize(
+    "failure", [TimeoutError("read timed out"), OSError("connection reset")], ids=["timeout", "os"]
+)
+def test_bridge_reports_a_post_stream_transport_failure_and_keeps_running(failure: Exception) -> None:
+    """A read failure inside a POST SSE relay answers that request with an error and the bridge continues."""
+    frames: list[dict[str, Any]] = []
+    failed = anyio.Event()
+
+    async def stdin() -> AsyncIterator[bytes]:
+        yield b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+        with anyio.fail_after(2):
+            await failed.wait()
+        yield b'{"jsonrpc":"2.0","id":2,"method":"prompts/list"}'
+
+    async def output(payload: bytes) -> None:
+        frame = decode_json(payload)
+        frames.append(frame)
+        if frame.get("id") == 1:
+            failed.set()
+
+    async def broken_stream() -> AsyncIterator[bytes]:
+        yield b": open\n\n"
+        raise failure
+
+    class Peer:
+        async def request(
+            self, method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_s: float
+        ) -> BridgeResponse:
+            if decode_json(body)["id"] == 1:
+                return BridgeResponse(
+                    status=200, headers={"Content-Type": "text/event-stream"}, body=b"", stream=broken_stream()
+                )
+            return BridgeResponse(status=200, headers={}, body=b'{"jsonrpc":"2.0","id":2,"result":{"prompts":[]}}')
+
+    assert run_stdio_http_bridge(url="https://mcp.example", stdin=stdin(), stdout=output, transport=Peer()) == 0
+    assert frames[0]["id"] == 1
+    assert frames[0]["error"]["code"] == -32603
+    assert frames[1] == {"jsonrpc": "2.0", "id": 2, "result": {"prompts": []}}

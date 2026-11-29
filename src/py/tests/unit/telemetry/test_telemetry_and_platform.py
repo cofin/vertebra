@@ -1405,6 +1405,35 @@ def _http_request_sync(
         conn.close()
 
 
+def _require_binary_for_this_interpreter(binary_path: str) -> None:
+    """Fail with the fix when `vertebra-server` embeds another CPython than the one running the tests."""
+    tool = {"darwin": ["otool", "-L"], "linux": ["ldd"]}.get(sys.platform)
+    if tool is None:
+        return
+    try:
+        linked = subprocess.run([*tool, binary_path], capture_output=True, text=True, check=False, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    expected = f"{sys.version_info.major}.{sys.version_info.minor}"
+    versions = {
+        part.removeprefix("libpython").removesuffix(".dylib").split(".so")[0]
+        for line in linked.splitlines()
+        for part in line.replace("/", " ").split()
+        if part.startswith("libpython")
+    }
+    versions |= {
+        line.split("/Versions/")[1].split("/")[0]
+        for line in linked.splitlines()
+        if "Python.framework/Versions/" in line
+    }
+    if versions and expected not in versions:
+        pytest.fail(
+            f"{binary_path} embeds Python {', '.join(sorted(versions))} but the tests run on {expected}; "
+            "rebuild it with `make dev`, which exports PYO3_PYTHON from .venv, or export "
+            f"PYO3_PYTHON={sys.executable} before running cargo under src/rs"
+        )
+
+
 @contextlib.contextmanager
 def _live_embedded_zpages_server(
     tmp_path: Path,
@@ -1416,6 +1445,7 @@ def _live_embedded_zpages_server(
         binary_path = find_server_binary()
     except SystemExit:
         pytest.skip("vertebra-server binary not built yet")
+    _require_binary_for_this_interpreter(binary_path)
 
     repo_root = Path(__file__).resolve().parents[5]
     module_name = "live_zpages_app"

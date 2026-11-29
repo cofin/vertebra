@@ -44,6 +44,7 @@ base64      = { workspace = true }
 regex       = "1"
 serde       = { workspace = true }
 serde_json  = { workspace = true }
+sha2        = { workspace = true }
 zstd        = { workspace = true }
 
 # Platform
@@ -60,6 +61,7 @@ tracing    = "0.1"
 fnv        = "1.0"
 bytes      = { workspace = true }
 dashmap    = { workspace = true }
+memchr     = "2.8"
 mimalloc   = { workspace = true, optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -89,6 +91,14 @@ serde_json     = { workspace = true }
 
 [[bench]]
 name = "server_throughput"
+harness = false
+
+[[bench]]
+name = "static_serving"
+harness = false
+
+[[bench]]
+name = "sse_hub"
 harness = false
 
 [lib]

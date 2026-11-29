@@ -50,5 +50,5 @@ def test_missing_dependency_error_on_missing_autowire(monkeypatch: pytest.Monkey
     """Verify MissingDependencyError with extra='autowire' when litestar_autowire is absent."""
     monkeypatch.setattr("vertebra.utils.module_loader.import_optional", lambda name: None)
     with pytest.raises(MissingDependencyError) as exc_info:
-        ensure_module("litestar_autowire", extra="autowire")
-    assert "autowire" in exc_info.value.install_package
+        ensure_module("litestar_autowire", package="litestar-autowire")
+    assert exc_info.value.install_package == "litestar-autowire"

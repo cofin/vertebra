@@ -1154,7 +1154,7 @@ def test_sqlite_adk_upstream_bases_config_slots_and_missing_dependency(monkeypat
         with pytest.raises(MissingDependencyError) as exc_info:
             spec.loader.exec_module(isolated_mod)
         assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "vertebra-core[adk]"
+        assert exc_info.value.install_package == "google-adk"
 
 
 @pytest.mark.anyio
@@ -1758,14 +1758,12 @@ async def test_sqlite_add_extension_migrations_runner_integration(tmp_path: Path
             if upgrade_res is not None:
                 await upgrade_res
             async with cfg.provide_session() as driver:
-                await driver.execute("COMMIT")
                 tables = {row["table_name"] for row in await driver.data_dictionary.get_tables(driver)}
                 assert {"runner_sessions", "runner_events", "adk_session", "adk_memory"} <= tables
             downgrade_res = commands.downgrade("base")
             if downgrade_res is not None:
                 await downgrade_res
             async with cfg.provide_session() as driver:
-                await driver.execute("COMMIT")
                 tables_after = {row["table_name"] for row in await driver.data_dictionary.get_tables(driver)}
                 assert not ({"runner_sessions", "runner_events", "adk_session", "adk_memory"} & tables_after)
         finally:
@@ -1798,12 +1796,10 @@ async def test_sqlite_add_extension_migrations_runner_integration(tmp_path: Path
         assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events", "adk"]
         commands.upgrade()
         with sync_cfg.provide_session() as driver:
-            driver.execute("COMMIT")
             tables = {row["table_name"] for row in driver.data_dictionary.get_tables(driver)}
             assert {"runner_sessions", "runner_events", "adk_session", "adk_memory"} <= tables
         commands.downgrade("base")
         with sync_cfg.provide_session() as driver:
-            driver.execute("COMMIT")
             tables_after = {row["table_name"] for row in driver.data_dictionary.get_tables(driver)}
             assert not ({"runner_sessions", "runner_events", "adk_session", "adk_memory"} & tables_after)
     finally:
@@ -2701,7 +2697,7 @@ def test_mysql_adk_upstream_bases_config_slots_and_missing_dependency(monkeypatc
         with pytest.raises(MissingDependencyError) as exc_info:
             spec.loader.exec_module(isolated_mod)
         assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "vertebra-core[adk]"
+        assert exc_info.value.install_package == "google-adk"
 
 
 @pytest.mark.anyio
@@ -4229,7 +4225,7 @@ def test_mssql_adk_upstream_bases_config_slots_and_missing_dependency(monkeypatc
         with pytest.raises(MissingDependencyError) as exc_info:
             spec.loader.exec_module(isolated_mod)
         assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "vertebra-core[adk]"
+        assert exc_info.value.install_package == "google-adk"
 
 
 @pytest.mark.anyio
@@ -5277,7 +5273,7 @@ def test_duckdb_adk_upstream_bases_config_slots_and_missing_dependency(monkeypat
         with pytest.raises(MissingDependencyError) as exc_info:
             spec.loader.exec_module(isolated_mod)
         assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "vertebra-core[adk]"
+        assert exc_info.value.install_package == "google-adk"
 
 
 @pytest.mark.anyio

@@ -82,9 +82,9 @@ def test_zensical_css_and_attribute_templates_enforce_left_bars_and_non_empty_ro
     ids=["sqlspec", "alchemy", "object-store"],
 )
 def test_agent_reference_documents_session_store_members(store_cls: str) -> None:
-    """Verify agent.md documents each session store class at heading level 4 with members."""
+    """Verify the agent workflows reference documents each session store class at heading level 4 with members."""
     repo_root = Path(__file__).resolve().parents[5]
-    agent_ref_text = (repo_root / "docs" / "reference" / "agent.md").read_text(encoding="utf-8")
+    agent_ref_text = (repo_root / "docs" / "reference" / "agent" / "workflows.md").read_text(encoding="utf-8")
     assert f"::: vertebra.agent.sessions.{store_cls}\n    options:\n      heading_level: 4\n      members:" in (
         agent_ref_text
     )

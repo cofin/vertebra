@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vertebra.embeddings import Embedder, VectorBatchView, VectorView
-    from vertebra.framework._app import App, HandlerInfo, _make_handler_id
+    from vertebra.framework._app import App, CrossOriginIsolationPolicy, HandlerInfo, _make_handler_id
     from vertebra.framework._router import (
         Controller,
         Route,
@@ -43,6 +43,7 @@ __all__ = (
     "App",
     "Container",
     "Controller",
+    "CrossOriginIsolationPolicy",
     "DependencyGraph",
     "Embedder",
     "HandlerInfo",
@@ -68,7 +69,7 @@ __all__ = (
     "subscription",
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __lazy_modules__ = [
     "vertebra.agent",
@@ -86,7 +87,7 @@ __lazy_modules__ = [
     "vertebra.utils",
 ]
 
-_APP_EXPORTS = frozenset({"App", "HandlerInfo", "_make_handler_id"})
+_APP_EXPORTS = frozenset({"App", "CrossOriginIsolationPolicy", "HandlerInfo", "_make_handler_id"})
 _ROUTER_EXPORTS = frozenset(
     {
         "Controller",

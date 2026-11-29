@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict, PyString};
 
 use vertebra_core::logger::{AsyncLogCore, OverflowPolicy};
 use vertebra_core::telemetry::W3cTraceContext;
@@ -38,6 +38,7 @@ pub struct LogSink {
     memory_buf: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
     overflow_policy: String,
     flush_interval_ms: u64,
+    blocking: bool,
 }
 
 #[pymethods]
@@ -56,6 +57,7 @@ impl LogSink {
             "block" | "block_timeout" => OverflowPolicy::BlockTimeoutMs(5000),
             _ => OverflowPolicy::BlockTimeoutMs(5000),
         };
+        let blocking = matches!(policy, OverflowPolicy::BlockTimeoutMs(_));
         let interval = Duration::from_millis(flush_interval_ms.max(1));
 
         let (core, memory_buf) = match target {
@@ -92,6 +94,7 @@ impl LogSink {
             memory_buf,
             overflow_policy: overflow_policy.to_string(),
             flush_interval_ms,
+            blocking,
         })
     }
 
@@ -100,7 +103,11 @@ impl LogSink {
             return Err(PyRuntimeError::new_err("logger is shut down"));
         };
         let slice = record;
-        let success = py.detach(|| core.write_bytes(slice));
+        let success = if self.blocking {
+            py.detach(|| core.write_bytes(slice))
+        } else {
+            core.write_bytes(slice)
+        };
         if !success && self.overflow_policy == "block" {
             return Err(PyRuntimeError::new_err(
                 "log queue full and timeout expired",
@@ -382,8 +389,167 @@ impl RateLimiter {
     }
 }
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Fill `N` bytes from the fork-safe core id generator, redrawing any all-zero id.
+///
+/// W3C trace context forbids all-zero trace and span ids, so each `id_len`-byte id in the
+/// buffer is redrawn until it has a nonzero byte.
+fn random_ids<const N: usize>(id_lens: &[usize]) -> [u8; N] {
+    let mut bytes = [0u8; N];
+    vertebra_core::id::fill_fast_random(&mut bytes);
+    let mut start = 0;
+    for len in id_lens {
+        let id = &mut bytes[start..start + len];
+        while id.iter().all(|byte| *byte == 0) {
+            vertebra_core::id::fill_fast_random(id);
+        }
+        start += len;
+    }
+    bytes
+}
+
+fn hex_into(bytes: &[u8], out: &mut [u8]) {
+    for (index, byte) in bytes.iter().enumerate() {
+        out[index * 2] = HEX[(byte >> 4) as usize];
+        out[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+}
+
+fn hex_string<'py>(py: Python<'py>, bytes: &[u8]) -> Bound<'py, PyString> {
+    let mut buffer = [0u8; 32];
+    let out = &mut buffer[..bytes.len() * 2];
+    hex_into(bytes, out);
+    PyString::new(py, std::str::from_utf8(out).unwrap_or_default())
+}
+
+/// Report whether a header mapping may carry a W3C trace parent.
+///
+/// For a `dict` it is true only when a key equals `traceparent` or `x-traceparent` ignoring ASCII
+/// case. Any other mapping returns true, so the caller runs its full parser.
+#[pyfunction]
+pub fn has_trace_header(headers: &Bound<'_, PyAny>) -> bool {
+    let Ok(dict) = headers.cast::<PyDict>() else {
+        return true;
+    };
+    for key in dict.keys() {
+        let Ok(text) = key.cast::<PyString>() else {
+            return true;
+        };
+        let Ok(name) = text.to_str() else {
+            return true;
+        };
+        if (name.len() == 11 && name.eq_ignore_ascii_case("traceparent"))
+            || (name.len() == 13 && name.eq_ignore_ascii_case("x-traceparent"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return a new random W3C span id: 16 lowercase hex digits, never all zero.
+#[pyfunction]
+pub fn new_span_id(py: Python<'_>) -> Bound<'_, PyString> {
+    hex_string(py, &random_ids::<8>(&[8]))
+}
+
+/// Return a new random W3C trace id (32 hex digits) and span id (16 hex digits), never all zero.
+#[pyfunction]
+pub fn new_trace_ids(py: Python<'_>) -> (Bound<'_, PyString>, Bound<'_, PyString>) {
+    let bytes = random_ids::<24>(&[16, 8]);
+    (hex_string(py, &bytes[..16]), hex_string(py, &bytes[16..]))
+}
+
+/// Bounded ring of completed span records shared across threads.
+///
+/// Records are stored as the Python objects passed to `push`; the oldest record is dropped when the
+/// ring is full.
+#[pyclass(name = "SpanRing", frozen)]
+pub struct SpanRing {
+    capacity: usize,
+    records: Mutex<std::collections::VecDeque<Py<PyAny>>>,
+}
+
+#[pymethods]
+impl SpanRing {
+    #[new]
+    #[pyo3(signature = (capacity=4096))]
+    pub fn py_new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            records: Mutex::new(std::collections::VecDeque::with_capacity(
+                capacity.min(4096),
+            )),
+        }
+    }
+
+    /// Maximum number of records kept.
+    #[getter]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Append one record, dropping the oldest when the ring is full.
+    pub fn push(&self, record: Py<PyAny>) -> PyResult<()> {
+        let evicted = {
+            let mut records = self.lock()?;
+            let evicted = if records.len() >= self.capacity {
+                records.pop_front()
+            } else {
+                None
+            };
+            records.push_back(record);
+            evicted
+        };
+        drop(evicted);
+        Ok(())
+    }
+
+    /// Return every record, oldest first, without removing them.
+    pub fn snapshot(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        Ok(self
+            .lock()?
+            .iter()
+            .map(|record| record.clone_ref(py))
+            .collect())
+    }
+
+    /// Remove and return every record, oldest first.
+    pub fn drain(&self) -> PyResult<Vec<Py<PyAny>>> {
+        Ok(self.lock()?.drain(..).collect())
+    }
+
+    pub fn __len__(&self) -> PyResult<usize> {
+        Ok(self.lock()?.len())
+    }
+}
+
+impl SpanRing {
+    fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, std::collections::VecDeque<Py<PyAny>>>> {
+        self.records
+            .lock()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_random_ids_are_nonzero_and_distinct() {
+        let first = random_ids::<24>(&[16, 8]);
+        let second = random_ids::<24>(&[16, 8]);
+        for ids in [&first, &second] {
+            assert!(ids[..16].iter().any(|byte| *byte != 0));
+            assert!(ids[16..].iter().any(|byte| *byte != 0));
+        }
+        assert_ne!(first, second);
+        let mut out = [0u8; 16];
+        hex_into(&[0x00, 0xff, 0x10, 0xab, 0x00, 0x00, 0x00, 0x01], &mut out);
+        assert_eq!(&out, b"00ff10ab00000001");
+    }
+
     use super::*;
 
     #[test]

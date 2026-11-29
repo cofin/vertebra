@@ -9,17 +9,25 @@ __all__ = ["JSONRPCFrameAccelerator"]
 
 
 class JSONRPCFrameAccelerator:
-    """Classifies incoming JSON-RPC frames using zero-allocation Rust parser."""
+    """Classifies incoming JSON-RPC frames with the Rust runtime, reading only the envelope fields."""
 
     __slots__ = ()
 
     def __init__(self) -> None:
         """Initialize the JSON-RPC frame accelerator."""
-        ensure_module("litestar_mcp", extra="mcp")
+        ensure_module("litestar_mcp", package="litestar-mcp")
 
     @staticmethod
     def classify(payload: bytes) -> tuple[int, str | None, str | None]:
-        """Classify payload into (frame_kind, method, id) without Python object allocation."""
+        """Classify payload into (frame_kind, method, id).
+
+        ``method`` is ``None`` when the frame has no ``method`` or its value is not a
+        string, so the caller can answer Invalid Request with the frame's id.
+
+        Raises:
+            ValueError: If the payload is not a JSON object or array, is invalid JSON,
+                repeats an envelope key, or carries an id that is not a string, number, or null.
+        """
         return classify_jsonrpc_frame(payload)
 
     @staticmethod

@@ -279,6 +279,23 @@ fn generate_test_tls_files() -> (NamedTempFile, NamedTempFile, Vec<u8>) {
     (cert_file, key_file, cert.der().to_vec())
 }
 
+/// Bind a TCP listener on an ephemeral port whose same-numbered UDP port is also free.
+///
+/// `run_with_listener` binds QUIC on the TCP listener's port so Alt-Svc can advertise
+/// it. The kernel picks TCP and UDP ephemeral ports independently, so a UDP socket held
+/// by a QUIC client endpoint in this or a sibling test process can already own that
+/// number. Probing the UDP twin before handing out the listener skips those ports.
+async fn bind_tcp_with_free_udp_twin() -> TcpListener {
+    for _ in 0..64 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        if server::bind_udp_listener(addr, false).is_ok() {
+            return listener;
+        }
+    }
+    panic!("no ephemeral TCP port with a free UDP twin after 64 attempts");
+}
+
 fn spawn_echo_and_stream_worker() -> mpsc::Sender<PendingRequest> {
     let (tx, mut rx) = mpsc::channel::<PendingRequest>(32);
     tokio::spawn(async move {
@@ -314,7 +331,9 @@ fn spawn_echo_and_stream_worker() -> mpsc::Sender<PendingRequest> {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
+    let _guard = crate::lock_bridge();
     let (cert_file, key_file, cert_der) = generate_test_tls_files();
 
     let mut table = RouteTable::new();
@@ -324,7 +343,7 @@ async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
     let dispatcher = Arc::new(Dispatcher::new());
     let collector_tx = spawn_echo_and_stream_worker();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = bind_tcp_with_free_udp_twin().await;
     let addr = listener.local_addr().unwrap();
 
     let config = Arc::new(ServerConfig {
@@ -466,7 +485,9 @@ async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_http3_shutdown_drains_inflight_request() {
+    let _guard = crate::lock_bridge();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (cert_file, key_file, cert_der) = generate_test_tls_files();
 
@@ -492,7 +513,7 @@ async fn test_http3_shutdown_drains_inflight_request() {
         }
     });
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = bind_tcp_with_free_udp_twin().await;
     let addr = listener.local_addr().unwrap();
     let config = Arc::new(ServerConfig {
         bind: addr,
@@ -558,7 +579,9 @@ async fn test_http3_shutdown_drains_inflight_request() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_run_with_listener_omits_alt_svc_when_http3_disabled_and_fails_loud_without_tls() {
+    let _guard = crate::lock_bridge();
     let (cert_file, key_file, cert_der) = generate_test_tls_files();
 
     let mut table = RouteTable::new();
@@ -984,9 +1007,7 @@ async fn test_webtransport_connect_returns_501_when_disabled_or_unattached() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink() {
-    let _guard = crate::BRIDGE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_bridge();
     let _ = BatchBridge::init(256, 1_048_576, 4, 1);
     if let Some(bridge) = BatchBridge::get() {
         bridge.clear_webtransport_sink();
@@ -998,7 +1019,7 @@ async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink()
         let dispatcher = Arc::new(Dispatcher::new());
         let collector_tx = spawn_echo_and_stream_worker();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = bind_tcp_with_free_udp_twin().await;
         let addr = listener.local_addr().unwrap();
         let config = Arc::new(ServerConfig {
             bind: addr,
@@ -1088,7 +1109,7 @@ async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink()
     let dispatcher = Arc::new(Dispatcher::new());
     let collector_tx = spawn_echo_and_stream_worker();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = bind_tcp_with_free_udp_twin().await;
     let addr = listener.local_addr().unwrap();
     let config = Arc::new(ServerConfig {
         bind: addr,

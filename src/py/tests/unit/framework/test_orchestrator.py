@@ -1,6 +1,7 @@
 """Tests for the BuildOrchestrator."""
 
 import importlib
+import shutil
 import socket
 import textwrap
 import threading
@@ -20,6 +21,8 @@ from vertebra.build import (
     Bundler,
     BundleResult,
 )
+from vertebra.build._import_map import ImportMapGenerator
+from vertebra.build.spa import export_static_spa
 from vertebra.cli.build import build
 
 
@@ -92,7 +95,7 @@ def test_run_bundler_falls_back_to_vite_on_import_error(tmp_project: Path) -> No
 
     with (
         patch.object(orchestrator, "_run_native", side_effect=ImportError("no native")),
-        patch.object(orchestrator, "_run_vite_fallback") as mock_vite,
+        patch.object(orchestrator, "_run_vite") as mock_vite,
     ):
         orchestrator._run_bundler(dev=False)
         mock_vite.assert_called_once_with(dev=False)
@@ -103,7 +106,7 @@ def test_run_bundler_uses_vite_directly_when_configured(tmp_project: Path) -> No
     config = BuildConfig(entry="src/main.ts", bundler="vite")
     orchestrator = BuildOrchestrator(tmp_project, config)
 
-    with patch.object(orchestrator, "_run_vite_fallback") as mock_vite:
+    with patch.object(orchestrator, "_run_vite") as mock_vite:
         orchestrator._run_bundler(dev=False)
         mock_vite.assert_called_once_with(dev=False)
 
@@ -142,6 +145,13 @@ def test_build_config_load_from_directory_and_vtb_section(tmp_path: Path) -> Non
     assert cfg.codegen is True
     assert cfg.codegen_output == "frontend/generated"
     assert cfg.dev_port == 4242
+    assert cfg.precompress is True
+
+    (tmp_path / "pyproject.toml").write_text("[tool.vtb]\nprecompress = false\n", encoding="utf-8")
+    assert BuildConfig.load(tmp_path).precompress is False
+    (tmp_path / "pyproject.toml").write_text('[tool.vtb]\nprecompress = "no"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="precompress must be true or false"):
+        BuildConfig.load(tmp_path)
 
 
 def test_codegen_only_writes_generated_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -308,6 +318,47 @@ def test_native_dev_retains_watcher_and_rebuilds_on_change(
     finally:
         orch.stop()
         assert orch.is_watching is False
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Isolated dev exports use Bun's browser bundler")
+def test_isolated_dev_reuses_one_sdk_client_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolated dev mode copies the SDK client once per session and passes it to every rebuild."""
+    pytest.importorskip("vertebra._bundler")
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    main_ts = src_dir / "main.ts"
+    main_ts.write_text('document.body.dataset.ready = "0";\n', encoding="utf-8")
+    copies: list[Path] = []
+    clients: list[Path | None] = []
+    exported = threading.Semaphore(0)
+    real_sync = ImportMapGenerator.sync_wheel_client
+    real_export = export_static_spa
+
+    def counting_sync(output_dir: Path) -> Path | None:
+        copies.append(output_dir)
+        return real_sync(output_dir)
+
+    def counting_export(*args: Any, **kwargs: Any) -> Path:
+        clients.append(kwargs.get("sdk_client"))
+        try:
+            return real_export(*args, **kwargs)
+        finally:
+            exported.release()
+
+    monkeypatch.setattr(ImportMapGenerator, "sync_wheel_client", staticmethod(counting_sync))
+    monkeypatch.setattr("vertebra.build._orchestrator.export_static_spa", counting_export)
+    config = BuildConfig(entry="src/main.ts", outdir="dist", bundler="native")
+    orch = BuildOrchestrator(tmp_path, config, frontend_prefix="/app")
+    orch.dev()
+    try:
+        assert exported.acquire(timeout=10.0)
+        for value in ("1", "2"):
+            main_ts.write_text(f'document.body.dataset.ready = "{value}";\n', encoding="utf-8")
+            assert exported.acquire(timeout=10.0)
+    finally:
+        orch.stop()
+    assert copies == [tmp_path / ".vertebra" / "dev-sdk"]
+    assert len(clients) >= 3 and len(set(clients)) == 1
 
 
 def test_public_bundler_facade_config_first_api(tmp_path: Path) -> None:

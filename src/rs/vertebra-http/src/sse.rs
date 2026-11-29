@@ -4,9 +4,10 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
@@ -14,6 +15,8 @@ use http::header::{self, HeaderValue};
 use http::{Response, StatusCode};
 use hyper::body::Frame;
 use tokio::sync::{broadcast, mpsc, watch};
+
+use vertebra_core::sse_control::{AttachRequest, ReplayMode, TopicOp, TopicOpKind};
 
 use crate::body::FrameReceiver;
 
@@ -240,36 +243,67 @@ struct SseTopicChannel {
     next_seq: AtomicU64,
     buffer: RwLock<SseTopicBuffer>,
     tx: broadcast::Sender<Bytes>,
+    last_activity_ms: AtomicU64,
 }
 
 impl SseTopicChannel {
-    fn new(replay_capacity: usize) -> Self {
+    fn new(replay_capacity: usize, now_ms: u64) -> Self {
         let (tx, _) = broadcast::channel(DEFAULT_TOPIC_CHANNEL_CAPACITY);
         Self {
             next_seq: AtomicU64::new(1),
             buffer: RwLock::new(SseTopicBuffer::new(replay_capacity)),
             tx,
+            last_activity_ms: AtomicU64::new(now_ms),
         }
     }
 }
 
 /// Concurrent `DashMap`-backed SSE topic hub with `Last-Event-ID` replay and Tokio heartbeat multiplexing.
+///
+/// The public map serves `/__vertebra/sse/{topic}` and pub/sub fan-out. A second,
+/// scoped map serves agent streams driven by [`TopicOp`] and [`AttachRequest`]
+/// control frames; the public route cannot reach it.
 pub struct SseHub {
     topics: DashMap<String, Arc<SseTopicChannel>>,
     replay_capacity: usize,
     heartbeat_interval: Duration,
     shutdown_tx: watch::Sender<bool>,
+    scoped: Arc<ScopedState>,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl SseHub {
     /// Create a new `SseHub` with per-topic `replay_capacity` and keepalive `heartbeat_interval`.
     pub fn new(replay_capacity: usize, heartbeat_interval: Duration) -> Self {
+        Self::with_config(SseHubConfig {
+            replay_capacity,
+            heartbeat_interval,
+            ..SseHubConfig::default()
+        })
+    }
+
+    /// Create a hub from `config`, capturing the current Tokio runtime handle when one exists.
+    ///
+    /// Scoped attaches spawn their subscriber tasks on that handle, so they work from
+    /// threads outside the runtime. A hub built outside a runtime answers every scoped
+    /// attach with [`AttachOutcome::NotFound`].
+    pub fn with_config(config: SseHubConfig) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let heartbeat_interval = config.heartbeat_interval.max(Duration::from_millis(10));
+        let config = SseHubConfig {
+            replay_capacity: config.replay_capacity.max(1),
+            heartbeat_interval,
+            subscriber_queue: config.subscriber_queue.max(1),
+            sweep_interval: config.sweep_interval.max(Duration::from_millis(10)),
+            ..config
+        };
         Self {
             topics: DashMap::new(),
-            replay_capacity: replay_capacity.max(1),
-            heartbeat_interval: heartbeat_interval.max(Duration::from_millis(10)),
+            replay_capacity: config.replay_capacity,
+            heartbeat_interval,
             shutdown_tx,
+            scoped: Arc::new(ScopedState::new(config)),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -279,15 +313,22 @@ impl SseHub {
     }
 
     fn get_or_create_topic(&self, topic: &str) -> Arc<SseTopicChannel> {
+        let now_ms = self.scoped.now_ms();
         if let Some(existing) = self.topics.get(topic) {
+            existing.last_activity_ms.store(now_ms, Ordering::Relaxed);
             return Arc::clone(existing.value());
         }
         Arc::clone(
             self.topics
                 .entry(topic.to_owned())
-                .or_insert_with(|| Arc::new(SseTopicChannel::new(self.replay_capacity)))
+                .or_insert_with(|| Arc::new(SseTopicChannel::new(self.replay_capacity, now_ms)))
                 .value(),
         )
+    }
+
+    /// Number of topics in the public map.
+    pub fn public_topic_count(&self) -> usize {
+        self.topics.len()
     }
 
     /// Publish an `SseEvent` to `topic`, assigning a monotonic ID if none is set,
@@ -361,6 +402,7 @@ impl SseHub {
                             break;
                         }
                     }
+                    () = tx.closed() => break,
                     msg = broadcast_rx.recv() => {
                         match msg {
                             Ok(bytes) => {
@@ -401,5 +443,989 @@ impl SseHub {
             .header("x-accel-buffering", HeaderValue::from_static("no"))
             .body(FrameReceiver::new(rx))
             .expect("valid SSE streaming response")
+    }
+}
+
+/// Keepalive comment for scoped subscribers; matches the Python broker's keepalive bytes.
+pub(crate) const SSE_SCOPED_KEEPALIVE: &[u8] = b": keepalive\n\n";
+
+/// Replay-window signal sent when an attach carries no `exceeded_frame`.
+pub const SSE_DEFAULT_EXCEEDED_FRAME: &[u8] = b"event: resync\ndata:\n\n";
+
+const DETACH_PENDING_CAP: usize = 65_536;
+const SEQ_WINDOW: u64 = 64;
+const CAP_REJECT_BODY: &[u8] = b"{\"error\":\"sse_topic_capacity_exhausted\"}";
+
+/// Sizing and timing for an [`SseHub`].
+#[derive(Debug, Clone, Copy)]
+pub struct SseHubConfig {
+    /// Entries retained per topic when the creator gives no capacity.
+    pub replay_capacity: usize,
+    /// Interval between keepalive comments on idle streams.
+    pub heartbeat_interval: Duration,
+    /// Frames queued per scoped subscriber before it falls back to the ring.
+    pub subscriber_queue: usize,
+    /// Time a topic with no subscribers is kept after its last activity.
+    pub idle_ttl: Duration,
+    /// Most scoped topics held at once.
+    pub max_scoped_topics: usize,
+    /// Interval of the eviction sweeper.
+    pub sweep_interval: Duration,
+}
+
+impl Default for SseHubConfig {
+    fn default() -> Self {
+        Self {
+            replay_capacity: 256,
+            heartbeat_interval: Duration::from_secs(15),
+            subscriber_queue: 64,
+            idle_ttl: Duration::from_secs(3600),
+            max_scoped_topics: 100_000,
+            sweep_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Result of [`SseHub::attach`].
+#[derive(Debug)]
+pub enum AttachOutcome {
+    /// The subscription's frame stream.
+    Stream(mpsc::Receiver<Result<Frame<Bytes>, Infallible>>),
+    /// The owner is at its stream limit or the topic map is full.
+    Rejected { status: u16, body: Bytes },
+    /// The topic belongs to another owner, or the hub has no runtime.
+    NotFound,
+}
+
+/// Callback that reports a finished subscription as `(detach_channel, topic)`.
+///
+/// Returns `true` when the notice was accepted; `false` queues it for the next sweep.
+pub type DetachSink = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+struct ScopedEntry {
+    seq: u64,
+    id: Box<str>,
+    event: Box<str>,
+    data: Bytes,
+    frame: Bytes,
+    terminal: bool,
+    pause: bool,
+}
+
+#[derive(Clone)]
+enum HubSignal {
+    Entry(Arc<ScopedEntry>),
+    End,
+}
+
+/// Sequences recorded within `SEQ_WINDOW` of the highest one.
+///
+/// Bit `i` of `bits` records `last - i`. Sequences older than the window count
+/// as recorded, so a late event is accepted only while it is within the window.
+#[derive(Clone, Copy, Default)]
+struct SeqWindow {
+    last: u64,
+    bits: u64,
+}
+
+impl SeqWindow {
+    fn contains(&self, seq: u64) -> bool {
+        if seq > self.last {
+            return false;
+        }
+        let distance = self.last - seq;
+        distance >= SEQ_WINDOW || self.bits & (1 << distance) != 0
+    }
+
+    /// Record `seq` and return whether it was new.
+    fn insert(&mut self, seq: u64) -> bool {
+        if seq > self.last {
+            let shift = seq - self.last;
+            self.bits = if shift >= SEQ_WINDOW {
+                0
+            } else {
+                self.bits << shift
+            };
+            self.bits |= 1;
+            self.last = seq;
+            return true;
+        }
+        if self.contains(seq) {
+            return false;
+        }
+        self.bits |= 1 << (self.last - seq);
+        true
+    }
+
+    /// Record every sequence up to and including `seq`.
+    fn mark_through(&mut self, seq: u64) {
+        if seq >= self.last {
+            self.last = seq;
+            self.bits = u64::MAX;
+        } else if self.last - seq < SEQ_WINDOW {
+            self.bits |= u64::MAX << (self.last - seq);
+        }
+    }
+}
+
+struct ScopedRing {
+    entries: VecDeque<Arc<ScopedEntry>>,
+    applied: SeqWindow,
+}
+
+struct ScopedTopic {
+    owner: Mutex<Box<str>>,
+    ring: RwLock<ScopedRing>,
+    capacity: AtomicUsize,
+    /// Set by `Configure` or by an attach that creates the topic; a topic an event
+    /// recreated after removal stays unconfigured and refuses attaches.
+    configured: AtomicBool,
+    evicted: AtomicBool,
+    closed: AtomicBool,
+    dropped: AtomicBool,
+    tx: broadcast::Sender<HubSignal>,
+    last_activity_ms: AtomicU64,
+    idle_ttl_ms: AtomicU64,
+    subscribers: AtomicUsize,
+}
+
+impl ScopedTopic {
+    fn new(
+        owner: &str,
+        capacity: usize,
+        idle_ttl_ms: u64,
+        queue: usize,
+        now_ms: u64,
+        configured: bool,
+    ) -> Self {
+        let (tx, _) = broadcast::channel(queue.max(16));
+        Self {
+            owner: Mutex::new(owner.into()),
+            ring: RwLock::new(ScopedRing {
+                entries: VecDeque::with_capacity(capacity.min(64)),
+                applied: SeqWindow::default(),
+            }),
+            capacity: AtomicUsize::new(capacity),
+            configured: AtomicBool::new(configured),
+            evicted: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
+            tx,
+            last_activity_ms: AtomicU64::new(now_ms),
+            idle_ttl_ms: AtomicU64::new(idle_ttl_ms),
+            subscribers: AtomicUsize::new(0),
+        }
+    }
+
+    /// Apply a `Configure` to an existing topic: claim it for `owner` when it has none,
+    /// resize its ring when `capacity` is non-zero, and mark it configured.
+    fn configure(&self, owner: &str, capacity: u32) {
+        let mut current = self.owner.lock().expect("sse topic owner lock");
+        if current.is_empty() && !owner.is_empty() {
+            *current = owner.into();
+        }
+        if capacity != 0 {
+            self.capacity.store(capacity as usize, Ordering::Relaxed);
+        }
+        self.configured.store(true, Ordering::Release);
+    }
+
+    /// Return retained entries `seen` has not recorded, and whether entries it missed were evicted.
+    fn entries_unseen(&self, seen: &SeqWindow) -> (Vec<Arc<ScopedEntry>>, bool) {
+        let ring = self.ring.read().expect("sse ring read lock");
+        let gap = ring
+            .entries
+            .front()
+            .is_some_and(|first| first.seq > seen.last + 1)
+            || (ring.entries.is_empty() && ring.applied.last > seen.last);
+        let unseen = ring
+            .entries
+            .iter()
+            .filter(|entry| !seen.contains(entry.seq))
+            .cloned()
+            .collect();
+        (unseen, gap)
+    }
+}
+
+struct ScopedState {
+    config: SseHubConfig,
+    topics: DashMap<String, Arc<ScopedTopic>>,
+    owners: DashMap<Box<str>, usize>,
+    detach_sink: RwLock<Option<DetachSink>>,
+    pending: Mutex<VecDeque<(Box<str>, Box<str>)>>,
+    dropped_ops: AtomicU64,
+    epoch: Instant,
+    #[cfg(test)]
+    attach_hook: Mutex<Option<AttachHook>>,
+}
+
+#[cfg(test)]
+type AttachHook = Box<dyn Fn(&ScopedState) + Send + Sync>;
+
+impl ScopedState {
+    fn new(config: SseHubConfig) -> Self {
+        Self {
+            config,
+            topics: DashMap::new(),
+            owners: DashMap::new(),
+            detach_sink: RwLock::new(None),
+            pending: Mutex::new(VecDeque::new()),
+            dropped_ops: AtomicU64::new(0),
+            epoch: Instant::now(),
+            #[cfg(test)]
+            attach_hook: Mutex::new(None),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.ms_at(Instant::now())
+    }
+
+    fn ms_at(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn default_idle_ttl_ms(&self) -> u64 {
+        u64::try_from(self.config.idle_ttl.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Return the topic, creating it when absent. `None` means the map is full and
+    /// no idle topic could be evicted. `configured` applies only to a created topic.
+    fn topic(
+        &self,
+        name: &str,
+        owner: &str,
+        capacity: u32,
+        idle_ttl_ms: u32,
+        configured: bool,
+    ) -> Option<Arc<ScopedTopic>> {
+        if let Some(existing) = self.topics.get(name) {
+            return Some(Arc::clone(existing.value()));
+        }
+        if self.topics.len() >= self.config.max_scoped_topics && !self.evict_one_idle() {
+            self.dropped_ops.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let capacity = if capacity == 0 {
+            self.config.replay_capacity
+        } else {
+            capacity as usize
+        };
+        let ttl = if idle_ttl_ms == 0 {
+            self.default_idle_ttl_ms()
+        } else {
+            u64::from(idle_ttl_ms)
+        };
+        let now_ms = self.now_ms();
+        Some(Arc::clone(
+            self.topics
+                .entry(name.to_owned())
+                .or_insert_with(|| {
+                    Arc::new(ScopedTopic::new(
+                        owner,
+                        capacity,
+                        ttl,
+                        self.config.subscriber_queue,
+                        now_ms,
+                        configured,
+                    ))
+                })
+                .value(),
+        ))
+    }
+
+    /// Count a new subscriber on `name`, creating the topic for `owner` when absent.
+    ///
+    /// The count is taken while the map shard is read-locked, so a concurrent
+    /// `remove_if` whose predicate requires zero subscribers either runs first,
+    /// and the next lookup creates a fresh topic, or sees this subscriber.
+    fn acquire(&self, name: &str, owner: &str) -> Acquired {
+        loop {
+            if let Some(entry) = self.topics.get(name) {
+                let topic = entry.value();
+                if !topic.configured.load(Ordering::Acquire) {
+                    return Acquired::NotFound;
+                }
+                let mut current = topic.owner.lock().expect("sse topic owner lock");
+                if current.is_empty() {
+                    if !owner.is_empty() {
+                        *current = owner.into();
+                    }
+                } else if **current != *owner {
+                    return Acquired::NotFound;
+                }
+                drop(current);
+                topic.subscribers.fetch_add(1, Ordering::AcqRel);
+                return Acquired::Topic(Arc::clone(topic));
+            }
+            if self.topic(name, owner, 0, 0, true).is_none() {
+                return Acquired::Full;
+            }
+        }
+    }
+
+    fn evict_one_idle(&self) -> bool {
+        let victim = self
+            .topics
+            .iter()
+            .filter(|entry| entry.subscribers.load(Ordering::Acquire) == 0)
+            .min_by_key(|entry| entry.last_activity_ms.load(Ordering::Relaxed))
+            .map(|entry| entry.key().clone());
+        let Some(name) = victim else {
+            return false;
+        };
+        self.remove_if(&name, |topic| {
+            topic.subscribers.load(Ordering::Acquire) == 0
+        })
+    }
+
+    fn remove_if(&self, name: &str, predicate: impl FnOnce(&ScopedTopic) -> bool) -> bool {
+        match self.topics.remove_if(name, |_, topic| predicate(topic)) {
+            Some((_, topic)) => {
+                topic.dropped.store(true, Ordering::Release);
+                let _ = topic.tx.send(HubSignal::End);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn notify_detach(&self, channel: &str, topic: &str) {
+        let Some(sink) = self.detach_sink.read().ok().and_then(|sink| sink.clone()) else {
+            return;
+        };
+        let accepted =
+            std::panic::catch_unwind(AssertUnwindSafe(|| sink(channel, topic))).unwrap_or(false);
+        if !accepted && let Ok(mut pending) = self.pending.lock() {
+            if pending.len() >= DETACH_PENDING_CAP {
+                pending.pop_front();
+            }
+            pending.push_back((channel.into(), topic.into()));
+        }
+    }
+
+    fn retry_pending(&self) {
+        let Some(sink) = self.detach_sink.read().ok().and_then(|sink| sink.clone()) else {
+            return;
+        };
+        let batch: Vec<_> = match self.pending.lock() {
+            Ok(mut pending) => pending.drain(..).collect(),
+            Err(_) => return,
+        };
+        let mut failed = Vec::new();
+        for (channel, topic) in batch {
+            let accepted = std::panic::catch_unwind(AssertUnwindSafe(|| sink(&channel, &topic)))
+                .unwrap_or(false);
+            if !accepted {
+                failed.push((channel, topic));
+            }
+        }
+        if !failed.is_empty()
+            && let Ok(mut pending) = self.pending.lock()
+        {
+            for item in failed.into_iter().rev() {
+                pending.push_front(item);
+            }
+        }
+    }
+
+    fn release_owner(&self, key: &str) {
+        if let dashmap::Entry::Occupied(mut slot) = self.owners.entry(key.into()) {
+            if *slot.get() <= 1 {
+                slot.remove();
+            } else {
+                *slot.get_mut() -= 1;
+            }
+        }
+    }
+}
+
+enum Acquired {
+    Topic(Arc<ScopedTopic>),
+    NotFound,
+    Full,
+}
+
+/// Releases a scoped subscription's counts and reports its detach when its task ends.
+struct SubscriberGuard {
+    state: Arc<ScopedState>,
+    topic: Arc<ScopedTopic>,
+    name: Box<str>,
+    owner_key: Option<Box<str>>,
+    detach_channel: Box<str>,
+    evict_on_detach: bool,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.owner_key.take() {
+            self.state.release_owner(&key);
+        }
+        self.topic
+            .last_activity_ms
+            .store(self.state.now_ms(), Ordering::Relaxed);
+        let remaining = self.topic.subscribers.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 && self.evict_on_detach {
+            let topic = Arc::clone(&self.topic);
+            self.state.remove_if(&self.name, move |current| {
+                std::ptr::eq(current, Arc::as_ptr(&topic))
+                    && current.subscribers.load(Ordering::Acquire) == 0
+            });
+        }
+        if !self.detach_channel.is_empty() {
+            self.state.notify_detach(&self.detach_channel, &self.name);
+        }
+    }
+}
+
+struct SubscriberPlan {
+    prelude: Bytes,
+    replay: Vec<Arc<ScopedEntry>>,
+    seen: SeqWindow,
+    end_after_replay: bool,
+    exceeded: Option<Bytes>,
+    exceeded_frame: Bytes,
+    prefix: Bytes,
+    suffix: Bytes,
+    end_on_pause: bool,
+}
+
+impl SubscriberPlan {
+    fn frame_for(&self, entry: &ScopedEntry) -> Bytes {
+        if self.prefix.is_empty() && self.suffix.is_empty() {
+            return entry.frame.clone();
+        }
+        let mut dst = BytesMut::with_capacity(
+            entry.data.len() + self.prefix.len() + self.suffix.len() + entry.id.len() + 32,
+        );
+        encode_frame(
+            &entry.id,
+            &entry.event,
+            &[&self.prefix, &entry.data, &self.suffix],
+            &mut dst,
+        );
+        dst.freeze()
+    }
+
+    fn ends_after(&self, entry: &ScopedEntry) -> bool {
+        entry.terminal || (entry.pause && self.end_on_pause)
+    }
+}
+
+type FrameSender = mpsc::Sender<Result<Frame<Bytes>, Infallible>>;
+
+async fn send_frame(out: &FrameSender, frame: Bytes) -> bool {
+    out.send(Ok(Frame::data(frame))).await.is_ok()
+}
+
+async fn run_subscriber(
+    topic: Arc<ScopedTopic>,
+    mut rx: broadcast::Receiver<HubSignal>,
+    out: FrameSender,
+    plan: SubscriberPlan,
+    guard: SubscriberGuard,
+    mut shutdown: watch::Receiver<bool>,
+    heartbeat: Duration,
+) {
+    let _guard = guard;
+    if *shutdown.borrow_and_update() {
+        return;
+    }
+    if !plan.prelude.is_empty() && !send_frame(&out, plan.prelude.clone()).await {
+        return;
+    }
+    if let Some(exceeded) = plan.exceeded.clone() {
+        let _ = send_frame(&out, exceeded).await;
+        return;
+    }
+    let mut seen = plan.seen;
+    for entry in &plan.replay {
+        if !send_frame(&out, plan.frame_for(entry)).await {
+            return;
+        }
+        if plan.ends_after(entry) {
+            return;
+        }
+    }
+    if plan.end_after_replay {
+        return;
+    }
+    let mut ticker = tokio::time::interval(heartbeat);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+            }
+            () = out.closed() => return,
+            signal = rx.recv() => match signal {
+                Ok(HubSignal::Entry(entry)) => {
+                    if !seen.insert(entry.seq) {
+                        continue;
+                    }
+                    if !send_frame(&out, plan.frame_for(&entry)).await {
+                        return;
+                    }
+                    if plan.ends_after(&entry) {
+                        return;
+                    }
+                }
+                Ok(HubSignal::End) | Err(broadcast::error::RecvError::Closed) => return,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (missed, gap) = topic.entries_unseen(&seen);
+                    if gap {
+                        let _ = send_frame(&out, plan.exceeded_frame.clone()).await;
+                        return;
+                    }
+                    for entry in missed {
+                        if !seen.insert(entry.seq) {
+                            continue;
+                        }
+                        if !send_frame(&out, plan.frame_for(&entry)).await {
+                            return;
+                        }
+                        if plan.ends_after(&entry) {
+                            return;
+                        }
+                    }
+                    if topic.closed.load(Ordering::Acquire) || topic.dropped.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            },
+            _ = ticker.tick() => {
+                if !send_frame(&out, Bytes::from_static(SSE_SCOPED_KEEPALIVE)).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl SseHub {
+    /// Apply a scoped topic operation decoded from a publish frame.
+    ///
+    /// `data` is the event payload for `Event` and `Terminal`; other kinds ignore it.
+    pub fn apply(&self, op: TopicOp<'_>, data: Bytes) {
+        let state = &self.scoped;
+        match op.kind {
+            TopicOpKind::Configure => {
+                if let Some(topic) =
+                    state.topic(op.topic, op.owner, op.replay_capacity, op.idle_ttl_ms, true)
+                {
+                    topic.configure(op.owner, op.replay_capacity);
+                    if op.idle_ttl_ms != 0 {
+                        topic
+                            .idle_ttl_ms
+                            .store(u64::from(op.idle_ttl_ms), Ordering::Relaxed);
+                    }
+                    topic
+                        .last_activity_ms
+                        .store(state.now_ms(), Ordering::Relaxed);
+                }
+            }
+            TopicOpKind::End => {
+                if let Some(topic) = state.topics.get(op.topic) {
+                    let _ring = topic.ring.write().expect("sse ring write lock");
+                    topic.closed.store(true, Ordering::Release);
+                    let _ = topic.tx.send(HubSignal::End);
+                }
+            }
+            TopicOpKind::Close => {
+                state.remove_if(op.topic, |_| true);
+            }
+            TopicOpKind::Event | TopicOpKind::Terminal => {
+                let Some(topic) = state.topic(op.topic, "", 0, 0, false) else {
+                    return;
+                };
+                let terminal = op.kind == TopicOpKind::Terminal;
+                let mut ring = topic.ring.write().expect("sse ring write lock");
+                let seq = if op.seq == 0 {
+                    ring.applied.last + 1
+                } else {
+                    op.seq
+                };
+                if !ring.applied.insert(seq) {
+                    return;
+                }
+                let seq_id = itoa_buf(seq);
+                let id: &str = if op.id.is_empty() && op.assign_id {
+                    seq_id.as_str()
+                } else {
+                    op.id
+                };
+                let mut frame =
+                    BytesMut::with_capacity(data.len() + id.len() + op.event.len() + 24);
+                encode_frame(id, op.event, &[&data], &mut frame);
+                let entry = Arc::new(ScopedEntry {
+                    seq,
+                    id: id.into(),
+                    event: op.event.into(),
+                    data,
+                    frame: frame.freeze(),
+                    terminal,
+                    pause: op.pause,
+                });
+                let capacity = topic.capacity.load(Ordering::Relaxed).max(1);
+                while ring.entries.len() >= capacity {
+                    ring.entries.pop_front();
+                    topic.evicted.store(true, Ordering::Release);
+                }
+                let position = ring.entries.partition_point(|retained| retained.seq < seq);
+                ring.entries.insert(position, Arc::clone(&entry));
+                if terminal {
+                    topic.closed.store(true, Ordering::Release);
+                }
+                let _ = topic.tx.send(HubSignal::Entry(entry));
+                drop(ring);
+                topic
+                    .last_activity_ms
+                    .store(state.now_ms(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Attach a subscriber to a scoped topic and spawn its frame task.
+    pub fn attach(&self, request: AttachRequest<'_>) -> AttachOutcome {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return AttachOutcome::NotFound;
+        };
+        let state = &self.scoped;
+        let reject_status = if request.reject_status == 0 {
+            503
+        } else {
+            request.reject_status
+        };
+        let owner_key: Option<Box<str>> =
+            (request.max_owner_streams > 0).then(|| request.owner.into());
+        if let Some(key) = &owner_key {
+            let mut slot = state.owners.entry(key.clone()).or_insert(0);
+            if *slot >= usize::from(request.max_owner_streams) {
+                drop(slot);
+                return AttachOutcome::Rejected {
+                    status: reject_status,
+                    body: Bytes::copy_from_slice(request.reject_body),
+                };
+            }
+            *slot += 1;
+        }
+        let topic = match state.acquire(request.topic, request.owner) {
+            Acquired::Topic(topic) => topic,
+            Acquired::NotFound => {
+                if let Some(key) = &owner_key {
+                    state.release_owner(key);
+                }
+                return AttachOutcome::NotFound;
+            }
+            Acquired::Full => {
+                if let Some(key) = &owner_key {
+                    state.release_owner(key);
+                }
+                return AttachOutcome::Rejected {
+                    status: 503,
+                    body: Bytes::from_static(CAP_REJECT_BODY),
+                };
+            }
+        };
+        topic
+            .last_activity_ms
+            .store(state.now_ms(), Ordering::Relaxed);
+        let guard = SubscriberGuard {
+            state: Arc::clone(state),
+            topic: Arc::clone(&topic),
+            name: request.topic.into(),
+            owner_key,
+            detach_channel: request.detach_channel.into(),
+            evict_on_detach: request.evict_on_detach,
+        };
+        let exceeded_frame = if request.exceeded_frame.is_empty() {
+            Bytes::from_static(SSE_DEFAULT_EXCEEDED_FRAME)
+        } else {
+            Bytes::copy_from_slice(request.exceeded_frame)
+        };
+        #[cfg(test)]
+        if let Some(hook) = state.attach_hook.lock().expect("attach hook").as_ref() {
+            hook(state);
+        }
+        let rx = topic.tx.subscribe();
+        let plan = {
+            let ring = topic.ring.read().expect("sse ring read lock");
+            let closed =
+                topic.closed.load(Ordering::Acquire) || topic.dropped.load(Ordering::Acquire);
+            let evicted = topic.evicted.load(Ordering::Acquire);
+            let (start, gap) = if request.resume_seq > 0 {
+                let gap = ring
+                    .entries
+                    .front()
+                    .is_some_and(|first| first.seq > request.resume_seq + 1);
+                (
+                    ring.entries
+                        .partition_point(|e| e.seq <= request.resume_seq),
+                    gap,
+                )
+            } else {
+                match request.replay {
+                    ReplayMode::Live => (ring.entries.len(), false),
+                    ReplayMode::Retained => (0, evicted),
+                    ReplayMode::Cursor => {
+                        match ring.entries.iter().rposition(|e| *e.id == *request.cursor) {
+                            Some(pos) => (pos + 1, false),
+                            None => (ring.entries.len(), !ring.entries.is_empty() || evicted),
+                        }
+                    }
+                }
+            };
+            let replay: Vec<_> = if gap {
+                Vec::new()
+            } else {
+                ring.entries.range(start..).cloned().collect()
+            };
+            let mut seen = ring.applied;
+            if request.resume_seq > 0 {
+                seen.mark_through(request.resume_seq);
+            }
+            SubscriberPlan {
+                prelude: Bytes::copy_from_slice(request.prelude),
+                replay,
+                seen,
+                end_after_replay: closed,
+                exceeded: gap.then(|| exceeded_frame.clone()),
+                exceeded_frame,
+                prefix: Bytes::copy_from_slice(request.data_prefix),
+                suffix: Bytes::copy_from_slice(request.data_suffix),
+                end_on_pause: request.end_on_pause,
+            }
+        };
+        let (out, receiver) = mpsc::channel(state.config.subscriber_queue);
+        runtime.spawn(run_subscriber(
+            topic,
+            rx,
+            out,
+            plan,
+            guard,
+            self.shutdown_tx.subscribe(),
+            self.heartbeat_interval,
+        ));
+        AttachOutcome::Stream(receiver)
+    }
+
+    /// Install the callback that receives detach notices.
+    pub fn set_detach_sink(&self, sink: DetachSink) {
+        if let Ok(mut slot) = self.scoped.detach_sink.write() {
+            *slot = Some(sink);
+        }
+    }
+
+    /// Number of topics in the scoped map.
+    pub fn scoped_topic_count(&self) -> usize {
+        self.scoped.topics.len()
+    }
+
+    /// Live subscriptions counted against `owner` by attaches that set a stream limit.
+    pub fn owner_stream_count(&self, owner: &str) -> usize {
+        self.scoped.owners.get(owner).map_or(0, |count| *count)
+    }
+
+    /// Scoped operations dropped because the topic map was full.
+    pub fn dropped_ops(&self) -> u64 {
+        self.scoped.dropped_ops.load(Ordering::Relaxed)
+    }
+
+    /// Detach notices waiting for a retry.
+    pub fn pending_detach_notices(&self) -> usize {
+        self.scoped
+            .pending
+            .lock()
+            .map_or(0, |pending| pending.len())
+    }
+
+    /// Retry queued detach notices, then drop idle scoped and public topics.
+    ///
+    /// Returns the number of topics removed.
+    pub fn sweep(&self, now: Instant) -> usize {
+        if *self.shutdown_tx.borrow() {
+            return 0;
+        }
+        let state = &self.scoped;
+        state.retry_pending();
+        let now_ms = state.ms_at(now);
+        let idle = |last: u64, ttl: u64| now_ms.saturating_sub(last) > ttl;
+        let stale: Vec<String> = state
+            .topics
+            .iter()
+            .filter(|topic| {
+                topic.subscribers.load(Ordering::Acquire) == 0
+                    && idle(
+                        topic.last_activity_ms.load(Ordering::Relaxed),
+                        topic.idle_ttl_ms.load(Ordering::Relaxed),
+                    )
+            })
+            .map(|topic| topic.key().clone())
+            .collect();
+        let mut removed = 0;
+        for name in stale {
+            if state.remove_if(&name, |topic| {
+                topic.subscribers.load(Ordering::Acquire) == 0
+                    && idle(
+                        topic.last_activity_ms.load(Ordering::Relaxed),
+                        topic.idle_ttl_ms.load(Ordering::Relaxed),
+                    )
+            }) {
+                removed += 1;
+            }
+        }
+        let public_ttl = state.default_idle_ttl_ms();
+        let before = self.topics.len();
+        self.topics.retain(|_, channel| {
+            channel.tx.receiver_count() > 0
+                || !idle(channel.last_activity_ms.load(Ordering::Relaxed), public_ttl)
+        });
+        removed + before.saturating_sub(self.topics.len())
+    }
+
+    /// Run [`SseHub::sweep`] every `sweep_interval` on the stored runtime until shutdown.
+    pub fn spawn_sweeper(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        let runtime = self.runtime.as_ref()?;
+        let hub = Arc::downgrade(self);
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let interval = self.scoped.config.sweep_interval;
+        Some(runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow_and_update() {
+                            return;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let Some(hub) = hub.upgrade() else { return };
+                        hub.sweep(Instant::now());
+                    }
+                }
+            }
+        }))
+    }
+}
+
+struct SeqId {
+    buf: [u8; 20],
+    start: usize,
+}
+
+impl SeqId {
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[self.start..]).expect("ascii digits")
+    }
+}
+
+fn itoa_buf(mut value: u64) -> SeqId {
+    let mut buf = [0u8; 20];
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    SeqId { buf, start }
+}
+
+fn push_clean_field(dst: &mut BytesMut, name: &[u8], value: &str) {
+    dst.extend_from_slice(name);
+    if value.contains(['\r', '\n', '\0']) {
+        for byte in value.bytes().filter(|b| !matches!(b, b'\r' | b'\n' | 0)) {
+            dst.extend_from_slice(&[byte]);
+        }
+    } else {
+        dst.extend_from_slice(value.as_bytes());
+    }
+    dst.extend_from_slice(b"\n");
+}
+
+/// Encode one scoped SSE frame into `dst`, byte for byte equal to the Python
+/// `SseFrame.encode()` output for the same id, event, and concatenated data.
+///
+/// The id line is written when `id` is non-empty, the event line when `event` is
+/// non-empty and not `message`. Data splits only on LF, CR, and CRLF; empty data
+/// writes `data:` with no trailing space. CR, LF, and NUL are stripped from `id` and `event`.
+pub fn encode_frame(id: &str, event: &str, data: &[&[u8]], dst: &mut BytesMut) {
+    if !id.is_empty() {
+        push_clean_field(dst, b"id: ", id);
+    }
+    if !event.is_empty() && event != "message" {
+        push_clean_field(dst, b"event: ", event);
+    }
+    let total: usize = data.iter().map(|part| part.len()).sum();
+    if total == 0 {
+        dst.extend_from_slice(b"data:\n\n");
+        return;
+    }
+    dst.reserve(total + 16);
+    dst.extend_from_slice(b"data: ");
+    let mut pending_cr = false;
+    for part in data {
+        let mut start = 0;
+        for index in memchr::memchr2_iter(b'\n', b'\r', part) {
+            dst.extend_from_slice(&part[start..index]);
+            let lf_after_cr = part[index] == b'\n' && pending_cr && index == start;
+            if !lf_after_cr {
+                dst.extend_from_slice(b"\ndata: ");
+            }
+            pending_cr = part[index] == b'\r';
+            start = index + 1;
+        }
+        if start < part.len() {
+            pending_cr = false;
+            dst.extend_from_slice(&part[start..]);
+        }
+    }
+    dst.extend_from_slice(b"\n\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn configure(hub: &SseHub, topic: &str) {
+        hub.apply(TopicOp::new(TopicOpKind::Configure, topic), Bytes::new());
+    }
+
+    #[tokio::test]
+    async fn attach_racing_idle_removal_keeps_subscriber_on_live_topic() {
+        let hub = SseHub::with_config(SseHubConfig {
+            heartbeat_interval: Duration::from_secs(60),
+            ..SseHubConfig::default()
+        });
+        configure(&hub, "t");
+        *hub.scoped.attach_hook.lock().unwrap() = Some(Box::new(|state: &ScopedState| {
+            state.remove_if("t", |topic| topic.subscribers.load(Ordering::Acquire) == 0);
+        }));
+        let AttachOutcome::Stream(mut rx) = hub.attach(AttachRequest::new("t")) else {
+            panic!("expected stream");
+        };
+        *hub.scoped.attach_hook.lock().unwrap() = None;
+        let mut op = TopicOp::new(TopicOpKind::Event, "t");
+        op.id = "1";
+        hub.apply(op, Bytes::from_static(b"live"));
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("subscriber receives the next event")
+            .expect("stream open")
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(&frame[..], b"id: 1\ndata: live\n\n");
+        assert_eq!(hub.scoped_topic_count(), 1);
     }
 }

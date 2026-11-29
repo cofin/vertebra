@@ -11,6 +11,15 @@ Choose between two execution topologies with `--topology` or `VERTEBRA_TOPOLOGY`
 | **Embedded** | `--topology embedded` | Default with `--workers 1` or on free-threaded Python | In-process calls inside a single OS process |
 | **Shared Memory** | `--topology shm` | Default with `--workers > 1` on GIL-enabled Python | Lock-free POSIX shared-memory rings with futex/ulock wakeups |
 
+Each ingress runs one SSE hub for agent streams. In the shared-memory
+topology every worker publishes into the supervisor's hub, so a stream attached
+through one worker receives events published by another. Embedded mode with
+`--workers > 1` runs one hub per `SO_REUSEPORT` child, and those streams stay
+in the child that attached them. With a Redis or Valkey `cache_url`, the hub
+broker runs in shared mode and relays each event between hubs, so a stream on
+any child or node receives it; see
+[Agent streams on the ingress SSE hub](agent-protocols.md#agent-streams-on-the-ingress-sse-hub).
+
 ## Worker Lanes & Task Runners
 
 To keep CPU-heavy or blocking I/O work from stalling fast routes, Vertebra isolates execution into four lanes:

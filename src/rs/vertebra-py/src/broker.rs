@@ -62,14 +62,22 @@ struct CachedShmPubSubTable {
     size: usize,
     dev: u64,
     ino: u64,
+    region_id: u64,
     table: Arc<ShmLeaseTable>,
 }
 
 #[cfg(unix)]
 static SHM_PUBSUB_TABLE_CACHE: Mutex<Option<CachedShmPubSubTable>> = Mutex::new(None);
 
+/// Resolve the lease table named by `VERTEBRA_BROKER_SHM_FD` and `VERTEBRA_BROKER_SHM_SIZE`.
+///
+/// The cached mapping is reused while the descriptor still names the same region. The cache
+/// entry holds a duplicate descriptor, so a non-zero `(st_dev, st_ino)` pair stays unique to that
+/// region for as long as the entry lives. Darwin reports `0, 0` for every POSIX shared-memory
+/// descriptor, so there the region identity is the `region_id` in the lease header, read through
+/// a header-sized read-only mapping.
 #[cfg(unix)]
-fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
+pub(crate) fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
     let fd_val = match std::env::var("VERTEBRA_BROKER_SHM_FD") {
         Ok(v) => v,
         Err(_) => return Ok(None),
@@ -93,6 +101,11 @@ fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
     }
     let dev = stat.st_dev as u64;
     let ino = stat.st_ino as u64;
+    let region_id = if ino == 0 {
+        peek_lease_region_id(fd)
+    } else {
+        0
+    };
     {
         let guard = SHM_PUBSUB_TABLE_CACHE
             .lock()
@@ -102,6 +115,7 @@ fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
             && cached.size == size
             && cached.dev == dev
             && cached.ino == ino
+            && (ino != 0 || (region_id != 0 && cached.region_id == region_id))
         {
             return Ok(Some(Arc::clone(&cached.table)));
         }
@@ -116,12 +130,77 @@ fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
         size,
         dev,
         ino,
+        region_id: table.region_id(),
         table: Arc::clone(&table),
     });
     Ok(Some(table))
 }
 
+/// Read the `region_id` of the lease header that `fd` maps, or `0` when the header is not a broker header.
+///
+/// An object shorter than the header returns `0` without mapping it, because reading a
+/// mapped page past the end of the object raises `SIGBUS`.
+#[cfg(unix)]
+fn peek_lease_region_id(fd: i32) -> u64 {
+    let header_len = std::mem::size_of::<vertebra_core::broker::ShmLeaseHeader>();
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat`.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `stat` points to initialized stack memory for `fstat`.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0
+        || u64::try_from(stat.st_size).map_or(true, |len| len < header_len as u64)
+    {
+        return 0;
+    }
+    // SAFETY: a read-only shared mapping of `header_len` bytes at offset 0; failure returns `MAP_FAILED`.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            header_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return 0;
+    }
+    let header = ptr.cast::<vertebra_core::broker::ShmLeaseHeader>();
+    // SAFETY: `ptr` is a page-aligned mapping of at least `header_len` readable bytes.
+    let (magic, region_id) = unsafe {
+        (
+            std::ptr::addr_of!((*header).magic).read_volatile(),
+            std::ptr::addr_of!((*header).region_id).read_volatile(),
+        )
+    };
+    // SAFETY: `ptr` and `header_len` are the exact values returned by and passed to `mmap` above.
+    unsafe {
+        libc::munmap(ptr, header_len);
+    }
+    if magic == vertebra_core::broker::BROKER_MAGIC {
+        region_id
+    } else {
+        0
+    }
+}
+
+/// Encode a worker publication for `PUBSUB_STREAM_ID`, refusing one the ingress reader would drop.
+fn shm_pubsub_message(
+    topic: &str,
+    payload: &[u8],
+    idempotency_key: Option<&str>,
+) -> PyResult<Vec<u8>> {
+    vertebra_core::ipc::encode_pubsub_message(
+        topic,
+        payload,
+        idempotency_key,
+        vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES,
+    )
+    .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
 fn pubsub_publish_bytes(
+    py: Python<'_>,
     topic: &str,
     payload: &[u8],
     idempotency_key: Option<&str>,
@@ -131,14 +210,27 @@ fn pubsub_publish_bytes(
         return Ok(bridge.publish_pubsub(topic, payload, idempotency_key));
     }
 
+    if is_shm && crate::transport::shm_transport_initialized() {
+        let message = shm_pubsub_message(topic, payload, idempotency_key)?;
+        crate::transport::ResponseSubmitter::submit_stream_frame_inner(
+            py,
+            vertebra_core::ipc::PUBSUB_STREAM_ID,
+            0,
+            vertebra_core::ipc::FLAG_STREAMING | vertebra_core::ipc::FLAG_FINAL,
+            b"",
+            &message,
+        )?;
+        return Ok(None);
+    }
+
     if is_shm || std::env::var_os("VERTEBRA_BROKER_SHM_FD").is_some() {
-        let frame = vertebra_core::bridge::encode_shm_pubsub_frame(topic, payload, idempotency_key)
-            .map_err(|len| {
-                PyValueError::new_err(format!(
-                    "SHM pubsub frame length {len} exceeds {} byte limit",
-                    vertebra_core::broker::CHAN_MAX_PAYLOAD_BYTES
-                ))
-            })?;
+        let frame = vertebra_core::ipc::encode_pubsub_message(
+            topic,
+            payload,
+            idempotency_key,
+            vertebra_core::broker::CHAN_MAX_PAYLOAD_BYTES,
+        )
+        .map_err(|err| PyValueError::new_err(format!("SHM {err}")))?;
         #[cfg(unix)]
         if let Some(table) = resolve_env_lease_table()? {
             table.publish_channel(
@@ -168,16 +260,18 @@ pub fn pubsub_publish(
 ) -> PyResult<Option<u64>> {
     if let Ok(py_str) = payload.cast::<PyString>() {
         let utf8 = py_str.to_str()?;
-        return pubsub_publish_bytes(topic, utf8.as_bytes(), idempotency_key);
+        return pubsub_publish_bytes(py, topic, utf8.as_bytes(), idempotency_key);
     }
     crate::transport::with_buffer_slice(py, payload, |slice| {
-        pubsub_publish_bytes(topic, slice, idempotency_key)
+        pubsub_publish_bytes(py, topic, slice, idempotency_key)
     })
 }
 
 fn broker_err_to_py(err: BrokerError) -> PyErr {
     match err {
-        BrokerError::InvalidCapacity | BrokerError::InvalidPartition(_) => {
+        BrokerError::InvalidCapacity
+        | BrokerError::InvalidName { .. }
+        | BrokerError::InvalidPartition(_) => {
             pyo3::exceptions::PyValueError::new_err(err.to_string())
         }
         BrokerError::RegionTooSmall { .. } | BrokerError::MisalignedRegion { .. } => {
@@ -1689,5 +1783,52 @@ impl BrokerEngineRegistry {
         let handle = lookup_engine_handle(dialect_tag)?;
         py.detach(|| handle.close_pool(pool_id));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shm_pubsub_message_over_reader_limit_raises_value_error() {
+        Python::attach(|py| {
+            let over = vec![0_u8; vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES];
+            let err = shm_pubsub_message("t", &over, None).expect_err("over the reader limit");
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(err.to_string().contains("byte limit"), "{err}");
+            assert!(shm_pubsub_message("t", b"x", Some("k")).is_ok());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peek_lease_region_id_of_empty_object_is_zero() {
+        let name = std::ffi::CString::new(format!("/vtb-peek-{}", std::process::id())).unwrap();
+        // SAFETY: `name` is a NUL-terminated string; the object is unlinked right after opening.
+        let fd = unsafe {
+            libc::shm_open(
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            )
+        };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `name` names the object created above.
+        unsafe { libc::shm_unlink(name.as_ptr()) };
+        assert_eq!(peek_lease_region_id(fd), 0);
+        // SAFETY: `fd` is the descriptor opened above and is closed once.
+        unsafe { libc::close(fd) };
+
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("vtb-peek-{}.bin", std::process::id()));
+        let empty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(peek_lease_region_id(empty.as_raw_fd()), 0);
     }
 }

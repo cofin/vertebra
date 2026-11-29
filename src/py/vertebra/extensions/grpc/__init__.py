@@ -73,10 +73,18 @@ class GrpcStatus(enum.IntEnum):
 class GrpcError(Exception):
     """Exception raised by gRPC handlers to abort an RPC with a specific GrpcStatus and message."""
 
-    def __init__(self, status: GrpcStatus, details: str = "") -> None:
+    def __init__(self, status: GrpcStatus, details: str = "", *, status_details: bytes | None = None) -> None:
+        """Record the status, its message, and an optional serialized ``google.rpc.Status``.
+
+        Args:
+            status: Status code sent in ``grpc-status``.
+            details: Message sent in ``grpc-message``; defaults to the status name.
+            status_details: Serialized ``google.rpc.Status`` sent in ``grpc-status-details-bin``.
+        """
         super().__init__(details or status.name)
         self.status = status
         self.details = details or status.name
+        self.status_details = status_details
 
 
 class GrpcContext(msgspec.Struct, frozen=True, gc=False):

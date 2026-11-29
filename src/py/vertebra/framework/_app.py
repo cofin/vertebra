@@ -8,12 +8,13 @@ import contextlib
 import functools
 import inspect
 import os
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import msgspec
 
-from vertebra._vertebra import Response
+from vertebra._vertebra import Response, discovery_publish
 from vertebra.framework._router import (
     Controller,
     Route,
@@ -27,11 +28,61 @@ from vertebra.framework._welcome import WelcomePageRenderer
 from vertebra.framework.di import Container, DependencyGraph
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.procedures import Procedure, ProcedureRouter
+from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._mounts import resolve_mount_target, validate_mount_target_spec
 from vertebra.typing import LifecycleHook
 from vertebra.utils.serializers import encode_grpc_frame_into
 
-__all__ = ("App", "HandlerInfo", "LifecycleHook", "_make_handler_id")
+__all__ = ("App", "CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "_make_handler_id")
+
+type CrossOriginIsolationMode = Literal["off", "require-corp", "credentialless"]
+
+_ISOLATION_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/-]*")
+
+
+class CrossOriginIsolationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Opt one frontend into isolation and identify any shared asset subtrees."""
+
+    mode: CrossOriginIsolationMode = "off"
+    frontend_prefix: str = "/"
+    worker_paths: tuple[str, ...] = ()
+    shared_asset_prefixes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Validate canonical paths and confine exemptions and workers to the frontend."""
+        if self.mode not in ("off", "require-corp", "credentialless"):
+            msg = f"Unsupported cross-origin isolation mode {self.mode!r}"
+            raise ValueError(msg)
+        prefix = _isolation_path(self.frontend_prefix)
+        workers = tuple(_isolation_path(path) for path in self.worker_paths)
+        shared = tuple(_isolation_path(path) for path in self.shared_asset_prefixes)
+        for path in shared:
+            if path == prefix or not _path_in_scope(path, prefix):
+                msg = f"Shared asset prefix {path!r} must be below the frontend prefix {prefix!r}"
+                raise ValueError(msg)
+        for path in workers:
+            if path == "/" or not _path_in_scope(path, prefix) or any(_path_in_scope(path, scope) for scope in shared):
+                msg = f"Worker path {path!r} must be inside the private frontend scope"
+                raise ValueError(msg)
+        msgspec.structs.force_setattr(self, "frontend_prefix", prefix)
+        msgspec.structs.force_setattr(self, "worker_paths", workers)
+        msgspec.structs.force_setattr(self, "shared_asset_prefixes", shared)
+
+
+def _isolation_path(path: str) -> str:
+    if (
+        not isinstance(path, str)
+        or not _ISOLATION_PATH.fullmatch(path)
+        or "//" in path
+        or any(segment in (".", "..") for segment in path.split("/"))
+    ):
+        msg = f"Cross-origin isolation requires an absolute, unescaped path, got {path!r}"
+        raise ValueError(msg)
+    return path.rstrip("/") or "/"
+
+
+def _path_in_scope(path: str, prefix: str) -> bool:
+    return prefix == "/" or path == prefix or path.startswith(f"{prefix}/")
 
 
 class HandlerInfo(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
@@ -50,9 +101,11 @@ class App:
     __slots__ = (
         "_container",
         "_controllers",
+        "_cross_origin_isolation",
         "_databases",
         "_debug",
         "_dependencies",
+        "_discovery_documents",
         "_guards",
         "_handler_index",
         "_handlers",
@@ -78,9 +131,15 @@ class App:
         plugins: Sequence[Any] = (),
         container: Container | None = None,
         debug: bool = False,
+        cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off",
     ) -> None:
         """Initialize an App with optional route_handlers, dependencies, guards, plugins, DI container, and debug flag."""
         self._debug: bool = bool(debug)
+        self._cross_origin_isolation = (
+            cross_origin_isolation
+            if isinstance(cross_origin_isolation, CrossOriginIsolationPolicy)
+            else CrossOriginIsolationPolicy(mode=cross_origin_isolation)
+        )
         self._welcome_route_active: bool = False
         self._routers: list[Router] = []
         self._controllers: list[type[Controller] | Controller] = []
@@ -93,6 +152,7 @@ class App:
         self._handler_index: dict[int, HandlerInfo] = {}
         self._handlers: dict[int, Callable[..., Any]] = {}
         self._mounts: list[tuple[str, Any, str]] = []
+        self._discovery_documents: dict[str, DiscoveryDocument] = {}
         self._openapi_config: Any = None
         self._openapi_builder: Any = None
         self._dependencies: dict[str, Any] = dict(dependencies) if dependencies else {}
@@ -114,6 +174,11 @@ class App:
             self.register(item)
         for plugin in plugins:
             self.register(plugin)
+
+    @property
+    def cross_origin_isolation(self) -> CrossOriginIsolationPolicy:
+        """Return the configured isolation policy for the frontend serving boundary."""
+        return self._cross_origin_isolation
 
     @property
     def routes(self) -> tuple[Route, ...]:
@@ -169,6 +234,33 @@ class App:
     def mounts(self) -> tuple[tuple[str, Any, str], ...]:
         """All mounted sub-applications as (prefix, app, protocol) tuples."""
         return tuple(self._mounts)
+
+    @property
+    def discovery_documents(self) -> tuple[DiscoveryDocument, ...]:
+        """Published discovery documents in first-publication order, one per path."""
+        return tuple(self._discovery_documents.values())
+
+    def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
+        """Store a discovery document and hand it to the ingress when one is running.
+
+        A later document at the same path replaces the earlier one. Mounts register their own
+        Python route for the path, which answers whenever the ingress does not hold the document.
+
+        Args:
+            document: The document to publish.
+
+        Returns:
+            Whether the ingress holds the document after the call.
+        """
+        self._discovery_documents[document.path] = document
+        return discovery_publish(
+            document.path,
+            document.body,
+            document.content_type,
+            document.etag,
+            document.headers,
+            document.preflight_headers,
+        )
 
     @property
     def databases(self) -> tuple[Any, ...]:
@@ -453,9 +545,14 @@ class App:
         is_dev = bool(force_dev or self._debug or dev_env)
         has_user_get_root = any(route.path == "/" and route.method.upper() in {"GET", "ANY"} for route in self._routes)
         has_root_mount = any(prefix in {"", "/"} for prefix, _, _ in self._mounts)
+        has_frontend_root = (
+            self._cross_origin_isolation.mode != "off"
+            and self._cross_origin_isolation.frontend_prefix == "/"
+            and bool(os.environ.get("VERTEBRA_VITE_PROXY") or os.environ.get("VERTEBRA_STATIC_DIR"))
+        )
         welcome_id = _make_handler_id("GET", "/")
 
-        if not is_dev or has_user_get_root or has_root_mount:
+        if not is_dev or has_user_get_root or has_root_mount or has_frontend_root:
             if self._welcome_route_active:
                 if not any(route.path == "/" and route.method.upper() == "GET" for route in self._routes):
                     self._handler_index.pop(welcome_id, None)

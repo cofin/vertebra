@@ -19,6 +19,7 @@ __all__ = [
     "SSRResult",
     "SourceWatcher",
     "minify_css",
+    "precompress_assets",
 ]
 
 @final
@@ -158,3 +159,10 @@ class Bundler:
     def is_dev_mode(self) -> bool: ...
 
 def minify_css(css_source: str) -> str: ...
+def precompress_assets(
+    root: str,
+    paths: list[str],
+    *,
+    min_size: int = 1024,
+    threads: int | None = None,
+) -> list[str]: ...

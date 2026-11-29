@@ -18,7 +18,7 @@ import msgspec
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.server._gil_audit import is_free_threaded
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
@@ -326,7 +326,7 @@ class EmbeddingBroker:
         proc: asyncio.subprocess.Process,
         shm_names: list[str],
     ) -> bool:
-        """Schedule background process reaping and post-exit `/dev/shm` cleanup on an open event loop."""
+        """Schedule background process reaping and post-exit POSIX shared-memory cleanup on an open event loop."""
         if loop.is_closed():
             return False
 
@@ -567,13 +567,24 @@ class _BrokerLoopState(msgspec.Struct, weakref=True):
 
 
 def _unlink_shm_segment(shm_name: str) -> None:
-    """Best-effort unlink of a POSIX `/dev/shm` named embedding slab segment."""
+    """Best-effort `shm_unlink` of a POSIX named embedding slab segment.
+
+    Unlinks by segment name rather than through a `/dev/shm` path so cleanup also works on macOS,
+    which keeps POSIX shared memory in a kernel namespace with no filesystem mount. `_posixshmem`
+    is imported here rather than at module import because it does not exist on Windows, where
+    named mappings vanish with their last handle and there is nothing to unlink.
+
+    Args:
+        shm_name: Segment name with or without the leading `/`.
+    """
     clean_name = shm_name.lstrip("/")
     if not clean_name:
         return
-    shm_path = f"/dev/shm/{clean_name}"
-    with contextlib.suppress(FileNotFoundError, OSError):
-        os.unlink(shm_path)
+    posixshmem = import_optional("_posixshmem")
+    if posixshmem is None:
+        return
+    with contextlib.suppress(OSError):
+        posixshmem.shm_unlink(f"/{clean_name}")
 
 
 def _run_sidecar_worker_main() -> None:

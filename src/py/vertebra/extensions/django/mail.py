@@ -37,7 +37,7 @@ __all__ = (
 def __getattr__(name: str) -> Any:
     """Lazily resolve optional Django BaseEmailBackend on demand."""
     if name == "BaseEmailBackend":
-        return ensure_module("django.core.mail.backends.base", package="django", extra="django").BaseEmailBackend
+        return ensure_module("django.core.mail.backends.base", package="django").BaseEmailBackend
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 
@@ -72,7 +72,7 @@ class EmailBackend(_BaseEmailBackend):
     ) -> None:
         _ = kwargs
         if _mail_base_module is None:
-            ensure_module("django.core.mail.backends.base", package="django", extra="django")
+            ensure_module("django.core.mail.backends.base", package="django")
         super().__init__(alias=alias)
         self._fail_silently = fail_silently
         self.fail_silently = fail_silently

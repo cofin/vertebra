@@ -142,7 +142,7 @@ class HotReloadClient {
 
   private onOpen(): void {
     console.log("[vertebra] HMR connected");
-    this.reconnect.reset();
+    this.reconnect.opened();
     this._connected = true;
     this.resetPingTimer();
   }
@@ -211,6 +211,7 @@ class HotReloadClient {
   private onClose(event: CloseEvent): void {
     this.ws = null;
     this._connected = false;
+    this.reconnect.closed();
     this.clearPingTimer();
     if (event.code !== 1000) {
       this.scheduleReconnect();

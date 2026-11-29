@@ -13,7 +13,6 @@ except ImportError as exc:
     raise MissingDependencyError(
         "litestar-autowire",
         install_package="litestar-autowire",
-        extra="autowire",
     ) from exc
 
 if TYPE_CHECKING:
@@ -30,7 +29,7 @@ class AutowireBridgeIntegration:
 
     def __init__(self, name: str = "vertebra") -> None:
         """Initialize the autowire bridge integration."""
-        ensure_module("litestar_autowire", extra="autowire")
+        ensure_module("litestar_autowire", package="litestar-autowire")
         self._name = name
 
     @property
@@ -47,7 +46,7 @@ class AutowireBridgeIntegration:
 
 def ensure_autowire_before_route_compiler(app_config: AppConfig) -> AppConfig:
     """Ensure AutowirePlugin runs on_app_init before RouteCompiler extracts routes."""
-    ensure_module("litestar_autowire", extra="autowire")
+    ensure_module("litestar_autowire", package="litestar-autowire")
     plugins = getattr(app_config, "plugins", None)
     if not isinstance(plugins, list):
         return app_config
@@ -77,7 +76,7 @@ def create_autowire_plugin(
     **kwargs: Any,
 ) -> AutowirePlugin:
     """Create an AutowirePlugin pre-configured with AutowireBridgeIntegration."""
-    ensure_module("litestar_autowire", extra="autowire")
+    ensure_module("litestar_autowire", package="litestar-autowire")
     bridge = AutowireBridgeIntegration()
     all_integrations = (bridge, *integrations)
 

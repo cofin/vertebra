@@ -25,7 +25,7 @@ __all__ = ("VertebraAppConfig",)
 def __getattr__(name: str) -> Any:
     """Lazily resolve optional Django AppConfig classes on demand."""
     if name == "AppConfig":
-        return ensure_module("django.apps", package="django", extra="django").AppConfig
+        return ensure_module("django.apps", package="django").AppConfig
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 
@@ -44,7 +44,7 @@ class VertebraAppConfig(_AppConfigBase):
         app_module: ModuleType | None = None,
     ) -> None:
         if _apps_module is None:
-            ensure_module("django.apps", package="django", extra="django")
+            ensure_module("django.apps", package="django")
         resolved_name = app_name or type(self).name
         resolved_module = app_module if app_module is not None else ensure_module(resolved_name)
         self.plugin: VertebraPlugin | None = None

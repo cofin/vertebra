@@ -71,16 +71,16 @@ def test_missing_dependency_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("vertebra.utils.module_loader.import_optional", lambda name: None)
 
     with pytest.raises(MissingDependencyError) as vite_exc:
-        ensure_module("litestar_vite", extra="vite")
-    assert "vite" in vite_exc.value.install_package
+        ensure_module("litestar_vite", package="litestar-vite")
+    assert vite_exc.value.install_package == "litestar-vite"
 
     with pytest.raises(MissingDependencyError) as asyncapi_exc:
-        ensure_module("litestar_asyncapi", extra="asyncapi")
-    assert "asyncapi" in asyncapi_exc.value.install_package
+        ensure_module("litestar_asyncapi", package="litestar-asyncapi")
+    assert asyncapi_exc.value.install_package == "litestar-asyncapi"
 
     with pytest.raises(MissingDependencyError) as htmx_exc:
-        ensure_module("litestar_htmx", extra="htmx")
-    assert "htmx" in htmx_exc.value.install_package
+        ensure_module("litestar_htmx", package="litestar-htmx")
+    assert htmx_exc.value.install_package == "litestar-htmx"
 
 
 def test_vite_plugin_and_hooks_litestar_roundtrip() -> None:

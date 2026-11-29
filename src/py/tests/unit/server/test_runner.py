@@ -2057,3 +2057,62 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
     assert raw_submissions == [
         (77, 500, b'{"error":"zpages_internal_error"}', _JSON_CONTENT_TYPE_COMPACT),
     ]
+
+
+@pytest.fixture
+def grpc_frames() -> Iterator[list[tuple[int, dict[bytes, bytes], bytes]]]:
+    """Capture embedded stream frames as ``(flags, headers, body)``."""
+    from vertebra._vertebra import _set_stream_sink
+
+    init_transport()
+    frames: list[tuple[int, dict[bytes, bytes], bytes]] = []
+
+    def sink(_req_id: int, _status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
+        frames.append((flags, dict(headers), body))
+        return True
+
+    _set_stream_sink(sink)
+    yield frames
+    _set_stream_sink(None)
+
+
+def _drive_native(stream: Any, via_rust: bool) -> object:
+    from vertebra._vertebra import drive_native_batch
+
+    if not via_rust:
+        return _dispatch._try_submit_native_special_return(stream, stream.request_id)
+
+    async def handler() -> Any:
+        return stream
+
+    return drive_native_batch([(stream.request_id, handler())])
+
+
+@pytest.mark.parametrize("via_rust", [True, False])
+def test_dispatch_treats_grpc_response_stream_as_submitted(
+    grpc_frames: list[tuple[int, dict[bytes, bytes], bytes]], via_rust: bool
+) -> None:
+    """A finished ``GrpcResponseStream`` return submits nothing more."""
+    from vertebra._vertebra import GrpcResponseStream
+
+    stream = GrpcResponseStream(4101)
+    stream.reply(b"done")
+    assert len(grpc_frames) == 2
+    assert _drive_native(stream, via_rust) == 1
+    assert len(grpc_frames) == 2
+
+
+@pytest.mark.parametrize("via_rust", [True, False])
+def test_dispatch_finishes_unfinished_grpc_response_stream(
+    grpc_frames: list[tuple[int, dict[bytes, bytes], bytes]], via_rust: bool
+) -> None:
+    """An unfinished ``GrpcResponseStream`` return ends with status 13 trailers."""
+    from vertebra._vertebra import STREAM_FLAG_TRAILERS, GrpcResponseStream
+
+    stream = GrpcResponseStream(4102)
+    stream.send(b"partial")
+    _drive_native(stream, via_rust)
+    assert stream.finished
+    flags, trailers, _body = grpc_frames[-1]
+    assert flags & STREAM_FLAG_TRAILERS
+    assert trailers == {b"grpc-status": b"13", b"grpc-message": b"handler%20returned%20an%20unfinished%20stream"}

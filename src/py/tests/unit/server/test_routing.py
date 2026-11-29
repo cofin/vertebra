@@ -430,3 +430,84 @@ def test_server_neutral_modules_import_without_host_frameworks() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def _typed_route_app(seen: list[tuple[Any, ...]]) -> Any:
+    from vertebra.framework import App
+
+    app = App()
+
+    @app.get("/orgs/{org_id:int}/items/{item_id:uuid}")
+    def item(org_id: int, item_id: UUID) -> bytes:
+        seen.append((org_id, item_id))
+        return b"ok"
+
+    @app.get("/flags/{name}/{on:bool}/{scale:float}")
+    def flag(name: str, on: bool, scale: float) -> bytes:
+        seen.append((name, on, scale))
+        return b"ok"
+
+    @app.get("/files/{org}/{rest:path}")
+    def files(org: str, rest: str) -> bytes:
+        seen.append((org, rest))
+        return b"ok"
+
+    return app
+
+
+@pytest.mark.parametrize(
+    ("template", "path", "params"),
+    [
+        (
+            "/orgs/{org_id:int}/items/{item_id:uuid}",
+            "/orgs/42/items/12345678-1234-5678-1234-567812345678",
+            {"org_id": "42", "item_id": "12345678-1234-5678-1234-567812345678"},
+        ),
+        (
+            "/flags/{name}/{on:bool}/{scale:float}",
+            "/flags/a%20b/yes/2.5",
+            {"name": "a%20b", "on": "yes", "scale": "2.5"},
+        ),
+        ("/files/{org}/{rest:path}", "/files/acme/a/b/c.txt", {"org": "acme", "rest": "a/b/c.txt"}),
+        ("/files/{org}/{rest:path}", "/files/acme/a//b/", {"org": "acme", "rest": "a//b/"}),
+        (
+            "/orgs/{org_id:int}/items/{item_id:uuid}",
+            "/orgs/7/items/12345678-1234-5678-1234-567812345678",
+            {"org_id": "7"},
+        ),
+    ],
+)
+def test_router_path_params_bind_like_the_python_split(template: str, path: str, params: dict[str, str]) -> None:
+    """Handlers receive the same converted values from `Request.path_params` as from splitting `path`."""
+    from vertebra._vertebra import Request
+    from vertebra.server._dispatch import compile_handler_spec
+
+    seen: list[tuple[Any, ...]] = []
+    app = _typed_route_app(seen)
+    route_id = next(row.handler_id for row in app.handler_index.values() if row.path == template)
+    invoker = compile_handler_spec(app._handlers[route_id]).invoker
+    invoker(Request.from_parts("GET", path, None, 1, route_id))
+    invoker(Request.from_parts("GET", path, None, 1, route_id, path_params=params))
+    assert len(seen) == 2 and seen[0] == seen[1]
+
+
+def test_router_path_params_raise_the_same_conversion_error() -> None:
+    """A value the converter rejects fails the same way whether it came from the router or the path."""
+    from vertebra._vertebra import Request
+    from vertebra.framework import App
+    from vertebra.server._dispatch import compile_handler_spec
+
+    app = App()
+
+    @app.get("/items/{item_id:int}")
+    def item(item_id: int) -> bytes:
+        return b"ok"
+
+    route_id = next(row.handler_id for row in app.handler_index.values() if row.path == "/items/{item_id:int}")
+    invoker = compile_handler_spec(app._handlers[route_id]).invoker
+    errors: list[str] = []
+    for params in (None, {"item_id": "abc"}):
+        with pytest.raises(ValueError) as caught:
+            invoker(Request.from_parts("GET", "/items/abc", None, 1, route_id, path_params=params))
+        errors.append(str(caught.value))
+    assert errors[0] == errors[1]

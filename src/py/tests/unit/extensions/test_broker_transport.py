@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +19,7 @@ import pytest
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import (
     BrokerEngineRegistry,
     DatabaseError,
@@ -99,7 +99,7 @@ def test_shm_broker_transport_sync_lifecycle() -> None:
 @pytest.mark.anyio
 async def test_shm_broker_transport_async_and_cache() -> None:
     """Verify SHMBrokerTransport async acquire, release, and prepared statement caching."""
-    name = f"/vtb-test-shm-trans-{os.getpid()}-{int(time.time())}"
+    name = unique_shm_name("trans")
     cfg = BrokerConfig(pool_size=3, max_overflow=1, shm_name=name)
     transport = AsyncSHMBrokerTransport(cfg)
 
@@ -133,7 +133,7 @@ async def test_shm_broker_transport_async_and_cache() -> None:
 
 def test_shm_session_broker_checkout_checkin() -> None:
     """Verify SHMSessionBroker checkout and checkin hook lifecycle."""
-    name = f"/vtb-test-session-{os.getpid()}-{int(time.time())}"
+    name = unique_shm_name("sess")
     cfg = BrokerConfig(pool_size=2, max_overflow=1, shm_name=name)
     transport = SyncSHMBrokerTransport(cfg)
     session_broker = SyncSHMSessionBroker(transport=transport)
@@ -324,7 +324,7 @@ def test_sync_shm_session_broker_multithreaded_contention() -> None:
 
 def test_stable_hash64_cross_process_pythonhashseed_and_statement_cache() -> None:
     """Verify stable_hash64 produces identical unsigned 64-bit digests across distinct PYTHONHASHSEED processes."""
-    cache_name = f"/vtb-hash-seed-{os.getpid()}-{int(time.time() * 1000)}"
+    cache_name = unique_shm_name("hseed")
     sc_owner, created = StatementCache.open_or_create_named(cache_name, capacity=16)
     assert created is True
     assert sc_owner.insert(1, b"SELECT 42", 0, b"SELECT 42", b"") is True

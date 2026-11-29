@@ -371,7 +371,7 @@ def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.
                 }
             )
         assert "django-google-spanner" in str(exc_info.value)
-        assert "django-spanner" in exc_info.value.hint
+        assert "django-google-spanner" in exc_info.value.hint
     finally:
         reset_dependency_cache("django_spanner.base")
 
@@ -2352,23 +2352,24 @@ def test_gcp_dialects_is_disconnect_classification(
 
 @pytest.mark.skipif(not _HAS_SQLALCHEMY_GCP, reason="sqlalchemy GCP dialects require Python < 3.14")
 @pytest.mark.parametrize(
-    ("dialect_module_name", "missing_dep"),
+    ("dialect_module_name", "missing_dep", "install_package"),
     [
-        ("vertebra.extensions.sqlalchemy.dialects.bigquery", "sqlalchemy_bigquery"),
-        ("vertebra.extensions.sqlalchemy.dialects.spanner", "google.cloud.sqlalchemy_spanner"),
+        ("vertebra.extensions.sqlalchemy.dialects.bigquery", "sqlalchemy_bigquery", "sqlalchemy-bigquery"),
+        ("vertebra.extensions.sqlalchemy.dialects.spanner", "google.cloud.sqlalchemy_spanner", "sqlalchemy-spanner"),
     ],
 )
 def test_bigquery_and_spanner_missing_dependency_raises(
     monkeypatch: pytest.MonkeyPatch,
     dialect_module_name: str,
     missing_dep: str,
+    install_package: str,
 ) -> None:
     """Verify importing BigQuery or Spanner dialects without required base packages raises MissingDependencyError."""
     dialect_mod = importlib.import_module(dialect_module_name)
     monkeypatch.setitem(sys.modules, missing_dep, None)
     reset_dependency_cache(missing_dep)
     try:
-        with pytest.raises(MissingDependencyError, match=r"sqlalchemy-gcp"):
+        with pytest.raises(MissingDependencyError, match=install_package):
             importlib.reload(dialect_mod)
     finally:
         monkeypatch.undo()

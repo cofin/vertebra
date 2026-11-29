@@ -1,6 +1,8 @@
 """Build command for frontend assets, standalone directories, and onefile binaries."""
 
+import tomllib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 import click
@@ -12,10 +14,11 @@ from vertebra.build.packaging import (
     StandaloneBuilder,
 )
 from vertebra.cli.theme import console
+from vertebra.typing import MissingDependencyError
 
 __all__ = ("build",)
 
-_LEGACY_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
+_SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
 
 
 @click.command()
@@ -37,6 +40,24 @@ _LEGACY_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
     default=False,
     help="Package application into a self-extracting single-file executable",
 )
+@click.option("--tauri-sidecar", is_flag=True, help="Emit a native Tauri binary. Requires --standalone --onefile.")
+@click.option(
+    "--runtime-archive",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Local target Python archive for the native Tauri sidecar.",
+)
+@click.option("--runtime-sha256", help="Pinned SHA-256 checksum of --runtime-archive.")
+@click.option(
+    "--wheelhouse",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="Local directory of offline wheels for the native Tauri sidecar.",
+)
+@click.option(
+    "--requirements-lock",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Requirements lock with exact versions and SHA-256 wheel hashes.",
+)
+@click.option("--server-sha256", help="Pinned SHA-256 checksum of --server-binary for the native Tauri sidecar.")
 @click.option(
     "--server-binary",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -57,7 +78,7 @@ _LEGACY_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
     "--output",
     type=click.Path(path_type=Path),
     default=None,
-    help="Output directory (for --standalone) or binary path (for --onefile)",
+    help="Output directory for --standalone or --tauri-sidecar, or binary path for ordinary --onefile",
 )
 @click.option(
     "--project-dir",
@@ -74,28 +95,96 @@ _LEGACY_TARGETS: frozenset[str] = frozenset({"frontend", "backend", "all"})
 @click.option(
     "--compression",
     type=click.Choice(["zlib", "zstd"]),
-    default="zlib",
-    show_default=True,
-    help="Compression algorithm for --onefile payloads",
+    default=None,
+    show_default=False,
+    help="Compression for --onefile payloads (default: zstd with --tauri-sidecar, zlib otherwise)",
+)
+@click.option(
+    "--entry-kind",
+    type=click.Choice(["auto", "server", "command"]),
+    default=None,
+    help="Tauri sidecar entry kind (default: auto, resolved by importing the entry once at build time).",
 )
 def build(
     target: str,
     profile: str,
     standalone: bool,
     onefile: bool,
+    tauri_sidecar: bool,
+    runtime_archive: Path | None,
+    runtime_sha256: str | None,
+    wheelhouse: Path | None,
+    requirements_lock: Path | None,
+    server_sha256: str | None,
     server_binary: Path | None,
     entrypoint: str,
     python_version: str,
     output: Path | None,
     project_dir: Path,
     include_agent_skills: bool,
-    compression: Literal["zlib", "zstd"],
+    compression: Literal["zlib", "zstd"] | None,
+    entry_kind: Literal["auto", "server", "command"] | None,
 ) -> None:
     """Build Vertebra application assets, standalone distributions, or onefile binaries."""
     resolved_project = project_dir.resolve()
+    payload_compression: Literal["zlib", "zstd"] = compression or ("zstd" if tauri_sidecar else "zlib")
+    sidecar_inputs = (runtime_archive, runtime_sha256, wheelhouse, requirements_lock, server_sha256)
+    if entry_kind is not None and not tauri_sidecar:
+        raise click.ClickException("--entry-kind requires --tauri-sidecar")
+    if tauri_sidecar:
+        if not standalone or not onefile:
+            raise click.ClickException("--tauri-sidecar requires --standalone --onefile")
+        if (
+            runtime_archive is None
+            or not runtime_sha256
+            or wheelhouse is None
+            or requirements_lock is None
+            or server_binary is None
+            or not server_sha256
+        ):
+            raise click.ClickException(
+                "--tauri-sidecar requires --runtime-archive, --runtime-sha256, --wheelhouse, "
+                "--requirements-lock, --server-binary, and --server-sha256"
+            )
+        try:
+            platform_spec = None if target in _SCOPE_TARGETS else target
+            native_target = BuildTarget.resolve(platform_spec, python_version=python_version)
+            native_target.require_native_sidecar_staging()
+            builder = StandaloneBuilder(
+                resolved_project,
+                native_target,
+                entrypoint,
+                server_binary=server_binary,
+                profile=profile,
+                include_agent_skills=include_agent_skills,
+            )
+            artifact_dir = (output or (resolved_project / "src-tauri" / "binaries")).absolute()
+            filename = OnefileBuilder.tauri_sidecar_filename(_project_name(resolved_project), native_target)
+            if artifact_dir.is_symlink() or (artifact_dir.exists() and not artifact_dir.is_dir()):
+                raise ValueError("--output for a Tauri sidecar must be a directory")
+            with TemporaryDirectory(prefix="vertebra-tauri-") as workspace, console.status("Building native sidecar…"):
+                staged = builder.build_sidecar(
+                    Path(workspace) / "distribution",
+                    runtime_archive=runtime_archive,
+                    runtime_sha256=runtime_sha256,
+                    wheelhouse=wheelhouse,
+                    requirements_lock=requirements_lock,
+                    server_sha256=server_sha256,
+                    excluded_paths=(artifact_dir, resolved_project / "src-tauri"),
+                    entry_kind=entry_kind or "auto",
+                )
+                created = OnefileBuilder(staged, native_target, compression=payload_compression).build_native_sidecar(
+                    artifact_dir / filename
+                )
+        except (ValueError, OSError, MissingDependencyError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        console.success(f"Native Tauri sidecar created -> {created}")
+        return
+    if any(value is not None for value in sidecar_inputs):
+        raise click.ClickException("Offline runtime inputs require --tauri-sidecar")
 
-    if standalone or onefile or target not in _LEGACY_TARGETS:
-        platform_spec = None if target in _LEGACY_TARGETS else target
+    if standalone or onefile or target not in _SCOPE_TARGETS:
+        platform_spec = None if target in _SCOPE_TARGETS else target
         try:
             target_tuple = BuildTarget.resolve(platform_spec, python_version=python_version)
         except ValueError as exc:
@@ -119,7 +208,7 @@ def build(
 
         if onefile:
             binary_out = output or (resolved_project / "dist" / f"{resolved_project.name}-{target_tuple.rust_triple}")
-            onefile_builder = OnefileBuilder(dist_dir=staged_dir, target=target_tuple, compression=compression)
+            onefile_builder = OnefileBuilder(dist_dir=staged_dir, target=target_tuple, compression=payload_compression)
             created = onefile_builder.build(binary_out)
             console.success(f"Onefile executable created -> {created}")
         return
@@ -149,6 +238,21 @@ def build(
             dist_dir=dist_dir,
         )
         console.success(f"Backend build complete -> {staged}")
+
+
+def _project_name(directory: Path) -> str:
+    pyproject = directory / "pyproject.toml"
+    if pyproject.is_file():
+        with pyproject.open("rb") as stream:
+            project = tomllib.load(stream).get("project", {})
+        if not isinstance(project, dict):
+            raise ValueError("Expected a [project] table in pyproject.toml")
+        if "name" in project:
+            name = project["name"]
+            if not isinstance(name, str):
+                raise ValueError("Tauri sidecar project name must be a safe single basename")
+            return name
+    return directory.name
 
 
 def _stage_standalone_distribution(

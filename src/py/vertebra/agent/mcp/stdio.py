@@ -2,7 +2,7 @@
 
 This module provides run_stdio_server, dispatching newline-delimited JSON-RPC frames
 incrementally and concurrently over standard I/O pipes with request cancellation and
-legacy session notification relay.
+session notification relay.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import uuid
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -18,6 +18,7 @@ import anyio.lowlevel
 import anyio.to_thread
 
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -37,6 +38,7 @@ async def run_stdio_server(
     context: AgentContext | None = None,
 ) -> int:
     """Read newline-delimited JSON-RPC frames incrementally and dispatch concurrently."""
+    service.require_python_streams()
     session_context = context if context is not None else AgentContext(session_id=f"stdio-{uuid.uuid4().hex}")
     write_fn = stdout if stdout is not None else _default_stdout_writer
     write_lock = anyio.Lock()
@@ -52,19 +54,14 @@ async def run_stdio_server(
 
     async def _relay_session_notifications(session_id: str, owner_id: str | None) -> None:
         nonlocal relay_scope
-        stream = service.stream_broker.open_stream(
-            session_id,
-            owner_id=owner_id,
-            heartbeat_seconds=service.config.sse_heartbeat_seconds,
-            max_streams_per_owner=service.config.max_streams_per_owner,
-        )
+        stream = cast("AsyncIterator[bytes]", await service.open_session_stream(session_id, owner_id=owner_id))
         with anyio.CancelScope() as scope:
             relay_scope = scope
             try:
                 async for chunk in stream:
-                    for frame_bytes in _extract_sse_data_lines(chunk):
-                        if frame_bytes.strip():
-                            await _write_locked(frame_bytes)
+                    for _, frame in sse_events(chunk, flush_at_end=True):
+                        if frame.strip():
+                            await _write_locked(frame.encode("utf-8"))
             finally:
                 with contextlib.suppress(BaseException):
                     aclose = getattr(stream, "aclose", None)
@@ -145,7 +142,7 @@ async def run_stdio_server(
             await anyio.lowlevel.checkpoint()
             if relay_scope is not None:
                 relay_scope.cancel()
-            service.stream_broker.close_session(created_session_id)
+            service.close_session_stream(created_session_id)
             await service.session_store.delete(created_session_id, created_owner_id)
 
     return 0
@@ -169,25 +166,6 @@ def _extract_cancelled_key(decoded: Any) -> tuple[type[str] | type[int], str | i
     if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
         return (type(req_id), req_id)
     return None
-
-
-def _extract_sse_data_lines(chunk: bytes) -> list[bytes]:
-    payloads: list[bytes] = []
-    data_buf: list[str] = []
-    for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
-        line = raw_line.rstrip("\r")
-        if not line:
-            if data_buf:
-                payloads.append("\n".join(data_buf).encode("utf-8"))
-                data_buf.clear()
-            continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            data_buf.append(line[5:].lstrip())
-    if data_buf:
-        payloads.append("\n".join(data_buf).encode("utf-8"))
-    return payloads
 
 
 async def _default_stdout_writer(data: bytes) -> None:

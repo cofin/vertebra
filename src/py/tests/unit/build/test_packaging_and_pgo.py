@@ -1,12 +1,14 @@
 """Unit tests for vertebra.build (targets, standalone, onefile), CLI flags, and tools/pgo."""
 
 import ast
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import tomllib
+import tracemalloc
 import types
 import zipfile
 import zlib
@@ -55,6 +57,7 @@ from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryT
 from tools.scripts.smoke_vtb_run import SmokeScenario, VtbRunSmoke
 
 import vertebra.build.packaging as packaging_mod
+import vertebra.build.packaging.onefile as onefile_mod
 from vertebra.agent.mcp.skills import FilesystemSkillSource, MCPSkillsConfig, SkillCatalog
 from vertebra.build.packaging import (
     ONEFILE_MAGIC,
@@ -106,6 +109,7 @@ def test_standalone_and_onefile_builder_roundtrip(tmp_path: Path) -> None:
     assert (staged / "__main__.py").exists()
     pyc_files = list((staged / "app").rglob("*.pyc"))
     assert len(pyc_files) >= 2
+    assert all(path.parent.name == "__pycache__" for path in pyc_files)
 
     onefile_out = tmp_path / "dist" / "sample-app-bin"
     onefile = OnefileBuilder(dist_dir=staged, target=target)
@@ -131,7 +135,7 @@ def test_standalone_and_onefile_builder_roundtrip(tmp_path: Path) -> None:
     proc = subprocess.run([str(binary_path)], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 42, proc.stderr
 
-    sample_pyc = staged / "app" / "app" / "main.pyc"
+    sample_pyc = staged / "app" / "app" / "__pycache__" / f"main.{sys.implementation.cache_tag}.pyc"
     pyc_flags = int.from_bytes(sample_pyc.read_bytes()[4:8], "little")
     assert pyc_flags == 0b11
 
@@ -140,7 +144,7 @@ def test_standalone_and_onefile_builder_roundtrip(tmp_path: Path) -> None:
         tmp_path / "dist" / "standalone-rebuild"
     )
     rebuilt_binary = OnefileBuilder(dist_dir=rebuilt, target=target).build(tmp_path / "dist" / "sample-app-bin-2")
-    assert (rebuilt / "app" / "app" / "main.pyc").read_bytes() == sample_pyc.read_bytes()
+    assert (rebuilt / sample_pyc.relative_to(staged)).read_bytes() == sample_pyc.read_bytes()
     assert rebuilt_binary.read_bytes() == raw_bytes
 
 
@@ -1653,12 +1657,32 @@ def test_onefile_builder_compression_defaults_zstd_and_backtick_escaping(
     (dist_dir / "manifest.json").write_text("{}", encoding="utf-8")
     target = BuildTarget.resolve("linux-x86_64", python_version="3.12")
 
-    class _FakeZstdCompressor:
-        def __init__(self, *, level: int = 19) -> None:
-            self.level = level
+    class _FakeZstdWriter:
+        def __init__(self, writer: Any) -> None:
+            self.writer = writer
+            self.buffer = bytearray()
 
-        def compress(self, data: bytes) -> bytes:
-            return zlib.compress(data, level=1)
+        def write(self, data: bytes) -> int:
+            self.buffer += data
+            return len(data)
+
+        def close(self) -> None:
+            self.writer.write(zlib.compress(bytes(self.buffer), level=1))
+
+        def __enter__(self) -> "_FakeZstdWriter":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.close()
+
+    class _FakeZstdCompressor:
+        def __init__(self, *, level: int = 19, threads: int = 0) -> None:
+            self.level = level
+            self.threads = threads
+
+        def stream_writer(self, writer: Any, *, size: int = -1, closefd: bool = True) -> _FakeZstdWriter:
+            assert size > 0 and not closefd and self.threads >= 1
+            return _FakeZstdWriter(writer)
 
     class _FakeZstdDecompressor:
         def decompress(self, data: bytes) -> bytes:
@@ -1731,6 +1755,66 @@ def test_onefile_builder_compression_defaults_zstd_and_backtick_escaping(
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == "`backticks`"
+
+
+def _payload_tree(root: Path, files: dict[str, bytes]) -> Path:
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    return root
+
+
+def test_onefile_payload_is_deterministic(tmp_path: Path) -> None:
+    """Two onefile builds of one tree produce byte-identical executables."""
+    dist = _payload_tree(tmp_path / "dist", {"__main__.py": b"raise SystemExit(0)\n", "pkg/data.txt": b"x" * 5000})
+    target = BuildTarget.resolve("linux-x86_64", python_version="3.12")
+    first = OnefileBuilder(dist, target).build(tmp_path / "first")
+    second = OnefileBuilder(dist, target).build(tmp_path / "second")
+    assert first.read_bytes() == second.read_bytes()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["dist", "first", "second"]
+
+
+def test_zstd_payload_is_identical_across_worker_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """zstd payload bytes do not depend on the worker count and extract through the onefile extractor."""
+    pytest.importorskip("zstandard")
+    dist = _payload_tree(
+        tmp_path / "dist",
+        {"__main__.py": b"raise SystemExit(0)\n", "pkg/noise.bin": os.urandom(3 * 1024 * 1024)},
+    )
+    target = BuildTarget.resolve("linux-x86_64", python_version="3.12")
+    builder = OnefileBuilder(dist, target, compression="zstd")
+    payloads = []
+    for threads in (1, 4):
+        monkeypatch.setattr(onefile_mod, "_zstd_threads", lambda threads=threads: threads)
+        sink = tmp_path / f"payload-{threads}.bin"
+        with sink.open("wb") as stream:
+            digest, length = builder._write_payload(stream, dereference=False)
+        data = sink.read_bytes()
+        assert data[:4] == b"ZSTD" and len(data) == length and hashlib.sha256(data).digest() == digest
+        payloads.append(data)
+    assert payloads[0] == payloads[1]
+    executable = builder.build(tmp_path / "zstd-bin")
+    OnefileBuilder.extract_to(executable, tmp_path / "extracted")
+    assert (tmp_path / "extracted" / "pkg" / "noise.bin").read_bytes() == (dist / "pkg" / "noise.bin").read_bytes()
+
+
+def test_payload_streams_without_holding_the_archive(tmp_path: Path) -> None:
+    """A zlib payload for a 24 MiB tree streams with a Python allocation peak below 8 MiB."""
+    dist = _payload_tree(
+        tmp_path / "dist",
+        {f"pkg/blob_{index}.bin": os.urandom(4 * 1024 * 1024) for index in range(6)},
+    )
+    builder = OnefileBuilder(dist, BuildTarget.resolve("linux-x86_64", python_version="3.12"))
+    with (tmp_path / "payload.bin").open("wb") as stream:
+        tracemalloc.start()
+        try:
+            _, length = builder._write_payload(stream, dereference=False)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    assert length > 24 * 1024 * 1024
+    assert peak < 8 * 1024 * 1024
 
 
 def test_build_ci_wheels_parsing_staging_and_server_profiles(tmp_path: Path) -> None:

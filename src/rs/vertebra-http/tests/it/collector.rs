@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-use crate::BRIDGE_TEST_LOCK as TEST_LOCK;
 use vertebra_core::bridge::BatchBridge;
 use vertebra_http::{
     batcher::{BatchLimit, PendingRequest, RequestBatcher},
@@ -39,6 +38,7 @@ fn dummy_request(handler_id: u64) -> (PendingRequest, oneshot::Receiver<PendingR
         path_and_query: http::uri::PathAndQuery::from_static("/hello"),
         headers_mp: bytes::Bytes::new(),
         body: bytes::Bytes::new(),
+        path_params: bytes::Bytes::new(),
         reply: tx,
     };
     (req, rx)
@@ -65,7 +65,7 @@ fn collect_all_requests(timeout: Duration) -> usize {
 
 #[tokio::test]
 async fn test_drain_by_size() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale_batches();
 
@@ -93,7 +93,7 @@ async fn test_drain_by_size() {
 
 #[tokio::test]
 async fn drains_opportunistically_without_linger() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale_batches();
 
@@ -121,7 +121,7 @@ async fn drains_opportunistically_without_linger() {
 
 #[tokio::test]
 async fn test_no_spurious_drain() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale_batches();
 
@@ -144,7 +144,7 @@ async fn test_no_spurious_drain() {
 
 #[tokio::test]
 async fn test_partial_batch_on_shutdown() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale_batches();
 

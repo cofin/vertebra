@@ -474,11 +474,26 @@ mod tests {
                 let mut captured = Vec::new();
                 for _ in 0..5 {
                     let (mut socket, _) = listener.accept().await.expect("accept");
-                    let mut buf = vec![0u8; 4096];
-                    let n = socket.read(&mut buf).await.expect("read");
-                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-                    captured.push(raw);
-                    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Test-Resp: ok\r\nContent-Length: 9\r\n\r\n{\"ok\": 1}";
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = socket.read(&mut buf).await.expect("read");
+                        raw.extend_from_slice(&buf[..n]);
+                        let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            assert!(n > 0, "connection closed before the request head");
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                        let body_len = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().expect("content-length"));
+                        if raw.len() >= end + 4 + body_len || n == 0 {
+                            break;
+                        }
+                    }
+                    captured.push(String::from_utf8_lossy(&raw).to_string());
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Test-Resp: ok\r\nConnection: close\r\nContent-Length: 9\r\n\r\n{\"ok\": 1}";
                     socket.write_all(resp).await.expect("write");
                 }
                 captured

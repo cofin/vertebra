@@ -5,9 +5,10 @@ JWT claims, and ASGI/Litestar connections into an immutable CallerIdentity passe
 all agentic operations via AgentContext.
 """
 
+import asyncio
 import contextvars
-from collections.abc import Callable, Coroutine, Mapping
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Callable, Coroutine, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Final, Literal, Self
 
 import anyio
 import msgspec
@@ -16,6 +17,61 @@ from vertebra.agent.core.identity import IdentityRequest
 
 if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
+
+
+class LoweredHeaders(dict[str, str]):
+    """Header mapping whose names are lower case, built once at the request edge.
+
+    Attributes:
+        duplicates: Lower-case names that arrived more than once; the mapping keeps the last value.
+    """
+
+    duplicates: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_pairs(cls, pairs: Iterable[tuple[str, str]], *, lowered: bool = False) -> Self:
+        """Build the mapping from header pairs.
+
+        Args:
+            pairs: Header name and value pairs in arrival order.
+            lowered: Whether the names are already lower case, as native request headers are.
+
+        Returns:
+            The mapping, keeping the last value per name and recording repeated names.
+        """
+        headers = cls()
+        repeated: set[str] = set()
+        for name, value in pairs:
+            key = name if lowered else name.lower()
+            if key in headers:
+                repeated.add(key)
+            headers[key] = value
+        headers.duplicates = frozenset(repeated)
+        return headers
+
+    def without(self, name: str) -> Self:
+        """Return a copy without ``name``, keeping the recorded duplicates."""
+        copy = type(self)((key, value) for key, value in self.items() if key != name)
+        copy.duplicates = self.duplicates
+        return copy
+
+
+async def enter_request_task() -> None:
+    """Yield once when a native handler runs outside an asyncio task.
+
+    The native ingress steps each handler coroutine with ``PyIter_Send`` outside any task and
+    in the shared ambient ``contextvars`` context. The yield moves the rest of the request into
+    a task for two reasons: ``anyio`` primitives (thread offload, task groups, timeouts) need a
+    current task, and ``bind_agent_context`` before the first suspension would set the
+    caller's context in the ambient context, where the next stepped request would read it
+    through ``AgentContext.current()``. Code already running in a task returns at once.
+    """
+    try:
+        if asyncio.current_task() is not None:
+            return
+    except RuntimeError:
+        pass
+    await asyncio.sleep(0)
 
 
 class CallerIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -43,21 +99,29 @@ class CallerIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class CancellationToken:
-    """Cooperative cancellation token backed by an anyio Event."""
+    """Cooperative cancellation token backed by an anyio Event.
+
+    The event is created by the first ``wait_cancelled`` call, so a request that never
+    waits on cancellation does not pay for one.
+    """
 
     def __init__(self) -> None:
-        self._event = anyio.Event()
+        self._event: anyio.Event | None = None
+        self._cancelled = False
         self._reason: str = ""
 
     def cancel(self, reason: str = "") -> None:
         """Signal cancellation to all listeners."""
         self._reason = reason
-        self._event.set()
+        self._cancelled = True
+        event = self._event
+        if event is not None:
+            event.set()
 
     @property
     def is_cancelled(self) -> bool:
         """Return True if cancellation has been signalled."""
-        return self._event.is_set()
+        return self._cancelled
 
     @property
     def reason(self) -> str:
@@ -66,13 +130,24 @@ class CancellationToken:
 
     def raise_if_cancelled(self) -> None:
         """Raise an anyio cancellation exception if cancellation was requested."""
-        if self._event.is_set():
+        if self._cancelled:
             cancelled_exc = anyio.get_cancelled_exc_class()
             raise cancelled_exc()
 
     async def wait_cancelled(self) -> None:
-        """Wait asynchronously until cancellation is signalled."""
-        await self._event.wait()
+        """Wait asynchronously until cancellation is signalled.
+
+        The event is published before the flag is read again, so a ``cancel`` that lands
+        between the two either sees the event and sets it or is seen here.
+        """
+        if self._cancelled:
+            return
+        event = self._event
+        if event is None:
+            event = self._event = anyio.Event()
+            if self._cancelled:
+                return
+        await event.wait()
 
 
 type ProgressCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
@@ -111,6 +186,10 @@ class ProgressReporter:
         await self.callback(payload)
 
 
+_ANONYMOUS_IDENTITY: Final = CallerIdentity()
+_BEARER_IDENTITY: Final = CallerIdentity(auth_scheme="jwt")
+
+
 class AgentContext:
     """Execution context carrying caller identity, cancellation token, and progress reporter."""
 
@@ -125,7 +204,7 @@ class AgentContext:
         trace_context: Any = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        self.identity = identity if identity is not None else CallerIdentity()
+        self.identity = identity if identity is not None else _ANONYMOUS_IDENTITY
         self.session_id = session_id
         self.turn_id = turn_id
         self.cancellation_token = cancellation_token if cancellation_token is not None else CancellationToken()
@@ -148,9 +227,34 @@ class AgentContext:
         user: Any = None,
         auth: Any = None,
         session_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> "AgentContext":
-        """Construct context using trusted application identity and an optional proxy policy."""
-        lowered = {str(key).lower(): str(value) for key, value in headers.items()}
+        """Construct context using trusted application identity and an optional proxy policy.
+
+        Args:
+            headers: Request headers; a :class:`LoweredHeaders` is used without lowering again.
+            identity_source: Application identity resolver.
+            peer: Immediate peer address.
+            user: Authenticated framework user.
+            auth: Framework authentication state carrying roles and scopes.
+            session_id: Session identifier.
+            metadata: Initial request metadata.
+
+        Returns:
+            The request context.
+        """
+        lowered: Mapping[str, str] = (
+            headers
+            if type(headers) is LoweredHeaders
+            else {str(key).lower(): str(value) for key, value in headers.items()}
+        )
+        if identity_source is None and user is None and auth is None:
+            bearer = lowered.get("authorization", "").lower().startswith("bearer ")
+            return cls(
+                identity=_BEARER_IDENTITY if bearer else _ANONYMOUS_IDENTITY,
+                session_id=session_id,
+                metadata=metadata,
+            )
         identity = CallerIdentity()
         if identity_source is not None:
             identity = identity_source.resolve(IdentityRequest(headers=lowered, peer=peer)) or identity
@@ -195,6 +299,7 @@ class AgentContext:
                 auth_scheme=scheme,
             ),
             session_id=session_id,
+            metadata=metadata,
         )
 
     @classmethod
@@ -296,9 +401,11 @@ __all__ = [
     "AgentContext",
     "CallerIdentity",
     "CancellationToken",
+    "LoweredHeaders",
     "ProgressCallback",
     "ProgressReporter",
     "bind_agent_context",
     "current_agent_context",
+    "enter_request_task",
     "reset_agent_context",
 ]

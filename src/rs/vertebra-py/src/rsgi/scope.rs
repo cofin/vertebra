@@ -263,10 +263,12 @@ impl RsgiScope {
 
     #[getter]
     pub fn scheme<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        let tls = self.batch.node(self.index).is_tls();
         match &self.meta.scheme_kind {
-            SchemeKind::Http if (self.batch.flags() & 1) != 0 => pyo3::intern!(py, "https").clone(),
+            SchemeKind::Http if tls => pyo3::intern!(py, "https").clone(),
             SchemeKind::Http => pyo3::intern!(py, "http").clone(),
             SchemeKind::Https => pyo3::intern!(py, "https").clone(),
+            SchemeKind::Ws if tls => pyo3::intern!(py, "wss").clone(),
             SchemeKind::Ws => pyo3::intern!(py, "ws").clone(),
             SchemeKind::Wss => pyo3::intern!(py, "wss").clone(),
             SchemeKind::Custom(s) => PyString::new(py, s),

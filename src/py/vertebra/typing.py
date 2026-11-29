@@ -135,7 +135,7 @@ def __getattr__(name: str) -> Any:
     if name == "BaseModel":
         pydantic_mod = import_optional("pydantic")
         if pydantic_mod is None:
-            raise MissingDependencyError("pydantic", extra="pydantic")
+            raise MissingDependencyError("pydantic")
         val = pydantic_mod.BaseModel
 
     elif name in {"ndarray", "NDArray"}:

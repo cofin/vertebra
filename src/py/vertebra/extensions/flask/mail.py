@@ -101,7 +101,7 @@ class MailBackend:
 
     def init_app(self, app: Flask | Any) -> None:
         """Attach this ``MailBackend`` to a Flask application."""
-        ensure_module("flask", extra="flask")
+        ensure_module("flask", package="flask")
         cast("Any", app).mail = self
         extensions = getattr(app, "extensions", None)
         if isinstance(extensions, dict):

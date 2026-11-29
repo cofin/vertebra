@@ -1,16 +1,19 @@
-"""Amazon SES email backend using Rust SigV4 signer without botocore."""
+"""Amazon SES email backend using the Rust SigV4 signer and the native HTTP transport by default."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import msgspec
 
 from vertebra._storage import py_sign_aws_sigv4_headers
+from vertebra._vertebra import AsyncHttpClient, HttpConnectError, HttpResponse, HttpTimeoutError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
+    from types import TracebackType
+
     from litestar_email.backends.base import BaseEmailBackend
     from litestar_email.message import EmailMessage
     from litestar_email.transports.base import HTTPTransport
@@ -24,14 +27,100 @@ _CACHED_SES_BACKEND_CLS: type[Any] | None = None
 
 
 class SESEmailConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configuration for Amazon SES email backend using native Rust SigV4 signing."""
+    """Configuration for the Amazon SES email backend.
+
+    Requests are signed with the native Rust SigV4 signer. `http_transport="native"` sends them on
+    the native pooled client; `"httpx"` and `"aiohttp"` select those `litestar-email` transports.
+    """
 
     region: str = "us-east-1"
     aws_access_key_id: str | None = None
     aws_secret_access_key: str | None = None
     aws_session_token: str | None = None
     timeout: int = 30
-    http_transport: str = "httpx"
+    http_transport: Literal["native", "httpx", "aiohttp"] = "native"
+
+
+class _NativeResponse:
+    """`litestar_email` HTTP response view over a native `HttpResponse`."""
+
+    __slots__ = ("_response",)
+
+    def __init__(self, response: HttpResponse) -> None:
+        self._response = response
+
+    @property
+    def status_code(self) -> int:
+        """HTTP status code."""
+        return self._response.status
+
+    async def text(self) -> str:
+        """Response body decoded as UTF-8."""
+        return self._response.content.decode("utf-8", errors="replace")
+
+    def get_header(self, name: str, default: str | None = None) -> str | None:
+        """First header value named `name`, ignoring case."""
+        return self._response.header(name, default)
+
+
+class _NativeTransport:
+    """`litestar_email` HTTP transport on the native pooled client; sends JSON or raw bytes."""
+
+    def __init__(self) -> None:
+        self._client: AsyncHttpClient | None = None
+
+    async def open(
+        self,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+        auth: tuple[str, str] | None = None,
+        base_url: str | None = None,
+    ) -> None:
+        """Create the client with default headers and a whole-request timeout."""
+        self._client = AsyncHttpClient(timeout_s=timeout, default_headers=headers)
+
+    async def close(self) -> None:
+        """Close the client."""
+        client, self._client = self._client, None
+        if client is not None:
+            client.close()
+
+    async def post(
+        self,
+        url: str,
+        *,
+        json: Any = None,
+        data: Any = None,
+        files: Any = None,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> _NativeResponse:
+        """POST raw bytes, or a JSON document with a JSON content type."""
+        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email")
+        if data is not None or files is not None:
+            msg = "The native transport sends JSON or raw bytes"
+            raise NotImplementedError(msg)
+        if self._client is None:
+            msg = "SES transport not initialized"
+            raise RuntimeError(msg)
+        request_headers = dict(headers or {})
+        body = content
+        if body is None and json is not None:
+            body = encode_json_bytes(json)
+            request_headers.setdefault("Content-Type", "application/json")
+        try:
+            response = await self._client.request("POST", url, headers=request_headers, body=body)
+        except (HttpConnectError, HttpTimeoutError) as exc:
+            raise exc_mod.EmailConnectionError(str(exc)) from exc
+        return _NativeResponse(response)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        await self.close()
 
 
 class _SESEmailBackendImpl:
@@ -49,7 +138,7 @@ class _SESEmailBackendImpl:
         default_from_name: str | None = None,
     ) -> None:
         """Initialize the SES email backend with optional configuration."""
-        base_mod = ensure_module("litestar_email.backends.base", package="litestar-email", extra="email")
+        base_mod = ensure_module("litestar_email.backends.base", package="litestar-email")
         base_mod.BaseEmailBackend.__init__(
             self,
             fail_silently=fail_silently,
@@ -69,8 +158,9 @@ class _SESEmailBackendImpl:
         if self._transport is not None:
             return False
 
-        trans_mod = ensure_module("litestar_email.transports", package="litestar-email", extra="email")
-        transport = trans_mod.get_transport(self._config.http_transport)
+        trans_mod = ensure_module("litestar_email.transports", package="litestar-email")
+        selected = self._config.http_transport
+        transport = trans_mod.get_transport(_NativeTransport if selected == "native" else selected)
         self._transport = transport
         await transport.open(timeout=float(self._config.timeout))
         return True
@@ -91,7 +181,7 @@ class _SESEmailBackendImpl:
         if not messages:
             return 0
 
-        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email", extra="email")
+        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email")
         new_connection = await self.open()
 
         try:
@@ -120,7 +210,7 @@ class _SESEmailBackendImpl:
             msg = "SES transport not initialized"
             raise RuntimeError(msg)
 
-        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email", extra="email")
+        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email")
         if getattr(message, "attachments", None):
             msg = (
                 "Amazon SES backend does not support attachments via Simple content type. Use SMTP backend or raw MIME."
@@ -158,11 +248,11 @@ class _SESEmailBackendImpl:
         if getattr(message, "reply_to", None):
             payload["ReplyToAddresses"] = list(message.reply_to)
 
-        url = f"https://email.{self._config.region}.amazonaws.com/v2/email/outbound-emails"
+        url = self._endpoint()
         body = encode_json_bytes(payload)
 
-        headers = self._sign_request(url, body)
-        headers.setdefault("Content-Type", "application/json")
+        headers = {name: value for name, value in self._sign_request(url, body).items() if name.lower() != "host"}
+        headers.setdefault("content-type", "application/json")
 
         response = await self._transport.post(
             url,
@@ -185,6 +275,10 @@ class _SESEmailBackendImpl:
             error_detail = await response.text()
             msg = f"Amazon SES API error: {response.status_code} - {error_detail}"
             raise exc_mod.EmailDeliveryError(msg)
+
+    def _endpoint(self) -> str:
+        """SES API v2 outbound-email endpoint for the configured region."""
+        return f"https://email.{self._config.region}.amazonaws.com/v2/email/outbound-emails"
 
     def _sign_request(self, url: str, body: bytes) -> dict[str, str]:
         """Sign the request using native Rust SigV4 signer without botocore."""
@@ -213,7 +307,7 @@ def __getattr__(name: str) -> Any:
     global _CACHED_SES_BACKEND_CLS
     if name == "SESEmailBackend":
         if _CACHED_SES_BACKEND_CLS is None:
-            base_mod = ensure_module("litestar_email.backends.base", package="litestar-email", extra="email")
+            base_mod = ensure_module("litestar_email.backends.base", package="litestar-email")
             base_cls = base_mod.BaseEmailBackend
             _CACHED_SES_BACKEND_CLS = type(
                 "SESEmailBackend",

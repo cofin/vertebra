@@ -20,7 +20,9 @@ use pyo3::types::{
 use vertebra_core::ipc::{
     FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,
 };
-use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, encode_headers_compact};
+use vertebra_core::transport::{
+    BatchSnapshot, decode_headers_raw, encode_headers_compact, push_compact_pair,
+};
 
 use crate::file_io::read_file_range_sync;
 use crate::headers::decode_asgi_headers;
@@ -328,8 +330,7 @@ impl AsgiScope {
                 .into_any()
                 .unbind(),
             4 => {
-                let is_tls = (self.batch.flags() & 1) != 0;
-                if is_tls {
+                if node.is_tls() {
                     pyo3::intern!(py, "https").clone().into_any().unbind()
                 } else {
                     pyo3::intern!(py, "http").clone().into_any().unbind()
@@ -398,7 +399,7 @@ impl AsgiScope {
                         .map(|s| s == "https" || s == "wss")
                         .unwrap_or(false)
                 } else {
-                    (self.batch.flags() & 1) != 0
+                    node.is_tls()
                 };
                 build_extensions_dict(py, is_tls)?.into_any().unbind()
             }
@@ -819,16 +820,6 @@ impl AsgiScopeIterator {
 pub(crate) const ERROR_500_HEADERS_RAW: &[u8] = b"\x0ccontent-type\x0a\x00text/plain";
 pub(crate) const ERROR_500_BODY: &[u8] = b"Internal Server Error";
 
-#[inline]
-pub(crate) fn push_compact_header(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    let name_len = name.len().min(u8::MAX as usize);
-    let value_len = value.len().min(u16::MAX as usize);
-    buf.push(name_len as u8);
-    buf.extend_from_slice(&name[..name_len]);
-    buf.extend_from_slice(&(value_len as u16).to_le_bytes());
-    buf.extend_from_slice(&value[..value_len]);
-}
-
 /// Immediately completed zero-suspension awaitable resolving to `None`.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
@@ -1037,7 +1028,7 @@ fn encode_header_pair(
             *has_content_length = true;
         }
         extract_header_component_bytes(py, &v, |vb| {
-            push_compact_header(out, kb, vb);
+            push_compact_pair(out, kb, vb);
             Ok(())
         })
     })
@@ -1878,7 +1869,7 @@ impl AsgiProtocol {
                     Self::materialize_single_into_buf(py, &mut st_after);
                     if !st_after.has_content_length {
                         let cl_val = file_bytes.len().to_string();
-                        push_compact_header(
+                        push_compact_pair(
                             &mut st_after.headers_raw,
                             b"content-length",
                             cl_val.as_bytes(),
@@ -2116,6 +2107,10 @@ fn try_submit_native_special<'py>(
         || raw.is_instance_of::<PyFloat>()
     {
         return Ok(NativeSpecialOutcome::NotSpecial);
+    }
+    if let Ok(stream) = raw.cast::<crate::grpc::GrpcResponseStream>() {
+        stream.get().finish_unfinished(py)?;
+        return Ok(NativeSpecialOutcome::SubmittedInline);
     }
     let candidate = raw.is_instance_of::<PyTuple>()
         || raw.hasattr(pyo3::intern!(py, "__aiter__"))?

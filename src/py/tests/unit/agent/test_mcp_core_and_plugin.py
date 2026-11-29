@@ -2,12 +2,16 @@
 
 import asyncio
 import dataclasses
+import datetime
+import importlib
+import inspect
 import io
 from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
 import anyio
+import msgspec
 import pytest
 from flask import Flask
 from litestar.testing import create_test_client
@@ -27,12 +31,12 @@ from vertebra.agent.core.jsonrpc import (
     METHOD_NOT_FOUND,
     JSONRPCException,
 )
-from vertebra.agent.core.schema import tool
+from vertebra.agent.core.schema import SchemaDigestCache, tool
 from vertebra.agent.mcp import (
     CONFIRMATION_REQUIRED,
     CONFIRMATION_TOKEN_META_KEY,
     HEADER_MISMATCH,
-    LEGACY_ONLY_METHODS,
+    SESSION_ONLY_METHODS,
     UNSUPPORTED_PROTOCOL_VERSION,
     BlobContent,
     MCPConfig,
@@ -63,6 +67,8 @@ from vertebra.agent.mcp import (
     resource,
 )
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ConfirmationGate
@@ -70,8 +76,27 @@ from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mc
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework._app import App
+from vertebra.server._dispatch import compile_handler_spec
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+
+def _stateless_request(
+    method: str,
+    *,
+    params: dict[str, Any] | None = None,
+    request_id: int | None = 1,
+) -> tuple[dict[str, str], bytes]:
+    fields = dict(params or {})
+    fields["_meta"] = {**stateless_request_meta(), **fields.get("_meta", {})}
+    headers = {"Accept": MCP_HTTP_ACCEPT, "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": method}
+    name_field = MCP_NAME_FIELDS.get(method)
+    if name_field is not None and isinstance(fields.get(name_field), str):
+        headers["Mcp-Name"] = fields[name_field]
+    frame: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": fields}
+    if request_id is not None:
+        frame["id"] = request_id
+    return headers, encode_json_bytes(frame)
 
 
 async def _post_mcp(
@@ -81,10 +106,20 @@ async def _post_mcp(
     headers: dict[str, str] | None = None,
     context: AgentContext | None = None,
 ) -> MCPHttpResponse:
+    supplied = headers or {}
     raw = body if isinstance(body, bytes) else encode_json_bytes(body)
-    return await core.handle(
-        MCPHttpRequest(method="POST", path="/mcp", headers=headers or {}, body=raw, context=context)
-    )
+    decoded = decode_json(raw)
+    version = supplied.get("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+    if (
+        version == MCP_PROTOCOL_VERSION
+        and isinstance(decoded, dict)
+        and decoded.get("method") != "notifications/initialized"
+    ):
+        defaults, raw = _stateless_request(
+            decoded["method"], params=decoded.get("params"), request_id=decoded.get("id")
+        )
+        supplied = {**defaults, **supplied}
+    return await core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=supplied, body=raw, context=context))
 
 
 @pytest.mark.anyio
@@ -99,14 +134,11 @@ async def test_mcp_core_discover_and_removed_2024_methods() -> None:
     assert isinstance(discover_resp, MCPHttpResponse)
     assert discover_resp.status == 200
     discover_res = decode_json(discover_resp.body)["result"]
-    assert discover_res["protocolVersion"] == "2026-07-28"
-    assert discover_res["serverInfo"]["name"] == "test-mcp"
-    assert discover_res["serverInfo"]["version"] == "1.2.3"
-    assert discover_res["counts"]["tools"] == 0
-    assert discover_res["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
-    assert discover_res["_meta"]["resultType"] == "server/discover"
-    assert discover_res["_meta"]["ttlMs"] == 60000
-    assert discover_res["_meta"]["cacheScope"] == "public"
+    assert "2026-07-28" in discover_res["supportedVersions"]
+    assert discover_res["_meta"]["io.modelcontextprotocol/serverInfo"] == {"name": "test-mcp", "version": "1.2.3"}
+    assert discover_res["resultType"] == "complete"
+    assert discover_res["ttlMs"] == 60000
+    assert discover_res["cacheScope"] == "public"
 
 
 @pytest.mark.parametrize(
@@ -115,22 +147,38 @@ async def test_mcp_core_discover_and_removed_2024_methods() -> None:
 )
 @pytest.mark.anyio
 async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> None:
-    """Verify server/discover 2026-07-28 mode rejects legacy-only methods with -32601."""
+    """Verify server/discover 2026-07-28 mode rejects session-only methods with -32601."""
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
     resp = await _post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 99, "method": removed_method, "params": {}},
         headers={"MCP-Protocol-Version": "2026-07-28"},
     )
-    assert resp.status == 200
+    assert resp.status == 404
     assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
+
+
+def test_mcp_package_exports_only_session_revision_names() -> None:
+    """The package exposes protocol-revision constants under one name each."""
+    package = importlib.import_module("vertebra.agent.mcp")
+    suffixes = ("_VERSION", "_VERSIONS", "_ONLY_METHODS")
+    expected = {
+        "MCP_PROTOCOL_VERSION",
+        "MCP_SESSION_PROTOCOL_VERSION",
+        "SESSION_ONLY_METHODS",
+        "SESSION_PROTOCOL_VERSIONS",
+        "SUPPORTED_PROTOCOL_VERSIONS",
+        "UNSUPPORTED_PROTOCOL_VERSION",
+    }
+    assert {name for name in package.__all__ if name.endswith(suffixes)} == expected
+    assert {name for name in vars(package) if name.isupper() and name.endswith(suffixes)} == expected
 
 
 @pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25", "2025-06-18"])
 @pytest.mark.anyio
 async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_version: str) -> None:
-    """Verify tasks/result is absent from LEGACY_ONLY_METHODS/MCP_NAME_FIELDS and returns -32601 everywhere."""
-    assert "tasks/result" not in LEGACY_ONLY_METHODS
+    """Verify tasks/result is absent from SESSION_ONLY_METHODS/MCP_NAME_FIELDS and returns -32601 everywhere."""
+    assert "tasks/result" not in SESSION_ONLY_METHODS
     assert "tasks/result" not in MCP_NAME_FIELDS
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
     resp = await _post_mcp(
@@ -138,7 +186,7 @@ async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_ve
         {"jsonrpc": "2.0", "id": 100, "method": "tasks/result", "params": {"taskId": "t1"}},
         headers={"MCP-Protocol-Version": protocol_version},
     )
-    assert resp.status == 200
+    assert resp.status == (404 if protocol_version == "2026-07-28" else 200)
     assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
 
 
@@ -303,7 +351,7 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
         headers={"Origin": "https://app.example.com"},
     )
     assert meta_proto_resp.status == 400
-    assert decode_json(meta_proto_resp.body)["error"]["code"] == UNSUPPORTED_PROTOCOL_VERSION
+    assert decode_json(meta_proto_resp.body)["error"]["code"] == HEADER_MISMATCH
 
     method_status, _, method_body = await _hpost(
         {"Origin": "https://app.example.com", "Mcp-Method": "tools/list"},
@@ -337,17 +385,19 @@ async def test_mcp_http_handler_conformance_and_negative_cases() -> None:
     )
     assert batch_resp.status == 400
 
+    discovery_headers, discovery_body = _stateless_request("server/discover")
     discover_status, discover_headers, _ = await _hpost(
-        {"Origin": "https://app.example.com"},
-        b'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}',
+        {**discovery_headers, "Origin": "https://app.example.com"},
+        discovery_body,
     )
     assert discover_status == 200
     etag = discover_headers.get("ETag")
     assert etag is not None
 
+    _, new_id_body = _stateless_request("server/discover", request_id=2)
     not_mod_status, _, not_mod_body = await _hpost(
-        {"Origin": "https://app.example.com", "If-None-Match": etag},
-        b'{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}',
+        {**discovery_headers, "Origin": "https://app.example.com", "If-None-Match": etag},
+        new_id_body,
     )
     assert not_mod_status == 304
     assert not_mod_body == b""
@@ -474,23 +524,23 @@ async def test_mcp_controllers_prompt_and_skill() -> None:
 async def test_mcp_tasks_store_and_async_promotion() -> None:
     """Verify MCPTaskStore lifecycle, owner isolation, input resumption, and tools/call async promotion."""
     store = MCPTaskStore()
-    task = store.create(tool_name="long_operation", owner_id="tenant-1:user-a")
+    task = await store.create(tool_name="long_operation", owner_id="tenant-1:user-a")
     assert task.status == "working"
 
-    fetched = store.get(task.task_id, owner_id="tenant-1:user-a")
+    fetched = await store.get(task.task_id, owner_id="tenant-1:user-a")
     assert fetched.task_id == task.task_id
 
     with pytest.raises(TaskLookupError):
-        store.get(task.task_id, owner_id="tenant-2:user-b")
+        await store.get(task.task_id, owner_id="tenant-2:user-b")
 
-    store.require_input(task.task_id, {"auth_code": {"type": "string"}})
-    waiting_input = store.get(task.task_id, owner_id="tenant-1:user-a")
+    await store.require_input(task.task_id, {"auth_code": {"type": "string"}})
+    waiting_input = await store.get(task.task_id, owner_id="tenant-1:user-a")
     assert waiting_input.status == "input_required"
 
-    resumed = store.submit_input(task.task_id, owner_id="tenant-1:user-a", inputs={"auth_code": "999888"})
+    resumed = await store.submit_input(task.task_id, owner_id="tenant-1:user-a", inputs={"auth_code": "999888"})
     assert resumed.status == "working"
 
-    completed = store.complete(task.task_id, {"status": "ok", "processed": 100})
+    completed = await store.complete(task.task_id, {"status": "ok", "processed": 100})
     assert completed.status == "completed"
     assert completed.is_terminal is True
     assert completed.result == {"status": "ok", "processed": 100}
@@ -803,36 +853,36 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
     plugin.mount_native(app)
     route_map = {(r.method.upper(), r.path): r.handler for r in app.routes}
 
-    post_mcp = route_map[("POST", "/mcp")]
-    get_mcp = route_map[("GET", "/mcp")]
     get_wk = route_map[("GET", "/.well-known/mcp.json")]
 
-    status_disc, headers_disc, body_disc = await post_mcp(
-        body=b'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}',
-        headers={"content-type": "application/json"},
-    )
+    async def request(method: str, *, body: bytes = b"", headers: dict[str, str]) -> Any:
+        request = NativeRequest.from_parts(method, "/mcp", body, headers=list(headers.items()))
+        return await compile_handler_spec(route_map[(method, "/mcp")]).invoker(request)
+
+    discovery_headers, discovery_body = _stateless_request("server/discover")
+    status_disc, headers_disc, body_disc = await request("POST", body=discovery_body, headers=discovery_headers)
     assert status_disc == 200
     assert "ETag" in headers_disc
-    assert decode_json(body_disc)["result"]["protocolVersion"] == "2026-07-28"
+    assert "2026-07-28" in decode_json(body_disc)["result"]["supportedVersions"]
 
-    status_origin, _, _ = await post_mcp(
+    status_origin, _, _ = await request(
+        "POST",
         body=b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
         headers={"Origin": "https://evil.example.com", "Host": "api.example.com"},
     )
     assert status_origin == 403
 
-    status_get, headers_get, _ = await get_mcp(headers={})
+    status_get, headers_get, _ = await request("GET", headers={})
     assert status_get == 405
     assert "POST" in headers_get.get("Allow", "")
 
-    status_notif, _, body_notif = await post_mcp(
-        body=b'{"jsonrpc":"2.0","method":"notifications/cancelled"}',
-        headers={"content-type": "application/json"},
-    )
+    notification_headers, notification_body = _stateless_request("notifications/cancelled", request_id=None)
+    status_notif, _, body_notif = await request("POST", body=notification_body, headers=notification_headers)
     assert status_notif == 202
     assert body_notif == b""
 
-    native_wk = await get_wk()
+    _, _, native_wk_body = get_wk(NativeRequest.from_parts("GET", "/.well-known/mcp.json"))
+    native_wk = decode_json(native_wk_body)
     expected_keys = {"protocolVersion", "mcp_version", "server", "serverInfo", "endpoint", "tools", "skills"}
     assert set(native_wk.keys()) == expected_keys
     assert native_wk["protocolVersion"] == "2026-07-28"
@@ -933,7 +983,10 @@ async def test_webmcp_manifest_projects_strictly_from_toolspec_exposure() -> Non
     plugin.mount_native(app)
     route_map = {(r.method.upper(), r.path): r.handler for r in app.routes}
     assert ("GET", "/.well-known/webmcp.json") in route_map
-    webmcp_doc = await route_map[("GET", "/.well-known/webmcp.json")]()
+    _, _, webmcp_body = route_map[("GET", "/.well-known/webmcp.json")](
+        NativeRequest.from_parts("GET", "/.well-known/webmcp.json")
+    )
+    webmcp_doc = decode_json(webmcp_body)
     assert [t["name"] for t in webmcp_doc["tools"]] == ["browser_delete_item"]
     assert webmcp_doc["tools"][0]["title"] == "Delete Item"
     assert webmcp_doc["tools"][0]["annotations"]["consequentialHint"] is True
@@ -960,7 +1013,7 @@ async def test_mcp_core_binds_agent_context(entrypoint: str, user_id: str | None
     try:
         payload: bytes | None
         if entrypoint == "handle":
-            response = await core.handle(MCPHttpRequest(method="POST", path="/mcp", body=body, context=context))
+            response = await _post_mcp(core, body, context=context)
             payload = response.body
         else:
             payload = await core.handle_payload(body, context=context)
@@ -1038,10 +1091,10 @@ async def test_mcp_task_cancel_stops_execution() -> None:
             await task_handles[0]
     assert contexts[0].cancellation_token.is_cancelled
     assert not owner.cancellation_token.is_cancelled
-    record = core.task_store.get(task_id, owner_id="default:ana")
+    record = await core.task_store.get(task_id, owner_id="default:ana")
     assert record.status == "cancelled"
-    assert core.task_store.complete(task_id, {"content": []}) is record
-    assert core.task_store.fail(task_id, {"message": "late"}) is record
+    assert await core.task_store.complete(task_id, {"content": []}) is record
+    assert await core.task_store.fail(task_id, {"message": "late"}) is record
 
 
 @pytest.mark.anyio
@@ -1157,6 +1210,7 @@ async def test_mcp_adapters_propagate_agent_context(surface: str, identity_case:
         "path": "/mcp",
         "headers": [
             (b"content-type", b"application/json"),
+            (b"mcp-protocol-version", b"2025-11-25"),
             (b"x-goog-authenticated-user-email", b"ana@example.com"),
             (b"x-vertebra-mtls-subject", b"CN=svc"),
             (b"x-user", b"erin"),
@@ -1203,6 +1257,7 @@ def test_mcp_wsgi_adapters_propagate_agent_context(surface: str) -> None:
                 "REQUEST_METHOD": "POST",
                 "PATH_INFO": "/mcp",
                 "REMOTE_USER": "carol",
+                "HTTP_MCP_PROTOCOL_VERSION": "2025-11-25",
                 "REMOTE_ADDR": "10.0.0.5",
                 "HTTP_X_VERTEBRA_MTLS_SUBJECT": "CN=svc",
                 "wsgi.input": io.BytesIO(body),
@@ -1217,7 +1272,7 @@ def test_mcp_wsgi_adapters_propagate_agent_context(surface: str) -> None:
             "/mcp",
             method="POST",
             data=body,
-            headers={"x-vertebra-mtls-subject": "CN=svc"},
+            headers={"x-vertebra-mtls-subject": "CN=svc", "MCP-Protocol-Version": "2025-11-25"},
             environ_overrides={"REMOTE_ADDR": "10.0.0.5", "REMOTE_USER": "carol"},
         ):
             result = app.handle_flask_view()
@@ -1226,11 +1281,17 @@ def test_mcp_wsgi_adapters_propagate_agent_context(surface: str) -> None:
         expected = "carol|CN=svc"
     else:
         result = app.handle_flask_view(
-            SimpleNamespace(method="POST", path="/mcp", headers={"x-vertebra-mtls-subject": "CN=svc"}, body=body)
+            SimpleNamespace(
+                method="POST",
+                path="/mcp",
+                headers={"x-vertebra-mtls-subject": "CN=svc", "MCP-Protocol-Version": "2025-11-25"},
+                body=body,
+            )
         )
         assert isinstance(result, tuple)
         payload = result[0]
         expected = "None|None"
+    assert isinstance(payload, bytes)
     assert decode_json(payload)["result"]["content"][0]["text"] == expected
 
 
@@ -1253,7 +1314,9 @@ def test_mcp_native_request_adapter_propagates_explicit_identity() -> None:
 
     core.registry.register_tool(whoami)
     body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
-    request = NativeRequest.from_parts("POST", "/mcp", body=body, headers=[("x-user", "ana")])
+    request = NativeRequest.from_parts(
+        "POST", "/mcp", body=body, headers=[("x-user", "ana"), ("mcp-protocol-version", "2025-11-25")]
+    )
     response = WsgiMCPApp(core).handle_vertebra_request(request)
     assert decode_json(bytes(response.body))["result"]["content"][0]["text"] == "ana"
 
@@ -1275,17 +1338,23 @@ async def test_native_plugin_context_and_delete_route(trusted: bool) -> None:
     plugin.mount_native(app)
     routes = {(route.method.upper(), route.path): route.handler for route in app.routes}
     assert ("DELETE", "/mcp") in routes
-    headers = {"x-test-email": "ana@example.com", "x-goog-authenticated-user-email": "ana@example.com"}
-    header_obj = SimpleNamespace(as_dict=lambda: headers) if trusted else headers
-    status, _, raw = await routes[("POST", "/mcp")](
-        body=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}}),
-        headers=header_obj,
+    headers = {
+        "x-test-email": "ana@example.com",
+        "x-goog-authenticated-user-email": "ana@example.com",
+        "MCP-Protocol-Version": "2025-11-25",
+    }
+    body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
+    status, _, raw = await compile_handler_spec(routes[("POST", "/mcp")]).invoker(
+        NativeRequest.from_parts("POST", "/mcp", body, headers=list(headers.items()))
     )
     assert status == 200
     assert decode_json(raw)["result"]["content"][0]["text"] == ("ana@example.com" if trusted else "None")
-    delete_status, _, _ = await routes[("DELETE", "/mcp")](headers={})
-    assert delete_status == 400
-    delete_missing_status, _, _ = await routes[("DELETE", "/mcp")](headers={"Mcp-Session-Id": "missing"})
+    delete = compile_handler_spec(routes[("DELETE", "/mcp")]).invoker
+    delete_status, _, _ = await delete(NativeRequest.from_parts("DELETE", "/mcp"))
+    assert delete_status == 405
+    delete_missing_status, _, _ = await delete(
+        NativeRequest.from_parts("DELETE", "/mcp", headers=[("Mcp-Session-Id", "missing")])
+    )
     assert delete_missing_status == 404
 
 
@@ -1305,30 +1374,389 @@ def test_litestar_fallback_preserves_core_responses_and_context() -> None:
         assert notified.content == b""
         forbidden = client.post("/mcp", content=b"{}", headers={"Origin": "https://evil.example.com"})
         assert forbidden.status_code == 403
-        listed = client.post(
-            "/mcp",
-            content=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-        )
+        list_headers, list_body = _stateless_request("tools/list")
+        listed = client.post("/mcp", content=list_body, headers=list_headers)
         assert listed.status_code == 200
         assert listed.headers["mcp-protocol-version"] == "2026-07-28"
         cached = client.post(
             "/mcp",
-            content=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
-            headers={"If-None-Match": listed.headers["etag"]},
+            content=list_body,
+            headers={**list_headers, "If-None-Match": listed.headers["etag"]},
         )
         assert cached.status_code == 304
         assert cached.content == b""
-        called = client.post(
-            "/mcp",
-            content=b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami"}}',
-            headers={"x-user": "ana"},
-        )
+        call_headers, call_body = _stateless_request("tools/call", params={"name": "whoami"}, request_id=2)
+        called = client.post("/mcp", content=call_body, headers={**call_headers, "x-user": "ana"})
         assert called.json()["result"]["content"][0]["text"] == "ana"
         refused_get = client.get("/mcp")
         assert refused_get.status_code == 405
-        assert refused_get.headers["allow"] == "POST, DELETE, OPTIONS"
+        assert refused_get.headers["allow"] == "POST, OPTIONS"
         refused_delete = client.delete("/mcp")
-        assert refused_delete.status_code == 400
+        assert refused_delete.status_code == 405
         missing_delete = client.delete("/mcp", headers={"Mcp-Session-Id": "missing"})
         assert missing_delete.status_code == 404
+
+
+def _registry_tool(name: str, description: str = "Tool") -> Any:
+    def run(value: str = "") -> str:
+        return value
+
+    run.__name__ = name
+    return tool(name=name, description=description)(run)
+
+
+def test_registry_listings_are_stored_and_returned_as_new_lists() -> None:
+    """Listings reuse one sorted view; callers may mutate the returned list; registrations refresh it."""
+    reg = ToolRegistry()
+    for name in ("charlie", "alpha"):
+        reg.register_tool(_registry_tool(name))
+    first = reg.list_specs(exposure="mcp")
+    first.clear()
+    assert [spec.name for spec in reg.list_specs(exposure="mcp")] == ["alpha", "charlie"]
+    reg.register_tool(_registry_tool("bravo"))
+    assert [spec.name for spec in reg.list_specs(exposure="mcp")] == ["alpha", "bravo", "charlie"]
+    assert [item.name for item in reg.list_tools()] == ["alpha", "bravo", "charlie"]
+
+
+def test_registry_projection_is_reused_until_the_tool_is_registered_again() -> None:
+    """``project_mcp_tool`` returns the stored mapping for one spec and rebuilds after re-registration."""
+    reg = ToolRegistry()
+    reg.register_tool(_registry_tool("alpha", "First"))
+    spec = reg.get_spec("alpha")
+    assert spec is not None
+    assert reg.project_mcp_tool(spec, apps_enabled=False) is reg.project_mcp_tool(spec, apps_enabled=False)
+    reg.register_tool(_registry_tool("alpha", "Second"))
+    replaced = reg.get_spec("alpha")
+    assert replaced is not None
+    assert reg.project_mcp_tool(replaced, apps_enabled=False)["description"] == "Second"
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("data://t00/x", ("data://t00/{item}", {"item": "x"})),
+        ("data://t15/y", ("data://t15/{item}", {"item": "y"})),
+        ("data://t29/z", ("data://t29/{item}", {"item": "z"})),
+        ("data://pair/a/b", ("data://pair/{left}/{right}", {"left": "a", "right": "b"})),
+        ("data://none/a/b", None),
+    ],
+    ids=["first", "middle", "last", "two-variables", "no-match"],
+)
+def test_registry_matches_precompiled_resource_templates(uri: str, expected: tuple[str, dict[str, str]] | None) -> None:
+    """Templates compiled at registration match in registration order and extract every variable."""
+    reg = ToolRegistry()
+    for index in range(30):
+        reg.register_resource_template(
+            ResourceTemplateEntry(uriTemplate=f"data://t{index:02}/{{item}}", name=f"t{index}")
+        )
+    reg.register_resource_template(ResourceTemplateEntry(uriTemplate="data://pair/{left}/{right}", name="pair"))
+    matched = reg.match_resource_template(uri)
+    assert (None if matched is None else (matched[0].uriTemplate, matched[1])) == expected
+
+
+def test_registry_generation_completion_shape_and_listeners() -> None:
+    """Every registration family advances ``generation`` and runs listeners of both shapes."""
+    reg = ToolRegistry()
+    calls: list[object] = []
+
+    def bare() -> None:
+        calls.append("bare")
+
+    def with_kind(kind: str) -> None:
+        calls.append(kind)
+
+    reg.add_listener(bare)
+    reg.add_listener(with_kind)
+    reg.register_tool(_registry_tool("alpha"))
+    reg.register_resource(ResourceEntry(uri="data://r", name="r"))
+    reg.register_resource_template(ResourceTemplateEntry(uriTemplate="data://{x}", name="x"))
+    reg.register_prompt(PromptEntry(name="p", description="Prompt"))
+    assert reg.generation == 4
+    assert calls == ["bare", "tools", "bare", "resources", "bare", "resources", "bare", "prompts"]
+
+    def complete(argument: str, value: str, *, context: object = None) -> list[str]:
+        return [value]
+
+    reg.register_completion("ref", complete)
+    stored = reg.get_completion_shape("ref")
+    assert stored is not None
+    assert stored[0] is complete
+    assert stored[1].positional == ("argument", "value")
+    assert reg.get_completion("ref") is complete
+    assert reg.get_completion_shape("missing") is None
+
+
+class _RecordingDigestCache:
+    """Schema digest cache wrapper that counts ``combined_etag`` reads."""
+
+    def __init__(self) -> None:
+        self.inner = SchemaDigestCache()
+        self.etag_reads = 0
+
+    def put(self, key: str, payload: bytes) -> tuple[int, str]:
+        return self.inner.put(key, payload)
+
+    def combined_etag(self) -> str:
+        self.etag_reads += 1
+        return self.inner.combined_etag()
+
+
+def _catalog_core(tool_count: int = 3) -> tuple[MCPCore, list[str]]:
+    """Build a core with ``tool_count`` tools and a spy on tool projection."""
+    core = MCPCore()
+    for index in range(tool_count):
+        core.registry.register_tool(_registry_tool(f"tool_{index:02}"))
+    projected: list[str] = []
+    original = core.registry.project_mcp_tool
+
+    def spy(spec: Any, *, apps_enabled: bool) -> dict[str, Any]:
+        projected.append(spec.name)
+        return original(spec, apps_enabled=apps_enabled)
+
+    core.registry.project_mcp_tool = spy  # type: ignore[method-assign]
+    return core, projected
+
+
+@pytest.mark.anyio
+async def test_stateless_tools_list_serves_cached_page_bytes_and_answers_304_first() -> None:
+    """A warm tools/list returns identical bytes without projecting tools, and a matching ETag gets 304."""
+    core, projected = _catalog_core()
+    first = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    built = len(projected)
+    second = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert first.status == second.status == 200
+    assert first.body == second.body
+    assert len(projected) == built == 3
+    etag = first.headers["ETag"]
+    assert second.headers["ETag"] == etag
+    not_modified = await _post_mcp(
+        core, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, headers={"If-None-Match": etag}
+    )
+    assert (not_modified.status, not_modified.body, not_modified.headers["ETag"]) == (304, b"", etag)
+    assert len(projected) == built
+    star = await _post_mcp(
+        core, {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}, headers={"If-None-Match": "*"}
+    )
+    assert star.status == 304
+
+
+@pytest.mark.anyio
+async def test_stateless_page_cache_rebuilds_after_registration_and_matches_uncached_body() -> None:
+    """A registration invalidates the page, and the cached body equals a freshly built one."""
+    core, _ = _catalog_core()
+    first = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    core.registry.register_tool(_registry_tool("tool_new"))
+    refreshed = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        headers={"If-None-Match": first.headers["ETag"]},
+    )
+    assert refreshed.status == 200
+    names = [item["name"] for item in decode_json(refreshed.body)["result"]["tools"]]
+    assert names[-1] == "tool_new"
+    assert refreshed.headers["ETag"] != first.headers["ETag"]
+    cached = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    core._pages.clear()
+    rebuilt = await _post_mcp(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert decode_json(cached.body) == decode_json(rebuilt.body)
+
+
+@pytest.mark.anyio
+async def test_stateless_pages_share_bytes_across_owners_with_owner_scoped_etags() -> None:
+    """Two authenticated owners get the same page body and different entity tags."""
+    core, projected = _catalog_core()
+    alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t"))
+    bob = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t"))
+    frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    for_alice = await _post_mcp(core, frame, context=alice)
+    built = len(projected)
+    for_bob = await _post_mcp(core, frame, context=bob)
+    assert for_alice.body == for_bob.body
+    assert len(projected) == built
+    assert for_alice.headers["ETag"] != for_bob.headers["ETag"]
+
+
+@pytest.mark.anyio
+async def test_session_tool_call_skips_registry_etag_and_session_list_answers_304() -> None:
+    """Session-mode tools/call reads no registry ETag; tools/list with a matching ETag gets 304."""
+    recording = _RecordingDigestCache()
+    core = MCPCore(registry=ToolRegistry(schema_cache=recording))  # type: ignore[arg-type]
+    core.registry.register_tool(_registry_tool("echo"))
+    init = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+        headers={"MCP-Protocol-Version": "2025-11-25"},
+    )
+    session_headers = {"Mcp-Session-Id": init.headers["Mcp-Session-Id"], "MCP-Protocol-Version": "2025-11-25"}
+    recording.etag_reads = 0
+    called = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "echo", "arguments": {"value": "x"}}},
+        headers=session_headers,
+    )
+    assert called.status == 200
+    assert recording.etag_reads == 0
+    listed = await _post_mcp(core, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, headers=session_headers)
+    assert listed.status == 200
+    cached = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+        headers={**session_headers, "If-None-Match": listed.headers["ETag"]},
+    )
+    assert cached.status == 304
+
+
+@pytest.mark.anyio
+async def test_prompt_map_is_built_once_per_catalog_generation() -> None:
+    """prompts/get for a skill prompt reuses one prompt map until a catalog changes."""
+    catalog = SkillCatalog((Skill.build("helper", "Helps", body="Skill body"),), expose_as_prompts=True)
+    core = MCPCore(skill_catalog=catalog)
+    session = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+        headers={"MCP-Protocol-Version": "2025-11-25"},
+    )
+    headers = {"Mcp-Session-Id": session.headers["Mcp-Session-Id"], "MCP-Protocol-Version": "2025-11-25"}
+    frame = {"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "helper"}}
+    first = decode_json((await _post_mcp(core, frame, headers=headers)).body)["result"]
+    stored = core._combined_prompts_map()
+    second = decode_json((await _post_mcp(core, frame, headers=headers)).body)["result"]
+    assert first["messages"] == second["messages"]
+    assert first["messages"][0]["content"]["text"] == "Skill body"
+    assert core._combined_prompts_map() is stored
+    catalog.register_skill(Skill.build("other", "Other", body="Other body"))
+    assert core._combined_prompts_map() is not stored
+
+
+class _Inner(msgspec.Struct):
+    when: datetime.datetime
+    label: str
+
+
+class _Report(msgspec.Struct):
+    count: int
+    inner: _Inner
+
+
+def test_struct_tool_output_encodes_once_and_text_matches_structured() -> None:
+    """A Struct result yields structured content equal to its builtins and text equal to its JSON."""
+    result = _Report(count=2, inner=_Inner(when=datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC), label="x"))
+    output = MCPCore()._format_tool_output(result)
+    assert output["structuredContent"] == decode_json(encode_json_bytes(result))
+    assert decode_json(output["content"][0]["text"].encode()) == output["structuredContent"]
+
+
+def _no_signature_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_: Any, **__: Any) -> Any:
+        raise AssertionError("inspect.signature called on the request path")
+
+    monkeypatch.setattr(inspect, "signature", refuse)
+
+
+def _complete_by_name(argument: str, value: str) -> list[str]:
+    return [f"{argument}:{value}"]
+
+
+def _complete_with_context(argument: str, value: str, context: Any) -> list[str]:
+    return [f"ctx:{context is not None}"]
+
+
+def _complete_with_ref(ref: str, argument: str, value: str) -> list[str]:
+    return [f"{ref}:{argument}:{value}"]
+
+
+def _complete_value(value: str) -> list[str]:
+    return [value]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("callback", "expected"),
+    [
+        (_complete_by_name, ["lang:p"]),
+        (_complete_with_context, ["ctx:True"]),
+        (_complete_with_ref, ["review:lang:p"]),
+        (_complete_value, ["p"]),
+    ],
+    ids=["name-value", "with-context", "with-ref", "value-only"],
+)
+async def test_completion_uses_the_registered_call_shape(
+    monkeypatch: pytest.MonkeyPatch, callback: Any, expected: list[str]
+) -> None:
+    """completion/complete calls each callback form from the shape stored at registration."""
+    core = MCPCore()
+    core.registry.register_completion("review", callback)
+    _no_signature_calls(monkeypatch)
+    response = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "completion/complete",
+            "params": {"ref": {"type": "ref/prompt", "name": "review"}, "argument": {"name": "lang", "value": "p"}},
+        },
+    )
+    assert decode_json(response.body)["result"]["completion"]["values"] == expected
+
+
+def _authorize_uri(uri: str) -> bool:
+    _AUTHORIZER_CALLS.append(("uri", uri))
+    return True
+
+
+def _authorize_context_first(context: Any, uri: str) -> bool:
+    _AUTHORIZER_CALLS.append(("context-first", (isinstance(context, AgentContext), uri)))
+    return True
+
+
+def _authorize_uri_first(uri: str, context: Any) -> bool:
+    _AUTHORIZER_CALLS.append(("uri-first", (uri, isinstance(context, AgentContext))))
+    return True
+
+
+def _authorize_nothing() -> bool:
+    _AUTHORIZER_CALLS.append(("none", None))
+    return True
+
+
+_AUTHORIZER_CALLS: list[tuple[str, Any]] = []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("authorizer", "expected"),
+    [
+        (_authorize_uri, ("uri", "doc://a")),
+        (_authorize_context_first, ("context-first", (True, "doc://a"))),
+        (_authorize_uri_first, ("uri-first", ("doc://a", True))),
+        (_authorize_nothing, ("none", None)),
+    ],
+    ids=["uri", "context-first", "uri-first", "no-parameters"],
+)
+async def test_subscription_authorizer_uses_the_shape_stored_at_startup(
+    monkeypatch: pytest.MonkeyPatch, authorizer: Any, expected: tuple[str, Any]
+) -> None:
+    """resources/subscribe calls the authorizer in the form read once at construction."""
+    _AUTHORIZER_CALLS.clear()
+    core = MCPCore(config=MCPConfig(subscription_authorizer=authorizer))
+    core.registry.register_resource(ResourceEntry(uri="doc://a", name="a"))
+    init = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+        headers={"MCP-Protocol-Version": "2025-11-25"},
+    )
+    _no_signature_calls(monkeypatch)
+    response = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 2, "method": "resources/subscribe", "params": {"uri": "doc://a"}},
+        headers={"Mcp-Session-Id": init.headers["Mcp-Session-Id"], "MCP-Protocol-Version": "2025-11-25"},
+    )
+    assert "error" not in decode_json(response.body)
+    assert [expected] == _AUTHORIZER_CALLS
+
+
+def test_service_module_has_no_dead_classifier_hook() -> None:
+    """The unused native classifier variable is gone from the service module."""
+    import vertebra.agent.mcp.service as service_mod
+
+    assert not hasattr(service_mod, "_native_classify_jsonrpc_frame")

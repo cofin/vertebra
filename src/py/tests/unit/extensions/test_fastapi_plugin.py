@@ -36,6 +36,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.testclient import TestClient
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request
+from vertebra._vertebra import Response as NativeResponse
+from vertebra.agent.mcp.client import mcp_request_headers
+from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp
 from vertebra.extensions.alchemy import (
     create_async_alchemy_config,
@@ -121,7 +124,7 @@ from vertebra.framework.vite import clear_vite_bridges
 from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._fastpath_core import CompiledRouteBase, get_attached_fastpath, resolve_fastpath_provider
 from vertebra.server.worker import _instantiate_mount_runners
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 class _OrderInput(msgspec.Struct, frozen=True, gc=False):
@@ -566,15 +569,28 @@ async def test_fastapi_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
     mcp_app = getattr(app.state, "mcp_app", None)
     assert isinstance(mcp_app, AsgiMCPApp)
 
-    proto_list = AsgiProtocol(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
-    scope_list = AsgiScope.from_parts(
-        method="POST",
-        path="/mcp",
-        headers=[(b"content-type", b"application/json")],
-        body=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
-    )
-    await mcp_app(scope_list, proto_list.receive, proto_list.send)
-    resp_list = proto_list.take_response()
+    async def post(
+        method: str, *, request_id: int | None = 1, extra_headers: dict[str, str] | None = None
+    ) -> NativeResponse:
+        params: dict[str, Any] = {"_meta": stateless_request_meta()}
+        if request_id is None:
+            params["requestId"] = 1
+        frame: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request_id is not None:
+            frame["id"] = request_id
+        headers = {**mcp_request_headers(frame), **(extra_headers or {})}
+        body = encode_json_bytes(frame)
+        protocol = AsgiProtocol(body)
+        scope = AsgiScope.from_parts(
+            method="POST",
+            path="/mcp",
+            headers=[(key.lower().encode(), value.encode()) for key, value in headers.items()],
+            body=body,
+        )
+        await mcp_app(scope, protocol.receive, protocol.send)
+        return protocol.take_response()
+
+    resp_list = await post("tools/list")
     assert resp_list.status == 200
     tools_payload = decode_json(resp_list.body)
     assert any(t["name"] == "create_order" for t in tools_payload["result"]["tools"])
@@ -583,29 +599,14 @@ async def test_fastapi_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
     await mcp_app(AsgiScope.from_parts(method="GET", path="/mcp"), proto_get.receive, proto_get.send)
     assert proto_get.take_response().status == 405
 
-    proto_origin = AsgiProtocol(b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
-    scope_origin = AsgiScope.from_parts(
-        method="POST",
-        path="/mcp",
-        headers=[
-            (b"content-type", b"application/json"),
-            (b"host", b"api.example.com"),
-            (b"origin", b"https://attacker.example.com"),
-        ],
-        body=b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
+    resp_origin = await post(
+        "tools/list", request_id=2, extra_headers={"host": "api.example.com", "origin": "https://attacker.example.com"}
     )
-    await mcp_app(scope_origin, proto_origin.receive, proto_origin.send)
-    assert proto_origin.take_response().status == 403
+    assert resp_origin.status == 403
 
-    proto_notify = AsgiProtocol(b'{"jsonrpc":"2.0","method":"notifications/cancelled"}')
-    scope_notify = AsgiScope.from_parts(
-        method="POST",
-        path="/mcp",
-        headers=[(b"content-type", b"application/json")],
-        body=b'{"jsonrpc":"2.0","method":"notifications/cancelled"}',
-    )
-    await mcp_app(scope_notify, proto_notify.receive, proto_notify.send)
-    assert proto_notify.take_response().status == 202
+    resp_notify = await post("notifications/cancelled", request_id=None)
+    assert resp_notify.status == 202
+    assert bytes(resp_notify.body) == b""
 
 
 def test_fastapi_compiled_route_base_attachment_and_buffered_response_types() -> None:

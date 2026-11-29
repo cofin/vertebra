@@ -246,3 +246,31 @@ async fn profile_endpoint_bearer_token_guard() {
         assert!(!body.is_empty());
     }
 }
+
+#[tokio::test]
+async fn range_header_keeps_precompressed_sidecar_when_range_requests_are_off() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("app.js"), b"console.log('plain');").unwrap();
+    std::fs::write(dir.path().join("app.js.zst"), b"ZSTD_SIDECAR").unwrap();
+    let cfg = StaticAssetServeConfig {
+        range_requests: false,
+        ..StaticAssetServeConfig::default()
+    };
+    let mgr = AssetManager::with_config(Some(dir.path().to_str().unwrap()), None, cfg);
+    let mut headers = HeaderMap::new();
+    headers.insert("accept-encoding", HeaderValue::from_static("zstd"));
+    headers.insert("range", HeaderValue::from_static("bytes=0-3"));
+    let resp = mgr
+        .serve_static_request("/app.js", &headers)
+        .await
+        .expect("serve sidecar");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("zstd")
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"ZSTD_SIDECAR");
+}

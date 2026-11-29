@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::BRIDGE_TEST_LOCK as TEST_LOCK;
 use tokio::sync::oneshot;
 use vertebra_core::bridge::BatchBridge;
 use vertebra_core::transport::BatchSnapshot;
@@ -40,6 +39,7 @@ fn make_batch(count: usize) -> (Batch, Vec<oneshot::Receiver<PendingResponse>>) 
             path_and_query: http::uri::PathAndQuery::from_static("/"),
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
+            path_params: bytes::Bytes::new(),
             reply: tx,
         });
         receivers.push(rx);
@@ -49,7 +49,7 @@ fn make_batch(count: usize) -> (Batch, Vec<oneshot::Receiver<PendingResponse>>) 
 
 #[tokio::test]
 async fn test_dispatch_sends_to_bridge() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -68,7 +68,7 @@ async fn test_dispatch_sends_to_bridge() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_complete_unblocks_hyper() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -103,7 +103,7 @@ async fn test_complete_unblocks_hyper() {
 
 #[tokio::test]
 async fn test_complete_unknown_id_is_noop() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -488,7 +488,7 @@ async fn test_bridge_256_concurrent_requests_complete_via_direct_response_sink_w
     use vertebra_core::bridge::BridgeResponse;
     use vertebra_http::dispatcher::DispatchBackend;
 
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -508,6 +508,7 @@ async fn test_bridge_256_concurrent_requests_complete_via_direct_response_sink_w
                 path_and_query: format!("/item/{seq}?k=v").parse().unwrap(),
                 headers_mp: bytes::Bytes::from_static(b"\x06x-test\x02\x00ok"),
                 body: bytes::Bytes::from(vec![b'x'; 4096]),
+                path_params: bytes::Bytes::new(),
                 reply: tx,
             });
             all_receivers.push((seq, rx));
@@ -596,6 +597,7 @@ async fn shm_dispatcher_handles_oversized_request_and_skips_unhealthy_worker() {
             path_and_query: "/upload".parse().unwrap(),
             headers_mp: bytes::Bytes::new(),
             body: big_body.clone(),
+            path_params: bytes::Bytes::new(),
             reply: tx,
         }];
         assert_eq!(dispatcher.dispatch_requests(&mut requests), 1);

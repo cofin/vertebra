@@ -26,6 +26,241 @@ Or run it from the CLI:
 vtb js build
 ```
 
+## Threaded WebAssembly
+
+Enable cross-origin isolation on the frontend served by Vertebra. The policy
+adds `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy`
+to frontend documents, the embedder header to worker scripts, and
+`Cross-Origin-Resource-Policy: same-origin` to private assets. The default is
+`off`. [HTML cross-origin policies](https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-opener-policies)
+
+```python
+from vertebra import App, CrossOriginIsolationPolicy
+
+app = App(
+    cross_origin_isolation=CrossOriginIsolationPolicy(
+        mode="require-corp",
+        frontend_prefix="/lab",
+        worker_paths=("/lab/worker.js",),
+        shared_asset_prefixes=("/lab/shared",),
+    ),
+)
+```
+
+The scope covers the selected static mount and frontend fallback. Registered
+API and auth routes and other mounts keep their response policies.
+`shared_asset_prefixes` excludes the named subtrees from the isolation headers.
+Set a suitable CORS or CORP policy at the origin that serves each shared asset.
+With `require-corp`, cross-origin subresources need a successful CORS request
+or a CORP header that permits the embedding origin. With `credentialless`,
+cross-origin `no-cors` requests omit credentials. CORS requests still follow
+CORS. Use HTTPS in deployment and check `crossOriginIsolated` in the page and
+worker before starting threads. [Embedder policy checks](https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy-checks)
+
+Configure the frontend entry in `pyproject.toml`.
+
+```toml
+[tool.vertebra]
+entry = "src/main.ts"
+outdir = "dist"
+```
+
+Run `vtb dev main:app` and open `http://127.0.0.1:8000/lab/`. With the native dev
+builder, changing a referenced WASM file rebuilds the hashed assets and
+signals a full reload through `/__vertebra/hmr`. With `bundler = "vite"`,
+Vertebra starts a loopback Vite server and proxies the scoped frontend. The
+App policy replaces conflicting upstream isolation headers and logs the
+conflict. Vite provides its dev client and its loopback HMR connection.
+[Vite development server options](https://vite.dev/config/server-options.html)
+
+To serve a production build at the same prefix, build the graph and launch
+the application with the same policy.
+
+```bash
+vtb js build --target static --asset-base-url /lab/
+vtb run main:app
+```
+
+The static build writes `.zst`, `.br`, and `.gz` siblings next to each
+compressible file of 1 KiB or more (JavaScript, CSS, HTML, JSON, source maps,
+SVG, text, XML, WASM, web manifests, and fonts) when the compressed file is
+smaller than the source. The Vertebra asset server picks one by the request's
+`Accept-Encoding`. Development builds skip this step and minification. Set
+`precompress = false` under `[tool.vertebra]` to turn it off.
+
+Import the WASM file as a URL so the static build emits a hashed artifact.
+For Vite development or a Vite production build, use
+`import wasmURL from "./counter.wasm?url&no-inline"` to keep a separate asset.
+Publish plain browser worker scripts under `public/`; the example loads
+`public/worker.js` at `/lab/worker.js`. In the network inspector, the WASM URL
+should return `application/wasm` for identity and precompressed
+representations. `WASMClient.instantiateStreaming()` uses the browser's
+streaming API with this MIME type. It reads the existing response as bytes
+when the MIME type or browser makes streaming unavailable.
+[Vite asset URLs](https://vite.dev/guide/assets.html) · [WebAssembly streaming](https://www.w3.org/TR/wasm-web-api-2/#dom-webassembly-instantiatestreaming)
+
+Save the following module as `src/counter.wat`. It imports a shared memory and
+atomically increments its first 32-bit integer.
+
+```wat
+(module
+  (import "env" "memory" (memory 1 1 shared))
+  (func (export "increment") (result i32)
+    i32.const 0
+    i32.const 1
+    i32.atomic.rmw.add))
+```
+
+```bash
+wat2wasm --enable-threads src/counter.wat -o src/counter.wasm
+```
+
+```javascript
+// public/worker.js
+self.onmessage = ({ data }) => {
+  const previous = Atomics.add(new Int32Array(data), 0, 41);
+  self.postMessage({ previous, isolated: self.crossOriginIsolated });
+};
+```
+
+```typescript
+import { WASMClient } from "@vertebra/client/wasm";
+import wasmURL from "./counter.wasm";
+
+if (!crossOriginIsolated || typeof SharedArrayBuffer !== "function") {
+  throw new Error("The threaded example needs a cross-origin isolated page");
+}
+
+const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+const client = new WASMClient({ maxMemoryPages: 1, imports: { env: { memory } } });
+const { instance } = await client.instantiateStreaming(fetch(wasmURL));
+const increment = instance.exports.increment;
+if (typeof increment !== "function") {
+  throw new TypeError("Missing increment export");
+}
+increment();
+
+const worker = new Worker("/lab/worker.js", { type: "module" });
+try {
+  type Reply = { previous: number; isolated: boolean };
+  const reply = await new Promise<Reply>((resolve, reject) => {
+    worker.onmessage = ({ data }) => resolve(data);
+    worker.onerror = ({ message }) => reject(new Error(message));
+    worker.postMessage(memory.buffer);
+  });
+  const observed = Atomics.load(new Int32Array(memory.buffer), 0);
+  if (!reply.isolated || reply.previous !== 1 || observed !== 42) {
+    throw new Error("The worker and WASM module did not update the same memory");
+  }
+} finally {
+  worker.terminate();
+}
+```
+
+Chrome for Testing 158 on macOS verified both policies through Vite-backed
+`vtb dev` and native `vtb run` on loopback. The page and worker reported
+isolation, streaming compilation used the hashed WASM asset, and the shared
+counter reached `42`. The fixture checked allowed and denied CORS requests,
+a permitted CORP response, and cookie omission on a cross-origin
+`credentialless` request. An API page outside the frontend scope remained
+non-isolated.
+
+### Tauri-owned frontend assets
+
+When Tauri serves a bundled `frontendDist`, merge these headers into the
+application's `tauri.conf.json`. They apply to responses from Tauri's bundled
+asset protocol. If a webview navigates to a frontend served by Vertebra, use
+the App policy at that HTTP serving boundary.
+[Tauri response headers](https://v2.tauri.app/reference/config/#headers-1) · [Tauri configuration schema](https://schema.tauri.app/config/2)
+
+```json
+{
+  "app": {
+    "security": {
+      "headers": {
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+        "Cross-Origin-Resource-Policy": "same-origin"
+      }
+    }
+  }
+}
+```
+
+Run the worker check separately on each target webview. Record its actual
+`location.origin`, `isSecureContext`, `crossOriginIsolated`, WASM MIME type,
+and the observed shared-memory value. The Tauri schema accepts the example;
+runtime isolation on macOS and iOS WKWebView, Linux WebKitGTK, Windows WebView2,
+and Android System WebView remains unverified here.
+[Tauri webview versions](https://v2.tauri.app/reference/webview-versions/)
+
+### WebGPU capability check
+
+WebGPU requires a secure context. An exposed `navigator.gpu` can still return
+a null adapter or fail to create a device. Check these independently of
+`crossOriginIsolated`. This example writes `42` to a storage buffer on the GPU
+and reads it back when a device is available.
+[WebGPU adapter selection](https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter)
+
+```javascript
+async function tryWebGPU() {
+  if (!globalThis.isSecureContext || !navigator.gpu) {
+    return { status: "unavailable" };
+  }
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) return { status: "no-adapter" };
+  let device;
+  try {
+    device = await adapter.requestDevice();
+  } catch {
+    return { status: "no-device" };
+  }
+
+  const output = device.createBuffer({
+    size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+  const readback = device.createBuffer({
+    size: 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  try {
+    const pipeline = device.createComputePipeline({
+      layout: "auto",
+      compute: {
+        module: device.createShaderModule({
+          code: `
+            @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+            @compute @workgroup_size(1) fn main() { output[0] = 42u; }
+          `,
+        }),
+        entryPoint: "main",
+      },
+    });
+    const bindings = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: output } }],
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindings);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(output, 0, readback, 0, 4);
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const value = new Uint32Array(readback.getMappedRange())[0];
+    return { status: "computed", value };
+  } finally {
+    readback.destroy();
+    output.destroy();
+    device.destroy();
+  }
+}
+```
+
+The Chrome fixture produced `42` with an available device and exercised the
+`no-adapter` result with a controlled null adapter in the same secure context.
+
 ## Inertia v3
 
 Use a native handler to construct an Inertia page and return the negotiated

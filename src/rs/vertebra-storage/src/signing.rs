@@ -21,6 +21,7 @@ use url::Url;
 use vertebra_core::gcp_auth::{
     GcpTokenCache, SharedGcpTokenCacheHandle, extract_adc_service_account_key,
 };
+use vertebra_core::outbound::{SigV4Credentials, sign_headers};
 use vertebra_core::util::{constant_time_eq, sha256_hex};
 
 use crate::store::StorageError;
@@ -1782,98 +1783,26 @@ pub fn sign_aws_sigv4_headers(
     content_type: &str,
     now_unix: i64,
 ) -> Result<HashMap<String, String>, StorageError> {
-    let parsed =
-        Url::parse(url).map_err(|e| StorageError::InvalidUrl(url.to_string(), e.to_string()))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| StorageError::Signing("missing host in url".to_string()))?
-        .to_string();
-
-    let host_header = match parsed.port() {
-        Some(port)
-            if (parsed.scheme() == "http" && port != 80)
-                || (parsed.scheme() == "https" && port != 443) =>
-        {
-            format!("{host}:{port}")
-        }
-        _ => host,
+    Url::parse(url).map_err(|e| StorageError::InvalidUrl(url.to_string(), e.to_string()))?;
+    let credentials = SigV4Credentials {
+        service: config.service.clone(),
+        region: config.region.clone(),
+        access_key_id: config.access_key_id.clone(),
+        secret_access_key: config.secret_access_key.clone(),
+        session_token: config.session_token.clone(),
     };
-
-    let timestamp: DateTime<Utc> = Utc
-        .timestamp_opt(now_unix, 0)
-        .single()
-        .ok_or_else(|| StorageError::Signing("invalid unix timestamp".to_string()))?;
-    let amz_date = timestamp.format("%Y%m%dT%H%M%SZ").to_string();
-    let datestamp = timestamp.format("%Y%m%d").to_string();
-    let payload_hash = sha256_hex(payload);
-
-    let mut canonical_headers = format!(
-        "content-type:{}\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-        content_type.trim(),
-        host_header.trim(),
-        payload_hash,
-        amz_date,
-    );
-    let signed_headers = if let Some(ref token) = config.session_token {
-        canonical_headers.push_str(&format!("x-amz-security-token:{}\n", token.trim()));
-        "content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token".to_string()
-    } else {
-        "content-type;host;x-amz-content-sha256;x-amz-date".to_string()
-    };
-
-    let canonical_uri = if parsed.path().is_empty() {
-        "/".to_string()
-    } else {
-        parsed.path().to_string()
-    };
-    let canonical_querystring = parsed.query().unwrap_or("");
-
-    let canonical_request = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        method.to_ascii_uppercase(),
-        canonical_uri,
-        canonical_querystring,
-        canonical_headers,
-        signed_headers,
-        payload_hash
-    );
-
-    let credential_scope = format!(
-        "{datestamp}/{}/{}/aws4_request",
-        config.region, config.service
-    );
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-        amz_date,
-        credential_scope,
-        sha256_hex(canonical_request.as_bytes())
-    );
-
-    let k_date = hmac_sha256(
-        format!("AWS4{}", config.secret_access_key).as_bytes(),
-        datestamp.as_bytes(),
-    )?;
-    let k_region = hmac_sha256(&k_date, config.region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, config.service.as_bytes())?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
-
-    let auth_header = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        config.access_key_id
-    );
-
-    let mut headers = HashMap::new();
-    headers.insert("Authorization".to_string(), auth_header);
-    headers.insert("content-type".to_string(), content_type.to_string());
-    headers.insert("host".to_string(), host_header);
-    headers.insert("x-amz-date".to_string(), amz_date);
-    headers.insert("x-amz-content-sha256".to_string(), payload_hash);
-    if let Some(ref token) = config.session_token {
-        headers.insert("x-amz-security-token".to_string(), token.clone());
-    }
-
-    Ok(headers)
+    let signed = sign_headers(&credentials, method, url, payload, content_type, now_unix)
+        .map_err(StorageError::Signing)?;
+    Ok(signed
+        .into_iter()
+        .map(|(name, value)| {
+            if name == "authorization" {
+                ("Authorization".to_string(), value)
+            } else {
+                (name, value)
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1921,6 +1850,8 @@ mod tests {
         assert!(auth.contains(
             "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
         ));
-        assert!(auth.contains("Signature="));
+        assert!(auth.ends_with(
+            "Signature=b942fe705c72ba2256d03ed11e5e30b4a40778bd9c187ec872e41c940c5c45ac"
+        ));
     }
 }

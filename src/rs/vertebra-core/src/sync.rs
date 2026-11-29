@@ -178,6 +178,68 @@ fn fallback_wait_timeout(word: &AtomicU32, expected: u32, timeout: Duration) -> 
 mod tests {
     use super::*;
 
+    /// A waiter in another process that maps the same shared-memory word is woken by `wake_all`.
+    #[cfg(unix)]
+    #[test]
+    fn wake_reaches_waiter_in_another_process() {
+        use crate::shm::{ShmRegion, unique_test_shm_name};
+
+        if let Ok(name) = std::env::var("VERTEBRA_SYNC_WAIT_CHILD") {
+            let region = ShmRegion::open_named(&name, 4096).unwrap();
+            // SAFETY: the parent created the region with at least 8 aligned bytes for both words.
+            let (word, ready) = unsafe {
+                let base = region.as_ptr() as *const AtomicU32;
+                (&*base, &*base.add(1))
+            };
+            ready.store(1, Ordering::SeqCst);
+            let started = Instant::now();
+            while word.load(Ordering::SeqCst) == 0 {
+                let woke = wait_on_address_timeout(word, 0, Duration::from_secs(10)).unwrap();
+                assert!(woke || word.load(Ordering::SeqCst) != 0, "wait timed out");
+            }
+            assert!(started.elapsed() < Duration::from_secs(5));
+            return;
+        }
+
+        let name = unique_test_shm_name("/vtb-ulock");
+        let region = ShmRegion::create_named(&name, 4096).unwrap();
+        // SAFETY: the mapping is page-aligned and at least 8 bytes long.
+        let (word, ready) = unsafe {
+            let base = region.as_ptr() as *const AtomicU32;
+            (&*base, &*base.add(1))
+        };
+        word.store(0, Ordering::SeqCst);
+        ready.store(0, Ordering::SeqCst);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("VERTEBRA_SYNC_WAIT_CHILD", &name)
+            .arg("--exact")
+            .arg("sync::tests::wake_reaches_waiter_in_another_process")
+            .arg("--nocapture")
+            .spawn()
+            .unwrap();
+        let spawned = Instant::now();
+        while ready.load(Ordering::SeqCst) == 0 {
+            assert!(
+                spawned.elapsed() < Duration::from_secs(30),
+                "the child never reached its wait"
+            );
+            std::thread::yield_now();
+        }
+        // The child calls `wait_on_address_timeout` right after publishing `ready`; the pause
+        // lets it block in the kernel so only a working `wake_all` can end its wait.
+        std::thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        word.store(1, Ordering::SeqCst);
+        wake_all(word).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the waiter in the child process was not woken"
+        );
+        assert!(region.unlink_now());
+    }
+
     #[test]
     fn wait_word_load_store() {
         let word = WaitWord::new(42);

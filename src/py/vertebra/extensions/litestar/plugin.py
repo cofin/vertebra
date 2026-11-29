@@ -26,6 +26,8 @@ from vertebra.extensions.litestar.fastpath import (
     FastPath,
     compile_fastpath_routes,
 )
+from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
+from vertebra.extensions.litestar.mcp.plugin import configure_app_mcp
 from vertebra.extensions.litestar.offload import (
     OffloadPlan,
     offload_middlewares,
@@ -114,21 +116,21 @@ class VertebraPlugin:
             mcp_mod = import_optional("litestar_mcp")
             litestar_mcp_cls = getattr(mcp_mod, "LitestarMCP", None) if mcp_mod is not None else None
             if litestar_mcp_cls is None:
-                raise MissingDependencyError("litestar-mcp", extra="mcp")
-            mcp_plugin = litestar_mcp_cls(self._config.mcp_config)
-            plugins = getattr(app_config, "plugins", None)
-            if isinstance(plugins, list):
-                plugins.append(mcp_plugin)
-            app_config.state["litestar_mcp_plugin"] = mcp_plugin
+                raise MissingDependencyError("litestar-mcp")
+            configure_app_mcp(app_config, self._config.mcp_config)
 
         if self._config.a2a_config is not None:
-            mcp_mod = import_optional("litestar_mcp")
-            litestar_a2a_cls = getattr(mcp_mod, "LitestarA2A", None) if mcp_mod is not None else None
-            if litestar_a2a_cls is None:
-                raise MissingDependencyError("litestar-mcp", extra="mcp")
-            a2a_plugin = litestar_a2a_cls(self._config.a2a_config)
+            mount = self._config.a2a_config
+            a2a_plugin: Any
+            litestar_a2a_cls = getattr(import_optional("litestar_mcp"), "LitestarA2A", None)
+            if isinstance(mount, LitestarA2AMount):
+                a2a_plugin = mount.build_plugin()
+            elif isinstance(litestar_a2a_cls, type) and isinstance(mount, litestar_a2a_cls):
+                a2a_plugin = mount
+            else:
+                raise TypeError("VertebraConfig.a2a_config requires a LitestarA2AMount or LitestarA2A plugin")
             plugins = getattr(app_config, "plugins", None)
-            if isinstance(plugins, list):
+            if isinstance(plugins, list) and a2a_plugin not in plugins:
                 plugins.append(a2a_plugin)
             app_config.state["litestar_a2a_plugin"] = a2a_plugin
 

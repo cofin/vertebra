@@ -2,15 +2,40 @@
 
 All notable changes to Vertebra are documented on this page.
 
-## Unreleased
+## 0.6.0
+
+### Added
+
+- `AsyncHttpClient` and `SyncHttpClient` in `vertebra.utils.http_client` send outbound HTTP on a pooled Rust client with HTTP/2 and rustls. `address_policy` limits the addresses a client connects to: `"any"` (default), `"public"` (globally routable only), or `"private"` (also private and loopback, never link-local). The policy covers IP literals, resolved addresses, and redirect targets, and the restricted policies ignore proxy environment variables.
+- `AnthropicProvider`, `OpenAIProvider`, `AzureOpenAIProvider`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `OllamaProvider`, and `BedrockProvider` in `vertebra.agent.providers` stream model responses on `AsyncHttpClient`. `BedrockProvider` streams ConverseStream over REST with SigV4 signing in Rust. Credentials come from `api_key` or `AWS_BEARER_TOKEN_BEDROCK`, a `credentials_provider` returning `AwsCredentials`, constructor keys, the `AWS_*` environment variables, or the botocore chain when `vertebra-core[aws]` is installed. Replayed `redactedContent` stays a base64 string.
+- The Rust ingress runs an SSE hub for agent streams. A worker publishes each event once, and the ingress frames, fans out, replays after `Last-Event-ID`, and closes the stream. `HubStreamBroker` publishes to it. With a Redis or Valkey `cache_url`, `HubStreamBroker` runs in shared mode: each event goes to a capped log in the store and is relayed to every ingress, so a reconnect on any process resumes after its `Last-Event-ID`.
+- `grpc_unary_route` and `grpc_stream_route` in `vertebra.extensions.grpc.routes` serve unary and server-streaming protobuf methods from native routes; Rust frames each message and writes the trailers. `A2ABindingsConfig(grpc_ingress=True)` serves the A2A gRPC binding as native routes on the Vertebra listener.
+- `App.publish_discovery_document` hands a static discovery document to the Rust ingress, which answers it with its ETag, `304`, `HEAD`, and CORS preflight without entering Python.
+- Production builds write precompressed asset variants, and the asset server picks one by `Accept-Encoding`. `BuildConfig.precompress` (`precompress` under `[tool.vertebra]`) turns it off.
+- `vtb build --tauri-sidecar --entry-kind {auto,server,command}` fixes how the sidecar starts; `auto` classifies the entrypoint by importing it once at build time.
+- `WorkflowEngine(max_concurrent_steps=)` caps how many ready steps one round reserves and runs concurrently (default 16).
+- `AgentPluginConfig(a2a_v03_only=True)` mounts only the A2A 0.3 slash-method protocol, without the optional A2A SDK.
+- `Request.path_params` returns the matched path parameters, and `Request.headers_dict()` returns the request headers as a `dict`.
+- `LiveStateTicketMount` on a native `App` serves its ticket POST and room sockets through the Rust ingress: Rust checks the transport, `Origin`, ticket, and session expiry and writes room frames to every socket without the GIL.
+
+### Changed
+
+- The `MCPTaskStore` and `CacheMCPTaskStore` state methods (`create`, `get`, `list_for_owner`, `require_input`, `submit_input`, `submit_input_responses`, `cancel`, `cancel_if_active`, `complete`, `fail`, `prune_expired`) are coroutines. Await them from tool code. `CacheMCPTaskStore` takes an `AsyncCacheStore`, and `close()` is `async def aclose()`.
+- MCP, A2A, and `AgentChatController` turn streams on native routes attach to the ingress SSE hub. `MCPCore.log` reaches every live session, including streams held through another worker. On the hub transport, the counts returned by `MCPCore.log` and `notify_resource_updated` are the streams published to, not the clients that received the frame.
+- Renamed the MCP session-revision constants exported from `vertebra.agent.mcp`: `MCP_FALLBACK_SESSION_VERSION` is `MCP_SESSION_PROTOCOL_VERSION`, `LEGACY_PROTOCOL_VERSIONS` is `SESSION_PROTOCOL_VERSIONS`, and `LEGACY_ONLY_METHODS` is `SESSION_ONLY_METHODS`. `NegotiatedProtocol.modern` is `NegotiatedProtocol.stateless`. The old names are removed.
+- `GoogleGenAIProvider`, `JWKSVerifier`, `MCPStreamableHttpClient`, `MCPToolBridge`, the MCP stdio bridge, and `SESEmailBackend` send requests on the native pooled `AsyncHttpClient`. `GoogleGenAIProvider(client=...)` takes an `AsyncHttpClient`; `JWKSVerifier` and the A2A bridge take any `AsyncHttpRequester` or `SyncHttpRequester`. An injected MCP client must not follow redirects. `SESEmailConfig.http_transport` defaults to `"native"`.
+- `GoogleGenAIProvider` streams the Gemini REST API in both API modes and takes `base_url` and `token_cache`. Replay state written by the SDK-based adapter is ignored.
 
 ### Fixed
 
+- SSE streams from `SseStreamBroker.open_stream` on native routes keep running past their first frame; the keepalive wait no longer needs a current asyncio task.
 - Documentation diagrams display the image for the selected light or dark palette.
 
 ### Removed
 
+- Removed the extras for frameworks and libraries an application installs itself: `litestar`, `starlette`, `fastapi`, `flask`, `django`, `django-spanner`, `sqlspec`, `adk`, `alchemy`, `sqlalchemy-duckdb`, `sqlalchemy-gcp`, `pydantic`, `attrs`, `polars`, `pandas`, and the Litestar plugin extras `queues`, `security`, `autowire`, `email`, `mcp`, `vite`, `asyncapi`, and `htmx`. Install the package itself (for example `uv add litestar-mcp`); using an integration without it raises `MissingDependencyError` naming that package. `pyyaml` is a core dependency, and the `a2a` extra installs `grpcio` without `grpcio-tools`.
 - Removed the built-in `vertebra.agent.okf` and `vertebra.agent.knowledge_catalog` modules and their agent package exports. Use the [Open Knowledge Format tooling](https://github.com/open-knowledge-format/open-knowledge-format) for bundles and [Google Cloud Data Agent Kit](https://docs.cloud.google.com/knowledge-catalog/docs/curate-context-sets-data-agent-kit) for publishing context sets.
+- Removed the `httpx` and `google-genai` extras. `GoogleGenAIProvider(client=<genai.Client>)` no longer accepts an SDK client; pass an `AsyncHttpClient` or nothing. `UrllibBridgeTransport` is removed; the stdio bridge uses `PooledBridgeTransport`. `PushNotificationDispatcher(transport=...)` is removed; deliveries go to the configured URL on one native client that enforces the public address policy at connect time (the private policy, which still refuses link-local addresses, when `allow_insecure_webhooks` is set), and `http_client` must be an `AsyncHttpClient` with `address_policy="public"` unless `allow_insecure_webhooks` is set, which accepts any `AsyncHttpRequester`.
 
 ## 0.5.0
 

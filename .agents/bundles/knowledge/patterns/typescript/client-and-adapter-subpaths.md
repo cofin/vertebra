@@ -13,6 +13,12 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-29T03:55:00Z"
+    commit: dd43135e
+  - by: agent:codex
+    at: "2026-11-29T02:53:38Z"
+    commit: 4a66a64f
+  - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
   - by: agent:flow-setup
@@ -58,6 +64,18 @@ sources:
   - id: src-makefile
     resource: Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
+  - id: src-sync-bundle-mjs
+    resource: src/ts/vertebra-client/scripts/sync-bundle.mjs
+    title: "Bundle sync script run by bun run build"
+  - id: src-internal-reconnect-ts
+    resource: src/ts/vertebra-client/src/internal/reconnect.ts
+    title: "Reconnect attempt scheduler shared by the WebSocket, SSE, and HMR clients"
+  - id: src-internal-sse-events-ts
+    resource: src/ts/vertebra-client/src/internal/sse_events.ts
+    title: "Event-stream reader shared by chat, MCP, and A2A streams"
+  - id: src-live-index-ts
+    resource: src/ts/vertebra-client/src/live/index.ts
+    title: "LiveState client, offline queue, and sync ordering"
 ---
 
 # Client SDK Root Exports, Subpaths & Build Entries
@@ -121,7 +139,7 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 | `./webmcp` | `src/webmcp.ts` | `registerWebMCPTools`, `WebMCPConfirmationHandler` (fail-closed `requiresConfirmation`), `WebMCPRegistrationHandle`, `WebMCPManifest`, `WebMCPToolDescriptor`, `RegisterWebMCPOptions` | yes |
 | `./agent` | `src/agent/index.ts` | `McpClient`, `A2aClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse` | yes |
 
-`tsup.config.ts` `onSuccess` copies the full `dist/` directory into `src/py/vertebra/server/_js/bundle/` (untracked) for `DevMiddleware` and `ImportMapGenerator.sync_wheel_client`. `ImportMapGenerator.load_client_subpaths` derives `_CLIENT_SUBPATHS` dynamically from `src/ts/vertebra-client/package.json` `exports` so subpath additions never drift. When `src/py/vertebra/server/_js/bundle/` is absent in source checkouts (such as `make py-test` running before `make ts-build`), `DevMiddleware` and `ImportMapGenerator.sync_wheel_client` fall back to `src/ts/vertebra-client/dist/` or `src/ts/vertebra-client/src/`.
+`bun run build` runs `tsup` and then [`scripts/sync-bundle.mjs`](../../../../../src/ts/vertebra-client/scripts/sync-bundle.mjs)[^src-sync-bundle-mjs], which replaces `src/py/vertebra/server/_js/bundle/` (ignored by Git) with the full `dist/` directory for `DevMiddleware` and `ImportMapGenerator.sync_wheel_client`. tsup places shared declarations in hashed chunk files such as `index-<hash>.d.ts`, and `index.d.ts` re-exports from them. `ImportMapGenerator.load_client_subpaths` derives `_CLIENT_SUBPATHS` dynamically from `src/ts/vertebra-client/package.json` `exports` so subpath additions never drift. When `src/py/vertebra/server/_js/bundle/` is absent in source checkouts (such as `make py-test` running before `make ts-build`), `DevMiddleware` and `ImportMapGenerator.sync_wheel_client` fall back to `src/ts/vertebra-client/dist/` or `src/ts/vertebra-client/src/`.
 
 ## Rules
 
@@ -133,6 +151,20 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 - **Cross-language ids**: `fnv1aStateId` (FNV-1a 64, `bigint`) and `fnv1aFieldId` (FNV-1a 32) must match Python `LiveState.compute_state_id` / `compute_field_id` and Rust `state_id` / `field_id` (see [Live State](../../domains/framework/live-state.md)).
 
 Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts], [^src-src-webmcp-ts], [^src-src-react-index-tsx], [^src-src-svelte-index-ts], [^src-src-vue-index-ts], [^src-src-angular-index-ts], [^src-makefile].
+
+## Fetch and socket credentials
+
+`HttpClient` validates the API origin before sending Authorization and avoids redirects. Rejected bearer credentials key refresh coalescing. GET and HEAD can replay after refresh or transient failures. Mutations opt in to each replay policy separately. `LiveStateClient.connectTransport` obtains a new single-use ticket per browser connection attempt. An injected native connector can send an actual bearer header. [Example](../../../../../docs/usage/queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
+
+## Reconnect, sync ordering, and event streams
+
+- **Reconnect rule**: `WebSocketClient`, `SseClient`, and `HotReloadClient` share [`ReconnectScheduler`](../../../../../src/ts/vertebra-client/src/internal/reconnect.ts)[^src-internal-reconnect-ts]. `schedule` waits `computeBackoffDelay`, which caps the exponential delay at `maxDelayMs` and then applies equal jitter, so the delay lies in `[capped / 2, capped]`. Transports call `opened()` and `closed()`. Attempts return to zero only after a connection stays open for `stableConnectionMs` (default 5000 ms; `0` resets on open). A server that accepts and then closes each connection inside that period exhausts `maxReconnectAttempts`, and the client stops.
+- **Liveness**: `WebSocketClient` sends a JSON `ping` every `heartbeatIntervalMs` (20 s) and ends the attempt with code 4000 after `heartbeatTimeoutMs` (45 s) without an inbound frame. The timeout reconnects any client that was not manually closed. Binary mode runs the heartbeat only when `binaryHeartbeat` is set and sends that probe after an interval with no inbound frame. `LiveStateClient.connectTransport` sets `binaryHeartbeat` to a `SyncRequest`.
+- **Topic pruning**: `lastEventIds` holds entries for subscribed topics only. The last unsubscribe for a topic deletes its entry.
+- **Sync ordering**: on connect [`LiveStateClient`](../../../../../src/ts/vertebra-client/src/live/index.ts)[^src-live-index-ts] flushes `OfflineDeltaQueue` and then sends `SyncRequest`. Each request pushes the packed HLC onto a first-in, first-out list of sync marks. A snapshot removes the oldest mark, keeps the local value of every field stamped after it, and sends one more `SyncRequest` when it kept a field. A disconnect clears the list, and a snapshot that finds no mark replaces state in full.
+- **Offline queue**: `OfflineDeltaQueue` holds one delta per field and at most `maxOfflineDeltas` entries (default 256, matching Python `LiveState._max_pending_deltas`). The newest timestamp wins per field, and a new field at capacity evicts the oldest entry.
+- **Event streams**: [`internal/sse_events.ts`](../../../../../src/ts/vertebra-client/src/internal/sse_events.ts)[^src-internal-sse-events-ts] exports `readSseEvents`, which serves `AgentStreamClient.streamChat` and the MCP and A2A JSON-RPC streams. It follows the WHATWG line and field rules, takes an `AbortSignal`, and releases the reader on every exit. Chat passes `flushAtEnd` so a final unterminated event is delivered; JSON-RPC streams discard it. An empty `data:` event reaches chat `onFrame` as `""`.
+- **Per-request work**: `McpClient` filters reserved headers once and walks each tool schema once. `registerWebMCPTools` keeps one `McpClient` per resolved endpoint, and `fetchImpl` receives the `Request`'s own signal, which follows the caller's signal. `HttpClient` parses its base URL once.
 
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
 [^src-tsup-config-ts]: `src/ts/vertebra-client/tsup.config.ts` — TypeScript client module (src/ts/vertebra-client/tsup.config.ts).
@@ -146,3 +178,7 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 [^src-src-vue-index-ts]: `src/ts/vertebra-client/src/vue/index.ts` — TypeScript client module (src/ts/vertebra-client/src/vue/index.ts).
 [^src-src-angular-index-ts]: `src/ts/vertebra-client/src/angular/index.ts` — TypeScript client module (src/ts/vertebra-client/src/angular/index.ts).
 [^src-makefile]: `Makefile` — Canonical polyglot build, test, lint, docs, and benchmark targets.
+[^src-sync-bundle-mjs]: `src/ts/vertebra-client/scripts/sync-bundle.mjs` — Bundle sync script run by `bun run build`.
+[^src-internal-reconnect-ts]: `src/ts/vertebra-client/src/internal/reconnect.ts` — Reconnect attempt scheduler shared by the WebSocket, SSE, and HMR clients.
+[^src-internal-sse-events-ts]: `src/ts/vertebra-client/src/internal/sse_events.ts` — Event-stream reader shared by chat, MCP, and A2A streams.
+[^src-live-index-ts]: `src/ts/vertebra-client/src/live/index.ts` — LiveState client, offline queue, and sync ordering.

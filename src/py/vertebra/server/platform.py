@@ -8,6 +8,7 @@ import contextlib
 import math
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -186,10 +187,8 @@ class SHMAllocationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if size <= 0:
             msg = f"size must be > 0 (got {size})"
             raise ValueError(msg)
-        memfd_fn = getattr(os, "memfd_create", None)
-        if self.prefer_memfd and callable(memfd_fn):
-            create_memfd = cast("collections.abc.Callable[[str, int], int]", memfd_fn)
-            fd = int(create_memfd(f"vertebra-{name}", os.MFD_CLOEXEC))
+        if self.prefer_memfd and sys.platform == "linux" and hasattr(os, "memfd_create"):
+            fd = os.memfd_create(f"vertebra-{name}", os.MFD_CLOEXEC)
             backend = "memfd"
         else:
             with tempfile.TemporaryFile() as tmp:

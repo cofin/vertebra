@@ -195,16 +195,266 @@ describe("HttpClient", () => {
     await expect(noRetryClient.call("GET", "/forbidden")).rejects.toThrow("Forbidden");
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
+
+  it("coalesces concurrent and late unauthorized requests into one refresh", async () => {
+    let token = "old";
+    let releaseLate: (response: Response) => void = () => {};
+    const onUnauthorized = vi.fn(async () => {
+      token = "new";
+      return true;
+    });
+    const authenticated = new HttpClient({
+      baseURL: "https://api.test",
+      getAccessToken: async () => token,
+      onUnauthorized,
+      credentials: "omit",
+      retry: { maxAttempts: 0 },
+    });
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockImplementation(async (url, options) => {
+      const bearer = new Headers(options?.headers).get("authorization");
+      expect(options?.credentials).toBe("omit");
+      expect(options?.redirect).toBe("manual");
+      if (bearer === "Bearer old" && String(url).endsWith("/late")) {
+        return new Promise<Response>((resolve) => {
+          releaseLate = resolve;
+        });
+      }
+      return bearer === "Bearer new" ? new Response("ok") : new Response(null, { status: 401 });
+    });
+
+    const late = authenticated.call("GET", "/late");
+    await expect(authenticated.call("GET", "/first")).resolves.toBe("ok");
+    releaseLate(new Response(null, { status: 401 }));
+    await expect(late).resolves.toBe("ok");
+    expect(onUnauthorized).toHaveBeenCalledOnce();
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("retries mutations only when enabled per request and never refreshes an explicit header", async () => {
+    const getAccessToken = vi.fn(() => "managed");
+    const onUnauthorized = vi.fn(async () => true);
+    const authenticated = new HttpClient({ baseURL: "https://api.test", getAccessToken, onUnauthorized });
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await expect(authenticated.call("POST", "/orders", {})).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    mockFetch.mockResolvedValueOnce(new Response(null, { status: 401 })).mockResolvedValueOnce(new Response("ok"));
+    await expect(authenticated.call("POST", "/orders", {}, { retryUnauthorized: true })).resolves.toBe("ok");
+    expect(onUnauthorized).toHaveBeenCalledOnce();
+
+    mockFetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await expect(
+      authenticated.call("GET", "/orders", undefined, { headers: { authorization: "Bearer explicit" } }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(new Headers(mockFetch.mock.lastCall?.[1]?.headers).get("authorization")).toBe("Bearer explicit");
+    expect(onUnauthorized).toHaveBeenCalledOnce();
+    expect(getAccessToken).toHaveBeenCalledTimes(3);
+  });
+
+  it("refreshes the token actually rejected after a delayed credential read", async () => {
+    let token = "first";
+    let release: (value: string) => void = () => {};
+    const delayed = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    const getAccessToken = vi.fn<() => string | Promise<string>>(() => token).mockImplementationOnce(() => delayed);
+    const refresh = vi.fn(async () => {
+      token = token === "first" ? "second" : "third";
+      return true;
+    });
+    const client = new HttpClient({ baseURL: "https://api.test", getAccessToken, onUnauthorized: refresh });
+    vi.mocked(fetch).mockImplementation(async (url, options) => {
+      const sent = new Headers(options?.headers).get("authorization");
+      const denied = String(url).endsWith("/fast") ? sent === "Bearer first" : sent === "Bearer second";
+      return denied ? new Response(null, { status: 401 }) : new Response("ok");
+    });
+
+    const slow = client.call("GET", "/slow");
+    await expect(client.call("GET", "/fast")).resolves.toBe("ok");
+    release(token);
+    await expect(slow).resolves.toBe("ok");
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets a caller abort during a shared refresh and avoids replay after logout", async () => {
+    let token: string | null = "old";
+    let complete: (refreshed: boolean) => void = () => {};
+    const refreshing = new Promise<boolean>((resolve) => {
+      complete = resolve;
+    });
+    const onUnauthorized = vi.fn(() => refreshing);
+    const authenticated = new HttpClient({
+      baseURL: "https://api.test",
+      getAccessToken: () => token,
+      onUnauthorized,
+    });
+    const signal = new AbortController();
+    const stop = new DOMException("Stopped by caller", "AbortError");
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockImplementation(async () => new Response(null, { status: 401 }));
+
+    const stopped = expect(authenticated.call("GET", "/canceled", undefined, { signal: signal.signal })).rejects.toBe(
+      stop,
+    );
+    const active = expect(authenticated.call("GET", "/other")).rejects.toMatchObject({ status: 401 });
+    await vi.waitFor(() => expect(onUnauthorized).toHaveBeenCalledOnce());
+    signal.abort(stop);
+    await stopped;
+    token = null;
+    complete(true);
+    await active;
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects a network-path reference outside the configured auth origin before reading the token", async () => {
+    const originalLocation = globalThis.location;
+    vi.stubGlobal("location", { href: "https://app.test/index.html" });
+    try {
+      const getAccessToken = vi.fn(() => "managed");
+      const sameOrigin = new HttpClient({ baseURL: "", getAccessToken });
+      await expect(sameOrigin.call("GET", "//other.test/private")).rejects.toThrow("configured HTTPS origin");
+      expect(getAccessToken).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.stubGlobal("location", originalLocation);
+    }
+  });
+
+  it("requires HTTPS for managed bearer and permits HTTP only on explicitly enabled loopback", async () => {
+    const getAccessToken = vi.fn(() => "managed");
+    const remote = new HttpClient({ baseURL: "http://api.test", allowInsecureLoopback: true, getAccessToken });
+    const local = new HttpClient({ baseURL: "http://127.0.0.1:8000", allowInsecureLoopback: true, getAccessToken });
+    await expect(remote.call("GET", "/private")).rejects.toThrow("configured HTTPS origin");
+    expect(getAccessToken).not.toHaveBeenCalled();
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("ok"));
+    await expect(local.call("GET", "/private")).resolves.toBe("ok");
+    expect(local.getOrigin()).toBe("http://127.0.0.1:8000");
+    expect(vi.mocked(fetch).mock.lastCall?.[1]?.credentials).toBe("omit");
+  });
+
+  it("requires a managed bearer for the ticket POST and disables status replay per call", async () => {
+    let token: string | null = null;
+    const client = new HttpClient({ baseURL: "https://api.test", getAccessToken: () => token, credentials: "include" });
+    const options = { requireBearer: true, retry: false };
+    await expect(client.call("POST", "/ticket", {}, options)).rejects.toThrow("requires a managed bearer token");
+    expect(fetch).not.toHaveBeenCalled();
+    token = "managed";
+    const mocked = vi.mocked(fetch);
+    mocked.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(client.call("POST", "/ticket", {}, options)).rejects.toMatchObject({ status: 503 });
+    expect(mocked).toHaveBeenCalledOnce();
+    expect(mocked.mock.lastCall?.[1]?.credentials).toBe("omit");
+  });
+
+  it("enforces transport and redirect safety for an explicit Authorization header", async () => {
+    const call = { headers: { Authorization: "Bearer explicit" } };
+    const insecure = new HttpClient({ baseURL: "http://api.test" });
+    await expect(insecure.call("GET", "/private", undefined, call)).rejects.toThrow("configured HTTPS origin");
+    expect(fetch).not.toHaveBeenCalled();
+    const secure = new HttpClient({ baseURL: "https://api.test" });
+    const mocked = vi.mocked(fetch);
+    mocked.mockResolvedValueOnce(new Response(null, { status: 307, headers: { Location: "/other" } }));
+    await expect(secure.call("GET", "/private", undefined, call)).rejects.toMatchObject({ status: 307 });
+    expect(mocked.mock.lastCall?.[1]).toMatchObject({ credentials: "omit", redirect: "manual" });
+  });
+
+  it("replays a bearer POST after a network or status failure only when its caller opts in", async () => {
+    const client = new HttpClient({
+      baseURL: "https://api.test",
+      getAccessToken: () => "secret",
+      retry: { initialDelay: 1 },
+    });
+    const mocked = vi.mocked(fetch);
+    mocked.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(client.call("POST", "/private", {})).rejects.toMatchObject({ status: 503 });
+    expect(mocked).toHaveBeenCalledOnce();
+    mocked.mockResolvedValueOnce(new Response(null, { status: 503 })).mockResolvedValueOnce(new Response("ok"));
+    await expect(client.call("POST", "/private", {}, { retry: true })).resolves.toBe("ok");
+    expect(mocked).toHaveBeenCalledTimes(3);
+  });
+
+  it("parses the configured base URL once across bearer calls", async () => {
+    const RealURL = globalThis.URL;
+    const parsed: string[] = [];
+    class CountingURL extends RealURL {
+      constructor(url: string | URL, base?: string | URL) {
+        super(url, base);
+        parsed.push(String(url));
+      }
+    }
+    vi.stubGlobal("URL", CountingURL);
+    try {
+      const bearer = new HttpClient({ baseURL: "https://api.test", getAccessToken: () => "managed" });
+      vi.mocked(fetch).mockImplementation(async () => new Response("ok"));
+      expect(parsed).toEqual([]);
+      for (let call = 0; call < 10; call++) {
+        await expect(bearer.call("GET", `/items/${call}`)).resolves.toBe("ok");
+      }
+      expect(bearer.getOrigin()).toBe("https://api.test");
+      expect(parsed.filter((url) => url === "https://api.test")).toHaveLength(1);
+      expect(parsed).toHaveLength(11);
+    } finally {
+      vi.stubGlobal("URL", RealURL);
+    }
+  });
+
+  it.each([
+    { name: "drops a token that becomes null", tokens: ["a", null], sent: ["Bearer a", null] },
+    { name: "sends a rotated token", tokens: ["a", "b"], sent: ["Bearer a", "Bearer b"] },
+  ])("$name on a status retry", async ({ tokens, sent }) => {
+    const getAccessToken = vi.fn<() => string | null>();
+    for (const token of tokens) getAccessToken.mockReturnValueOnce(token);
+    const bearer = new HttpClient({ baseURL: "https://api.test", getAccessToken, retry: { initialDelay: 1 } });
+    const seen: (string | null)[] = [];
+    vi.mocked(fetch).mockImplementation(async (_url, options) => {
+      seen.push(new Headers(options?.headers).get("authorization"));
+      return seen.length === 1 ? new Response(null, { status: 503 }) : new Response("ok");
+    });
+
+    await expect(bearer.call("GET", "/private", undefined, { retry: true })).resolves.toBe("ok");
+    expect(seen).toEqual(sent);
+  });
+
+  it("rejects with the caller's abort reason before a synchronous token is read", async () => {
+    const getAccessToken = vi.fn(() => "managed");
+    const bearer = new HttpClient({ baseURL: "https://api.test", getAccessToken });
+    const stop = new DOMException("Stopped by caller", "AbortError");
+    await expect(bearer.call("GET", "/private", undefined, { signal: AbortSignal.abort(stop) })).rejects.toBe(stop);
+    expect(getAccessToken).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe("computeBackoffDelay", () => {
-  it("computes exponential delay with jitter capped at maxDelayMs", () => {
-    const d0 = computeBackoffDelay(0, 1000, 30_000);
-    expect(d0).toBeGreaterThanOrEqual(1000);
-    expect(d0).toBeLessThanOrEqual(1500);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
-    const capped = computeBackoffDelay(10, 1000, 5000);
-    expect(capped).toBe(5000);
+  it.each([
+    { attempt: 0, base: 1000, cap: 30_000, low: 500, high: 1000 },
+    { attempt: 3, base: 1000, cap: 30_000, low: 4000, high: 8000 },
+    { attempt: 10, base: 1000, cap: 5000, low: 2500, high: 5000 },
+    { attempt: 2000, base: 1000, cap: 5000, low: 2500, high: 5000 },
+  ])("spreads attempt $attempt across [$low, $high] with equal jitter", ({ attempt, base, cap, low, high }) => {
+    const random = vi.spyOn(Math, "random");
+    random.mockReturnValue(0);
+    expect(computeBackoffDelay(attempt, base, cap)).toBe(low);
+    random.mockReturnValue(0.5);
+    expect(computeBackoffDelay(attempt, base, cap)).toBe((low + high) / 2);
+    random.mockReturnValue(0.999);
+    const top = computeBackoffDelay(attempt, base, cap);
+    expect(Number.isFinite(top)).toBe(true);
+    expect(top).toBeCloseTo(high, -1);
+    expect(top).toBeLessThanOrEqual(high);
+  });
+
+  it("keeps unmocked delays inside the capped range and distinct across calls", () => {
+    const delays = Array.from({ length: 200 }, () => computeBackoffDelay(10, 1000, 5000));
+    expect(Math.min(...delays)).toBeGreaterThanOrEqual(2500);
+    expect(Math.max(...delays)).toBeLessThanOrEqual(5000);
+    expect(new Set(delays).size).toBeGreaterThan(100);
   });
 });
 

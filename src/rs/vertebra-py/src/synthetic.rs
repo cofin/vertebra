@@ -44,6 +44,35 @@ impl SyntheticRequest {
         handler_id: u64,
         http_version: &str,
     ) -> Arc<BatchSnapshot> {
+        Self::build_with_path_params(
+            method,
+            path,
+            query,
+            headers_raw,
+            body,
+            correlation_id,
+            handler_id,
+            http_version,
+            0,
+            b"",
+        )
+    }
+
+    /// Build a one-node batch that also carries encoded router path parameters
+    /// ([`vertebra_core::transport::encode_path_params`] format).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_path_params(
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        headers_raw: &[u8],
+        body: &[u8],
+        correlation_id: u64,
+        handler_id: u64,
+        http_version: &str,
+        request_flags: u8,
+        path_params_raw: &[u8],
+    ) -> Arc<BatchSnapshot> {
         let (clean_path, clean_query) = match query {
             Some(q) => (path, q),
             None => path.split_once('?').unwrap_or((path, "")),
@@ -51,7 +80,11 @@ impl SyntheticRequest {
         let path_bytes = clean_path.as_bytes();
         let query_bytes = clean_query.as_bytes();
         let mut slab = Vec::with_capacity(
-            path_bytes.len() + query_bytes.len() + headers_raw.len() + body.len(),
+            path_bytes.len()
+                + query_bytes.len()
+                + headers_raw.len()
+                + body.len()
+                + path_params_raw.len(),
         );
 
         let path_offset = 0u32;
@@ -69,11 +102,14 @@ impl SyntheticRequest {
         let body_offset = slab.len() as u32;
         let body_len = body.len() as u32;
         slab.extend_from_slice(body);
+        slab.extend_from_slice(path_params_raw);
 
         let node = TransportNode {
             method_tag: Self::method_tag(method),
             http_version_tag: Self::http_version_tag(http_version),
-            _pad: [0; 2],
+            request_flags,
+            _pad: 0,
+            path_params_len: path_params_raw.len() as u32,
             handler_id,
             correlation_id,
             path_offset,

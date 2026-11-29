@@ -1,0 +1,449 @@
+"""Exercise the public MCP client against dated Streamable HTTP wire fixtures."""
+
+import asyncio
+import sys
+import threading
+from typing import Any
+
+import anyio
+import pytest
+
+from tests.unit._wire import WireRequest, WireResponse, WireServer
+from vertebra.agent.mcp.client import MCPClientError, MCPStreamableHttpClient
+from vertebra.utils.http_client import AsyncHttpClient
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+
+VERSION = "io.modelcontextprotocol/protocolVersion"
+CAPS = "io.modelcontextprotocol/clientCapabilities"
+
+
+def _json(status: int, body: Any = None, headers: dict[str, str] | None = None) -> WireResponse:
+    pairs = (
+        (("Content-Type", "application/json"), *(headers or {}).items())
+        if body is not None
+        else tuple((headers or {}).items())
+    )
+    return WireResponse(status=status, headers=pairs, chunks=(encode_json_bytes(body),) if body is not None else ())
+
+
+def _text(status: int, text: str, headers: dict[str, str] | None = None) -> WireResponse:
+    return WireResponse(status=status, headers=tuple((headers or {}).items()), chunks=(text.encode(),))
+
+
+def _complete(req: WireRequest) -> WireResponse:
+    frame = decode_json(req.body)
+    return _json(200, {"jsonrpc": "2.0", "id": frame["id"], "result": {"content": []}})
+
+
+@pytest.mark.anyio
+async def test_mcp_client_reuses_one_connection_until_closed() -> None:
+    """Sequential calls share one native connection, and a call after ``aclose`` opens a new one."""
+    async with WireServer(_complete) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", timeout_s=7.0)
+        for _ in range(3):
+            assert await client.call_tool("lookup") == {"content": []}
+        assert server.connections == 1
+        await client.aclose()
+        await server.wait_disconnect()
+        await client.aclose()
+        await client.call_tool("lookup")
+        assert server.connections == 2
+        await client.aclose()
+    assert all(request.target == "/rpc" for request in server.requests)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_mcp_client_context_manager_closes_owned_client(fails: bool) -> None:
+    """Leaving the context closes the owned client on success and on error."""
+    async with WireServer(_complete) as server:
+        try:
+            async with MCPStreamableHttpClient(f"{server.url}/rpc") as client:
+                await client.call_tool("lookup")
+                if fails:
+                    raise LookupError("caller failure")
+        except LookupError:
+            assert fails
+        await server.wait_disconnect()
+
+
+@pytest.mark.anyio
+async def test_mcp_client_never_closes_an_injected_client() -> None:
+    """An injected client carries every call and stays open after ``aclose``."""
+    async with WireServer(_complete) as server:
+        injected = AsyncHttpClient(trust_env=False)
+        async with MCPStreamableHttpClient(f"{server.url}/rpc", client=injected) as client:
+            await client.call_tool("lookup")
+            await client.call_tool("lookup")
+        assert not injected.closed
+        assert server.connections == 1
+
+
+@pytest.mark.anyio
+async def test_mcp_client_ends_session_before_closing_owned_client() -> None:
+    """A session-mode client sends ``DELETE`` on its owned client and then closes it."""
+    methods: list[str] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        if req.method == "DELETE":
+            methods.append("DELETE")
+            assert req.header("mcp-session-id") == "session"
+            return _json(204)
+        body = decode_json(req.body)
+        methods.append(body["method"])
+        if body["method"] == "initialize":
+            return _json(
+                200,
+                {"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}},
+                {"Mcp-Session-Id": "session"},
+            )
+        if body["method"] == "notifications/initialized":
+            return _json(202)
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
+
+    async with WireServer(request) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", mode="session")
+        assert await client.list_tools() == {"tools": []}
+        await client.aclose()
+        await server.wait_disconnect()
+
+    assert methods == ["initialize", "notifications/initialized", "tools/list", "DELETE"]
+    assert client.session_id is None
+
+
+@pytest.mark.anyio
+async def test_mcp_client_shares_one_owned_client_across_event_loops() -> None:
+    """A second event loop reuses the same native client and pool."""
+    async with WireServer(_complete) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc")
+        other = asyncio.new_event_loop()
+        thread = threading.Thread(target=other.run_forever, daemon=True)
+        thread.start()
+        try:
+            await client.call_tool("lookup")
+            for _ in range(2):
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(client.call_tool("lookup"), other))
+            assert server.connections == 1
+            await client.aclose()
+        finally:
+            other.call_soon_threadsafe(other.stop)
+            thread.join(timeout=5)
+            other.close()
+
+
+@pytest.mark.anyio
+async def test_mcp_client_reads_sse_response_split_across_chunks() -> None:
+    """A notification split across chunks is observed before the final result."""
+    observed: list[str] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        frame = decode_json(req.body)
+        result = encode_json({"jsonrpc": "2.0", "id": frame["id"], "result": {"content": []}})
+        wire = (
+            'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n'
+            f"event: message\r\ndata: {result}\r\n\r\n"
+        ).encode()
+        chunks = tuple(wire[offset : offset + 7] for offset in range(0, len(wire), 7))
+        return WireResponse(headers=(("Content-Type", "text/event-stream"),), chunks=chunks, delay_s=0.001)
+
+    async with (
+        WireServer(request) as server,
+        MCPStreamableHttpClient(
+            f"{server.url}/rpc", on_notification=lambda frame: observed.append(frame["method"])
+        ) as client,
+    ):
+        assert await client.call_tool("lookup") == {"content": []}
+    assert observed == ["notifications/progress"]
+
+
+@pytest.mark.anyio
+async def test_mcp_client_default_transport_needs_no_optional_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The owned transport works with ``httpx`` and ``httpx2`` blocked."""
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    monkeypatch.setitem(sys.modules, "httpx2", None)
+    async with WireServer(_complete) as server, MCPStreamableHttpClient(f"{server.url}/rpc") as client:
+        assert await client.call_tool("lookup") == {"content": []}
+
+
+@pytest.mark.anyio
+async def test_mcp_client_rejects_named_call_to_known_malformed_tool_until_repaired() -> None:
+    """Only a newly listed valid descriptor makes an excluded tool callable again."""
+    schema_type = "array"
+    called: list[str] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        frame = decode_json(req.body)
+        if frame["method"] == "tools/list":
+            result: dict[str, Any] = {
+                "tools": [
+                    {
+                        "name": "lookup",
+                        "inputSchema": {"properties": {"query": {"type": schema_type, "x-mcp-header": "Query"}}},
+                    }
+                ],
+            }
+        else:
+            called.append(frame["params"]["name"])
+            result = {"content": []}
+        return _json(200, {"jsonrpc": "2.0", "id": frame["id"], "result": result})
+
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", client=http)
+        assert (await client.list_tools())["tools"] == []
+        with pytest.raises(MCPClientError, match="invalid MCP tool header annotations"):
+            await client.call_tool("lookup", {"query": ["value"]})
+        assert called == []
+        schema_type = "string"
+        assert [tool["name"] for tool in (await client.list_tools())["tools"]] == ["lookup"]
+        await client.call_tool("lookup", {"query": "value"})
+    assert called == ["lookup"]
+
+
+@pytest.mark.anyio
+async def test_mcp_bearer_does_not_follow_even_same_origin_redirects() -> None:
+    """A redirect reaches the caller as a status, and a redirect-following client is refused."""
+    requests: list[str] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        requests.append(req.target)
+        assert req.header("authorization") == "Bearer resource-token"
+        return _json(307, None, {"location": "/other-resource"})
+
+    with pytest.raises(ValueError, match="does not follow redirects"):
+        MCPStreamableHttpClient("https://mcp.example/rpc", client=AsyncHttpClient(follow_redirects=True))
+    async with WireServer(request) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", bearer_token="resource-token")
+        with pytest.raises(MCPClientError) as error:
+            await client.discover()
+        await client.aclose()
+    assert error.value.status == 307 and requests == ["/rpc"]
+
+
+@pytest.mark.anyio
+async def test_mcp_client_drives_sse_mrtr_with_fresh_id_and_routing_headers() -> None:
+    """The continuation repeats the request with an unchanged token and one response map."""
+    calls: list[dict[str, Any]] = []
+    seen: list[dict[str, Any]] = []
+
+    async def roots(params: dict[str, Any]) -> dict[str, Any]:
+        seen.append(params)
+        return {"roots": [{"uri": "file:///root"}]}
+
+    def request(req: WireRequest) -> WireResponse:
+        body = decode_json(req.body)
+        calls.append(body)
+        params = body["params"]
+        assert req.header("mcp-protocol-version") == params["_meta"][VERSION] == "2026-07-28"
+        assert req.header("mcp-session-id") is None
+        assert req.header("mcp-method") == body["method"]
+        if body["method"] == "tools/list":
+            result = {
+                "resultType": "complete",
+                "tools": [
+                    {
+                        "name": "lookup",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string", "x-mcp-header": "Query"}},
+                        },
+                    }
+                ],
+            }
+        else:
+            assert req.header("mcp-name") == "lookup"
+            assert req.header("mcp-param-query") == "=?base64?IHBhZGRlZCA=?="
+            assert params["_meta"][CAPS] == {"roots": {}}
+            assert params["arguments"] == {"text": " padded "}
+            if "inputResponses" not in params:
+                reply = (
+                    'data: {"jsonrpc":"2.0","id":'
+                    + encode_json(body["id"])
+                    + ',\r\ndata: "result":{"resultType":"input_required","requestState":"opaque/",'
+                    '"inputRequests":{"root":{"method":"roots/list"}}}}\r\n\r\n'
+                )
+                return _text(200, reply, {"Content-Type": "text/event-stream", "Mcp-Session-Id": "bad"})
+            assert params["inputResponses"] == {"root": {"roots": [{"uri": "file:///root"}]}}
+            assert params["requestState"] == "opaque/"
+            result = {"resultType": "complete", "content": [{"type": "text", "text": "ok"}]}
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", client=http, input_handlers={"roots/list": roots})
+        await client.list_tools()
+        actual = await client.call_tool("lookup", {"text": " padded "}, {VERSION: "wrong"})
+        assert client.session_id is None
+
+    assert len({body["id"] for body in calls}) == 3
+    assert seen == [{}]
+    assert actual["content"][0]["text"] == "ok"
+
+
+@pytest.mark.parametrize("mode", ["sessionless", "stateful", "SESSION"])
+def test_mcp_client_rejects_unknown_mode(mode: Any) -> None:
+    """Only the stateless, session, and auto modes select a transport."""
+    with pytest.raises(ValueError, match="Unknown MCP client mode"):
+        MCPStreamableHttpClient("https://mcp.example/rpc", mode=mode)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["session", "auto"])
+async def test_mcp_client_session_handshake_and_shutdown(mode: Any) -> None:
+    """A session connection negotiates a revision and terminates its session explicitly."""
+    methods: list[str] = []
+    token = "initial-token"
+
+    async def token_provider() -> str:
+        return token
+
+    def request(req: WireRequest) -> WireResponse:
+        if req.method == "DELETE":
+            methods.append("DELETE")
+            assert req.header("mcp-session-id") == "session"
+            assert req.header("authorization") == "Bearer refreshed-token"
+            return _json(204)
+        assert req.header("authorization") == "Bearer initial-token"
+        body = decode_json(req.body)
+        methods.append(body["method"])
+        if body["method"] == "server/discover":
+            assert mode == "auto"
+            return _text(400, "Missing session")
+        if body["method"] == "initialize":
+            assert req.header("mcp-session-id") is None
+            assert body["params"]["protocolVersion"] == "2025-11-25"
+            return _json(
+                200,
+                {"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}},
+                {"Mcp-Session-Id": "session"},
+            )
+        assert req.header("mcp-session-id") == "session"
+        assert req.header("mcp-protocol-version") == "2025-06-18"
+        if body["method"] == "notifications/initialized":
+            assert "id" not in body
+            return _json(202)
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
+
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", mode=mode, client=http, token_provider=token_provider)
+        assert await client.list_tools() == {"tools": []}
+        token = "refreshed-token"
+        await client.aclose()
+        assert not http.closed
+
+    assert methods == (["server/discover"] if mode == "auto" else []) + [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "DELETE",
+    ]
+
+
+@pytest.mark.anyio
+async def test_mcp_client_auto_does_not_downgrade_on_stateless_header_error() -> None:
+    """A recognized stateless response is surfaced with its protocol code and error data."""
+    calls: list[str] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        body = decode_json(req.body)
+        calls.append(body["method"])
+        return _json(
+            400,
+            {
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "error": {"code": -32020, "message": "Header mismatch", "data": {"header": "Mcp-Method"}},
+            },
+        )
+
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", mode="auto", client=http)
+        with pytest.raises(MCPClientError) as raised:
+            await client.call_tool("example")
+
+    assert calls == ["server/discover"]
+    assert raised.value.code == -32020
+    assert raised.value.status == 400
+    assert raised.value.data == {"header": "Mcp-Method"}
+
+
+@pytest.mark.anyio
+async def test_mcp_client_cancellation_closes_live_response() -> None:
+    """Abandoning a stateless call closes its HTTP stream without a second request."""
+    notified = anyio.Event()
+    methods: list[str] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        methods.append(decode_json(req.body)["method"])
+        return WireResponse(
+            headers=(("Content-Type", "text/event-stream"),),
+            chunks=(b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r', b"\n\r\n"),
+            hold_open=True,
+        )
+
+    def notify(frame: dict[str, Any]) -> None:
+        assert frame["method"] == "notifications/progress"
+        notified.set()
+
+    async with WireServer(request) as server:
+        client = MCPStreamableHttpClient(f"{server.url}/rpc", client=AsyncHttpClient(), on_notification=notify)
+        async with anyio.create_task_group() as group:
+            group.start_soon(client.call_tool, "pending")
+            with anyio.fail_after(2):
+                await notified.wait()
+            group.cancel_scope.cancel()
+        await server.wait_disconnect()
+    assert methods == ["tools/call"]
+
+
+@pytest.mark.anyio
+async def test_mcp_client_tasks_flat_results_and_deduplicated_input() -> None:
+    """Polling handles eventual acknowledgements and invokes an input handler once."""
+    methods: list[str] = []
+    observed: list[str] = []
+    inputs: list[dict[str, Any]] = []
+
+    def roots(params: dict[str, Any]) -> dict[str, Any]:
+        inputs.append(params)
+        return {"roots": [{"uri": "file:///root"}]}
+
+    def request(req: WireRequest) -> WireResponse:
+        body = decode_json(req.body)
+        method = body["method"]
+        methods.append(method)
+        result: dict[str, Any] = {"resultType": "complete"}
+        if method == "tools/call":
+            result = {"resultType": "task", "taskId": "task", "status": "working"}
+        else:
+            assert req.header("mcp-name") == body["params"]["taskId"] == "task"
+        if method == "tasks/get":
+            result.update(taskId="task", pollIntervalMs=0, status="input_required")
+            if methods.count(method) == 3:
+                result["status"] = "completed"
+                result["result"] = {"content": [{"type": "text", "text": "done"}]}
+            else:
+                result["inputRequests"] = {"root": {"method": "roots/list"}}
+        if method == "tasks/update":
+            assert body["params"]["inputResponses"] == {"root": {"roots": [{"uri": "file:///root"}]}}
+            assert "inputs" not in body["params"]
+        return _json(200, {"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    async with WireServer(request) as server:
+        http = AsyncHttpClient(trust_env=False)
+        client = MCPStreamableHttpClient(
+            f"{server.url}/rpc",
+            client=http,
+            input_handlers={"roots/list": roots},
+            client_capabilities={"extensions": {"io.modelcontextprotocol/tasks": {}}},
+        )
+        task = await client.call_tool("lookup")
+        final = await client.poll_task(task["taskId"], on_task=lambda value: observed.append(value["status"]))
+        assert "result" in final
+        assert final["result"]["content"][0]["text"] == "done"
+        assert await client.cancel_task("task") == {"resultType": "complete"}
+
+    assert inputs == [{}]
+    assert observed == ["input_required", "input_required", "completed"]
+    assert methods == ["tools/call", "tasks/get", "tasks/update", "tasks/get", "tasks/get", "tasks/cancel"]

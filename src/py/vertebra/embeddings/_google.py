@@ -190,8 +190,9 @@ class _GoogleEmbedder(Embedder):
                 queue = _LoopMicroBatchQueue()
                 self._queues[loop] = queue
             queue.pending.append(pending_item)
-            if queue.flush_task is None or queue.flush_task.done():
-                queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
+            start_drain = queue.flush_task is None or queue.flush_task.done()
+        if start_drain:
+            queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
         return await fut
 
     def _pop_pending_chunk(self, queue: _LoopMicroBatchQueue) -> tuple[str, list[_PendingMicroBatchItem]] | None:
@@ -260,12 +261,13 @@ class _GoogleEmbedder(Embedder):
             raise
         finally:
             with self._queues_lock:
-                if queue.pending and not loop.is_closed():
-                    queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
-                else:
+                reschedule = bool(queue.pending) and not loop.is_closed()
+                if not reschedule:
                     queue.flush_task = None
                     if self._queues.get(loop) is queue:
                         self._queues.pop(loop, None)
+            if reschedule:
+                queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
 
     def _ensure_token_cache(self) -> Any:
         """Lazily initialize the default AsyncGcpTokenCache using canonical ADC precedence."""

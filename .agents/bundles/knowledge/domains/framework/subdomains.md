@@ -14,6 +14,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 last_reviewed_commit: 5a833832
 verified:
+  - by: agent:codex
+    at: "2026-11-29T02:53:38Z"
+    commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T02:30:00Z"
     commit: 5a833832
@@ -84,6 +87,18 @@ sources:
   - id: src-vertebra-http-src-discovery-rs
     resource: src/rs/vertebra-http/src/discovery.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/discovery.rs)"
+  - id: src-framework-expiry-py
+    resource: src/py/vertebra/framework/_expiry.py
+    title: "Heap-ordered bounded expiring store (src/py/vertebra/framework/_expiry.py)"
+  - id: test-framework-expiry-store
+    resource: src/py/tests/unit/framework/test_expiry_store.py
+    title: "ExpiringStore expiry order, capacity, match, and thread tests"
+  - id: src-framework-auth-oauth-py
+    resource: src/py/vertebra/framework/auth/oauth.py
+    title: "OAuthClient issuer discovery, PKCE, and transaction store (src/py/vertebra/framework/auth/oauth.py)"
+  - id: test-framework-oauth-pkce
+    resource: src/py/tests/unit/framework/test_oauth_pkce.py
+    title: "OAuth discovery single-flight, backoff, stale-window, and event-loop tests"
 ---
 
 # Framework Subdomains
@@ -93,6 +108,8 @@ sources:
 - Native MCP (`2026-07-28`) and A2A (`1.0`) implementations live in `vertebra.agent.mcp` and `vertebra.agent.a2a`, with optional Litestar integration in `vertebra.extensions.litestar.mcp` (`litestar-mcp`).
 - `KeyValueStore` backends enforce validated `key_prefix` namespaces with cursor-iterated `SCAN` + `UNLINK` on `delete_all()` and millisecond `px` expiries.
 - `vertebra.cache` (`SyncCacheStore`, `AsyncCacheStore`, `CacheStats`) provides framework-neutral `bytes` caching across `memory://`, `shm://`, `valkey(s)://`, `redis(s)://`, and object-store URLs with zero ORM or extension imports.
+- Passkey challenges, OAuth transactions, and realtime tickets held in memory expire through one heap-ordered `ExpiringStore`.
+- OAuth issuer discovery fetches once per issuer per event loop, caches failures with backoff, and serves stale endpoints during a refresh.
 <!-- truth: end -->
 
 [`vertebra.framework`](../../../../../src/py/vertebra/framework/__init__.py)[^src-framework-init-py] exports 14 cohesive capability modules and subpackages (12 covered below; Inertia v3 is in [Python Framework, Routing & Serialization Domain](routing-and-app.md) and Live State is in [Live State Synchronization](live-state.md)), plus neutral host-extension helpers ([`vite.py`](../../../../../src/py/vertebra/framework/vite.py)[^src-framework-vite-py], [`storage.py`](../../../../../src/py/vertebra/framework/storage.py)[^src-framework-storage-py], [`queues/_asgi.py`](../../../../../src/py/vertebra/framework/queues/_asgi.py)[^src-framework-queues-asgi-py]). See [Framework Extension Limitations](framework-extension-limitations.md) for optional host and SHM caveats.
@@ -119,6 +136,47 @@ sources:
 - **[`queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`channels.py`](../../../../../src/py/vertebra/framework/channels.py)[^src-framework-channels-py], [`stores.py`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], [`email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]**: `QueueService`, `@task`, `TaskLane` (`CPU`/`IO`/`AGENT`), `TaskRetryPolicy`, and `CronSchedule`; `ChannelsBackend`; `KeyValueStore` and `NamespacedStore` (`key_prefix`-scoped `delete_all`, `PX` TTLs); `EmailService`, `EmailMessage`, and `EmailConfig` (`memory`, `smtp`, `resend`, `sendgrid`, `mailgun`, `ses`).
 - **[`vertebra.cache`](../../../../../src/py/vertebra/cache/__init__.py)[^src-cache-init-py]**: Framework-neutral store package exporting `SyncCacheStore`, `AsyncCacheStore`, and `CacheStats` lazily with zero ORM or extension imports. Stores accept `bytes` values, return `None` on miss, isolate `clear()` and `delete_prefix()` by `key_prefix`, and support `memory://`, `shm://`, `valkey(s)://`, `redis(s)://`, `s3://`, `gs://`, `az://`, `r2://`, `oci://`, and `file://` URLs.
 
+## Passkeys and native OAuth
+
+- `PasskeyService` uses the optional `webauthn` verifier for discoverable, user-verified registration and assertions. The relying party and allowed origins are explicit. Android native origins use the unpadded base64url SHA-256 signing-certificate fingerprint. Registration requires a trusted principal. Application storage atomically consumes a challenge bound to ceremony, relying party, tenant, account or login transaction, and the permitted origin. Credential IDs are unique per relying party. Authentication matches the stored user handle and applies the verifier's counter policy through a conditional credential update. Zero-counter authenticators are supported. [^passkeys]
+- `OAuthClient` uses explicit provider registrations, pinned HTTPS issuer discovery, S256 PKCE, and atomic expiring callback state bound to the exact redirect and trusted initiation context. OIDC verifies signature, issuer, audience, expiration, nonce, and applicable authorized party before returning a stable issuer and subject. Google, Apple, and custom OIDC use verified claims. GitHub and Discord read the authenticated provider user endpoint. Apps own account mapping and session issuance. [^oauth]
+- Native login accepts registered claimed HTTPS links, explicit desktop loopback redirects, and reverse-domain app schemes. The app handoff carries an opaque one-use code bound to the native redirect, context, and separate S256 proof. Apple uses a confidential HTTPS `form_post` provider callback and the separate native handoff. [^oauth]
+- App association routes are opt-in and serve deterministic Apple and Android association documents. OpenTelemetry auth counters use bounded ceremony and outcome labels. [^associations] [^passkeys] [^oauth]
+
+## Expiring Stores and OAuth Discovery
+
+[`ExpiringStore[K, V]`](../../../../../src/py/vertebra/framework/_expiry.py)[^src-framework-expiry-py] is the bounded in-memory store for short-lived secrets. `PasskeyMemoryStore` keeps challenges in it, `MemoryOAuthTransactionStore` keeps callback and handoff transactions, and `MemoryRealtimeTicketStore` keeps realtime tickets.
+
+- `put(key, value, *, expires_at, now)` first pops every heap record due at `now` and deletes its entry when the stored expiry still matches. It then returns `False` for a duplicate key, an entry already expired, or a full store, so a store at capacity rejects new entries instead of rebuilding itself.
+- `take(key, *, now, match)` removes and returns a live entry. An expired entry is deleted and returns `None`. An entry that `match` rejects stays stored, which keeps a wrong binding from burning another caller's challenge.
+- Heap records are `(expires_at, sequence, key)`, so equal expiries never compare keys. When stale records outnumber live entries two to one plus 16, the heap is rebuilt from the live entries.
+- One `threading.Lock` guards `put` and `take`, so two threads cannot take the same entry. [^test-framework-expiry-store]
+
+[`OAuthClient`](../../../../../src/py/vertebra/framework/auth/oauth.py)[^src-framework-auth-oauth-py] resolves issuer endpoints with these rules:
+
+| Rule | Value |
+| --- | --- |
+| Fresh lifetime | 300 s (`_DISCOVERY_FRESH_SECONDS`) |
+| Stale window after the fresh lifetime | 3600 s (`_DISCOVERY_STALE_SECONDS`) |
+| Failure backoff | 1 s, doubling to 60 s, cleared by a successful fetch |
+| Single flight | One fetch per issuer per event loop, tracked by an `anyio.Event` |
+| Cached read | One dictionary lookup with no lock and no await |
+| Loop ownership | In-flight fetches and `JWKSVerifier`s live in a `_LoopState` per loop through `AsyncLoopShardedResource`; every loop shares one `AsyncHttpRequester` |
+
+- The first caller after the fresh lifetime fetches inline. While that fetch runs, other callers on the loop receive the stale endpoints at once, or wait on the flight when no stale copy remains.
+- A failed fetch records the backoff. Callers inside the backoff get the stale endpoints while the stale window lasts and `OAuthError` after it, with no network request.
+- Fresh and retry deadlines are read from the monotonic clock after the fetch returns, so a slow issuer does not shorten them.
+- A cancelled fetch removes its flight and releases its waiters with `OAuthError`. The next call starts a new fetch.
+- A discovery document is accepted only when its `issuer` equals the configured issuer and `code_challenge_methods_supported` lists `S256`. [^test-framework-oauth-pkce]
+
+[^passkeys]: `src/py/vertebra/framework/auth/passkeys.py` and `src/py/tests/unit/framework/test_passkeys.py`.
+[^oauth]: `src/py/vertebra/framework/auth/oauth.py` and `src/py/tests/unit/framework/test_oauth_pkce.py`.
+[^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity.md`.
+
+The browser passkey integration fixture uses a Chromium virtual authenticator for registration and assertion. Provider transport fixtures exercise signed OIDC tokens, exact redirect and nonce binding, concurrent callback replay rejection, and Apple's separate handoff. Browser and native integrations issue application-defined sessions after verification. [^identity-verification]
+
+[^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, and `docs/usage/native-webview-identity.md`.
+
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).
 [^src-framework-di-py]: `src/py/vertebra/framework/di.py` — Python implementation module (src/py/vertebra/framework/di.py).
 [^src-framework-security-py]: `src/py/vertebra/framework/security.py` — Python implementation module (src/py/vertebra/framework/security.py).
@@ -140,3 +198,7 @@ sources:
 [^src-extensions-litestar-mcp-init-py]: `src/py/vertebra/extensions/litestar/mcp/__init__.py` — Python implementation module (src/py/vertebra/extensions/litestar/mcp/__init__.py).
 [^src-extensions-litestar-plugin-py]: `src/py/vertebra/extensions/litestar/plugin.py` — Python implementation module (src/py/vertebra/extensions/litestar/plugin.py).
 [^src-vertebra-http-src-discovery-rs]: `src/rs/vertebra-http/src/discovery.rs` — Rust implementation module (src/rs/vertebra-http/src/discovery.rs).
+[^src-framework-expiry-py]: `src/py/vertebra/framework/_expiry.py` — `ExpiringStore` with heap-ordered reclamation, capacity rejection, and matched `take`.
+[^test-framework-expiry-store]: `src/py/tests/unit/framework/test_expiry_store.py` — expiry order, capacity, `match`, stale-record, equal-expiry, and concurrent `take` tests.
+[^src-framework-auth-oauth-py]: `src/py/vertebra/framework/auth/oauth.py` — `OAuthClient._resolve_endpoints`, `_DiscoveryEntry`, `_DiscoveryFailure`, `_LoopState`, and `MemoryOAuthTransactionStore`.
+[^test-framework-oauth-pkce]: `src/py/tests/unit/framework/test_oauth_pkce.py` — `test_discovery_is_fetched_once_for_concurrent_begins`, `test_slow_issuer_does_not_block_another_issuer`, `test_failed_discovery_is_cached_with_backoff`, `test_stale_endpoints_are_served_while_refresh_is_in_flight`, `test_stale_endpoints_survive_a_failed_refresh_until_the_stale_window_ends`, `test_cancelled_discovery_releases_waiters_and_allows_a_new_fetch`, `test_one_client_serves_every_event_loop`, and `test_discovery_rejects_unknown_or_downgraded_pkce`.

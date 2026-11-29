@@ -50,6 +50,7 @@ if TYPE_CHECKING:
         GuardCallable,
         GuardChain,
         GuardProtocol,
+        HubStreamBroker,
         JSONRPCError,
         JSONRPCException,
         JSONRPCRequest,
@@ -84,6 +85,8 @@ if TYPE_CHECKING:
         encode_cursor,
         execute_tool_calls,
         paginate_sequence,
+        resolve_stream_broker,
+        scoped_topic,
         tool,
     )
     from vertebra.agent.mcp import (
@@ -96,14 +99,25 @@ if TYPE_CHECKING:
         PlanNode,
         PlanNodeStatus,
         PlanTree,
+        WorkflowPlanner,
     )
     from vertebra.agent.plugin import (
         AgentPlugin,
         AgentPluginConfig,
     )
+    from vertebra.agent.providers import (
+        AnthropicProvider,
+        AzureOpenAIProvider,
+        BedrockProvider,
+        OllamaProvider,
+        OpenAICompatibleProvider,
+        OpenAIProvider,
+        OpenRouterProvider,
+    )
     from vertebra.agent.runtime import (
         AgentRuntime,
         AgentStreamFrame,
+        BatchedModelProvider,
         ConfirmationCapacityError,
         ConfirmationGate,
         ConfirmationTicket,
@@ -130,12 +144,24 @@ if TYPE_CHECKING:
     from vertebra.agent.tools import build_tools
     from vertebra.agent.workflow import (
         Workflow,
+        WorkflowAction,
         WorkflowCheckpoint,
         WorkflowContext,
         WorkflowEngine,
         WorkflowLiveState,
+        WorkflowOutputBinding,
+        WorkflowPlan,
+        WorkflowPlanCheckpoint,
+        WorkflowPlanStep,
+        WorkflowReservation,
         WorkflowStep,
         WorkflowStepResult,
+    )
+    from vertebra.agent.workflow_store import (
+        MemoryWorkflowCheckpointStore,
+        SQLiteWorkflowCheckpointStore,
+        StoredCheckpoint,
+        WorkflowCheckpointStore,
     )
 
 __all__ = (
@@ -160,6 +186,10 @@ __all__ = (
     "AgentStreamFrame",
     "AgentTelemetryRecorder",
     "AlchemySessionStore",
+    "AnthropicProvider",
+    "AzureOpenAIProvider",
+    "BatchedModelProvider",
+    "BedrockProvider",
     "BudgetExceededError",
     "CacheSessionStore",
     "CallerIdentity",
@@ -174,6 +204,7 @@ __all__ = (
     "GuardCallable",
     "GuardChain",
     "GuardProtocol",
+    "HubStreamBroker",
     "JSONRPCError",
     "JSONRPCException",
     "JSONRPCRequest",
@@ -184,9 +215,14 @@ __all__ = (
     "MCPHttpResponse",
     "MCPToolBridge",
     "MemorySessionStore",
+    "MemoryWorkflowCheckpointStore",
     "ModelDelta",
     "ModelProvider",
     "ObjectStoreSessionStore",
+    "OllamaProvider",
+    "OpenAICompatibleProvider",
+    "OpenAIProvider",
+    "OpenRouterProvider",
     "PermissionDeniedError",
     "PlanNode",
     "PlanNodeStatus",
@@ -200,6 +236,7 @@ __all__ = (
     "RequireRoles",
     "RequireScopes",
     "RetryPolicy",
+    "SQLiteWorkflowCheckpointStore",
     "SQLSpecSessionStore",
     "SchemaBuilder",
     "SchemaDigestCache",
@@ -208,6 +245,7 @@ __all__ = (
     "SseFrame",
     "SseReplayBuffer",
     "SseStreamBroker",
+    "StoredCheckpoint",
     "TRANSFER_TOOL_NAME",
     "TenantIsolationGuard",
     "TokenBucketGuard",
@@ -224,10 +262,18 @@ __all__ = (
     "TurnResponse",
     "TurnResult",
     "Workflow",
+    "WorkflowAction",
     "WorkflowCheckpoint",
+    "WorkflowCheckpointStore",
     "WorkflowContext",
     "WorkflowEngine",
     "WorkflowLiveState",
+    "WorkflowOutputBinding",
+    "WorkflowPlan",
+    "WorkflowPlanCheckpoint",
+    "WorkflowPlanStep",
+    "WorkflowPlanner",
+    "WorkflowReservation",
     "WorkflowStep",
     "WorkflowStepResult",
     "a2a",
@@ -243,6 +289,8 @@ __all__ = (
     "mcp",
     "mcp_service_to_a2a",
     "paginate_sequence",
+    "resolve_stream_broker",
+    "scoped_topic",
     "tool",
     "tools",
 )
@@ -259,6 +307,7 @@ _CORE_EXPORTS = frozenset(
         "GuardCallable",
         "GuardChain",
         "GuardProtocol",
+        "HubStreamBroker",
         "JSONRPCError",
         "JSONRPCException",
         "JSONRPCRequest",
@@ -293,6 +342,8 @@ _CORE_EXPORTS = frozenset(
         "encode_cursor",
         "execute_tool_calls",
         "paginate_sequence",
+        "resolve_stream_broker",
+        "scoped_topic",
         "tool",
     }
 )
@@ -339,6 +390,7 @@ _PLANNING_EXPORTS = frozenset(
         "PlanNode",
         "PlanNodeStatus",
         "PlanTree",
+        "WorkflowPlanner",
     }
 )
 
@@ -346,6 +398,7 @@ _RUNTIME_EXPORTS = frozenset(
     {
         "AgentRuntime",
         "AgentStreamFrame",
+        "BatchedModelProvider",
         "ConfirmationCapacityError",
         "ConfirmationGate",
         "ConfirmationTicket",
@@ -361,13 +414,23 @@ _RUNTIME_EXPORTS = frozenset(
 _WORKFLOW_EXPORTS = frozenset(
     {
         "Workflow",
+        "WorkflowAction",
         "WorkflowCheckpoint",
         "WorkflowContext",
         "WorkflowEngine",
         "WorkflowLiveState",
+        "WorkflowOutputBinding",
+        "WorkflowPlan",
+        "WorkflowPlanCheckpoint",
+        "WorkflowPlanStep",
+        "WorkflowReservation",
         "WorkflowStep",
         "WorkflowStepResult",
     }
+)
+
+_WORKFLOW_STORE_EXPORTS = frozenset(
+    {"MemoryWorkflowCheckpointStore", "SQLiteWorkflowCheckpointStore", "StoredCheckpoint", "WorkflowCheckpointStore"}
 )
 
 _SESSION_EXPORTS = frozenset(
@@ -398,6 +461,19 @@ _PLUGIN_EXPORTS = frozenset(
     {
         "AgentPlugin",
         "AgentPluginConfig",
+    }
+)
+
+
+_PROVIDER_EXPORTS = frozenset(
+    {
+        "AnthropicProvider",
+        "AzureOpenAIProvider",
+        "BedrockProvider",
+        "OllamaProvider",
+        "OpenAICompatibleProvider",
+        "OpenAIProvider",
+        "OpenRouterProvider",
     }
 )
 
@@ -484,6 +560,12 @@ def __getattr__(name: str) -> Any:
         globals()[name] = val
         return val
 
+    if name in _WORKFLOW_STORE_EXPORTS:
+        mod = ensure_module("vertebra.agent.workflow_store")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+
     if name in _SESSION_EXPORTS:
         mod = ensure_module("vertebra.agent.sessions")
         val = getattr(mod, name)
@@ -498,6 +580,12 @@ def __getattr__(name: str) -> Any:
 
     if name in _PLUGIN_EXPORTS:
         mod = ensure_module("vertebra.agent.plugin")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+
+    if name in _PROVIDER_EXPORTS:
+        mod = ensure_module("vertebra.agent.providers")
         val = getattr(mod, name)
         globals()[name] = val
         return val

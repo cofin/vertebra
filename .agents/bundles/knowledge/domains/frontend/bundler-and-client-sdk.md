@@ -14,6 +14,12 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-11-29T03:36:55Z"
+    commit: dd43135e
+  - by: agent:codex
+    at: '2026-11-29T02:53:38.051053+00:00'
+    commit: 4a66a64f
+  - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
   - by: agent:flow-setup
@@ -109,9 +115,9 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 
 | Symbol | Module | Responsibility |
 | --- | --- | --- |
-| `BuildOrchestrator` | `build/_orchestrator.py` | Runs codegen, import map, and native bundler (`ensure_module("vertebra._bundler")`, Vite fallback) for `vtb js build`, `vtb dev`, `vtb build`, `vtb js generate-types`. |
+| `BuildOrchestrator` | `build/_orchestrator.py` | Runs codegen, import map, and native bundler (`ensure_module("vertebra._bundler")`, Vite when the bundler is absent) for `vtb js build`, `vtb dev`, `vtb build`, `vtb js generate-types`. |
 | `BuildConfig`, `JsConfig` | `build/_config.py` | Frozen `msgspec.Struct(gc=False)` views of `[tool.vertebra]` / `[tool.vtb]`. |
-| `DevServerProcess`, `run_vite_build` | `build/_fallback.py` | Vite dev server (`vite` or `npx vite`) and one-shot `run_vite_build`. |
+| `DevServerProcess`, `run_vite_build` | `build/_vite.py` | Vite dev server (`vite` or `npx vite`) and one-shot `run_vite_build`. |
 | `ImportMapGenerator`, `load_client_subpaths` | [`build/_import_map.py`](../../../../../src/py/vertebra/build/_import_map.py)[^src-build-import-map-py] | Derives `@vertebra/client*` subpaths dynamically from `package.json`, syncs wheel `server/_js/bundle/` into `<output_dir>/client/`, and writes `import_map.json` with `npm:<name>@<version>` specifiers. |
 | `RouteCollector`, `RouteMetadata`, `TypeExtractor`, `TypeNode`, `TypeBridge` | `build/codegen/_extractor.py`, `framework/dev.py` | Route collection, type IR, and live dev type cache. |
 | `TypeScriptGenerator`, `ZodGenerator`, `ValibotGenerator`, `OpenAPIGenerator`, `ProtobufGenerator`, `ProtobufParser`, `ManifestGenerator`, `ProcedureClientGenerator` | `build/codegen/` | Codegen targets. |
@@ -151,6 +157,12 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 The CLI `Console` and command set are covered in [CLI](../framework/cli.md).
 
 Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-build-codegen-extractor-py], [^src-build-codegen-plugin-py], [^src-src-client-client-ts], [^src-src-react-cache-ts], [^src-src-hmr-index-ts].
+
+## Static SPA export
+
+`vtb js build --target static` stages the Bun browser graph and publishes `index.html`, hashed SDK bundles, CSS, lazy chunks, WASM, and public files only after a successful build. The `.vertebra/spa/manifest.json` ownership record protects a nonempty `outdir` from replacement unless its files match the previous static export. Relative `./` assets support Tauri `frontendDist` with hash routing. A root-relative prefix such as `/portal/` lets an HTTP host route navigation to the exported index and serve assets directly. API selection uses `--api-base-url`, `API_BASE_URL`, and the project setting in that order. `vertebra-config.js` exposes the value as `globalThis.__VERTEBRA_CONFIG__.apiBaseURL`, so API changes preserve HTML and asset bytes. [Tauri frontend distribution](https://v2.tauri.app/reference/config/#buildconfig)
+
+`src/py/vertebra/build/spa.py` and `src/py/vertebra/build/_orchestrator.py` implement export. `src/py/tests/unit/build/test_spa_export.py` verifies output ownership, independent bases, and Firefox navigation and reload at both asset bases with the bundled SDK, styles, images, fonts, lazy chunks, and WASM.
 
 [^src-vertebra-bundler-src-lib-rs]: `src/rs/vertebra-bundler/src/lib.rs` — Rust implementation module (src/rs/vertebra-bundler/src/lib.rs).
 [^src-bundler-pyi]: `src/py/vertebra/_bundler.pyi` — Python implementation module (src/py/vertebra/_bundler.pyi).

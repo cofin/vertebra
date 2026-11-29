@@ -17,8 +17,25 @@ STREAM_FLAG_HEADERS_SENT: int
 STREAM_FLAG_TRAILERS: int
 
 __all__ = [
+    "AsyncHttpClient",
+    "AwsSigV4",
     "FREE_THREADED",
     "GIL_USED",
+    "HttpAddressDeniedError",
+    "HttpClientError",
+    "HttpConnectError",
+    "HttpPoolTimeoutError",
+    "HttpResponse",
+    "HttpResponseStream",
+    "HttpResponseTooLargeError",
+    "HttpStatusError",
+    "HttpTimeoutError",
+    "ProviderDeltaBatch",
+    "ProviderHTTPError",
+    "ProviderStream",
+    "ProviderStreamError",
+    "ProviderStreamSummary",
+    "ProviderToolCall",
     "STREAM_FLAG_ERROR",
     "STREAM_FLAG_FINAL",
     "STREAM_FLAG_HEADERS_SENT",
@@ -48,6 +65,7 @@ __all__ = [
     "GcpTokenSnapshot",
     "GoogleCloudAuthError",
     "GoogleCloudError",
+    "GrpcResponseStream",
     "Headers",
     "HeadersIterator",
     "IntegrityError",
@@ -65,9 +83,11 @@ __all__ = [
     "PoolExhaustedError",
     "ProgrammingError",
     "EmptyAwaitable",
+    "SyncHttpClient",
     "ValueAwaitable",
     "QueryCancelledError",
     "RateLimiter",
+    "SpanRing",
     "ReadyAwaitable",
     "Request",
     "RequestBatch",
@@ -92,6 +112,7 @@ __all__ = [
     "SyncGcpIdTokenCache",
     "SyncGcpTokenCache",
     "TaskPanicError",
+    "TopicSubscription",
     "VectorBatchView",
     "VectorCache",
     "VectorView",
@@ -105,6 +126,9 @@ __all__ = [
     "_SyntheticWebTransportStreamPeer",
     "_WsgiStartResponse",
     "_set_stream_sink",
+    "_sse_capture",
+    "_sse_captured",
+    "_sse_push_detached",
     "_synthetic_webtransport_pair",
     "__version__",
     "aws_rds_root_ca_pem",
@@ -124,6 +148,7 @@ __all__ = [
     "decode_pgvector_bit",
     "decode_pgvector_f16",
     "decode_pgvector_f32",
+    "discovery_publish",
     "drive_asgi_batch",
     "drive_native_batch",
     "drive_rsgi_batch",
@@ -152,6 +177,8 @@ __all__ = [
     "gcp_http2_request_sync",
     "get_batch",
     "get_request_notify_fd",
+    "grpc_timeout_seconds",
+    "has_trace_header",
     "humanize",
     "humanize_bytes",
     "humanize_duration",
@@ -164,6 +191,8 @@ __all__ = [
     "kebabize",
     "max_stream_frame_payload",
     "nanoid_generate",
+    "new_span_id",
+    "new_trace_ids",
     "normalize_identifier",
     "ordinalize",
     "orm_to_struct_vectorcall",
@@ -180,6 +209,7 @@ __all__ = [
     "quote_bracket_identifier",
     "quote_dialect_identifier",
     "quote_identifier",
+    "realtime_grant_put",
     "register_webtransport_handler",
     "resolve_tns_alias",
     "rewrite_mssql_placeholders",
@@ -190,6 +220,12 @@ __all__ = [
     "slugify",
     "snake_case",
     "splice_prefix_tokens",
+    "sse_close_topic",
+    "sse_drain_detached",
+    "sse_end_topic",
+    "sse_hub_ready",
+    "sse_open_topic",
+    "sse_publish",
     "split_qualified_identifier",
     "stable_hash64",
     "stream_file_chunks",
@@ -200,6 +236,7 @@ __all__ = [
     "submit_response_raw",
     "submit_results",
     "submit_stream_frame",
+    "submit_topic_subscription",
     "titleize",
     "truncate",
     "truncate_utf8_bytes",
@@ -248,17 +285,23 @@ class Request:
         request_id: int = 1,
         handler_id: int = 1,
         headers: list[tuple[str, str]] | list[tuple[bytes, bytes]] | None = None,
+        *,
+        tls: bool = False,
+        path_params: dict[str, str] | None = None,
     ) -> Request: ...
     @property
     def handler_id(self) -> int: ...
     @property
     def headers(self) -> Headers: ...
+    def headers_dict(self) -> dict[str, str]: ...
     @property
     def http_version(self) -> str: ...
     @property
     def method(self) -> str: ...
     @property
     def path(self) -> str: ...
+    @property
+    def path_params(self) -> dict[str, str]: ...
     @property
     def query(self) -> str | None: ...
     @property
@@ -683,6 +726,16 @@ class LogSink:
     def metrics(self, /) -> tuple[int, int, int]: ...
 
 @final
+class SpanRing:
+    def __new__(cls, capacity: int = 4096) -> SpanRing: ...
+    def __len__(self, /) -> int: ...
+    @property
+    def capacity(self) -> int: ...
+    def drain(self, /) -> list[Any]: ...
+    def push(self, /, record: Any) -> None: ...
+    def snapshot(self, /) -> list[Any]: ...
+
+@final
 class JWTGuard:
     def __new__(
         cls,
@@ -741,6 +794,64 @@ def submit_stream_frame(
     headers: Sequence[tuple[bytes | str, bytes | str]] | None,
     body: Buffer,
 ) -> None: ...
+def sse_publish(
+    topic: str,
+    id: str,
+    event: str,
+    data: Buffer | str,
+    *,
+    terminal: bool = False,
+    pause: bool = False,
+    seq: int = 0,
+    assign_id: bool = False,
+) -> None: ...
+def sse_open_topic(topic: str, *, owner: str = "", replay_capacity: int = 0, idle_ttl_ms: int = 0) -> None: ...
+def sse_end_topic(topic: str) -> None: ...
+def sse_close_topic(topic: str) -> None: ...
+def sse_hub_ready() -> bool: ...
+def sse_drain_detached() -> list[str]: ...
+
+@final
+class TopicSubscription:
+    def __new__(
+        cls,
+        topic: str,
+        *,
+        replay: Literal["live", "cursor", "retained"] = "live",
+        cursor: str = "",
+        resume_seq: int = 0,
+        owner: str = "",
+        max_owner_streams: int = 0,
+        rejection: tuple[int, Buffer] | None = None,
+        exceeded_frame: Buffer | None = None,
+        prelude: Buffer | None = None,
+        data_prefix: Buffer | None = None,
+        data_suffix: Buffer | None = None,
+        headers: Sequence[tuple[str, str]] | None = None,
+        notify_detach: bool = False,
+        evict_on_detach: bool = False,
+        end_on_pause: bool = False,
+    ) -> Self: ...
+    @property
+    def topic(self) -> str: ...
+    @property
+    def replay(self) -> str: ...
+    @property
+    def cursor(self) -> str: ...
+    @property
+    def prelude(self) -> bytes: ...
+    @property
+    def resume_seq(self) -> int: ...
+
+def _sse_capture(enabled: bool = True, *, record: bool = True) -> None: ...
+def _sse_captured() -> list[dict[str, Any]]: ...
+def _sse_push_detached(topic: str) -> None: ...
+def submit_topic_subscription(
+    request_id: int,
+    subscription: TopicSubscription,
+    status: int = 200,
+    headers: Sequence[tuple[bytes | str, bytes | str]] | None = None,
+) -> None: ...
 def _set_stream_sink(
     sink: Callable[[int, int, int, list[tuple[bytes, bytes]], bytes], bool | None] | None = None,
 ) -> None: ...
@@ -793,6 +904,9 @@ def drive_rsgi_batch(
 ) -> int: ...
 def parse_traceparent(header: str) -> tuple[str, str, int] | None: ...
 def format_traceparent(trace_id: str, span_id: str, trace_flags: int) -> str: ...
+def new_span_id() -> str: ...
+def new_trace_ids() -> tuple[str, str]: ...
+def has_trace_header(headers: object) -> bool: ...
 def sanitize_sql(sql: str) -> str: ...
 def instantiate_struct_vectorcall[T](
     cls: Callable[..., T],
@@ -830,6 +944,35 @@ def pack_grpc_lpm_frame(
     payload: Buffer,
     compressed: bool = False,
 ) -> bytes: ...
+
+@final
+class GrpcResponseStream:
+    """One gRPC call's response: Rust frames messages and sends headers and trailers."""
+
+    def __new__(
+        cls,
+        request_id: int,
+        content_type: str = "application/grpc+proto",
+        max_message_bytes: int = 4194304,
+    ) -> GrpcResponseStream: ...
+    def send(self, payload: Buffer, /) -> None: ...
+    def reply(self, payload: Buffer, /) -> None: ...
+    def finish(
+        self,
+        status: int = 0,
+        message: str = "",
+        details: Buffer | None = None,
+    ) -> None: ...
+    @property
+    def request_id(self) -> int: ...
+    @property
+    def messages_sent(self) -> int: ...
+    @property
+    def finished(self) -> bool: ...
+    @property
+    def closed(self) -> bool: ...
+
+def grpc_timeout_seconds(value: str) -> float: ...
 
 @final
 class LeaseGrant:
@@ -1950,6 +2093,24 @@ def pubsub_publish(
     payload: Buffer | str,
     idempotency_key: str | None = None,
 ) -> int | None: ...
+def discovery_publish(
+    path: str,
+    body: Buffer,
+    content_type: str,
+    etag: str,
+    headers: Sequence[tuple[str, str]] | None = None,
+    preflight_headers: Sequence[tuple[str, str]] | None = None,
+) -> bool: ...
+def realtime_grant_put(
+    digest: bytes,
+    mount: str,
+    audience: str,
+    origin: str,
+    topic: str,
+    session: Buffer,
+    expires_at_ms: int,
+    session_expires_at_ms: int,
+) -> bool: ...
 
 @final
 class WebTransportStream:
@@ -2002,3 +2163,287 @@ def _synthetic_webtransport_pair(
     headers: Sequence[tuple[bytes, bytes]] | None = None,
     submit_to_bridge: bool = False,
 ) -> tuple[WebTransportSession | bool, _SyntheticWebTransportPeer]: ...
+
+type _Headers = Mapping[str, str] | Sequence[tuple[str, str]]
+type _ProviderDialect = Literal[
+    "openai_chat",
+    "responses",
+    "anthropic",
+    "ollama_ndjson",
+    "bedrock_eventstream",
+    "gemini_generate_content",
+    "gemini_interactions",
+]
+
+class HttpClientError(VertebraError):
+    """Raised when an outbound HTTP request fails."""
+
+class HttpConnectError(HttpClientError, ConnectionError):
+    """Raised when DNS resolution, TCP, or TLS setup fails or the connection resets."""
+
+class HttpTimeoutError(HttpClientError, TimeoutError):
+    """Raised when a connect, read, or whole-request deadline passes."""
+
+class HttpPoolTimeoutError(HttpClientError):
+    """Raised when no in-flight request permit frees up within the pool timeout."""
+
+class HttpAddressDeniedError(HttpClientError, ValueError):
+    """Raised when the client's address policy rejects every resolved address."""
+
+class HttpResponseTooLargeError(HttpClientError, ValueError):
+    """Raised when a buffered response body exceeds the configured limit."""
+
+class HttpStatusError(HttpClientError):
+    """Raised by ``HttpResponse.raise_for_status`` for a 4xx or 5xx status."""
+
+    status_code: int
+    def __init__(self, message: str, status_code: int) -> None: ...
+
+class ProviderHTTPError(HttpClientError):
+    """Provider HTTP failure with an observable retry status and redacted message."""
+
+    status_code: int
+    def __init__(self, status_code: int) -> None: ...
+
+class ProviderStreamError(HttpClientError, ValueError):
+    """Raised when a model provider stream violates its protocol or framing bounds."""
+
+@final
+class HttpResponse:
+    """Fully read HTTP response."""
+
+    def __new__(
+        cls,
+        status: int,
+        headers: _Headers | None = None,
+        content: Buffer | None = None,
+        *,
+        http_version: str = "HTTP/1.1",
+    ) -> Self: ...
+    @property
+    def status(self) -> int: ...
+    @property
+    def http_version(self) -> str: ...
+    @property
+    def headers(self) -> list[tuple[str, str]]: ...
+    @property
+    def content(self) -> bytes: ...
+    def header(self, name: str, default: str | None = None) -> str | None: ...
+    def raise_for_status(self) -> None: ...
+
+@final
+class HttpResponseStream:
+    """Response whose body is read chunk by chunk or as Server-Sent Events."""
+
+    @property
+    def status(self) -> int: ...
+    @property
+    def http_version(self) -> str: ...
+    @property
+    def headers(self) -> list[tuple[str, str]]: ...
+    def header(self, name: str, default: str | None = None) -> str | None: ...
+    def next_chunk(self) -> Awaitable[bytes | None]: ...
+    def next_events(self) -> Awaitable[list[tuple[str | None, str]] | None]: ...
+    def read(self) -> Awaitable[bytes]: ...
+    def close(self) -> None: ...
+    def __aenter__(self) -> Awaitable[Self]: ...
+    def __aexit__(
+        self,
+        _exc_type: type[BaseException] | None = None,
+        _exc: BaseException | None = None,
+        _tb: TracebackType | None = None,
+    ) -> Awaitable[None]: ...
+
+@final
+class AwsSigV4:
+    """AWS Signature Version 4 credentials applied at send time."""
+
+    def __new__(
+        cls,
+        service: str,
+        region: str,
+        access_key_id: str,
+        secret_access_key: str,
+        session_token: str | None = None,
+    ) -> Self: ...
+
+@final
+class ProviderToolCall:
+    """One completed tool call; ``arguments`` holds JSON object bytes."""
+
+    @property
+    def call_id(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def arguments(self) -> bytes: ...
+
+@final
+class ProviderStreamSummary:
+    """Terminal result of a provider stream."""
+
+    @property
+    def finish_reason(self) -> str | None: ...
+    @property
+    def response_model(self) -> str | None: ...
+    @property
+    def usage(self) -> tuple[int, int, int, int, int | None] | None: ...
+    @property
+    def cost_usd(self) -> float | None: ...
+    @property
+    def complete(self) -> bool: ...
+    @property
+    def tool_calls(self) -> list[ProviderToolCall]: ...
+    @property
+    def replay(self) -> bytes | None: ...
+    @property
+    def continuation_token(self) -> str | None: ...
+
+@final
+class ProviderDeltaBatch:
+    """Every delta ready at one wake, and the summary once the stream ends."""
+
+    @property
+    def deltas(self) -> list[tuple[Literal["delta", "thought"], str]]: ...
+    @property
+    def first(self) -> bool: ...
+    @property
+    def summary(self) -> ProviderStreamSummary | None: ...
+    def __len__(self) -> int: ...
+
+@final
+class ProviderStream:
+    """Single-consumer native model provider stream."""
+
+    def next_batch(self) -> Awaitable[ProviderDeltaBatch]: ...
+    def close(self) -> None: ...
+    @property
+    def closed(self) -> bool: ...
+
+@final
+class AsyncHttpClient:
+    """Pooled asynchronous HTTP client shared across event loops.
+
+    ``address_policy`` limits the addresses the client connects to: ``"any"`` (default),
+    ``"public"`` (globally routable only), or ``"private"`` (also private and loopback, but
+    never link-local such as ``169.254.169.254``, multicast, unspecified, or broadcast).
+    The policy applies to IP literals, resolved addresses, and redirect targets. Under
+    ``"public"`` and ``"private"`` the client ignores ``HTTP_PROXY``, ``HTTPS_PROXY``, and
+    ``ALL_PROXY`` even when ``trust_env`` is true, because a proxy would resolve the target
+    host outside the policy.
+    """
+
+    def __new__(
+        cls,
+        *,
+        http2: bool = True,
+        http2_prior_knowledge: bool = False,
+        max_connections: int = 256,
+        pool_max_idle_per_host: int = 32,
+        pool_idle_timeout_s: float = 90.0,
+        pool_timeout_s: float = 10.0,
+        connect_timeout_s: float = 10.0,
+        read_timeout_s: float = 120.0,
+        timeout_s: float | None = None,
+        http2_keep_alive_interval_s: float | None = 30.0,
+        follow_redirects: bool = False,
+        max_redirects: int = 5,
+        max_response_bytes: int = 67108864,
+        default_headers: _Headers | None = None,
+        trust_env: bool = True,
+        ca_certificates: bytes | None = None,
+        address_policy: Literal["any", "public", "private"] = "any",
+        user_agent: str | None = None,
+    ) -> Self: ...
+    @property
+    def closed(self) -> bool: ...
+    @property
+    def address_policy(self) -> Literal["any", "public", "private"]: ...
+    @property
+    def follow_redirects(self) -> bool: ...
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: _Headers | None = None,
+        body: Buffer | None = None,
+        timeout_s: float | None = None,
+    ) -> TaskAwaitable[HttpResponse]: ...
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: _Headers | None = None,
+        body: Buffer | None = None,
+        timeout_s: float | None = None,
+    ) -> TaskAwaitable[HttpResponseStream]: ...
+    def provider_stream(
+        self,
+        url: str,
+        *,
+        headers: _Headers,
+        body: Buffer,
+        dialect: _ProviderDialect,
+        variant: str | None = None,
+        aws_sigv4: AwsSigV4 | None = None,
+        max_frame_bytes: int = 16777216,
+        max_buffered_bytes: int = 1048576,
+        timeout_s: float | None = None,
+    ) -> ProviderStream: ...
+    def to_sync(self) -> SyncHttpClient: ...
+    def close(self) -> None: ...
+
+@final
+class SyncHttpClient:
+    """Pooled blocking HTTP client; releases the GIL while waiting.
+
+    ``address_policy`` limits the addresses the client connects to: ``"any"`` (default),
+    ``"public"`` (globally routable only), or ``"private"`` (also private and loopback, but
+    never link-local such as ``169.254.169.254``, multicast, unspecified, or broadcast).
+    The policy applies to IP literals, resolved addresses, and redirect targets. Under
+    ``"public"`` and ``"private"`` the client ignores ``HTTP_PROXY``, ``HTTPS_PROXY``, and
+    ``ALL_PROXY`` even when ``trust_env`` is true, because a proxy would resolve the target
+    host outside the policy.
+    """
+
+    def __new__(
+        cls,
+        *,
+        http2: bool = True,
+        http2_prior_knowledge: bool = False,
+        max_connections: int = 256,
+        pool_max_idle_per_host: int = 32,
+        pool_idle_timeout_s: float = 90.0,
+        pool_timeout_s: float = 10.0,
+        connect_timeout_s: float = 10.0,
+        read_timeout_s: float = 120.0,
+        timeout_s: float | None = None,
+        http2_keep_alive_interval_s: float | None = 30.0,
+        follow_redirects: bool = False,
+        max_redirects: int = 5,
+        max_response_bytes: int = 67108864,
+        default_headers: _Headers | None = None,
+        trust_env: bool = True,
+        ca_certificates: bytes | None = None,
+        address_policy: Literal["any", "public", "private"] = "any",
+        user_agent: str | None = None,
+    ) -> Self: ...
+    @property
+    def closed(self) -> bool: ...
+    @property
+    def address_policy(self) -> Literal["any", "public", "private"]: ...
+    @property
+    def follow_redirects(self) -> bool: ...
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: _Headers | None = None,
+        body: Buffer | None = None,
+        timeout_s: float | None = None,
+    ) -> HttpResponse: ...
+    def to_async(self) -> AsyncHttpClient: ...
+    def close(self) -> None: ...

@@ -3,6 +3,10 @@ SHELL := /bin/bash
 # Variables
 # =============================================================================
 
+ifeq ($(filter oneshell,$(.FEATURES)),)
+$(warning GNU Make $(MAKE_VERSION) ignores .ONESHELL, so multi-line recipes such as rs-test, py-test, lint, and check fail. Use GNU Make 4.0 or newer; on macOS run `brew install make` and use `gmake`)
+endif
+
 .DEFAULT_GOAL:=help
 .ONESHELL:
 .EXPORT_ALL_VARIABLES:
@@ -695,7 +699,7 @@ bench-diff:                                         ## Compare latest benchmark 
 .PHONY: rs-bench
 rs-bench:                                           ## Run Rust Criterion benchmarks
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cd src/rs && cargo bench -p vertebra-core --features compression && cargo bench -p vertebra-http --bench server_throughput
+	@cd src/rs && cargo bench -p vertebra-core --features compression && cargo bench -p vertebra-http --bench server_throughput && cargo bench -p vertebra-http --bench sse_hub
 
 .PHONY: bench-micro
 bench-micro:                                        ## Run Python micro-benchmarks

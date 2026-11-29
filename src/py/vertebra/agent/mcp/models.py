@@ -2,10 +2,10 @@
 
 This module provides data models for tools, resources, prompts, content blocks,
 protocol version constants, and server configurations across MCP 2026-07-28 and
-legacy Streamable HTTP protocol revisions.
+session Streamable HTTP protocol revisions.
 """
 
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -14,16 +14,21 @@ from vertebra.cache._sync import _parse_url_scheme
 from vertebra.typing import FrozenBaseStruct
 
 if TYPE_CHECKING:
+    from vertebra.agent.core.context import AgentContext
     from vertebra.agent.core.identity import IdentitySource
+    from vertebra.agent.core.schema import ToolSpec
+    from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.agent.mcp.extensions import ExtensionBinding
+    from vertebra.agent.mcp.mrtr import MRTRManager
 
 __all__ = [
     "HEADER_MISMATCH",
-    "LEGACY_ONLY_METHODS",
-    "LEGACY_PROTOCOL_VERSIONS",
-    "MCP_FALLBACK_SESSION_VERSION",
     "MCP_LOG_LEVELS",
     "MCP_PROTOCOL_VERSION",
+    "MCP_SESSION_PROTOCOL_VERSION",
     "SESSION_CAPACITY_EXHAUSTED",
+    "SESSION_ONLY_METHODS",
+    "SESSION_PROTOCOL_VERSIONS",
     "SKILLS_EXTENSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "UI_EXTENSION",
@@ -31,11 +36,13 @@ __all__ = [
     "UNSUPPORTED_PROTOCOL_VERSION",
     "BlobContent",
     "ContentBlock",
+    "EmbeddedResourceContent",
     "MCPConfig",
     "MCPHttpRequest",
     "MCPHttpResponse",
     "MCPIcon",
     "MCPLogLevel",
+    "MCPTaskPromotion",
     "NegotiatedProtocol",
     "PromptArgument",
     "PromptEntry",
@@ -49,13 +56,13 @@ __all__ = [
 ]
 
 MCP_PROTOCOL_VERSION: str = "2026-07-28"
-LEGACY_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26")
-SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (MCP_PROTOCOL_VERSION, *LEGACY_PROTOCOL_VERSIONS)
-MCP_FALLBACK_SESSION_VERSION: str = "2025-11-25"
+SESSION_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26")
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (MCP_PROTOCOL_VERSION, *SESSION_PROTOCOL_VERSIONS)
+MCP_SESSION_PROTOCOL_VERSION: str = "2025-11-25"
 SKILLS_EXTENSION: str = "io.modelcontextprotocol/skills"
 UI_EXTENSION: str = "io.modelcontextprotocol/ui"
 UI_MIME_TYPE: str = "text/html;profile=mcp-app"
-LEGACY_ONLY_METHODS: frozenset[str] = frozenset(
+SESSION_ONLY_METHODS: frozenset[str] = frozenset(
     {
         "initialize",
         "ping",
@@ -67,6 +74,8 @@ LEGACY_ONLY_METHODS: frozenset[str] = frozenset(
 SESSION_CAPACITY_EXHAUSTED: int = -32000
 HEADER_MISMATCH: int = -32020
 UNSUPPORTED_PROTOCOL_VERSION: int = -32022
+
+type MCPTaskPromotion = bool | Literal["required"]
 
 type MCPLogLevel = Literal[
     "debug",
@@ -95,7 +104,7 @@ class NegotiatedProtocol(FrozenBaseStruct, frozen=True, kw_only=True):
 
     version: str
     """Negotiated MCP protocol version string."""
-    modern: bool
+    stateless: bool
     """True when operating in stateless MCP 2026-07-28 mode."""
 
 
@@ -110,6 +119,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """System-level usage instructions provided to connecting MCP clients."""
     allowed_origins: tuple[str, ...] = ()
     """Allowed HTTP `Origin` header patterns for Streamable HTTP requests; empty enforces same-origin."""
+    allowed_hosts: tuple[str, ...] = ()
+    """Exact HTTP host authorities accepted by this MCP endpoint when configured."""
     max_blob_bytes: int = 16_777_216
     """Maximum decoded payload size in bytes for binary resource and tool blobs."""
     tools_enabled: bool = True
@@ -121,7 +132,9 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     skills_enabled: bool = True
     """Expose progressive `skill://` resource catalogs and discovery tools."""
     tasks_enabled: bool = True
-    """Enable `io.modelcontextprotocol/tasks` durable async task execution."""
+    """Enable task operations when the corresponding wire binding is configured."""
+    session_task_dialect: bool = False
+    """Allow Vertebra's older tasks/get, tasks/list, tasks/cancel, and tasks/update on an established 2025-11-25 session."""
     path: str = "/mcp"
     """HTTP path where the Streamable HTTP MCP endpoint is mounted."""
     expose_well_known: bool = True
@@ -136,15 +149,15 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     identity_source: "IdentitySource | None" = None
     """Trusted IAP, mTLS, or application identity source from agent.core.identity."""
     session_ttl_seconds: float = 3600.0
-    """Time-to-live in seconds for legacy stateful MCP sessions."""
+    """Time-to-live in seconds for stateful MCP sessions."""
     max_sessions: int = 10_000
-    """Maximum number of concurrent legacy MCP sessions retained in memory."""
+    """Maximum number of concurrent MCP sessions retained in memory."""
     logging: bool = True
     """Advertise and serve MCP logging capabilities and `logging/setLevel`."""
     default_log_level: MCPLogLevel = "info"
     """Default minimum log severity assigned to newly created MCP sessions."""
     enable_get_sse: bool = True
-    """Allow legacy `GET /mcp` Server-Sent Events notification streams."""
+    """Allow session-revision `GET /mcp` Server-Sent Events notification streams."""
     sse_heartbeat_seconds: float = 15.0
     """Interval in seconds between SSE keepalive comments on idle streams."""
     max_streams_per_owner: int = 8
@@ -155,8 +168,16 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Maximum number of active resource URI subscriptions permitted per session."""
     subscription_authorizer: Callable[..., Any] | None = None
     """Optional sync or async callable authorizing resource subscription requests."""
-    ui_mime_types: tuple[str, ...] = (UI_MIME_TYPE,)
-    """Allowed MIME types for SEP-1865 ``ui://`` app resources; empty disables the UI extension."""
+    ui_mime_types: tuple[str, ...] | None = None
+    """Explicit UI MIME policy. None enables Apps for registered UI resources, and an empty tuple disables it."""
+    extensions: tuple["ExtensionBinding", ...] = ()
+    """Explicitly installed MCP protocol extension bindings."""
+    continuation: "MRTRManager | None" = None
+    """Continuation manager for stateless multi-round-trip tool, prompt, and resource operations."""
+    task_promoter: "Callable[[ToolSpec, Mapping[str, Any], AgentContext], MCPTaskPromotion | Awaitable[MCPTaskPromotion]] | None" = None
+    """Select background task execution and optionally require peer Tasks support."""
+    skill_resource_authorizer: "Callable[[AgentContext, str], bool | Awaitable[bool]] | None" = None
+    """Optional caller policy for the stateless Skills resource and manifest projection."""
     hide_app_only_tools: bool = True
     """Hide app-only tools from ``tools/list`` when caller capabilities lack the UI extension."""
     cache_url: str | None = None
@@ -191,7 +212,7 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
             raise ValueError("MCPConfig.max_subscriptions_per_session must be non-negative")
         if self.subscription_authorizer is not None and not callable(self.subscription_authorizer):
             raise TypeError("MCPConfig.subscription_authorizer must be callable")
-        for mime in self.ui_mime_types:
+        for mime in self.ui_mime_types or ():
             if not isinstance(mime, str) or not mime.strip():
                 raise ValueError("MCPConfig.ui_mime_types entries must be non-empty strings")
 
@@ -220,8 +241,8 @@ class MCPHttpResponse(FrozenBaseStruct, frozen=True, kw_only=True):
     """HTTP response headers dictionary."""
     body: bytes = b""
     """Serialized HTTP response body bytes."""
-    stream: AsyncIterator[bytes] | None = None
-    """Optional incremental byte stream for Server-Sent Events responses."""
+    stream: "StreamBody | None" = None
+    """Server-Sent Events body: a byte iterator, or a ``TopicSubscription`` on the ingress hub transport."""
 
 
 class TextContent(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=True):
@@ -257,7 +278,32 @@ class ResourceLinkContent(FrozenBaseStruct, frozen=True, kw_only=True, cache_has
     """Optional summary of the linked resource contents."""
 
 
-type ContentBlock = TextContent | BlobContent | ResourceLinkContent
+class EmbeddedResourceContent(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=True):
+    """Text or base64 resource content embedded directly in an MCP message."""
+
+    uri: str
+    mime_type: str | None = None
+    text: str | None = None
+    blob: str | None = None
+
+    def __post_init__(self) -> None:
+        """Require exactly one resource representation."""
+        if not self.uri or (self.text is None) == (self.blob is None):
+            raise ValueError("An embedded MCP resource requires a URI and exactly one content representation")
+
+    def to_mcp_dict(self) -> dict[str, Any]:
+        """Project the resource to the published MCP content block."""
+        resource = {"uri": self.uri}
+        if self.mime_type is not None:
+            resource["mimeType"] = self.mime_type
+        if self.text is not None:
+            resource["text"] = self.text
+        elif self.blob is not None:
+            resource["blob"] = self.blob
+        return {"type": "resource", "resource": resource}
+
+
+type ContentBlock = TextContent | BlobContent | ResourceLinkContent | EmbeddedResourceContent
 
 
 class ToolCallOutput(FrozenBaseStruct, frozen=True, kw_only=True):
@@ -371,8 +417,8 @@ class PromptMessage(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=True
 
     role: Literal["user", "assistant"] = "user"
     """Conversational speaker role (`"user"` or `"assistant"`)."""
-    content: TextContent | BlobContent = msgspec.field(default_factory=TextContent)
-    """Text or binary content block for the prompt message."""
+    content: ContentBlock = msgspec.field(default_factory=TextContent)
+    """Text, binary, or resource content block for the prompt message."""
 
 
 class PromptEntry(FrozenBaseStruct, frozen=True, kw_only=True):

@@ -37,7 +37,7 @@ class WellKnownAgentCardOffload(msgspec.Struct, frozen=True, gc=False, kw_only=T
         max_age: int = 300,
     ) -> WellKnownAgentCardOffload:
         """Construct an offload descriptor from an AgentCard object or dictionary."""
-        ensure_module("litestar_mcp", extra="mcp")
+        ensure_module("litestar_mcp", package="litestar-mcp")
         if hasattr(card, "model_dump_json"):
             raw_json = card.model_dump_json()
             payload = raw_json.encode("utf-8") if isinstance(raw_json, str) else bytes(raw_json)
@@ -64,7 +64,7 @@ class WellKnownAgentCardOffload(msgspec.Struct, frozen=True, gc=False, kw_only=T
         max_age: int = 300,
     ) -> WellKnownAgentCardOffload:
         """Construct an offload descriptor for canonical `/.well-known/mcp.json` discovery."""
-        ensure_module("litestar_mcp", extra="mcp")
+        ensure_module("litestar_mcp", package="litestar-mcp")
         payload = render_well_known_mcp_json(config, registry, tool_names=tool_names, skill_names=skill_names)
         digest = hashlib.sha256(payload).hexdigest()
         etag = f'"{digest}"'
@@ -79,8 +79,8 @@ class WellKnownAgentCardOffload(msgspec.Struct, frozen=True, gc=False, kw_only=T
 
     def create_response(self, connection: ASGIConnection[Any, Any, Any, Any]) -> Response[bytes]:
         """Create an HTTP 200 or 304 response with ETag and Cache-Control headers."""
-        ensure_module("litestar_mcp", extra="mcp")
-        response_mod = ensure_module("litestar.response", extra="litestar")
+        ensure_module("litestar_mcp", package="litestar-mcp")
+        response_mod = ensure_module("litestar.response", package="litestar")
         response_cls = response_mod.Response
 
         headers = {

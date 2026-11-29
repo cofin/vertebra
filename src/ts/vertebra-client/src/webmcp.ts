@@ -1,4 +1,4 @@
-import { encodeMcpHeaderValue, MCP_PROTOCOL_VERSION, parseMcpJsonRpcResponse } from "./agent/index";
+import { McpClient, type McpClientOptions } from "./agent/index";
 
 export interface WebMCPToolDescriptor {
   name: string;
@@ -55,6 +55,8 @@ export interface RegisterWebMCPOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   onConfirm?: WebMCPConfirmationHandler;
+  clientCapabilities?: McpClientOptions["clientCapabilities"];
+  inputHandlers?: McpClientOptions["inputHandlers"];
 }
 
 export interface WebMCPRegistrationError {
@@ -152,6 +154,28 @@ export async function registerWebMCPTools(
   }
 
   const defaultEndpoint = manifest.mcpEndpoint || "/mcp";
+  const clients = new Map<string, McpClient>();
+  const clientFor = (endpoint: string): McpClient => {
+    const resolved = new URL(endpoint, globalThis.location?.href).href;
+    let client = clients.get(resolved);
+    if (!client) {
+      client = new McpClient({
+        endpoint: resolved,
+        headers: resolvedOptions.headers,
+        clientCapabilities: resolvedOptions.clientCapabilities,
+        inputHandlers: resolvedOptions.inputHandlers,
+        transport: async (request) =>
+          fetchFn(request.url, {
+            method: request.method,
+            headers: request.headers,
+            body: request.body ? await request.text() : undefined,
+            signal: request.signal,
+          }),
+      });
+      clients.set(resolved, client);
+    }
+    return client;
+  };
   const candidateTools: Array<{ tool: BrowserModelContextTool; controller: AbortController }> = manifest.tools.map(
     (descriptor) => {
       const endpoint = descriptor.endpoint || defaultEndpoint;
@@ -181,36 +205,11 @@ export async function registerWebMCPTools(
               throw new Error(`WebMCP tool call '${descriptor.name}' cancelled: user confirmation declined`);
             }
           }
-          const rpcId = `webmcp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           const activeSignal = execOptions?.signal ?? toolController.signal;
-          const resp = await fetchFn(endpoint, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-              "Mcp-Method": "tools/call",
-              "Mcp-Name": encodeMcpHeaderValue(descriptor.name),
-              ...(resolvedOptions.headers ?? {}),
-            },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: rpcId,
-              method: "tools/call",
-              params: {
-                name: descriptor.name,
-                arguments: normalizedArgs,
-                _meta: {
-                  "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
-                  "io.modelcontextprotocol/clientCapabilities": {},
-                },
-              },
-            }),
+          return clientFor(endpoint).callTool(descriptor.name, normalizedArgs, {
+            inputSchema: descriptor.inputSchema,
             signal: activeSignal,
           });
-          if (!resp.ok) {
-            throw new Error(`WebMCP tool call '${descriptor.name}' failed with HTTP ${resp.status}`);
-          }
-          return await parseMcpJsonRpcResponse(resp);
         },
       };
       return { tool, controller: toolController };
@@ -270,6 +269,7 @@ export async function registerWebMCPTools(
     }
     disposed = true;
     handleController.abort();
+    clients.clear();
     if (ctx) {
       const ctxMap = activeContextRegistrations.get(ctx);
       for (const tool of registeredTools) {

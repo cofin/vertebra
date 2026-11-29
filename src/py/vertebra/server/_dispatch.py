@@ -25,12 +25,15 @@ from vertebra._vertebra import (
     STREAM_FLAG_FINAL,
     STREAM_FLAG_HEADERS_SENT,
     STREAM_FLAG_STREAMING,
+    GrpcResponseStream,
     Response,
+    TopicSubscription,
     drive_native_batch,
     submit_batch_raw,
     submit_response,
     submit_response_raw,
     submit_stream_frame,
+    submit_topic_subscription,
 )
 from vertebra._vertebra import (
     ArrowCursor as RustArrowCursor,
@@ -39,7 +42,7 @@ from vertebra.db.arrow import ArrowCursor
 from vertebra.framework._router import (
     ParamSpec,
     Route,
-    _extract_params_from_segments,
+    _compile_path_extractor,
     _parse_bool,
 )
 from vertebra.framework.di import (
@@ -71,6 +74,7 @@ __all__ = (
     "_MOUNT_HANDLER_MASK",
     "_MOUNT_INDEX_MASK",
     "_RAW_BUFFER_TYPES",
+    "_REALTIME_HANDLER_ID",
     "_ZPAGES_HANDLER_ID",
     "_AsyncErrorStub",
     "_await_async_item",
@@ -103,6 +107,7 @@ _RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
 _MOUNT_HANDLER_MASK = 0xFFFF_0000_0000_0000
 _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
+_REALTIME_HANDLER_ID: int = 0xFFFE_0000_0000_0002
 _SCALAR_QUERY_TYPES: dict[type[Any], Callable[[str], Any]] = {
     str: str,
     int: int,
@@ -355,16 +360,17 @@ def compile_handler_spec(
         )
 
     compiled_plans = tuple(param_plans)
+    path_extractor = _compile_path_extractor(segments)
 
     def _resolve_sync_args(
         request: Any,
         _plans: tuple[_CompiledParamPlan, ...] = compiled_plans,
-        _segments: tuple[str | ParamSpec, ...] = segments,
+        _read_path_params: Callable[[Any], dict[str, Any]] = path_extractor,
         _needs_path: bool = needs_path_params,
         _needs_query: bool = needs_query_map,
         _container: Container | None = bound_container,
     ) -> tuple[Any, ...]:
-        path_map = _extract_params_from_segments(_segments, getattr(request, "path", "/")) if _needs_path else {}
+        path_map = _read_path_params(request) if _needs_path else {}
         query_map = _parse_query_dict(getattr(request, "query", None)) if _needs_query else {}
         req_cache: dict[str, Any] = {}
         args: list[Any] = []
@@ -390,14 +396,14 @@ def compile_handler_spec(
             request: Any,
             _h: Any = handler,
             _plans: tuple[_CompiledParamPlan, ...] = compiled_plans,
-            _segments: tuple[str | ParamSpec, ...] = segments,
+            _read_path_params: Callable[[Any], dict[str, Any]] = path_extractor,
             _needs_path: bool = needs_path_params,
             _needs_query: bool = needs_query_map,
             _guards: tuple[Callable[..., Any], ...] = guards,
             _container: Container | None = bound_container,
             _has_gen: bool = has_gen_di,
         ) -> Any:
-            path_map = _extract_params_from_segments(_segments, getattr(request, "path", "/")) if _needs_path else {}
+            path_map = _read_path_params(request) if _needs_path else {}
             query_map = _parse_query_dict(getattr(request, "query", None)) if _needs_query else {}
             if _guards:
                 _enforce_guards_sync(_guards, request, _container, path_map)
@@ -441,14 +447,14 @@ def compile_handler_spec(
             request: Any,
             _h: Any = handler,
             _plans: tuple[_CompiledParamPlan, ...] = compiled_plans,
-            _segments: tuple[str | ParamSpec, ...] = segments,
+            _read_path_params: Callable[[Any], dict[str, Any]] = path_extractor,
             _needs_path: bool = needs_path_params,
             _needs_query: bool = needs_query_map,
             _guards: tuple[Callable[..., Any], ...] = guards,
             _container: Container | None = bound_container,
             _has_di: bool = has_di_params,
         ) -> Any:
-            path_map = _extract_params_from_segments(_segments, getattr(request, "path", "/")) if _needs_path else {}
+            path_map = _read_path_params(request) if _needs_path else {}
             query_map = _parse_query_dict(getattr(request, "query", None)) if _needs_query else {}
             if _guards:
                 _enforce_guards_sync(_guards, request, _container, path_map)
@@ -487,14 +493,14 @@ def compile_handler_spec(
         _h: Any = handler,
         _h_is_async: bool = handler_is_async,
         _plans: tuple[_CompiledParamPlan, ...] = compiled_plans,
-        _segments: tuple[str | ParamSpec, ...] = segments,
+        _read_path_params: Callable[[Any], dict[str, Any]] = path_extractor,
         _needs_path: bool = needs_path_params,
         _needs_query: bool = needs_query_map,
         _guards: tuple[Callable[..., Any], ...] = guards,
         _container: Container | None = bound_container,
         _has_di: bool = has_di_params,
     ) -> Any:
-        path_map = _extract_params_from_segments(_segments, getattr(request, "path", "/")) if _needs_path else {}
+        path_map = _read_path_params(request) if _needs_path else {}
         query_map = _parse_query_dict(getattr(request, "query", None)) if _needs_query else {}
         if _guards:
             await _enforce_guards_async(_guards, request, _container, path_map)
@@ -2033,7 +2039,25 @@ def _dispatch_special_return(
     status_code: int = 200,
     stream_submitter: Callable[..., None] | None = None,
 ) -> bool | Coroutine[Any, Any, None]:
-    """Handle Arrow, StreamingStorageResponse, unary tuples, or sync/async streaming returns."""
+    """Handle gRPC streams, Arrow, StreamingStorageResponse, unary tuples, or sync/async streaming returns."""
+    if type(raw) is GrpcResponseStream:
+        if not raw.finished:
+            raw.finish(13, "handler returned an unfinished stream")
+        return True
+    raw_type = type(raw)
+    if raw_type is TopicSubscription:
+        submit_topic_subscription(request_id, raw, status_code)
+        return True
+    if raw_type is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+        hub_status, hub_headers, subscription = raw
+        if (
+            isinstance(hub_status, int)
+            and not isinstance(hub_status, bool)
+            and 100 <= hub_status <= 599
+            and _is_valid_response_headers(hub_headers)
+        ):
+            submit_topic_subscription(request_id, subscription, hub_status, _normalize_header_pairs(hub_headers))
+            return True
     if _is_async_storage_response(raw):
         return _submit_async_storage_response(raw, request_id, vr_cls, submit)
 

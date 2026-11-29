@@ -20,26 +20,18 @@ if TYPE_CHECKING:
     from django.db.backends.base.operations import BaseDatabaseOperations
     from django.db.backends.base.schema import BaseDatabaseSchemaEditor
 else:
-    BaseDatabaseWrapper = ensure_module(
-        "django.db.backends.base.base", package="django", extra="django"
-    ).BaseDatabaseWrapper
-    BaseDatabaseClient = ensure_module(
-        "django.db.backends.base.client", package="django", extra="django"
-    ).BaseDatabaseClient
-    BaseDatabaseCreation = ensure_module(
-        "django.db.backends.base.creation", package="django", extra="django"
-    ).BaseDatabaseCreation
-    BaseDatabaseFeatures = ensure_module(
-        "django.db.backends.base.features", package="django", extra="django"
-    ).BaseDatabaseFeatures
+    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
+    BaseDatabaseClient = ensure_module("django.db.backends.base.client", package="django").BaseDatabaseClient
+    BaseDatabaseCreation = ensure_module("django.db.backends.base.creation", package="django").BaseDatabaseCreation
+    BaseDatabaseFeatures = ensure_module("django.db.backends.base.features", package="django").BaseDatabaseFeatures
     BaseDatabaseIntrospection = ensure_module(
-        "django.db.backends.base.introspection", package="django", extra="django"
+        "django.db.backends.base.introspection", package="django"
     ).BaseDatabaseIntrospection
     BaseDatabaseOperations = ensure_module(
-        "django.db.backends.base.operations", package="django", extra="django"
+        "django.db.backends.base.operations", package="django"
     ).BaseDatabaseOperations
     BaseDatabaseSchemaEditor = ensure_module(
-        "django.db.backends.base.schema", package="django", extra="django"
+        "django.db.backends.base.schema", package="django"
     ).BaseDatabaseSchemaEditor
 
 __all__ = ("DatabaseWrapper",)
@@ -61,7 +53,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
 
     def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
         """Initialize Cloud Spanner DatabaseWrapper with settings dictionary and alias."""
-        ensure_module("django_spanner.base", package="django-google-spanner", extra="django-spanner")
+        ensure_module("django_spanner.base", package="django-google-spanner")
         BaseDatabaseWrapper.__init__(self, settings_dict, alias=alias)
         DatabaseWrapperMixin.__init__(self, settings_dict, alias=alias)
 

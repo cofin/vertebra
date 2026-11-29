@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from vertebra.cache._sync import (
+    _APPEND_CAPPED_SCRIPT,
+    _CAPPED_PROBES,
     _OBJECT_SCHEMES,
+    _READ_CAPPED_SCRIPT,
     _REDIS_SCHEMES,
     _SHM_MAX_KEY_BYTES,
     _SHM_MAX_VALUE_BYTES,
     _VALKEY_SCHEMES,
     SyncCacheStore,
     _BaseCacheStore,
+    _capped_driver_keys,
+    _capped_head_key,
+    _capped_slot_key,
+    _decode_capped_head,
+    _decode_capped_reply,
     _decode_envelope,
     _encode_envelope,
     _encode_shm_key,
@@ -24,10 +32,11 @@ from vertebra.cache._sync import (
     _resolve_px_ms,
 )
 from vertebra.cache._types import CacheStats
+from vertebra.typing import PreconditionError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 
     from vertebra.db.adapters.redis._async import AsyncRedisDriver
     from vertebra.db.adapters.valkey._async import AsyncValkeyDriver
@@ -315,6 +324,89 @@ class AsyncCacheStore(_BaseCacheStore):
         if self._store is not None:
             await self._store_delete_prefix("")
 
+    async def append_capped(
+        self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
+    ) -> int:
+        """Append ``value`` to the bounded log at ``key``; see ``SyncCacheStore.append_capped``.
+
+        Raises:
+            ValueError: If ``maxlen`` is less than ``1`` or the store is ``shm://``.
+        """
+        self._check_capped(maxlen)
+        effective_ttl = self._effective_ttl(ttl)
+        if effective_ttl is not None and effective_ttl <= 0:
+            return 0
+        if self._state is not None:
+            return self._state.append_capped(key, value, maxlen, effective_ttl)
+        if self._driver is not None:
+            px = _resolve_px_ms(effective_ttl) if effective_ttl is not None else 0
+            return int(
+                await self._driver.eval_script(
+                    _APPEND_CAPPED_SCRIPT,
+                    _capped_driver_keys(self._driver_key(key)),
+                    (value, maxlen, px, channel or ""),
+                )
+            )
+        return await self._store_append_capped(key, value, maxlen, effective_ttl)
+
+    async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        """Return the last sequence and retained entries of the log at ``key``, oldest first.
+
+        Raises:
+            ValueError: If the store is ``shm://``.
+        """
+        self._check_capped()
+        if self._state is not None:
+            return self._state.read_capped(key)
+        if self._driver is not None:
+            reply = await self._driver.eval_script(_READ_CAPPED_SCRIPT, _capped_driver_keys(self._driver_key(key)), ())
+            return _decode_capped_reply(reply)
+        return await self._store_read_capped(key)
+
+    async def delete_capped(self, key: str) -> bool:
+        """Delete the log at ``key`` and its sequence, returning whether the log existed.
+
+        Raises:
+            ValueError: If the store is ``shm://``.
+        """
+        self._check_capped()
+        if self._state is not None:
+            return self._state.delete_capped(key)
+        if self._driver is not None:
+            log_key, seq_key = _capped_driver_keys(self._driver_key(key))
+            return bool(await self._driver.execute_command("DEL", log_key, seq_key))
+        return await self._store_delete_capped(key)
+
+    async def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
+        """Yield ``(channel, payload)`` for every message on channels matching ``pattern``.
+
+        One pattern subscription runs on the store's Redis or Valkey connection and
+        awaits through the driver's notifier, without polling. ``pattern`` is used
+        verbatim; the caller applies its own prefix.
+
+        Raises:
+            ValueError: If the store is not Redis or Valkey.
+        """
+        if self._driver is None:
+            raise ValueError("relay_listener requires a redis or valkey cache URL")
+        if self._scheme in _VALKEY_SCHEMES:
+            notify = ensure_module(
+                "vertebra.db.adapters.valkey.notify", package="vertebra-core[valkey]", extra="valkey"
+            )
+            source: Any = notify.AsyncValkeyNotificationSource(
+                driver=self._driver, config=notify.ValkeyNotifyConfig(patterns=(pattern,))
+            )
+        else:
+            notify = ensure_module("vertebra.db.adapters.redis.notify", package="vertebra-core[redis]", extra="redis")
+            source = notify.AsyncRedisNotificationSource(
+                driver=self._driver, config=notify.RedisNotifyConfig(patterns=(pattern,))
+            )
+        try:
+            async for event in source.listen():
+                yield event.channel, event.payload
+        finally:
+            await source.aclose()
+
     async def stats(self) -> CacheStats:
         """Return a snapshot of hit, miss, eviction, expiration, size, and capacity metrics."""
         return self._stats_snapshot()
@@ -428,12 +520,10 @@ class AsyncCacheStore(_BaseCacheStore):
                 res = await self._driver.execute_command("SET", dkey, value, "NX")
             return res is not None and res is not False
         if self._store is not None:
-            if await self._store_get(key) is not None:
-                return False
             if effective_ttl is not None and effective_ttl <= 0:
-                return True
-            await self._store_put(key, value, effective_ttl)
-            return True
+                return await self._store_get(key) is None
+            deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
+            return await self._store_create(key, _encode_envelope(value, deadline))
         return False
 
     async def _delete_l2(self, key: str) -> bool:
@@ -501,18 +591,28 @@ class AsyncCacheStore(_BaseCacheStore):
         return new_val, remaining
 
     async def _store_get(self, key: str) -> tuple[float | None, bytes] | None:
-        assert self._store is not None
-        store_key = _object_store_key(self._ns_dir, key)
-        try:
-            raw = await self._store.get(store_key)
-        except FileNotFoundError:
+        """Return ``(deadline, payload)`` for a live object, treating an expired one as missing.
+
+        The read path never deletes: an expired object stays until a conditional create
+        reclaims it, so a concurrent writer's fresh object is never removed.
+        """
+        found = await self._store_get_any(key)
+        if found is None:
             return None
-        deadline, payload = _decode_envelope(raw)
+        deadline, payload = found
         if deadline is not None and self._clock() >= deadline:
-            await self._store.delete(store_key)
             self._expirations += 1
             return None
         return deadline, payload
+
+    async def _store_get_any(self, key: str) -> tuple[float | None, bytes] | None:
+        """Return ``(deadline, payload)`` for ``key`` whether or not its deadline has passed."""
+        assert self._store is not None
+        try:
+            raw = await self._store.get(_object_store_key(self._ns_dir, key))
+        except FileNotFoundError:
+            return None
+        return _decode_envelope(raw)
 
     async def _store_put(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
@@ -522,6 +622,94 @@ class AsyncCacheStore(_BaseCacheStore):
         assert self._store is not None
         store_key = _object_store_key(self._ns_dir, key)
         await self._store.put(store_key, _encode_envelope(value, deadline))
+
+    async def _store_create(self, key: str, envelope: bytes) -> bool:
+        """Create ``key`` only when absent or expired, returning whether this call created it.
+
+        An existing object is replaced only through an ``if_match`` put against the ETag of
+        the expired version that was read, so of two writers reclaiming one expired object
+        exactly one succeeds and the other's fresh object is never overwritten or deleted.
+        """
+        assert self._store is not None
+        store_key = _object_store_key(self._ns_dir, key)
+        for _ in range(2):
+            try:
+                await self._store.put(store_key, envelope, if_not_exists=True)
+            except FileExistsError:
+                pass
+            else:
+                return True
+            try:
+                etag = (await self._store.head(store_key)).etag
+                raw = await self._store.get(store_key)
+            except FileNotFoundError:
+                continue
+            deadline, _ = _decode_envelope(raw)
+            if etag is None or deadline is None or self._clock() < deadline:
+                return False
+            try:
+                await self._store.put(store_key, envelope, if_match=etag)
+            except (PreconditionError, FileNotFoundError, FileExistsError):
+                return False
+            return True
+        return False
+
+    async def _store_capped_head(self, key: str) -> tuple[int, int] | None:
+        found = await self._store_get(_capped_head_key(key))
+        return None if found is None else _decode_capped_head(found[1])
+
+    async def _store_capped_top(self, key: str, head_seq: int) -> int:
+        top = head_seq
+        for _ in range(_CAPPED_PROBES):
+            if await self._store_get(_capped_slot_key(key, top + 1)) is None:
+                break
+            top += 1
+        return top
+
+    async def _store_append_capped(self, key: str, value: bytes, maxlen: int, effective_ttl: float | None) -> int:
+        deadline = (self._clock() + effective_ttl) if effective_ttl is not None else None
+        head = await self._store_capped_head(key)
+        seq = head[0] + 1 if head is not None else 1
+        envelope = _encode_envelope(value, deadline)
+        for _ in range(_CAPPED_PROBES):
+            if await self._store_create(_capped_slot_key(key, seq), envelope):
+                break
+            seq += 1
+        else:
+            raise RuntimeError(f"capped log {key!r} found no free slot after {_CAPPED_PROBES} probes")
+        await self._store_put_deadline(_capped_head_key(key), f"{seq}:{maxlen}".encode("ascii"), deadline)
+        if seq > maxlen:
+            await self._store_delete(_capped_slot_key(key, seq - maxlen))
+        return seq
+
+    async def _store_read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        head = await self._store_capped_head(key)
+        if head is None:
+            return 0, []
+        last = await self._store_capped_top(key, head[0])
+        entries: list[bytes] = []
+        for seq in range(last, max(0, last - head[1]), -1):
+            found = await self._store_get_any(_capped_slot_key(key, seq))
+            if found is None:
+                break
+            entries.append(found[1])
+        entries.reverse()
+        return last, entries
+
+    async def _store_delete_capped(self, key: str) -> bool:
+        head = await self._store_capped_head(key)
+        if head is None:
+            return False
+        last = await self._store_capped_top(key, head[0])
+        for seq in range(max(1, last - head[1] + 1), last + 1):
+            await self._store_delete(_capped_slot_key(key, seq))
+        await self._store_delete(_capped_head_key(key))
+        return True
+
+    async def _store_delete(self, key: str) -> None:
+        """Delete the object behind ``key`` regardless of its deadline."""
+        assert self._store is not None
+        await self._store.delete(_object_store_key(self._ns_dir, key))
 
     async def _store_delete_prefix(self, prefix: str) -> int:
         assert self._store is not None

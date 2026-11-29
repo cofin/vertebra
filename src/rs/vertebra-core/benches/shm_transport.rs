@@ -68,7 +68,9 @@ fn bench_batch_snapshot_serde(c: &mut Criterion) {
             .map(|i| TransportNode {
                 method_tag: 0,
                 http_version_tag: 1,
-                _pad: [0; 2],
+                request_flags: 0,
+                _pad: 0,
+                path_params_len: 0,
                 handler_id: i as u64,
                 correlation_id: i as u64 + 1000,
                 path_offset: 0,
@@ -145,7 +147,9 @@ fn bench_transport_parity(c: &mut Criterion) {
         .map(|i| TransportNode {
             method_tag: 0,
             http_version_tag: 1,
-            _pad: [0; 2],
+            request_flags: 0,
+            _pad: 0,
+            path_params_len: 0,
             handler_id: i,
             correlation_id: i + 100,
             path_offset: 0,

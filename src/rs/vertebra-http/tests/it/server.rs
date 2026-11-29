@@ -14,7 +14,6 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::BRIDGE_TEST_LOCK as TEST_LOCK;
 use vertebra_core::bridge::{BatchBridge, BridgeResponse};
 use vertebra_http::{
     backpressure::BackpressureConfig,
@@ -180,7 +179,7 @@ async fn spawn_test_server_with(bp: Option<BackpressureConfig>) -> TestServer {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_http11_hello() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
     let client = http_client();
     let resp = client
@@ -195,7 +194,7 @@ async fn test_http11_hello() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_http11_not_found() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
     let client = http_client();
     let resp = client
@@ -210,7 +209,7 @@ async fn test_http11_not_found() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_server_accepts_multiple_requests() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
     let client = http_client();
     for _ in 0..10 {
@@ -227,7 +226,7 @@ async fn test_server_accepts_multiple_requests() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_health_endpoint_reports_snapshot() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     let bp = BackpressureConfig {
         max_in_flight: 4,
         max_queue_depth: 4,
@@ -270,7 +269,7 @@ async fn test_health_endpoint_reports_snapshot() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_health_endpoint_works_without_backpressure() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
     let client = http_client();
     let resp = client
@@ -407,7 +406,7 @@ async fn test_server_executes_rust_cors_compression_and_static_mounts() {
     use vertebra_http::config::StaticMountConfig;
     use vertebra_http::cors::CorsOffloadConfig;
 
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -635,7 +634,7 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
     use vertebra_http::payload::PayloadLimits;
     use vertebra_http::profile::ProfileConfig;
 
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -710,16 +709,18 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
             bearer_token: Some("secret-prof-token".to_string()),
         },
         access_log: Some(AccessLogFormat::Json),
-        discovery: std::collections::HashMap::from([
-            (
-                "/.well-known/agent-card.json".to_string(),
-                r#"{"name":"vertebra-agent","version":"1.0"}"#.to_string(),
-            ),
-            (
-                "/.well-known/mcp.json".to_string(),
-                r#"{"mcpVersion":"2026-07-28"}"#.to_string(),
-            ),
-        ]),
+        discovery: vec![
+            vertebra_http::discovery::DiscoveryDocumentConfig {
+                path: "/.well-known/agent-card.json".to_string(),
+                body: r#"{"name":"vertebra-agent","version":"1.0"}"#.to_string(),
+                ..Default::default()
+            },
+            vertebra_http::discovery::DiscoveryDocumentConfig {
+                path: "/.well-known/mcp.json".to_string(),
+                body: r#"{"mcpVersion":"2026-07-28"}"#.to_string(),
+                ..Default::default()
+            },
+        ],
         ..ServerConfig::default()
     });
 
@@ -848,9 +849,11 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
 
 #[cfg(not(feature = "http3"))]
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_run_with_listener_fails_loud_without_http3_feature() {
     use vertebra_http::config::TlsConfig;
     use vertebra_http::http3::Http3Config;
+    let _guard = crate::lock_bridge();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cfg = Arc::new(ServerConfig {
@@ -1478,7 +1481,7 @@ async fn test_handle_with_peer_forwards_client_ip_to_access_logger() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_batch_bridge_publish_pubsub_delivers_sse_event() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
     let client = http_client();
 
@@ -1525,7 +1528,7 @@ async fn test_server_enforces_multipart_limits_and_boundary_before_worker_dispat
     use std::sync::atomic::AtomicUsize;
     use vertebra_http::multipart::MultipartLimits;
 
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 

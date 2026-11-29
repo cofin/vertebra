@@ -1,6 +1,27 @@
 import { BoundedKeySet } from "./internal/lru_set";
 import { ReconnectScheduler } from "./internal/reconnect";
 
+export type WebSocketBinaryFrame = ArrayBuffer | ArrayBufferView;
+
+/** Socket interface implemented by browser WebSockets and native adapters. */
+export type WebSocketConnection = Pick<
+  WebSocket,
+  "readyState" | "protocol" | "binaryType" | "onopen" | "onclose" | "onerror" | "onmessage" | "send" | "close"
+>;
+
+export interface WebSocketConnectOptions {
+  protocols?: string | string[];
+  headers: Readonly<Record<string, string>>;
+  signal: AbortSignal;
+  redirect: "error";
+}
+
+/** Native adapter that must honor aborts and reject upgrade redirects. */
+export type WebSocketConnector = (
+  url: string,
+  options: WebSocketConnectOptions,
+) => WebSocketConnection | Promise<WebSocketConnection>;
+
 export interface WebSocketClientOptions {
   protocols?: string | string[];
   heartbeatIntervalMs?: number;
@@ -8,6 +29,23 @@ export interface WebSocketClientOptions {
   maxReconnectAttempts?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** Time a connection must stay open before reconnect attempts reset. Defaults to 5 seconds; 0 resets on open. */
+  stableConnectionMs?: number;
+  /** Mint a one-use browser ticket per attempt. Return null to stop until explicitly reconnected. */
+  getAuthTicket?: (signal: AbortSignal) => string | null | Promise<string | null>;
+  /** Supply the current token to a native connector that supports Authorization headers. */
+  getAccessToken?: (signal: AbortSignal) => string | null | Promise<string | null>;
+  connectSocket?: WebSocketConnector;
+  /** HTTP API origin authorized to receive credentials for this socket. */
+  authOrigin?: string;
+  allowInsecureLoopback?: boolean;
+  /** Bound ticket acquisition and the upgrade together. Managed connections default to 30 seconds. */
+  connectTimeoutMs?: number;
+  onConnectionChange?: (connected: boolean) => void;
+  /** Enable binary frame mode instead of the JSON PubSub protocol. */
+  onBinaryMessage?: (frame: WebSocketBinaryFrame) => void;
+  /** Build the binary-mode liveness probe, sent each quiet heartbeat interval. The server must answer it. */
+  binaryHeartbeat?: () => WebSocketBinaryFrame;
 }
 
 export interface PubSubWireFrame<T = unknown> {
@@ -22,41 +60,69 @@ export interface PubSubWireFrame<T = unknown> {
 }
 
 type TopicCallback<T = unknown> = (data: T, frame: PubSubWireFrame<T>) => void;
+interface ConnectionAttempt {
+  controller: AbortController;
+  timeout: ReturnType<typeof setTimeout> | null;
+}
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 20;
 const DEFAULT_BASE_DELAY_MS = 1000;
 const DEFAULT_MAX_DELAY_MS = 30_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const MAX_IDEMPOTENCY_KEYS = 1024;
+const LIVESTATE_SUBPROTOCOL = "vertebra.livestate.v1";
+const TICKET_SUBPROTOCOL_PREFIX = "vertebra.ticket.";
+const OPEN = 1;
+const CLOSED = 3;
 
 export class WebSocketClient {
   private readonly url: string;
-  private readonly protocols?: string | string[];
+  private readonly options: WebSocketClientOptions;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly reconnect: ReconnectScheduler;
 
-  private ws: WebSocket | null = null;
+  private ws: WebSocketConnection | null = null;
+  private attempt: ConnectionAttempt | null = null;
+  private reconnectPending = false;
   private connected = false;
   private manuallyClosed = false;
   private negotiatedSubprotocol = "";
   private heartbeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastInboundAt = 0;
 
   private subscriptions = new Map<string, Set<TopicCallback>>();
   private lastEventIds = new Map<string, string>();
   private seenIdempotencyKeys = new BoundedKeySet(MAX_IDEMPOTENCY_KEYS);
 
   constructor(url: string, options: WebSocketClientOptions = {}) {
-    this.url = url;
-    this.protocols = options.protocols;
+    if (options.getAccessToken && (!options.connectSocket || !options.authOrigin || options.getAuthTicket)) {
+      throw new TypeError("Native WebSocket bearer authentication requires a connector and API origin");
+    }
+    if (applicationProtocols(options.protocols).some((protocol) => protocol.startsWith(TICKET_SUBPROTOCOL_PREFIX))) {
+      throw new TypeError("WebSocket ticket subprotocols are reserved");
+    }
+    if (
+      options.connectTimeoutMs !== undefined &&
+      (!Number.isFinite(options.connectTimeoutMs) || options.connectTimeoutMs <= 0)
+    ) {
+      throw new TypeError("WebSocket connection timeout must be finite and positive");
+    }
+    this.url = options.getAuthTicket || options.getAccessToken ? validateAuthTarget(url, options) : url;
+    this.options = {
+      ...options,
+      protocols: Array.isArray(options.protocols) ? [...options.protocols] : options.protocols,
+    };
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
     this.reconnect = new ReconnectScheduler(
       options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS,
       options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS,
       options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
+      options.stableConnectionMs,
     );
   }
 
@@ -77,6 +143,9 @@ export class WebSocketClient {
 
   /** Subscribe to `topic`. Lazy-connects on first subscription and returns an unsubscribe closure. */
   subscribe<T = unknown>(topic: string, callback: TopicCallback<T>): () => void {
+    if (this.options.onBinaryMessage) {
+      throw new TypeError("Binary WebSocket connections operate on an explicitly bound route");
+    }
     let subs = this.subscriptions.get(topic);
     const isNewTopic = !subs;
     if (!subs) {
@@ -88,7 +157,7 @@ export class WebSocketClient {
     };
     subs.add(wrapped);
 
-    if (!this.ws && typeof WebSocket !== "undefined") {
+    if (!this.ws) {
       this.connect();
     } else if (this.connected && isNewTopic) {
       this.sendSubscribeFrame(topic);
@@ -100,6 +169,7 @@ export class WebSocketClient {
       current.delete(wrapped);
       if (current.size === 0) {
         this.subscriptions.delete(topic);
+        this.lastEventIds.delete(topic);
         if (this.connected) {
           this.sendFrame({ type: "unsubscribe", topic, channels: [topic] });
         }
@@ -123,53 +193,177 @@ export class WebSocketClient {
 
   /** Explicitly open the WebSocket connection. */
   connect(): void {
-    if (typeof WebSocket === "undefined") return;
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    if (!this.options.connectSocket && typeof WebSocket === "undefined") return;
+    if (this.attempt || this.reconnectPending) return;
 
     this.manuallyClosed = false;
-    try {
-      this.ws = this.protocols !== undefined ? new WebSocket(this.url, this.protocols) : new WebSocket(this.url);
-
-      this.ws.onopen = () => {
-        this.connected = true;
-        this.reconnect.reset();
-        this.negotiatedSubprotocol = this.ws?.protocol ?? "";
-        this.startHeartbeat();
-        for (const topic of this.subscriptions.keys()) {
-          this.sendSubscribeFrame(topic);
-        }
-      };
-
-      this.ws.onmessage = (event: MessageEvent) => {
-        this.resetHeartbeatTimeout();
-        this.handleIncomingMessage(event.data);
-      };
-
-      this.ws.onclose = (event: CloseEvent) => {
-        this.ws = null;
-        this.connected = false;
-        this.stopHeartbeat();
-        if (!this.manuallyClosed && event.code !== 1000 && this.subscriptions.size > 0) {
-          this.reconnect.schedule(() => this.connect());
-        }
-      };
-
-      this.ws.onerror = () => {};
-    } catch {
-      this.reconnect.schedule(() => this.connect());
+    const attempt: ConnectionAttempt = { controller: new AbortController(), timeout: null };
+    this.attempt = attempt;
+    const managed = this.options.getAuthTicket || this.options.connectSocket;
+    const timeoutMs = this.options.connectTimeoutMs ?? (managed ? DEFAULT_CONNECT_TIMEOUT_MS : undefined);
+    if (timeoutMs !== undefined) {
+      attempt.timeout = setTimeout(() => this.failAttempt(attempt), timeoutMs);
     }
+    if (managed) {
+      void this.openManaged(attempt)
+        .then((socket) => {
+          if (socket) this.attachSocket(attempt, socket);
+          else this.endAttempt(attempt);
+        })
+        .catch(() => this.failAttempt(attempt));
+      return;
+    }
+    try {
+      this.attachSocket(attempt, this.openBrowserSocket(this.options.protocols));
+    } catch {
+      this.failAttempt(attempt);
+    }
+  }
+
+  /** Send a binary frame on the active connection. Return false if disconnected. */
+  sendBinary(frame: WebSocketBinaryFrame): boolean {
+    const ws = this.ws;
+    if (!this.connected || ws?.readyState !== OPEN) return false;
+    ws.send(frame);
+    return true;
   }
 
   /** Close the WebSocket connection and stop reconnection and heartbeat timers. */
   close(): void {
     this.manuallyClosed = true;
     this.reconnect.cancel();
-    this.stopHeartbeat();
-    if (this.ws) {
-      this.ws.close(1000);
-      this.ws = null;
+    this.reconnectPending = false;
+    if (this.attempt) {
+      this.endAttempt(this.attempt, 1000);
     }
+  }
+
+  private async openManaged(attempt: ConnectionAttempt): Promise<WebSocketConnection | null> {
+    const { signal } = attempt.controller;
+    let protocols = this.options.protocols;
+    const headers: Record<string, string> = {};
+    if (this.options.getAuthTicket) {
+      const ticket = await this.options.getAuthTicket(signal);
+      signal.throwIfAborted();
+      if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{1,512}$/.test(ticket)) return null;
+      const accepted = applicationProtocols(protocols);
+      if (!accepted.includes(LIVESTATE_SUBPROTOCOL)) accepted.push(LIVESTATE_SUBPROTOCOL);
+      protocols = [...accepted, `${TICKET_SUBPROTOCOL_PREFIX}${ticket}`];
+    } else if (this.options.getAccessToken) {
+      const token = await this.options.getAccessToken(signal);
+      signal.throwIfAborted();
+      if (!token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) return null;
+      headers.Authorization = `Bearer ${token}`;
+    }
+    if (this.options.connectSocket) {
+      return this.options.connectSocket(this.url, { protocols, headers, signal, redirect: "error" });
+    }
+    return this.openBrowserSocket(protocols);
+  }
+
+  private openBrowserSocket(protocols?: string | string[]): WebSocket {
+    return protocols === undefined ? new WebSocket(this.url) : new WebSocket(this.url, protocols);
+  }
+
+  private attachSocket(attempt: ConnectionAttempt, socket: WebSocketConnection): void {
+    if (this.attempt !== attempt) {
+      closeSocket(socket, 1000);
+      return;
+    }
+    this.ws = socket;
+    if (this.options.onBinaryMessage) socket.binaryType = "arraybuffer";
+    const onOpen = () => {
+      if (this.attempt !== attempt || this.connected) return;
+      const protocol = socket.protocol;
+      const invalidTicketProtocol =
+        this.options.getAuthTicket &&
+        protocol !== LIVESTATE_SUBPROTOCOL &&
+        !applicationProtocols(this.options.protocols).includes(protocol);
+      if (protocol.startsWith(TICKET_SUBPROTOCOL_PREFIX) || invalidTicketProtocol) {
+        this.endAttempt(attempt, 1000);
+        return;
+      }
+      this.clearTimeout(attempt);
+      this.reconnect.opened();
+      this.negotiatedSubprotocol = protocol;
+      this.connected = true;
+      this.lastInboundAt = 0;
+      if (this.options.onBinaryMessage) {
+        if (this.options.binaryHeartbeat) this.startHeartbeat(attempt);
+      } else {
+        this.startHeartbeat(attempt);
+        for (const topic of this.subscriptions.keys()) {
+          this.sendSubscribeFrame(topic);
+        }
+      }
+      this.options.onConnectionChange?.(true);
+    };
+    socket.onopen = onOpen;
+    socket.onmessage = (event) => {
+      if (this.attempt !== attempt || !this.connected) return;
+      this.lastInboundAt = Date.now();
+      if (this.heartbeatTimeoutTimer !== null) this.resetHeartbeatTimeout(attempt);
+      if (this.options.onBinaryMessage) {
+        if (event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data)) {
+          this.options.onBinaryMessage(event.data);
+        }
+      } else {
+        this.handleIncomingMessage(event.data);
+      }
+    };
+    socket.onclose = (event) => {
+      const reconnect =
+        this.subscriptions.size > 0 ||
+        this.options.onBinaryMessage ||
+        this.options.getAuthTicket ||
+        this.options.connectSocket;
+      if (this.endAttempt(attempt) && event.code !== 1000 && reconnect) this.scheduleReconnect();
+    };
+    socket.onerror = null;
+    if (socket.readyState === OPEN) onOpen();
+    else if (socket.readyState === CLOSED) this.failAttempt(attempt);
+  }
+
+  private clearTimeout(attempt: ConnectionAttempt): void {
+    if (attempt.timeout !== null) {
+      clearTimeout(attempt.timeout);
+      attempt.timeout = null;
+    }
+  }
+
+  private endAttempt(attempt: ConnectionAttempt, closeCode?: number): boolean {
+    if (this.attempt !== attempt) return false;
+    this.attempt = null;
+    this.clearTimeout(attempt);
+    this.reconnect.closed();
+    this.stopHeartbeat();
+    const socket = this.ws;
+    this.ws = null;
+    const wasConnected = this.connected;
     this.connected = false;
+    this.negotiatedSubprotocol = "";
+    if (socket) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onclose = null;
+      socket.onerror = null;
+      if (closeCode !== undefined) closeSocket(socket, closeCode);
+    }
+    attempt.controller.abort();
+    if (wasConnected) this.options.onConnectionChange?.(false);
+    return true;
+  }
+
+  private failAttempt(attempt: ConnectionAttempt): void {
+    if (this.endAttempt(attempt, 1000)) this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.manuallyClosed || this.attempt || this.reconnectPending) return;
+    this.reconnectPending = this.reconnect.schedule(() => {
+      this.reconnectPending = false;
+      this.connect();
+    });
   }
 
   private sendSubscribeFrame(topic: string): void {
@@ -183,7 +377,7 @@ export class WebSocketClient {
   }
 
   private sendFrame(frame: PubSubWireFrame): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.connected && this.ws?.readyState === OPEN && !this.options.onBinaryMessage) {
       this.ws.send(JSON.stringify(frame));
     }
   }
@@ -196,6 +390,7 @@ export class WebSocketClient {
     } catch {
       return;
     }
+    if (!frame || typeof frame !== "object" || typeof frame.type !== "string") return;
 
     if (frame.type === "ping") {
       this.sendFrame({ type: "pong" });
@@ -212,34 +407,47 @@ export class WebSocketClient {
     const topic = frame.topic ?? frame.channel;
     if (!topic) return;
 
+    const callbacks = this.subscriptions.get(topic);
+    if (!callbacks) return;
+
     if (frame.eventId !== undefined && frame.eventId !== null) {
       this.lastEventIds.set(topic, String(frame.eventId));
     }
-
-    const callbacks = this.subscriptions.get(topic);
-    if (callbacks) {
-      for (const cb of callbacks) {
-        cb(frame.data, frame);
-      }
+    for (const cb of callbacks) {
+      cb(frame.data, frame);
     }
   }
 
-  private startHeartbeat(): void {
+  /** Start the liveness interval and timeout. Binary mode probes only after an interval with no inbound frame. */
+  private startHeartbeat(attempt: ConnectionAttempt): void {
     this.stopHeartbeat();
-    this.resetHeartbeatTimeout();
+    this.resetHeartbeatTimeout(attempt);
+    const probe = this.options.onBinaryMessage ? this.options.binaryHeartbeat : undefined;
+    let previousTickAt = Date.now();
     this.heartbeatIntervalTimer = setInterval(() => {
-      this.sendFrame({ type: "ping" });
+      const quiet = this.lastInboundAt < previousTickAt;
+      previousTickAt = Date.now();
+      if (!probe) {
+        this.sendFrame({ type: "ping" });
+        return;
+      }
+      if (!quiet || this.ws?.readyState !== OPEN) return;
+      try {
+        this.sendBinary(probe());
+      } catch {
+        this.failAttempt(attempt);
+      }
     }, this.heartbeatIntervalMs);
   }
 
-  private resetHeartbeatTimeout(): void {
+  /** Restart the timeout that ends `attempt` locally with code 4000 and schedules a reconnect. */
+  private resetHeartbeatTimeout(attempt: ConnectionAttempt): void {
     if (this.heartbeatTimeoutTimer !== null) {
       clearTimeout(this.heartbeatTimeoutTimer);
     }
     this.heartbeatTimeoutTimer = setTimeout(() => {
-      if (this.ws) {
-        this.ws.close(4000, "heartbeat timeout");
-      }
+      this.heartbeatTimeoutTimer = null;
+      if (this.endAttempt(attempt, 4000)) this.scheduleReconnect();
     }, this.heartbeatTimeoutMs);
   }
 
@@ -252,5 +460,38 @@ export class WebSocketClient {
       clearTimeout(this.heartbeatTimeoutTimer);
       this.heartbeatTimeoutTimer = null;
     }
+  }
+}
+
+function applicationProtocols(protocols?: string | string[]): string[] {
+  return typeof protocols === "string" ? [protocols] : (protocols?.slice() ?? []);
+}
+
+function validateAuthTarget(url: string, options: WebSocketClientOptions): string {
+  const target = new URL(url, globalThis.location?.href);
+  if (target.protocol === "https:") target.protocol = "wss:";
+  else if (target.protocol === "http:") target.protocol = "ws:";
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
+  if (
+    target.username ||
+    target.password ||
+    target.hash ||
+    (target.protocol !== "wss:" && !(target.protocol === "ws:" && loopback && options.allowInsecureLoopback))
+  ) {
+    throw new TypeError("Authenticated WebSockets require WSS or explicitly enabled loopback WS");
+  }
+  const httpOrigin = `${target.protocol === "wss:" ? "https:" : "http:"}//${target.host}`;
+  if (options.authOrigin !== undefined && new URL(options.authOrigin).origin !== httpOrigin) {
+    throw new TypeError("Authenticated WebSockets require the configured HTTP API origin");
+  }
+  return target.href;
+}
+
+function closeSocket(socket: WebSocketConnection, code: number): void {
+  if (socket.readyState >= 2) return;
+  try {
+    socket.close(code);
+  } catch {
+    // The native adapter can race its own connection teardown.
   }
 }

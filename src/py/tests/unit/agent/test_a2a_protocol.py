@@ -5,9 +5,10 @@ from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any, cast
 
 import anyio
-import httpx
 import pytest
 
+from tests.unit._wire import StubRequester
+from vertebra._vertebra import HttpResponse
 from vertebra.agent.a2a import (
     A2AConfig,
     A2AHttpHandler,
@@ -155,6 +156,25 @@ def test_agent_card_jws_signing_and_tamper_rejection() -> None:
     assert AgentCardSigner.verify(tampered_card, secret) is False
 
 
+def test_agent_card_signature_bytes_are_stable() -> None:
+    """Verify a fixed card and secret produce the recorded JWS header, payload, and signature bytes."""
+    card = _sample_card()
+    secret = "test-secret-signing-key-12345"
+
+    assert AgentCardSigner.canonical_payload_bytes(card) == (
+        b'{"capabilities":{},"description":"A2A test agent","name":"test-agent",'
+        b'"skills":[{"description":"Summarizes text into bullet points",'
+        b'"examples":["Summarize the latest quarterly report"],"id":"summarize","name":"Summarizer",'
+        b'"tags":["nlp","text"]}],'
+        b'"supportedInterfaces":[{"protocolBinding":"JSONRPC","protocolVersion":"1.0",'
+        b'"url":"http://localhost:8000/a2a"}],"version":"1.0"}'
+    )
+
+    signature = AgentCardSigner.sign(card, secret).signatures[0]
+    assert signature.protected == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpPU0UifQ"
+    assert signature.signature == "KojK80QH1-adE2u5VLEROtF5wb4LGEnYj-VRtKzx6fA"
+
+
 @pytest.mark.anyio
 async def test_a2a_http_handler_agent_card_etag_304_and_rust_discovery() -> None:
     """Verify GET /.well-known/agent-card.json returns ETag, supports 304, and populates discovery cache."""
@@ -190,15 +210,11 @@ async def test_a2a_http_handler_agent_card_etag_304_and_rust_discovery() -> None
     )
     assert status_weak == 304
 
-    class MockDiscoveryCache:
-        registered_body: bytes | None = None
-
-        def register_agent_card(self, payload: bytes) -> None:
-            self.registered_body = payload
-
-    cache = MockDiscoveryCache()
-    handler.register_in_discovery_cache(cache)
-    assert cache.registered_body == card.to_json_bytes()
+    document = handler.discovery_document()
+    assert document is not None
+    assert document.path == "/.well-known/agent-card.json"
+    assert document.body == card.to_json_bytes()
+    assert document.etag == etag
 
 
 @pytest.mark.anyio
@@ -253,15 +269,7 @@ async def test_a2a_agent_card_auto_interfaces_and_dynamic_request_url() -> None:
     payload_fwd = decode_json(body_fwd)
     assert payload_fwd["supportedInterfaces"][0]["url"] == "https://mesh.internal.example:8443/a2a"
 
-    class MockDiscoveryCache:
-        registered_body: bytes | None = None
-
-        def register_agent_card(self, payload: bytes) -> None:
-            self.registered_body = payload
-
-    dynamic_cache = MockDiscoveryCache()
-    handler.register_in_discovery_cache(dynamic_cache)
-    assert dynamic_cache.registered_body is None
+    assert handler.discovery_document() is None
 
     static_base_service = A2AService(
         A2AConfig(
@@ -271,13 +279,9 @@ async def test_a2a_agent_card_auto_interfaces_and_dynamic_request_url() -> None:
         )
     )
     static_base_handler = A2AHttpHandler(static_base_service)
-    static_cache = MockDiscoveryCache()
-    static_base_handler.register_in_discovery_cache(static_cache)
-    assert static_cache.registered_body is not None
-    assert (
-        decode_json(static_cache.registered_body)["supportedInterfaces"][0]["url"]
-        == "https://static.agents.example.com/a2a"
-    )
+    static_document = static_base_handler.discovery_document()
+    assert static_document is not None
+    assert decode_json(static_document.body)["supportedInterfaces"][0]["url"] == "https://static.agents.example.com/a2a"
 
 
 @pytest.mark.anyio
@@ -802,10 +806,10 @@ def test_a2a_push_dispatcher_rejects_internal_and_mixed_dns_records(
 
 
 @pytest.mark.anyio
-async def test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding(
+async def test_a2a_push_dispatcher_sends_to_validated_url_and_blocks_dns_rebinding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify dispatch pins outbound httpx requests to resolved IP with Host/SNI and blocks DNS swaps."""
+    """Verify dispatch posts to the validated hostname URL and, with no DNS cache, rejects a swap to a private IP."""
     current_ips = ["93.184.216.34"]
     monkeypatch.setattr(
         socket,
@@ -814,14 +818,8 @@ async def test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding(
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443)) for ip in current_ips
         ],
     )
-    recorded_requests: list[httpx.Request] = []
-
-    def _mock_handler(request: httpx.Request) -> httpx.Response:
-        recorded_requests.append(request)
-        return httpx.Response(202, json={"ok": True})
-
-    transport = httpx.MockTransport(_mock_handler)
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=False, transport=transport)
+    webhook = StubRequester(lambda *_: HttpResponse(202, content=b'{"ok": true}'))
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=webhook, dns_ttl_seconds=0)
     dispatcher.set_config(
         "task-pin-1",
         PushNotificationConfig(url="https://webhook.example.com/hooks/a2a", token="test-token-placeholder"),
@@ -835,18 +833,16 @@ async def test_a2a_push_dispatcher_pins_validated_ip_and_blocks_dns_rebinding(
     )
     await dispatcher.dispatch("task-pin-1", event)
 
-    assert len(recorded_requests) == 1
-    sent_req = recorded_requests[0]
-    assert sent_req.url.host == "93.184.216.34"
-    assert sent_req.url.path == "/hooks/a2a"
-    assert sent_req.headers["Host"] == "webhook.example.com"
-    assert sent_req.headers["Authorization"] == "Bearer test-token-placeholder"
-    assert sent_req.extensions.get("sni_hostname") == "webhook.example.com"
+    assert len(webhook.calls) == 1
+    method, url, headers, _ = webhook.calls[0]
+    assert (method, url) == ("POST", "https://webhook.example.com/hooks/a2a")
+    assert dict(headers)["Authorization"] == "Bearer test-token-placeholder"
+    assert "Host" not in dict(headers)
 
     current_ips[:] = ["169.254.169.254"]
     with pytest.raises(ValueError, match="disallowed IP"):
         await dispatcher.dispatch("task-pin-1", event)
-    assert len(recorded_requests) == 1
+    assert len(webhook.calls) == 1
 
 
 def _sample_card(route_path: str = "/a2a") -> AgentCard:
@@ -1034,3 +1030,156 @@ async def test_a2a_distributed_cache_stores_cross_worker_resubscribe_and_close()
     worker1.close()
     worker2.close()
     shared_sync.close()
+
+
+@pytest.mark.anyio
+async def test_handle_decoded_matches_handle_payload() -> None:
+    """Answer an already decoded 0.3 request or batch with the bytes the raw body path returns."""
+    service = A2AService()
+    owner = AgentContext(identity=CallerIdentity(tenant_id="t", user_id="alice"))
+    sent = await service.handle_message_send(
+        {"message": {"messageId": "m-1", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}}, owner
+    )
+    single = {"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"taskId": sent["taskId"]}}
+    batch = [single, {"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"taskId": "missing"}}]
+    for request in (single, batch):
+        raw = await service.handle_payload(encode_json_bytes(request), owner)
+        assert await service.handle_decoded(request, owner) == raw
+    await service.aclose()
+
+
+class _CountingCache(SyncCacheStore):
+    """In-memory cache that counts writes to owner index keys."""
+
+    def __init__(self) -> None:
+        super().__init__("memory://")
+        self.owner_writes = 0
+
+    def set(self, key: str, value: Any, *args: Any, **kwargs: Any) -> Any:
+        if ":owner:" in key:
+            self.owner_writes += 1
+        return super().set(key, value, *args, **kwargs)
+
+
+def test_cache_task_store_owner_index_is_bounded_and_written_once() -> None:
+    """Write the owner index once per new task and keep at most max_tasks ids in it."""
+    cache = _CountingCache()
+    store = CacheA2ATaskStore(store=cache, max_tasks=3)
+    for index in range(5):
+        task = Task(task_id=f"task-{index}", status=TaskStatus(state="working"))
+        store.save(task, "alice")
+        store.save(task, "alice")
+    assert cache.owner_writes == 5
+    assert [task.task_id for task in store.owned_tasks("alice")] == ["task-2", "task-3", "task-4"]
+    assert not store.blocking_io
+    store.close()
+    cache.close()
+
+
+@pytest.mark.anyio
+async def test_blocking_task_store_runs_off_the_event_loop() -> None:
+    """Call a store that does network I/O from a worker thread inside async handlers."""
+    import threading
+
+    from vertebra.agent.a2a.tasks import A2ATaskStore
+
+    reads: list[int] = []
+
+    class NetworkStore(A2ATaskStore):
+        blocking_io = True
+
+        def get(self, task_id: str, owner_id: str) -> Task:
+            reads.append(threading.get_ident())
+            return super().get(task_id, owner_id)
+
+    service = A2AService(task_store=NetworkStore())
+    owner = AgentContext(identity=CallerIdentity(tenant_id="t", user_id="alice"))
+    sent = await service.handle_message_send(
+        {"message": {"messageId": "m-1", "role": "user", "parts": [{"kind": "text", "text": "hi"}]}}, owner
+    )
+    reads.clear()
+    assert (await service.handle_tasks_get({"taskId": sent["taskId"]}, owner))["taskId"] == sent["taskId"]
+    assert reads and threading.get_ident() not in reads
+    await service.aclose()
+
+
+class _CountingSigner:
+    """Card signer that counts how often the card is built and signed."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, card: Any) -> Any:
+        self.calls += 1
+        return card
+
+
+def _signed_card_handler(registry: ToolRegistry | None = None) -> tuple[A2AHttpHandler, _CountingSigner]:
+    from vertebra.agent.a2a.sdk import A2ABindingsConfig
+
+    signer = _CountingSigner()
+    service = A2AService(A2AConfig(agent_card=_sample_card(), base_url="https://agent.test"), tool_registry=registry)
+    return A2AHttpHandler(service, registry=registry, bindings=A2ABindingsConfig(card_signer=signer)), signer
+
+
+@pytest.mark.anyio
+async def test_card_is_built_once_per_origin() -> None:
+    """Build and sign the public card once for repeated GETs from one origin."""
+    handler, signer = _signed_card_handler()
+    bodies = {(await handler.handle_request("GET", "/.well-known/agent-card.json", {}, b""))[2] for _ in range(100)}
+    assert len(bodies) == 1
+    assert signer.calls == 1
+
+
+@pytest.mark.anyio
+async def test_matching_if_none_match_skips_the_build() -> None:
+    """Answer a matching conditional GET with 304 from the memo."""
+    handler, signer = _signed_card_handler()
+    status, response_headers, _ = await handler.handle_request("GET", "/.well-known/agent-card.json", {}, b"")
+    assert status == 200
+    status, revalidated, body = await handler.handle_request(
+        "GET", "/.well-known/agent-card.json", {"If-None-Match": f"W/{response_headers['ETag']}"}, b""
+    )
+    assert (status, body) == (304, b"")
+    assert revalidated["ETag"] == response_headers["ETag"]
+    assert signer.calls == 1
+
+
+@pytest.mark.anyio
+async def test_registry_change_refreshes_the_card() -> None:
+    """Rebuild the card with a new body and ETag after an A2A tool is registered."""
+    registry = ToolRegistry()
+    handler, _ = _signed_card_handler(registry)
+    _, first_headers, first = await handler.handle_request("GET", "/.well-known/agent-card.json", {}, b"")
+
+    @tool(name="late_skill", description="Registered after the first GET", exposure=frozenset({"a2a"}))
+    def late_skill(query: str) -> str:
+        return query
+
+    registry.register_tool(late_skill)
+    _, second_headers, second = await handler.handle_request("GET", "/.well-known/agent-card.json", {}, b"")
+    assert isinstance(first, bytes) and isinstance(second, bytes)
+    assert second != first and second_headers["ETag"] != first_headers["ETag"]
+    assert "late_skill" in [skill["id"] for skill in decode_json(second)["skills"]]
+
+
+@pytest.mark.anyio
+async def test_card_memo_is_bounded_by_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep at most 64 origins, dropping the least recently used one."""
+    service = A2AService(A2AConfig(agent_card=_sample_card()))
+    handler = A2AHttpHandler(service)
+    builds: list[object] = []
+    resolve = service.resolve_agent_card
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        builds.append(kwargs.get("headers"))
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(service, "resolve_agent_card", counting)
+    for index in range(70):
+        await handler.handle_request("GET", "/.well-known/agent-card.json", {"Host": f"h{index}.test"}, b"")
+    assert len(builds) == 70
+    await handler.handle_request("GET", "/.well-known/agent-card.json", {"Host": "h69.test"}, b"")
+    assert len(builds) == 70
+    await handler.handle_request("GET", "/.well-known/agent-card.json", {"Host": "h0.test"}, b"")
+    assert len(builds) == 71

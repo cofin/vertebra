@@ -12,13 +12,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
 use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
-use vertebra_core::transport::{BatchSnapshot, decode_headers_raw};
+use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
 use crate::asgi::{
     BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW, FlushedProtocolResponse,
     LoopExecutionMode, PreparedRawBody, ProtocolFinalizer, classify_loop_mode,
     collect_batch_targets, encode_py_headers_into, log_app_exception, mark_immortal_if_supported,
-    push_compact_header, spawn_stepped_coroutine,
+    spawn_stepped_coroutine,
 };
 use crate::file_io::read_file_range_sync;
 use crate::response::Response;
@@ -882,7 +882,7 @@ impl RsgiHttpProtocol {
             encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
             if !has_cl {
                 let cl_str = body_bytes.len().to_string();
-                push_compact_header(&mut st.headers_raw, b"content-length", cl_str.as_bytes());
+                push_compact_pair(&mut st.headers_raw, b"content-length", cl_str.as_bytes());
                 has_cl = true;
             }
             st.has_content_length = has_cl;
@@ -936,7 +936,7 @@ impl RsgiHttpProtocol {
             encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
             if !has_cl {
                 let cl_str = body_bytes.len().to_string();
-                push_compact_header(&mut st.headers_raw, b"content-length", cl_str.as_bytes());
+                push_compact_pair(&mut st.headers_raw, b"content-length", cl_str.as_bytes());
                 has_cl = true;
             }
             st.has_content_length = has_cl;
@@ -1393,7 +1393,9 @@ mod tests {
                 nodes: vec![vertebra_core::transport::TransportNode {
                     method_tag: 0,
                     http_version_tag: 1,
-                    _pad: [0; 2],
+                    request_flags: vertebra_core::transport::NODE_FLAG_TLS,
+                    _pad: 0,
+                    path_params_len: 0,
                     handler_id: 0,
                     correlation_id: 2,
                     path_offset: 0,
@@ -1406,7 +1408,7 @@ mod tests {
                     body_len: 0,
                 }],
                 components: vec![b"/v2/secure", b"", b""],
-                flags: 1,
+                flags: 0,
             };
             let mut raw = vec![0u8; writer.serialized_size()];
             writer.serialize_into(&mut raw);

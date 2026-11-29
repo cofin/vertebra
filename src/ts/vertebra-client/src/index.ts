@@ -5,8 +5,13 @@ export {
   type AgentStreamClientOptions,
   encodeMcpHeaderValue,
   MCP_PROTOCOL_VERSION,
+  type McpCallOptions,
   McpClient,
+  McpClientError,
   type McpClientOptions,
+  type McpInputHandler,
+  McpInputPending,
+  type McpTask,
   type WorkflowLiveStatePayload,
   WorkflowLiveSubscriber,
 } from "./agent/index";
@@ -30,7 +35,7 @@ export {
 export { HttpClient } from "./client/client";
 export * from "./client/errors";
 export { computeBackoffDelay } from "./client/retry";
-export type { ClientConfig, RetryConfig, RouteResponse } from "./client/types";
+export type { ClientCallOptions, ClientConfig, RetryConfig, RouteResponse } from "./client/types";
 export { HotReloadClient, initHotReload, type ServerMessage } from "./hmr/index";
 export {
   fnv1aFieldId,
@@ -38,6 +43,9 @@ export {
   HybridLogicalClock,
   LiveStateClient,
   type LiveStateListener,
+  type LiveStateTicketOptions,
+  type LiveStateTransportCodec,
+  type LiveStateTransportOptions,
   OfflineDeltaQueue,
   type StateDeltaMessage,
   StateOpcode,
@@ -75,6 +83,10 @@ export {
 } from "./webmcp";
 export {
   type PubSubWireFrame,
+  type WebSocketBinaryFrame,
   WebSocketClient,
   type WebSocketClientOptions,
+  type WebSocketConnection,
+  type WebSocketConnectOptions,
+  type WebSocketConnector,
 } from "./websocket";

@@ -21,20 +21,78 @@ _IMPORT_HELPER_CALLEES: frozenset[str] = frozenset(
 )
 
 _MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = (
-    ("google.cloud.sqlalchemy_spanner", "sqlalchemy-gcp"),
-    ("sqlalchemy_bigquery", "sqlalchemy-gcp"),
-    ("google.genai", "google-genai"),
-    ("google.adk", "adk"),
-    ("duckdb_engine", "sqlalchemy-duckdb"),
-    ("django_spanner", "django-spanner"),
-    ("flask_caching", "flask"),
-    ("advanced_alchemy", "alchemy"),
-    ("sqlalchemy", "alchemy"),
     ("fastembed", "embeddings"),
     ("opentelemetry", "opentelemetry"),
     ("pyarrow", "arrow"),
     ("jwt", "iap"),
 )
+
+_MODULE_TO_DIST = {"yaml": "pyyaml"}
+
+_APP_PROVIDED_MODULES: tuple[str, ...] = (
+    "advanced_alchemy",
+    "alembic",
+    "attrs",
+    "django",
+    "django_spanner",
+    "duckdb_engine",
+    "fastapi",
+    "flask",
+    "flask_caching",
+    "google.adk",
+    "google.cloud.sqlalchemy_spanner",
+    "litestar",
+    "pandas",
+    "polars",
+    "pydantic",
+    "sqlalchemy",
+    "sqlalchemy_bigquery",
+    "sqlspec",
+    "starlette",
+)
+"""Frameworks, ORMs, and model or dataframe libraries the user's app brings; Vertebra declares no extra for them."""
+
+_APP_PROVIDED_MODULE_PREFIX = "litestar_"
+"""Top-level prefix of Litestar plugin packages, which the user's Litestar app installs."""
+
+_APP_PROVIDED_DISTS: frozenset[str] = frozenset(
+    {
+        "advanced-alchemy",
+        "alembic",
+        "attrs",
+        "django",
+        "django-google-spanner",
+        "duckdb-engine",
+        "fastapi",
+        "flask",
+        "flask-caching",
+        "google-adk",
+        "litestar",
+        "pandas",
+        "polars",
+        "pydantic",
+        "sqlalchemy",
+        "sqlalchemy-bigquery",
+        "sqlalchemy-spanner",
+        "sqlspec",
+        "starlette",
+    }
+)
+
+_APP_PROVIDED_DIST_PREFIX = "litestar-"
+
+
+def _is_app_provided_module(module_name: str) -> bool:
+    """Return whether ``module_name`` belongs to a package the user's app installs."""
+    if module_name.split(".", 1)[0].startswith(_APP_PROVIDED_MODULE_PREFIX):
+        return True
+    return any(module_name == prefix or module_name.startswith(f"{prefix}.") for prefix in _APP_PROVIDED_MODULES)
+
+
+def _is_app_provided_dist(dist_name: str) -> bool:
+    """Return whether the normalized distribution ``dist_name`` is one the user's app installs."""
+    return dist_name in _APP_PROVIDED_DISTS or dist_name.startswith(_APP_PROVIDED_DIST_PREFIX)
+
 
 _DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
 
@@ -233,19 +291,21 @@ def _resolve_module_target(module_name: str) -> tuple[str | None, str | None] | 
         return slug, f"vertebra-{slug}"
 
     top_level = module_name.split(".", 1)[0]
-    if top_level in sys.stdlib_module_names:
+    if top_level in sys.stdlib_module_names or _is_app_provided_module(module_name):
         return None
 
     for prefix, mapped_extra in _MODULE_TO_EXTRA:
         if module_name == prefix or module_name.startswith(f"{prefix}."):
             return mapped_extra, None
 
-    return None, _normalize_dist_name(top_level)
+    return None, _normalize_dist_name(_MODULE_TO_DIST.get(top_level, top_level))
 
 
 def _resolve_package_target(package_name: str) -> tuple[str | None, str | None] | None:
     """Resolve an explicit package string to ``(canonical_extra, normalized_dist)`` or ``None`` if core."""
     if package_name == "vertebra-core" or package_name.startswith("vertebra._vertebra"):
+        return None
+    if _is_app_provided_dist(_normalize_dist_name(package_name)):
         return None
     if package_name.startswith("vertebra._"):
         sub = package_name.split(".", 2)[1]

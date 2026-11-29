@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import msgspec
 
 from vertebra.build.codegen._metadata import RouteCollector
+from vertebra.build.codegen._typescript import TypeScriptGenerator
 from vertebra.build.codegen.zod import ZodGenerator
 from vertebra.framework._app import App
 
@@ -17,6 +18,32 @@ class User(msgspec.Struct):
 @dataclass
 class Payload:
     value: int
+
+
+class ZCredentialData(msgspec.Struct, rename="camel"):
+    client_data_json: str = msgspec.field(name="clientDataJSON")
+    user_handle: str | None = None
+
+
+class CredentialEnvelope(msgspec.Struct, rename="camel"):
+    auth_response: ZCredentialData
+
+
+def test_generated_validation_uses_encoded_fields_and_initializes_children_first() -> None:
+    app = App()
+
+    @app.post("/check")
+    def verify(credential: CredentialEnvelope) -> CredentialEnvelope:
+        return credential
+
+    routes = RouteCollector().collect(app)
+    output = ZodGenerator().generate(routes)
+    assert output.index("const ZCredentialDataSchema") < output.index("const CredentialEnvelopeSchema")
+    assert "authResponse: ZCredentialDataSchema" in output
+    assert "clientDataJSON: z.string()" in output
+    assert "userHandle: z.union([z.string(), z.null()]).optional()" in output
+    declarations = TypeScriptGenerator().generate(routes)
+    assert "clientDataJSON: string" in declarations and "authResponse: ZCredentialData" in declarations
 
 
 def test_generate_zod_named_schemas() -> None:

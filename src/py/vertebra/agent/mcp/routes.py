@@ -8,31 +8,78 @@ dispatch to MCPCore.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
-from typing import Any, cast
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
+import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.a2a.routes import _ResolvedIdentitySource
+from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
+from vertebra.agent.core.identity import IdentityRequest
+from vertebra.agent.core.schema import Tool, ToolExposure
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS, decode_mcp_header_value
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest, MCPHttpResponse
 from vertebra.agent.mcp.registry import ToolRegistry
+from vertebra.agent.mcp.server_card import (
+    AI_CATALOG_MEDIA_TYPE,
+    AI_CATALOG_PATH,
+    SERVER_CARD_MEDIA_TYPE,
+    MCPServerCard,
+    discovery_document,
+)
 from vertebra.agent.mcp.service import CACHEABLE_METHODS, MCPCore
+from vertebra.agent.mcp.webmcp import build_webmcp_manifest
+from vertebra.framework._router import Route
+from vertebra.server._discovery import DiscoveryDocument
 from vertebra.utils.module_loader import MissingDependencyError, import_optional
 from vertebra.utils.portal import Portal, PortalProvider
 from vertebra.utils.serializers import encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.agent.core.context import CallerIdentity
+    from vertebra.agent.core.identity import IdentitySource
+    from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.agent.mcp.auth import MCPAuthPolicy
+    from vertebra.framework._app import App
 
 __all__ = [
     "CACHEABLE_METHODS",
     "MCP_NAME_FIELDS",
     "AsgiMCPApp",
+    "MCPBindingsConfig",
     "MCPHttpHandler",
     "WsgiMCPApp",
     "build_well_known_mcp_document",
     "decode_mcp_header_value",
     "render_well_known_mcp_json",
 ]
+
+type _HttpResponse = tuple[int, dict[str, str], bytes | StreamBody]
+
+_MANIFEST_HEADERS = (("Cache-Control", "public, max-age=60"),)
+
+
+class MCPBindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Opt into public static discovery and HTTP bearer authorization."""
+
+    server_card: MCPServerCard | None = None
+    authorization: MCPAuthPolicy | None = None
+
+
+def _copy_context(
+    source: AgentContext, *, identity: CallerIdentity | None = None, metadata: dict[str, Any] | None = None
+) -> AgentContext:
+    return AgentContext(
+        identity=identity if identity is not None else source.identity,
+        session_id=source.session_id,
+        turn_id=source.turn_id,
+        progress_reporter=source.progress_reporter,
+        cancellation_token=source.cancellation_token,
+        trace_context=source.trace_context,
+        metadata=metadata if metadata is not None else dict(source.metadata),
+    )
 
 
 def build_well_known_mcp_document(
@@ -45,11 +92,19 @@ def build_well_known_mcp_document(
     """Build the canonical ``/.well-known/mcp.json`` discovery document for MCP 2026-07-28."""
     if tool_names is not None:
         resolved_tools = list(dict.fromkeys(str(name) for name in tool_names))
-    elif registry is not None:
-        resolved_tools = [spec.name for spec in registry.list_specs(exposure="mcp")]
+    elif registry is not None and config.tools_enabled:
+        resolved_tools = [
+            spec.name
+            for spec in registry.list_specs(exposure="mcp")
+            if not spec.guards and registry.mcp_tool_visible(spec, apps_enabled=False)
+        ]
     else:
         resolved_tools = []
-    resolved_skills = sorted({str(name) for name in (skill_names or ())})
+    resolved_skills = (
+        sorted({str(name) for name in (skill_names or ())})
+        if config.skills_enabled and config.skill_resource_authorizer is None
+        else []
+    )
     return {
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "mcp_version": MCP_PROTOCOL_VERSION,
@@ -82,12 +137,270 @@ def render_well_known_mcp_json(
     )
 
 
+def _python_stream(response: MCPHttpResponse) -> AsyncIterator[bytes]:
+    """Return a response's SSE byte iterator for a Python host.
+
+    Raises:
+        TypeError: If the stream is a ``TopicSubscription``, which only a native route can serve.
+    """
+    stream = response.stream
+    if stream is None or not hasattr(stream, "__aiter__"):
+        raise TypeError("TopicSubscription requires a native Vertebra route")
+    return cast("AsyncIterator[bytes]", stream)
+
+
 class MCPHttpHandler:
     """Streamable HTTP route handler delegating validation, caching, and dispatch to MCPCore."""
 
-    def __init__(self, service: MCPCore) -> None:
+    def __init__(self, service: MCPCore, *, bindings: MCPBindingsConfig | None = None) -> None:
         self.service = service
         self.config: MCPConfig = service.config
+        self.bindings = bindings or MCPBindingsConfig()
+        self._discovery: dict[str, DiscoveryDocument] = {}
+        self._app: App | None = None
+        self._well_known_document: DiscoveryDocument | None = None
+        self._webmcp_document: DiscoveryDocument | None = None
+        self._path = "/" + self.config.path.strip("/")
+        if (card := self.bindings.server_card) is not None:
+            if (card.name, card.version) != (self.config.server_name, self.config.server_version):
+                raise ValueError("MCP Server Card identity must match configured serverInfo")
+            card_path = self._path.rstrip("/") + "/server-card"
+            self._discovery[card_path] = discovery_document(
+                card_path, card.document(), SERVER_CARD_MEDIA_TYPE, card.max_age
+            )
+            if (catalog := card.catalog()) is not None:
+                self._discovery[AI_CATALOG_PATH] = discovery_document(
+                    AI_CATALOG_PATH, catalog, AI_CATALOG_MEDIA_TYPE, card.max_age
+                )
+        if (policy := self.bindings.authorization) is not None:
+            for path, document in policy.metadata_documents().items():
+                if path in self._discovery:
+                    raise ValueError("Duplicate MCP metadata route")
+                self._discovery[path] = discovery_document(path, document, "application/json", 300)
+            for extension in policy.extension_bindings():
+                self.service.register_binding(extension)
+        service.registry.add_listener(self._invalidate_manifests)
+        if service.skill_catalog is not None:
+            service.skill_catalog.add_listener(self._invalidate_manifests)
+
+    def _public_tools(self, exposure: ToolExposure) -> list[Tool]:
+        if self.bindings.authorization is not None or not self.config.tools_enabled:
+            return []
+        registry = self.service.registry
+        return [
+            tool
+            for spec, tool in registry.entries(exposure=exposure)
+            if not spec.guards and registry.mcp_tool_visible(spec, apps_enabled=False)
+        ]
+
+    def well_known(self) -> dict[str, Any]:
+        """Project the independent public Vertebra manifest."""
+        catalog = self.service.skill_catalog
+        skill_names = (
+            (skill.name for skill in catalog.list_skills())
+            if catalog is not None and self.bindings.authorization is None and not self.service._has_protected_skills
+            else None
+        )
+        return build_well_known_mcp_document(
+            self.config, tool_names=(tool.spec.name for tool in self._public_tools("mcp")), skill_names=skill_names
+        )
+
+    def webmcp(self) -> dict[str, Any]:
+        """Project publicly visible browser tools."""
+        return cast(
+            "dict[str, Any]",
+            msgspec.to_builtins(build_webmcp_manifest(self._public_tools("webmcp"), self.config.webmcp)),
+        )
+
+    @property
+    def well_known_path(self) -> str:
+        """Return the absolute path of the public Vertebra manifest."""
+        return "/" + self.config.well_known_path.strip("/")
+
+    @property
+    def webmcp_path(self) -> str | None:
+        """Return the absolute WebMCP manifest path, or `None` when WebMCP is disabled."""
+        webmcp = self.config.webmcp
+        return "/" + webmcp.manifest_path.strip("/") if webmcp is not None and webmcp.enabled else None
+
+    def well_known_document(self) -> DiscoveryDocument:
+        """Return the memoized public Vertebra manifest document."""
+        document = self._well_known_document
+        if document is None:
+            document = DiscoveryDocument(
+                path=self.well_known_path,
+                body=encode_json_bytes(self.well_known()),
+                headers=_MANIFEST_HEADERS,
+            )
+            self._well_known_document = document
+        return document
+
+    def webmcp_document(self) -> DiscoveryDocument:
+        """Return the memoized WebMCP manifest document.
+
+        Raises:
+            ValueError: If WebMCP is disabled.
+        """
+        document = self._webmcp_document
+        if document is None:
+            path = self.webmcp_path
+            if path is None:
+                raise ValueError("WebMCP is disabled")
+            document = DiscoveryDocument(path=path, body=encode_json_bytes(self.webmcp()), headers=_MANIFEST_HEADERS)
+            self._webmcp_document = document
+        return document
+
+    def _manifest_documents(self) -> list[DiscoveryDocument]:
+        documents = []
+        if self.config.expose_well_known:
+            documents.append(self.well_known_document())
+        if self.webmcp_path is not None:
+            documents.append(self.webmcp_document())
+        return documents
+
+    def _invalidate_manifests(self, *_args: object) -> None:
+        """Drop both manifest memos and republish them when the handler is mounted."""
+        self._well_known_document = None
+        self._webmcp_document = None
+        if (app := self._app) is not None:
+            for document in self._manifest_documents():
+                app.publish_discovery_document(document)
+
+    def metadata_paths(self) -> tuple[str, ...]:
+        """Return the opted-in public HTTP metadata routes."""
+        return tuple(self._discovery)
+
+    def metadata_response(self, method: str, path: str, if_none_match: str = "") -> MCPHttpResponse:
+        """Serve one of the immutable static discovery representations."""
+        status, headers, body = self._discovery[path].response(method, if_none_match)
+        return MCPHttpResponse(status=status, headers=headers, body=body)
+
+    async def request_context(
+        self, scope: Mapping[str, Any], headers: Mapping[str, str], identity_source: IdentitySource | None
+    ) -> AgentContext:
+        """Build one request-local context from native connection metadata and the application resolver.
+
+        A context already bound by the caller is copied so the caller's metadata stays intact;
+        otherwise the context built from ``headers`` is returned without a copy.
+        """
+        client = scope.get("client")
+        peer = client[0] if client else None
+        current = AgentContext.current()
+        resolved = None
+        if current is None and self.bindings.authorization is None and identity_source is not None:
+            identity_request = IdentityRequest(headers=headers, peer=peer)
+            resolve_async = cast(
+                "Callable[[IdentityRequest], Awaitable[CallerIdentity | None]] | None",
+                getattr(identity_source, "resolve_async", None),
+            )
+            identity: CallerIdentity | None = (
+                await resolve_async(identity_request)
+                if callable(resolve_async)
+                else await anyio.to_thread.run_sync(identity_source.resolve, identity_request)
+            )
+            resolved = _ResolvedIdentitySource(identity)
+        transport_metadata = {"mcp_http_scheme": scope.get("scheme"), "mcp_http_peer": peer}
+        if current is not None:
+            return _copy_context(current, metadata={**current.metadata, **transport_metadata})
+        return AgentContext.from_headers(
+            headers,
+            peer=peer,
+            user=scope.get("user"),
+            auth=scope.get("auth"),
+            identity_source=resolved,
+            metadata=transport_metadata,
+        )
+
+    def mount(self, app: App, *, identity_source: IdentitySource | None = None) -> None:
+        """Mount Streamable HTTP, optional static metadata, and independent public manifests."""
+        self.service.validate()
+        self.service.mark_native_mount()
+        identity_source = self.config.identity_source or identity_source
+
+        async def transport(request: Request) -> _HttpResponse:
+            method, path = request.method, request.path
+            lower = LoweredHeaders.from_pairs(cast("Mapping[str, str]", request.headers).items(), lowered=True)
+            context = None
+            if method != "OPTIONS":
+                rejected = self.service.reject_early(method, lower)
+                if rejected is not None:
+                    return rejected.status, rejected.headers, rejected.body
+                await enter_request_task()
+                context = await self.request_context(
+                    cast("Mapping[str, Any]", request.asgi_scope()), lower, identity_source
+                )
+                if self.bindings.authorization is not None and len(request.headers.get_all("authorization")) > 1:
+                    lower = lower.without("authorization")
+            return await self.handle_request(method, path, lower, request.body or b"", context)
+
+        def discovery(request: Request) -> tuple[int, dict[str, str], bytes]:
+            return self._discovery[request.path].response(request.method, request.headers.get("if-none-match") or "")
+
+        def well_known(request: Request) -> tuple[int, dict[str, str], bytes]:
+            return self.well_known_document().response(request.method, request.headers.get("if-none-match") or "")
+
+        def webmcp(request: Request) -> tuple[int, dict[str, str], bytes]:
+            return self.webmcp_document().response(request.method, request.headers.get("if-none-match") or "")
+
+        transport_paths = (self._path, self._path + "/") if self._path != "/" else (self._path,)
+        public_paths = list(self._discovery)
+        if self.config.expose_well_known:
+            public_paths.append(self.well_known_path)
+        if self.webmcp_path is not None:
+            public_paths.append(self.webmcp_path)
+        if len(set(public_paths)) != len(public_paths) or set(public_paths).intersection(transport_paths):
+            raise ValueError("MCP discovery and transport routes must have separate paths")
+        for method in ("POST", "GET", "DELETE", "OPTIONS"):
+            for path in transport_paths:
+                app.add_route(Route(method=method, path=path, handler=transport, preserve_trailing_slash=True))
+        for path in self._discovery:
+            for method in ("GET", "HEAD", "OPTIONS"):
+                app.add_route(Route(method=method, path=path, handler=discovery, preserve_trailing_slash=True))
+        manifest_routes: list[tuple[str, Callable[[Request], tuple[int, dict[str, str], bytes]]]] = []
+        if self.config.expose_well_known:
+            manifest_routes.append((self.well_known_path, well_known))
+        if self.webmcp_path is not None:
+            manifest_routes.append((self.webmcp_path, webmcp))
+        for path, manifest in manifest_routes:
+            for method in ("GET", "HEAD"):
+                app.add_route(Route(method=method, path=path, handler=manifest, preserve_trailing_slash=True))
+        self._app = app
+        for document in (*self._discovery.values(), *self._manifest_documents()):
+            app.publish_discovery_document(document)
+
+    async def dispatch(
+        self, method: str, path: str, headers: Mapping[str, str], body: bytes, context: AgentContext | None
+    ) -> MCPHttpResponse:
+        """Authorize regular MCP operations before handing them to the protocol core.
+
+        ``context`` must be request-local, as :meth:`request_context` builds it: the core adopts
+        it without a copy, and an authorization policy writes the authorized identity into it.
+        """
+        origin = None
+        lower = headers if type(headers) is LoweredHeaders else LoweredHeaders.from_pairs(headers.items())
+        if (policy := self.bindings.authorization) is not None and method.upper() != "OPTIONS":
+            request_origin = lower.get("origin")
+            if self.service._is_origin_allowed(request_origin, lower.get("host")):
+                authorized = await policy.authorize(lower)
+                if isinstance(authorized, MCPHttpResponse):
+                    return authorized
+                if context is None:
+                    context = AgentContext(identity=authorized)
+                else:
+                    context.identity = authorized
+                origin = request_origin
+        response = await self.service.handle(
+            MCPHttpRequest(method=method, path=path, headers=lower, body=body, context=context),
+            adopt_context=True,
+        )
+        if origin is not None:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Expose-Headers"] = (
+                "WWW-Authenticate, MCP-Session-Id, MCP-Protocol-Version, ETag"
+            )
+            vary = response.headers.get("Vary")
+            response.headers["Vary"] = f"{vary}, Origin" if vary else "Origin"
+        return response
 
     async def handle_request(
         self,
@@ -96,18 +409,10 @@ class MCPHttpHandler:
         headers: Mapping[str, str],
         body: bytes,
         context: AgentContext | None = None,
-    ) -> tuple[int, dict[str, str], bytes | AsyncIterable[bytes]]:
+    ) -> tuple[int, dict[str, str], bytes | StreamBody]:
         """Process an incoming HTTP request through MCPCore.handle."""
-        response = await self.service.handle(
-            MCPHttpRequest(
-                method=method,
-                path=path,
-                headers=headers,
-                body=body,
-                context=context,
-            )
-        )
-        payload: bytes | AsyncIterable[bytes] = response.stream if response.stream is not None else response.body
+        response = await self.dispatch(method, path, headers, body, context)
+        payload: bytes | StreamBody = response.stream if response.stream is not None else response.body
         return response.status, response.headers, payload
 
 
@@ -115,6 +420,7 @@ class AsgiMCPApp:
     """Shared ASGI 3.0 application and Starlette/FastAPI endpoint wrapper over MCPCore."""
 
     def __init__(self, core: MCPCore) -> None:
+        core.require_python_streams()
         self.core = core
         self.config: MCPConfig = core.config
 
@@ -146,7 +452,7 @@ class AsgiMCPApp:
         )
         raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in resp.headers.items()]
         if resp.stream is not None:
-            await self._send_streaming_response(resp.status, raw_headers, resp.stream, receive, send)
+            await self._send_streaming_response(resp.status, raw_headers, _python_stream(resp), receive, send)
             return
         raw_sender = getattr(send, "send_raw_response", None)
         if callable(raw_sender):
@@ -198,7 +504,7 @@ class AsgiMCPApp:
         responses_mod = import_optional("starlette.responses")
         if responses_mod is not None:
             if resp.stream is not None and hasattr(responses_mod, "StreamingResponse"):
-                stream = resp.stream
+                stream = _python_stream(resp)
 
                 async def _starlette_stream() -> AsyncIterator[bytes]:
                     try:
@@ -221,7 +527,7 @@ class AsgiMCPApp:
                     headers=resp.headers,
                     media_type=resp.headers.get("Content-Type") or resp.headers.get("content-type", "application/json"),
                 )
-        return resp.stream if resp.stream is not None else resp.body
+        return _python_stream(resp) if resp.stream is not None else resp.body
 
     @staticmethod
     async def _close_async_stream(stream: AsyncIterator[bytes]) -> None:
@@ -318,6 +624,7 @@ class WsgiMCPApp:
     """
 
     def __init__(self, core: MCPCore, *, portal: Portal | None = None) -> None:
+        core.require_python_streams()
         self.core = core
         self.config: MCPConfig = core.config
         self._portal = portal
@@ -387,7 +694,7 @@ class WsgiMCPApp:
             context = AgentContext.from_headers(headers, identity_source=self.config.identity_source)
             resp = self.handle_http(method, path, headers, bytes(request.body or b""), context=context)
             if resp.stream is not None:
-                return self.iter_stream(resp.stream), resp.status, resp.headers
+                return self.iter_stream(_python_stream(resp)), resp.status, resp.headers
             return resp.body, resp.status, resp.headers
 
         flask_mod = import_optional("flask")
@@ -402,7 +709,7 @@ class WsgiMCPApp:
             raise MissingDependencyError("flask", install_package="flask")
         resp = self.handle_http(method, path, headers, raw, context=context)
         if resp.stream is not None:
-            stream_iter = self.iter_stream(resp.stream)
+            stream_iter = self.iter_stream(_python_stream(resp))
             if hasattr(flask_mod, "Response"):
                 return flask_mod.Response(stream_iter, status=resp.status, headers=resp.headers)
             return stream_iter, resp.status, resp.headers
@@ -420,7 +727,7 @@ class WsgiMCPApp:
             status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
             start_response(status_line, hdrs)
             if resp.stream is not None:
-                return self.iter_stream(resp.stream)
+                return self.iter_stream(_python_stream(resp))
             return [resp.body]
 
         method = str(environ.get("REQUEST_METHOD", "POST") or "POST").upper()
@@ -433,7 +740,7 @@ class WsgiMCPApp:
         status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
         start_response(status_line, list(resp.headers.items()))
         if resp.stream is not None:
-            return self.iter_stream(resp.stream)
+            return self.iter_stream(_python_stream(resp))
         return [resp.body]
 
     def _dispatch_vertebra_http(
@@ -447,7 +754,7 @@ class WsgiMCPApp:
         if isinstance(request, Request):
             method = request.method.upper()
             path = request.path or resolved_path
-            headers = request.headers.as_dict()
+            headers = request.headers_dict()
             body = bytes(request.body or b"")
             req_id = int(request.request_id)
             context = AgentContext.from_headers(headers, identity_source=self.config.identity_source)

@@ -5,24 +5,33 @@ to load and serve skill packages with SHA-256 integrity verification.
 """
 
 import hashlib
-import inspect
+import math
 import mimetypes
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+import stat
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import anyio
 import anyio.to_thread
 import msgspec
 
+from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.jsonrpc import CallableShape, callable_shape
 from vertebra.agent.mcp.models import MCPIcon, ResourceEntry, coerce_mcp_icons
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.typing import VertebraError
+from vertebra.utils.module_loader import import_optional
 
 SKILL_URI_PREFIX: str = "skill://"
 SKILL_FILE_NAME: str = "SKILL.md"
+_MAX_FRONTMATTER_CHARS = 128 * 1024
+
+type SkillResourceAuthorizer = Callable[[AgentContext, str], bool | Awaitable[bool]]
 
 
 class SkillIntegrityError(Exception):
@@ -71,6 +80,14 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
     """Map of relative file paths to `SkillFile` descriptors within the skill bundle."""
     frontmatter: dict[str, Any] = msgspec.field(default_factory=dict)
     """Parsed YAML frontmatter metadata from `SKILL.md`."""
+    resource_path: str | None = None
+    """Optional hierarchical path whose final segment is the skill's name."""
+    directories: tuple[str, ...] = ()
+    """Known relative directories, including empty directories in filesystem packages."""
+    dynamic_resources: bool = False
+    """The source explicitly disclaims a stable digest manifest for this skill."""
+    manifest_complete: bool = True
+    """The source captured every readable file within its configured limits."""
 
     @classmethod
     def build(
@@ -85,6 +102,8 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
         meta: Mapping[str, Any] | None = None,
         files: Mapping[str, bytes | str] | None = None,
         frontmatter: Mapping[str, Any] | None = None,
+        resource_path: str | None = None,
+        dynamic_resources: bool = False,
     ) -> "Skill":
         """Construct an in-memory Skill, calculating SHA-256 digests for all files."""
         fm_dict = dict(frontmatter or {})
@@ -97,15 +116,7 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
         if files:
             for rel_path, raw in files.items():
                 content = raw.encode("utf-8") if isinstance(raw, str) else raw
-                digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
-                mime, _ = mimetypes.guess_type(rel_path)
-                built_files[rel_path] = SkillFile(
-                    path=rel_path,
-                    digest=digest,
-                    size_bytes=len(content),
-                    mime_type=mime or "application/octet-stream",
-                    content_bytes=content,
-                )
+                built_files[rel_path] = describe_skill_file(rel_path, content)
         return cls(
             name=name,
             description=description,
@@ -116,6 +127,8 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
             meta=resolved_meta,
             files=built_files,
             frontmatter=fm_dict,
+            resource_path=resource_path,
+            dynamic_resources=dynamic_resources,
         )
 
 
@@ -128,17 +141,17 @@ class SkillSource(Protocol):
 
 
 def parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
-    """Parse YAML-subset frontmatter delimited by triple-dash markers."""
+    """Parse YAML frontmatter delimited by triple-dash markers."""
     if not text.startswith("---"):
         return {}, text
 
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].rstrip() != "---":
         return {}, text
 
     closing_idx = -1
     for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
+        if lines[idx].rstrip() == "---":
             closing_idx = idx
             break
 
@@ -147,6 +160,18 @@ def parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
 
     frontmatter_lines = lines[1:closing_idx]
     body = "".join(lines[closing_idx + 1 :])
+    source = "".join(frontmatter_lines)
+    if len(source) > _MAX_FRONTMATTER_CHARS:
+        return {}, body
+    yaml = import_optional("yaml")
+    if yaml is not None:
+        try:
+            loaded = yaml.load(source, Loader=_json_yaml_loader())
+            if isinstance(loaded, dict) and is_json_skill_metadata(loaded):
+                return cast(dict[str, Any], loaded), body
+        except (yaml.YAMLError, RecursionError):
+            pass
+        return {}, body
 
     data: dict[str, Any] = {}
     current_key: str | None = None
@@ -190,6 +215,82 @@ def parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     return data, body
 
 
+@lru_cache(maxsize=1)
+def _json_yaml_loader() -> type[Any]:
+    """Use safe constructors with JSON-compatible scalar resolution."""
+    yaml = import_optional("yaml")
+    assert yaml is not None
+
+    resolvers = {
+        key: [
+            (tag, pattern)
+            for tag, pattern in values
+            if tag not in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:timestamp")
+        ]
+        for key, values in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    loader: Any = type("JsonSafeLoader", (yaml.SafeLoader,), {"yaml_implicit_resolvers": resolvers})
+    loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|false)$", re.IGNORECASE), "tTfF")
+    return cast(type[Any], loader)
+
+
+def is_json_skill_metadata(value: dict[str, Any]) -> bool:
+    """Test whether skill metadata is an acyclic bounded JSON mapping."""
+    return _is_json_value(value, [16_384])
+
+
+def _is_json_value(value: Any, budget: list[int], depth: int = 0) -> bool:
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 64:
+        return False
+    if type(value) in (type(None), str, bool, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_is_json_value(item, budget, depth + 1) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _is_json_value(item, budget, depth + 1) for key, item in value.items())
+    return False
+
+
+def describe_skill_file(path: str, content: bytes, *, real_path: str | None = None) -> SkillFile:
+    """Describe the exact bytes represented by a skill resource."""
+    mime, _ = mimetypes.guess_type(path)
+    return SkillFile(
+        path=path,
+        digest=f"sha256:{hashlib.sha256(content).hexdigest()}",
+        size_bytes=len(content),
+        mime_type="text/markdown"
+        if path.endswith(f"/{SKILL_FILE_NAME}") or path == SKILL_FILE_NAME
+        else mime or "application/octet-stream",
+        content_bytes=content if real_path is None else None,
+        real_path=real_path,
+    )
+
+
+def _read_local_file(path: Path, limit: int) -> bytes:
+    """Open a regular file below its lexical path without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        if path.resolve(strict=True) != path:
+            raise SkillAccessError("Skill file path has changed")
+        with path.open("rb") as stream:
+            return stream.read(limit + 1)
+    directory_flags = flags | os.O_DIRECTORY
+    with ExitStack() as stack:
+        directory_fd = os.open(path.anchor, directory_flags)
+        stack.callback(os.close, directory_fd)
+        for part in path.parts[1:-1]:
+            directory_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+            stack.callback(os.close, directory_fd)
+        file_fd = os.open(path.name, flags, dir_fd=directory_fd)
+        with os.fdopen(file_fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise SkillAccessError("Skill resource is not a regular file")
+            return stream.read(limit + 1)
+
+
 class FilesystemSkillSource:
     """Discovers skills from directories on the local filesystem."""
 
@@ -206,63 +307,69 @@ class FilesystemSkillSource:
     def load_skills(self) -> list[Skill]:
         """Scan directories and load skills with verified digests."""
         skills: list[Skill] = []
-        for root in self.base_paths:
-            if not root.is_dir():
+        for source in self.base_paths:
+            if not source.is_dir() or source.is_symlink():
                 continue
-            for skill_dir in root.iterdir():
-                if not skill_dir.is_dir() or skill_dir.name.startswith("."):
+            root = source.resolve()
+            for directory, subdirectories, files in os.walk(root):
+                subdirectories[:] = sorted(name for name in subdirectories if not name.startswith("."))
+                skill_dir = Path(directory)
+                if skill_dir == root or SKILL_FILE_NAME not in files:
                     continue
-                skill_md = skill_dir / SKILL_FILE_NAME
-                if not skill_md.is_file() or skill_md.is_symlink():
-                    continue
-
-                raw_text = skill_md.read_text(encoding="utf-8")
-                frontmatter, body = parse_skill_frontmatter(raw_text)
-                name = str(frontmatter.get("name") or skill_dir.name)
-                description = str(frontmatter.get("description") or "")
-
-                files: dict[str, SkillFile] = {}
-                total_bytes = 0
-                file_count = 0
-
-                for path in skill_dir.rglob("*"):
-                    if path.is_file() and not path.is_symlink():
-                        rel = str(path.relative_to(skill_dir))
-                        if ".." in rel:
-                            continue
-                        file_count += 1
-                        if file_count > self.max_files_per_skill:
-                            break
-                        size = path.stat().st_size
-                        total_bytes += size
-                        if total_bytes > self.max_bytes_per_skill:
-                            break
-                        content = path.read_bytes()
-                        digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
-                        mime, _ = mimetypes.guess_type(str(path))
-                        files[rel] = SkillFile(
-                            path=rel,
-                            digest=digest,
-                            size_bytes=size,
-                            mime_type=mime or "application/octet-stream",
-                            real_path=str(path.resolve()),
-                        )
-
-                raw_fm_title = frontmatter.get("title")
-                skills.append(
-                    Skill(
-                        name=name,
-                        description=description,
-                        body=body,
-                        title=str(raw_fm_title) if raw_fm_title is not None else None,
-                        tags=_extract_skill_tags(frontmatter),
-                        icons=_extract_skill_icons(frontmatter),
-                        meta=_extract_skill_meta(frontmatter),
-                        files=files,
-                        frontmatter=frontmatter,
-                    )
-                )
+                if skill := self._load_directory(skill_dir, root):
+                    skills.append(skill)
         return skills
+
+    def _load_directory(self, skill_dir: Path, root: Path) -> Skill | None:
+        skill_md = skill_dir / SKILL_FILE_NAME
+        try:
+            raw = _read_local_file(skill_md, self.max_bytes_per_skill)
+            if len(raw) > self.max_bytes_per_skill:
+                return None
+            frontmatter, body = parse_skill_frontmatter(raw.decode("utf-8"))
+        except (OSError, SkillAccessError, UnicodeError):
+            return None
+        files = {SKILL_FILE_NAME: describe_skill_file(SKILL_FILE_NAME, raw, real_path=str(skill_md))}
+        directories: list[str] = []
+        total_bytes = len(raw)
+        complete = True
+        for path in sorted(skill_dir.rglob("*")):
+            if path.is_symlink() or path == skill_md:
+                continue
+            rel = path.relative_to(skill_dir).as_posix()
+            if path.is_dir():
+                directories.append(rel)
+                continue
+            if not path.is_file():
+                continue
+            if len(files) >= self.max_files_per_skill:
+                complete = False
+                break
+            try:
+                content = _read_local_file(path, self.max_bytes_per_skill - total_bytes)
+            except (OSError, SkillAccessError):
+                complete = False
+                continue
+            total_bytes += len(content)
+            if total_bytes > self.max_bytes_per_skill:
+                complete = False
+                break
+            files[rel] = describe_skill_file(rel, content, real_path=str(path))
+        raw_fm_title = frontmatter.get("title")
+        return Skill(
+            name=str(frontmatter.get("name") or skill_dir.name),
+            description=str(frontmatter.get("description") or ""),
+            body=body,
+            title=str(raw_fm_title) if raw_fm_title is not None else None,
+            tags=_extract_skill_tags(frontmatter),
+            icons=_extract_skill_icons(frontmatter),
+            meta=_extract_skill_meta(frontmatter),
+            files=files,
+            frontmatter=frontmatter,
+            resource_path=skill_dir.relative_to(root).as_posix(),
+            directories=tuple(directories),
+            manifest_complete=complete,
+        )
 
 
 class MCPSkillsConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -282,6 +389,8 @@ class MCPSkillsConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Maximum number of files indexed per skill directory."""
     max_bytes_per_skill: int = 2_097_152
     """Maximum cumulative byte budget (`2 MiB` default) allowed per skill package."""
+    authorize: SkillResourceAuthorizer | None = None
+    """Optional per-URI access check for the stateless Skills extension."""
 
     def resolved_paths(self) -> tuple[Path, ...]:
         """Return configured skill search paths resolved against ``VERTEBRA_APP_ROOT`` when active."""
@@ -316,8 +425,12 @@ class SkillCatalog:
         self.list_changed: bool = (
             list_changed if list_changed is not None else (config.list_changed if config is not None else True)
         )
-        self._listeners: list[Callable[..., Any]] = []
+        self._listeners: list[tuple[Callable[..., Any], CallableShape]] = []
+        self._generation = 0
         self._manual_skills: dict[str, Skill] = {s.name: s for s in skills}
+        self._manual_wire_skills: dict[str, Skill] = {s.resource_path or s.name: s for s in skills}
+        self._wire_source_skills: dict[str, Skill] = {}
+        self._wire_source_changed = False
         source_skills = self._load_from_sources() if (self._sources and not skills) else {}
         self._skills: dict[str, Skill] = {**source_skills, **self._manual_skills}
 
@@ -356,14 +469,24 @@ class SkillCatalog:
                 sources.append(src)
         return cls(telemetry=telemetry, sources=sources, config=config)
 
+    @property
+    def generation(self) -> int:
+        """Return the change counter, increased once per catalog change before listeners run."""
+        return self._generation
+
     def add_listener(self, listener: Callable[..., Any]) -> None:
-        """Register a listener invoked when the skill catalog changes."""
-        self._listeners.append(listener)
+        """Register a listener invoked when the skill catalog changes.
+
+        A listener that accepts a positional argument receives ``"skills"``; others are called
+        with no arguments. The call shape is read once here.
+        """
+        self._listeners.append((listener, callable_shape(listener)))
 
     def register_skill(self, skill: Skill) -> None:
         """Register or replace a skill in the catalog and notify listeners if changed."""
         previous = self._skills.get(skill.name)
         self._manual_skills[skill.name] = skill
+        self._manual_wire_skills[skill.resource_path or skill.name] = skill
         self._skills[skill.name] = skill
         if previous != skill:
             self._notify()
@@ -371,9 +494,13 @@ class SkillCatalog:
     def unregister_skill(self, name: str) -> Skill | None:
         """Remove a skill by name from the catalog, notifying listeners if present."""
         self._manual_skills.pop(name, None)
+        wire_count = len(self._manual_wire_skills)
+        self._manual_wire_skills = {key: skill for key, skill in self._manual_wire_skills.items() if skill.name != name}
         removed = self._skills.pop(name, None)
         if removed is not None:
             self._notify()
+        elif len(self._manual_wire_skills) != wire_count:
+            self._generation += 1
         return removed
 
     def refresh(self) -> bool:
@@ -381,11 +508,16 @@ class SkillCatalog:
         if not self._sources:
             return False
         next_skills = {**self._load_from_sources(), **self._manual_skills}
-        if next_skills == self._skills:
+        changed = next_skills != self._skills or self._wire_source_changed
+        if not changed:
             return False
         self._skills = next_skills
         self._notify()
         return True
+
+    def list_wire_skills(self) -> list[Skill]:
+        """Return complete skill identities, including distinct skills sharing a name."""
+        return list({**self._wire_source_skills, **self._manual_wire_skills}.values())
 
     def list_skills(
         self,
@@ -524,45 +656,39 @@ class SkillCatalog:
                     return skill.body.encode("utf-8")
             raise KeyError(f"File '{subpath}' not found in skill '{skill_name}'")
 
-        if skill_file.content_bytes is not None:
-            content = skill_file.content_bytes
-        elif skill_file.real_path is not None:
-            path_obj = Path(skill_file.real_path)
-            content = await anyio.to_thread.run_sync(path_obj.read_bytes)
+        return await self.read_descriptor(uri, skill_file)
+
+    async def read_descriptor(self, uri: str, descriptor: SkillFile) -> bytes:
+        """Read the manifest's exact bytes under its path and integrity constraints."""
+        if descriptor.content_bytes is not None:
+            content = descriptor.content_bytes
+        elif descriptor.real_path is not None:
+            path = Path(descriptor.real_path).absolute()
+            content = await anyio.to_thread.run_sync(_read_local_file, path, descriptor.size_bytes)
         else:
-            raise FileNotFoundError(f"No storage found for file '{subpath}'")
-
+            raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
         actual_digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
-        if actual_digest != skill_file.digest:
-            raise SkillIntegrityError(f"Digest mismatch for '{uri}': expected {skill_file.digest}, got {actual_digest}")
-
-        with self.telemetry.span_rpc("mcp", f"skill://{skill_name}/{subpath}"):
+        if len(content) != descriptor.size_bytes or actual_digest != descriptor.digest:
+            raise SkillIntegrityError(f"Digest or size mismatch for '{uri}'")
+        with self.telemetry.span_rpc("mcp", uri):
             return content
 
     def _load_from_sources(self) -> dict[str, Skill]:
         loaded: dict[str, Skill] = {}
+        wire: dict[str, Skill] = {}
         for src in self._sources:
             for skill in src.load_skills():
-                loaded[skill.name] = skill
+                if skill.resource_path == skill.name or skill.name not in loaded:
+                    loaded[skill.name] = skill
+                wire[skill.resource_path or skill.name] = skill
+        self._wire_source_changed = wire != self._wire_source_skills
+        self._wire_source_skills = wire
         return loaded
 
-    @staticmethod
-    def _listener_accepts_arg(listener: Callable[..., Any]) -> bool:
-        try:
-            sig = inspect.signature(listener)
-        except (TypeError, ValueError):
-            return False
-        positional = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
-        return has_varargs or len(positional) >= 1
-
     def _notify(self) -> None:
-        for listener in list(self._listeners):
-            if self._listener_accepts_arg(listener):
+        self._generation += 1
+        for listener, shape in list(self._listeners):
+            if shape.has_varargs or shape.positional:
                 listener("skills")
             else:
                 listener()

@@ -8,11 +8,13 @@ deterministic schema digests and ETags across mutations.
 
 from __future__ import annotations
 
-import inspect
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import msgspec
+
+from vertebra.agent.core.jsonrpc import CallableShape, callable_shape
 from vertebra.agent.core.schema import (
     SchemaDigestCache,
     Tool,
@@ -20,7 +22,10 @@ from vertebra.agent.core.schema import (
     ToolSpec,
     extract_ui_resource_uris,
 )
+from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    UI_EXTENSION,
     UI_MIME_TYPE,
     PromptEntry,
     ResourceEntry,
@@ -35,15 +40,32 @@ if TYPE_CHECKING:
     from vertebra.agent.runtime import ConfirmationGate
 
 __all__ = (
+    "MCPAppAudience",
     "RegistryChangeKind",
     "ToolRegistry",
 )
 
 type RegistryChangeKind = Literal["tools", "resources", "prompts"]
+type MCPAppAudience = Literal["host", "model", "app"]
+
+_TEMPLATE_VARIABLE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+
+type _CompiledTemplate = tuple[re.Pattern[str], tuple[str, ...], ResourceTemplateEntry]
+
+_MCP_APPS_REVISION = "2026-01-26"
+_MCP_APPS_SOURCE = (
+    "https://github.com/modelcontextprotocol/ext-apps/blob/87bcdc8cb626d214917f7485595169d1540db61d/"
+    "specification/2026-01-26/apps.mdx"
+)
 
 
 class ToolRegistry:
-    """Central catalog of tools (ToolSpec + Tool), resources, resource templates, and prompts."""
+    """Central catalog of tools (ToolSpec + Tool), resources, resource templates, and prompts.
+
+    Sorted listings, projected tool mappings, and compiled template patterns are built once
+    and reused until the matching ``register_*`` call replaces them. Each rebuilt view is
+    stored with one attribute assignment, so a concurrent reader sees the old or the new view.
+    """
 
     def __init__(
         self,
@@ -55,9 +77,17 @@ class ToolRegistry:
         self._resources: dict[str, ResourceEntry] = {}
         self._templates: dict[str, ResourceTemplateEntry] = {}
         self._prompts: dict[str, PromptEntry] = {}
-        self._completions: dict[str, Callable[..., Any]] = {}
+        self._completions: dict[str, tuple[Callable[..., Any], CallableShape]] = {}
         self._skill_controllers: dict[str, Any] = {}
-        self._listeners: list[tuple[Callable[..., Any], bool]] = []
+        self._listeners: list[tuple[Callable[..., Any], CallableShape]] = []
+        self._generation = 0
+        self._sorted_entries: dict[ToolExposure | None, tuple[tuple[ToolSpec, Tool], ...]] = {}
+        self._sorted_resources: tuple[ResourceEntry, ...] | None = None
+        self._sorted_templates: tuple[ResourceTemplateEntry, ...] | None = None
+        self._sorted_prompts: tuple[PromptEntry, ...] | None = None
+        self._template_patterns: dict[str, tuple[re.Pattern[str], tuple[str, ...]]] = {}
+        self._compiled_templates: tuple[_CompiledTemplate, ...] = ()
+        self._projections: dict[tuple[str, bool], tuple[ToolSpec, dict[str, Any]]] = {}
         self.schema_cache = schema_cache if schema_cache is not None else SchemaDigestCache()
         self.confirmation_gate = confirmation_gate
 
@@ -65,6 +95,11 @@ class ToolRegistry:
     def skill_controllers(self) -> dict[str, Any]:
         """Return registered skill controllers."""
         return self._skill_controllers
+
+    @property
+    def generation(self) -> int:
+        """Return the change counter, increased once per registration before listeners run."""
+        return self._generation
 
     def etag(self) -> str:
         """Return deterministic weak ETag across all registered tools, resources, templates, and prompts."""
@@ -75,13 +110,15 @@ class ToolRegistry:
         listener: Callable[[], None] | Callable[[RegistryChangeKind], None],
     ) -> None:
         """Register a callback invoked with change kind (or zero args) on registry mutation."""
-        self._listeners.append((listener, self._accepts_kind_arg(listener)))
+        self._listeners.append((listener, callable_shape(listener)))
 
     def register_tool(self, tool_or_fn: Tool | Callable[..., Any]) -> Tool:
         """Register a Tool descriptor (or callable) and cache its ToolSpec digest."""
         tool_obj = tool_or_fn if isinstance(tool_or_fn, Tool) else Tool(tool_or_fn)
         spec = tool_obj.spec
         self._entries[spec.name] = (spec, tool_obj)
+        self._sorted_entries = {}
+        self._projections = {key: value for key, value in self._projections.items() if key[0] != spec.name}
         spec_payload = {
             "name": spec.name,
             "title": spec.title,
@@ -122,22 +159,84 @@ class ToolRegistry:
 
     def entries(self, *, exposure: ToolExposure | None = None) -> list[tuple[ToolSpec, Tool]]:
         """Return registered (ToolSpec, Tool) pairs sorted by tool name, optionally filtered by exposure."""
-        sorted_entries = [self._entries[k] for k in sorted(self._entries.keys())]
-        if exposure is None:
-            return sorted_entries
-        return [(spec, t) for spec, t in sorted_entries if exposure in spec.exposure]
+        return list(self._entry_view(exposure))
+
+    def _entry_view(self, exposure: ToolExposure | None) -> tuple[tuple[ToolSpec, Tool], ...]:
+        """Return the stored sorted entries for ``exposure``, building them after a registration."""
+        views = self._sorted_entries
+        view = views.get(exposure)
+        if view is None:
+            ordered = tuple(self._entries[k] for k in sorted(self._entries))
+            view = ordered if exposure is None else tuple(item for item in ordered if exposure in item[0].exposure)
+            views[exposure] = view
+        return view
 
     def list_specs(self, *, exposure: ToolExposure | None = None) -> list[ToolSpec]:
         """Return registered ToolSpec items sorted by name, optionally filtered by exposure."""
-        return [spec for spec, _ in self.entries(exposure=exposure)]
+        return [spec for spec, _ in self._entry_view(exposure)]
 
     def list_tools(self, *, exposure: ToolExposure | None = None) -> list[Tool]:
         """Return registered Tool descriptors sorted by name, optionally filtered by exposure."""
-        return [t for _, t in self.entries(exposure=exposure)]
+        return [t for _, t in self._entry_view(exposure)]
+
+    def apps_binding(self, configured_mime_types: Sequence[str] | None = None) -> ExtensionBinding | None:
+        """Project Apps capability from explicit policy or registered UI resources."""
+        if configured_mime_types is None:
+            configured_mime_types = (
+                *[res.mimeType for res in self._resources.values() if res.uri.startswith("ui://")],
+                *[entry.mimeType for entry in self._templates.values() if entry.uriTemplate.startswith("ui://")],
+            )
+        if UI_MIME_TYPE not in {_normalize_mime_type(mime) for mime in configured_mime_types}:
+            return None
+        return ExtensionBinding(
+            identifier=UI_EXTENSION,
+            revision=_MCP_APPS_REVISION,
+            source=_MCP_APPS_SOURCE,
+            protocol_versions=SUPPORTED_PROTOCOL_VERSIONS,
+            advertised_settings={"mimeTypes": [UI_MIME_TYPE]},
+            peer_validator=_supports_apps_mime_type,
+            capability_only=True,
+        )
+
+    @staticmethod
+    def mcp_tool_visible(
+        spec: ToolSpec, *, apps_enabled: bool, hide_app_only: bool = True, audience: MCPAppAudience = "host"
+    ) -> bool:
+        """Apply Apps visibility to both listing and dispatch for a trusted audience.
+
+        Hosts can discover and route tools for their model and App frames. An
+        application can supply the narrower audience after authenticating the
+        connection or frame. Peer capabilities alone do not authorize tools.
+        """
+        visibility = _tool_ui_visibility(spec)
+        if audience == "app":
+            return apps_enabled and "app" in visibility
+        if audience == "model":
+            return "model" in visibility
+        if "model" in visibility:
+            return True
+        return "app" in visibility and (apps_enabled or not hide_app_only)
+
+    def project_mcp_tool(self, spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:
+        """Project a tool with canonical Apps metadata only for a compatible peer.
+
+        The mapping is stored per tool name and ``apps_enabled`` and returned again while the
+        same ``spec`` is registered. Callers copy it before mutating it.
+        """
+        key = (spec.name, apps_enabled)
+        stored = self._projections.get(key)
+        if stored is not None and stored[0] is spec:
+            return stored[1]
+        item = _project_tool(spec, apps_enabled=apps_enabled)
+        self._projections[key] = (spec, item)
+        return item
 
     def register_resource(self, resource: ResourceEntry) -> None:
         """Register a static resource descriptor."""
+        if resource.uri.startswith("ui://") and _normalize_mime_type(resource.mimeType) == UI_MIME_TYPE:
+            resource = msgspec.structs.replace(resource, mimeType=UI_MIME_TYPE)
         self._resources[resource.uri] = resource
+        self._sorted_resources = None
         res_dict = {
             "uri": resource.uri,
             "name": resource.name,
@@ -156,11 +255,25 @@ class ToolRegistry:
 
     def list_resources(self) -> list[ResourceEntry]:
         """Return all registered static resources sorted by URI."""
-        return [self._resources[k] for k in sorted(self._resources.keys())]
+        view = self._sorted_resources
+        if view is None:
+            view = tuple(self._resources[k] for k in sorted(self._resources))
+            self._sorted_resources = view
+        return list(view)
 
     def register_resource_template(self, template: ResourceTemplateEntry) -> None:
         """Register a dynamic URI template resource descriptor."""
+        if template.uriTemplate.startswith("ui://") and _normalize_mime_type(template.mimeType) == UI_MIME_TYPE:
+            template = msgspec.structs.replace(template, mimeType=UI_MIME_TYPE)
         self._templates[template.uriTemplate] = template
+        self._sorted_templates = None
+        self._template_patterns[template.uriTemplate] = (
+            re.compile("^" + _TEMPLATE_VARIABLE.sub(r"([^/]+)", template.uriTemplate) + "$"),
+            tuple(_TEMPLATE_VARIABLE.findall(template.uriTemplate)),
+        )
+        self._compiled_templates = tuple(
+            (*self._template_patterns[key], entry) for key, entry in self._templates.items()
+        )
         tmpl_dict = {
             "uriTemplate": template.uriTemplate,
             "name": template.name,
@@ -175,21 +288,25 @@ class ToolRegistry:
 
     def validate_ui_links(self, *, allowed_mime_types: Sequence[str] = (UI_MIME_TYPE,)) -> None:
         """Verify all ``ui://`` resources and tool UI resource links resolve with allowed MIME types."""
-        allowed = {mime.strip().lower() for mime in allowed_mime_types if isinstance(mime, str) and mime.strip()}
+        allowed = {_normalize_mime_type(mime) for mime in allowed_mime_types if isinstance(mime, str) and mime.strip()}
 
         for res in self._resources.values():
-            if res.uri.startswith("ui://") and res.mimeType.strip().lower() not in allowed:
+            if res.uri.startswith("ui://") and _normalize_mime_type(res.mimeType) not in allowed:
                 raise ImproperConfigurationError(
                     f"UI resource {res.uri!r} has disallowed mimeType {res.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                 )
 
         for tmpl in self._templates.values():
-            if tmpl.uriTemplate.startswith("ui://") and tmpl.mimeType.strip().lower() not in allowed:
+            if tmpl.uriTemplate.startswith("ui://") and _normalize_mime_type(tmpl.mimeType) not in allowed:
                 raise ImproperConfigurationError(
                     f"UI resource template {tmpl.uriTemplate!r} has disallowed mimeType {tmpl.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                 )
 
         for spec, _ in self.entries():
+            ui = (spec.meta or {}).get("ui")
+            if isinstance(ui, Mapping) and "visibility" in ui and _read_ui_visibility(ui["visibility"]) is None:
+                msg = f"Tool {spec.name!r} specifies invalid MCP Apps visibility; expected model and/or app"
+                raise ImproperConfigurationError(msg)
             for raw_uri in extract_ui_resource_uris(spec.meta):
                 if not isinstance(raw_uri, str) or not raw_uri.startswith("ui://") or raw_uri == "ui://":
                     raise ImproperConfigurationError(
@@ -201,29 +318,31 @@ class ToolRegistry:
                     target = matched[0] if matched is not None else None
                 if target is None:
                     raise ImproperConfigurationError(f"Tool {spec.name!r} references missing UI resource {raw_uri!r}")
-                if target.mimeType.strip().lower() not in allowed:
+                if _normalize_mime_type(target.mimeType) not in allowed:
                     raise ImproperConfigurationError(
                         f"UI resource {raw_uri!r} referenced by tool {spec.name!r} has disallowed mimeType {target.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                     )
 
     def list_resource_templates(self) -> list[ResourceTemplateEntry]:
         """Return all registered resource templates sorted by template string."""
-        return [self._templates[k] for k in sorted(self._templates.keys())]
+        view = self._sorted_templates
+        if view is None:
+            view = tuple(self._templates[k] for k in sorted(self._templates))
+            self._sorted_templates = view
+        return list(view)
 
     def match_resource_template(self, uri: str) -> tuple[ResourceTemplateEntry, dict[str, str]] | None:
         """Match an incoming URI against registered URI templates and extract variables."""
-        for pattern_str, template in self._templates.items():
-            param_names: list[str] = re.findall(r"\{([a-zA-Z0-9_]+)\}", pattern_str)
-            regex_pattern = "^" + re.sub(r"\{[a-zA-Z0-9_]+\}", r"([^/]+)", pattern_str) + "$"
-            match = re.match(regex_pattern, uri)
+        for pattern, param_names, template in self._compiled_templates:
+            match = pattern.match(uri)
             if match:
-                extracted = dict(zip(param_names, match.groups(), strict=False))
-                return template, extracted
+                return template, dict(zip(param_names, match.groups(), strict=False))
         return None
 
     def register_prompt(self, prompt: PromptEntry) -> None:
         """Register a prompt template descriptor."""
         self._prompts[prompt.name] = prompt
+        self._sorted_prompts = None
         prompt_dict = {
             "name": prompt.name,
             "description": prompt.description,
@@ -240,14 +359,23 @@ class ToolRegistry:
 
     def list_prompts(self) -> list[PromptEntry]:
         """Return all registered prompt templates sorted by name."""
-        return [self._prompts[k] for k in sorted(self._prompts.keys())]
+        view = self._sorted_prompts
+        if view is None:
+            view = tuple(self._prompts[k] for k in sorted(self._prompts))
+            self._sorted_prompts = view
+        return list(view)
 
     def register_completion(self, name: str, callback: Callable[..., Any]) -> None:
         """Register a completion handler for an argument or resource."""
-        self._completions[name] = callback
+        self._completions[name] = (callback, callable_shape(callback))
 
     def get_completion(self, name: str) -> Callable[..., Any] | None:
         """Retrieve a completion callback by name."""
+        entry = self._completions.get(name)
+        return entry[0] if entry is not None else None
+
+    def get_completion_shape(self, name: str) -> tuple[Callable[..., Any], CallableShape] | None:
+        """Retrieve a completion callback with the call shape stored at registration."""
         return self._completions.get(name)
 
     def register_controller(self, controller: Any) -> None:
@@ -441,22 +569,57 @@ class ToolRegistry:
         self.register_routes(routes)
 
     def _notify(self, kind: RegistryChangeKind) -> None:
-        for listener, accepts_kind in self._listeners:
-            if accepts_kind:
+        self._generation += 1
+        for listener, shape in self._listeners:
+            if shape.has_varargs or shape.positional:
                 listener(kind)
             else:
                 listener()
 
-    @staticmethod
-    def _accepts_kind_arg(listener: Callable[..., Any]) -> bool:
-        try:
-            sig = inspect.signature(listener)
-        except (TypeError, ValueError):
-            return False
-        positional = [
-            param
-            for param in sig.parameters.values()
-            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
-        return has_varargs or len(positional) >= 1
+
+def _project_tool(spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:
+    """Build the MCP tool mapping for ``spec``."""
+    item: dict[str, Any] = {"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema}
+    if spec.title is not None:
+        item["title"] = spec.title
+    if spec.output_schema is not None:
+        item["outputSchema"] = spec.output_schema
+    annotations = spec.annotations.to_mcp_dict()
+    if annotations:
+        item["annotations"] = annotations
+    metadata = dict(spec.meta or {})
+    ui = metadata.pop("ui", None)
+    flat_uri = metadata.pop("ui/resourceUri", None)
+    if apps_enabled:
+        ui_metadata = dict(ui) if isinstance(ui, Mapping) else {}
+        if ui_metadata.get("resourceUri") is None and flat_uri is not None:
+            ui_metadata["resourceUri"] = flat_uri
+        if ui_metadata:
+            metadata["ui"] = ui_metadata
+    if metadata:
+        item["_meta"] = metadata
+    return item
+
+
+def _normalize_mime_type(mime_type: str) -> str:
+    return ";".join(parameter.strip().lower() for parameter in mime_type.split(";"))
+
+
+def _supports_apps_mime_type(settings: Mapping[str, Any]) -> bool:
+    mime_types = settings.get("mimeTypes")
+    return isinstance(mime_types, list | tuple) and any(
+        isinstance(mime, str) and _normalize_mime_type(mime) == UI_MIME_TYPE for mime in mime_types
+    )
+
+
+def _read_ui_visibility(value: object) -> frozenset[str] | None:
+    if isinstance(value, list | tuple) and all(isinstance(item, str) and item in {"app", "model"} for item in value):
+        return frozenset(value)
+    return None
+
+
+def _tool_ui_visibility(spec: ToolSpec) -> frozenset[str]:
+    ui = (spec.meta or {}).get("ui")
+    if isinstance(ui, Mapping) and "visibility" in ui:
+        return _read_ui_visibility(ui["visibility"]) or frozenset()
+    return frozenset({"app", "model"})

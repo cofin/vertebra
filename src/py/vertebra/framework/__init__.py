@@ -23,7 +23,7 @@ if TYPE_CHECKING:
         ssr,
         stores,
     )
-    from vertebra.framework._app import App
+    from vertebra.framework._app import App, CrossOriginIsolationPolicy
     from vertebra.framework._router import (
         Controller,
         Route,
@@ -52,6 +52,7 @@ __all__ = (
     "App",
     "Container",
     "Controller",
+    "CrossOriginIsolationPolicy",
     "DependencyGraph",
     "Inject",
     "Procedure",
@@ -110,6 +111,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "App": ("vertebra.framework._app", "App"),
     "Container": ("vertebra.framework.di", "Container"),
     "Controller": ("vertebra.framework._router", "Controller"),
+    "CrossOriginIsolationPolicy": ("vertebra.framework._app", "CrossOriginIsolationPolicy"),
     "DependencyGraph": ("vertebra.framework.di", "DependencyGraph"),
     "Inject": ("vertebra.framework.di", "Inject"),
     "Procedure": ("vertebra.framework.procedures", "Procedure"),

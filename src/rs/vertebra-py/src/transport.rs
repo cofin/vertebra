@@ -82,6 +82,12 @@ fn lock_shm_response_detached() -> ShmResponseGuard {
     ShmResponseGuard
 }
 
+/// Report whether `init_transport(mode="shm")` installed the SHM ring transport in this process.
+#[inline]
+pub(crate) fn shm_transport_initialized() -> bool {
+    SHM_TRANSPORT.get().is_some()
+}
+
 /// Initialize the transport channel. Called once during worker startup.
 ///
 /// # Modes
@@ -543,27 +549,47 @@ impl ResponseSubmitter {
         headers_raw: &[u8],
         body: &[u8],
     ) -> PyResult<()> {
-        if (flags & FLAG_STREAMING) == 0 {
-            return Err(PyValueError::new_err(
-                "stream frame flags must include STREAM_FLAG_STREAMING",
-            ));
+        let frames = [StreamFramePart {
+            flags,
+            headers_raw,
+            body,
+        }];
+        match Self::submit_stream_frames_inner(py, request_id, status, &frames)? {
+            StreamDelivery::Accepted => Ok(()),
+            StreamDelivery::Closed => Err(PyConnectionResetError::new_err("stream closed by peer")),
         }
-        if headers_raw.len() > u16::MAX as usize {
-            return Err(PyValueError::new_err(
-                "stream frame headers exceed 65535 bytes",
-            ));
+    }
+
+    /// Submit ordered stream frames for one response in a single GIL-detached section.
+    ///
+    /// Returns `StreamDelivery::Closed` once the peer is gone; frames after the close
+    /// are skipped. In SHM mode a stream the supervisor reported closed is refused
+    /// before anything is written.
+    pub(crate) fn submit_stream_frames_inner(
+        py: Python<'_>,
+        request_id: u64,
+        status: u16,
+        frames: &[StreamFramePart<'_>],
+    ) -> PyResult<StreamDelivery> {
+        for frame in frames {
+            if (frame.flags & FLAG_STREAMING) == 0 {
+                return Err(PyValueError::new_err(
+                    "stream frame flags must include STREAM_FLAG_STREAMING",
+                ));
+            }
+            if frame.headers_raw.len() > u16::MAX as usize {
+                return Err(PyValueError::new_err(
+                    "stream frame headers exceed 65535 bytes",
+                ));
+            }
         }
 
         if let Some(transport) = SHM_TRANSPORT.get() {
-            return submit_shm_stream_frames(
-                py,
-                transport,
-                request_id,
-                status,
-                flags,
-                headers_raw,
-                body,
-            );
+            if closed_streams::reported_closed(request_id) {
+                return Ok(StreamDelivery::Closed);
+            }
+            submit_shm_stream_frames(py, transport, request_id, status, frames)?;
+            return Ok(StreamDelivery::Accepted);
         }
 
         let bridge = BatchBridge::get().ok_or_else(|| {
@@ -571,19 +597,23 @@ impl ResponseSubmitter {
         })?;
 
         let max_payload = default_max_stream_frame_payload();
-        if max_payload == 0 || headers_raw.len() > max_payload {
+        if max_payload == 0
+            || frames
+                .iter()
+                .any(|frame| frame.headers_raw.len() > max_payload)
+        {
             return Err(PyValueError::new_err(
                 "stream frame headers exceed max_stream_frame_payload",
             ));
         }
 
-        let delivery = py
-            .detach(|| -> Result<StreamDelivery, TransportError> {
-                let mut current_delivery = StreamDelivery::Accepted;
+        py.detach(|| -> Result<StreamDelivery, TransportError> {
+            let mut current_delivery = StreamDelivery::Accepted;
+            for frame in frames {
                 for_each_stream_chunk(
-                    flags,
-                    headers_raw,
-                    body,
+                    frame.flags,
+                    frame.headers_raw,
+                    frame.body,
                     max_payload,
                     |chunk_flags, chunk_headers, chunk_body| {
                         if current_delivery == StreamDelivery::Closed {
@@ -608,14 +638,121 @@ impl ResponseSubmitter {
                         Ok(())
                     },
                 )?;
-                Ok(current_delivery)
-            })
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to submit stream frame: {e}")))?;
+            }
+            Ok(current_delivery)
+        })
+        .map_err(|e| PyRuntimeError::new_err(format!("failed to submit stream frame: {e}")))
+    }
+}
 
-        match delivery {
-            StreamDelivery::Accepted => Ok(()),
-            StreamDelivery::Closed => Err(PyConnectionResetError::new_err("stream closed by peer")),
+/// One frame of an ordered response stream: flags, compact headers, and body bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct StreamFramePart<'a> {
+    pub flags: u16,
+    pub headers_raw: &'a [u8],
+    pub body: &'a [u8],
+}
+
+/// Worker-side view of response streams whose clients went away.
+///
+/// Only streams a producer registers with [`register_stream`] are tracked, so routes that
+/// never ask about client close touch no lock: [`reported_closed`] reads one atomic
+/// counter first.
+pub(crate) mod closed_streams {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    use vertebra_core::bridge::{BatchBridge, ResponseStreamFrame, StreamDelivery};
+    use vertebra_core::ipc::FLAG_STREAMING;
+    use vertebra_core::transport::Backend;
+
+    use super::SHM_TRANSPORT;
+
+    struct Tracked {
+        live: HashSet<u64>,
+        closed: HashSet<u64>,
+        drained: Vec<u64>,
+    }
+
+    static TRACKED: LazyLock<Mutex<Tracked>> = LazyLock::new(|| {
+        Mutex::new(Tracked {
+            live: HashSet::new(),
+            closed: HashSet::new(),
+            drained: Vec::new(),
+        })
+    });
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+    fn tracked() -> std::sync::MutexGuard<'static, Tracked> {
+        TRACKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Start tracking client close for `request_id` (SHM mode only).
+    pub(crate) fn register_stream(request_id: u64) {
+        if SHM_TRANSPORT.get().is_none() {
+            return;
         }
+        if tracked().live.insert(request_id) {
+            LIVE.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Stop tracking `request_id` and drop any close notice recorded for it.
+    pub(crate) fn forget_stream(request_id: u64) {
+        if LIVE.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut tracked = tracked();
+        tracked.closed.remove(&request_id);
+        if tracked.live.remove(&request_id) {
+            LIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether a close notice for a tracked `request_id` was already drained (SHM mode).
+    pub(crate) fn reported_closed(request_id: u64) -> bool {
+        LIVE.load(Ordering::Acquire) != 0 && tracked().closed.contains(&request_id)
+    }
+
+    /// Whether the client of response stream `request_id` went away.
+    ///
+    /// SHM mode drains the supervisor's closed-stream ring into the tracked set and tests
+    /// membership; ids no producer tracks are discarded. Embedded mode submits a
+    /// zero-body continuation frame, which the ingress answers with `Closed` once the
+    /// response body receiver is gone and otherwise ignores.
+    pub(crate) fn stream_closed(request_id: u64) -> bool {
+        if let Some(transport) = SHM_TRANSPORT.get() {
+            let Backend::SharedMemory(ring_pair) = transport.backend() else {
+                return false;
+            };
+            let mut guard = tracked();
+            let tracked = &mut *guard;
+            tracked.drained.clear();
+            ring_pair.drain_closed_streams(&mut tracked.drained);
+            for id in tracked.drained.drain(..) {
+                if tracked.live.contains(&id) {
+                    tracked.closed.insert(id);
+                }
+            }
+            return tracked.closed.contains(&request_id);
+        }
+        let Some(bridge) = BatchBridge::get() else {
+            return false;
+        };
+        let probe = ResponseStreamFrame {
+            request_id,
+            status: 200,
+            flags: FLAG_STREAMING,
+            headers_raw: bytes::Bytes::new(),
+            body: bytes::Bytes::new(),
+        };
+        matches!(
+            bridge.submit_stream_frame(probe),
+            Ok(StreamDelivery::Closed) | Err(_)
+        )
     }
 }
 
@@ -1182,9 +1319,11 @@ pub fn submit_raw_response(
                 transport,
                 request_id,
                 status,
-                chunk_flags,
-                &headers_raw,
-                chunk,
+                &[StreamFramePart {
+                    flags: chunk_flags,
+                    headers_raw: &headers_raw,
+                    body: chunk,
+                }],
             )?;
         } else if let Some(bridge) = BatchBridge::get() {
             let stream_frame = ResponseStreamFrame {
@@ -1262,12 +1401,14 @@ fn submit_shm_stream_frames(
     transport: &Transport,
     request_id: u64,
     status: u16,
-    flags: u16,
-    headers_raw: &[u8],
-    body: &[u8],
+    frames: &[StreamFramePart<'_>],
 ) -> PyResult<()> {
     let max_payload = transport_max_stream_frame_payload(transport);
-    if max_payload == 0 || headers_raw.len() > max_payload {
+    if max_payload == 0
+        || frames
+            .iter()
+            .any(|frame| frame.headers_raw.len() > max_payload)
+    {
         return Err(PyValueError::new_err(
             "stream frame headers exceed max_stream_frame_payload",
         ));
@@ -1275,24 +1416,26 @@ fn submit_shm_stream_frames(
     py.detach(|| -> Result<(), (bool, TransportError)> {
         let _shm_guard = lock_shm_response_detached();
         let mut pending = false;
-        for_each_stream_chunk(
-            flags,
-            headers_raw,
-            body,
-            max_payload,
-            |chunk_flags, chunk_headers, chunk_body| {
-                send_shm_stream_frame_detached(
-                    transport,
-                    &mut pending,
-                    request_id,
-                    status,
-                    chunk_flags,
-                    chunk_headers,
-                    chunk_body,
-                )
-                .map_err(|e| (false, e))
-            },
-        )?;
+        for frame in frames {
+            for_each_stream_chunk(
+                frame.flags,
+                frame.headers_raw,
+                frame.body,
+                max_payload,
+                |chunk_flags, chunk_headers, chunk_body| {
+                    send_shm_stream_frame_detached(
+                        transport,
+                        &mut pending,
+                        request_id,
+                        status,
+                        chunk_flags,
+                        chunk_headers,
+                        chunk_body,
+                    )
+                    .map_err(|e| (false, e))
+                },
+            )?;
+        }
         flush_shm_response_notification(transport, &mut pending).map_err(|e| (true, e))?;
         Ok(())
     })
@@ -1539,9 +1682,11 @@ mod tests {
                 &transport,
                 77,
                 200,
-                FLAG_STREAMING | FLAG_HEADERS_SENT | FLAG_FINAL,
-                &headers_raw,
-                &body,
+                &[StreamFramePart {
+                    flags: FLAG_STREAMING | FLAG_HEADERS_SENT | FLAG_FINAL,
+                    headers_raw: &headers_raw,
+                    body: &body,
+                }],
             )
             .expect("submit multi-chunk SHM stream frames");
 

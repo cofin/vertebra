@@ -1,6 +1,7 @@
 """Tests for the native FFI bridge (Ch6)."""
 
 import asyncio
+import base64
 import gc
 import runpy
 import sys
@@ -21,6 +22,7 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     STREAM_FLAG_TRAILERS,
     AsgiScopeIterator,
+    GrpcResponseStream,
     Headers,
     HeadersIterator,
     ReadyAwaitable,
@@ -38,6 +40,7 @@ from vertebra._vertebra import (
     _WsgiStartResponse,
     cancel_request_sleep,
     drive_native_batch,
+    grpc_timeout_seconds,
     hydrate_one_vectorcall,
     init_transport,
     max_stream_frame_payload,
@@ -584,3 +587,350 @@ def test_rsgi_protocol_response_bytes_accepts_buffer(as_memoryview: bool) -> Non
     assert resp.request_id == 915
     assert resp.body == b"rsgi-buffer-payload"
     assert resp.headers == [(b"content-type", b"text/plain")]
+
+
+type CapturedFrame = tuple[int, int, int, dict[bytes, bytes], bytes]
+
+
+class StreamCapture:
+    """Embedded stream sink that records frames and answers with ``accept``."""
+
+    def __init__(self) -> None:
+        self.frames: list[CapturedFrame] = []
+        self.accept = True
+
+    def __call__(
+        self,
+        req_id: int,
+        status: int,
+        flags: int,
+        headers: list[tuple[bytes, bytes]],
+        body: bytes,
+    ) -> bool:
+        self.frames.append((req_id, status, flags, dict(headers), body))
+        return self.accept
+
+
+@pytest.fixture
+def stream_capture() -> Any:
+    """Install a recording embedded stream sink for one test."""
+    init_transport()
+    capture = StreamCapture()
+    _set_stream_sink(capture)
+    yield capture
+    _set_stream_sink(None)
+
+
+def _lpm(payload: bytes) -> bytes:
+    return b"\x00" + len(payload).to_bytes(4, "big") + payload
+
+
+_FIRST = STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT
+_END = STREAM_FLAG_STREAMING | STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL
+
+
+@pytest.mark.parametrize("payload", [b"", b"x" * 512, memoryview(b"view-payload")])
+def test_grpc_response_stream_reply_emits_headers_message_and_trailers(
+    stream_capture: StreamCapture, payload: bytes | memoryview
+) -> None:
+    """``reply`` sends one headers+message frame and one OK trailers frame."""
+    stream = GrpcResponseStream(7)
+    stream.reply(payload)
+    assert stream_capture.frames == [
+        (7, 200, _FIRST, {b"content-type": b"application/grpc+proto"}, _lpm(bytes(payload))),
+        (7, 200, _END, {b"grpc-status": b"0"}, b""),
+    ]
+    assert stream.finished
+    assert stream.messages_sent == 1
+    assert not stream.closed
+
+
+def test_grpc_response_stream_streams_then_finishes_with_status(stream_capture: StreamCapture) -> None:
+    """Three messages share one headers frame; ``finish`` carries status and message."""
+    stream = GrpcResponseStream(8, "application/grpc")
+    for item in (b"a", b"bb", b"ccc"):
+        stream.send(item)
+    stream.finish(5, "missing task")
+    flags = [frame[2] for frame in stream_capture.frames]
+    assert flags == [_FIRST, STREAM_FLAG_STREAMING, STREAM_FLAG_STREAMING, _END]
+    assert stream_capture.frames[0][3] == {b"content-type": b"application/grpc"}
+    assert [frame[4] for frame in stream_capture.frames[:3]] == [_lpm(b"a"), _lpm(b"bb"), _lpm(b"ccc")]
+    assert stream_capture.frames[3][3] == {b"grpc-status": b"5", b"grpc-message": b"missing%20task"}
+    assert stream.messages_sent == 3
+
+
+def test_grpc_response_stream_concurrent_first_sends_put_headers_first(stream_capture: StreamCapture) -> None:
+    """A send racing the first send waits until the headers frame is submitted."""
+    stream = GrpcResponseStream(14)
+    sending = threading.Event()
+
+    def race() -> None:
+        sending.set()
+        stream.send(b"second")
+
+    racer = threading.Thread(target=race)
+    recorded = stream_capture.frames
+
+    def sink(req_id: int, status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
+        if flags == _FIRST:
+            racer.start()
+            assert sending.wait(5)
+        recorded.append((req_id, status, flags, dict(headers), body))
+        return True
+
+    _set_stream_sink(sink)
+    stream.send(b"first")
+    racer.join(5)
+    assert [(frame[2], frame[4]) for frame in recorded] == [
+        (_FIRST, _lpm(b"first")),
+        (STREAM_FLAG_STREAMING, _lpm(b"second")),
+    ]
+
+
+def test_grpc_response_stream_finish_without_messages_sends_headers_first(stream_capture: StreamCapture) -> None:
+    """An error before any message goes out as a headers frame, then trailers."""
+    stream = GrpcResponseStream(9)
+    stream.finish(3)
+    assert stream_capture.frames == [
+        (9, 200, _FIRST, {b"content-type": b"application/grpc+proto"}, b""),
+        (9, 200, _END, {b"grpc-status": b"3"}, b""),
+    ]
+
+
+def test_grpc_response_stream_encodes_status_details(stream_capture: StreamCapture) -> None:
+    """``details`` is sent as unpadded base64 in ``grpc-status-details-bin``."""
+    details = b"\x08\x05\x12\x07missing"
+    GrpcResponseStream(10).finish(5, "", details)
+    encoded = stream_capture.frames[-1][3][b"grpc-status-details-bin"]
+    assert b"=" not in encoded
+    assert base64.b64decode(encoded + b"=" * (-len(encoded) % 4)) == details
+
+
+def test_grpc_response_stream_rejects_oversize_and_reuse(stream_capture: StreamCapture) -> None:
+    """Oversize messages and calls after ``finish`` raise without submitting frames."""
+    stream = GrpcResponseStream(11, max_message_bytes=4)
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        stream.send(b"12345")
+    assert stream_capture.frames == []
+    stream.reply(b"1234")
+    with pytest.raises(RuntimeError, match="finished"):
+        stream.send(b"x")
+    with pytest.raises(RuntimeError, match="finished"):
+        stream.finish()
+    with pytest.raises(ValueError, match="outside 0 through 16"):
+        GrpcResponseStream(12).finish(17)
+    assert len(stream_capture.frames) == 2
+
+
+def test_grpc_response_stream_reports_closed_peer(stream_capture: StreamCapture) -> None:
+    """A closed delivery raises ``ConnectionResetError`` and ``finish`` stays silent."""
+    stream_capture.accept = False
+    stream = GrpcResponseStream(13)
+    with pytest.raises(ConnectionResetError):
+        stream.send(b"x")
+    assert stream.closed
+    assert not stream.finished
+    stream.finish(2, "late")
+    assert len(stream_capture.frames) == 1
+
+
+def test_grpc_response_stream_closed_after_sink_reports_close(stream_capture: StreamCapture) -> None:
+    """``closed`` probes the ingress only after headers went out, then caches the result."""
+    stream = GrpcResponseStream(14)
+    assert not stream.closed
+    assert stream_capture.frames == []
+    stream.send(b"x")
+    assert not stream.closed
+    assert stream_capture.frames[-1] == (14, 200, STREAM_FLAG_STREAMING, {}, b"")
+    stream_capture.accept = False
+    assert stream.closed
+    probes = len(stream_capture.frames)
+    assert stream.closed
+    assert len(stream_capture.frames) == probes
+    with pytest.raises(ConnectionResetError):
+        stream.send(b"y")
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [("250m", 0.25), ("2S", 2.0), ("1M", 60.0), ("1H", 3600.0), ("1500u", 0.0015), ("10n", 1e-8)],
+)
+def test_grpc_timeout_seconds_units(value: str, seconds: float) -> None:
+    """``grpc_timeout_seconds`` converts every unit and rejects malformed values."""
+    assert grpc_timeout_seconds(value) == pytest.approx(seconds)
+
+
+@pytest.mark.parametrize("value", ["10X", "", "S", "123456789S"])
+def test_grpc_timeout_seconds_rejects_malformed(value: str) -> None:
+    """Malformed ``grpc-timeout`` values raise ``ValueError``."""
+    with pytest.raises(ValueError, match="grpc-timeout"):
+        grpc_timeout_seconds(value)
+
+
+def test_topic_subscription_is_frozen_and_exposes_fields() -> None:
+    """``TopicSubscription`` copies its buffers, exposes read-only fields, and rejects unknown replay modes."""
+    from vertebra._vertebra import TopicSubscription
+
+    prelude = bytearray(b"data: hi\n\n")
+    subscription = TopicSubscription("mcp:s1", replay="cursor", cursor="evt-3", prelude=prelude, resume_seq=4)
+    prelude[:4] = b"XXXX"
+    assert (subscription.topic, subscription.replay, subscription.cursor) == ("mcp:s1", "cursor", "evt-3")
+    assert subscription.prelude == b"data: hi\n\n"
+    assert subscription.resume_seq == 4
+    with pytest.raises(AttributeError):
+        subscription.topic = "other"  # type: ignore[misc]
+    with pytest.raises(ValueError, match="replay"):
+        TopicSubscription("t", replay="everything")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="topic"):
+        TopicSubscription("x" * 201)
+    with pytest.raises(OverflowError):
+        TopicSubscription("t", max_owner_streams=70_000)
+
+
+@pytest.mark.parametrize("data", [b"payload", "payload", memoryview(b"payload"), bytearray(b"payload")])
+def test_sse_publish_accepts_str_bytes_and_memoryview(data: object) -> None:
+    """``sse_publish`` sends one flagged stream frame whose control block decodes to the call."""
+    from vertebra._vertebra import STREAM_FLAG_STREAMING, _sse_capture, _sse_captured, sse_hub_ready, sse_publish
+
+    init_transport()
+    _sse_capture()
+    try:
+        assert sse_hub_ready()
+        sse_publish("a2a:t1", "", "status", data, pause=True, assign_id=True)  # type: ignore[arg-type]
+        (frame,) = _sse_captured()
+        assert frame["flags"] & STREAM_FLAG_STREAMING
+        assert frame["request_id"] == 0
+        assert (frame["op"], frame["topic"], frame["event"], frame["data"]) == ("event", "a2a:t1", "status", b"payload")
+        assert frame["pause"] is True and frame["assign_id"] is True
+    finally:
+        _sse_capture(False)
+
+
+def test_sse_topic_control_ops_reach_stream_sink() -> None:
+    """Open, terminal publish, end, and close each submit one decodable control frame in order."""
+    from vertebra._vertebra import (
+        _sse_capture,
+        _sse_captured,
+        sse_close_topic,
+        sse_end_topic,
+        sse_open_topic,
+        sse_publish,
+    )
+
+    init_transport()
+    _sse_capture()
+    try:
+        sse_open_topic("t", owner="o", replay_capacity=8, idle_ttl_ms=500)
+        sse_publish("t", "1", "", b"x", terminal=True, seq=9)
+        sse_end_topic("t")
+        sse_close_topic("t")
+        frames = _sse_captured()
+        assert [frame["op"] for frame in frames] == ["configure", "terminal", "end", "close"]
+        assert (frames[0]["owner"], frames[0]["replay_capacity"], frames[0]["idle_ttl_ms"]) == ("o", 8, 500)
+        assert frames[1]["seq"] == 9
+    finally:
+        _sse_capture(False)
+
+
+def test_sse_publish_rejects_bad_topics_and_embedded_frames_skip_the_slot_limit() -> None:
+    """An empty topic raises ``ValueError``; an embedded publish larger than one ring slot is still delivered."""
+    from vertebra._vertebra import _sse_capture, _sse_captured, sse_publish
+
+    init_transport()
+    _sse_capture()
+    try:
+        with pytest.raises(ValueError, match="empty"):
+            sse_publish("", "", "", b"x")
+        assert _sse_captured() == []
+        large = b"x" * (max_stream_frame_payload() + 1)
+        sse_publish("t", "", "", large)
+        (frame,) = _sse_captured()
+        assert frame["data"] == large
+    finally:
+        _sse_capture(False)
+
+
+def test_submit_topic_subscription_sets_attach_flags_and_merges_headers() -> None:
+    """The attach frame is first and final, carries the request id, and argument headers win per name."""
+    from vertebra._vertebra import (
+        TopicSubscription,
+        _sse_capture,
+        _sse_captured,
+        submit_topic_subscription,
+    )
+
+    init_transport()
+    _sse_capture()
+    try:
+        subscription = TopicSubscription(
+            "t", headers=[("x-a", "1"), ("X-B", "2")], rejection=(503, b"{}"), notify_detach=True
+        )
+        submit_topic_subscription(7, subscription, 201, [(b"x-b", b"3")])
+        (frame,) = _sse_captured()
+        assert frame["op"] == "attach"
+        assert frame["flags"] == STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL | (1 << 7)
+        assert (frame["request_id"], frame["status"]) == (7, 201)
+        assert frame["headers"] == [(b"x-a", b"1"), (b"x-b", b"3")]
+        assert (frame["reject_status"], frame["reject_body"]) == (503, b"{}")
+        assert frame["detach_channel"] == "__vtb_sse_detach__embedded"
+    finally:
+        _sse_capture(False)
+
+
+def test_sse_drain_detached_returns_bridge_notices() -> None:
+    """Embedded detach notices drain in order and once."""
+    from vertebra._vertebra import _sse_push_detached, sse_drain_detached
+
+    init_transport()
+    sse_drain_detached()
+    _sse_push_detached("a")
+    _sse_push_detached("b")
+    assert sse_drain_detached() == ["a", "b"]
+    assert sse_drain_detached() == []
+
+
+def test_sse_hub_ready_reflects_stream_sink_registration() -> None:
+    """The hub transport is ready only while an embedded stream sink exists."""
+    from vertebra._vertebra import _sse_capture, sse_hub_ready
+
+    init_transport()
+    _sse_capture(False)
+    assert sse_hub_ready() is False
+    _sse_capture()
+    try:
+        assert sse_hub_ready() is True
+    finally:
+        _sse_capture(False)
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        (None, {}),
+        ({}, {}),
+        ({"tenant": "red", "task_segment": "t%3A1:cancel"}, {"tenant": "red", "task_segment": "t%3A1:cancel"}),
+        ({"name": "café"}, {"name": "café"}),
+    ],
+)
+def test_request_path_params_round_trip_through_the_slab(
+    params: dict[str, str] | None, expected: dict[str, str]
+) -> None:
+    """`Request.path_params` and `headers_dict()` return fresh dicts, including non-ASCII and empty values."""
+    request = Request.from_parts(
+        "POST",
+        "/rest/red/tasks/x?view=1",
+        b"payload",
+        headers=[("Host", "agent.test"), ("X-Caf\u00e9", "\u00e9t\u00e9"), ("x-trace", "")],
+        path_params=params,
+    )
+    first = request.path_params
+    assert first == expected
+    first["mutated"] = "yes"
+    assert request.path_params == expected
+    assert (
+        request.headers_dict()
+        == request.headers.as_dict()
+        == {"host": "agent.test", "x-caf\u00e9": "\u00e9t\u00e9", "x-trace": ""}
+    )
+    assert request.body == b"payload"
+    assert request.query == "view=1"

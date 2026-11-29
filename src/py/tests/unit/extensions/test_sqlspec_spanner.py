@@ -1081,7 +1081,7 @@ def test_spanner_adk_upstream_bases_slots_config_and_missing_dependency() -> Non
         "try:\n"
         "    import vertebra.extensions.sqlspec.adapters.spanner.adk\n"
         "except MissingDependencyError as exc:\n"
-        "    assert exc.install_package == 'vertebra-core[adk]'\n"
+        "    assert exc.install_package == 'google-adk'\n"
         "else:\n"
         "    raise AssertionError('Expected MissingDependencyError when google.adk is absent')\n"
     )

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
+from tests.unit.shm_test_support import read_shm_bytes, shm_exists
 from vertebra._vertebra import (
     ArrowCursor,
     BrokerAttachClient,
@@ -94,8 +95,7 @@ def test_shm_broker_colocated_statement_cache_single_region_and_fd() -> None:
         assert primary.stmt_offset > 0
         assert primary.shm_size > primary.stmt_offset
 
-        separate_stmt_path = Path(f"/dev/shm/{name.lstrip('/')}-stmt")
-        assert not separate_stmt_path.exists()
+        assert not shm_exists(f"{name}-stmt")
 
         compile_count = 0
 
@@ -416,7 +416,7 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
         assert arrow_resp.status == 0
         assert arrow_resp.arrow_shm is not None and arrow_resp.arrow_shm.startswith("/vtb-dd-")
         assert arrow_resp.rowcount == 300
-        shm_bytes = Path(f"/dev/shm/{arrow_resp.arrow_shm.lstrip('/')}").read_bytes()
+        shm_bytes = read_shm_bytes(arrow_resp.arrow_shm)
         assert shm_bytes[:8] == b"VTBARROW"
         byte_len = struct.unpack("<Q", shm_bytes[8:16])[0]
         cursor = ArrowCursor(arrow_resp.arrow_shm, byte_len, 300)

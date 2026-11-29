@@ -83,7 +83,7 @@ def attach_openapi_docs(
     openapi_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach `/openapi.json` and configurable Scalar, Swagger, and AsyncAPI routes to a Flask app."""
-    ensure_module("flask", extra="flask")
+    ensure_module("flask", package="flask")
     resolved = config or OpenAPIConfig()
     schema = openapi_schema or extract_openapi_schema(app, title=resolved.title, version=resolved.version)
     schema_bytes = encode_json_bytes(schema)

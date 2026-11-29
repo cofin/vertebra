@@ -109,6 +109,10 @@ pub fn stable_hash64(bytes: &[u8]) -> u64 {
 pub enum BrokerError {
     #[error("invalid broker capacity specified")]
     InvalidCapacity,
+    #[error(
+        "invalid shared memory segment name: expected '/<name>' without further '/' or NUL bytes and at most {max_len} bytes on this platform"
+    )]
+    InvalidName { max_len: usize },
     #[error("shared memory region is too small: expected {expected} bytes, got {actual} bytes")]
     RegionTooSmall { expected: usize, actual: usize },
     #[error(
@@ -177,7 +181,10 @@ fn map_shm_error(err: ShmError, name: &str) -> BrokerError {
     match err {
         ShmError::InUse { owner_pid } => BrokerError::SegmentInUse { owner_pid },
         ShmError::InitTimeout => BrokerError::InitTimeout,
-        ShmError::InvalidName | ShmError::InvalidSize | ShmError::Name(_) | ShmError::MapFailed => {
+        ShmError::InvalidName | ShmError::Name(_) => BrokerError::InvalidName {
+            max_len: crate::shm::SHM_NAME_MAX_LEN,
+        },
+        ShmError::InvalidSize | ShmError::MapFailed => {
             #[cfg(unix)]
             if let Some(pid) = crate::shm::probe_owner_pid(name) {
                 return BrokerError::SegmentInUse { owner_pid: pid };
@@ -248,6 +255,17 @@ pub fn unpack_state_pid(raw: u64) -> (u32, u32) {
     ((raw >> 32) as u32, raw as u32)
 }
 
+/// Return a non-zero lease region identity from the process id, a process-local sequence, and the clock.
+fn next_lease_region_id() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut seed = [0u8; 24];
+    seed[..8].copy_from_slice(&u64::from(std::process::id()).to_le_bytes());
+    seed[8..16].copy_from_slice(&sequence.to_le_bytes());
+    seed[16..].copy_from_slice(&monotonic_now_ns().to_le_bytes());
+    stable_hash64(&seed).max(1)
+}
+
 #[inline]
 pub fn monotonic_now_ns() -> u64 {
     SystemTime::now()
@@ -271,7 +289,8 @@ pub struct ShmLeaseHeader {
     pub channel_capacity: u32,
     pub _pad0_reserved: u32,
     pub channel_offset: u64,
-    pub _pad0: [u8; 8],
+    /// Identity assigned when the region is initialized, unique per region across processes.
+    pub region_id: u64,
 
     // Cache line 1 (64B): Active lease counter
     pub active_leases: CacheLine<AtomicU32>,
@@ -575,6 +594,7 @@ impl ShmLeaseTable {
             hdr.total_size = region_len as u64;
             hdr.channel_capacity = DEFAULT_CHANNEL_CAPACITY;
             hdr.channel_offset = channel_offset_usize as u64;
+            hdr.region_id = next_lease_region_id();
             hdr.active_leases.0.store(0, Ordering::Release);
             hdr.waiters.0.store(0, Ordering::Release);
             hdr.wake_seq.0.store(0);
@@ -910,6 +930,12 @@ impl ShmLeaseTable {
     #[inline]
     pub fn owner_pid(&self) -> Option<u32> {
         self.region.owner_pid()
+    }
+
+    /// Return the identity written into the header when the region was initialized.
+    #[inline]
+    pub fn region_id(&self) -> u64 {
+        self.header().region_id
     }
 
     #[inline]
@@ -3673,6 +3699,17 @@ impl ShmCache {
     }
 
     pub fn add(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>) -> bool {
+        self.add_with_policy(key, value, ttl_ns, true)
+    }
+
+    /// Insert `key` only when it is absent and a free, tombstoned, or expired slot exists.
+    ///
+    /// Behaves as [`ShmCache::add`] and returns `false` where `add` would evict a live entry.
+    pub fn add_no_evict(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>) -> bool {
+        self.add_with_policy(key, value, ttl_ns, false)
+    }
+
+    fn add_with_policy(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>, evict: bool) -> bool {
         if key.is_empty()
             || key.len() > SHM_CACHE_MAX_KEY_BYTES
             || value.len() > SHM_CACHE_MAX_VALUE_BYTES
@@ -3734,6 +3771,8 @@ impl ShmCache {
                 (idx, seq, false)
             } else if let Some((idx, seq)) = first_reusable {
                 (idx, seq, false)
+            } else if !evict {
+                return false;
             } else {
                 let chosen = self.select_clock_victim(start_idx, max_probes, mask);
                 let seq = self.slot(chosen).seq.load(Ordering::Acquire);
@@ -4080,6 +4119,25 @@ impl ShmCache {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn test_create_named_rejects_overlong_name_with_name_error() {
+        let name = format!("/{}", "n".repeat(crate::shm::SHM_NAME_MAX_LEN));
+        let Err(err) = ShmLeaseTable::create_with_statements(&name, 2, 1, 8) else {
+            panic!("overlong shared memory name must be rejected");
+        };
+        assert_eq!(
+            err,
+            BrokerError::InvalidName {
+                max_len: crate::shm::SHM_NAME_MAX_LEN
+            }
+        );
+        let Err(err) = ShmLeaseTable::open_with_statements("missing-leading-slash") else {
+            panic!("shared memory name without a leading slash must be rejected");
+        };
+        assert!(matches!(err, BrokerError::InvalidName { .. }));
+    }
+
     #[test]
     fn test_lease_table_basic_acquire_release() {
         let req_size = ShmLeaseTable::required_size(4, 2);
@@ -4175,6 +4233,27 @@ mod tests {
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.misses, 1);
         assert_eq!(stats.inserts, 1);
+    }
+
+    #[test]
+    fn lease_region_id_is_unique_per_region_and_shared_by_attach() {
+        let req_size = ShmLeaseTable::required_size(2, 0);
+        let first = ShmLeaseTable::init_in_region(ShmRegion::create(req_size).unwrap(), 2, 0)
+            .expect("first lease table");
+        let second = ShmLeaseTable::init_in_region(ShmRegion::create(req_size).unwrap(), 2, 0)
+            .expect("second lease table");
+        assert_ne!(first.region_id(), 0);
+        assert_ne!(first.region_id(), second.region_id());
+
+        #[cfg(unix)]
+        if let Some(fd) = first.region_handle() {
+            // SAFETY: `fd` is a valid open shared-memory file descriptor owned by `first`.
+            let dup_fd = unsafe { libc::dup(fd) };
+            assert!(dup_fd >= 0);
+            let region = ShmRegion::from_fd(dup_fd, first.region_size()).unwrap();
+            let attached = ShmLeaseTable::attach_region(region).unwrap();
+            assert_eq!(attached.region_id(), first.region_id());
+        }
     }
 
     #[test]
@@ -4752,6 +4831,34 @@ mod tests {
             cache.slot(bucket).expiry_ns.load(Ordering::Acquire),
             orig_expiry
         );
+    }
+
+    #[test]
+    fn add_no_evict_refuses_when_probe_window_is_live() {
+        let req_size = ShmCache::required_size(16);
+        let region = ShmRegion::create(req_size).unwrap();
+        let cache = ShmCache::init_in_region(region, 16).unwrap();
+
+        let keys: Vec<Vec<u8>> = (0..16).map(|i| format!("live-{i}").into_bytes()).collect();
+        for key in &keys {
+            assert!(cache.add_no_evict(key, b"v", Some(60_000_000_000)));
+        }
+        assert!(!cache.add_no_evict(&keys[0], b"again", None));
+
+        assert!(!cache.add_no_evict(b"refused", b"v", None));
+        assert_eq!(cache.stats().evictions, 0);
+        for key in &keys {
+            assert_eq!(cache.get(key).as_deref(), Some(&b"v"[..]));
+        }
+
+        assert!(cache.delete(&keys[3]));
+        assert!(cache.add_no_evict(b"tombstone", b"v", None));
+        cache.set_slot_expiry_for_test(0, 1);
+        assert!(cache.add_no_evict(b"expired", b"v", None));
+        assert!(!cache.add_no_evict(b"refused", b"v", None));
+
+        assert!(cache.add(b"evicting", b"v", None));
+        assert_eq!(cache.stats().evictions, 1);
     }
 
     #[test]

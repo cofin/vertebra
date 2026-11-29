@@ -16,7 +16,7 @@ from vertebra.agent.mcp.controllers import (
 )
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.registry import ToolRegistry
-from vertebra.agent.mcp.routes import WsgiMCPApp, render_well_known_mcp_json
+from vertebra.agent.mcp.routes import WsgiMCPApp, _python_stream, render_well_known_mcp_json
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
 from vertebra.agent.mcp.webmcp import (
@@ -74,7 +74,7 @@ def dispatch_mcp_request(
     if isinstance(request, Request):
         method = request.method.upper()
         path = request.path or resolved.path
-        headers = request.headers.as_dict()
+        headers = request.headers_dict()
         body = bytes(request.body or b"")
         req_id = int(request.request_id)
         context = AgentContext.from_headers(headers, identity_source=resolved.identity_source)
@@ -104,7 +104,7 @@ def dispatch_mcp_request(
         django_http = import_optional("django.http")
         streaming_cls = getattr(django_http, "StreamingHttpResponse", None) if django_http is not None else None
         if streaming_cls is not None:
-            stream_iter = cached_app.iter_stream(resp.stream)
+            stream_iter = cached_app.iter_stream(_python_stream(resp))
             django_resp = streaming_cls(stream_iter, status=resp.status)
             for key, value in resp.headers.items():
                 django_resp[key] = value

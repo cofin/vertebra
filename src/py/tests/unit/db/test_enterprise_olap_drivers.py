@@ -1910,13 +1910,13 @@ async def test_duckdb_sqlalchemy21_real_execution(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine is only installed on Python < 3.14")
 def test_duckdb_missing_dependency_error_when_uninstalled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify importing vertebra.extensions.sqlalchemy.dialects.duckdb without duckdb_engine names sqlalchemy-duckdb."""
+    """Verify importing vertebra.extensions.sqlalchemy.dialects.duckdb without duckdb_engine names duckdb-engine."""
     import vertebra.extensions.sqlalchemy.dialects.duckdb as duckdb_mod
 
     monkeypatch.setitem(sys.modules, "duckdb_engine", None)
     reset_dependency_cache("duckdb_engine")
     try:
-        with pytest.raises(MissingDependencyError, match=r"sqlalchemy-duckdb"):
+        with pytest.raises(MissingDependencyError, match=r"duckdb-engine"):
             importlib.reload(duckdb_mod)
     finally:
         monkeypatch.undo()

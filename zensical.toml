@@ -27,6 +27,7 @@ nav = [
     { "Framework & Routing" = [
       { "Routing, Controllers & Procedures" = "usage/routing-and-handlers.md" },
       { "DI, Security & OpenAPI" = "usage/framework-features.md" },
+      { "Passkeys and OAuth for native webviews" = "usage/native-webview-identity.md" },
       { "Queues, LiveState, Email & Telemetry" = "usage/queues-and-realtime.md" },
     ] },
     { "Server & Runtime" = [
@@ -53,6 +54,7 @@ nav = [
     { "Frontend & Client SDK" = [
       { "Bundler, Inertia v3 & QuickJS SSR" = "usage/frontend-and-ssr.md" },
       { "TypeScript SDK & Framework Adapters" = "usage/typescript-sdk.md" },
+      { "Static SPAs and Tauri sidecars" = "usage/native-webview.md" },
     ] },
   ] },
   { "Architecture" = [
@@ -88,8 +90,20 @@ nav = [
       { "@vertebra/client (TypeScript)" = "reference/typescript-client.md" },
     ] },
     { "Agents & Native SDKs" = [
-      { "Agent Runtime (MCP & A2A)" = "reference/agent.md" },
-      { "PyO3 Native Stubs" = "reference/native-stubs.md" },
+      { "Agent Runtime (MCP & A2A)" = [
+        { "Overview" = "reference/agent/index.md" },
+        { "Runtime, Providers & Tools" = "reference/agent/runtime.md" },
+        { "A2A Protocol & Bridges" = "reference/agent/a2a.md" },
+        { "Workflows, Checkpoints & Sessions" = "reference/agent/workflows.md" },
+      ] },
+      { "Model Context Protocol" = "reference/mcp.md" },
+      { "PyO3 Native Stubs" = [
+        { "Overview" = "reference/native-stubs/index.md" },
+        { "Core Runtime & Protocol Views" = "reference/native-stubs/core.md" },
+        { "Outbound HTTP & Provider Streams" = "reference/native-stubs/http.md" },
+        { "Bundler & QuickJS SSR" = "reference/native-stubs/bundler.md" },
+        { "Storage & Database Drivers" = "reference/native-stubs/data.md" },
+      ] },
     ] },
   ] },
 ]

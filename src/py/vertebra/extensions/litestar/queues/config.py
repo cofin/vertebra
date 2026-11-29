@@ -28,7 +28,6 @@ except ImportError as exc:
     raise MissingDependencyError(
         "litestar-queues",
         install_package="litestar-queues",
-        extra="queues",
     ) from exc
 
 
@@ -55,17 +54,14 @@ def create_sqlspec_queue_config(
     ensure_module(
         "litestar_queues",
         package="litestar-queues",
-        extra="queues",
     )
     sqlspec_backend_mod = ensure_module(
         "litestar_queues.backends.sqlspec",
         package="litestar-queues",
-        extra="queues",
     )
     events_mod = ensure_module(
         "litestar_queues.events",
         package="litestar-queues",
-        extra="queues",
     )
 
     resolved_channels = channels_backend if channels_backend is not None else ChannelsBackend()
@@ -123,7 +119,6 @@ def create_shm_queue_config(
     ensure_module(
         "litestar_queues",
         package="litestar-queues",
-        extra="queues",
     )
 
     backend_config = SHMQueueBackendConfig(
@@ -156,7 +151,6 @@ def create_store_queue_config(
     ensure_module(
         "litestar_queues",
         package="litestar-queues",
-        extra="queues",
     )
 
     backend_config = StoreQueueBackendConfig(

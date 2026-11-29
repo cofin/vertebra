@@ -311,6 +311,7 @@ async fn dispatch_requests_preserves_double_buffer_allocation() {
             path_and_query: http::uri::PathAndQuery::from_static("/fast"),
             headers_mp: Bytes::new(),
             body: Bytes::new(),
+            path_params: bytes::Bytes::new(),
             reply: tx,
         });
     }

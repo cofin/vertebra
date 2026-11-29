@@ -11,8 +11,9 @@ use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use vertebra_core::bridge::{SHM_PUBSUB_CHANNEL, decode_shm_pubsub_frame};
+use vertebra_core::bridge::SHM_PUBSUB_CHANNEL;
 use vertebra_core::broker::ShmLeaseTable;
+use vertebra_core::ipc::decode_pubsub_message;
 
 use crate::sse::{SseEvent, SseHub};
 
@@ -221,6 +222,16 @@ impl TopicSubscribers {
     }
 }
 
+/// Prefix of topics that only ingress-owned subscribers reach.
+///
+/// The leading NUL keeps the namespace out of wildcard pattern channels and the SSE mirror.
+pub const PRIVATE_TOPIC_PREFIX: &str = "\u{0}rt:";
+
+/// Return `true` if `topic` is in the private namespace.
+pub fn is_private_topic(topic: &str) -> bool {
+    topic.starts_with(PRIVATE_TOPIC_PREFIX)
+}
+
 /// Return `true` if `topic` matches a wildcard `pattern` (`*` or prefix ending with `*`).
 pub fn topic_matches_pattern(pattern: &str, topic: &str) -> bool {
     if pattern == "*" || pattern == topic {
@@ -338,6 +349,9 @@ impl PubSubBroker {
 
     /// Publish `payload` to `topic`, returning `Some(event_id)` on delivery or `None` if
     /// suppressed by the `1024`-entry `idempotency_key` deduplication window.
+    ///
+    /// A private topic ([`is_private_topic`]) reaches `subscribe_raw` and replay subscribers
+    /// only. Pattern subscribers and the SSE hub never see it.
     pub fn pubsub_publish(
         &self,
         topic: &str,
@@ -387,7 +401,9 @@ impl PubSubBroker {
         let _ = raw_tx.send(payload.clone());
         let _ = meta.envelope_tx.send(envelope.clone());
 
-        if !self.pattern_channels.is_empty() {
+        let public = !is_private_topic(topic);
+
+        if public && !self.pattern_channels.is_empty() {
             for entry in self.pattern_channels.iter() {
                 if topic_matches_pattern(entry.key(), topic) {
                     let _ = entry.value().send(payload.clone());
@@ -395,7 +411,7 @@ impl PubSubBroker {
             }
         }
 
-        if let Some(ref sse_hub) = self.sse_hub {
+        if public && let Some(ref sse_hub) = self.sse_hub {
             let text = String::from_utf8_lossy(&payload).into_owned();
             let sse_event = SseEvent::new(text)
                 .with_id(event_id.to_string())
@@ -459,8 +475,7 @@ impl PubSubBroker {
                 } else {
                     backoff = std::time::Duration::from_millis(1);
                     for frame in frames {
-                        if let Some((topic, payload, key)) = decode_shm_pubsub_frame(&frame.payload)
-                        {
+                        if let Some((topic, payload, key)) = decode_pubsub_message(&frame.payload) {
                             broker.pubsub_publish(topic, Bytes::copy_from_slice(payload), key);
                         }
                     }

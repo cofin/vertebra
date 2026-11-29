@@ -17,6 +17,7 @@ from typing import Any
 
 import msgspec
 
+from tools.benchmarks.provider_stream import benchmark_provider_stream
 from vertebra._vertebra import Request, Response
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.utils.module_loader import import_optional
@@ -531,6 +532,28 @@ def benchmark_arrow_ipc_stream(
     )
 
 
+def benchmark_provider_stream_openai_chat(iterations: int = 2000) -> MicroBenchSample:
+    """Loop-thread CPU per token for the ``openai_chat`` provider seam in ``blast`` mode.
+
+    Runs three streams of 20,000 tokens, or 200 tokens for smoke runs below 100 iterations, and
+    reports the median and slowest per-token cost.
+    """
+    tokens = 20_000 if iterations >= 100 else 200
+    per_token_ns = sorted(
+        benchmark_provider_stream(tokens=tokens, mode="blast", seam="provider", dialect="openai_chat").cpu_us_per_token
+        * 1000.0
+        for _ in range(3)
+    )
+    median_ns = statistics.median(per_token_ns)
+    return MicroBenchSample(
+        name="provider_stream_openai_chat",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=per_token_ns[-1],
+        ops_per_sec=1_000_000_000.0 / median_ns if median_ns > 0 else 0.0,
+    )
+
+
 def run_all_micro_benchmarks(*, iterations: int = 2000) -> MicroBenchSuiteResult:
     """Execute all registered micro-benchmarks and import measurements."""
     samples: dict[str, MicroBenchSample] = {}
@@ -543,6 +566,7 @@ def run_all_micro_benchmarks(*, iterations: int = 2000) -> MicroBenchSuiteResult
         benchmark_rsgi_scope_build,
         benchmark_response_construct,
         benchmark_serializers_msgpack_json,
+        benchmark_provider_stream_openai_chat,
     )
 
     for bench in benchmarks:

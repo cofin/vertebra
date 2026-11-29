@@ -7,14 +7,33 @@ manifests using HMAC-SHA256 (HS256) JWS detached or compact envelopes.
 import base64
 import hashlib
 import hmac
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from vertebra.agent.a2a.models import AgentCard, AgentCardSignature
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json, encode_json_sorted
+
+if TYPE_CHECKING:
+    from a2a.types import AgentCard as ProtobufAgentCard
 
 __all__ = [
     "AgentCardSigner",
+    "create_a2a_card_signer",
 ]
+
+
+def create_a2a_card_signer(
+    key: str | bytes, *, algorithm: str, key_id: str, jwks_url: str | None = None
+) -> "Callable[[ProtobufAgentCard], ProtobufAgentCard]":
+    """Create a detached JWS signer using the official A2A card canonicalizer."""
+    if not key or not key_id or not algorithm or algorithm.lower() == "none":
+        raise ValueError("A2A card signing requires a key, key identifier, and signing algorithm")
+    signing = ensure_module("a2a.utils.signing", package="a2a-sdk", extra="a2a")
+    signer: Callable[[ProtobufAgentCard], ProtobufAgentCard] = signing.create_agent_card_signer(
+        key, {"alg": algorithm, "kid": key_id, "typ": "JOSE", **({"jku": jwks_url} if jwks_url else {})}
+    )
+    return signer
 
 
 class AgentCardSigner:
@@ -27,14 +46,13 @@ class AgentCardSigner:
         """Serialize card dictionary without signatures in key-sorted canonical JSON."""
         data = card.to_dict()
         data.pop("signatures", None)
-        canonical = cls._canonicalize_value(data)
-        return encode_json_bytes(canonical)
+        return encode_json_sorted(data)
 
     @classmethod
     def sign(cls, card: AgentCard, secret: bytes | str) -> AgentCard:
         """Sign an AgentCard with HMAC-SHA256 and return a new AgentCard with signature."""
         secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
-        protected_header_json = encode_json_bytes(cls._canonicalize_value(cls.PROTECTED_HEADER))
+        protected_header_json = encode_json_sorted(cls.PROTECTED_HEADER)
         protected_b64 = cls._b64url_encode(protected_header_json)
         payload_bytes = cls.canonical_payload_bytes(card)
         payload_b64 = cls._b64url_encode(payload_bytes)
@@ -101,12 +119,3 @@ class AgentCardSigner:
         if rem:
             s += "=" * (4 - rem)
         return base64.urlsafe_b64decode(s.encode("ascii"))
-
-    @classmethod
-    def _canonicalize_value(cls, obj: Any) -> Any:
-        """Recursively sort dictionary keys for deterministic canonical JSON encoding."""
-        if isinstance(obj, dict):
-            return {k: cls._canonicalize_value(v) for k, v in sorted(obj.items())}
-        if isinstance(obj, (list, tuple)):
-            return [cls._canonicalize_value(item) for item in obj]
-        return obj

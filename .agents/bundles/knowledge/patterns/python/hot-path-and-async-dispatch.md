@@ -59,6 +59,12 @@ sources:
   - id: src-extensions-litestar-fastpath-py
     resource: src/py/vertebra/extensions/litestar/fastpath.py
     title: "Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py)"
+  - id: src-agent-core-context-py
+    resource: src/py/vertebra/agent/core/context.py::enter_request_task
+    title: "Task entry before agent context binding on the native eager path"
+  - id: src-vertebra-py-src-asgi-rs
+    resource: src/rs/vertebra-py/src/asgi.rs::drive_native_batch
+    title: "Eager native coroutine stepping with PyIter_Send"
   - id: src-vertebra-py-src-request-rs
     resource: src/rs/vertebra-py/src/request.rs
     title: "Rust Request PyO3 binding and direct Request::body access (src/rs/vertebra-py/src/request.rs)"
@@ -70,6 +76,7 @@ sources:
 - Route and framework handlers compile signatures at startup (`HandlerSpec`, `DirectPlan`, `FastPathProvider`), specializing 0-arg, `request`/`req`, and 1-argument simple extractors (`body`, `headers`, `method`, `path`, raw `query`) in `compile_handler_spec` without `inspect.signature()` on the request path.
 - Pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) routes share a single pass in `Worker._process_batch`, bypassing `partition_batch`, flushing sync replies via `submit_batch_raw`, and stepping async coroutines via `drive_native_batch` (when `error_handler is None` and `loop_pool.size == 1`) without `ThreadPoolExecutor` hops.
 - `Worker._run_inline_event_loop` splits `_on_notify_readable` and `_drain_batches` (up to `_INLINE_DRAIN_BUDGET = 16` batches/turn) with a 1-turn `call_soon` grace check before re-arming Dekker `prepare_request_sleep` / `cancel_request_sleep` barriers on `loop.add_reader(notify_fd)`.
+- Native MCP and A2A handlers await `enter_request_task()` once before any `anyio` primitive or `bind_agent_context`, because `drive_native_batch` steps coroutines outside a task in the shared ambient context; rejections answered from headers alone return before that yield.
 - `Request::body` returns Python `bytes` directly from the underlying `BatchSnapshot` slice, and suspended `async_native` coroutines in `_await_async_item` use `_AsyncErrorStub` when `error_handler is None` so in-flight I/O never pins `Arc<BatchSnapshot>` slabs in `BufferPool`.
 <!-- truth: end -->
 
@@ -111,6 +118,15 @@ Native `App` registrations hold route metadata on an app-owned callable. At star
 - **Loop-Local & Fused Fast Paths**: Use [`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`](../../../../../src/py/vertebra/utils/sync_tools.py) to shard non-thread-safe primitives across `EventLoopPool` loops on free-threaded Python `3.14t`/`3.15t`, and [`FastPath` / `dispatch_handler_direct`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] for fused Litestar direct dispatch.
 - **Prepared Database & Tool Boundaries**: Prepared statement retention, native parameter bind modes, and Arrow zero-copy rules are documented in [Database Drivers, Native Dialers & Arrow Zero-Copy](../../domains/data/database-drivers-and-dialers.md), while typed tool schema compilation and confirmation gates live in [MCP, WebMCP & A2A Protocol Harness](../../domains/agent/mcp-and-a2a-protocol-harness.md).
 
+## 4. Task Entry Before Agent Context Binding
+
+`drive_native_batch` steps each native `async def` handler with `PyIter_Send` (`step_coro_once`) outside any `asyncio.Task` and without a private `contextvars.Context`. [^src-vertebra-py-src-asgi-rs] Two things break if agent protocol code runs in that state:
+
+- `anyio` primitives need a current task: `anyio.to_thread.run_sync` (identity resolution), `anyio.create_task_group` (batch dispatch), and timeouts.
+- `bind_agent_context` before the first suspension sets the caller's context in the ambient context, where the next stepped request reads it through `AgentContext.current()`, leaking one caller's identity into another request.
+
+[`enter_request_task()`](../../../../../src/py/vertebra/agent/core/context.py)[^src-agent-core-context-py] returns at once when a task is running and otherwise yields with `asyncio.sleep(0)`, so the continuation runs in a task with its own context copy. Keep the yield for every request that reaches dispatch. Skip it only for responses produced from headers alone: the native MCP mount calls the synchronous `MCPCore.reject_early` (host, origin, unsupported version and stateless `GET`/`DELETE`) before the yield, and builds the request context only after it. Removing the yield for dispatched requests requires the stepper to give each coroutine its own context and pass it to the continuation task.
+
 Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py], [^src-utils-sync-tools-py].
 
 [^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Python implementation module (src/py/vertebra/server/worker.py).
@@ -123,4 +139,6 @@ Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py]
 [^src-server-wsgi-adapter-py]: `src/py/vertebra/server/_wsgi/_adapter.py` — Python implementation module (src/py/vertebra/server/_wsgi/_adapter.py).
 [^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
 [^src-extensions-litestar-fastpath-py]: `src/py/vertebra/extensions/litestar/fastpath.py` — Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py).
+[^src-agent-core-context-py]: `src/py/vertebra/agent/core/context.py::enter_request_task` — Task entry before agent context binding on the native eager path.
+[^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi.rs::drive_native_batch` — Eager native coroutine stepping with `PyIter_Send`.
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust Request PyO3 binding and direct Request::body access (src/rs/vertebra-py/src/request.rs).

@@ -7,10 +7,10 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
-use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
+use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, encode_path_params};
 
 use crate::asgi::AsgiScope;
-use crate::headers::Headers;
+use crate::headers::{Headers, compact_pairs_dict, path_params_dict};
 use crate::rsgi::http::RsgiHttpProtocol;
 use crate::rsgi::scope::RsgiScope;
 use crate::synthetic::SyntheticRequest;
@@ -83,8 +83,14 @@ impl Request {
 #[pymethods]
 impl Request {
     /// Construct a single-node `Request` from raw method, path, and body bytes.
+    ///
+    /// Header names are lowercased, as the HTTP/1.1, HTTP/2, and HTTP/3 ingress delivers
+    /// them, so `headers` keys are lowercase for every request. `tls=True` marks the
+    /// request as received over TLS, so its protocol scopes report `https`. `path_params`
+    /// stands in for the parameters the ingress router matches.
     #[staticmethod]
-    #[pyo3(signature = (method, path, body=None, request_id=1, handler_id=1, headers=None))]
+    #[pyo3(signature = (method, path, body=None, request_id=1, handler_id=1, headers=None, *, tls=false, path_params=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         py: Python<'_>,
         method: &str,
@@ -93,20 +99,38 @@ impl Request {
         request_id: u64,
         handler_id: u64,
         headers: Option<Bound<'_, PyAny>>,
+        tls: bool,
+        path_params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let body_bytes = match body {
             Some(b) => crate::response::extract_buffer_bytes(py, b)?,
             None => Bytes::new(),
         };
 
-        let raw_pairs = crate::response::extract_headers_list(headers)?;
+        let mut raw_pairs = crate::response::extract_headers_list(headers)?;
+        for (name, _) in &mut raw_pairs {
+            name.make_ascii_lowercase();
+        }
         let raw_headers = if raw_pairs.is_empty() {
             Vec::new()
         } else {
             encode_headers_compact(&raw_pairs)
         };
 
-        let snapshot = SyntheticRequest::build(
+        let raw_params = match path_params {
+            Some(params) => {
+                let pairs = params
+                    .iter()
+                    .map(|(name, value)| {
+                        Ok((name.extract::<String>()?, value.extract::<String>()?))
+                    })
+                    .collect::<PyResult<Vec<(String, String)>>>()?;
+                encode_path_params(pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+            }
+            None => Bytes::new(),
+        };
+
+        let snapshot = SyntheticRequest::build_with_path_params(
             method,
             path,
             None,
@@ -115,6 +139,12 @@ impl Request {
             request_id,
             handler_id,
             "1.1",
+            if tls {
+                vertebra_core::transport::NODE_FLAG_TLS
+            } else {
+                0
+            },
+            &raw_params,
         );
 
         Ok(Self::new(snapshot, 0))
@@ -290,6 +320,23 @@ impl Request {
     #[getter]
     fn headers(&self) -> Headers {
         self.get_headers()
+    }
+
+    /// Return the request headers as a new `dict` with lowercase keys.
+    ///
+    /// Equal to `headers.as_dict()`, built straight from the request slot without the
+    /// `Headers` view or its copy of the header bytes.
+    fn headers_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        compact_pairs_dict(py, self.batch.headers_raw(self.index))
+    }
+
+    /// Path parameters the ingress router matched, as a new `dict` per access.
+    ///
+    /// Values are percent-encoded exactly as they appear in `path`. Mounted
+    /// sub-application routes and requests built without parameters return `{}`.
+    #[getter]
+    fn path_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        path_params_dict(py, self.batch.path_params_raw(self.index))
     }
 
     /// Return a lazy ASGI scope backed by this request's snapshot slot.

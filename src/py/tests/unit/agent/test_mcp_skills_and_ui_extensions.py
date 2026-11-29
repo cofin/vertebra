@@ -12,6 +12,7 @@ from litestar.testing import TestClient as LitestarTestClient
 from starlette.applications import Starlette
 from starlette.testclient import TestClient as StarletteTestClient
 
+from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import (
@@ -49,8 +50,11 @@ from vertebra.agent.mcp import (
     mcp_resource,
     mcp_tool,
 )
+from vertebra.agent.mcp.client import mcp_request_headers
+from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, stateless_request_meta
 from vertebra.agent.mcp.routes import build_well_known_mcp_document
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore
+from vertebra.agent.mcp.task_binding import MCP_TASKS_EXTENSION, TasksBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
@@ -65,6 +69,20 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
+def _stateless_wire(
+    payload: dict[str, Any], *, capabilities: dict[str, Any] | None = None
+) -> tuple[dict[str, str], dict[str, Any]]:
+    params = dict(payload.get("params", {}))
+    received = dict(params.get("_meta", {}))
+    params["_meta"] = {**stateless_request_meta(capabilities=capabilities), **received}
+    frame = {**payload, "params": params}
+    return mcp_request_headers(frame), frame
+
+
+def _skills_list_wire(identifier: int = 1) -> tuple[dict[str, str], dict[str, Any]]:
+    return _stateless_wire({"jsonrpc": "2.0", "id": identifier, "method": "skills/list"})
+
+
 async def _post_mcp(
     core: MCPCore,
     payload: dict[str, Any],
@@ -72,6 +90,9 @@ async def _post_mcp(
     headers: dict[str, str] | None = None,
     context: AgentContext | None = None,
 ) -> MCPHttpResponse:
+    if headers is not None and headers.get("MCP-Protocol-Version") == "2026-07-28":
+        required, payload = _stateless_wire(payload)
+        headers = {**required, **headers}
     return await core.handle(
         MCPHttpRequest(
             method="POST",
@@ -88,7 +109,7 @@ def _decode_sse_json(chunk: bytes) -> dict[str, Any]:
     return dict(decode_json("\n".join(lines).encode("utf-8")))
 
 
-async def _init_legacy_session(
+async def _init_session(
     core: MCPCore,
     *,
     context: AgentContext | None = None,
@@ -126,7 +147,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
         await ctx.progress_reporter.report(2, total=2, message="done")
         return "finished"
 
-    sid = await _init_legacy_session(core)
+    sid = await _init_session(core)
     sse_resp = await core.handle(
         MCPHttpRequest(
             method="GET",
@@ -143,7 +164,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     assert len(zero_arg_calls) == 3
     assert kind_calls == ["tools", "resources", "prompts"]
 
-    list_changed_methods = [_decode_sse_json(await anext(sse_resp.stream))["method"] for _ in range(3)]
+    list_changed_methods = [_decode_sse_json(await anext(python_stream(sse_resp.stream)))["method"] for _ in range(3)]
     assert list_changed_methods == [
         "notifications/tools/list_changed",
         "notifications/resources/list_changed",
@@ -152,7 +173,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
 
     assert await core.log("info", "ignored-below-default") == 0
     assert await core.log("warning", {"detail": "warn-msg"}, logger="mcp.test") == 1
-    log_evt = _decode_sse_json(await anext(sse_resp.stream))
+    log_evt = _decode_sse_json(await anext(python_stream(sse_resp.stream)))
     assert log_evt["method"] == "notifications/message"
     assert log_evt["params"] == {"level": "warning", "data": {"detail": "warn-msg"}, "logger": "mcp.test"}
 
@@ -164,9 +185,9 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     assert set_level_resp.status == 200
     assert await core.log("warning", "suppressed-after-setlevel") == 0
     assert await core.log("error", "delivered-error") == 1
-    assert _decode_sse_json(await anext(sse_resp.stream))["params"]["data"] == "delivered-error"
+    assert _decode_sse_json(await anext(python_stream(sse_resp.stream)))["params"]["data"] == "delivered-error"
 
-    legacy_prog_resp = await _post_mcp(
+    session_prog_resp = await _post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -176,10 +197,10 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
         },
         headers={"Mcp-Session-Id": sid, "Accept": "application/json"},
     )
-    assert legacy_prog_resp.status == 200
-    assert decode_json(legacy_prog_resp.body)["result"]["content"][0]["text"] == "finished"
-    p1 = _decode_sse_json(await anext(sse_resp.stream))
-    p2 = _decode_sse_json(await anext(sse_resp.stream))
+    assert session_prog_resp.status == 200
+    assert decode_json(session_prog_resp.body)["result"]["content"][0]["text"] == "finished"
+    p1 = _decode_sse_json(await anext(python_stream(sse_resp.stream)))
+    p2 = _decode_sse_json(await anext(python_stream(sse_resp.stream)))
     assert p1["method"] == "notifications/progress"
     assert p1["params"] == {"progressToken": "tok-sess", "progress": 1, "total": 2, "message": "halfway"}
     assert p2["params"]["progress"] == 2
@@ -198,7 +219,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     assert post_sse_resp.status == 200
     assert post_sse_resp.headers["Content-Type"] == "text/event-stream"
     assert post_sse_resp.stream is not None
-    post_frames = [_decode_sse_json(chunk) async for chunk in post_sse_resp.stream]
+    post_frames = [_decode_sse_json(chunk) async for chunk in python_stream(post_sse_resp.stream)]
     assert len(post_frames) == 3
     assert post_frames[0]["method"] == "notifications/progress"
     assert post_frames[0]["params"]["progressToken"] == "tok-post"
@@ -207,7 +228,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     assert post_frames[2]["result"]["content"][0]["text"] == "finished"
 
     disabled_tools_core = MCPCore(config=MCPConfig(tools_enabled=False, logging=False))
-    disabled_sid = await _init_legacy_session(disabled_tools_core)
+    disabled_sid = await _init_session(disabled_tools_core)
     disabled_stream_resp = await disabled_tools_core.handle(
         MCPHttpRequest(
             method="GET",
@@ -250,7 +271,7 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
     )
 
     alice = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
-    sid = await _init_legacy_session(core, context=alice)
+    sid = await _init_session(core, context=alice)
     get_resp = await core.handle(
         MCPHttpRequest(
             method="GET",
@@ -280,46 +301,40 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
     missing_resp = await _post_alice(3, "resources/subscribe", {"uri": "doc://missing"})
     assert decode_json(missing_resp.body)["error"]["code"] == INVALID_PARAMS
 
-    listen_406 = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28", "Accept": "application/json"},
-            body=encode_json_bytes({"jsonrpc": "2.0", "id": 5, "method": "subscriptions/listen", "params": {}}),
-        )
+    listen_406 = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 5, "method": "subscriptions/listen", "params": {}},
+        headers={"MCP-Protocol-Version": "2026-07-28", "Accept": "application/json"},
     )
     assert listen_406.status == 406
 
-    listen_resp = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28", "Accept": "text/event-stream"},
-            body=encode_json_bytes(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 6,
-                    "method": "subscriptions/listen",
-                    "params": {"resourceSubscriptions": ["doc://allowed"], "listChanged": ["tools"]},
-                }
-            ),
-        )
+    listen_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "subscriptions/listen",
+            "params": {"notifications": {"resourceSubscriptions": ["doc://allowed"], "toolsListChanged": True}},
+        },
+        headers={"MCP-Protocol-Version": "2026-07-28"},
     )
     assert listen_resp.status == 200
     assert listen_resp.stream is not None
-    listen_init = _decode_sse_json(await anext(listen_resp.stream))
-    sub_id = listen_init["result"]["subscriptionId"]
+    listen_init = _decode_sse_json(await anext(python_stream(listen_resp.stream)))
+    assert listen_init["method"] == "notifications/subscriptions/acknowledged"
+    sub_id = listen_init["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"]
+    assert sub_id == 6
 
     delivered = await core.notify_resource_updated("doc://allowed")
     assert delivered == 2
 
-    legacy_notif = _decode_sse_json(await anext(get_resp.stream))
-    assert legacy_notif == {
+    session_notif = _decode_sse_json(await anext(python_stream(get_resp.stream)))
+    assert session_notif == {
         "jsonrpc": "2.0",
         "method": "notifications/resources/updated",
         "params": {"uri": "doc://allowed"},
     }
-    listen_notif = _decode_sse_json(await anext(listen_resp.stream))
+    listen_notif = _decode_sse_json(await anext(python_stream(listen_resp.stream)))
     assert listen_notif["method"] == "notifications/resources/updated"
     assert listen_notif["params"]["uri"] == "doc://allowed"
     assert listen_notif["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == sub_id
@@ -329,8 +344,8 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
         return "ok"
 
     core.registry.register_tool(listen_added)
-    _ = await anext(get_resp.stream)
-    listen_lc = _decode_sse_json(await anext(listen_resp.stream))
+    _ = await anext(python_stream(get_resp.stream))
+    listen_lc = _decode_sse_json(await anext(python_stream(listen_resp.stream)))
     assert listen_lc["method"] == "notifications/tools/list_changed"
     assert listen_lc["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == sub_id
 
@@ -350,7 +365,7 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
     await _aclose(get_resp.stream)
     assert await core.notify_resource_updated("doc://allowed") == 0
 
-    sid_ttl = await _init_legacy_session(core, context=alice)
+    sid_ttl = await _init_session(core, context=alice)
     ttl_stream_resp = await core.handle(
         MCPHttpRequest(
             method="GET",
@@ -383,7 +398,7 @@ async def test_mcp_resource_subscribe_denied_uris(denied_uri: str) -> None:
     core = MCPCore(config=MCPConfig(subscription_authorizer=_authorizer))
     core.registry.register_resource(ResourceEntry(uri="doc://forbidden", name="forb", reader=lambda: "secret"))
     core.registry.register_resource(ResourceEntry(uri="doc://explode", name="boom", reader=lambda: "boom"))
-    sid = await _init_legacy_session(core, context=alice)
+    sid = await _init_session(core, context=alice)
     denied_resp = await _post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 4, "method": "resources/subscribe", "params": {"uri": denied_uri}},
@@ -399,7 +414,7 @@ async def test_mcp_resource_subscription_limits_and_disabled_flag() -> None:
     limited_core = MCPCore(config=MCPConfig(max_subscriptions_per_session=2))
     for uri in ("doc://1", "doc://2", "doc://3"):
         limited_core.registry.register_resource(ResourceEntry(uri=uri, name=uri, reader=lambda val=uri: val))
-    sid = await _init_legacy_session(limited_core)
+    sid = await _init_session(limited_core)
 
     for uri in ("doc://1", "doc://2"):
         resp = await _post_mcp(
@@ -432,7 +447,7 @@ async def test_mcp_resource_subscriptions_disabled_rejects_methods(method: str) 
     """Reject subscription methods with -32601 when resource_subscriptions=False."""
     disabled_core = MCPCore(config=MCPConfig(resource_subscriptions=False))
     disabled_core.registry.register_resource(ResourceEntry(uri="doc://1", name="doc1", reader=lambda: "1"))
-    disabled_sid = await _init_legacy_session(disabled_core)
+    disabled_sid = await _init_session(disabled_core)
     err_resp = await _post_mcp(
         disabled_core,
         {"jsonrpc": "2.0", "id": 4, "method": method, "params": {"uri": "doc://1"}},
@@ -541,7 +556,6 @@ async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(t
             f"Extra skill {idx}",
             body=f"Body {idx}",
             tags=("batch",),
-            files={"SKILL.md": f"Body {idx}"},
         )
         for idx in range(55)
     ]
@@ -560,53 +574,35 @@ async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(t
         )
     )
 
-    disc_resp = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}),
-        )
+    stateless_headers = {"MCP-Protocol-Version": "2026-07-28"}
+    disc_resp = await _post_mcp(
+        core, {"jsonrpc": "2.0", "id": 1, "method": "server/discover"}, headers=stateless_headers
     )
     caps = decode_json(disc_resp.body)["result"]["capabilities"]
     assert "skills" not in caps
-    assert caps["extensions"][SKILLS_EXTENSION] == {"listChanged": True, "directoryRead": True}
+    assert caps["extensions"][SKILLS_EXTENSION] == {"directoryRead": True}
 
-    page1_resp = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes({"jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": {}}),
-        )
-    )
+    page1_resp = await _post_mcp(core, {"jsonrpc": "2.0", "id": 2, "method": "skills/list"}, headers=stateless_headers)
     page1 = decode_json(page1_resp.body)["result"]
     assert len(page1["skills"]) == 50
     next_cursor = page1["nextCursor"]
 
-    page2_resp = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes(
-                {"jsonrpc": "2.0", "id": 3, "method": "skills/list", "params": {"cursor": next_cursor}}
-            ),
-        )
+    page2_resp = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 3, "method": "skills/list", "params": {"cursor": next_cursor}},
+        headers=stateless_headers,
     )
     page2 = decode_json(page2_resp.body)["result"]
     assert len(page2["skills"]) == 6
     assert "nextCursor" not in page2
+    assert page2["resultType"] == "complete"
+    assert page2["skills"][-1]["uri"] == "skill://vision-skill/SKILL.md"
 
-    filtered_resp = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes(
-                {"jsonrpc": "2.0", "id": 4, "method": "skills/list", "params": {"tags": ["vision"], "query": "Helper"}}
-            ),
-        )
+    session_sid = await _init_session(core)
+    filtered_resp = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 4, "method": "skills/list", "params": {"tags": ["vision"], "query": "Helper"}},
+        headers={"Mcp-Session-Id": session_sid},
     )
     filtered_skills = decode_json(filtered_resp.body)["result"]["skills"]
     assert [s["name"] for s in filtered_skills] == ["vision-skill"]
@@ -630,7 +626,7 @@ async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(t
     override_prompt_get = await core._handle_prompts_get({"name": "vision-skill"})
     assert override_prompt_get["messages"][0]["content"]["text"] == "Explicit prompt wins"
 
-    sid = await _init_legacy_session(core)
+    sid = await _init_session(core)
     sse_resp = await core.handle(
         MCPHttpRequest(
             method="GET",
@@ -645,8 +641,12 @@ async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(t
             encoding="utf-8",
         )
         assert catalog.refresh() is True
-        first_evt = decode_json((await anext(sse_resp.stream)).decode("utf-8").split("data: ", 1)[1].strip())
-        second_evt = decode_json((await anext(sse_resp.stream)).decode("utf-8").split("data: ", 1)[1].strip())
+        first_evt = decode_json(
+            (await anext(python_stream(sse_resp.stream))).decode("utf-8").split("data: ", 1)[1].strip()
+        )
+        second_evt = decode_json(
+            (await anext(python_stream(sse_resp.stream))).decode("utf-8").split("data: ", 1)[1].strip()
+        )
         assert {first_evt["method"], second_evt["method"]} == {
             "notifications/skills/list_changed",
             "notifications/resources/list_changed",
@@ -658,30 +658,19 @@ async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(t
         skill_catalog=MCPSkillsConfig(paths=(tmp_path,), directory_read=False),
     )
     restricted_caps = (await restricted_core._handle_discover())["capabilities"]
-    assert restricted_caps["extensions"][SKILLS_EXTENSION]["directoryRead"] is False
+    assert "directoryRead" not in restricted_caps["extensions"][SKILLS_EXTENSION]
     with pytest.raises(SkillAccessError):
         assert restricted_core.skill_catalog is not None
         restricted_core.skill_catalog.read_directory("skill://vision-skill")
-    dir_resp = await restricted_core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 9,
-                    "method": "resources/directory/read",
-                    "params": {"uri": "skill://vision-skill"},
-                }
-            ),
-        )
+    dir_resp = await _post_mcp(
+        restricted_core,
+        {"jsonrpc": "2.0", "id": 9, "method": "resources/directory/read", "params": {"uri": "skill://vision-skill"}},
+        headers=stateless_headers,
     )
-    assert dir_resp.status == 200
-    assert decode_json(dir_resp.body)["error"]["code"] == INVALID_PARAMS
+    assert decode_json(dir_resp.body)["error"]["code"] == METHOD_NOT_FOUND
 
 
-@pytest.mark.parametrize("bad_case", ["dangling", "legacy-dangling", "non-ui-scheme", "wrong-mime"])
+@pytest.mark.parametrize("bad_case", ["dangling", "flat-dangling", "non-ui-scheme", "wrong-mime"])
 def test_mcp_apps_validate_ui_links_rejects_broken_configs(bad_case: str) -> None:
     """MCPCore.validate() and ToolRegistry.validate_ui_links raise ImproperConfigurationError on invalid UI links."""
     core = MCPCore()
@@ -692,13 +681,13 @@ def test_mcp_apps_validate_ui_links_rejects_broken_configs(bad_case: str) -> Non
             return "x"
 
         core.registry.register_tool(t_dangling)
-    elif bad_case == "legacy-dangling":
+    elif bad_case == "flat-dangling":
 
-        @tool(name="t_legacy", meta={"ui/resourceUri": "ui://app/missing-legacy.html"})
-        def t_legacy() -> str:
+        @tool(name="t_flat", meta={"ui/resourceUri": "ui://app/missing-flat.html"})
+        def t_flat() -> str:
             return "x"
 
-        core.registry.register_tool(t_legacy)
+        core.registry.register_tool(t_flat)
     elif bad_case == "non-ui-scheme":
 
         @tool(name="t_http", meta={"ui": {"resourceUri": "https://evil.example/widget.html"}})
@@ -792,11 +781,9 @@ async def test_mcp_apps_projection_app_only_filtering_etag_and_webmcp() -> None:
         headers={"MCP-Protocol-Version": "2026-07-28"},
     )
     assert [t["name"] for t in decode_json(no_ui_tools.body)["result"]["tools"]] == ["open_dashboard"]
-    assert (
-        decode_json(no_ui_tools.body)["result"]["tools"][0]["_meta"]["ui"]["resourceUri"] == "ui://app/dashboard.html"
-    )
+    assert "ui" not in decode_json(no_ui_tools.body)["result"]["tools"][0].get("_meta", {})
 
-    modern_ui_tools = await _post_mcp(
+    stateless_ui_tools = await _post_mcp(
         core,
         {
             "jsonrpc": "2.0",
@@ -812,26 +799,43 @@ async def test_mcp_apps_projection_app_only_filtering_etag_and_webmcp() -> None:
         },
         headers={"MCP-Protocol-Version": "2026-07-28"},
     )
-    assert [t["name"] for t in decode_json(modern_ui_tools.body)["result"]["tools"]] == [
+    assert [t["name"] for t in decode_json(stateless_ui_tools.body)["result"]["tools"]] == [
         "open_dashboard",
         "refresh_dashboard",
     ]
+    assert (
+        decode_json(stateless_ui_tools.body)["result"]["tools"][0]["_meta"]["ui"]["resourceUri"]
+        == "ui://app/dashboard.html"
+    )
 
     app_only_call = await _post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "refresh_dashboard"}},
         headers={"MCP-Protocol-Version": "2026-07-28"},
     )
-    assert app_only_call.status == 200
-    assert decode_json(app_only_call.body)["result"]["content"][0]["text"] == "refreshed"
+    assert decode_json(app_only_call.body)["error"]["code"] == INVALID_PARAMS
+    visible_call = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "refresh_dashboard",
+                "_meta": {CLIENT_CAPABILITIES_META: {"extensions": {UI_EXTENSION: {"mimeTypes": [UI_MIME_TYPE]}}}},
+            },
+        },
+        headers={"MCP-Protocol-Version": "2026-07-28"},
+    )
+    assert decode_json(visible_call.body)["result"]["content"][0]["text"] == "refreshed"
 
-    ui_sid = await _init_legacy_session(core, capabilities={"extensions": {UI_EXTENSION: {}}})
-    legacy_ui_list = await _post_mcp(
+    ui_sid = await _init_session(core, capabilities={"extensions": {UI_EXTENSION: {}}})
+    session_ui_list = await _post_mcp(
         core,
         {"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
         headers={"Mcp-Session-Id": ui_sid},
     )
-    assert [t["name"] for t in decode_json(legacy_ui_list.body)["result"]["tools"]] == [
+    assert [t["name"] for t in decode_json(session_ui_list.body)["result"]["tools"]] == [
         "open_dashboard",
         "refresh_dashboard",
     ]
@@ -885,7 +889,10 @@ def test_build_well_known_mcp_document_emits_sorted_skills(
 def _build_demo_skills_config(tmp_path: Path) -> MCPSkillsConfig:
     skill_dir = tmp_path / "triage"
     skill_dir.mkdir(parents=True, exist_ok=True)
-    (skill_dir / "SKILL.md").write_text("---\ntitle: Triage Skill\n---\n# Triage\nRun triage.\n", encoding="utf-8")
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: triage\ntitle: Triage Skill\ndescription: Run triage\n---\n# Triage\nRun triage.\n",
+        encoding="utf-8",
+    )
     return MCPSkillsConfig(paths=(tmp_path,))
 
 
@@ -925,13 +932,10 @@ async def test_agent_plugin_native_and_litestar_skills_and_ui_validation(tmp_pat
         assert wk_resp.status_code == 200
         assert wk_resp.json()["skills"] == ["triage"]
 
-        skills_resp = client.post(
-            "/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "skills/list"},
-            json={"jsonrpc": "2.0", "id": 1, "method": "skills/list", "params": {}},
-        )
+        headers, frame = _skills_list_wire()
+        skills_resp = client.post("/mcp", headers=headers, json=frame)
         assert skills_resp.status_code == 200
-        assert [s["name"] for s in skills_resp.json()["result"]["skills"]] == ["triage"]
+        assert [s["uri"] for s in skills_resp.json()["result"]["skills"]] == ["skill://triage/SKILL.md"]
 
     broken_ls_plugin = AgentPlugin(AgentPluginConfig(skills=skills_cfg))
 
@@ -957,13 +961,10 @@ def test_starlette_and_fastapi_mount_skills_well_known_and_ui_validation(tmp_pat
         assert wk_resp.status_code == 200
         assert wk_resp.json()["skills"] == ["triage"]
 
-        skills_resp = client.post(
-            "/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "skills/list"},
-            json={"jsonrpc": "2.0", "id": 1, "method": "skills/list", "params": {}},
-        )
+        headers, frame = _skills_list_wire()
+        skills_resp = client.post("/mcp", headers=headers, json=frame)
         assert skills_resp.status_code == 200
-        assert [s["name"] for s in skills_resp.json()["result"]["skills"]] == ["triage"]
+        assert [s["uri"] for s in skills_resp.json()["result"]["skills"]] == ["skill://triage/SKILL.md"]
 
     bad_app = FastAPI() if use_fastapi else Starlette()
     bad_registry = ToolRegistry()
@@ -988,14 +989,10 @@ def test_flask_and_django_mount_skills_well_known_and_ui_validation(tmp_path: Pa
         assert wk_resp.status_code == 200
         assert decode_json(wk_resp.data)["skills"] == ["triage"]
 
-        skills_resp = client.post(
-            "/mcp",
-            headers={"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "skills/list"},
-            data=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "skills/list", "params": {}}),
-            content_type="application/json",
-        )
+        headers, frame = _skills_list_wire()
+        skills_resp = client.post("/mcp", headers=headers, json=frame)
         assert skills_resp.status_code == 200
-        assert [s["name"] for s in decode_json(skills_resp.data)["result"]["skills"]] == ["triage"]
+        assert [s["uri"] for s in decode_json(skills_resp.data)["result"]["skills"]] == ["skill://triage/SKILL.md"]
 
     bad_flask_app = Flask(__name__)
 
@@ -1009,31 +1006,33 @@ def test_flask_and_django_mount_skills_well_known_and_ui_validation(tmp_path: Pa
 
     dj_registry, dj_static = attach_django_mcp([], skills=skills_cfg)
     assert decode_json(dj_static["/.well-known/mcp.json"].body)["skills"] == ["triage"]
+    headers, frame = _skills_list_wire()
     dj_resp = dispatch_django_mcp(
         dj_registry,
         NativeRequest.from_parts(
             "POST",
             "/mcp",
-            headers=[("mcp-protocol-version", "2026-07-28"), ("content-type", "application/json")],
-            body=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "skills/list", "params": {}}),
+            headers=list(headers.items()),
+            body=encode_json_bytes(frame),
         ),
     )
     assert dj_resp.status == 200
-    assert [s["name"] for s in decode_json(bytes(dj_resp.body))["result"]["skills"]] == ["triage"]
+    assert [s["uri"] for s in decode_json(bytes(dj_resp.body))["result"]["skills"]] == ["skill://triage/SKILL.md"]
 
     standalone_dj_reg = ToolRegistry()
+    headers, frame = _skills_list_wire(2)
     direct_resp = dispatch_django_mcp(
         standalone_dj_reg,
         NativeRequest.from_parts(
             "POST",
             "/mcp",
-            headers=[("mcp-protocol-version", "2026-07-28"), ("content-type", "application/json")],
-            body=encode_json_bytes({"jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": {}}),
+            headers=list(headers.items()),
+            body=encode_json_bytes(frame),
         ),
         skills=skills_cfg,
     )
     assert direct_resp.status == 200
-    assert [s["name"] for s in decode_json(bytes(direct_resp.body))["result"]["skills"]] == ["triage"]
+    assert [s["uri"] for s in decode_json(bytes(direct_resp.body))["result"]["skills"]] == ["skill://triage/SKILL.md"]
 
     @mcp_tool(name="broken_django", ui_resource_uri="ui://missing/django.html")
     def broken_django() -> str:
@@ -1156,17 +1155,20 @@ async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellatio
     qs = QueueService(QueueBackendSettings(kind="memory"))
     store = MCPTaskStore(queue_service=qs, _clock=lambda: now[0])
 
-    short_task = store.create(tool_name="ephemeral", owner_id="t1:u1", ttl_ms=500)
-    long_task = store.create(tool_name="durable", owner_id="t1:u1", ttl_ms=5000)
+    short_task = await store.create(tool_name="ephemeral", owner_id="t1:u1", ttl_ms=500)
+    long_task = await store.create(tool_name="durable", owner_id="t1:u1", ttl_ms=5000)
 
     now[0] = 1000.5
-    assert store.prune_expired() == 1
+    assert await store.prune_expired() == 1
     with pytest.raises(TaskLookupError):
-        store.get(short_task.task_id, owner_id="t1:u1")
-    remaining, _ = store.list_for_owner("t1:u1")
+        await store.get(short_task.task_id, owner_id="t1:u1")
+    remaining, _ = await store.list_for_owner("t1:u1")
     assert [t.task_id for t in remaining] == [long_task.task_id]
 
-    core = MCPCore(task_store=store)
+    core = MCPCore(MCPConfig(task_promoter=lambda *_: True), task_store=store)
+    core.register_binding(TasksBinding(store, cancel_execution=core.cancel_task_execution).binding())
+    stateless_headers = {"MCP-Protocol-Version": "2026-07-28"}
+    declared_tasks: dict[str, Any] = {CLIENT_CAPABILITIES_META: {"extensions": {MCP_TASKS_EXTENSION: {}}}}
     executed: list[str] = []
 
     @tool(name="queued_job", description="Run via QueueService")
@@ -1177,76 +1179,48 @@ async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellatio
     core.registry.register_tool(queued_job)
     ctx = AgentContext(identity=CallerIdentity(user_id="u1", tenant_id="t1"))
 
-    run_resp = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
+    async def queue_job(identifier: int, label: str) -> str:
+        result = await _post_mcp(
+            core,
+            {
+                "jsonrpc": "2.0",
+                "id": identifier,
+                "method": "tools/call",
+                "params": {"name": "queued_job", "arguments": {"label": label}, "_meta": declared_tasks},
+            },
+            headers=stateless_headers,
             context=ctx,
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 10,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "queued_job",
-                        "arguments": {"label": "alpha"},
-                        "_meta": {"io.modelcontextprotocol/task": True},
-                    },
-                }
-            ),
         )
-    )
-    task_id = decode_json(run_resp.body)["result"]["task"]["taskId"]
-    assert store.get(task_id, "t1:u1").status == "working"
+        created = decode_json(result.body)["result"]
+        assert created["resultType"] == "task"
+        return str(created["taskId"])
+
+    task_id = await queue_job(10, "alpha")
+    assert (await store.get(task_id, "t1:u1")).status == "working"
     assert executed == []
 
     await qs.drain_once()
-    completed = store.get(task_id, "t1:u1")
+    completed = await store.get(task_id, "t1:u1")
     assert completed.status == "completed"
     assert completed.result is not None
     assert completed.result["content"][0]["text"] == "done:alpha"
     assert executed == ["alpha"]
 
-    cancel_resp = await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            context=ctx,
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 11,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "queued_job",
-                        "arguments": {"label": "beta"},
-                        "_meta": {"io.modelcontextprotocol/task": True},
-                    },
-                }
-            ),
-        )
+    cancelled_id = await queue_job(11, "beta")
+    cancelled = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tasks/cancel",
+            "params": {"taskId": cancelled_id, "_meta": declared_tasks},
+        },
+        headers=stateless_headers,
+        context=ctx,
     )
-    cancelled_id = decode_json(cancel_resp.body)["result"]["task"]["taskId"]
-    await core.handle(
-        MCPHttpRequest(
-            method="POST",
-            path="/mcp",
-            context=ctx,
-            headers={"MCP-Protocol-Version": "2026-07-28"},
-            body=encode_json_bytes(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 12,
-                    "method": "tasks/cancel",
-                    "params": {"taskId": cancelled_id, "reason": "abort before worker"},
-                }
-            ),
-        )
-    )
+    assert decode_json(cancelled.body)["result"]["resultType"] == "complete"
     await qs.drain_once()
-    assert store.get(cancelled_id, "t1:u1").status == "cancelled"
+    assert (await store.get(cancelled_id, "t1:u1")).status == "cancelled"
     assert executed == ["alpha"]
 
 
@@ -1266,12 +1240,12 @@ async def test_mcp_distributed_cache_stores_cross_worker_and_aclose() -> None:
 
     worker1 = MCPCore(
         session_store=CacheMCPSessionStore(shared_async, default_ttl=600.0),
-        task_store=CacheMCPTaskStore(shared_sync),
+        task_store=CacheMCPTaskStore(shared_async),
         stream_broker=CacheSseStreamBroker(shared_sync),
     )
     worker2 = MCPCore(
         session_store=CacheMCPSessionStore(shared_async, default_ttl=600.0),
-        task_store=CacheMCPTaskStore(shared_sync),
+        task_store=CacheMCPTaskStore(shared_async),
         stream_broker=CacheSseStreamBroker(shared_sync),
     )
 
@@ -1301,14 +1275,14 @@ async def test_mcp_distributed_cache_stores_cross_worker_and_aclose() -> None:
     )
     assert cross_tenant_ping.status == 404
 
-    task = worker1.task_store.create("report", owner_id="t1:alice")
-    worker1.task_store.complete(task.task_id, {"content": [{"type": "text", "text": "ok"}], "isError": False})
-    fetched_w2 = worker2.task_store.get(task.task_id, "t1:alice")
+    task = await worker1.task_store.create("report", owner_id="t1:alice")
+    await worker1.task_store.complete(task.task_id, {"content": [{"type": "text", "text": "ok"}], "isError": False})
+    fetched_w2 = await worker2.task_store.get(task.task_id, "t1:alice")
     assert fetched_w2.status == "completed"
-    regressed = worker2.task_store.cancel(task.task_id, "t1:alice", reason="late cancel")
+    regressed = await worker2.task_store.cancel(task.task_id, "t1:alice", reason="late cancel")
     assert regressed.status == "completed"
     with pytest.raises(TaskLookupError):
-        worker2.task_store.get(task.task_id, "t2:bob")
+        await worker2.task_store.get(task.task_id, "t2:bob")
 
     worker1.stream_broker.publish(sid, SseFrame(id="evt-1", event="message", data='{"seq":1}'))
     worker1.stream_broker.publish(sid, SseFrame(id="evt-2", event="message", data='{"seq":2}'))
@@ -1328,7 +1302,7 @@ async def test_mcp_distributed_cache_stores_cross_worker_and_aclose() -> None:
     )
     assert sse_resp.status == 200
     assert sse_resp.stream is not None
-    chunk = await sse_resp.stream.__anext__()
+    chunk = await anext(python_stream(sse_resp.stream))
     assert b"id: evt-2" in chunk
     assert b'{"seq":2}' in chunk
     await _aclose(sse_resp.stream)
