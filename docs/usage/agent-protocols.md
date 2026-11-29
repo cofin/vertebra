@@ -81,6 +81,26 @@ Litestar. An application that installs the upstream Litestar MCP plugin can
 retain its configured endpoint and route guards. Native discovery and Apps
 descriptors validate registered `ui://` links and filter protected entries.
 
+### Discovery documents on the ingress
+
+On a native `App`, static discovery documents are published with
+`App.publish_discovery_document` and answered by the Rust ingress without
+entering Python. The ingress serves each document with its ETag, `304` for a
+matching `If-None-Match`, `HEAD`, and the document's own CORS preflight. The
+published documents are app associations, MCP protected-resource and
+authorization-server metadata, `/.well-known/ai-catalog.json`, the MCP Server
+Card, `/.well-known/mcp.json`, the WebMCP manifest, and an A2A Agent Card whose
+origin is fixed by `A2AConfig.base_url` or explicit interfaces. A card whose
+URLs follow request headers stays on the Python route.
+
+The ingress reads `App.discovery_documents` once at startup. A tool or skill
+registered after mount republishes both manifests. In embedded workers the new
+document replaces the ingress copy. In shared-memory workers a changed document
+withdraws the ingress copy, and each worker's Python route serves its own
+version. Every document keeps a sync Python route, so Litestar, Starlette,
+FastAPI, Flask, Django, and non-Vertebra ASGI servers serve the same bytes and
+ETag.
+
 Serve an app's MCP surface over stdio or bridge a local host to an HTTPS, IAP,
 or Cloud Run MCP server with credential refresh.
 

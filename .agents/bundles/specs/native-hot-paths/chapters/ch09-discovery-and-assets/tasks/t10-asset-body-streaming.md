@@ -180,6 +180,17 @@ oha -n 400 -c 16 http://127.0.0.1:8000/module.wasm & sleep 1; ps -o rss= -p "$(p
 
 Load average 46 at the start of run 1 and 26 at the start of run 2. `asset_wasm_head` is 0.2 percent and `asset_fingerprinted_200` about 1 percent of t01, both met.
 
-- Not done: the peak RSS check under 16 concurrent `asset_wasm_200` requests against `vtb run`. Next step: serve a 4 MiB `module.wasm` from an isolated frontend directory with the venv-linked server binary and run the `oha -n 400 -c 16` command in this worksheet.
+- Peak RSS under `oha -n 400 -c 16 --no-tui` on a 4 MiB `module.wasm` from an isolated frontend directory (`App(cross_origin_isolation="require-corp")`, `dist/` in the working directory), debug `vertebra-server` linked to the venv Python, RSS sampled every 50 ms, load average 33 to 36:
+
+  | Read per blocking hop | Run | Idle RSS | Peak RSS | Growth | Requests/s |
+  | --- | --- | --- | --- | --- | --- |
+  | 1 MiB (shipped) | 1 | 126,960 KiB | 149,216 KiB | 21.7 MiB | 892 |
+  | 1 MiB (shipped) | 2 | 149,216 KiB | 149,952 KiB | 0.7 MiB | 844 |
+  | 1 MiB (shipped) | 3 | 149,952 KiB | 154,192 KiB | 4.1 MiB | 723 |
+  | 256 KiB (trial) | 1 | 125,200 KiB | 167,104 KiB | 40.9 MiB | 843 |
+  | 256 KiB (trial) | 2 | 171,120 KiB | 175,664 KiB | 4.4 MiB | 912 |
+  | 256 KiB (trial) | 3 | 175,680 KiB | 180,208 KiB | 4.4 MiB | 810 |
+
+  The first burst after startup grows 22 MiB, above the 4 MiB target; later bursts grow 0.7 to 4.4 MiB. A smaller hop did not lower the first burst, so the growth is not the per-stream read buffer (16 streams x 1 MiB); it matches per-thread allocator heaps and stacks of the blocking threads created on the first burst, which stay resident. The 1 MiB hop stays. No before number exists: the `dd43135e` binary was not rebuilt against the venv Python, and its design read the whole 4 MiB file per request (16 x 4 MiB in flight).
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.
