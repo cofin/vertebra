@@ -754,7 +754,7 @@ class WsgiMCPApp:
         if isinstance(request, Request):
             method = request.method.upper()
             path = request.path or resolved_path
-            headers = request.headers.as_dict()
+            headers = request.headers_dict()
             body = bytes(request.body or b"")
             req_id = int(request.request_id)
             context = AgentContext.from_headers(headers, identity_source=self.config.identity_source)

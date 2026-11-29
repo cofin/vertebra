@@ -144,6 +144,8 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_native_mount.py src/py/
 - Measurement through the native invoker, 12 headers, inside a running task (load average 5–28 during the run): `tools/call` 83.6 µs before, 71.4 µs after; rejected origin 36.8 µs before, 24.2 µs after.
 - `agent/a2a/routes.py` awaits the shared `enter_request_task` (ch04 t09).
 - Verified: `test_mcp_native_mount.py`, `test_core_and_observability.py`, `test_mcp_core_and_plugin.py` pass; ruff, mypy, pyright clean.
+- Native `Request` header dicts come from `Request.headers_dict()` (ch12 t06), which builds the dict straight from the request slot without the `Headers` view. `WsgiMCPApp._dispatch_vertebra_http`, the Django MCP view, and the native chat endpoint in `agent/plugin.py` call it; `AgentPlugin._header_dict` is removed as unused. The native MCP transport keeps `LoweredHeaders.from_pairs(request.headers.items(), lowered=True)`, because `MCPCore` reads `LoweredHeaders.duplicates` (repeated `host` and the duplicated-header checks), which a dict cannot report.
+- Measurement (release-built `_vertebra`, `scratchpad/ch03/wsgi_tools_call.py`, `tools/call` of an echo tool through `WsgiMCPApp.handle_vertebra_request` with a fresh 12-header `Request` per call, 5,000 calls, best of 7, load average 2–4): 81.9 µs before, 80.7–83.3 µs after. The header step itself is 670–720 ns with `headers.as_dict()` and 520–570 ns with `headers_dict()`; the saving of about 150 ns is below the run-to-run spread of the portal round trip, which dominates the call.
 
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 7.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.9.

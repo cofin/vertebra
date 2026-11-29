@@ -145,7 +145,7 @@ class AgentPlugin:
         async def _chat_endpoint(
             request: Any,
         ) -> tuple[int, dict[str, str], "bytes | AsyncIterable[bytes] | StreamBody"]:
-            headers = self._header_dict(request.headers)
+            headers = request.headers_dict()
             context = AgentContext.current() or AgentContext.from_scope(
                 request.asgi_scope().copy(), identity_source=self.config.identity_source
             )
@@ -206,13 +206,6 @@ class AgentPlugin:
             self._mount_litestar_routes(handlers, app_config=app_config)
 
         return app_config
-
-    @staticmethod
-    def _header_dict(headers: Any) -> dict[str, str]:
-        """Normalize native header views and ordinary header mappings."""
-        if headers is None:
-            return {}
-        return dict(headers.as_dict()) if hasattr(headers, "as_dict") else dict(headers)
 
     def _discover_handlers(self, handlers: list[Any]) -> None:
         """Walk route handler hierarchy and register annotated tools, resources, and prompts."""
