@@ -54,10 +54,11 @@ class TypeAssets(msgspec.Struct, frozen=True, gc=False):
     routes: str = ""
     manifest: str = ""
     timestamp: float = msgspec.field(default_factory=time.time)
+    valibot_schemas: str = ""
 
 
 class TypeBridge:
-    """Manage delivery of generated types, Zod schemas, and route manifests."""
+    """Manage delivery of generated types, validation schemas, and route manifests."""
 
     def __init__(
         self,
@@ -90,15 +91,17 @@ class TypeBridge:
 
         ts_path = self.codegen_dir / "types.d.ts"
         zod_path = self.codegen_dir / "schemas.zod.ts"
+        valibot_path = self.codegen_dir / "schemas.valibot.ts"
         routes_path = self.codegen_dir / "routes.ts"
         manifest_path = self.codegen_dir / "manifest.json"
 
-        ts_content = ts_path.read_text() if ts_path.exists() else ""
-        zod_content = zod_path.read_text() if zod_path.exists() else ""
-        routes_content = routes_path.read_text() if routes_path.exists() else ""
-        manifest_content = manifest_path.read_text() if manifest_path.exists() else "{}"
+        ts_content = ts_path.read_text(encoding="utf-8") if ts_path.exists() else ""
+        zod_content = zod_path.read_text(encoding="utf-8") if zod_path.exists() else ""
+        valibot_content = valibot_path.read_text(encoding="utf-8") if valibot_path.exists() else ""
+        routes_content = routes_path.read_text(encoding="utf-8") if routes_path.exists() else ""
+        manifest_content = manifest_path.read_text(encoding="utf-8") if manifest_path.exists() else "{}"
 
-        combined = ts_content + zod_content + routes_content + manifest_content
+        combined = ts_content + zod_content + valibot_content + routes_content + manifest_content
         version = hashlib.sha256(combined.encode()).hexdigest()[:12]
 
         self._cache = TypeAssets(
@@ -107,6 +110,7 @@ class TypeBridge:
             zod_schemas=zod_content,
             routes=routes_content,
             manifest=manifest_content,
+            valibot_schemas=valibot_content,
         )
         return self._cache
 
@@ -129,6 +133,7 @@ class DevMiddleware:
         "/__vertebra/types.d.ts": ("ts_declarations", "application/typescript"),
         "/__vertebra/types/version": ("version", "text/plain"),
         "/__vertebra/schemas.zod.ts": ("zod_schemas", "application/typescript"),
+        "/__vertebra/schemas.valibot.ts": ("valibot_schemas", "application/typescript"),
         "/__vertebra/routes.ts": ("routes", "application/typescript"),
         "/__vertebra/manifest.json": ("manifest", "application/json"),
     }

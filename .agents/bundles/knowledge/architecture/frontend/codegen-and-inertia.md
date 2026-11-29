@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-11-29T22:09:00Z"
+    commit: 5ae44413
   - by: agent:codex
     at: "2026-11-28T04:11:05Z"
     commit: 1b934b31942f637a62633a0b768ea2e1613b488b
@@ -79,23 +82,24 @@ sources:
 # Route Codegen Targets & Inertia v3 Middleware
 
 <!-- truth: start -->
-- `TypeExtractor` lowers `App` route signatures and `msgspec.Struct` schemas into a canonical `TypeNode` IR shared across TypeScript, Zod, Valibot, OpenAPI, Protobuf v3, and procedure generators.
-- `TypeScriptGenerator` emits ambient `types.d.ts` (`export declare const routes`, `export declare const websocketRoutes`, `export declare function wsUrl`), while `BuildOrchestrator._render_routes_ts` emits runtime `routes.ts` (`routes`, `websocketRoutes` with `{ method: "WS", path }`, and `wsUrl`).
+- `TypeExtractor` lowers `App` route signatures, `enum.Enum` values, msgspec scalar string formats (`uuid`, `date-time`, `date`, `time`, `duration`, `decimal`), defaulted optional parameters, and `msgspec.Struct` schemas into a canonical `TypeNode` IR shared across TypeScript, Zod 4, Valibot v1, OpenAPI 3.1.0, Protobuf v3, and procedure generators.
+- `CodegenPlugin.emit_all` is the single codegen path used by both `BuildOrchestrator._run_codegen` (`vtb js generate-types`, `vtb js build`, `vtb dev`) and Python callers, selecting schema targets (`zod`, `valibot`, `openapi`, `protobuf`) from `[tool.vertebra]` `codegen_targets` (default `("zod",)`) or repeatable CLI `--target` flags.
+- `TypeScriptGenerator` emits ambient `types.d.ts` (`export declare const routes`, `export declare const websocketRoutes`, `export declare function wsUrl`), while `render_routes_ts` (shared with `BuildOrchestrator._render_routes_ts`) emits runtime `routes.ts`.
 - `SyncInertiaMiddleware` and `AsyncInertiaMiddleware` implement Inertia v3 (`X-Inertia`, BLAKE2b `digest_size=4` manifest version, async prop/iterable resolution, `onceProps` and `X-Inertia-Reset` metadata, `409 X-Inertia-Location` version mismatches, `Link` early hints, and `render_page_shell` SSR/CSR shell injection).
 <!-- truth: end -->
 
-[`vertebra.build.codegen`](../../../../../src/py/vertebra/build/codegen/__init__.py)[^src-build-codegen-init-py] converts handler signatures on a Vertebra `App` into a msgspec-tagged IR, then renders client artifacts. [`BuildOrchestrator`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] runs the TypeScript, Zod, manifest, and runtime `routes.ts` emitters (see [Bundler, HMR & SSR](bundler-hmr-and-ssr.md)); the remaining targets run through `CodegenPlugin.emit_all` or direct calls.
+[`vertebra.build.codegen`](../../../../../src/py/vertebra/build/codegen/__init__.py)[^src-build-codegen-init-py] converts handler signatures on a Vertebra `App` into a msgspec-tagged IR, then renders client artifacts through a single [`CodegenPlugin.emit_all`](../../../../../src/py/vertebra/build/codegen/plugin.py)[^src-build-codegen-plugin-py] pipeline used by both [`BuildOrchestrator`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] (`vtb js generate-types`, `vtb js build`, `vtb dev`; see [Bundler, HMR & SSR](bundler-hmr-and-ssr.md)) and Python callers.
 
 ```mermaid
 flowchart LR
     App["App.routes (Route)"] --> Collector["RouteCollector (_extractor.py)"]
     Collector --> Extractor["TypeExtractor (_extractor.py)"]
     Extractor --> IR["TypeNode IR + RouteMetadata"]
-    IR --> TS["TypeScriptGenerator (types.d.ts ambient)"]
-    IR --> Routes["BuildOrchestrator._render_routes_ts (routes.ts runtime)"]
-    IR --> Zod["ZodGenerator (schemas.zod.ts)"]
-    IR --> Man["ManifestGenerator (manifest.json)"]
-    IR --> Plugin["CodegenPlugin.emit_all (Valibot, OpenAPI, Protobuf, procedures)"]
+    IR --> Plugin["CodegenPlugin.emit_all (plugin.py)"]
+    Plugin --> TS["TypeScriptGenerator (types.d.ts) + render_routes_ts (routes.ts) + ManifestGenerator (manifest.json)"]
+    Plugin --> Zod["ZodGenerator (schemas.zod.ts)"]
+    Plugin --> Valibot["ValibotGenerator (schemas.valibot.ts)"]
+    Plugin --> Extra["OpenAPIGenerator (openapi.json), ProtobufGenerator (service.proto), ProcedureClientGenerator"]
 ```
 
 ## IR and extraction (`_ir.py`, `_extractor.py`)
@@ -104,11 +108,12 @@ flowchart LR
 
 [`TypeExtractor.from_hint`](../../../../../src/py/vertebra/build/codegen/_extractor.py)[^src-build-codegen-extractor-py] maps:
 
-- `int`/`float` → `number`, `str` → `string`, `bool` → `boolean`, `None` → `null`, `bytes`/`bytearray`/`memoryview` → `Uint8Array`, `Any`/`object` → `UnknownType`.
-- `list`, `set`, `dict`, `tuple` (`tuple[T, ...]` → array), PEP 604 and `Union`, `Literal`, `Annotated`, and sync/async iterators and generators (`StreamType`).
+- `int` → `PrimitiveType("number", format="integer")`, `float` → `number`, `str` → `string`, `bool` → `boolean`, `None` → `null`, `bytes`/`bytearray`/`memoryview` → `Uint8Array`, `Any`/`object` → `UnknownType`.
+- `uuid.UUID`, `datetime.datetime`, `datetime.date`, `datetime.time`, `datetime.timedelta`, and `decimal.Decimal` → `PrimitiveType("string", format=...)` (`uuid`, `date-time`, `date`, `time`, `duration`, `decimal`).
+- `enum.Enum` → `LiteralType` (single member) or `UnionType` of `LiteralType` values; `list`, `set`, `dict`, `tuple` (`tuple[T, ...]` → array), PEP 604 and `Union`, `Literal`, `Annotated`, and sync/async iterators and generators (`StreamType`).
 - `msgspec.Struct` (`msgspec.structs.fields`; a default makes the field optional) and dataclasses, cached per class.
 
-`TypedDict`, `NamedTuple`, Pydantic models, and `Enum` fall through to `UnknownType`. `extract(handler)` returns one `TypeNode` per non-`self`/`cls` parameter plus the return type; it does not classify path, query, or body locations.
+`TypedDict`, `NamedTuple`, and Pydantic models fall through to `UnknownType`. `extract(handler)` returns one `TypeNode` per non-`self`/`cls` parameter (wrapping parameters with defaults in `ParameterMarker(required=False)`) plus the return type; it does not classify path, query, or body locations.
 
 [`RouteCollector.collect(app)`](../../../../../src/py/vertebra/build/codegen/_extractor.py) extracts `RouteMetadata` per route from any supported framework application (`vertebra.App`, Litestar, FastAPI, Starlette, Flask, and Django `urlpatterns`), filtering out DI-injected parameters (`Inject`, `NamedDependencyMarker`, or parameters matching the route/app `DependencyGraph`). `operation_id` is the lowercased method plus path segments joined by `.`, with `{id}` → `by_id`, `-` → `_`, and `root` for `/` (`GET /users/{id}` → `get.users.by_id`).
 
@@ -116,18 +121,17 @@ flowchart LR
 
 | Generator | Module | Output |
 | --- | --- | --- |
-| `TypeScriptGenerator` | `_typescript.py` | `// DO NOT EDIT` header, `export interface <Name>` per named `ObjectType` (`?` for optional fields), `export namespace Procedures { ... }` nested by `operation_id` segment (`export type <leaf> = (params: {...}) => Promise<Ret>;`), ambient `export declare const routes: Record<string, { readonly method: string; readonly path: string }>;`, and (when WebSocket routes exist) `WebSocketRouteName`, ambient `export declare const websocketRoutes: Record<WebSocketRouteName, { readonly method: "WS"; readonly path: string }>;`, `WebSocketRoutePathParams`, `WebSocketChannelPayloads`, and ambient `export declare function wsUrl(...)`. `format_typescript` trims trailing whitespace. |
-| `BuildOrchestrator._render_routes_ts` | `_orchestrator.py` | Emits runtime `routes.ts` owning `export const routes = { ... } as const;` (`{ method, path }`), plus (when `protocol == "websocket"` routes exist) runtime `export const websocketRoutes = { ... } as const;` (`{ method: "WS", path }`), `export type WebSocketRouteName`, and runtime `export function wsUrl(...)`. |
-| `ZodGenerator` | `zod.py` | `import { z } from "zod";` then `export const <operation_id>Params = z.object({...})` using `z.union`, `z.literal`, and `.optional()`. Also `generate_from_node`, `generate_from_schema` (JSON Schema), `emit_schema`. |
+| `TypeScriptGenerator` / `render_routes_ts` | `_typescript.py` | `TypeScriptGenerator` emits `// DO NOT EDIT` header, `export interface <Name>` per named `ObjectType` (`?` for optional fields), `export namespace Procedures { ... }` nested by `operation_id` segment, ambient `export declare const routes`, and WebSocket types/declarations when WebSocket routes exist. `render_routes_ts` (delegated by `BuildOrchestrator._render_routes_ts`) emits runtime `routes.ts` (`export const routes = { ... } as const;`, plus `websocketRoutes`, `WebSocketRouteName`, and `wsUrl` when WebSocket routes exist). `format_typescript` trims trailing whitespace. |
+| `ZodGenerator` | `zod.py` | `import { z } from "zod";` using Zod 4 validators (`z.int()`, `z.uuid()`, `z.iso.datetime({ offset: true, local: true })`, `z.iso.date()`, `z.iso.time()`, `z.iso.duration()`, `z.enum(...)`, `z.record(z.string(), ...)`, `.optional()`). Supports `generate` and `emit_schema`. |
 | `ManifestGenerator` | `_manifest.py` | `{"routes": {operation_id: {handlerName, method, paramsSchema, procedureId, protocol, responseSchema, route, channelKey?}}, "version": 1, "websocketRoutes"?: ...}`. |
-| `ValibotGenerator` | `valibot.py` | `import * as v from 'valibot';` schemas with the same entry points as `ZodGenerator`. |
-| `OpenAPIGenerator` | `openapi.py` | `generate` / `generate_json` producing an `"openapi": "3.1.0"` document. |
+| `ValibotGenerator` | `valibot.py` | `import * as v from 'valibot';` using Valibot v1 validators (`v.pipe(v.number(), v.integer())`, `v.pipe(v.string(), v.uuid())`, `v.pipe(v.string(), v.isoDate())`, aware and naive ISO `date-time`/`time`/`duration` regex pipes, `v.picklist([...])` for string enums and literal unions, `v.record(v.string(), ...)`, `v.optional(...)`, flattened `v.pipe(...)` constraints with strict `v.gtValue`/`v.ltValue`, and `v.InferOutput<typeof ...Schema>`). Verified with `tsc --strict` and `bun` against `valibot` v1. |
+| `OpenAPIGenerator` | `openapi.py` | `generate` / `generate_json` producing an `"openapi": "3.1.0"` document with `integer` and scalar string formats. |
 | `ProtobufGenerator` / `ProtobufParser` | `protobuf.py` | Bidirectional `.proto` ↔ `TypeNode` IR + `RouteMetadata`: `ProtobufGenerator` emits `syntax = "proto3";` messages plus one `service` (`unary`, `server_streaming`, `client_streaming`, `bidi` RPCs and `google.api.http` annotations), while `ProtobufParser` parses `.proto` files into `ProtoFileSpec`, `msgspec.Struct` stubs (`generate_python_stubs`), and `RouteMetadata` (`to_routes`). |
 | `ProcedureClientGenerator` | `procedures.py` | Interfaces plus an `export interface ProcedureRpcClient` map from the `ProcedureRegistry` filled by `@procedure`. |
 
-`procedures.py` also defines Litestar-style parameter markers (`Parameter`, `Body`, `FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `JSONBody`, `MsgPackBody`, `MultipartBody`, `URLEncodedBody`, `SkipValidation`, `NamedDependency`), `resolve_parameter_node` (used by the Zod, Valibot, and OpenAPI targets to place parameters), and `json_schema_to_type_node`.
+`procedures.py` and `markers.py` define Litestar-style parameter markers (`Parameter`, `Body`, `FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `JSONBody`, `MsgPackBody`, `MultipartBody`, `URLEncodedBody`, `SkipValidation`, `NamedDependency`), and `_json_schema.py` defines `resolve_parameter_node` (used by Zod, Valibot, and OpenAPI targets) and `json_schema_to_type_node`.
 
-[`CodegenPlugin(config, registry)`](../../../../../src/py/vertebra/build/codegen/plugin.py)[^src-build-codegen-plugin-py] stores `CodegenConfig` under `CODEGEN_STATE_KEY = "codegen"` (`install_state`, Litestar `on_app_init`) and `emit_all(routes, output_dir=None)` writes `schemas.valibot.ts`, `schemas.zod.ts`, `openapi.json`, `service.proto`, and `procedures.client.ts`. `CodegenConfig` defaults: `output_dir=src/generated`, Valibot/Zod/OpenAPI/procedures on, Protobuf off, `openapi_title="Vertebra API"`, `openapi_version="1.0.0"`.
+[`CodegenPlugin(config, registry)`](../../../../../src/py/vertebra/build/codegen/plugin.py)[^src-build-codegen-plugin-py] stores `CodegenConfig` under `CODEGEN_STATE_KEY = "codegen"` (`install_state`, Litestar `on_app_init`) and `emit_all(routes, output_dir=None)` writes all enabled targets (`types.d.ts`, `routes.ts`, `manifest.json`, `schemas.valibot.ts`, `schemas.zod.ts`, `openapi.json`, `service.proto`, and `procedures.client.ts`). `CodegenConfig.from_targets(targets, ...)` normalizes target names (`zod`, `valibot`, `openapi`, `protobuf`) with `enable_typescript`/`enable_routes`/`enable_manifest` enabled, and `CodegenConfig.load(pyproject_path)` loads `[tool.vertebra]` `codegen_targets` and `codegen_output` relative to the project directory. Direct `CodegenConfig()` defaults remain `output_dir=src/generated`, Valibot/Zod/OpenAPI/procedures on, Protobuf/typescript/routes/manifest off, `openapi_title="Vertebra API"`, `openapi_version="1.0.0"`.
 
 ## Watch helpers (`plugin.py`)
 

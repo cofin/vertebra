@@ -118,3 +118,58 @@ def test_js_install_syncs_wheel_client_without_npm_deps(runner: CliRunner, tmp_p
         assert (tmp_path / ".vertebra" / "client" / "package.json").is_file()
     finally:
         os.chdir(old_cwd)
+
+
+def test_js_generate_types_respects_pyproject_targets_and_cli_override(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb js generate-types`` emits Valibot and other targets from pyproject.toml or --target."""
+    (tmp_path / "cli_codegen_app.py").write_text(
+        (
+            "import msgspec\n"
+            "from vertebra.framework._app import App\n\n"
+            "class Book(msgspec.Struct):\n"
+            "    id: int\n"
+            "    title: str\n\n"
+            "app = App()\n\n"
+            '@app.get("/books/{book_id}")\n'
+            "def get_book(book_id: int, include_meta: bool = False) -> Book:\n"
+            '    return Book(id=book_id, title="Dune")\n'
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        (
+            '[project]\nname = "cli-codegen"\n\n'
+            "[tool.vertebra]\n"
+            'app = "cli_codegen_app:app"\n'
+            'codegen_targets = ["valibot"]\n'
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    default_out = tmp_path / "out-config"
+    res = runner.invoke(cli, ["js", "generate-types", "--output", str(default_out)])
+    assert res.exit_code == 0, res.output
+    assert (default_out / "schemas.valibot.ts").is_file()
+    assert not (default_out / "schemas.zod.ts").exists()
+    valibot_src = (default_out / "schemas.valibot.ts").read_text(encoding="utf-8")
+    assert "include_meta: v.optional(v.boolean())" in valibot_src
+
+    override_out = tmp_path / "out-override"
+    res_override = runner.invoke(
+        cli,
+        ["js", "generate-types", "-o", str(override_out), "--target", "zod", "-t", "valibot", "-t", "openapi"],
+    )
+    assert res_override.exit_code == 0, res_override.output
+    assert (override_out / "schemas.zod.ts").is_file()
+    assert (override_out / "schemas.valibot.ts").is_file()
+    assert (override_out / "openapi.json").is_file()
+    assert not (override_out / "service.proto").exists()
+
+    res_bad = runner.invoke(cli, ["js", "generate-types", "--target", "invalid"])
+    assert res_bad.exit_code != 0

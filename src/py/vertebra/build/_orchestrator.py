@@ -10,20 +10,20 @@ import logging
 import os
 import socket
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from vertebra.build._config import BuildConfig
 from vertebra.build._import_map import ImportMapGenerator
 from vertebra.build._vite import DevServerProcess, run_vite_build
-from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
-from vertebra.build.codegen._typescript import TypeScriptGenerator
+from vertebra.build.codegen._typescript import render_routes_ts
 from vertebra.build.codegen._watch import HmrNotifier
-from vertebra.build.codegen.zod import ZodGenerator
+from vertebra.build.codegen.plugin import CodegenConfig, CodegenPlugin
 from vertebra.build.spa import export_static_spa
 from vertebra.utils.module_loader import ensure_module, import_app
-from vertebra.utils.serializers import encode_json, format_json
+from vertebra.utils.serializers import format_json
 
 __all__ = ("BuildOrchestrator",)
 
@@ -122,11 +122,16 @@ class BuildOrchestrator:
             self._resolve_js_deps()
         self._run_bundler(dev=True)
 
-    def codegen_only(self, *, output_dir: Path | None = None) -> Path:
+    def codegen_only(
+        self,
+        *,
+        output_dir: Path | None = None,
+        targets: Sequence[str] | None = None,
+    ) -> Path:
         """Run only type codegen and return the output directory."""
         out = output_dir or (self.project_dir / self.config.codegen_output)
         out.mkdir(parents=True, exist_ok=True)
-        self._run_codegen(output_dir=out)
+        self._run_codegen(output_dir=out, targets=targets)
         return out
 
     def export_litestar_artifacts(
@@ -294,7 +299,12 @@ class BuildOrchestrator:
         ImportMapGenerator.write(self.config.js, vertebra_dir, include_client=True)
         ImportMapGenerator.sync_wheel_client(vertebra_dir)
 
-    def _run_codegen(self, *, output_dir: Path | None = None) -> None:
+    def _run_codegen(
+        self,
+        *,
+        output_dir: Path | None = None,
+        targets: Sequence[str] | None = None,
+    ) -> None:
         if not self._app_path:
             logger.warning("No app path configured for codegen")
             return
@@ -309,19 +319,8 @@ class BuildOrchestrator:
             collector = RouteCollector()
             routes = collector.collect(app)
 
-            ts_gen = TypeScriptGenerator()
-            ts_content = ts_gen.generate(routes)
-            (out / "types.d.ts").write_text(ts_content, encoding="utf-8")
-
-            zod_gen = ZodGenerator()
-            zod_content = zod_gen.generate(routes)
-            (out / "schemas.zod.ts").write_text(zod_content, encoding="utf-8")
-
-            manifest_gen = ManifestGenerator()
-            manifest_content = manifest_gen.generate(routes)
-            (out / "manifest.json").write_text(manifest_content, encoding="utf-8")
-
-            (out / "routes.ts").write_text(self._render_routes_ts(routes), encoding="utf-8")
+            resolved_targets = targets if targets is not None else self.config.codegen_targets
+            CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out)).emit_all(routes)
             self.export_litestar_artifacts(app, output_dir=out)
 
             logger.info("Codegen complete: %d routes", len(routes))
@@ -330,77 +329,6 @@ class BuildOrchestrator:
             raise
 
     @staticmethod
-    def _render_routes_ts(routes: list[RouteMetadata]) -> str:
+    def _render_routes_ts(routes: Sequence[RouteMetadata]) -> str:
         """Render typed TypeScript HTTP and WebSocket route registries and wsUrl helper."""
-        lines = [
-            "// Auto-generated route tree",
-            "export const routes = {",
-        ]
-        for route in sorted(routes, key=lambda r: r.operation_id):
-            escaped_op = encode_json(route.operation_id)
-            lines.append(f"  {escaped_op}: {{ method: {encode_json(route.method)}, path: {encode_json(route.path)} }},")
-        lines.append("} as const;")
-
-        ws_routes = sorted(
-            (route for route in routes if route.protocol == "websocket"),
-            key=lambda r: r.channel_key or r.operation_id,
-        )
-        if ws_routes:
-            lines.extend(
-                [
-                    "",
-                    "export const websocketRoutes = {",
-                ]
-            )
-            for route in ws_routes:
-                key = encode_json(route.channel_key or route.operation_id)
-                lines.append(f'  {key}: {{ method: "WS", path: {encode_json(route.path)} }},')
-            lines.extend(
-                [
-                    "} as const;",
-                    "",
-                    "export type WebSocketRouteName = keyof typeof websocketRoutes;",
-                    "",
-                    "export function wsUrl<K extends WebSocketRouteName>(",
-                    "  name: K,",
-                    "  params?: Record<string, string | number | boolean>,",
-                    "  options?: { baseUrl?: string; query?: Record<string, string | number | boolean | null | undefined> },",
-                    "): string {",
-                    "  const entry = websocketRoutes[name];",
-                    "  if (!entry) {",
-                    "    throw new Error(`Unknown WebSocket route: ${name}`);",
-                    "  }",
-                    "  let path: string = entry.path;",
-                    "  if (params) {",
-                    "    for (const [k, v] of Object.entries(params)) {",
-                    "      const encoded = encodeURIComponent(String(v));",
-                    "      path = path",
-                    '        .replace(new RegExp(`\\\\{${k}(?::[^}]+)?\\\\}`, "g"), encoded)',
-                    '        .replace(new RegExp(`:${k}(?=/|$)`, "g"), encoded);',
-                    "    }",
-                    "  }",
-                    '  if (!path.startsWith("/")) {',
-                    "    path = `/${path}`;",
-                    "  }",
-                    "  const rawBase =",
-                    '    options?.baseUrl ?? (typeof window !== "undefined" && window.location ? window.location.origin : "ws://localhost");',
-                    "  const wsBase = rawBase",
-                    '    .replace(/^http:/i, "ws:")',
-                    '    .replace(/^https:/i, "wss:")',
-                    '    .replace(/\\/+$/, "");',
-                    "  const url = `${wsBase}${path}`;",
-                    "  if (!options?.query) {",
-                    "    return url;",
-                    "  }",
-                    "  const pairs: string[] = [];",
-                    "  for (const [k, v] of Object.entries(options.query)) {",
-                    "    if (v === undefined || v === null) continue;",
-                    "    pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",
-                    "  }",
-                    '  return pairs.length > 0 ? `${url}?${pairs.join("&")}` : url;',
-                    "}",
-                ]
-            )
-
-        lines.append("")
-        return "\n".join(lines)
+        return render_routes_ts(routes)

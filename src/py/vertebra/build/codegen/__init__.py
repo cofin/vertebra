@@ -1,5 +1,10 @@
 """Unified multi-target schema, TypeScript, and RPC codegen package for Vertebra."""
 
+from vertebra.build._config import (
+    CODEGEN_SCHEMA_TARGETS,
+    DEFAULT_CODEGEN_TARGETS,
+    normalize_codegen_targets,
+)
 from vertebra.build.codegen._emitter import SchemaEmitter
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
@@ -24,7 +29,7 @@ from vertebra.build.codegen._json_schema import (
 )
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
-from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript
+from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript, render_routes_ts
 from vertebra.build.codegen._watch import (
     CodegenWatcher,
     HmrEventRouter,
@@ -81,7 +86,9 @@ from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
 
 __all__ = (
+    "CODEGEN_SCHEMA_TARGETS",
     "CODEGEN_STATE_KEY",
+    "DEFAULT_CODEGEN_TARGETS",
     "AnnotatedType",
     "ArrayType",
     "Body",
@@ -146,6 +153,8 @@ __all__ = (
     "format_typescript",
     "get_procedure_registry",
     "json_schema_to_type_node",
+    "normalize_codegen_targets",
     "procedure",
+    "render_routes_ts",
     "resolve_parameter_node",
 )

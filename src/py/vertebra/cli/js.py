@@ -13,7 +13,7 @@ from typing import Any
 
 import click
 
-from vertebra.build import BuildConfig, BuildOrchestrator
+from vertebra.build import CODEGEN_SCHEMA_TARGETS, BuildConfig, BuildOrchestrator
 from vertebra.build._import_map import ImportMapGenerator
 from vertebra.cli.errors import CLIError
 from vertebra.cli.theme import console
@@ -160,14 +160,22 @@ def build(target: str, entry: str | None, api_base_url: str | None, asset_base_u
 
 @js.command(name="generate-types")
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=None, help="Output directory.")
-def generate_types(output: Path | None) -> None:
-    """Generate TypeScript types from Python route handlers."""
+@click.option(
+    "--target",
+    "-t",
+    "targets",
+    type=click.Choice(CODEGEN_SCHEMA_TARGETS, case_sensitive=False),
+    multiple=True,
+    help="Schema targets to emit (repeatable; overrides [tool.vertebra] codegen_targets).",
+)
+def generate_types(output: Path | None, targets: tuple[str, ...]) -> None:
+    """Generate TypeScript types and validation schemas from Python route handlers."""
     project_dir = Path.cwd()
 
     try:
         orchestrator = BuildOrchestrator(project_dir)
         with console.status("Generating TypeScript types…"):
-            out = orchestrator.codegen_only(output_dir=output)
+            out = orchestrator.codegen_only(output_dir=output, targets=targets or None)
         console.success(f"Types generated in {out}")
     except Exception as exc:
         raise CLIError(f"Type generation failed: {exc}") from None

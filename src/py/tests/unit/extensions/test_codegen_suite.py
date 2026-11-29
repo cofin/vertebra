@@ -127,7 +127,7 @@ def test_valibot_and_zod_generators_respect_litestar_v2_and_v3_markers() -> None
     assert "import * as v from 'valibot';" in valibot_code
     assert "export const CreateOrderInputSchema = v.object({" in valibot_code
     assert "export type CreateOrderInput = v.InferOutput<typeof CreateOrderInputSchema>;" in valibot_code
-    assert "v.pipe(v.number(), v.minValue(1), v.maxValue(500))" in valibot_code
+    assert "v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(500))" in valibot_code
     assert "filter: v.pipe(v.string(), v.minLength(2), v.maxLength(32), v.regex(/^[a-z]+$/))" in valibot_code
     assert "db_service" not in valibot_code
     assert "hidden_token" not in valibot_code
@@ -313,3 +313,36 @@ def test_emit_schema_on_zod_and_valibot_generators() -> None:
     valibot_from_dict = ValibotGenerator().emit_schema("Widget", json_schema)
     assert "export const WidgetSchema = v.object" in valibot_from_dict
     assert "name: v.pipe(v.string(), v.minLength(3))" in valibot_from_dict
+
+
+def test_codegen_config_load_and_unified_plugin_emit_all(tmp_path: Path) -> None:
+    """Verify CodegenConfig.load reads [tool.vertebra] targets and CodegenPlugin.emit_all writes them."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\ncodegen_output = "generated"\ncodegen_targets = ["valibot", "openapi", "protobuf"]\n',
+        encoding="utf-8",
+    )
+    config = CodegenConfig.load(tmp_path)
+    assert config.output_dir == tmp_path / "generated"
+    assert config.enable_typescript is True
+    assert config.enable_routes is True
+    assert config.enable_manifest is True
+    assert config.enable_valibot is True
+    assert config.enable_zod is False
+    assert config.enable_openapi is True
+    assert config.enable_protobuf is True
+    assert config.enable_procedures is False
+
+    written = CodegenPlugin(config).emit_all([_build_sample_route()])
+    assert set(written) == {"typescript", "routes", "manifest", "valibot", "openapi", "protobuf"}
+    assert (tmp_path / "generated" / "types.d.ts").is_file()
+    assert (tmp_path / "generated" / "routes.ts").is_file()
+    assert (tmp_path / "generated" / "manifest.json").is_file()
+    assert (tmp_path / "generated" / "schemas.valibot.ts").is_file()
+    assert not (tmp_path / "generated" / "schemas.zod.ts").exists()
+    assert (tmp_path / "generated" / "openapi.json").is_file()
+    assert (tmp_path / "generated" / "service.proto").is_file()
+
+    missing_cfg = CodegenConfig.load(tmp_path / "missing" / "pyproject.toml")
+    assert missing_cfg.output_dir == tmp_path / "missing" / ".vertebra/generated"
+    assert missing_cfg.enable_zod is True
+    assert missing_cfg.enable_valibot is False

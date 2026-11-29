@@ -512,22 +512,60 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   upload_pypi:
+    name: Publish vertebra-${{ matrix.package }} to PyPI
     needs: [verify_dists]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        package:
+          - core
+          - bigquery
+          - bundler
+          - duckdb
+          - mssql
+          - mysql
+          - oracle
+          - postgres
+          - redis
+          - spanner
+          - sqlite
+          - storage
+          - valkey
     environment:
       name: pypi
-      url: https://pypi.org/p/vertebra-core
+      url: https://pypi.org/p/vertebra-${{ matrix.package }}
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: cibw-*
+          pattern: cibw-wheels-*-${{ matrix.package }}-*
           path: dist
           merge-multiple: true
 
-      - name: Publish to PyPI
+      - uses: actions/download-artifact@v8
+        with:
+          name: cibw-sdist
+          path: sdist
+
+      - name: Stage package sdist
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          shopt -s nullglob
+          matches=(sdist/vertebra_"${PACKAGE}"-*.tar.gz sdist/vertebra-"${PACKAGE}"-*.tar.gz)
+          if [ "${#matches[@]}" -eq 0 ]; then
+            echo "No sdist found for vertebra-${PACKAGE}" >&2
+            ls -la sdist >&2
+            exit 1
+          fi
+          cp "${matches[@]}" dist/
+
+      - name: Publish vertebra-${{ matrix.package }} to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
