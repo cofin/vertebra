@@ -70,22 +70,16 @@ type TenantAuthorizer = Callable[[AgentContext, str], bool | Awaitable[bool]]
 
 
 class A2ABindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configure native HTTP and gRPC bindings and the shared A2A wire adapter.
-
-    Attributes:
-        http_json_path: Mount prefix of the HTTP+JSON binding.
-        grpc_target: Authority the card advertises for gRPC. Without ``grpc_ingress`` the
-            host serves it through ``register_a2a_grpc`` on its own ``grpc.aio.Server``.
-        grpc_ingress: Serve ``lf.a2a.v1.A2AService`` from native routes on the Vertebra
-            listener. The ingress needs HTTP/2, through TLS or ``VERTEBRA_H2C=1``.
-        grpc_require_auth: End ingress gRPC calls without an authenticated identity with
-            status ``16``; requires an identity source.
-    """
+    """Configure native HTTP and gRPC bindings and the shared A2A wire adapter."""
 
     http_json_path: str | None = None
+    """Mount prefix of the HTTP+JSON binding."""
     grpc_target: str | None = None
+    """Authority the card advertises for gRPC. Without ``grpc_ingress`` the host serves it through ``register_a2a_grpc`` on its own ``grpc.aio.Server``."""
     grpc_ingress: bool = False
+    """Serve ``lf.a2a.v1.A2AService`` from native routes on the Vertebra listener. The ingress needs HTTP/2, through TLS or ``VERTEBRA_H2C=1``."""
     grpc_require_auth: bool = False
+    """End ingress gRPC calls without an authenticated identity with status ``16``; requires an identity source."""
     v03_path: str | None = None
     card_template: proto.AgentCard | None = None
     card_signer: Callable[[proto.AgentCard], proto.AgentCard] | None = None
@@ -423,6 +417,11 @@ class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
 
     def __aiter__(self) -> "A2AEventStream":
         return self
+
+    @property
+    def first_event(self) -> models.Message | models.A2ATaskEvent | None:
+        """The buffered first event, or ``None`` once it was read."""
+        return self._first
 
     async def __anext__(self) -> models.Message | models.A2ATaskEvent:
         """Return the buffered first event once, then the service's next event."""

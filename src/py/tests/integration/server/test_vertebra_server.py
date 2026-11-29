@@ -173,6 +173,7 @@ def test_vertebra_server_aborts_startup_when_lifespan_fails(
 
 _HUB_FIXTURE_MODULE = """
 from vertebra._vertebra import TopicSubscription, sse_drain_detached, sse_open_topic, sse_publish
+from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_hub import scoped_topic
 from vertebra.framework import App
 
@@ -185,9 +186,9 @@ def health() -> bytes:
 
 
 @app.get("/hub/stream/{name}")
-async def hub_stream(name: str, owner: str = "o", cursor: str = "") -> object:
+async def hub_stream(name: str, owner: str = "o", cursor: str = "", cap: int = 8) -> object:
     topic = scoped_topic("test", name)
-    sse_open_topic(topic, owner=owner, replay_capacity=8)
+    sse_open_topic(topic, owner=owner, replay_capacity=cap)
     return (
         200,
         {"x-hub": "1"},
@@ -212,6 +213,21 @@ async def hub_publish(name: str, id: str, data: str, terminal: int = 0, burst: i
             sse_publish(topic, f"{id}-{index}", "", b"x")
     else:
         sse_publish(topic, id, "", data.encode("utf-8"), terminal=bool(terminal))
+    return b"ok"
+
+
+_PY_BROKER = SseStreamBroker()
+
+
+@app.get("/py/stream/{name}")
+async def py_stream(name: str) -> object:
+    stream = _PY_BROKER.attach(name, prelude=[SseFrame(data=b"ready")], heartbeat_seconds=0.05)
+    return (200, {"content-type": "text/event-stream"}, stream)
+
+
+@app.post("/py/publish/{name}")
+async def py_publish(name: str, id: str) -> bytes:
+    _PY_BROKER.publish(name, SseFrame(id=id, data=b"v"), terminal=True)
     return b"ok"
 
 
@@ -381,23 +397,52 @@ def test_public_sse_route_cannot_read_scoped_topic_and_u2028_is_one_line(hub_ser
 
 
 _A2A_FIXTURE_MODULE = """
+import asyncio
+
 from vertebra.agent.a2a import A2AConfig, AgentCard
 from vertebra.agent.a2a.models import Artifact, Message, TaskStatus
+from vertebra.agent.core.schema import tool
+from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.framework import App
 
 
 async def execute(message: Message, context_id: str | None, task_id: str) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+    if message.message_id.startswith("slow-"):
+        await asyncio.sleep(0.2)
     return TaskStatus(state="completed"), ()
 
 
-plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(agent_card=AgentCard(name="live-a2a"))))
+class ScriptedProvider:
+    async def stream_chat(self, messages, tools, system_instruction, *, context=None):
+        for index in range(5):
+            yield ModelDelta(event_type="delta", text=f"chunk {index}")
+
+
+plugin = AgentPlugin(
+    AgentPluginConfig(
+        mcp=MCPConfig(allowed_hosts=("127.0.0.1",)),
+        a2a=A2AConfig(agent_card=AgentCard(name="live-a2a")),
+        runtime=AgentRuntime(model_provider=ScriptedProvider()),
+    )
+)
 plugin.a2a_service.executor = execute
 app = App()
 
 
 @app.get("/health")
 def health() -> bytes:
+    return b"ok"
+
+
+@app.post("/mcp-tools/{name}")
+def add_tool(name: str) -> bytes:
+    @tool(name=name)
+    def added() -> str:
+        return name
+
+    plugin.mcp_registry.register_tool(added)
     return b"ok"
 
 
@@ -431,3 +476,110 @@ def test_a2a_jsonrpc_send_message_replies_on_live_server(a2a_server: LiveServerH
     assert response.startswith(b"HTTP/1.1 200"), response
     assert b'"id":"req"' in response
     assert b"TASK_STATE_COMPLETED" in response
+
+
+def _post_json(handle: LiveServerHandle, path: str, body: bytes, extra: dict[str, str] | None = None) -> socket.socket:
+    """Send a JSON POST and return the open socket."""
+    head = "".join(f"{key}: {value}\r\n" for key, value in (extra or {}).items())
+    sock = socket.create_connection((handle.host, handle.port), timeout=10.0)
+    sock.settimeout(10.0)
+    sock.sendall(
+        (
+            f"POST {path} HTTP/1.1\r\nHost: {handle.host}\r\nContent-Type: application/json\r\n{head}"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        + body
+    )
+    return sock
+
+
+def test_a2a_v1_streaming_message_over_hub(a2a_server: LiveServerHandle) -> None:
+    """A v1.0 JSON-RPC SendStreamingMessage streams the snapshot, then events, and ends at the terminal state."""
+    body = (
+        b'{"jsonrpc":"2.0","id":"s1","method":"SendStreamingMessage","params":{"message":'
+        b'{"role":"ROLE_USER","messageId":"slow-1","parts":[{"text":"hello"}]}}}'
+    )
+    with _post_json(a2a_server, "/a2a", body, {"A2A-Version": "1.0", "Accept": "text/event-stream"}) as sock:
+        raw = _recv_until_eof(sock)
+    assert raw.startswith(b"HTTP/1.1 200"), raw
+    events = [line for line in _sse_body(raw).split(b"\n") if line.startswith(b"data: ")]
+    assert b"TASK_STATE_WORKING" in events[0]
+    assert all(b'"id":"s1"' in event for event in events)
+    assert b"TASK_STATE_COMPLETED" in events[-1]
+
+
+def test_mcp_listen_stream_over_hub(a2a_server: LiveServerHandle) -> None:
+    """A subscriptions/listen stream starts with the acknowledgement and then receives a list_changed notification."""
+    from vertebra.agent.mcp.client import mcp_request_headers
+    from vertebra.agent.mcp.protocol import stateless_request_meta
+    from vertebra.utils.serializers import encode_json_bytes
+
+    frame = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "subscriptions/listen",
+        "params": {"_meta": stateless_request_meta(), "notifications": {"toolsListChanged": True}},
+    }
+    request_headers = {**mcp_request_headers(frame), "Accept": "application/json, text/event-stream"}
+    with _post_json(a2a_server, "/mcp", encode_json_bytes(frame), request_headers) as sock:
+        first = _recv_events_until(sock, b"notifications/subscriptions/acknowledged")
+        assert first.startswith(b"HTTP/1.1 200"), first
+        name = f"live_{a2a_server.topology}_{time.monotonic_ns()}"
+        assert _http(a2a_server, "POST", f"/mcp-tools/{name}").startswith(b"HTTP/1.1 200")
+        raw = _recv_events_until(sock, b"notifications/tools/list_changed", first)
+    assert b'"io.modelcontextprotocol/subscriptionId":5' in _sse_body(raw)
+
+
+def _get_stream(handle: LiveServerHandle, target: str, last_event_id: str = "") -> bytes:
+    cursor = f"Last-Event-ID: {last_event_id}\r\n" if last_event_id else ""
+    with socket.create_connection((handle.host, handle.port), timeout=10.0) as sock:
+        sock.settimeout(10.0)
+        sock.sendall(
+            f"GET {target} HTTP/1.1\r\nHost: {handle.host}\r\nAccept: text/event-stream\r\n{cursor}"
+            "Connection: close\r\n\r\n".encode()
+        )
+        return _sse_body(_recv_until_eof(sock))
+
+
+def test_controller_turn_stream_over_hub(a2a_server: LiveServerHandle) -> None:
+    """A queued turn streams to its terminal frame; a reconnect with Last-Event-ID reads only later frames."""
+    with _post_json(a2a_server, "/agent/turns/async", b'{"message":"hello"}') as sock:
+        ticket = _recv_until_eof(sock)
+    assert ticket.startswith(b"HTTP/1.1 202"), ticket
+    stream_url = ticket.split(b'"stream_url":"', 1)[1].split(b'"', 1)[0].decode()
+    everything = _get_stream(a2a_server, stream_url)
+    assert b"event: done\n" in everything
+    frames = [frame for frame in everything.split(b"\n\n") if frame]
+    later = [frame for frame in _get_stream(a2a_server, stream_url, "2").split(b"\n\n") if frame]
+    assert later == frames[2:]
+
+
+def test_hub_burst_keeps_order_under_slow_reader(hub_server: LiveServerHandle) -> None:
+    """A 2,000-event burst to a slow reader arrives in order, or as an in-order prefix ending in the resync frame."""
+    name = _stream_name(hub_server, "burst")
+    with _hub_stream(hub_server, f"/hub/stream/{name}?cap=4096") as sock:
+        _recv_until_contains(sock, b": hello")
+        assert _http(hub_server, "POST", f"/hub/publish/{name}?id=b&data=x&burst=2000").startswith(b"HTTP/1.1 200")
+        buf = bytearray()
+        body = b""
+        while True:
+            time.sleep(0.0005)
+            chunk = sock.recv(1024)
+            buf.extend(chunk)
+            body = _sse_body(bytes(buf))
+            if b"id: b-1999\n" in body or b"event: resync" in body or not chunk:
+                break
+    ids = [int(line.removeprefix(b"id: b-")) for line in body.split(b"\n") if line.startswith(b"id: b-")]
+    assert ids == list(range(len(ids)))
+    assert len(ids) == 2000 or body.endswith(b"event: resync\ndata:\n\n")
+
+
+def test_python_broker_stream_keeps_alive_and_delivers_on_native_route(hub_server: LiveServerHandle) -> None:
+    """A Python-broker stream on a native route sends keepalives while idle, then the published terminal event."""
+    name = _stream_name(hub_server, "py")
+    with _hub_stream(hub_server, f"/py/stream/{name}") as sock:
+        raw = _recv_events_until(sock, b": keepalive\n\n")
+        assert _http(hub_server, "POST", f"/py/publish/{name}?id=p1").startswith(b"HTTP/1.1 200")
+        body = _sse_body(raw + _recv_until_eof(sock))
+    assert body.startswith(b"data: ready\n\n: keepalive\n\n")
+    assert body.endswith(b"id: p1\ndata: v\n\n")

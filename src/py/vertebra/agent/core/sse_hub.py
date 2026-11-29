@@ -10,10 +10,13 @@ subscriptions it attached, and the callbacks to run when they detach.
 import asyncio
 import contextlib
 import logging
+import secrets
+import struct
 import threading
 import weakref
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from typing import Any, Final, NoReturn
+from typing import Any, Final, NamedTuple, NoReturn
 
 from vertebra._vertebra import (
     TopicSubscription,
@@ -30,9 +33,10 @@ from vertebra.agent.core.sse import (
     SseFrame,
     SseStreamBroker,
 )
-from vertebra.cache import SyncCacheStore
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 SSE_TOPIC_MAX_BYTES: Final = 200
+_SHARED_SCHEMES: Final = frozenset({"redis", "rediss", "valkey", "valkeys"})
 _REAP_INTERVAL_SECONDS: Final = 1.0
 _U32_MAX: Final = 0xFFFF_FFFF
 
@@ -93,6 +97,109 @@ def _drain_detached() -> None:
             broker._detached(stream_id)
 
 
+_FLAG_TERMINAL: Final = 1
+_FLAG_PAUSE: Final = 2
+_FLAG_END: Final = 4
+_FLAG_CLOSE: Final = 8
+_FLAG_ASSIGN_ID: Final = 16
+_WRITER_BATCH: Final = 64
+_RELAY_BACKOFF_MIN: Final = 0.05
+_RELAY_BACKOFF_MAX: Final = 5.0
+
+
+class _LogEntry(NamedTuple):
+    """One event or control operation in a shared stream log."""
+
+    event_id: str
+    event: str
+    flags: int
+    data: bytes
+
+
+def _encode_entry(entry: _LogEntry) -> bytes:
+    event_id = entry.event_id.encode("utf-8")
+    event = entry.event.encode("utf-8")
+    return b"".join(
+        (
+            struct.pack("<H", len(event_id)),
+            event_id,
+            struct.pack("<H", len(event)),
+            event,
+            struct.pack("<B", entry.flags),
+            entry.data,
+        )
+    )
+
+
+def _decode_entry(raw: bytes) -> _LogEntry | None:
+    try:
+        (id_len,) = struct.unpack_from("<H", raw, 0)
+        event_id = raw[2 : 2 + id_len].decode("utf-8")
+        offset = 2 + id_len
+        (event_len,) = struct.unpack_from("<H", raw, offset)
+        event = raw[offset + 2 : offset + 2 + event_len].decode("utf-8")
+        offset += 2 + event_len
+        (flags,) = struct.unpack_from("<B", raw, offset)
+    except (struct.error, UnicodeDecodeError):
+        return None
+    return _LogEntry(event_id, event, flags, raw[offset + 1 :])
+
+
+def _apply_entry(topic: str, entry: _LogEntry, seq: int) -> None:
+    """Apply one log entry to the local hub, carrying the store sequence."""
+    if entry.flags & _FLAG_CLOSE:
+        sse_close_topic(topic)
+    elif entry.flags & _FLAG_END:
+        sse_end_topic(topic)
+    else:
+        sse_publish(
+            topic,
+            entry.event_id,
+            entry.event,
+            entry.data,
+            terminal=bool(entry.flags & _FLAG_TERMINAL),
+            pause=bool(entry.flags & _FLAG_PAUSE),
+            seq=seq,
+            assign_id=bool(entry.flags & _FLAG_ASSIGN_ID),
+        )
+
+
+class _Relay:
+    """Process-wide listener that applies events other ingress processes appended to shared logs."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.tasks: dict[str, asyncio.Task[None]] = {}
+
+    def ensure(self, store: AsyncCacheStore, key_prefix: str) -> None:
+        with self.lock:
+            task = self.tasks.get(key_prefix)
+            if task is not None and not task.done():
+                return
+            self.tasks[key_prefix] = asyncio.get_running_loop().create_task(self._run(store, key_prefix))
+
+    async def _run(self, store: AsyncCacheStore, key_prefix: str) -> None:
+        channel_prefix = f"{key_prefix}relay:"
+        backoff = _RELAY_BACKOFF_MIN
+        while True:
+            try:
+                async for channel, payload in store.relay_listener(f"{channel_prefix}*"):
+                    backoff = _RELAY_BACKOFF_MIN
+                    raw_seq, sep, raw_entry = payload.partition(b"\n")
+                    entry = _decode_entry(raw_entry) if sep and raw_seq.isdigit() else None
+                    if entry is not None and channel.startswith(channel_prefix):
+                        _apply_entry(channel[len(channel_prefix) :], entry, int(raw_seq))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("SSE relay listener failed; reconnecting in %.2f s", backoff, exc_info=True)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, _RELAY_BACKOFF_MAX)
+
+
+_RELAY = _Relay()
+
+
 class HubStreamBroker(SseStreamBroker):
     """Stream broker whose subscribers live in the ingress SSE hub.
 
@@ -103,13 +210,28 @@ class HubStreamBroker(SseStreamBroker):
     when a client received it.
     """
 
-    def __init__(self, *, namespace: str, replay_capacity: int = 1024, ttl_seconds: float | None = 3600.0) -> None:
+    def __init__(
+        self,
+        *,
+        namespace: str,
+        replay_capacity: int = 1024,
+        ttl_seconds: float | None = 3600.0,
+        shared_store: AsyncCacheStore | None = None,
+        key_prefix: str = "vtb:sse:",
+    ) -> None:
         """Create a broker for topics under ``namespace``.
 
         Args:
             namespace: Topic prefix, unique per broker in one process.
-            replay_capacity: Frames each topic retains in the hub.
+            replay_capacity: Frames each topic retains in the hub and in a shared log.
             ttl_seconds: Idle time after which the hub drops a topic with no subscribers.
+            shared_store: Redis or Valkey store that turns on shared mode: every event is
+                appended to a capped log that assigns its sequence and relayed to the other
+                ingress processes, so streams resume exactly on any process.
+            key_prefix: Prefix of shared log keys and relay channels.
+
+        Raises:
+            ValueError: If ``shared_store`` is not Redis or Valkey.
         """
         super().__init__(replay_capacity=replay_capacity)
         scoped_topic(namespace, "probe")
@@ -120,6 +242,14 @@ class HubStreamBroker(SseStreamBroker):
         self._topics: dict[str, str] = {}
         self._reaped: list[str] = []
         self._timer: asyncio.TimerHandle | None = None
+        if shared_store is not None and shared_store.scheme not in _SHARED_SCHEMES:
+            raise ValueError("shared SSE mode requires a redis or valkey cache store")
+        self.shared_store = shared_store
+        self.key_prefix = key_prefix
+        self._outbox: deque[tuple[str, _LogEntry]] = deque()
+        self._wake: asyncio.Event | None = None
+        self._writer: asyncio.Task[None] | None = None
+        self.dropped = 0
         with _routes_lock:
             _routes[namespace] = weakref.ref(self)
 
@@ -143,8 +273,21 @@ class HubStreamBroker(SseStreamBroker):
         return topic
 
     def publish(self, session_id: str, frame: SseFrame, *, terminal: bool = False, pause: bool = False) -> bool:
-        """Publish one frame to the stream's hub topic; the hub frames and fans it out."""
+        """Publish one frame to the stream's hub topic; the hub frames and fans it out.
+
+        In shared mode the frame is queued for the writer task and the call does no I/O.
+        """
         event = frame.event
+        if self.shared_store is not None:
+            data = frame.data
+            flags = (_FLAG_TERMINAL if terminal else 0) | (_FLAG_PAUSE if pause else 0)
+            entry = _LogEntry(
+                frame.id,
+                "" if event == "message" else event,
+                flags,
+                data.encode("utf-8") if isinstance(data, str) else data,
+            )
+            return self._enqueue(self.topic_for(session_id), entry)
         sse_publish(
             self.topic_for(session_id),
             frame.id,
@@ -156,10 +299,26 @@ class HubStreamBroker(SseStreamBroker):
         return True
 
     def publish_event(
-        self, stream_id: str, event: str, data: bytes | str, *, terminal: bool = False, pause: bool = False
+        self,
+        stream_id: str,
+        event: str,
+        data: bytes | str,
+        *,
+        terminal: bool = False,
+        pause: bool = False,
+        assign_id: bool = True,
     ) -> None:
-        """Publish one event whose id the hub assigns from the topic's sequence."""
-        sse_publish(self.topic_for(stream_id), "", event, data, terminal=terminal, pause=pause, assign_id=True)
+        """Publish one event; with ``assign_id`` the hub uses the topic's sequence as the event id."""
+        if self.shared_store is not None:
+            flags = (
+                (_FLAG_TERMINAL if terminal else 0)
+                | (_FLAG_PAUSE if pause else 0)
+                | (_FLAG_ASSIGN_ID if assign_id else 0)
+            )
+            payload = data.encode("utf-8") if isinstance(data, str) else data
+            self._enqueue(self.topic_for(stream_id), _LogEntry("", event, flags, payload))
+            return
+        sse_publish(self.topic_for(stream_id), "", event, data, terminal=terminal, pause=pause, assign_id=assign_id)
 
     def broadcast(self, frame: SseFrame, session_ids: Sequence[str] | None = None) -> int:
         """Publish ``frame`` to ``session_ids``, or to every stream with a subscriber this worker attached."""
@@ -194,7 +353,7 @@ class HubStreamBroker(SseStreamBroker):
         """
         del heartbeat_seconds
         self.reap()
-        topic = self.open_topic(stream_id, owner_id=owner_id)
+        topic = self.topic_for(stream_id)
         prefix, suffix = envelope if envelope is not None else (b"", b"")
         subscription = TopicSubscription(
             topic,
@@ -212,6 +371,7 @@ class HubStreamBroker(SseStreamBroker):
             evict_on_detach=evict_on_detach,
             end_on_pause=end_on_pause,
         )
+        self.open_topic(stream_id, owner_id=owner_id)
         with self._lock:
             stream = self._streams[stream_id]
             stream.attached += 1
@@ -226,19 +386,161 @@ class HubStreamBroker(SseStreamBroker):
         return subscription
 
     async def attach_async(self, stream_id: str, **options: Any) -> "TopicSubscription":
-        """Return ``attach``; the single-ingress hub broker does no I/O here."""
-        return self.attach(stream_id, **options)
+        """Return ``attach``; in shared mode first read the shared log and resume from its sequence.
+
+        The missed frames become the prelude and ``resume_seq`` is the log's last
+        sequence, so the hub adds only newer events. A cursor outside the shared log
+        returns a stream that sends the exceeded frame and ends.
+        """
+        store = self.shared_store
+        if store is None:
+            return self.attach(stream_id, **options)
+        self._ensure_tasks()
+        topic = self.topic_for(stream_id)
+        last_seq, raw_entries = await store.read_capped(self._log_key(topic))
+        first_seq = last_seq - len(raw_entries) + 1
+        entries = [(first_seq + index, _decode_entry(raw)) for index, raw in enumerate(raw_entries)]
+        replay = options.pop("replay", "live")
+        cursor = options.pop("cursor", "")
+        prelude = list(options.pop("prelude", ()))
+        missed: list[tuple[int, _LogEntry]] = []
+        exceeded = False
+        if replay == "retained":
+            exceeded = first_seq > 1
+            missed = [(seq, entry) for seq, entry in entries if entry is not None]
+        elif replay == "cursor" and cursor:
+            position = next(
+                (
+                    index
+                    for index, (seq, entry) in enumerate(entries)
+                    if entry is not None and _entry_id(seq, entry) == cursor
+                ),
+                None,
+            )
+            if position is None:
+                exceeded = bool(entries) or last_seq > 0
+            else:
+                missed = [(seq, entry) for seq, entry in entries[position + 1 :] if entry is not None]
+        if exceeded:
+            frame = options.pop("exceeded_frame", None) or SseFrame(event="resync")
+            return self._ended_stream(stream_id, [*prelude, frame], options)
+        frames = [
+            SseFrame(id=_entry_id(seq, entry), event=entry.event or "message", data=entry.data)
+            for seq, entry in missed
+            if not entry.flags & (_FLAG_END | _FLAG_CLOSE)
+        ]
+        return self.attach(
+            stream_id,
+            replay="live" if last_seq else "retained",
+            prelude=[*prelude, *frames],
+            resume_seq=last_seq,
+            **options,
+        )
 
     def disconnect(self, session_id: str) -> None:
         """End the stream's hub subscribers and keep its replay ring."""
+        if self.shared_store is not None:
+            self._enqueue(self.topic_for(session_id), _LogEntry("", "", _FLAG_END, b""))
+            return
         sse_end_topic(self.topic_for(session_id))
 
     def close_session(self, session_id: str) -> None:
         """End the stream's hub subscribers, drop its topic, and forget its registration."""
         with self._lock:
             self._streams.pop(session_id, None)
-        self._topics.pop(session_id, None)
-        sse_close_topic(scoped_topic(self.namespace, session_id))
+        topic = self._topics.pop(session_id, None) or scoped_topic(self.namespace, session_id)
+        if self.shared_store is not None:
+            self._enqueue(topic, _LogEntry("", "", _FLAG_CLOSE, b""))
+            return
+        sse_close_topic(topic)
+
+    async def aclose(self, timeout: float = 2.0) -> None:
+        """Flush queued shared-log writes for up to ``timeout`` seconds, then stop the writer."""
+        writer = self._writer
+        if writer is None:
+            return
+        deadline = asyncio.get_running_loop().time() + timeout
+        while self._outbox and asyncio.get_running_loop().time() < deadline and not writer.done():
+            await asyncio.sleep(0.01)
+        self.dropped += len(self._outbox)
+        self._outbox.clear()
+        writer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await writer
+        self._writer = None
+
+    def _log_key(self, topic: str) -> str:
+        return f"{self.key_prefix}log:{topic}"
+
+    def _channel(self, topic: str) -> str:
+        return f"{self.key_prefix}relay:{topic}"
+
+    def _ended_stream(self, stream_id: str, prelude: list[SseFrame], options: dict[str, Any]) -> "TopicSubscription":
+        """Return a stream on a fresh topic that sends ``prelude`` and ends at once."""
+        fresh = f"{stream_id}~{secrets.token_hex(4)}"
+        options.pop("on_detach", None)
+        options.pop("evict_on_detach", None)
+        subscription = self.attach(fresh, prelude=prelude, evict_on_detach=True, **options)
+        sse_end_topic(self.topic_for(fresh))
+        return subscription
+
+    def _enqueue(self, topic: str, entry: _LogEntry) -> bool:
+        try:
+            self._ensure_tasks()
+        except RuntimeError:
+            _apply_entry(topic, entry, 0)
+            return True
+        self._outbox.append((topic, entry))
+        wake = self._wake
+        if wake is not None:
+            wake.set()
+        return True
+
+    def _ensure_tasks(self) -> None:
+        store = self.shared_store
+        assert store is not None
+        writer = self._writer
+        if writer is None or writer.done():
+            loop = asyncio.get_running_loop()
+            self._wake = asyncio.Event()
+            self._writer = loop.create_task(self._write())
+        _RELAY.ensure(store, self.key_prefix)
+
+    async def _write(self) -> None:
+        """Append queued entries to the shared log in order per topic, then apply them with the store sequence."""
+        store = self.shared_store
+        wake = self._wake
+        assert store is not None and wake is not None
+        while True:
+            if not self._outbox:
+                wake.clear()
+                await wake.wait()
+                continue
+            chains: dict[str, list[_LogEntry]] = {}
+            for _ in range(min(_WRITER_BATCH, len(self._outbox))):
+                topic, entry = self._outbox.popleft()
+                chains.setdefault(topic, []).append(entry)
+            await asyncio.gather(*(self._write_chain(store, topic, chain) for topic, chain in chains.items()))
+
+    async def _write_chain(self, store: AsyncCacheStore, topic: str, chain: list[_LogEntry]) -> None:
+        log_key = self._log_key(topic)
+        for entry in chain:
+            try:
+                seq = await store.append_capped(
+                    log_key,
+                    _encode_entry(entry),
+                    maxlen=self.replay_capacity,
+                    ttl=self.ttl_seconds,
+                    channel=self._channel(topic),
+                )
+                if entry.flags & _FLAG_CLOSE:
+                    await store.delete_capped(log_key)
+            except Exception:
+                logger.warning(
+                    "SSE shared log append failed for %r; publishing on this process only", topic, exc_info=True
+                )
+                seq = 0
+            _apply_entry(topic, entry, seq)
 
     def active_stream_ids(self) -> tuple[str, ...]:
         """Return streams with at least one subscription this worker attached and has not seen detach."""
@@ -340,6 +642,11 @@ class HubStreamBroker(SseStreamBroker):
         self._pull_unsupported()
 
 
+def _entry_id(seq: int, entry: _LogEntry) -> str:
+    """Return the event id a log entry carries on the wire."""
+    return str(seq) if entry.flags & _FLAG_ASSIGN_ID and not entry.event_id else entry.event_id
+
+
 type StreamBody = AsyncIterator[bytes] | TopicSubscription
 """What a route returns as an SSE body: a byte iterator, or a ``TopicSubscription`` on the hub transport."""
 
@@ -357,13 +664,25 @@ def resolve_stream_broker(
     """Pick the stream broker for a service on first use inside a worker.
 
     Returns ``configured`` when given; else ``HubStreamBroker`` when the service
-    is served only by native routes and the hub transport is ready; else
-    ``CacheSseStreamBroker`` over ``cache_store``; else ``SseStreamBroker``.
+    is served only by native routes and the hub transport is ready, in shared mode
+    when ``cache_store`` is Redis or Valkey; else ``CacheSseStreamBroker`` over
+    ``cache_store``; else ``SseStreamBroker``.
     """
     if configured is not None:
         return configured
     if native_mount and hub_transport_ready():
-        return HubStreamBroker(namespace=namespace, replay_capacity=replay_capacity, ttl_seconds=ttl_seconds)
+        shared = (
+            AsyncCacheStore.from_sync(cache_store)
+            if cache_store is not None and cache_store.scheme in _SHARED_SCHEMES
+            else None
+        )
+        return HubStreamBroker(
+            namespace=namespace,
+            replay_capacity=replay_capacity,
+            ttl_seconds=ttl_seconds,
+            shared_store=shared,
+            key_prefix=key_prefix,
+        )
     if cache_store is not None:
         return CacheSseStreamBroker(
             store=cache_store, key_prefix=key_prefix, replay_capacity=replay_capacity, ttl_seconds=ttl_seconds

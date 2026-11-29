@@ -178,5 +178,7 @@ Measurements (embedded bridge, recording sink, load average 5–17 (shared machi
 
 Verification: `mypy.stubtest vertebra._vertebra` passes; `pytest tests/unit/ffi/test_ffi.py tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` 101 passed (run from a scratch overlay because ch07's in-progress `providers/_http.py` broke collection in the shared tree); ruff and mypy clean on `_dispatch.py`.
 
+Embedded publish frames go straight to the bridge stream sink with the GIL held (`submit_embedded_op`), because the hub's `apply` never waits on a client; SHM keeps the detached path and the slot limit. `_sse_capture(record=False)` installs a no-op sink for benchmarks. The earlier numbers were taken on the debug extension `make dev-ext` installs. On a release build (`cargo build --release -p vertebra-py` copied into a scratch overlay, no-op sink, load average 18): `sse_publish` 0.16 µs at 200 B and 0.58 µs at 20 KiB.
+
 [^chapter]: [Chapter spec](../spec.md), sections 2.5 and 2.6.
 [^ffi]: [FFI and GIL discipline](../../../../../knowledge/patterns/rust/ffi-and-gil-discipline.md).

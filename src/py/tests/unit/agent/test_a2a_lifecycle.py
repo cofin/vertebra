@@ -171,6 +171,8 @@ async def test_duplicate_send_and_cancel_share_the_persisted_outcome() -> None:
     who = caller("alice")
     request = message("retry")
     replies: list[Task] = []
+    task_id = ""
+    canceled: Task | None = None
 
     async def send() -> None:
         replies.append(await service.send_message(request, who))
@@ -185,6 +187,7 @@ async def test_duplicate_send_and_cancel_share_the_persisted_outcome() -> None:
             release.set()
 
     assert calls == 1
+    assert canceled is not None
     assert [reply.status.state for reply in replies] == ["canceled", "canceled"]
     assert service.get_task(task_id, who) == canceled
     assert await service.send_message(request, who) == canceled

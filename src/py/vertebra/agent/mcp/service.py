@@ -1595,14 +1595,18 @@ class MCPCore:
             )
             broker.publish(stream_id, final_frame, terminal=True)
 
-        stream = broker.attach(
-            stream_id,
-            owner_id=owner_id,
-            replay="retained",
-            heartbeat_seconds=self.config.sse_heartbeat_seconds,
-            evict_on_detach=True,
-            on_detach=self._cancel_dispatch,
-        )
+        try:
+            stream = broker.attach(
+                stream_id,
+                owner_id=owner_id,
+                replay="retained",
+                heartbeat_seconds=self.config.sse_heartbeat_seconds,
+                evict_on_detach=True,
+                on_detach=self._cancel_dispatch,
+            )
+        except BaseException:
+            broker.close_session(stream_id)
+            raise
         run = asyncio.get_running_loop().create_task(_run_dispatch())
         self._dispatch_runs[stream_id] = run
         run.add_done_callback(lambda _: self._dispatch_runs.pop(stream_id, None))

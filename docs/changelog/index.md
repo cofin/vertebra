@@ -16,6 +16,8 @@ All notable changes to Vertebra are documented on this page.
 
 ### Fixed
 
+- A2A message sends no longer hang the worker under an eager task factory (the default on a live vertebra-server): the webhook queue starts its drain task after releasing its lock.
+- SSE streams from `SseStreamBroker.attach` and `open_stream` on native routes keep running past their first frame; the keepalive wait no longer needs a current asyncio task.
 - Documentation diagrams display the image for the selected light or dark palette.
 
 ### Removed

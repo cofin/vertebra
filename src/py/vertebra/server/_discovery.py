@@ -15,22 +15,20 @@ class DiscoveryDocument(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     The ingress `WellKnownDiscoveryCache` and `response` apply the same conditional and preflight
     rules, so both hosts return the same status, ETag, and headers.
-
-    Attributes:
-        path: Absolute request path with no query or fragment, at most 180 UTF-8 bytes.
-        body: Response body bytes.
-        content_type: `Content-Type` header value.
-        etag: Strong or weak entity tag. Empty means the quoted SHA-256 hex digest of `body`.
-        headers: Extra response headers sent after `Content-Type` and `ETag`.
-        preflight_headers: Headers of the `OPTIONS` reply. Empty disables preflight.
     """
 
     path: str
+    """Absolute request path with no query or fragment, at most 180 UTF-8 bytes."""
     body: bytes
+    """Response body bytes."""
     content_type: str = "application/json"
+    """`Content-Type` header value."""
     etag: str = ""
+    """Strong or weak entity tag. Empty means the quoted SHA-256 hex digest of `body`."""
     headers: tuple[tuple[str, str], ...] = ()
+    """Extra response headers sent after `Content-Type` and `ETag`."""
     preflight_headers: tuple[tuple[str, str], ...] = ()
+    """Headers of the `OPTIONS` reply. Empty disables preflight."""
 
     def __post_init__(self) -> None:
         """Validate the path and derive the ETag from the body when none is given.

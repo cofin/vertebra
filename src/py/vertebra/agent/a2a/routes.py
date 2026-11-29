@@ -26,7 +26,7 @@ import msgspec
 from vertebra._vertebra import Request
 from vertebra.agent.a2a import models, wire
 from vertebra.agent.a2a.models import AgentCard
-from vertebra.agent.a2a.service import A2AConfig, A2AService
+from vertebra.agent.a2a.service import _HUB_WIRE, A2AConfig, A2AService, HubWireRequest
 from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.jsonrpc import JSONRPCException
@@ -160,6 +160,7 @@ _REST_CONFIGS = {
 _INLINE_REST = frozenset(name for name, operation in _OPERATIONS.items() if operation.inline) - {"GetExtendedAgentCard"}
 """HTTP+JSON reads served without a request task or scope lookup when a caller context is bound."""
 _V03_STREAM_METHODS = frozenset(("message/stream", "tasks/resubscribe"))
+_HUB_STREAM_OPERATIONS = frozenset({"SendStreamingMessage", "SubscribeToTask"})
 _V03_SSE_HEADERS = {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
@@ -398,6 +399,8 @@ class A2AHttpHandler:
     def mount(self, app: "App", *, identity_source: "IdentitySource | None" = None) -> None:
         """Register native discovery, JSON-RPC, HTTP+JSON, explicit 0.3, and ingress gRPC routes."""
         self.service.mark_native_mount()
+        if self.request_handler is not None:
+            self.service.set_wire_encoder("1.0", self._stream_payload)
 
         bindings = self.bindings
         inline_allowed = (
@@ -491,9 +494,8 @@ class A2AHttpHandler:
         if (document := self.discovery_document()) is not None:
             app.publish_discovery_document(document)
         if bindings is not None and bindings.grpc_ingress and self.request_handler is not None:
-            from vertebra.agent.a2a.grpc_routes import mount_a2a_grpc
-
-            mount_a2a_grpc(
+            grpc_routes = ensure_module("vertebra.agent.a2a.grpc_routes", package="a2a-sdk", extra="a2a")
+            grpc_routes.mount_a2a_grpc(
                 app, self.request_handler, identity_source=identity_source, require_auth=bindings.grpc_require_auth
             )
 
@@ -811,15 +813,9 @@ class A2AHttpHandler:
             raw_params = parsed.get("params")
             if not raw_params or isinstance(raw_params, dict):
                 params: dict[str, Any] = raw_params or {}
-                if self.service.hub_broker is not None:
-                    if method != "message/stream" and "lastEventId" not in params and "last-event-id" in lower_headers:
-                        params = {**params, "lastEventId": lower_headers["last-event-id"]}
+                if method == "message/stream" and self.service.hub_broker is not None:
                     with contextlib.suppress(JSONRPCException):
-                        hub_body = (
-                            await self.service.stream_message_hub(params, context)
-                            if method == "message/stream"
-                            else await self.service.stream_resubscribe_hub(params, context)
-                        )
+                        hub_body = await self.service.stream_message_hub(params, context)
                         return 200, dict(_V03_SSE_HEADERS), cast("_ResponseStream | TopicSubscription", hub_body)
                 if method == "message/stream":
 
@@ -1054,7 +1050,19 @@ class A2AHttpHandler:
         sdk = self._sdk
         errors = sdk.errors
         tenant = call.tenant or getattr(params, "tenant", "")
-        result = await self._invoke(name, params, call)
+        wire_request = (
+            HubWireRequest("1.0") if name in _HUB_STREAM_OPERATIONS and self.service.hub_broker is not None else None
+        )
+        token = _HUB_WIRE.set(wire_request) if wire_request is not None else None
+        try:
+            result = await self._invoke(name, params, call)
+        except BaseException:
+            if wire_request is not None and wire_request.stream_id is not None:
+                self.service.close_wire_stream(wire_request.stream_id)
+            raise
+        finally:
+            if token is not None:
+                _HUB_WIRE.reset(token)
         if not _OPERATIONS[name].stream:
             payload = self._encode_result(name, result, tenant)
             return 200, headers, _rpc_result(request_id, payload) if rpc else payload
@@ -1063,6 +1071,15 @@ class A2AHttpHandler:
         def encode(event: "models.Message | models.A2ATaskEvent") -> bytes:
             payload = self._stream_payload(event)
             return _event_frame(_rpc_result(request_id, payload) if rpc else payload)
+
+        if wire_request is not None and wire_request.stream_id is not None:
+            try:
+                hub_body = await self._hub_stream(name, stream, wire_request, request_id, rpc=rpc)
+            except BaseException:
+                self.service.close_wire_stream(wire_request.stream_id)
+                raise
+            if hub_body is not None:
+                return 200, dict(_SSE_HEADERS), hub_body
 
         try:
             first = encode(await anext(stream))
@@ -1087,6 +1104,41 @@ class A2AHttpHandler:
             return _event_frame(encode_json_bytes(payload), "message" if rpc else "error")
 
         return 200, dict(_SSE_HEADERS), _PrimedStream(stream, first, encode, error_frame)
+
+    async def _hub_stream(
+        self,
+        name: str,
+        stream: "A2AEventStream",
+        wire_request: HubWireRequest,
+        request_id: str | int | None,
+        *,
+        rpc: bool,
+    ) -> "TopicSubscription | None":
+        """Hand a v1.0 task stream to the ingress hub, or return ``None`` to keep the Python stream.
+
+        The typed stream's first event is the task snapshot and becomes the prelude.
+        A direct message reply or a task that already ended keeps the Python stream.
+        """
+        stream_id = wire_request.stream_id
+        assert stream_id is not None
+        first = stream.first_event
+        if not isinstance(first, models.Task) or first.status.state in models.TERMINAL_A2A_STATES:
+            self.service.close_wire_stream(stream_id)
+            return None
+        await stream.aclose()
+        payload = self._stream_payload(first)
+        envelope = (b'{"jsonrpc":"2.0","id":%b,"result":' % encode_json_bytes(request_id), b"}") if rpc else None
+        return cast(
+            "TopicSubscription",
+            self.service.attach_wire_stream(
+                stream_id,
+                wire_request.owner_id,
+                prelude=(SseFrame(data=_rpc_result(request_id, payload) if rpc else payload),),
+                resume_seq=1 if name == "SendStreamingMessage" else 0,
+                envelope=envelope,
+                end_on_pause=name == "SendStreamingMessage",
+            ),
+        )
 
     def _rpc_request(self, headers: Mapping[str, str], body: bytes) -> tuple[str | int | None, bool, str, Any]:
         """Return the request id, notification flag, method, and raw params of a JSON-RPC body.

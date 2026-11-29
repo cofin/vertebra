@@ -84,24 +84,30 @@ descriptors validate registered `ui://` links and filter protected entries.
 ### Agent streams on the ingress SSE hub
 
 On a native Vertebra route, MCP session, listen, and POST progress streams,
-A2A 0.3 `message/stream` and `tasks/resubscribe` streams, and agent-controller
-turn streams attach to the ingress SSE hub. The worker publishes each event
-once and returns a `TopicSubscription`; the ingress frames, fans out, replays
-after `Last-Event-ID`, sends keepalives, and closes the stream after its
-terminal event. Each service resolves its broker on first use: a
-`stream_broker=` you pass wins, a service mounted only natively uses
-`HubStreamBroker` when the hub transport is ready, and any other host keeps a
-Python broker (`CacheSseStreamBroker` with `cache_url`, else
-`SseStreamBroker`). `AsgiMCPApp`, `WsgiMCPApp`, framework mounts, and stdio keep
-Python streams; a `TopicSubscription` that reaches an ASGI or WSGI host raises
-`TypeError`.
+A2A v1.0 `SendStreamingMessage` and `SubscribeToTask` streams, A2A 0.3
+`message/stream` streams, and agent-controller turn streams attach to the
+ingress SSE hub. The worker publishes each event once and returns a
+`TopicSubscription`; the ingress frames, fans out, replays after
+`Last-Event-ID`, sends keepalives, and closes the stream after its terminal
+event. A2A 0.3 `tasks/resubscribe` and gRPC streams stay on the Python broker.
+Each service resolves its broker on first use: a `stream_broker=` you pass
+wins, a service mounted only natively uses `HubStreamBroker` when the hub
+transport is ready, and any other host keeps a Python broker
+(`CacheSseStreamBroker` with `cache_url`, else `SseStreamBroker`).
+`AsgiMCPApp`, `WsgiMCPApp`, framework mounts, and stdio keep Python streams; a
+`TopicSubscription` that reaches an ASGI or WSGI host raises `TypeError`.
 
 One ingress owns one hub. A single embedded process and the shared-memory
 topology with any worker count share it, so `MCPCore.log` reaches a stream
 held through any worker. With embedded `--workers > 1` or several nodes, each
-ingress has its own hub and streams are local to the process that attached
-them; a reconnect that lands on another process receives the replay-window
-signal (`event: resync`) and reconnects from the start.
+ingress has its own hub. When the service's `cache_url` is Redis or Valkey,
+`HubStreamBroker` runs in shared mode: each event is appended to a capped log
+in the store, which assigns its sequence, and relayed to every ingress, so a
+reconnect on any process resumes exactly after its `Last-Event-ID`. Shared
+mode adds one store round trip before local subscribers see an event; `publish`
+itself does no I/O. Without a Redis or Valkey store, streams are local to the
+process that attached them, and a reconnect that lands on another process
+receives the replay-window signal (`event: resync`).
 
 ### Discovery documents on the ingress
 

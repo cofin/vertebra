@@ -715,3 +715,12 @@ async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: Path) -
     now[0] += 10.0
     assert await async_store.add("slot", b"c", ttl=5.0) is True
     assert await async_store.get("slot") == b"c"
+
+
+@pytest.mark.anyio
+async def test_relay_listener_rejects_non_driver_schemes(tmp_path: Path) -> None:
+    """Only Redis and Valkey stores can relay; memory and object stores refuse."""
+    for url in ("memory://", f"file://{tmp_path}"):
+        store = AsyncCacheStore(url)
+        with pytest.raises(ValueError, match="relay_listener"):
+            await anext(store.relay_listener("vtb:*"))

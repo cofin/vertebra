@@ -53,6 +53,11 @@ fn submit_op(py: Python<'_>, op: &TopicOp<'_>, data: &[u8]) -> PyResult<()> {
         let mut control = cell.borrow_mut();
         control.clear();
         encode_topic_op(op, &mut control).map_err(control_error)?;
+        if !shm_transport_initialized()
+            && let Some(bridge) = BatchBridge::get()
+        {
+            return submit_embedded_op(bridge, &control, data);
+        }
         check_frame_size(control.len(), data.len())?;
         ResponseSubmitter::submit_stream_frame_inner(
             py,
@@ -61,6 +66,26 @@ fn submit_op(py: Python<'_>, op: &TopicOp<'_>, data: &[u8]) -> PyResult<()> {
             FLAG_STREAMING | FLAG_SSE_PUBLISH,
             &control,
             data,
+        )
+    })
+}
+
+/// Hand a publish frame to the embedded stream sink with the GIL held.
+///
+/// The sink routes publish frames to `SseHub::apply`, which appends and broadcasts
+/// without waiting on any client, so the GIL release that data frames need for
+/// backpressure is skipped. Embedded frames are not limited to one ring slot.
+fn submit_embedded_op(bridge: &BatchBridge, control: &[u8], data: &[u8]) -> PyResult<()> {
+    let frame = ResponseStreamFrame {
+        request_id: 0,
+        status: 0,
+        flags: FLAG_STREAMING | FLAG_SSE_PUBLISH,
+        headers_raw: bytes::Bytes::copy_from_slice(control),
+        body: bytes::Bytes::copy_from_slice(data),
+    };
+    bridge.submit_stream_frame(frame).map(|_| ()).map_err(|_| {
+        pyo3::exceptions::PyRuntimeError::new_err(
+            "SSE hub publish has no stream sink; the embedded server is not running",
         )
     })
 }
@@ -415,9 +440,11 @@ pub fn submit_topic_subscription(
 static CAPTURED: Mutex<Vec<ResponseStreamFrame>> = Mutex::new(Vec::new());
 
 /// Install (or remove) an embedded stream sink that records every frame for tests.
+///
+/// With `record=False` the sink accepts frames without keeping them, for benchmarks.
 #[pyfunction]
-#[pyo3(name = "_sse_capture", signature = (enabled=true))]
-pub fn sse_capture(enabled: bool) -> PyResult<()> {
+#[pyo3(name = "_sse_capture", signature = (enabled=true, *, record=true))]
+pub fn sse_capture(enabled: bool, record: bool) -> PyResult<()> {
     let bridge = BatchBridge::get().ok_or_else(|| {
         pyo3::exceptions::PyRuntimeError::new_err(
             "transport not initialized; call init_transport() first",
@@ -426,7 +453,9 @@ pub fn sse_capture(enabled: bool) -> PyResult<()> {
     if let Ok(mut captured) = CAPTURED.lock() {
         captured.clear();
     }
-    if enabled {
+    if enabled && !record {
+        bridge.set_stream_sink(Arc::new(|_: ResponseStreamFrame| StreamDelivery::Accepted));
+    } else if enabled {
         bridge.set_stream_sink(Arc::new(|frame: ResponseStreamFrame| {
             if let Ok(mut captured) = CAPTURED.lock() {
                 captured.push(frame);

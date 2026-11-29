@@ -48,17 +48,14 @@ _SHARED: dict[tuple[tuple[str, int], ...], "RealtimeConnections"] = {}
 
 
 class RealtimeRequest(msgspec.Struct, frozen=True, gc=False):
-    """A realtime operation copied out of its worker request batch.
-
-    Attributes:
-        path: Request path, ``{prefix}/{topic}``.
-        body: Operation body.
-        headers: Forwarded request headers; any object with ``items()`` yielding name and value.
-    """
+    """A realtime operation copied out of its worker request batch."""
 
     path: str
+    """Request path, ``{prefix}/{topic}``."""
     body: bytes
+    """Operation body."""
     headers: Any
+    """Forwarded request headers; any object with ``items()`` yielding name and value."""
 
 
 class _Entry(msgspec.Struct, frozen=True, gc=False):

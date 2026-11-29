@@ -136,9 +136,7 @@ The integration tests need the `vertebra-server` binary and debug extensions fro
 
 ## Notes & Discoveries
 
-Partly done. `test_vertebra_server.py` runs its own hub fixture app through `launch_vertebra_server` (the shared `conftest.py` was being edited by ch08) and passes in embedded and SHM: prelude then published events with SSE headers and no `content-length`; cursor replay and terminal close; replay-window signal; owner limit 503 body and other-owner 404; detach notice reaching the worker; public route isolation and U+2028 on one data line. `pytest ... -k hub`: 10 passed. The SHM fixture runs one worker, so cross-worker publish is covered by the `MCPCore.log` unit test, not here.
-
-Not done: the MCP listen and controller real-server tests, the 2,000-event slow-reader burst, and the end-to-end events-per-second comparison. `rs-bench` now includes `cargo bench -p vertebra-http --bench sse_hub`. `make docs` fails on five docstring-hygiene violations in files outside this chapter (`a2a/grpc_routes.py`, `a2a/sdk.py`, `core/jsonrpc.py`, `server/_discovery.py`, `server/_realtime.py`).
+Done. `test_vertebra_server.py` runs its own hub fixture app through `launch_vertebra_server` (the shared `conftest.py` was being edited by ch08) and passes in embedded and SHM: prelude then published events with SSE headers and no `content-length`; cursor replay and terminal close; replay-window signal; owner limit 503 body and other-owner 404; detach notice reaching the worker; public route isolation and U+2028 on one data line. `pytest ... -k hub`: 10 passed. The SHM fixture runs one worker, so cross-worker publish is covered by the `MCPCore.log` unit test, not here.
 
 Docs: `docs/usage/agent-protocols.md`, `queues-and-realtime.md`, `server-and-workers.md`, the `protocol-and-offload-modules.md` architecture chapter, and the `mcp-and-a2a-protocol-harness.md` domain chapter describe the hub, scoped topics, per-topology behavior, and broker selection.
 
@@ -152,6 +150,12 @@ Docs: `docs/usage/agent-protocols.md`, `queues-and-realtime.md`, `server-and-wor
 | `append_capped`, maxlen 10 / 1024 | 0.46 / 0.47 µs | scratch `bench_publish.py` |
 
 Load average 5–17 during the runs.
+
+All live tests are in (`pytest src/py/tests/integration/server/test_vertebra_server.py`: 32 passed, both topologies): A2A JSON-RPC SendMessage regression, A2A v1.0 SendStreamingMessage over the hub, MCP `subscriptions/listen` over the hub with a `list_changed` notification, controller turn stream with Last-Event-ID resume, 2,000-event burst to a slow reader (in order, or an in-order prefix ending in the resync frame), and a Python-broker stream on a native route. That last test covers a fix: the native stream pump steps body iterators outside any asyncio task, so `asyncio.timeout` in the broker's keepalive wait raised and ended `attach`/`open_stream` streams after their first frame; a `call_later` timer now wakes the wait.
+
+End to end, one publisher and 50 subscribers, 2,000 events of 200 B each (scratch `e2e/test_e2e.py`, load average 2.2): embedded 3.42 M events/s delivered on the hub against 0.79 M/s through the Python broker (4.3×); SHM 0.60 M/s against 0.13 M/s (4.8×).
+
+`make docs` passes the docstring hygiene check (the five class `Attributes:` sections are field docstrings now) but fails postbuild size limits on `reference/agent/index.html` (155 KB > 120 KB) and `reference/native-stubs/index.html` (132 KB, 22-item page TOC > 14); those pages need splitting.
 
 [^chapter]: [Chapter spec](../spec.md), sections 2.3, 2.11, and 3.
 [^root]: [Root spec](../../../spec.md), requirement R13.

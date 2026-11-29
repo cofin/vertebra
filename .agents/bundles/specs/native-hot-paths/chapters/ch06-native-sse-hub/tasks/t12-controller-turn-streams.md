@@ -100,10 +100,10 @@ uv run --no-sync mypy src/py/vertebra/agent/controller.py
 
 Done in `controller.py`; the canonical test file is `test_runtime_and_workflows.py`. `stream_broker` is a lazy property over `resolve_stream_broker(namespace="turn")`; `mark_native_mount()` and `require_python_streams()` exist. `turns_async` opens the topic and publishes each frame with `terminal` set on the last one (including the synthesized error frame); `disconnect` is gone. `get_turn_stream` checks the owner and returns `attach_async(..., replay="cursor" if last_event_id else "retained")`; the nested generator and id parsing are removed.
 
-`AgentPlugin.mount_native` (`agent/plugin.py`, outside this chapter's files) does not call `chat_controller.mark_native_mount()` yet, so plugin-mounted controllers stay on the Python broker until that one-line call is added.
-
 Tests: reconnect after a cursor and at the terminal id; hub marker with a terminal last publish. Existing turn tests pass.
 
 Verification: `pytest test_runtime_and_workflows.py -k "turn or controller"` 17 passed (overlay run); ruff and mypy clean.
+
+`AgentPlugin.mount_native` calls `chat_controller.mark_native_mount()`, and the Litestar MCP and A2A mounts call `require_python_streams()`; the four `plugin.py` type errors are fixed. A live test streams a queued turn over the hub and resumes it after Last-Event-ID.
 
 [^chapter]: [Chapter spec](../spec.md), sections 2.8 and 2.10.

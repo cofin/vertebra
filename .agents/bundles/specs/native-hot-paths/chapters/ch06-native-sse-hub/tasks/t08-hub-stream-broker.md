@@ -149,4 +149,6 @@ Measurements (load average 5–17 (shared machine)): `HubStreamBroker.publish` 2
 
 Verification: tests pass (overlay run); ruff, mypy, pyright clean.
 
+Release build, no-op sink: `HubStreamBroker.publish` 0.28 µs and `publish_event` 0.28 µs at 200 B (0.69 µs and 1.03 µs at 20 KiB); the wrapper adds 0.12 µs over `sse_publish`, inside the 1 µs target, and `publish_event` meets ch04's 1.0 µs target. `publish_event` takes `assign_id` (default `True`). `attach` builds the marker before it opens the topic, so a rejected marker leaves no registered topic.
+
 [^chapter]: [Chapter spec](../spec.md), section 2.8.

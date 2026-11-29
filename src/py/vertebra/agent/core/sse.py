@@ -938,6 +938,29 @@ class SseStreamBroker:
             return None if follower.ended or follower.closed else frames
 
 
+async def _wait_event(event: asyncio.Event, timeout: float) -> bool:
+    """Wait for ``event`` up to ``timeout`` seconds and return whether it was set.
+
+    A loop timer wakes the wait instead of ``asyncio.timeout``, which needs a current
+    task; native streaming routes step their body iterator outside any task.
+    """
+    if event.is_set():
+        return True
+    timed_out = False
+
+    def expire() -> None:
+        nonlocal timed_out
+        timed_out = True
+        event.set()
+
+    handle = asyncio.get_running_loop().call_later(timeout, expire)
+    try:
+        await event.wait()
+    finally:
+        handle.cancel()
+    return not timed_out
+
+
 def _close_quietly(send_stream: MemoryObjectSendStream[SseFrame]) -> None:
     with contextlib.suppress(Exception):
         send_stream.close()
@@ -992,9 +1015,8 @@ class _FollowReader:
                 self._pending = batch
             elif timeout is None:
                 await event.wait()
-            else:
-                async with asyncio.timeout(timeout):
-                    await event.wait()
+            elif not await _wait_event(event, timeout):
+                raise TimeoutError
 
     def _release(self) -> None:
         if self._released:

@@ -804,18 +804,20 @@ def test_sse_topic_control_ops_reach_stream_sink() -> None:
         _sse_capture(False)
 
 
-def test_sse_publish_rejects_oversize_frames_and_bad_topics() -> None:
-    """A frame larger than one stream slot raises ``ValueError`` and submits nothing."""
+def test_sse_publish_rejects_bad_topics_and_embedded_frames_skip_the_slot_limit() -> None:
+    """An empty topic raises ``ValueError``; an embedded publish larger than one ring slot is still delivered."""
     from vertebra._vertebra import _sse_capture, _sse_captured, sse_publish
 
     init_transport()
     _sse_capture()
     try:
-        with pytest.raises(ValueError, match="max_stream_frame_payload"):
-            sse_publish("t", "", "", b"x" * (max_stream_frame_payload() + 1))
         with pytest.raises(ValueError, match="empty"):
             sse_publish("", "", "", b"x")
         assert _sse_captured() == []
+        large = b"x" * (max_stream_frame_payload() + 1)
+        sse_publish("t", "", "", large)
+        (frame,) = _sse_captured()
+        assert frame["data"] == large
     finally:
         _sse_capture(False)
 

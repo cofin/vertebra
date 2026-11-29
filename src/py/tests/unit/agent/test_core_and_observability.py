@@ -3063,13 +3063,14 @@ def test_hub_broker_pull_methods_raise_type_error() -> None:
     from vertebra.agent.core.sse_hub import HubStreamBroker
 
     broker = HubStreamBroker(namespace="pull")
-    for call in (
+    calls: tuple[Callable[[], object], ...] = (
         lambda: broker.subscribe("s"),
         lambda: broker.replay_after("s", ""),
         lambda: broker.replay_after_checked("s", ""),
         lambda: broker.follow("s"),
         lambda: broker.open_stream("s"),
-    ):
+    )
+    for call in calls:
         with pytest.raises(TypeError, match="ingress"):
             call()
 
@@ -3120,3 +3121,189 @@ def test_scoped_topic_bounds_length_and_namespace() -> None:
         scoped_topic("mcp", "x" * 200)
     with pytest.raises(ValueError, match="namespace"):
         scoped_topic("a:b", "x")
+
+
+class _FakeSharedStore:
+    """In-memory stand-in for a Redis store: capped logs plus a relay fanned out to every listener."""
+
+    scheme = "redis"
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.logs: dict[str, tuple[int, list[bytes]]] = {}
+        self.listeners: list[asyncio.Queue[tuple[str, bytes]]] = []
+        self.fail = fail
+
+    async def append_capped(
+        self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
+    ) -> int:
+        if self.fail:
+            raise ConnectionError("store down")
+        seq, entries = self.logs.get(key, (0, []))
+        seq += 1
+        entries = [*entries, value][-maxlen:]
+        self.logs[key] = (seq, entries)
+        if channel:
+            for queue in self.listeners:
+                queue.put_nowait((channel, b"%d\n" % seq + value))
+        return seq
+
+    async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        seq, entries = self.logs.get(key, (0, []))
+        return seq, list(entries)
+
+    async def delete_capped(self, key: str) -> bool:
+        return self.logs.pop(key, None) is not None
+
+    async def relay_listener(self, pattern: str) -> AsyncIterator[tuple[str, bytes]]:
+        queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue()
+        self.listeners.append(queue)
+        while True:
+            yield await queue.get()
+
+
+async def _settle(hub: _HubCapture, count: int) -> list[dict[str, Any]]:
+    frames: list[dict[str, Any]] = []
+    async with asyncio.timeout(2):
+        while len([f for f in frames if f["op"] in {"event", "terminal"}]) < count:
+            frames += hub.frames()
+            await asyncio.sleep(0.005)
+    await asyncio.sleep(0.02)
+    return frames + hub.frames()
+
+
+@pytest.fixture
+def shared_relay_reset() -> Any:
+    from vertebra.agent.core import sse_hub
+
+    yield
+    for task in sse_hub._RELAY.tasks.values():
+        task.cancel()
+    sse_hub._RELAY.tasks.clear()
+
+
+@pytest.mark.anyio
+async def test_shared_publish_appends_then_publishes_with_store_sequence(shared_relay_reset: Any) -> None:
+    """In shared mode publish does no I/O; the writer appends, then publishes with the store's sequence."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    store = _FakeSharedStore()
+    with _HubCapture() as hub:
+        broker = HubStreamBroker(
+            namespace="shared", shared_store=cast("Any", store), key_prefix=f"t{time.monotonic_ns()}:"
+        )
+        for index in range(3):
+            assert broker.publish("s", SseFrame(id=f"e{index}", data=b"x")) is True
+        assert store.logs == {}
+        frames = [f for f in await _settle(hub, 3) if f["op"] == "event"]
+        await broker.aclose()
+    local = [f for f in frames if f["id"].startswith("e")]
+    assert [(f["id"], f["seq"]) for f in local][:3] == [("e0", 1), ("e1", 2), ("e2", 3)]
+    assert len(next(iter(store.logs.values()))[1]) == 3
+
+
+@pytest.mark.anyio
+async def test_shared_relay_delivers_remote_events_with_the_same_sequence(shared_relay_reset: Any) -> None:
+    """An event appended by another ingress reaches this hub through the relay with the store sequence."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
+
+    store = _FakeSharedStore()
+    prefix = f"r{time.monotonic_ns()}:"
+    with _HubCapture() as hub:
+        broker = HubStreamBroker(namespace="relay", shared_store=cast("Any", store), key_prefix=prefix)
+        await broker.attach_async("s")
+        await asyncio.sleep(0.01)
+        hub.frames()
+        await store.append_capped(
+            f"{prefix}log:relay:s",
+            _encode_entry(_LogEntry("remote-1", "", 0, b"r")),
+            maxlen=8,
+            channel=f"{prefix}relay:relay:s",
+        )
+        frames = [f for f in await _settle(hub, 1) if f["op"] == "event"]
+        await broker.aclose()
+    assert [(f["topic"], f["id"], f["seq"], f["data"]) for f in frames] == [("relay:s", "remote-1", 1, b"r")]
+
+
+@pytest.mark.anyio
+async def test_shared_attach_builds_prelude_and_resume_seq_from_the_log(shared_relay_reset: Any) -> None:
+    """A shared attach replays the log after its cursor as prelude and resumes the hub above the log's sequence."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
+
+    store = _FakeSharedStore()
+    prefix = f"a{time.monotonic_ns()}:"
+    for index in range(1, 4):
+        await store.append_capped(f"{prefix}log:att:s", _encode_entry(_LogEntry(f"e{index}", "", 0, b"v")), maxlen=8)
+    with _HubCapture():
+        broker = HubStreamBroker(namespace="att", shared_store=cast("Any", store), key_prefix=prefix)
+        marker = await broker.attach_async("s", replay="cursor", cursor="e1")
+        await broker.aclose()
+    assert marker.resume_seq == 3 and marker.replay == "live"
+    assert marker.prelude == b"id: e2\ndata: v\n\nid: e3\ndata: v\n\n"
+
+
+@pytest.mark.anyio
+async def test_shared_attach_cursor_outside_log_yields_an_ended_exceeded_stream(shared_relay_reset: Any) -> None:
+    """A cursor the shared log no longer holds returns a fresh topic whose prelude is the exceeded frame, ended at once."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
+
+    store = _FakeSharedStore()
+    prefix = f"x{time.monotonic_ns()}:"
+    await store.append_capped(f"{prefix}log:exc:s", _encode_entry(_LogEntry("e9", "", 0, b"v")), maxlen=8)
+    with _HubCapture() as hub:
+        broker = HubStreamBroker(namespace="exc", shared_store=cast("Any", store), key_prefix=prefix)
+        marker = await broker.attach_async("s", replay="cursor", cursor="gone")
+        ops = [(f["op"], f["topic"]) for f in hub.frames()]
+        await broker.aclose()
+    assert marker.prelude == b"event: resync\ndata:\n\n"
+    assert marker.topic.startswith("exc:s~")
+    assert ("end", marker.topic) in ops
+
+
+@pytest.mark.anyio
+async def test_shared_publish_order_is_preserved_per_topic_under_batching(shared_relay_reset: Any) -> None:
+    """Batched appends keep each topic's order while topics proceed side by side."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    store = _FakeSharedStore()
+    with _HubCapture() as hub:
+        broker = HubStreamBroker(
+            namespace="order", shared_store=cast("Any", store), key_prefix=f"o{time.monotonic_ns()}:"
+        )
+        for index in range(100):
+            broker.publish("a" if index % 2 else "b", SseFrame(id=str(index), data=b"x"))
+        frames = [f for f in await _settle(hub, 100) if f["op"] == "event"]
+        await broker.aclose()
+    for topic in ("order:a", "order:b"):
+        seqs = list(dict.fromkeys(f["seq"] for f in frames if f["topic"] == topic))
+        assert seqs == list(range(1, 51))
+
+
+@pytest.mark.anyio
+async def test_shared_append_failure_keeps_the_local_stream_live(shared_relay_reset: Any) -> None:
+    """When the shared log fails, the event is still published to this hub with a local sequence."""
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    with _HubCapture() as hub:
+        broker = HubStreamBroker(
+            namespace="fail",
+            shared_store=cast("Any", _FakeSharedStore(fail=True)),
+            key_prefix=f"f{time.monotonic_ns()}:",
+        )
+        broker.publish("s", SseFrame(id="e1", data=b"x"))
+        frames = [f for f in await _settle(hub, 1) if f["op"] == "event"]
+        await broker.aclose()
+    assert [(f["id"], f["seq"]) for f in frames] == [("e1", 0)]
+
+
+def test_shared_mode_requires_a_redis_or_valkey_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A memory store cannot run shared mode, and the resolver keeps a memory-backed hub broker single-ingress."""
+    from vertebra.agent.core import sse_hub
+    from vertebra.cache import AsyncCacheStore
+
+    with pytest.raises(ValueError, match="redis or valkey"):
+        sse_hub.HubStreamBroker(namespace="mem", shared_store=AsyncCacheStore("memory://"))
+    monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: True)
+    broker = sse_hub.resolve_stream_broker(
+        None, namespace="mem2", native_mount=True, cache_store=SyncCacheStore("memory://")
+    )
+    assert isinstance(broker, sse_hub.HubStreamBroker) and broker.shared_store is None

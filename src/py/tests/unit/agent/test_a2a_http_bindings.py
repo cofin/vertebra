@@ -1,7 +1,7 @@
 """Exercise native A2A HTTP wire contracts using official protobuf types."""
 
 import asyncio
-from collections.abc import AsyncIterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Mapping
 from typing import Any, cast
 
 import pytest
@@ -16,6 +16,14 @@ from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 headers = {"host": "agent.test", "a2a-version": "1.0.1"}
+
+
+def _stream(body: object) -> AsyncGenerator[bytes]:
+    """Return a Python SSE body, failing when a route returned bytes or a hub subscription."""
+    assert not isinstance(body, bytes) and hasattr(body, "__aiter__")
+    return cast("AsyncGenerator[bytes]", body)
+
+
 message = {"message": {"role": "ROLE_USER", "messageId": "m1", "parts": [{"text": "hello"}]}}
 
 
@@ -49,7 +57,7 @@ async def test_official_http_operations_keep_the_remote_trace(binding: str) -> N
                 async def consume(events: AsyncIterable[bytes]) -> list[bytes]:
                     return [event async for event in events]
 
-                assert len(await asyncio.create_task(consume(response))) >= 2
+                assert len(await asyncio.create_task(consume(_stream(response)))) >= 2
                 assert TraceContext.current() == active
             spans = service.telemetry.span_exporter.drain_spans()
             rpc_span = next((span for span in spans if span.name == f"a2a.rpc.{operation}"), None)
@@ -273,7 +281,7 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
         )
         assert response_status == 200 and not isinstance(payload, bytes)
         assert len(service.stream_broker.active_stream_ids()) == 1
-        await asyncio.ensure_future(payload.aclose())
+        await asyncio.ensure_future(_stream(payload).aclose())
         assert service.stream_broker.active_stream_ids() == ()
         span = next(
             span for span in service.telemetry.span_exporter.get_spans() if span.name == "a2a.rpc.SendStreamingMessage"
@@ -557,9 +565,9 @@ async def test_v03_resubscribe_does_not_mutate_decoded_params(monkeypatch: pytes
         monkeypatch.setattr(routes_module, "decode_json", lambda _body: shared)
         status, _, stream = await handler.handle_request("POST", "/a2a", {**headers, "Last-Event-ID": first.id}, b"{}")
         assert status == 200 and not isinstance(stream, bytes)
-        frames = aiter(stream)
+        frames = aiter(_stream(stream))
         assert (await anext(frames)).startswith(b"id: evt-2\n")
-        await stream.aclose()
+        await _stream(stream).aclose()
         assert shared["params"] == {"taskId": task_id}
     finally:
         await service.aclose()
@@ -683,9 +691,9 @@ async def _operation(
         result = decode_json(payload)
         assert status == 200, result
         return result["result"] if binding == "JSONRPC" else result
-    frames = aiter(payload)
+    frames = aiter(_stream(payload))
     first = decode_json((await anext(frames)).removeprefix(b"data: ").strip())
-    await payload.aclose()
+    await _stream(payload).aclose()
     return first["result"] if binding == "JSONRPC" else first
 
 
@@ -870,7 +878,7 @@ async def test_stream_frames_are_built_from_bytes(binding: str, monkeypatch: pyt
             response = await handler.handle_request("POST", "/rest/message:stream", headers, encode_json_bytes(message))
         stream = response[2]
         assert not isinstance(stream, bytes)
-        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in stream]
+        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in _stream(stream)]
         events = [frame["result"] for frame in frames] if binding == "JSONRPC" else frames
         parsed = [ParseDict(event, proto.StreamResponse()) for event in events]
         assert parsed[0].HasField("task")
@@ -888,7 +896,7 @@ async def test_rpc_stream_frames_carry_the_request_id() -> None:
         body = encode_json_bytes({"jsonrpc": "2.0", "id": 41, "method": "SendStreamingMessage", "params": message})
         _, _, stream = await handler.handle_request("POST", "/a2a", headers, body)
         assert not isinstance(stream, bytes)
-        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in stream]
+        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in _stream(stream)]
         assert len(frames) >= 2
         assert all(frame["jsonrpc"] == "2.0" and frame["id"] == 41 and "result" in frame for frame in frames)
     finally:
@@ -1184,6 +1192,47 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
         assert terminals[0]["data"] == terminals[1]["data"]
         assert b"jsonrpc" not in terminals[0]["data"]
         assert decode_json(terminals[0]["data"])["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    finally:
+        _sse_capture(False)
+        await service.aclose()
+
+
+@pytest.mark.anyio
+async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A subscribe to a finished task opens no hub stream, and a failure after opening one closes it."""
+    from vertebra._vertebra import _sse_capture, _sse_captured, init_transport
+    from vertebra.agent.a2a import service as service_module
+
+    init_transport()
+    _sse_capture()
+    monkeypatch.setattr(service_module, "hub_transport_ready", lambda: True)
+    service = A2AService(A2AConfig(path="/rpc"))
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
+        service.mark_native_mount()
+        service.set_wire_encoder("1.0", handler._stream_payload)
+        alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
+        status, _, payload = await handler.handle_request("POST", "/rpc", headers, rpc("SendMessage", message), alice)
+        task_id = decode_json(cast("bytes", payload))["result"]["task"]["id"]
+        _sse_captured()
+        status, _, payload = await handler.handle_request(
+            "POST", "/rpc", headers, rpc("SubscribeToTask", {"id": task_id}), alice
+        )
+        assert isinstance(payload, bytes) and b"error" in payload
+        assert service._wire_streams == {}
+        assert [frame["op"] for frame in _sse_captured()] == []
+
+        def broken_attach(*_: object, **__: object) -> object:
+            raise RuntimeError("attach failed")
+
+        monkeypatch.setattr(service, "attach_wire_stream", broken_attach)
+        streaming = {**message, "message": {**message["message"], "messageId": "m-leak"}}
+        status, _, payload = await handler.handle_request(
+            "POST", "/rpc", headers, rpc("SendStreamingMessage", streaming), alice
+        )
+        assert service._wire_streams == {}
+        ops = [frame["op"] for frame in _sse_captured()]
+        assert ops.count("configure") == ops.count("close") == 1
     finally:
         _sse_capture(False)
         await service.aclose()

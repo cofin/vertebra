@@ -1028,17 +1028,22 @@ class A2AService:
         message = self._v03_message(params)
         owner_id = get_owner_key(context)
         opened: list[str] = []
-        reservation, initial_frame = await self._begin_message(
-            message,
-            owner_id,
-            context,
-            A2ASendOptions(),
-            v03=True,
-            on_task=lambda task_id: opened.append(self.open_wire_stream(task_id, owner_id, "0.3")),
-        )
-        if not opened:
-            return self._frames_as_bytes(self._message_frames(reservation, owner_id, initial_frame))
-        return self.attach_wire_stream(opened[0], owner_id, end_on_pause=True)
+        try:
+            reservation, initial_frame = await self._begin_message(
+                message,
+                owner_id,
+                context,
+                A2ASendOptions(),
+                v03=True,
+                on_task=lambda task_id: opened.append(self.open_wire_stream(task_id, owner_id, "0.3")),
+            )
+            if not opened:
+                return self._frames_as_bytes(self._message_frames(reservation, owner_id, initial_frame))
+            return self.attach_wire_stream(opened[0], owner_id, end_on_pause=True)
+        except BaseException:
+            for stream_id in opened:
+                self.close_wire_stream(stream_id)
+            raise
 
     async def _message_frames(
         self, reservation: TaskReservation, owner_id: str, initial_frame: SseFrame | None
@@ -1275,14 +1280,13 @@ class A2AService:
         self.require_atomic_task_store()
         self._require_streaming()
         owner_id = _scoped_owner(context, tenant)
-        stored = await self._store(self.task_store.get, task_id, owner_id)
-        if (request := _HUB_WIRE.get()) is not None and self.hub_broker is not None:
-            request.open_for(self, owner_id)(task_id)
-        task = _task_view(stored)
+        task = _task_view(await self._store(self.task_store.get, task_id, owner_id))
         if task.status.state in TERMINAL_A2A_STATES:
             raise JSONRPCException(
                 JSONRPCError(code=UNSUPPORTED_OPERATION, message="Cannot subscribe to a terminal task")
             )
+        if (request := _HUB_WIRE.get()) is not None and self.hub_broker is not None:
+            request.open_for(self, owner_id)(task_id)
         async with self._task_updates(task_id, owner_id, (await self._replay_from(task_id))[1]) as updates:
             yield task
             async for _, update in updates:

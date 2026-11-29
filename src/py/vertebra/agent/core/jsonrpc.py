@@ -92,20 +92,16 @@ type HandlerCallable = Callable[..., Coroutine[Any, Any, Any] | Any]
 
 
 class CallableShape(msgspec.Struct, frozen=True, gc=False):
-    """Call shape of a handler or callback, computed once at registration.
-
-    Attributes:
-        positional: Names of parameters that accept a positional argument, in order.
-        has_varargs: Whether the callable declares ``*args``.
-        parameters: Names of every declared parameter.
-        context_names: Parameters named ``context`` or annotated with a class named
-            ``AgentContext``.
-    """
+    """Call shape of a handler or callback, computed once at registration."""
 
     positional: tuple[str, ...] = ()
+    """Names of parameters that accept a positional argument, in order."""
     has_varargs: bool = False
+    """Whether the callable declares ``*args``."""
     parameters: frozenset[str] = frozenset()
+    """Names of every declared parameter."""
     context_names: tuple[str, ...] = ()
+    """Parameters named ``context`` or annotated with a class named ``AgentContext``."""
 
 
 UNKNOWN_CALL_SHAPE = CallableShape()
