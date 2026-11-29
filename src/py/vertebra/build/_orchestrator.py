@@ -21,6 +21,7 @@ from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen._typescript import TypeScriptGenerator
 from vertebra.build.codegen._watch import HmrNotifier
 from vertebra.build.codegen.zod import ZodGenerator
+from vertebra.build.spa import export_static_spa
 from vertebra.utils.module_loader import ensure_module, import_app
 from vertebra.utils.serializers import encode_json, format_json
 
@@ -85,6 +86,24 @@ class BuildOrchestrator:
             self._resolve_js_deps()
         self._run_bundler(dev=False)
         return True
+
+    def build_static(
+        self,
+        *,
+        entry: str | None = None,
+        api_base_url: str | None = None,
+        asset_base_url: str | None = None,
+    ) -> Path:
+        """Build a browser module graph and publish a portable static SPA."""
+        if self.config.codegen:
+            self._run_codegen()
+        return export_static_spa(
+            self.project_dir,
+            self.config,
+            entry=entry,
+            api_base_url=api_base_url,
+            asset_base_url=asset_base_url,
+        )
 
     def dev(self) -> None:
         """Start dev mode with native watcher and HMR."""

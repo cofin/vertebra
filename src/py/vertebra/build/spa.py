@@ -1,0 +1,294 @@
+"""Export a complete browser build as a standalone static application."""
+
+import base64
+import hashlib
+import html
+import os
+import shutil
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+from typing import Any
+from urllib.parse import quote, unquote, urlsplit
+
+from vertebra.build._assets import AssetManifest, ManifestEntry, escape_html_json
+from vertebra.build._config import BuildConfig
+from vertebra.build._import_map import ImportMapGenerator, load_client_subpaths
+from vertebra.utils.serializers import decode_json, encode_json
+
+__all__ = ("export_static_spa",)
+
+_RUNTIME_FILE = "vertebra-config.js"
+_RESERVED = frozenset({"index.html", "manifest.json", _RUNTIME_FILE})
+_JAVASCRIPT = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
+_BUN_DRIVER = """
+import { relative } from "node:path";
+const { entry, outdir, assetBase, sdk } = await Bun.stdin.json();
+const result = await Bun.build({
+  entrypoints: [entry], outdir, target: "browser", format: "esm",
+  splitting: true, minify: true, env: "disable", metafile: true,
+  publicPath: assetBase,
+  naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
+  loader: { ".wasm": "file" },
+  plugins: [{ name: "vertebra-client", setup(build) {
+    build.onResolve({ filter: /^@vertebra\\/client(?:\\/|$)/ }, ({ path }) =>
+      Object.hasOwn(sdk, path) ? { path: sdk[path] } : undefined);
+  }}],
+});
+if (!result.metafile) throw new Error("Static SPA builds require Bun's bundler metafile support");
+console.log(JSON.stringify({
+  entry: result.outputs.filter(({ kind }) => kind === "entry-point").map(({ path }) => relative(outdir, path)),
+  paths: result.outputs.map(({ path }) => relative(outdir, path)),
+  graph: result.metafile.outputs,
+}));
+"""
+
+
+def export_static_spa(
+    project: Path,
+    config: BuildConfig,
+    *,
+    entry: str | None = None,
+    api_base_url: str | None = None,
+    asset_base_url: str | None = None,
+) -> Path:
+    """Build the selected frontend and atomically publish its verified output tree."""
+    project = project.resolve()
+    asset_base = _asset_base(asset_base_url if asset_base_url is not None else config.asset_base_url)
+    api_base = _api_base(
+        api_base_url if api_base_url is not None else os.environ.get("API_BASE_URL", config.api_base_url)
+    )
+    source = _select_entry(project, config, entry)
+    output = _output_directory(project, config.outdir, source)
+    bun = shutil.which("bun")
+    if bun is None:
+        raise RuntimeError("Static SPA builds require Bun on PATH")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as scratch_dir:
+        scratch = Path(scratch_dir)
+        stage = scratch / "output"
+        stage.mkdir()
+        manifest = _bundle(bun, project, source, stage, scratch, asset_base)
+        _copy_public(project / "public", stage)
+        _write_document(stage, manifest, asset_base, api_base)
+        _publish(stage, output, scratch / "previous")
+    return output
+
+
+def _asset_base(value: str) -> str:
+    if value in (".", "./"):
+        return "./"
+    if value == "/":
+        return value
+    if not isinstance(value, str) or not value.startswith("/") or any(char in value for char in "?#\\"):
+        raise ValueError("Asset base URL must be ./ or an absolute path on the static host")
+    parts = [unquote(part, errors="strict") for part in value.removeprefix("/").removesuffix("/").split("/")]
+    if any(part in ("", ".", "..") or any(char in part for char in "/\\") or _has_control(part) for part in parts):
+        raise ValueError("Asset base URL contains an invalid path segment")
+    return "/" + "/".join(quote(part, safe="-._~") for part in parts) + "/"
+
+
+def _api_base(value: str) -> str:
+    if value == "":
+        return value
+    error = "API base URL must be an HTTP(S) endpoint or a same-origin path with no credentials, query or fragment"
+    if (
+        not isinstance(value, str)
+        or value != value.strip()
+        or _has_control(value)
+        or "\\" in value
+        or value.startswith("//")
+    ):
+        raise ValueError(error)
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if "?" in value or "#" in value or parts.username is not None or parts.password is not None:
+        raise ValueError(error)
+    if value.startswith("/") or (parts.scheme in ("http", "https") and parts.hostname):
+        return value
+    raise ValueError(error)
+
+
+def _has_control(value: str) -> bool:
+    return any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def _select_entry(project: Path, config: BuildConfig, selected: str | None) -> Path:
+    configured = ((config.entry,) if config.entry else ()) + config.entries
+    paths = tuple(project / option for option in configured)
+    if selected is None and len(paths) > 1:
+        raise ValueError("Select one configured frontend entry with --entry")
+    if selected is None and not paths:
+        raise ValueError("Configure a frontend entry or select it with --entry")
+    source = (project / selected).resolve() if selected is not None else paths[0].resolve()
+    if paths and source not in {path.resolve() for path in paths}:
+        raise ValueError("The selected frontend entry is not configured in [tool.vertebra]")
+    if not source.is_relative_to(project) or not source.is_file() or source.suffix not in _JAVASCRIPT:
+        raise ValueError("The static frontend entry must be an existing JS or TS module within the project")
+    return source
+
+
+def _output_directory(project: Path, configured: str, source: Path) -> Path:
+    target = project / configured
+    output = target.resolve()
+    protected = (project / "public", project / ".git", project / ".vertebra", source)
+    if (
+        target.is_symlink()
+        or output == project
+        or not output.is_relative_to(project)
+        or any(path.is_relative_to(output) or output.is_relative_to(path) for path in protected)
+        or (output.exists() and not output.is_dir())
+    ):
+        raise ValueError("The static output directory must be dedicated to the build and inside the project")
+    return output
+
+
+def _sdk_aliases(scratch: Path) -> dict[str, str]:
+    client = ImportMapGenerator.sync_wheel_client(scratch)
+    if client is None:
+        return {}
+    return {
+        "@vertebra/client" + ("" if subpath == "." else subpath.removeprefix(".")): str(client / file)
+        for subpath, file, _ in load_client_subpaths(client / "package.json")
+        if (client / file).is_file()
+    }
+
+
+def _bundle(bun: str, project: Path, source: Path, stage: Path, scratch: Path, asset_base: str) -> AssetManifest:
+    request = {
+        "entry": str(source),
+        "outdir": str(stage),
+        "assetBase": asset_base,
+        "sdk": _sdk_aliases(scratch),
+    }
+    result = subprocess.run(
+        [bun, "--eval", _BUN_DRIVER],
+        cwd=project,
+        input=encode_json(request),
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "Bun did not finish the static frontend build")
+    metadata = decode_json(result.stdout)
+    return _manifest(stage, metadata)
+
+
+def _relative_artifact(raw: str) -> str:
+    relative = PurePosixPath(raw.removeprefix("./").replace(os.sep, "/"))
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts or "\\" in str(relative):
+        raise ValueError("The frontend bundler returned an unsafe output path")
+    return relative.as_posix()
+
+
+def _manifest(stage: Path, metadata: Mapping[str, Any]) -> AssetManifest:
+    static_entries = [_relative_artifact(entry) for entry in metadata["entry"] if str(entry).endswith(".js")]
+    artifacts = {_relative_artifact(path) for path in metadata["paths"]}
+    if len(static_entries) != 1 or any(not (stage / path).is_file() for path in artifacts):
+        raise RuntimeError("Bun must emit one entry module and a complete browser asset graph")
+    graph = {_relative_artifact(path): spec for path, spec in metadata["graph"].items()}
+    types = ("import-statement", "dynamic-import", "require-call")
+    entries: dict[str, ManifestEntry] = {}
+    for path, spec in graph.items():
+        if not path.endswith(".js") or path not in artifacts:
+            continue
+        imports: list[str] = []
+        dynamic: list[str] = []
+        for item in spec.get("imports", ()):
+            kind = item.get("kind")
+            if kind not in types or item.get("external"):
+                continue
+            dependency = _relative_artifact(item["path"])
+            if dependency not in artifacts:
+                continue
+            (dynamic if kind == "dynamic-import" else imports).append(dependency)
+        css = _relative_artifact(spec["cssBundle"]) if "cssBundle" in spec else None
+        entries[path] = ManifestEntry(
+            file=path,
+            is_entry=path == static_entries[0],
+            imports=tuple(imports),
+            dynamic_imports=tuple(dynamic),
+            css=(css,) if css in artifacts else (),
+            integrity=_integrity(stage / path),
+        )
+    if static_entries[0] not in entries:
+        raise RuntimeError("Bun did not include the frontend entry in its browser asset graph")
+    return AssetManifest(entries=entries)
+
+
+def _copy_public(public: Path, stage: Path) -> None:
+    if public.is_symlink():
+        raise ValueError("The static public directory cannot be a symlink")
+    if not public.is_dir():
+        return
+    for file in sorted(public.rglob("*")):
+        if file.is_symlink():
+            raise ValueError("Static public files cannot contain symlinks")
+        relative = file.relative_to(public)
+        output = stage / relative
+        if file.is_dir():
+            output.mkdir(exist_ok=True)
+        elif file.is_file():
+            if relative.as_posix() in _RESERVED or output.exists():
+                raise ValueError(f"Static public file collides with a generated output: {relative.as_posix()}")
+            shutil.copyfile(file, output)
+
+
+def _integrity(file: Path) -> str:
+    digest = hashlib.sha384(file.read_bytes()).digest()
+    return "sha384-" + base64.b64encode(digest).decode("ascii")
+
+
+def _write_document(stage: Path, manifest: AssetManifest, asset_base: str, api_base: str) -> None:
+    runtime = stage / _RUNTIME_FILE
+    defaults = escape_html_json(encode_json({"apiBaseURL": api_base}))
+    runtime.write_text(
+        f"""(() => {{
+  const defaults = {defaults};
+  const bootstrap = globalThis.__VERTEBRA_CONFIG__;
+  globalThis.__VERTEBRA_CONFIG__ = Object.freeze({{
+    apiBaseURL: typeof bootstrap?.apiBaseURL === "string" ? bootstrap.apiBaseURL : defaults.apiBaseURL,
+  }});
+}})();
+""",
+        encoding="utf-8",
+    )
+    main = next(name for name, entry in manifest.entries.items() if entry.is_entry)
+    tags = manifest.resolve_entry(main, asset_url=asset_base).to_html()
+    href = html.escape(f"{asset_base}{_RUNTIME_FILE}", quote=True)
+    (stage / "index.html").write_text(
+        f"""<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Vertebra</title>
+    <script src="{href}"></script>
+    {tags}
+  </head>
+  <body>
+    <div id="app"></div>
+  </body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    (stage / "manifest.json").write_text(encode_json(manifest.entries) + "\n", encoding="utf-8")
+
+
+def _publish(stage: Path, output: Path, previous: Path) -> None:
+    if output.is_symlink():
+        raise ValueError("The static output directory cannot be a symlink")
+    if output.exists():
+        output.rename(previous)
+    try:
+        stage.rename(output)
+    except OSError:
+        if previous.exists() and not output.exists():
+            previous.rename(output)
+        raise

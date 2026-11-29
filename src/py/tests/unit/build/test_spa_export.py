@@ -1,0 +1,273 @@
+"""Public static SPA build tests using the browser asset graph."""
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from click.testing import CliRunner
+
+from vertebra.cli.js import js
+
+
+def _project(path: Path, config: str = 'entry = "src/main.ts"') -> None:
+    (path / "src").mkdir()
+    (path / "pyproject.toml").write_text(f"[tool.vertebra]\n{config}\n", encoding="utf-8")
+    (path / "src" / "main.ts").write_text('document.body.dataset.ready = "main";\n', encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize("asset_base", ["./", "/portal"])
+def test_static_cli_builds_hashed_sdk_css_lazy_wasm_and_public_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asset_base: str
+) -> None:
+    _project(tmp_path, f'entry = "src/main.ts"\nasset_base_url = "{asset_base}"')
+    src = tmp_path / "src"
+    (src / "main.ts").write_text(
+        """import { HttpClient } from "@vertebra/client";
+import "./main.css";
+import wasmURL from "./fixture.wasm";
+const config = globalThis.__VERTEBRA_CONFIG__;
+document.body.dataset.wasm = wasmURL;
+document.body.dataset.client = String(new HttpClient({ baseURL: config.apiBaseURL }) instanceof HttpClient);
+void import("./lazy").then(({ useLazy }) => useLazy());
+""",
+        encoding="utf-8",
+    )
+    (src / "lazy.ts").write_text('export function useLazy() { document.body.dataset.lazy = "ready"; }')
+    (src / "main.css").write_text('body { color: #102030; background-image: url("./tile.svg"); }\n')
+    (src / "tile.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>\n')
+    wasm = b"\x00asm\x01\x00\x00\x00"
+    (src / "fixture.wasm").write_bytes(wasm)
+    (tmp_path / "public").mkdir()
+    (tmp_path / "public" / "robots.txt").write_text("User-agent: *\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("API_BASE_URL", raising=False)
+    base = "./" if asset_base == "./" else "/portal/"
+
+    result = CliRunner().invoke(js, ["build", "--target", "static", "--api-base-url", "https://api.example.test/v1"])
+    assert result.exit_code == 0, result.output
+    dist = tmp_path / "dist"
+    index = (dist / "index.html").read_text()
+    assert '<div id="app"></div>' in index
+    assert f'src="{base}vertebra-config.js"' in index
+    assert 'integrity="sha384-' in index
+    assert re.search(rf'href="{re.escape(base)}main-[a-z0-9]{{8}}\.css"', index)
+    root = re.search(r'<script type="module" src="[^\"]*/(?P<entry>main-[a-z0-9]{8}\.js)"', index)
+    assert root is not None
+    assert index.index("vertebra-config.js") < index.index(root["entry"])
+    source = (dist / root["entry"]).read_text()
+    assert "@vertebra/client" not in source
+    css = next(dist.glob("main-*.css")).read_text()
+    assert "#102030" in css and ("data:image/svg+xml" in css or bool(list(dist.glob("tile-*.svg"))))
+    lazy = next(dist.glob("lazy-*.js"))
+    assert f"{base}{lazy.name}" in source
+    emitted_wasm = next(dist.glob("fixture-*.wasm"))
+    assert emitted_wasm.read_bytes() == wasm
+    assert f"{base}{emitted_wasm.name}" in source
+    assert (dist / "robots.txt").read_text() == "User-agent: *\n"
+    runtime = (dist / "vertebra-config.js").read_text()
+    assert '"apiBaseURL":"https://api.example.test/v1"' in runtime
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_api_base_priority_escaping_and_assets_are_independent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _project(tmp_path, 'entry = "src/main.ts"\napi_base_url = "https://configured.example/v1"')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("API_BASE_URL", raising=False)
+    runner = CliRunner()
+    expected = "https://configured.example/v1"
+
+    def export(*args: str) -> tuple[dict[str, str], str]:
+        result = runner.invoke(js, ["build", "--target", "static", *args])
+        assert result.exit_code == 0, result.output
+        output = tmp_path / "dist"
+        assets = {
+            file.name: hashlib.sha256(file.read_bytes()).hexdigest()
+            for file in output.iterdir()
+            if file.name != "vertebra-config.js"
+        }
+        return assets, (output / "vertebra-config.js").read_text()
+
+    original, runtime = export()
+    assert expected in runtime
+    monkeypatch.setenv("API_BASE_URL", "https://environment.example")
+    from_env, runtime = export()
+    assert from_env == original and "https://environment.example" in runtime
+    from_cli, runtime = export("--api-base-url", "https://argument.example/</script><meta>")
+    assert from_cli == original and "https://argument.example/" in runtime
+    assert "</script>" not in runtime and "\\u003c/script\\u003e" in runtime
+    bootstrap = subprocess.run(
+        [
+            "bun",
+            "--eval",
+            'globalThis.__VERTEBRA_CONFIG__ = {apiBaseURL:"http://127.0.0.1:4312"};'
+            'await import("./vertebra-config.js");'
+            "console.log(globalThis.__VERTEBRA_CONFIG__.apiBaseURL);",
+        ],
+        cwd=tmp_path / "dist",
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert bootstrap.stdout.strip() == "http://127.0.0.1:4312"
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_requires_explicit_multi_entry_and_keeps_previous_build_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project(tmp_path, 'entry = ["src/main.ts", "src/second.ts"]')
+    second = tmp_path / "src" / "second.ts"
+    second.write_text('document.body.dataset.page = "second";')
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    build = ["build", "--target", "static"]
+    unselected = runner.invoke(js, build)
+    assert unselected.exit_code != 0 and "--entry" in unselected.output
+    selected = runner.invoke(js, [*build, "--entry", "src/second.ts"])
+    assert selected.exit_code == 0, selected.output
+    previous = (tmp_path / "dist" / "index.html").read_bytes()
+    second.write_text("import './missing-module'\n")
+    failed = runner.invoke(js, [*build, "--entry", "src/second.ts"])
+    assert failed.exit_code != 0 and "missing-module" in failed.output
+    assert (tmp_path / "dist" / "index.html").read_bytes() == previous
+
+
+def test_native_default_build_keeps_legacy_entrypoint_and_validates_static_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    invalid = runner.invoke(js, ["build", "--api-base-url", "https://example.test"])
+    assert invalid.exit_code != 0 and "--target static" in invalid.output
+    for asset_base in ("//evil.example/", "/a/../b/", "https://evil.example", "/%2e%2e/"):
+        result = runner.invoke(js, ["build", "--target", "static", "--asset-base-url", asset_base])
+        assert result.exit_code != 0 and "asset base" in result.output.lower()
+    assert not (tmp_path / "dist").exists()
+    pytest.importorskip("vertebra._bundler")
+    legacy = runner.invoke(js, ["build"])
+    assert legacy.exit_code == 0, legacy.output
+    assert (tmp_path / "dist" / "main.js").is_file()
+    assert not (tmp_path / "dist" / "index.html").exists()
+
+
+@pytest.mark.skipif(
+    not os.getenv("VERTEBRA_TEST_FIREFOX"), reason="Set VERTEBRA_TEST_FIREFOX for the real browser gate"
+)
+@pytest.mark.parametrize(("asset_base", "prefix"), [("./", "/"), ("/portal/", "/portal/")])
+def test_export_runs_and_reloads_in_firefox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asset_base: str, prefix: str
+) -> None:
+    _project(tmp_path, f'entry = "src/main.ts"\nasset_base_url = "{asset_base}"')
+    source = tmp_path / "src"
+    (source / "main.ts").write_text(
+        """import { HttpClient } from "@vertebra/client";
+import "./main.css";
+import wasmURL from "./fixture.wasm";
+const key = "spa-navigated";
+if (!sessionStorage.getItem(key)) {
+  sessionStorage.setItem(key, "yes");
+  if (location.pathname === "/") location.hash = "#/details";
+  else history.pushState({}, "", "details");
+  location.reload();
+} else {
+  const color = getComputedStyle(document.body).color;
+  const image = new Image();
+  image.src = getComputedStyle(document.body).backgroundImage.slice(5, -2);
+  await image.decode();
+  const { instance } = await WebAssembly.instantiateStreaming(fetch(wasmURL));
+  const { lazy } = await import("./lazy");
+  const config = globalThis.__VERTEBRA_CONFIG__;
+  const client = new HttpClient({ baseURL: config.apiBaseURL });
+  const fontCount = (await document.fonts.load("16px VertebraFixture")).length;
+  const proof = [color, image.naturalWidth, instance instanceof WebAssembly.Instance,
+    lazy(), client instanceof HttpClient, fontCount, location.pathname + location.hash];
+  await fetch("/__spa-proof?result=" + encodeURIComponent(JSON.stringify(proof)));
+}
+""",
+        encoding="utf-8",
+    )
+    css = 'body { color: #102030; background-image: url("./tile.svg"); }\n'
+    font = os.getenv("VERTEBRA_TEST_SPA_FONT") or next(
+        (
+            item
+            for item in ("/System/Library/Fonts/Monaco.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+            if Path(item).is_file()
+        ),
+        None,
+    )
+    if font:
+        shutil.copyfile(font, source / "fixture.ttf")
+        css += '@font-face { font-family: VertebraFixture; src: url("./fixture.ttf") format("truetype"); }\n'
+    (source / "main.css").write_text(css)
+    (source / "tile.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" height="2" width="3"/>\n')
+    (source / "fixture.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+    (source / "lazy.ts").write_text('export function lazy() { return "loaded"; }')
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(js, ["build", "--target", "static", "--api-base-url", "/mock-api"])
+    assert result.exit_code == 0, result.output
+    dist = tmp_path / "dist"
+    ready = threading.Event()
+    values: list[str] = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            if parsed.path == "/__spa-proof":
+                values.extend(parse_qs(parsed.query)["result"])
+                ready.set()
+                self.send_response(204)
+                self.end_headers()
+                return
+            if not parsed.path.startswith(prefix):
+                self.send_error(404)
+                return
+            resource = parsed.path.removeprefix(prefix)
+            self.path = f"/{resource or 'index.html'}" if "." in resource else "/index.html"
+            super().do_GET()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=dist)) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        profile = tmp_path / "firefox-profile"
+        profile.mkdir()
+        (profile / "user.js").write_text(
+            'user_pref("app.update.auto", false);\n'
+            'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+            'user_pref("network.captive-portal-service.enabled", false);\n'
+            'user_pref("network.connectivity-service.enabled", false);\n',
+            encoding="utf-8",
+        )
+        with subprocess.Popen(
+            [
+                os.environ["VERTEBRA_TEST_FIREFOX"],
+                "--headless",
+                "--no-remote",
+                "--profile",
+                str(profile),
+                f"http://127.0.0.1:{server.server_port}{prefix}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as browser:
+            try:
+                assert ready.wait(12), "The SPA did not report successful browser navigation and reload"
+            finally:
+                browser.terminate()
+                browser.wait(timeout=5)
+                server.shutdown()
+                thread.join(timeout=5)
+    route = "/#/details" if asset_base == "./" else "/portal/details"
+    assert values == [f'["rgb(16, 32, 48)",3,true,"loaded",true,{int(bool(font))},"{route}"]']

@@ -129,12 +129,25 @@ def install() -> None:
 
 
 @js.command()
-def build() -> None:
-    """Build frontend assets for production."""
+@click.option(
+    "--target", type=click.Choice(("assets", "static")), default="assets", help="Build assets or a static SPA."
+)
+@click.option("--entry", help="Select a configured frontend entry for the static SPA.")
+@click.option("--api-base-url", help="Set the static SPA API endpoint.")
+@click.option("--asset-base-url", help="Set the static SPA asset base path (defaults to ./).")
+def build(target: str, entry: str | None, api_base_url: str | None, asset_base_url: str | None) -> None:
+    """Build frontend assets or export a static SPA for production."""
     project_dir = Path.cwd()
+    if target != "static" and any(value is not None for value in (entry, api_base_url, asset_base_url)):
+        raise CLIError("--entry, --api-base-url, and --asset-base-url require --target static")
 
     try:
         orchestrator = BuildOrchestrator(project_dir)
+        if target == "static":
+            with console.status("Exporting static SPA…"):
+                out = orchestrator.build_static(entry=entry, api_base_url=api_base_url, asset_base_url=asset_base_url)
+            console.success(f"Static SPA exported to {out}")
+            return
         with console.status("Building frontend…"):
             built = orchestrator.build()
         if built:
