@@ -14,4 +14,3 @@ zstd = { version = "=0.14.5", optional = true }
 
 [profile.release]
 strip = "symbols"
-
