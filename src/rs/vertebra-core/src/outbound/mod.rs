@@ -18,5 +18,5 @@ pub use client::{
 };
 pub use eventstream::{EventStreamDecoder, EventStreamMessage};
 pub use lines::{FrameError, LineSplitter, SseDecoder};
-pub use resolve::is_public;
+pub use resolve::{is_non_link_local, is_public};
 pub use sigv4::{SigV4Credentials, sign_headers};

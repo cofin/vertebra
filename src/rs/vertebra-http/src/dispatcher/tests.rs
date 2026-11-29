@@ -857,7 +857,10 @@ async fn oversized_pubsub_message_is_dropped_and_reader_recovers() {
     let pair = Arc::clone(&harness.pair);
     let producer = tokio::task::spawn_blocking(move || {
         publish_pubsub_message(&pair, "room", b"before", None);
-        publish_pubsub_message(&pair, "room", &vec![1u8; 16 * 1024 * 1024 + 1], None);
+        let mut oversized = vec![4, 0, 0, 0];
+        oversized.extend_from_slice(b"room");
+        oversized.resize(vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES + 1, 1);
+        send_pubsub_chunks(&pair, &oversized, pair.max_stream_frame_payload());
         send_pubsub_chunks(&pair, &[1, 0, 0], 16);
         publish_pubsub_message(&pair, "room", b"after", Some("k"));
     });
@@ -1202,6 +1205,10 @@ mod sse_hub_routing {
             std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
+                        worker.deliver_blocking(
+                            publish_frame(TopicOp::new(TopicOpKind::Configure, "t"), b""),
+                            |_, _| true,
+                        );
                         assert_eq!(
                             worker.deliver_blocking(event_frame("t", "1", b"a"), |_, _| true),
                             StreamDelivery::Accepted

@@ -111,6 +111,13 @@ pub type RealtimeGrantSink = Arc<dyn Fn(GrantRecord) -> GrantPut + Send + Sync>;
 /// Distinct discovery paths [`BatchBridge`] holds before a sink is registered.
 const DISCOVERY_PENDING_MAX_PATHS: usize = 64;
 
+/// Discovery sink and the updates published before it was registered, guarded together.
+#[derive(Default)]
+struct DiscoveryState {
+    sink: Option<DiscoverySink>,
+    pending: Vec<DiscoveryUpdate>,
+}
+
 /// Boxed `Send + 'static` future returned by transport-agnostic WebTransport trait methods.
 pub type WebTransportFuture<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;
@@ -316,8 +323,7 @@ pub struct BatchBridge {
     stream_sink: RwLock<Option<StreamSink>>,
     pubsub_sink: RwLock<Option<PubSubSink>>,
     sse_detached: Mutex<VecDeque<String>>,
-    discovery_sink: RwLock<Option<DiscoverySink>>,
-    discovery_pending: Mutex<Vec<DiscoveryUpdate>>,
+    discovery: Mutex<DiscoveryState>,
     realtime_grant_sink: RwLock<Option<RealtimeGrantSink>>,
     webtransport_sink: RwLock<Option<WebTransportSink>>,
     request_notifier: Option<Notifier>,
@@ -380,8 +386,7 @@ impl BatchBridge {
                 stream_sink: RwLock::new(None),
                 pubsub_sink: RwLock::new(None),
                 sse_detached: Mutex::new(VecDeque::new()),
-                discovery_sink: RwLock::new(None),
-                discovery_pending: Mutex::new(Vec::new()),
+                discovery: Mutex::new(DiscoveryState::default()),
                 realtime_grant_sink: RwLock::new(None),
                 webtransport_sink: RwLock::new(None),
                 request_notifier: Notifier::new().ok(),
@@ -574,52 +579,53 @@ impl BatchBridge {
     }
 
     /// Register the discovery document callback and deliver pending updates in insertion order.
+    ///
+    /// The swap and the replay run under the discovery lock, so an update published
+    /// concurrently either joins the replay or reaches the sink after it, never before an
+    /// older pending update. The sink must not call [`Self::publish_discovery`].
     pub fn set_discovery_sink(&self, sink: DiscoverySink) {
-        if let Ok(mut registered) = self.discovery_sink.write() {
-            *registered = Some(Arc::clone(&sink));
-        }
-        let pending = std::mem::take(&mut *self.lock_discovery_pending());
-        for update in pending {
+        let mut state = self.lock_discovery();
+        state.sink = Some(Arc::clone(&sink));
+        for update in std::mem::take(&mut state.pending) {
             sink(update);
         }
     }
 
     /// Clear any registered discovery document callback and drop pending updates.
     pub fn clear_discovery_sink(&self) {
-        if let Ok(mut registered) = self.discovery_sink.write() {
-            *registered = None;
-        }
-        self.lock_discovery_pending().clear();
+        let mut state = self.lock_discovery();
+        state.sink = None;
+        state.pending.clear();
     }
 
-    /// Hand a discovery document to the registered sink without holding the sink lock.
+    /// Hand a discovery document to the registered sink, calling it after releasing the lock.
     ///
     /// Without a sink the update waits for [`Self::set_discovery_sink`], replacing any pending
     /// update for the same path. Returns `false` when the sink rejects the document or the
     /// pending list already holds its maximum of distinct paths.
     pub fn publish_discovery(&self, update: DiscoveryUpdate) -> bool {
-        let sink = self
-            .discovery_sink
-            .read()
-            .ok()
-            .and_then(|registered| registered.clone());
-        if let Some(sink) = sink {
+        let mut state = self.lock_discovery();
+        if let Some(sink) = state.sink.clone() {
+            drop(state);
             return sink(update);
         }
-        let mut pending = self.lock_discovery_pending();
-        if let Some(existing) = pending.iter_mut().find(|held| held.path == update.path) {
+        if let Some(existing) = state
+            .pending
+            .iter_mut()
+            .find(|held| held.path == update.path)
+        {
             *existing = update;
             return true;
         }
-        if pending.len() >= DISCOVERY_PENDING_MAX_PATHS {
+        if state.pending.len() >= DISCOVERY_PENDING_MAX_PATHS {
             return false;
         }
-        pending.push(update);
+        state.pending.push(update);
         true
     }
 
-    fn lock_discovery_pending(&self) -> MutexGuard<'_, Vec<DiscoveryUpdate>> {
-        self.discovery_pending
+    fn lock_discovery(&self) -> MutexGuard<'_, DiscoveryState> {
+        self.discovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -965,8 +971,7 @@ mod tests {
             stream_sink: RwLock::new(None),
             pubsub_sink: RwLock::new(None),
             sse_detached: Mutex::new(VecDeque::new()),
-            discovery_sink: RwLock::new(None),
-            discovery_pending: Mutex::new(Vec::new()),
+            discovery: Mutex::new(DiscoveryState::default()),
             realtime_grant_sink: RwLock::new(None),
             webtransport_sink: RwLock::new(None),
             request_notifier: Notifier::new().ok(),
@@ -1571,8 +1576,7 @@ mod tests {
             stream_sink: RwLock::new(None),
             pubsub_sink: RwLock::new(None),
             sse_detached: Mutex::new(VecDeque::new()),
-            discovery_sink: RwLock::new(None),
-            discovery_pending: Mutex::new(Vec::new()),
+            discovery: Mutex::new(DiscoveryState::default()),
             realtime_grant_sink: RwLock::new(None),
             webtransport_sink: RwLock::new(None),
             request_notifier: Notifier::new().ok(),
@@ -1861,6 +1865,44 @@ mod tests {
         assert!(bridge.publish_discovery(discovery_update("/.well-known/d.json", "\"d1\"")));
         bridge.clear_discovery_sink();
         bridge.set_discovery_sink(Arc::new(|_| panic!("cleared updates are not delivered")));
+    }
+
+    #[test]
+    fn discovery_updates_racing_sink_install_arrive_once_in_order() {
+        const UPDATES: usize = 64;
+        for _ in 0..300 {
+            let bridge = Arc::new(make_bridge());
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let publisher = {
+                let bridge = Arc::clone(&bridge);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for index in 0..UPDATES {
+                        assert!(
+                            bridge.publish_discovery(discovery_update("/p", &index.to_string()))
+                        );
+                    }
+                })
+            };
+            let received: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+            let sink_received = Arc::clone(&received);
+            barrier.wait();
+            bridge.set_discovery_sink(Arc::new(move |update| {
+                sink_received
+                    .lock()
+                    .unwrap()
+                    .push(update.etag.parse().unwrap());
+                true
+            }));
+            publisher.join().unwrap();
+            let received = received.lock().unwrap();
+            assert!(
+                received.windows(2).all(|pair| pair[0] < pair[1]),
+                "out of order: {received:?}"
+            );
+            assert_eq!(received.last(), Some(&(UPDATES - 1)), "lost: {received:?}");
+        }
     }
 
     fn grant_record(digest_byte: u8) -> GrantRecord {

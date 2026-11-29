@@ -1,13 +1,12 @@
 //! Fastpath agentic JSON-RPC classification and schema digest caching.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::RwLock;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 pub const FRAME_KIND_NOTIFICATION: u8 = 0;
 pub const FRAME_KIND_SINGLE_REQUEST: u8 = 1;
@@ -115,6 +114,65 @@ impl<'de> Deserialize<'de> for IdText {
     }
 }
 
+/// A `method` value: the string when it is one, else `None` with the value skipped.
+///
+/// A non-string method still classifies, so callers answer Invalid Request with the id.
+struct MethodText(Option<String>);
+
+impl<'de> Deserialize<'de> for MethodText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MethodVisitor;
+
+        impl<'de> Visitor<'de> for MethodVisitor {
+            type Value = MethodText;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<MethodText, E> {
+                Ok(MethodText(Some(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<MethodText, E> {
+                Ok(MethodText(Some(v)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<MethodText, E> {
+                Ok(MethodText(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<MethodText, E> {
+                Ok(MethodText(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<MethodText, E> {
+                Ok(MethodText(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<MethodText, E> {
+                Ok(MethodText(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<MethodText, E> {
+                Ok(MethodText(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<MethodText, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MethodText(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<MethodText, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(MethodText(None))
+            }
+        }
+
+        deserializer.deserialize_any(MethodVisitor)
+    }
+}
+
 /// Envelope fields of one JSON-RPC object, read without building a value tree.
 struct FrameProbe {
     method: Option<String>,
@@ -141,13 +199,15 @@ impl<'de> Deserialize<'de> for FrameProbe {
                     has_result: false,
                     has_error: false,
                 };
+                let mut has_method = false;
                 while let Some(key) = map.next_key::<EnvelopeKey>()? {
                     match key {
                         EnvelopeKey::Method => {
-                            if probe.method.is_some() {
+                            if has_method {
                                 return Err(de::Error::duplicate_field("method"));
                             }
-                            probe.method = Some(map.next_value::<Cow<'de, str>>()?.into_owned());
+                            has_method = true;
+                            probe.method = map.next_value::<MethodText>()?.0;
                         }
                         EnvelopeKey::Id => {
                             if probe.id.is_some() {
@@ -205,7 +265,7 @@ fn classify_frame(payload: &[u8]) -> Result<FrameClass, String> {
 /// Classify a raw JSON-RPC payload into (frame_kind, Option<method>, Option<id>).
 ///
 /// Reads `method`, `id`, and the presence of `result` and `error`; every other
-/// value is skipped. Payloads of `DETACH_MIN_BYTES` or more parse with the GIL released.
+/// value is skipped. A `method` that is not a string classifies with method `None`. Payloads of `DETACH_MIN_BYTES` or more parse with the GIL released.
 #[pyfunction]
 pub fn classify_jsonrpc_frame(py: Python<'_>, payload: &[u8]) -> PyResult<FrameClass> {
     let classified = if payload.len() >= DETACH_MIN_BYTES {
@@ -404,6 +464,26 @@ mod tests {
                 (FRAME_KIND_SINGLE_REQUEST, None, Some("4".to_owned())),
             ),
             (b"{}", (FRAME_KIND_SINGLE_REQUEST, None, None)),
+            (
+                br#"{"method":1,"id":2}"#,
+                (FRAME_KIND_SINGLE_REQUEST, None, Some("2".to_owned())),
+            ),
+            (
+                br#"{"method":null,"id":"x"}"#,
+                (FRAME_KIND_SINGLE_REQUEST, None, Some("x".to_owned())),
+            ),
+            (
+                br#"{"id":3,"method":{"name":["m"]}}"#,
+                (FRAME_KIND_SINGLE_REQUEST, None, Some("3".to_owned())),
+            ),
+            (
+                br#"{"method":["m"],"id":4}"#,
+                (FRAME_KIND_SINGLE_REQUEST, None, Some("4".to_owned())),
+            ),
+            (
+                br#"{"method":true}"#,
+                (FRAME_KIND_SINGLE_REQUEST, None, None),
+            ),
         ];
         for (payload, expected) in cases {
             assert_eq!(
@@ -426,6 +506,7 @@ mod tests {
             br#"{"method":"m","id":{"a":1}}"#,
             br#"{"method":"m","id":true}"#,
             br#"{"method":"m","method":"n"}"#,
+            br#"{"method":1,"method":"n"}"#,
             br#"{"id":1,"id":1}"#,
             br#"{"result":1,"result":2}"#,
             br#"{"error":null,"error":null}"#,

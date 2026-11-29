@@ -12,10 +12,14 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
-use super::resolve::{AddressDenied, PolicyResolver, is_public};
+use super::resolve::{AddressDenied, PolicyResolver, is_non_link_local, is_public};
 use super::sigv4::{SigV4Credentials, sign_headers};
 
 /// Which resolved addresses a client may connect to.
+///
+/// Every policy other than [`AddressPolicy::Any`] is checked against IP literals in the
+/// request and redirect URLs and against every address the resolver returns, and turns
+/// off environment proxies so the target host is always resolved and checked locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AddressPolicy {
     /// Any address.
@@ -23,14 +27,18 @@ pub enum AddressPolicy {
     Any,
     /// Only globally routable addresses.
     Public,
+    /// Public, private, loopback, and unique-local addresses; refuses link-local
+    /// (including `169.254.169.254` and `fe80::/10`), multicast, unspecified, and broadcast.
+    Private,
 }
 
 impl AddressPolicy {
-    /// Parse `"any"` or `"public"`.
+    /// Parse `"any"`, `"public"`, or `"private"`.
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "any" => Some(Self::Any),
             "public" => Some(Self::Public),
+            "private" => Some(Self::Private),
             _ => None,
         }
     }
@@ -40,11 +48,16 @@ impl AddressPolicy {
         match self {
             Self::Any => "any",
             Self::Public => "public",
+            Self::Private => "private",
         }
     }
 
     pub(crate) fn allows(self, addr: IpAddr) -> bool {
-        self == Self::Any || is_public(addr)
+        match self {
+            Self::Any => true,
+            Self::Public => is_public(addr),
+            Self::Private => is_non_link_local(addr),
+        }
     }
 }
 
@@ -321,7 +334,7 @@ impl OutboundClient {
                 .http2_keep_alive_while_idle(true);
         }
         builder = builder.redirect(redirect_policy(&config));
-        if !config.trust_env {
+        if !config.trust_env || config.address_policy != AddressPolicy::Any {
             builder = builder.no_proxy();
         }
         if !config.http2 {
@@ -342,7 +355,7 @@ impl OutboundClient {
                 builder = builder.add_root_certificate(cert);
             }
         }
-        if config.address_policy == AddressPolicy::Public {
+        if config.address_policy != AddressPolicy::Any {
             builder = builder.dns_resolver(Arc::new(PolicyResolver {
                 policy: config.address_policy,
             }));

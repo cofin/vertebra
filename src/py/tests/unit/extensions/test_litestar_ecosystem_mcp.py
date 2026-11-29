@@ -69,6 +69,16 @@ def test_jsonrpc_frame_accelerator() -> None:
 
 
 @pytest.mark.parametrize(
+    "payload",
+    [b'{"jsonrpc":"2.0","method":1,"id":7}', b'{"jsonrpc":"2.0","method":null,"id":7}', b'{"method":["x"],"id":7}'],
+    ids=["number", "null", "array"],
+)
+def test_jsonrpc_frame_accelerator_non_string_method_keeps_id(payload: bytes) -> None:
+    """A non-string method classifies with method None so the caller can answer Invalid Request with the id."""
+    assert JSONRPCFrameAccelerator.classify(payload) == (1, None, "7")
+
+
+@pytest.mark.parametrize(
     ("payload", "is_call", "is_notification", "is_batch"),
     [
         pytest.param(b'{"jsonrpc":"2.0","method":"tools/call","params":{"id":[1]},"id":1}', True, False, False),

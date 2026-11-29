@@ -965,12 +965,15 @@ impl AssetManager {
                 "application/octet-stream",
             ));
         }
-        let range_header = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        let range = req_headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .filter(|_| self.config.range_requests);
         let accept_enc = req_headers
             .get(header::ACCEPT_ENCODING)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let want_sidecar = self.config.precompressed && range_header.is_none();
+        let want_sidecar = self.config.precompressed && range.is_none();
         let target = match &self.index {
             Some(index) => {
                 self.select_indexed(index, clean, allow_spa_fallback, accept_enc, want_sidecar)?
@@ -1007,7 +1010,6 @@ impl AssetManager {
             ));
         }
 
-        let range = range_header.filter(|_| self.config.range_requests);
         if head_only {
             let plan = match range {
                 None => RangePlan::Full,

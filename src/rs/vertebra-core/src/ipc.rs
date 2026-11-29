@@ -12,23 +12,42 @@ pub const FLAG_SSE_ATTACH: u16 = 1 << 7;
 /// Reserved stream request id that carries worker pub/sub publications to the ingress.
 pub const PUBSUB_STREAM_ID: u64 = u64::MAX - 1;
 
+/// Largest encoded `PUBSUB_STREAM_ID` message; ingress readers drop larger reassembled messages.
+pub const MAX_PUBSUB_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Why [`encode_pubsub_message`] refused a publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PubSubMessageError {
+    /// The topic or idempotency key is longer than `u16::MAX` bytes.
+    #[error("pubsub topic or idempotency key length {0} exceeds {max} bytes", max = u16::MAX)]
+    FieldTooLong(usize),
+    /// The encoded message is longer than [`MAX_PUBSUB_MESSAGE_BYTES`].
+    #[error("pubsub message length {0} exceeds the {MAX_PUBSUB_MESSAGE_BYTES} byte limit")]
+    TooLarge(usize),
+}
+
 /// Encode `[topic_len: u16 LE][key_len: u16 LE][topic][key][payload]` for `PUBSUB_STREAM_ID`.
 ///
-/// Returns the offending byte length when `topic` or `idempotency_key` exceeds `u16::MAX`.
+/// Refuses a topic or idempotency key over `u16::MAX` bytes and a message over
+/// [`MAX_PUBSUB_MESSAGE_BYTES`], which the ingress reader would drop.
 pub fn encode_pubsub_message(
     topic: &str,
     payload: &[u8],
     idempotency_key: Option<&str>,
-) -> Result<Vec<u8>, usize> {
+) -> Result<Vec<u8>, PubSubMessageError> {
     let topic_bytes = topic.as_bytes();
     let key_bytes = idempotency_key.map(str::as_bytes).unwrap_or(&[]);
     if topic_bytes.len() > u16::MAX as usize {
-        return Err(topic_bytes.len());
+        return Err(PubSubMessageError::FieldTooLong(topic_bytes.len()));
     }
     if key_bytes.len() > u16::MAX as usize {
-        return Err(key_bytes.len());
+        return Err(PubSubMessageError::FieldTooLong(key_bytes.len()));
     }
-    let mut message = Vec::with_capacity(4 + topic_bytes.len() + key_bytes.len() + payload.len());
+    let total = 4 + topic_bytes.len() + key_bytes.len() + payload.len();
+    if total > MAX_PUBSUB_MESSAGE_BYTES {
+        return Err(PubSubMessageError::TooLarge(total));
+    }
+    let mut message = Vec::with_capacity(total);
     message.extend_from_slice(&(topic_bytes.len() as u16).to_le_bytes());
     message.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
     message.extend_from_slice(topic_bytes);
@@ -251,13 +270,23 @@ mod tests {
     #[test]
     fn pubsub_message_codec_rejects_oversized_fields_and_malformed_bodies() {
         let long = "x".repeat(u16::MAX as usize + 1);
-        assert_eq!(encode_pubsub_message(&long, b"p", None), Err(long.len()));
+        assert_eq!(
+            encode_pubsub_message(&long, b"p", None),
+            Err(PubSubMessageError::FieldTooLong(long.len()))
+        );
         assert_eq!(
             encode_pubsub_message("t", b"p", Some(&long)),
-            Err(long.len())
+            Err(PubSubMessageError::FieldTooLong(long.len()))
         );
         let at_limit = &long[1..];
         assert!(encode_pubsub_message(at_limit, b"p", Some(at_limit)).is_ok());
+        let fits = vec![0_u8; MAX_PUBSUB_MESSAGE_BYTES - 5];
+        assert!(encode_pubsub_message("t", &fits, None).is_ok());
+        let over = vec![0_u8; MAX_PUBSUB_MESSAGE_BYTES - 4];
+        assert_eq!(
+            encode_pubsub_message("t", &over, None),
+            Err(PubSubMessageError::TooLarge(MAX_PUBSUB_MESSAGE_BYTES + 1))
+        );
 
         let malformed: [&[u8]; 5] = [
             &[],

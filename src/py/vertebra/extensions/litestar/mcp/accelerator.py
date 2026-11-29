@@ -21,6 +21,9 @@ class JSONRPCFrameAccelerator:
     def classify(payload: bytes) -> tuple[int, str | None, str | None]:
         """Classify payload into (frame_kind, method, id).
 
+        ``method`` is ``None`` when the frame has no ``method`` or its value is not a
+        string, so the caller can answer Invalid Request with the frame's id.
+
         Raises:
             ValueError: If the payload is not a JSON object or array, is invalid JSON,
                 repeats an envelope key, or carries an id that is not a string, number, or null.

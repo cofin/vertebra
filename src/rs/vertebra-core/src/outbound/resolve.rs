@@ -36,7 +36,11 @@ pub(crate) struct AddressDenied(pub(crate) String);
 
 impl std::fmt::Display for AddressDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "no public address for host {}", self.0)
+        write!(
+            f,
+            "no address allowed by the address policy for host {}",
+            self.0
+        )
     }
 }
 
@@ -52,6 +56,49 @@ pub fn is_public(addr: IpAddr) -> bool {
         IpAddr::V4(v4) => is_public_v4(v4),
         IpAddr::V6(v6) => is_public_v6(v6),
     }
+}
+
+/// Return whether `addr` is neither link-local, multicast, unspecified, nor broadcast.
+///
+/// Loopback, private, shared (CGNAT), and IPv6 unique-local addresses pass. IPv4-mapped
+/// and -compatible IPv6 forms are checked as their IPv4 address, so
+/// `::ffff:169.254.169.254` is refused like `169.254.169.254`.
+pub fn is_non_link_local(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => is_non_link_local_v4(v4),
+        IpAddr::V6(v6) => match embedded_v4(v6) {
+            Some(v4) => is_non_link_local_v4(v4),
+            None => {
+                !(v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80)
+            }
+        },
+    }
+}
+
+fn is_non_link_local_v4(addr: Ipv4Addr) -> bool {
+    !(addr.is_link_local()
+        || addr.is_unspecified()
+        || addr.is_multicast()
+        || addr.is_broadcast()
+        || addr.octets()[0] == 0)
+}
+
+/// Return the IPv4 address an IPv4-mapped or -compatible IPv6 address carries.
+fn embedded_v4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = addr.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let segments = addr.segments();
+    if segments[..6].iter().all(|s| *s == 0) && !addr.is_loopback() && !addr.is_unspecified() {
+        let [_, _, _, _, _, _, hi, lo] = segments;
+        return Some(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            hi as u8,
+            (lo >> 8) as u8,
+            lo as u8,
+        ));
+    }
+    None
 }
 
 fn is_public_v4(addr: Ipv4Addr) -> bool {
@@ -71,19 +118,10 @@ fn is_public_v4(addr: Ipv4Addr) -> bool {
 }
 
 fn is_public_v6(addr: Ipv6Addr) -> bool {
-    if let Some(v4) = addr.to_ipv4_mapped() {
+    if let Some(v4) = embedded_v4(addr) {
         return is_public_v4(v4);
     }
     let segments = addr.segments();
-    if segments[..6].iter().all(|s| *s == 0) && !addr.is_loopback() && !addr.is_unspecified() {
-        let [_, _, _, _, _, _, hi, lo] = segments;
-        return is_public_v4(Ipv4Addr::new(
-            (hi >> 8) as u8,
-            hi as u8,
-            (lo >> 8) as u8,
-            lo as u8,
-        ));
-    }
     !(addr.is_loopback()
         || addr.is_unspecified()
         || addr.is_multicast()
@@ -97,7 +135,7 @@ fn is_public_v6(addr: Ipv6Addr) -> bool {
 mod tests {
     use std::net::IpAddr;
 
-    use super::is_public;
+    use super::{is_non_link_local, is_public};
     use crate::outbound::testing::{Step, serve};
     use crate::outbound::{
         AddressPolicy, OutboundClient, OutboundClientConfig, OutboundError, OutboundRequest,
@@ -138,6 +176,39 @@ mod tests {
         for (text, expected) in cases {
             let addr: IpAddr = text.parse().expect("address");
             assert_eq!(is_public(addr), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn is_non_link_local_table() {
+        let cases = [
+            ("8.8.8.8", true),
+            ("127.0.0.1", true),
+            ("10.0.0.5", true),
+            ("172.16.3.4", true),
+            ("192.168.1.1", true),
+            ("100.64.0.1", true),
+            ("169.254.169.254", false),
+            ("169.254.0.1", false),
+            ("0.0.0.0", false),
+            ("0.1.2.3", false),
+            ("224.0.0.1", false),
+            ("239.255.255.250", false),
+            ("255.255.255.255", false),
+            ("::1", true),
+            ("fd12:3456::1", true),
+            ("2606:4700:4700::1111", true),
+            ("::", false),
+            ("fe80::1", false),
+            ("febf::1", false),
+            ("ff02::1", false),
+            ("::ffff:169.254.169.254", false),
+            ("::ffff:10.1.2.3", true),
+            ("::169.254.169.254", false),
+        ];
+        for (text, expected) in cases {
+            let addr: IpAddr = text.parse().expect("address");
+            assert_eq!(is_non_link_local(addr), expected, "{text}");
         }
     }
 

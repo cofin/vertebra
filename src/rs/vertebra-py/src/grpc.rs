@@ -2,12 +2,14 @@
 //! response headers once, and ends the call with HTTP/2 trailers in both runtime
 //! topologies.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use vertebra_core::bridge::StreamDelivery;
 use vertebra_core::grpc::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GRPC_HEADER_LEN, GrpcStatus, parse_grpc_timeout,
@@ -75,9 +77,27 @@ pub struct GrpcResponseStream {
     max_message_bytes: usize,
     state: AtomicU8,
     messages_sent: AtomicU64,
+    /// Held by the first submit until its headers frame is submitted, so a concurrent
+    /// send or finish cannot submit a frame ahead of the headers.
+    first_submit: Mutex<()>,
+    headers_submitted: AtomicBool,
 }
 
 impl GrpcResponseStream {
+    /// Hold the first-submit lock until the headers frame has been submitted.
+    ///
+    /// Returns `None` once headers went out. Waiting detaches from the interpreter.
+    fn first_submit_guard(&self, py: Python<'_>) -> Option<MutexGuard<'_, ()>> {
+        if self.headers_submitted.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(
+            self.first_submit
+                .lock_py_attached(py)
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
     fn check_sendable(&self, len: usize) -> PyResult<()> {
         match self.state.load(Ordering::Acquire) {
             STATE_FINISHED => {
@@ -124,6 +144,7 @@ impl GrpcResponseStream {
     /// Send one message, and the OK trailers after it when `finish` is set.
     fn submit_message(&self, py: Python<'_>, payload: &[u8], finish: bool) -> PyResult<()> {
         self.check_sendable(payload.len())?;
+        let _first_submit = self.first_submit_guard(py);
         let first = self
             .state
             .compare_exchange(
@@ -177,8 +198,11 @@ impl GrpcResponseStream {
         let frames = [message, end];
         let parts = if finish { &frames[..] } else { &frames[..1] };
         let delivery =
-            ResponseSubmitter::submit_stream_frames_inner(py, self.request_id, HTTP_OK, parts)?;
-        if delivery == StreamDelivery::Closed {
+            ResponseSubmitter::submit_stream_frames_inner(py, self.request_id, HTTP_OK, parts);
+        if first {
+            self.headers_submitted.store(true, Ordering::Release);
+        }
+        if delivery? == StreamDelivery::Closed {
             self.mark_peer_closed();
             return Err(PyConnectionResetError::new_err("stream closed by peer"));
         }
@@ -207,10 +231,14 @@ impl GrpcResponseStream {
             max_message_bytes,
             state: AtomicU8::new(STATE_OPEN),
             messages_sent: AtomicU64::new(0),
+            first_submit: Mutex::new(()),
+            headers_submitted: AtomicBool::new(false),
         }
     }
 
     /// Frame and send one serialized message; the first call also sends response headers.
+    ///
+    /// A call racing the first one waits until the headers frame is submitted.
     ///
     /// Raises:
     ///     ValueError: The message exceeds ``max_message_bytes``.
@@ -245,6 +273,7 @@ impl GrpcResponseStream {
                 "gRPC status {status} is outside 0 through 16"
             )));
         };
+        let _first_submit = self.first_submit_guard(py);
         let previous = loop {
             let current = self.state.load(Ordering::Acquire);
             match current {
@@ -291,6 +320,9 @@ impl GrpcResponseStream {
         };
         let result =
             ResponseSubmitter::submit_stream_frames_inner(py, self.request_id, HTTP_OK, parts);
+        if previous == STATE_OPEN {
+            self.headers_submitted.store(true, Ordering::Release);
+        }
         closed_streams::forget_stream(self.request_id);
         result.map(|_| ())
     }

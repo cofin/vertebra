@@ -659,6 +659,28 @@ def test_grpc_response_stream_streams_then_finishes_with_status(stream_capture: 
     assert stream.messages_sent == 3
 
 
+def test_grpc_response_stream_concurrent_first_sends_put_headers_first(stream_capture: StreamCapture) -> None:
+    """A send racing the first send waits until the headers frame is submitted."""
+    stream = GrpcResponseStream(14)
+    racer = threading.Thread(target=stream.send, args=(b"second",))
+    recorded = stream_capture.frames
+
+    def sink(req_id: int, status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
+        if flags == _FIRST:
+            racer.start()
+            time.sleep(0.2)
+        recorded.append((req_id, status, flags, dict(headers), body))
+        return True
+
+    _set_stream_sink(sink)
+    stream.send(b"first")
+    racer.join(5)
+    assert [(frame[2], frame[4]) for frame in recorded] == [
+        (_FIRST, _lpm(b"first")),
+        (STREAM_FLAG_STREAMING, _lpm(b"second")),
+    ]
+
+
 def test_grpc_response_stream_finish_without_messages_sends_headers_first(stream_capture: StreamCapture) -> None:
     """An error before any message goes out as a headers frame, then trailers."""
     stream = GrpcResponseStream(9)

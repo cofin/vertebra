@@ -32,10 +32,7 @@ use crate::dispatcher::Dispatcher;
 pub use vertebra_core::ipc::{
     FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,
 };
-use vertebra_core::ipc::{PUBSUB_STREAM_ID, decode_pubsub_message};
-
-/// Largest reassembled `PUBSUB_STREAM_ID` message a reader accepts from one worker.
-const MAX_PUBSUB_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+use vertebra_core::ipc::{MAX_PUBSUB_MESSAGE_BYTES, PUBSUB_STREAM_ID, decode_pubsub_message};
 
 /// Reassembles one worker's `PUBSUB_STREAM_ID` chunks into whole publications.
 #[derive(Default)]

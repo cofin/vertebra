@@ -243,6 +243,7 @@ mod scoped {
     #[tokio::test]
     async fn cursor_replay_sends_entries_after_cursor() {
         let hub = hub();
+        configure(&hub, "t", "", 0);
         for (id, data) in [("1", b"a"), ("2", b"b"), ("3", b"c")] {
             event(&hub, "t", id, data);
         }
@@ -259,6 +260,7 @@ mod scoped {
     #[tokio::test]
     async fn missing_cursor_sends_exceeded_frame_and_ends() {
         let hub = hub();
+        configure(&hub, "t", "", 0);
         event(&hub, "t", "1", b"a");
         for custom in [&b"event: gone\ndata: {}\n\n"[..], &b""[..]] {
             let mut req = AttachRequest::new("t");
@@ -387,6 +389,7 @@ mod scoped {
     #[tokio::test]
     async fn end_keeps_ring_and_close_drops_topic() {
         let hub = hub();
+        configure(&hub, "t", "", 0);
         event(&hub, "t", "1", b"a");
         let mut rx = stream(hub.attach(AttachRequest::new("t")));
         kind(&hub, "t", TopicOpKind::End);
@@ -424,6 +427,7 @@ mod scoped {
     #[tokio::test]
     async fn prelude_precedes_replay_and_live() {
         let hub = hub();
+        configure(&hub, "t", "", 0);
         event(&hub, "t", "1", b"old");
         let mut req = AttachRequest::new("t");
         req.replay = ReplayMode::Retained;
@@ -475,6 +479,7 @@ mod scoped {
     #[tokio::test]
     async fn late_lower_seq_is_delivered_once_and_replayed_in_seq_order() {
         let hub = hub();
+        configure(&hub, "t", "", 0);
         sequenced(&hub, "t", 1, b"one");
         let mut live = stream(hub.attach(AttachRequest::new("t")));
         sequenced(&hub, "t", 3, b"relayed");
@@ -502,6 +507,7 @@ mod scoped {
     #[tokio::test]
     async fn hole_left_at_attach_is_filled_live_but_seq_below_window_is_dropped() {
         let hub = hub();
+        configure(&hub, "t", "", 0);
         sequenced(&hub, "t", 1, b"one");
         sequenced(&hub, "t", 3, b"three");
         let mut live = stream(hub.attach(AttachRequest::new("t")));
@@ -547,6 +553,7 @@ mod scoped {
     #[tokio::test]
     async fn attach_owner_must_match_and_empty_owner_is_claimed() {
         let hub = hub();
+        configure(&hub, "t", "", 0);
         event(&hub, "t", "1", b"x");
         let mut req = AttachRequest::new("t");
         req.owner = "alice";
@@ -683,6 +690,7 @@ mod scoped {
         event(&hub, "a", "1", b"x");
         tokio::time::sleep(Duration::from_millis(5)).await;
         let _b = stream(hub.attach(AttachRequest::new("b")));
+        configure(&hub, "c", "", 0);
         event(&hub, "c", "1", b"x");
         assert_eq!(hub.scoped_topic_count(), 2);
         let _c = stream(hub.attach(AttachRequest::new("c")));
@@ -692,6 +700,56 @@ mod scoped {
             hub.attach(AttachRequest::new("e")),
             AttachOutcome::Rejected { status: 503, .. }
         ));
+    }
+
+    fn configure(hub: &SseHub, topic: &str, owner: &str, capacity: u32) {
+        let mut op = TopicOp::new(TopicOpKind::Configure, topic);
+        op.owner = owner;
+        op.replay_capacity = capacity;
+        hub.apply(op, Bytes::new());
+    }
+
+    #[tokio::test]
+    async fn recreated_topic_cannot_be_claimed_by_another_owner() {
+        let hub = hub();
+        configure(&hub, "t", "alice", 0);
+        event(&hub, "t", "1", b"a");
+        assert_eq!(hub.sweep(Instant::now() + Duration::from_secs(7200)), 1);
+        event(&hub, "t", "2", b"secret");
+        let mut req = AttachRequest::new("t");
+        req.owner = "bob";
+        req.replay = ReplayMode::Retained;
+        assert!(matches!(hub.attach(req), AttachOutcome::NotFound));
+        configure(&hub, "t", "alice", 0);
+        let mut req = AttachRequest::new("t");
+        req.owner = "bob";
+        assert!(matches!(hub.attach(req), AttachOutcome::NotFound));
+        let mut req = AttachRequest::new("t");
+        req.owner = "alice";
+        req.replay = ReplayMode::Retained;
+        let mut rx = stream(hub.attach(req));
+        assert_eq!(next(&mut rx).await.unwrap(), frame("2", b"secret"));
+    }
+
+    #[tokio::test]
+    async fn configure_claims_ownerless_topic_and_applies_capacity() {
+        let hub = hub();
+        let _first = stream(hub.attach(AttachRequest::new("t")));
+        configure(&hub, "t", "alice", 2);
+        for id in ["1", "2", "3"] {
+            event(&hub, "t", id, b"x");
+        }
+        let mut req = AttachRequest::new("t");
+        req.owner = "bob";
+        assert!(matches!(hub.attach(req), AttachOutcome::NotFound));
+        let mut req = AttachRequest::new("t");
+        req.owner = "alice";
+        req.replay = ReplayMode::Retained;
+        let mut rx = stream(hub.attach(req));
+        assert_eq!(
+            &next(&mut rx).await.unwrap()[..],
+            SSE_DEFAULT_EXCEEDED_FRAME
+        );
     }
 
     #[tokio::test]

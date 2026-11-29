@@ -117,6 +117,17 @@ async def test_stream_next_events_decodes_sse_across_chunk_splits() -> None:
     assert events == [(None, "é\nx"), ("done", "[DONE]")]
 
 
+async def test_stream_read_cancelled_then_retried_returns_whole_body() -> None:
+    async with WireServer(lambda _: WireResponse(chunks=(b"one", b"two", b"three"), delay_s=0.2)) as server:
+        client = AsyncHttpClient(trust_env=False)
+        stream = await client.stream("GET", f"{server.url}/")
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(stream.read(), timeout=0.3)
+        await asyncio.sleep(0.05)
+        body = await asyncio.wait_for(stream.read(), timeout=5)
+    assert body == b"onetwothree"
+
+
 async def test_stream_close_stops_server_write() -> None:
     async with WireServer(lambda _: WireResponse(chunks=(b"a",), hold_open=True)) as server:
         client = AsyncHttpClient(trust_env=False)
@@ -172,6 +183,33 @@ async def test_public_address_policy_rejects_loopback() -> None:
         with pytest.raises(HttpAddressDeniedError):
             await client.request("GET", f"http://localhost:{server.port}/")
     assert server.requests == []
+
+
+async def test_restricted_address_policies_ignore_env_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with WireServer(_echo) as proxy, WireServer(_echo) as target:
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            monkeypatch.setenv(name, proxy.url)
+        for name in ("NO_PROXY", "no_proxy", "REQUEST_METHOD"):
+            monkeypatch.delenv(name, raising=False)
+        proxied = await AsyncHttpClient(address_policy="any").request("GET", "http://upstream.invalid/")
+        assert proxied.status == 201
+        assert len(proxy.requests) == 1
+
+        public = AsyncHttpClient(address_policy="public")
+        with pytest.raises(HttpAddressDeniedError):
+            await public.request("GET", f"http://localhost:{target.port}/")
+
+        private = AsyncHttpClient(address_policy="private")
+        assert private.address_policy == "private"
+        assert (await private.request("GET", f"http://localhost:{target.port}/")).status == 201
+        for url in ("http://169.254.169.254/latest/meta-data/", "http://[fe80::1]/", "http://224.0.0.1/"):
+            with pytest.raises(HttpAddressDeniedError):
+                await private.request("GET", url)
+        sync_private = SyncHttpClient(address_policy="private")
+        with pytest.raises(HttpAddressDeniedError):
+            sync_private.request("GET", "http://169.254.169.254/")
+    assert len(proxy.requests) == 1
+    assert len(target.requests) == 1
 
 
 async def test_cancelled_request_releases_permit() -> None:
@@ -244,7 +282,7 @@ async def test_stub_requester_satisfies_protocols() -> None:
     ("kwargs", "message"),
     [
         ({"timeout_s": 0.0}, "timeout_s"),
-        ({"address_policy": "private"}, "address_policy"),
+        ({"address_policy": "internal"}, "address_policy"),
         ({"ca_certificates": b"not a pem"}, "certificate"),
     ],
 )

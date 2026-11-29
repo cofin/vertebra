@@ -576,7 +576,10 @@ struct ScopedRing {
 struct ScopedTopic {
     owner: Mutex<Box<str>>,
     ring: RwLock<ScopedRing>,
-    capacity: usize,
+    capacity: AtomicUsize,
+    /// Set by `Configure` or by an attach that creates the topic; a topic an event
+    /// recreated after removal stays unconfigured and refuses attaches.
+    configured: AtomicBool,
     evicted: AtomicBool,
     closed: AtomicBool,
     dropped: AtomicBool,
@@ -587,7 +590,14 @@ struct ScopedTopic {
 }
 
 impl ScopedTopic {
-    fn new(owner: &str, capacity: usize, idle_ttl_ms: u64, queue: usize, now_ms: u64) -> Self {
+    fn new(
+        owner: &str,
+        capacity: usize,
+        idle_ttl_ms: u64,
+        queue: usize,
+        now_ms: u64,
+        configured: bool,
+    ) -> Self {
         let (tx, _) = broadcast::channel(queue.max(16));
         Self {
             owner: Mutex::new(owner.into()),
@@ -595,7 +605,8 @@ impl ScopedTopic {
                 entries: VecDeque::with_capacity(capacity.min(64)),
                 applied: SeqWindow::default(),
             }),
-            capacity,
+            capacity: AtomicUsize::new(capacity),
+            configured: AtomicBool::new(configured),
             evicted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
@@ -604,6 +615,19 @@ impl ScopedTopic {
             idle_ttl_ms: AtomicU64::new(idle_ttl_ms),
             subscribers: AtomicUsize::new(0),
         }
+    }
+
+    /// Apply a `Configure` to an existing topic: claim it for `owner` when it has none,
+    /// resize its ring when `capacity` is non-zero, and mark it configured.
+    fn configure(&self, owner: &str, capacity: u32) {
+        let mut current = self.owner.lock().expect("sse topic owner lock");
+        if current.is_empty() && !owner.is_empty() {
+            *current = owner.into();
+        }
+        if capacity != 0 {
+            self.capacity.store(capacity as usize, Ordering::Relaxed);
+        }
+        self.configured.store(true, Ordering::Release);
     }
 
     /// Return retained entries `seen` has not recorded, and whether entries it missed were evicted.
@@ -632,7 +656,12 @@ struct ScopedState {
     pending: Mutex<VecDeque<(Box<str>, Box<str>)>>,
     dropped_ops: AtomicU64,
     epoch: Instant,
+    #[cfg(test)]
+    attach_hook: Mutex<Option<AttachHook>>,
 }
+
+#[cfg(test)]
+type AttachHook = Box<dyn Fn(&ScopedState) + Send + Sync>;
 
 impl ScopedState {
     fn new(config: SseHubConfig) -> Self {
@@ -644,6 +673,8 @@ impl ScopedState {
             pending: Mutex::new(VecDeque::new()),
             dropped_ops: AtomicU64::new(0),
             epoch: Instant::now(),
+            #[cfg(test)]
+            attach_hook: Mutex::new(None),
         }
     }
 
@@ -660,13 +691,14 @@ impl ScopedState {
     }
 
     /// Return the topic, creating it when absent. `None` means the map is full and
-    /// no idle topic could be evicted.
+    /// no idle topic could be evicted. `configured` applies only to a created topic.
     fn topic(
         &self,
         name: &str,
         owner: &str,
         capacity: u32,
         idle_ttl_ms: u32,
+        configured: bool,
     ) -> Option<Arc<ScopedTopic>> {
         if let Some(existing) = self.topics.get(name) {
             return Some(Arc::clone(existing.value()));
@@ -696,10 +728,41 @@ impl ScopedState {
                         ttl,
                         self.config.subscriber_queue,
                         now_ms,
+                        configured,
                     ))
                 })
                 .value(),
         ))
+    }
+
+    /// Count a new subscriber on `name`, creating the topic for `owner` when absent.
+    ///
+    /// The count is taken while the map shard is read-locked, so a concurrent
+    /// `remove_if` whose predicate requires zero subscribers either runs first,
+    /// and the next lookup creates a fresh topic, or sees this subscriber.
+    fn acquire(&self, name: &str, owner: &str) -> Acquired {
+        loop {
+            if let Some(entry) = self.topics.get(name) {
+                let topic = entry.value();
+                if !topic.configured.load(Ordering::Acquire) {
+                    return Acquired::NotFound;
+                }
+                let mut current = topic.owner.lock().expect("sse topic owner lock");
+                if current.is_empty() {
+                    if !owner.is_empty() {
+                        *current = owner.into();
+                    }
+                } else if **current != *owner {
+                    return Acquired::NotFound;
+                }
+                drop(current);
+                topic.subscribers.fetch_add(1, Ordering::AcqRel);
+                return Acquired::Topic(Arc::clone(topic));
+            }
+            if self.topic(name, owner, 0, 0, true).is_none() {
+                return Acquired::Full;
+            }
+        }
     }
 
     fn evict_one_idle(&self) -> bool {
@@ -776,6 +839,12 @@ impl ScopedState {
             }
         }
     }
+}
+
+enum Acquired {
+    Topic(Arc<ScopedTopic>),
+    NotFound,
+    Full,
 }
 
 /// Releases a scoped subscription's counts and reports its detach when its task ends.
@@ -947,8 +1016,9 @@ impl SseHub {
         match op.kind {
             TopicOpKind::Configure => {
                 if let Some(topic) =
-                    state.topic(op.topic, op.owner, op.replay_capacity, op.idle_ttl_ms)
+                    state.topic(op.topic, op.owner, op.replay_capacity, op.idle_ttl_ms, true)
                 {
+                    topic.configure(op.owner, op.replay_capacity);
                     if op.idle_ttl_ms != 0 {
                         topic
                             .idle_ttl_ms
@@ -970,7 +1040,7 @@ impl SseHub {
                 state.remove_if(op.topic, |_| true);
             }
             TopicOpKind::Event | TopicOpKind::Terminal => {
-                let Some(topic) = state.topic(op.topic, "", 0, 0) else {
+                let Some(topic) = state.topic(op.topic, "", 0, 0, false) else {
                     return;
                 };
                 let terminal = op.kind == TopicOpKind::Terminal;
@@ -1001,7 +1071,8 @@ impl SseHub {
                     terminal,
                     pause: op.pause,
                 });
-                if ring.entries.len() >= topic.capacity {
+                let capacity = topic.capacity.load(Ordering::Relaxed).max(1);
+                while ring.entries.len() >= capacity {
                     ring.entries.pop_front();
                     topic.evicted.store(true, Ordering::Release);
                 }
@@ -1043,30 +1114,24 @@ impl SseHub {
             }
             *slot += 1;
         }
-        let Some(topic) = state.topic(request.topic, request.owner, 0, 0) else {
-            if let Some(key) = &owner_key {
-                state.release_owner(key);
-            }
-            return AttachOutcome::Rejected {
-                status: 503,
-                body: Bytes::from_static(CAP_REJECT_BODY),
-            };
-        };
-        {
-            let mut owner = topic.owner.lock().expect("sse topic owner lock");
-            if owner.is_empty() {
-                if !request.owner.is_empty() {
-                    *owner = request.owner.into();
-                }
-            } else if **owner != *request.owner {
-                drop(owner);
+        let topic = match state.acquire(request.topic, request.owner) {
+            Acquired::Topic(topic) => topic,
+            Acquired::NotFound => {
                 if let Some(key) = &owner_key {
                     state.release_owner(key);
                 }
                 return AttachOutcome::NotFound;
             }
-        }
-        topic.subscribers.fetch_add(1, Ordering::AcqRel);
+            Acquired::Full => {
+                if let Some(key) = &owner_key {
+                    state.release_owner(key);
+                }
+                return AttachOutcome::Rejected {
+                    status: 503,
+                    body: Bytes::from_static(CAP_REJECT_BODY),
+                };
+            }
+        };
         topic
             .last_activity_ms
             .store(state.now_ms(), Ordering::Relaxed);
@@ -1083,10 +1148,15 @@ impl SseHub {
         } else {
             Bytes::copy_from_slice(request.exceeded_frame)
         };
+        #[cfg(test)]
+        if let Some(hook) = state.attach_hook.lock().expect("attach hook").as_ref() {
+            hook(state);
+        }
         let rx = topic.tx.subscribe();
         let plan = {
             let ring = topic.ring.read().expect("sse ring read lock");
-            let closed = topic.closed.load(Ordering::Acquire);
+            let closed =
+                topic.closed.load(Ordering::Acquire) || topic.dropped.load(Ordering::Acquire);
             let evicted = topic.evicted.load(Ordering::Acquire);
             let (start, gap) = if request.resume_seq > 0 {
                 let gap = ring
@@ -1321,4 +1391,41 @@ pub fn encode_frame(id: &str, event: &str, data: &[&[u8]], dst: &mut BytesMut) {
         }
     }
     dst.extend_from_slice(b"\n\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn configure(hub: &SseHub, topic: &str) {
+        hub.apply(TopicOp::new(TopicOpKind::Configure, topic), Bytes::new());
+    }
+
+    #[tokio::test]
+    async fn attach_racing_idle_removal_keeps_subscriber_on_live_topic() {
+        let hub = SseHub::with_config(SseHubConfig {
+            heartbeat_interval: Duration::from_secs(60),
+            ..SseHubConfig::default()
+        });
+        configure(&hub, "t");
+        *hub.scoped.attach_hook.lock().unwrap() = Some(Box::new(|state: &ScopedState| {
+            state.remove_if("t", |topic| topic.subscribers.load(Ordering::Acquire) == 0);
+        }));
+        let AttachOutcome::Stream(mut rx) = hub.attach(AttachRequest::new("t")) else {
+            panic!("expected stream");
+        };
+        *hub.scoped.attach_hook.lock().unwrap() = None;
+        let mut op = TopicOp::new(TopicOpKind::Event, "t");
+        op.id = "1";
+        hub.apply(op, Bytes::from_static(b"live"));
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("subscriber receives the next event")
+            .expect("stream open")
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(&frame[..], b"id: 1\ndata: live\n\n");
+        assert_eq!(hub.scoped_topic_count(), 1);
+    }
 }

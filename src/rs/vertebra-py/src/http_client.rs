@@ -149,8 +149,9 @@ fn build_config(
         default_headers: extract_headers(default_headers)?,
         trust_env,
         ca_certificates,
-        address_policy: AddressPolicy::parse(address_policy)
-            .ok_or_else(|| PyValueError::new_err("address_policy must be \"any\" or \"public\""))?,
+        address_policy: AddressPolicy::parse(address_policy).ok_or_else(|| {
+            PyValueError::new_err("address_policy must be \"any\", \"public\", or \"private\"")
+        })?,
         user_agent,
     })
 }
@@ -303,6 +304,8 @@ struct StreamShared {
     mode: AtomicU8,
     waiting: AtomicBool,
     max_response_bytes: usize,
+    /// Body bytes `read` drained so far; a cancelled `read` leaves them for the next call.
+    partial: Mutex<Vec<u8>>,
 }
 
 struct WaitGuard(Arc<StreamShared>);
@@ -394,6 +397,7 @@ impl PyHttpResponseStream {
                 mode: AtomicU8::new(MODE_UNSET),
                 waiting: AtomicBool::new(false),
                 max_response_bytes,
+                partial: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -516,11 +520,11 @@ impl PyHttpResponseStream {
             py,
             async move {
                 let _guard = guard;
-                let mut body = Vec::new();
                 loop {
                     let chunks = shared.pump.wait().await?;
+                    let mut body = shared.partial.lock().unwrap_or_else(|e| e.into_inner());
                     if chunks.is_empty() {
-                        return Ok(body);
+                        return Ok(std::mem::take(&mut *body));
                     }
                     for chunk in chunks {
                         if body.len() + chunk.len() > shared.max_response_bytes {
@@ -684,6 +688,14 @@ macro_rules! client_methods {
 }
 
 /// Pooled asynchronous HTTP client shared across event loops.
+///
+/// `address_policy` limits the addresses the client connects to: `"any"` (default),
+/// `"public"` (globally routable only), or `"private"` (also private and loopback, but
+/// never link-local such as `169.254.169.254`, multicast, unspecified, or broadcast).
+/// The policy applies to IP literals, resolved addresses, and redirect targets. Under
+/// `"public"` and `"private"` the client ignores `HTTP_PROXY`, `HTTPS_PROXY`, and
+/// `ALL_PROXY` even when `trust_env` is true, because a proxy would resolve the target
+/// host outside the policy.
 #[pyclass(
     name = "AsyncHttpClient",
     module = "vertebra._vertebra",
@@ -799,6 +811,14 @@ client_methods!(PyAsyncHttpClient {
 );
 
 /// Pooled blocking HTTP client; releases the GIL while waiting.
+///
+/// `address_policy` limits the addresses the client connects to: `"any"` (default),
+/// `"public"` (globally routable only), or `"private"` (also private and loopback, but
+/// never link-local such as `169.254.169.254`, multicast, unspecified, or broadcast).
+/// The policy applies to IP literals, resolved addresses, and redirect targets. Under
+/// `"public"` and `"private"` the client ignores `HTTP_PROXY`, `HTTPS_PROXY`, and
+/// `ALL_PROXY` even when `trust_env` is true, because a proxy would resolve the target
+/// host outside the policy.
 #[pyclass(
     name = "SyncHttpClient",
     module = "vertebra._vertebra",

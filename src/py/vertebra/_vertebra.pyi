@@ -2322,7 +2322,16 @@ class ProviderStream:
 
 @final
 class AsyncHttpClient:
-    """Pooled asynchronous HTTP client shared across event loops."""
+    """Pooled asynchronous HTTP client shared across event loops.
+
+    ``address_policy`` limits the addresses the client connects to: ``"any"`` (default),
+    ``"public"`` (globally routable only), or ``"private"`` (also private and loopback, but
+    never link-local such as ``169.254.169.254``, multicast, unspecified, or broadcast).
+    The policy applies to IP literals, resolved addresses, and redirect targets. Under
+    ``"public"`` and ``"private"`` the client ignores ``HTTP_PROXY``, ``HTTPS_PROXY``, and
+    ``ALL_PROXY`` even when ``trust_env`` is true, because a proxy would resolve the target
+    host outside the policy.
+    """
 
     def __new__(
         cls,
@@ -2343,13 +2352,13 @@ class AsyncHttpClient:
         default_headers: _Headers | None = None,
         trust_env: bool = True,
         ca_certificates: bytes | None = None,
-        address_policy: Literal["any", "public"] = "any",
+        address_policy: Literal["any", "public", "private"] = "any",
         user_agent: str | None = None,
     ) -> Self: ...
     @property
     def closed(self) -> bool: ...
     @property
-    def address_policy(self) -> Literal["any", "public"]: ...
+    def address_policy(self) -> Literal["any", "public", "private"]: ...
     @property
     def follow_redirects(self) -> bool: ...
     def request(
@@ -2388,7 +2397,16 @@ class AsyncHttpClient:
 
 @final
 class SyncHttpClient:
-    """Pooled blocking HTTP client; releases the GIL while waiting."""
+    """Pooled blocking HTTP client; releases the GIL while waiting.
+
+    ``address_policy`` limits the addresses the client connects to: ``"any"`` (default),
+    ``"public"`` (globally routable only), or ``"private"`` (also private and loopback, but
+    never link-local such as ``169.254.169.254``, multicast, unspecified, or broadcast).
+    The policy applies to IP literals, resolved addresses, and redirect targets. Under
+    ``"public"`` and ``"private"`` the client ignores ``HTTP_PROXY``, ``HTTPS_PROXY``, and
+    ``ALL_PROXY`` even when ``trust_env`` is true, because a proxy would resolve the target
+    host outside the policy.
+    """
 
     def __new__(
         cls,
@@ -2409,13 +2427,13 @@ class SyncHttpClient:
         default_headers: _Headers | None = None,
         trust_env: bool = True,
         ca_certificates: bytes | None = None,
-        address_policy: Literal["any", "public"] = "any",
+        address_policy: Literal["any", "public", "private"] = "any",
         user_agent: str | None = None,
     ) -> Self: ...
     @property
     def closed(self) -> bool: ...
     @property
-    def address_policy(self) -> Literal["any", "public"]: ...
+    def address_policy(self) -> Literal["any", "public", "private"]: ...
     @property
     def follow_redirects(self) -> bool: ...
     def request(

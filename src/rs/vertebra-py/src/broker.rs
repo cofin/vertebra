@@ -137,9 +137,20 @@ pub(crate) fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> 
 }
 
 /// Read the `region_id` of the lease header that `fd` maps, or `0` when the header is not a broker header.
+///
+/// An object shorter than the header returns `0` without mapping it, because reading a
+/// mapped page past the end of the object raises `SIGBUS`.
 #[cfg(unix)]
 fn peek_lease_region_id(fd: i32) -> u64 {
     let header_len = std::mem::size_of::<vertebra_core::broker::ShmLeaseHeader>();
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat`.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `stat` points to initialized stack memory for `fstat`.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0
+        || u64::try_from(stat.st_size).map_or(true, |len| len < header_len as u64)
+    {
+        return 0;
+    }
     // SAFETY: a read-only shared mapping of `header_len` bytes at offset 0; failure returns `MAP_FAILED`.
     let ptr = unsafe {
         libc::mmap(
@@ -173,6 +184,16 @@ fn peek_lease_region_id(fd: i32) -> u64 {
     }
 }
 
+/// Encode a worker publication for `PUBSUB_STREAM_ID`, refusing one the ingress reader would drop.
+fn shm_pubsub_message(
+    topic: &str,
+    payload: &[u8],
+    idempotency_key: Option<&str>,
+) -> PyResult<Vec<u8>> {
+    vertebra_core::ipc::encode_pubsub_message(topic, payload, idempotency_key)
+        .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
 fn pubsub_publish_bytes(
     py: Python<'_>,
     topic: &str,
@@ -185,13 +206,7 @@ fn pubsub_publish_bytes(
     }
 
     if is_shm && crate::transport::shm_transport_initialized() {
-        let message = vertebra_core::ipc::encode_pubsub_message(topic, payload, idempotency_key)
-            .map_err(|len| {
-                PyValueError::new_err(format!(
-                    "pubsub topic or idempotency key length {len} exceeds {} bytes",
-                    u16::MAX
-                ))
-            })?;
+        let message = shm_pubsub_message(topic, payload, idempotency_key)?;
         crate::transport::ResponseSubmitter::submit_stream_frame_inner(
             py,
             vertebra_core::ipc::PUBSUB_STREAM_ID,
@@ -1763,5 +1778,52 @@ impl BrokerEngineRegistry {
         let handle = lookup_engine_handle(dialect_tag)?;
         py.detach(|| handle.close_pool(pool_id));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shm_pubsub_message_over_reader_limit_raises_value_error() {
+        Python::attach(|py| {
+            let over = vec![0_u8; vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES];
+            let err = shm_pubsub_message("t", &over, None).expect_err("over the reader limit");
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(err.to_string().contains("byte limit"), "{err}");
+            assert!(shm_pubsub_message("t", b"x", Some("k")).is_ok());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peek_lease_region_id_of_empty_object_is_zero() {
+        let name = std::ffi::CString::new(format!("/vtb-peek-{}", std::process::id())).unwrap();
+        // SAFETY: `name` is a NUL-terminated string; the object is unlinked right after opening.
+        let fd = unsafe {
+            libc::shm_open(
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            )
+        };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `name` names the object created above.
+        unsafe { libc::shm_unlink(name.as_ptr()) };
+        assert_eq!(peek_lease_region_id(fd), 0);
+        // SAFETY: `fd` is the descriptor opened above and is closed once.
+        unsafe { libc::close(fd) };
+
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("vtb-peek-{}.bin", std::process::id()));
+        let empty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(peek_lease_region_id(empty.as_raw_fd()), 0);
     }
 }
