@@ -204,7 +204,6 @@ test = [
     "sqlalchemy-spanner; python_version < '3.14'",
     "protobuf>=5.0",
     "pyarrow>=18.0.0",
-    "polars>=1.0.0",
     "pandas>=2.2",
     "pydantic>=2.9.0",
     "attrs>=24.0.0",
@@ -229,6 +228,9 @@ test = [
     "litestar-htmx>=0.5.0",
     "uvloop>=0.23.0; sys_platform != 'win32'",
     "winloop>=0.8.1; sys_platform == 'win32'",
+]
+polars = [
+    "polars>=1.0.0",
 ]
 lint = [
     "ruff",
