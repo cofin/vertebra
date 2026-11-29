@@ -11,12 +11,14 @@ __all__ = (
     "KNOWN_TARGETS",
     "PBS_BASE_URL",
     "PBS_RELEASE_TAG",
+    "SIDECAR_STAGING_TARGETS",
     "SUPPORTED_PYTHON_VERSIONS",
     "BuildTarget",
 )
 
 PBS_RELEASE_TAG: str = "20260301"
 PBS_BASE_URL: str = "https://github.com/astral-sh/python-build-standalone/releases/download"
+SIDECAR_STAGING_TARGETS: frozenset[str] = frozenset({"aarch64-apple-darwin", "x86_64-unknown-linux-gnu"})
 
 SUPPORTED_PYTHON_VERSIONS: tuple[str, ...] = (
     "3.12",
@@ -91,6 +93,19 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     def python_executable(self) -> str:
         """Return the relative Python interpreter binary name inside the PBS distribution."""
         return "python.exe" if self.os_name == "windows" else "python3"
+
+    def require_native_sidecar_staging(self) -> None:
+        """Require a supported OS/ISA so the exact staged runtime can be executed during packaging."""
+        if self.rust_triple not in SIDECAR_STAGING_TARGETS:
+            supported = ", ".join(sorted(SIDECAR_STAGING_TARGETS))
+            raise ValueError(f"Unsupported Tauri sidecar runtime target {self.rust_triple!r} (supported: {supported})")
+        native = self.detect_host(python_version=self.python_version)
+        if native.rust_triple != self.rust_triple or (native.os_name, native.arch, native.libc) != (
+            self.os_name,
+            self.arch,
+            self.libc,
+        ):
+            raise ValueError(f"Tauri sidecar runtime staging for {self.rust_triple} requires a native target host")
 
     @classmethod
     def detect_host(cls, *, python_version: str = "3.12") -> BuildTarget:
