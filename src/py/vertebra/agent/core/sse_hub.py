@@ -10,6 +10,7 @@ subscriptions it attached, and the callbacks to run when they detach.
 import asyncio
 import contextlib
 import logging
+import os
 import secrets
 import struct
 import threading
@@ -249,6 +250,7 @@ class HubStreamBroker(SseStreamBroker):
         self._outbox: deque[tuple[str, _LogEntry]] = deque()
         self._wake: asyncio.Event | None = None
         self._writer: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self.dropped = 0
         with _routes_lock:
             _routes[namespace] = weakref.ref(self)
@@ -263,13 +265,17 @@ class HubStreamBroker(SseStreamBroker):
         return topic
 
     def open_topic(self, stream_id: str, *, owner_id: str | None = None) -> str:
-        """Create the stream's hub topic with its owner, so the hub retains frames before the first attach."""
+        """Create the stream's hub topic with its owner, so the hub retains frames before the first attach.
+
+        Every call sends ``configure`` with the owner recorded by the first call. The
+        hub drops idle topics and recreates them unconfigured on the next event, and
+        refuses attaches to an unconfigured topic, so re-sending ``configure`` before
+        each attach re-claims a dropped topic for its original owner.
+        """
         topic = self.topic_for(stream_id)
         with self._lock:
-            if stream_id in self._streams:
-                return topic
-            self._streams[stream_id] = _HubStream(topic, owner_id)
-        sse_open_topic(topic, owner=owner_id or "", replay_capacity=self.replay_capacity, idle_ttl_ms=self._idle_ttl_ms)
+            owner = self._streams.setdefault(stream_id, _HubStream(topic, owner_id)).owner_id
+        sse_open_topic(topic, owner=owner or "", replay_capacity=self.replay_capacity, idle_ttl_ms=self._idle_ttl_ms)
         return topic
 
     def publish(self, session_id: str, frame: SseFrame, *, terminal: bool = False, pause: bool = False) -> bool:
@@ -395,7 +401,7 @@ class HubStreamBroker(SseStreamBroker):
         store = self.shared_store
         if store is None:
             return self.attach(stream_id, **options)
-        self._ensure_tasks()
+        self._kick()
         topic = self.topic_for(stream_id)
         last_seq, raw_entries = await store.read_capped(self._log_key(topic))
         first_seq = last_seq - len(raw_entries) + 1
@@ -485,26 +491,50 @@ class HubStreamBroker(SseStreamBroker):
         return subscription
 
     def _enqueue(self, topic: str, entry: _LogEntry) -> bool:
-        try:
-            self._ensure_tasks()
-        except RuntimeError:
-            _apply_entry(topic, entry, 0)
-            return True
+        """Queue one log entry in call order and wake the writer on its owning loop."""
         self._outbox.append((topic, entry))
-        wake = self._wake
-        if wake is not None:
-            wake.set()
+        self._kick()
         return True
 
-    def _ensure_tasks(self) -> None:
+    def _kick(self) -> None:
+        """Start or wake the writer on the loop that owns it.
+
+        The first running loop that calls this owns the writer, and a closed owner
+        is replaced by the caller's loop. A call from another loop's thread is
+        marshalled to the owner with ``call_soon_threadsafe``. A call with no
+        running loop and no owner leaves the queue buffered until a loop calls.
+        """
+        try:
+            running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        loop = self._loop
+        if running is None or loop is not running:
+            with self._lock:
+                loop = self._loop
+                if running is not None and (loop is None or loop.is_closed()):
+                    self._loop = loop = running
+        if loop is None:
+            return
+        if loop is running:
+            self._start_writer()
+        elif not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._start_writer)
+
+    def _start_writer(self) -> None:
+        """Ensure the writer and relay tasks run on the current loop, then wake the writer."""
         store = self.shared_store
         assert store is not None
+        loop = asyncio.get_running_loop()
         writer = self._writer
-        if writer is None or writer.done():
-            loop = asyncio.get_running_loop()
+        if writer is None or writer.done() or writer.get_loop() is not loop:
             self._wake = asyncio.Event()
             self._writer = loop.create_task(self._write())
         _RELAY.ensure(store, self.key_prefix)
+        wake = self._wake
+        assert wake is not None
+        wake.set()
 
     async def _write(self) -> None:
         """Append queued entries to the shared log in order per topic, then apply them with the store sequence."""
@@ -651,6 +681,44 @@ type StreamBody = AsyncIterator[bytes] | TopicSubscription
 """What a route returns as an SSE body: a byte iterator, or a ``TopicSubscription`` on the hub transport."""
 
 
+_process_local_warned = False
+
+
+def hub_stream_broker(
+    *,
+    namespace: str,
+    cache_store: SyncCacheStore | None = None,
+    key_prefix: str = "vtb:sse:",
+    replay_capacity: int = 1024,
+    ttl_seconds: float | None = 3600.0,
+) -> HubStreamBroker:
+    """Build the hub broker for a natively mounted service.
+
+    Shared mode turns on when ``cache_store`` is Redis or Valkey. An embedded
+    worker (``VERTEBRA_EMBEDDED_WORKER=1``) with shared mode off logs one warning
+    per process, because its streams then resume only on the process that opened them.
+    """
+    global _process_local_warned
+    shared = (
+        AsyncCacheStore.from_sync(cache_store)
+        if cache_store is not None and cache_store.scheme in _SHARED_SCHEMES
+        else None
+    )
+    if shared is None and not _process_local_warned and os.environ.get("VERTEBRA_EMBEDDED_WORKER") == "1":
+        _process_local_warned = True
+        logger.warning(
+            "SSE hub streams are process-local in this embedded worker; configure a Redis or Valkey "
+            "cache_url so streams resume on any ingress process"
+        )
+    return HubStreamBroker(
+        namespace=namespace,
+        replay_capacity=replay_capacity,
+        ttl_seconds=ttl_seconds,
+        shared_store=shared,
+        key_prefix=key_prefix,
+    )
+
+
 def resolve_stream_broker(
     configured: SseStreamBroker | None,
     *,
@@ -671,17 +739,12 @@ def resolve_stream_broker(
     if configured is not None:
         return configured
     if native_mount and hub_transport_ready():
-        shared = (
-            AsyncCacheStore.from_sync(cache_store)
-            if cache_store is not None and cache_store.scheme in _SHARED_SCHEMES
-            else None
-        )
-        return HubStreamBroker(
+        return hub_stream_broker(
             namespace=namespace,
+            cache_store=cache_store,
+            key_prefix=key_prefix,
             replay_capacity=replay_capacity,
             ttl_seconds=ttl_seconds,
-            shared_store=shared,
-            key_prefix=key_prefix,
         )
     if cache_store is not None:
         return CacheSseStreamBroker(
@@ -694,6 +757,7 @@ __all__ = (
     "SSE_TOPIC_MAX_BYTES",
     "HubStreamBroker",
     "StreamBody",
+    "hub_stream_broker",
     "hub_transport_ready",
     "resolve_stream_broker",
     "scoped_topic",

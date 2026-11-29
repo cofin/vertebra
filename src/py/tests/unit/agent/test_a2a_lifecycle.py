@@ -3,12 +3,13 @@
 import asyncio
 import socket
 import threading
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
 
 from tests.unit._wire import StubRequester, WireResponse, WireServer
+from tests.unit.agent._sse import FakeSharedStore
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.a2a import service as service_module
 from vertebra.agent.a2a.models import (
@@ -36,6 +37,7 @@ from vertebra.agent.a2a.service import (
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.core.sse import SseStreamBroker
+from vertebra.utils.http_client import HttpAddressDeniedError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -797,7 +799,7 @@ async def test_delivery_targets_the_configured_hostname(monkeypatch: pytest.Monk
     """Send to the configured URL, so the HTTP host and TLS name follow the hostname, not a resolved address."""
     _resolve_all_to(monkeypatch, "93.184.216.34")
     webhook = StubRequester(lambda *_: HttpResponse(204))
-    dispatcher = PushNotificationDispatcher(http_client=webhook)
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=webhook)
     for host in ("a.example.test", "b.example.test"):
         dispatcher.add_config("task", PushNotificationConfig(id=host, url=f"https://{host}/hook"), "owner")
     for index in range(3):
@@ -864,12 +866,35 @@ def test_dispatcher_rejects_injected_client_without_public_policy(allow_insecure
     PushNotificationDispatcher(http_client=AsyncHttpClient(address_policy="public"))
 
 
+def test_dispatcher_rejects_injected_requester_that_cannot_enforce_the_address_policy() -> None:
+    """A requester other than ``AsyncHttpClient`` is refused unless insecure webhooks are allowed."""
+    requester = StubRequester(lambda *_: HttpResponse(204))
+    with pytest.raises(ValueError, match="AsyncHttpClient"):
+        PushNotificationDispatcher(http_client=requester)
+    PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=requester)
+
+
+@pytest.mark.anyio
+async def test_insecure_webhooks_still_refuse_link_local_addresses_at_connect() -> None:
+    """With insecure webhooks the owned client reaches loopback but refuses link-local metadata addresses."""
+    async with WireServer(lambda _: WireResponse(status=204)) as server:
+        dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
+        client = dispatcher._client()
+        assert (await client.request("POST", f"http://127.0.0.1:{server.port}/hook")).status == 204
+        with anyio.fail_after(2):
+            for url in ("http://169.254.169.254/latest/meta-data/", "http://[fe80::1]/hook"):
+                with pytest.raises(HttpAddressDeniedError):
+                    await client.request("POST", url)
+        await dispatcher.aclose()
+    assert len(server.requests) == 1
+
+
 @pytest.mark.anyio
 async def test_dns_validation_is_cached_for_the_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve a webhook host once per DNS TTL however many events are delivered."""
     lookups = _resolve_all_to(monkeypatch, "93.184.216.34")
     dispatcher = PushNotificationDispatcher(
-        http_client=StubRequester(lambda *_: HttpResponse(204)), dns_ttl_seconds=0.2
+        allow_insecure_webhooks=True, http_client=StubRequester(lambda *_: HttpResponse(204)), dns_ttl_seconds=0.2
     )
     dispatcher.add_config("task", PushNotificationConfig(url="https://hooks.example.test/a2a"), "owner")
     for index in range(50):
@@ -1022,6 +1047,45 @@ def a2a_hub(monkeypatch: pytest.MonkeyPatch) -> Any:
     capture = _A2AHub(monkeypatch)
     yield capture
     _sse_capture(False)
+
+
+def test_close_wire_stream_releases_a_task_id_that_contains_colons(a2a_hub: Any) -> None:
+    """Closing a hub stream of a task id with ``:`` stops publishing to it."""
+    service = A2AService()
+    service.mark_native_mount()
+    stream_id = service.open_wire_stream("client:task:7", "alice", "0.3")
+    service.close_wire_stream(stream_id)
+    assert service._wire_streams == {}
+    service.close()
+
+
+@pytest.mark.anyio
+async def test_native_service_with_redis_cache_shares_its_hub_stream_log(
+    a2a_hub: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native A2A service with a Redis ``cache_url`` appends hub stream events to the shared log."""
+    from vertebra.agent.core import sse_hub
+    from vertebra.cache import AsyncCacheStore
+
+    store = FakeSharedStore()
+    monkeypatch.setattr(AsyncCacheStore, "from_sync", staticmethod(lambda _sync: store))
+    service = A2AService(A2AConfig(cache_url="redis://127.0.0.1:1"))
+    service.mark_native_mount()
+    hub = service.hub_broker
+    try:
+        assert hub is not None
+        assert cast("object", hub.shared_store) is store
+        stream_id = service.open_wire_stream("task-1", "alice", "0.3")
+        hub.publish_event(stream_id, "status-update", b"{}")
+        with anyio.fail_after(2):
+            while not store.logs:
+                await asyncio.sleep(0.005)
+        assert list(store.logs) == [f"vtb:sse:log:a2a:{stream_id}"]
+    finally:
+        await service.aclose()
+        for task in sse_hub._RELAY.tasks.values():
+            task.cancel()
+        sse_hub._RELAY.tasks.clear()
 
 
 @pytest.mark.anyio

@@ -99,7 +99,7 @@ service = A2AService(
     ),
     executor=execute,
     message_responder=respond,
-    push_dispatcher=PushNotificationDispatcher(http_client=_AcceptingWebhooks()),
+    push_dispatcher=PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=_AcceptingWebhooks()),
 )
 http = A2AHttpHandler(
     service,

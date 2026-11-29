@@ -1466,6 +1466,9 @@ class CacheSseStreamBroker(SseStreamBroker):
         Records this broker published after ``mark`` are left out because they
         arrive through the local log.
 
+        An empty cursor on a session with no shared head yet is not a gap: the
+        prefix is this broker's unstored frames.
+
         Returns:
             The prefix, or ``None`` for a gap. With ``resync`` a gap returns the
             resync frame followed by every readable frame.
@@ -1477,7 +1480,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         if found and records is not None:
             kept = [record for record in records if record.origin != origin or record.origin_seq <= mark]
             return self._merge(kept, pending, last_event_id)
-        frames = _pending_after(pending, last_event_id) if last_event_id else None
+        frames = _pending_after(pending, last_event_id) if last_event_id or not found else None
         if frames is not None or not resync:
             return frames
         window = self._read_window(session_id) or []

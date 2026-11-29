@@ -1595,6 +1595,30 @@ async def test_stateless_cache_tags_do_not_replay_another_callers_representation
     assert response.status == 200 and response.headers["ETag"] != received.headers["ETag"]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("if_none_match", ["*", '""'])
+async def test_stateless_list_error_is_never_answered_not_modified(if_none_match: str) -> None:
+    """A stateless list that fails returns its JSON-RPC error even for a wildcard or empty ``If-None-Match``."""
+    core = MCPCore()
+    headers = {
+        "Accept": MCP_HTTP_ACCEPT,
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "tools/list",
+        "If-None-Match": if_none_match,
+    }
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/list",
+        "params": {"cursor": "not-a-cursor", "_meta": stateless_request_meta()},
+    }
+    response = await core.handle(MCPHttpRequest(headers=headers, body=encode_json_bytes(payload)))
+    assert response.status != 304
+    assert "error" in decode_json(response.body)
+    assert "ETag" not in response.headers
+    await core.aclose()
+
+
 class _SlotClock:
     """Settable clock shared by a cache store and the index built on it."""
 
@@ -1845,6 +1869,33 @@ def _cache_session_workers(
         for _ in range(count)
     ]
     return workers, clock
+
+
+@pytest.mark.anyio
+async def test_cache_session_delete_releases_the_bucket_create_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deleting a session created as the clock crosses a bucket boundary releases the bucket it counted in.
+
+    A release recorded in the next bucket outlives the counted place by one bucket and lets
+    ``max_sessions`` be exceeded once the counted bucket leaves the window.
+    """
+    (store,), clock = _cache_session_workers(max_sessions=1)
+    clock.now = 1009.999
+    append = CacheSlotIndex.append
+
+    async def append_then_cross_boundary(self: CacheSlotIndex, member: str, **options: Any) -> SlotPosition:
+        place = await append(self, member, **options)
+        clock.now = 1010.001
+        return place
+
+    monkeypatch.setattr(CacheSlotIndex, "append", append_then_cross_boundary)
+    session = await store.create(owner_id="alice", protocol_version=MCP_PROTOCOL_VERSION)
+    assert await store.delete(session.session_id, "alice") is not None
+    monkeypatch.setattr(CacheSlotIndex, "append", append)
+    clock.now = 1175.0
+    await store.create(owner_id="alice", protocol_version=MCP_PROTOCOL_VERSION)
+    clock.now = 1180.0
+    with pytest.raises(SessionLimitExceededError):
+        await store.create(owner_id="alice", protocol_version=MCP_PROTOCOL_VERSION)
 
 
 @pytest.fixture(params=["memory", "cache"])
@@ -2449,7 +2500,7 @@ async def test_list_changed_reaches_session_streams_only(cache_tasks: bool) -> N
     """List-changed frames go to MCP session streams, never to other streams on the shared broker."""
     core = MCPCore(task_store=CacheMCPTaskStore() if cache_tasks else None)
     sid = await _init_session(core)
-    session_stream = core.open_session_stream(sid, owner_id=None)
+    session_stream = await core.open_session_stream(sid, owner_id=None)
     foreign = core.stream_broker.open_stream("a2a-task-1", owner_id=None)
     try:
         core.registry.register_tool(Tool(_tool_fn_named("fresh_tool")))
@@ -2484,9 +2535,9 @@ async def test_log_visits_open_streams_only_and_honors_levels(monkeypatch: pytes
 
     monkeypatch.setattr(core.session_store, "active_sessions", forbidden)
     streams = [
-        core.open_session_stream(loud, owner_id=None),
-        core.open_session_stream(quiet, owner_id=None),
-        core.open_session_stream("anon-viewer", owner_id=None),
+        await core.open_session_stream(loud, owner_id=None),
+        await core.open_session_stream(quiet, owner_id=None),
+        await core.open_session_stream("anon-viewer", owner_id=None),
     ]
     try:
         assert await core.log("info", {"message": "line two"}) == 2

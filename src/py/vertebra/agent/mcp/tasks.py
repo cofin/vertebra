@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import heapq
 import inspect
+import math
 import secrets
 import threading
 import time
@@ -481,14 +482,19 @@ class MCPTaskStore:
             delay: Poll delay for subclasses whose records change in other processes.
         """
         _ = delay
-        with self._lock:
-            if self._tasks.get(previous.task_id) is not previous:
-                return
-            deadline_ms = self._deadline_ms[previous.task_id]
-        await self._await_wake(previous.task_id, max(0.001, (deadline_ms - self._now_ms()) / 1000))
+        await self._await_wake(previous.task_id, math.inf, previous=previous)
 
-    async def _await_wake(self, task_id: str, timeout_s: float) -> None:
-        """Register a waiter for ``task_id`` and wait for it at most ``timeout_s`` seconds."""
+    async def _await_wake(self, task_id: str, timeout_s: float, *, previous: TaskRecord | None = None) -> None:
+        """Register a waiter for ``task_id`` and wait for it at most ``timeout_s`` seconds.
+
+        Args:
+            task_id: Task whose next change wakes the waiter.
+            timeout_s: Longest wait in seconds.
+            previous: Record the caller last read. When set, the waiter is registered only while
+                the stored record is still ``previous``, in the locked section that checks it, so
+                a commit from another thread or loop cannot land between the check and the
+                registration. The wait also ends at the record's deadline.
+        """
         event = anyio.Event()
         try:
             loop = asyncio.get_running_loop()
@@ -500,7 +506,12 @@ class MCPTaskStore:
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(event.set)
 
+        now_ms = self._now_ms()
         with self._lock:
+            if previous is not None:
+                if self._tasks.get(task_id) is not previous:
+                    return
+                timeout_s = min(timeout_s, max(0.001, (self._deadline_ms[task_id] - now_ms) / 1000))
             callbacks = self._waiters.setdefault(task_id, set())
             callbacks.add(wake)
         try:

@@ -79,9 +79,9 @@ class CacheSlotIndex:
         self._width = horizon_s / buckets
         self._ttl = horizon_s + 2 * self._width
 
-    async def append(self, member: str) -> SlotPosition:
-        """Add ``member`` to the current bucket and return its position."""
-        bucket = self._current_bucket()
+    async def append(self, member: str, *, at: float | None = None) -> SlotPosition:
+        """Add ``member`` to the bucket of ``at`` seconds, the current time by default, and return its position."""
+        bucket = self._current_bucket() if at is None else int(at // self._width)
         counter = f"{self._name}:{bucket}:n"
         slot = await self._store.incr(counter)
         if slot == 1:

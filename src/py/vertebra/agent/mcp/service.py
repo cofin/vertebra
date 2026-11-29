@@ -57,7 +57,7 @@ from vertebra.agent.core.sse import (
     SseStreamBroker,
     StreamLimitExceededError,
 )
-from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_transport_ready
+from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.mcp._catalog_pages import CatalogPage, CatalogPageCache, page_etag
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (
@@ -300,8 +300,9 @@ class MCPCore:
         """Broker for every MCP stream, resolved on first use inside a worker.
 
         A configured broker wins. A core served only through ``MCPHttpHandler.mount``
-        on a native route uses the ingress hub when its transport is ready; any
-        other core uses ``CacheSseStreamBroker`` when ``cache_url`` is set and
+        on a native route uses the ingress hub when its transport is ready, sharing
+        its stream logs across ingress processes when ``cache_url`` is Redis or
+        Valkey; any other core uses ``CacheSseStreamBroker`` when ``cache_url`` is set and
         ``SseStreamBroker`` otherwise.
         """
         broker = self._resolved_broker
@@ -324,7 +325,8 @@ class MCPCore:
         if self._configured_broker is not None:
             return self._configured_broker
         if self._native_mount and not self._python_streams and hub_transport_ready():
-            return HubStreamBroker(namespace="mcp")
+            cache = self._ensure_owned_sync_cache() if self.config.cache_url is not None else None
+            return hub_stream_broker(namespace="mcp", cache_store=cache)
         if self.config.cache_url is not None:
             self._owns_stream_broker = True
             return CacheSseStreamBroker(store=self._ensure_owned_sync_cache(), key_prefix="vtb:mcp:sse:")
@@ -402,6 +404,8 @@ class MCPCore:
             close_fn = getattr(self._resolved_broker, "close", None)
             if callable(close_fn):
                 close_fn()
+        if isinstance(self._resolved_broker, HubStreamBroker) and self._configured_broker is None:
+            await self._resolved_broker.aclose()
         if self._owned_async_cache is not None:
             await self._owned_async_cache.aclose()
             self._owned_async_cache = None
@@ -598,20 +602,22 @@ class MCPCore:
             data=encode_json_bytes(payload),
         )
 
-    def open_session_stream(
+    async def open_session_stream(
         self, stream_id: str, *, owner_id: str | None, last_event_id: str | None = None
     ) -> StreamBody:
         """Attach a session-mode notification stream and record it as an MCP session stream.
 
         Session-wide notifications (list changes and log messages) go only to streams opened
         here, so other streams on a shared broker never receive them. A ``last_event_id``
-        outside the replay window yields the resync frame and ends the stream.
+        outside the replay window yields the resync frame and ends the stream. The attach
+        goes through ``attach_async``, so a hub broker in shared mode resumes the cursor from
+        the shared log written by every ingress process.
 
         Raises:
             StreamLimitExceededError: When the owner already holds the configured stream limit
                 on a Python broker. The ingress hub answers the same case with a 503.
         """
-        stream = self.stream_broker.attach(
+        stream = await self.stream_broker.attach_async(
             stream_id,
             owner_id=owner_id,
             replay="cursor" if last_event_id else "live",
@@ -1434,8 +1440,9 @@ class MCPCore:
         }
         if cacheable_frame and resp_bytes is not None:
             if negotiated.stateless:
-                current_etag = str(context.metadata.get("mcp_response_etag", ""))
-                if self._match_etag(if_none_match, current_etag):
+                response_etag = context.metadata.get("mcp_response_etag")
+                current_etag = str(response_etag) if response_etag else None
+                if current_etag is not None and self._match_etag(if_none_match, current_etag):
                     return MCPHttpResponse(
                         status=304, headers={"ETag": current_etag, "MCP-Protocol-Version": negotiated.version}
                     )
@@ -1565,7 +1572,7 @@ class MCPCore:
 
         last_event_id = lower_headers.get("last-event-id") or None
         try:
-            stream = self.open_session_stream(stream_session_id, owner_id=owner_id, last_event_id=last_event_id)
+            stream = await self.open_session_stream(stream_session_id, owner_id=owner_id, last_event_id=last_event_id)
         except StreamLimitExceededError as exc:
             return self._jsonrpc_http_error(
                 status=503,

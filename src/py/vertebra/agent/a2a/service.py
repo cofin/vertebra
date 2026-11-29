@@ -86,7 +86,7 @@ from vertebra.agent.core.sse import (
     SseStreamBroker,
     SseSubscription,
 )
-from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_transport_ready
+from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import SyncCacheStore
 from vertebra.cache._sync import _parse_url_scheme
@@ -311,7 +311,13 @@ class CacheA2ATaskStore(A2ATaskStore):
 
 
 class PushNotificationDispatcher:
-    """Manages and delivers signed push notification webhooks with strict SSRF validation."""
+    """Manages and delivers signed push notification webhooks with strict SSRF validation.
+
+    An injected ``http_client`` must be an ``AsyncHttpClient`` with ``address_policy="public"``
+    unless ``allow_insecure_webhooks`` is set: only that client checks every resolved address at
+    connect time, so another requester could reach a host that re-resolves to an internal address.
+    With ``allow_insecure_webhooks`` any ``AsyncHttpRequester`` is accepted.
+    """
 
     def __init__(
         self,
@@ -329,13 +335,16 @@ class PushNotificationDispatcher:
         if max_pending < 1 or delivery_shards < 1 or dns_ttl_seconds < 0:
             msg = "max_pending and delivery_shards must be positive and dns_ttl_seconds non-negative"
             raise ValueError(msg)
-        if (
-            not allow_insecure_webhooks
-            and isinstance(http_client, AsyncHttpClient)
-            and http_client.address_policy != "public"
-        ):
-            msg = "Webhook client must use the public address policy"
-            raise ValueError(msg)
+        if not allow_insecure_webhooks and http_client is not None:
+            if not isinstance(http_client, AsyncHttpClient):
+                msg = (
+                    "Webhook client must be an AsyncHttpClient with the public address policy "
+                    "unless allow_insecure_webhooks is set"
+                )
+                raise ValueError(msg)
+            if http_client.address_policy != "public":
+                msg = "Webhook client must use the public address policy"
+                raise ValueError(msg)
         self.allow_insecure_webhooks = allow_insecure_webhooks
         self.max_pending = max_pending
         self.delivery_shards = delivery_shards
@@ -775,9 +784,10 @@ class PushNotificationDispatcher:
     def _client(self) -> AsyncHttpRequester:
         """Return the injected requester, or the one pooled client this dispatcher owns.
 
-        The owned client refuses redirects, ignores proxy environment variables, and, unless insecure
-        webhooks are allowed, connects only to public addresses: every address a webhook host resolves
-        to is checked at connect time, so a host that re-resolves to a private address is refused.
+        The owned client refuses redirects, ignores proxy environment variables, and checks every
+        address a webhook host resolves to at connect time. It connects only to public addresses, or
+        with insecure webhooks allowed also to private and loopback addresses, never to link-local
+        ones such as ``169.254.169.254``, so a host that re-resolves to a refused address is refused.
         """
         if self._http_client is not None:
             return self._http_client
@@ -788,7 +798,7 @@ class PushNotificationDispatcher:
                     timeout_s=_WEBHOOK_TIMEOUT_S,
                     follow_redirects=False,
                     trust_env=False,
-                    address_policy="any" if self.allow_insecure_webhooks else "public",
+                    address_policy="private" if self.allow_insecure_webhooks else "public",
                 )
         return client
 
@@ -930,6 +940,7 @@ class A2AService:
         self._hub_broker: HubStreamBroker | None = None
         self._hub_checked = False
         self._wire_streams: dict[str, dict[str, str]] = {}
+        self._wire_stream_tasks: dict[str, str] = {}
         self._wire_encoders: dict[str, Callable[[A2ATaskUpdate], bytes]] = {"0.3": encode_json_bytes}
         self.task_store.add_eviction_listener(self._close_stream)
         self._register_routes()
@@ -944,12 +955,17 @@ class A2AService:
 
     @property
     def hub_broker(self) -> HubStreamBroker | None:
-        """Hub broker for wire SSE streams, resolved on first use; ``None`` off a native mount."""
+        """Hub broker for wire SSE streams, resolved on first use; ``None`` off a native mount.
+
+        A Redis or Valkey ``cache_url`` turns on shared mode, so the stream log is shared
+        across ingress processes.
+        """
         if not self._hub_checked:
             self._hub_checked = True
             if self._native_mount and not self._python_streams and hub_transport_ready():
-                self._hub_broker = HubStreamBroker(
+                self._hub_broker = hub_stream_broker(
                     namespace="a2a",
+                    cache_store=self._ensure_owned_sync_cache() if self.config.cache_url is not None else None,
                     replay_capacity=self.stream_broker.replay_capacity,
                     ttl_seconds=float(self.config.task_ttl_seconds),
                 )
@@ -974,14 +990,15 @@ class A2AService:
         with self._events_lock:
             streams = self._wire_streams.get(task_id)
             self._wire_streams[task_id] = {**streams, stream_id: version} if streams else {stream_id: version}
+            self._wire_stream_tasks[stream_id] = task_id
         return stream_id
 
     def close_wire_stream(self, stream_id: str) -> None:
         """Stop publishing to one hub stream and drop its topic."""
-        task_id = stream_id.split(":", 1)[0]
         with self._events_lock:
-            streams = self._wire_streams.get(task_id)
-            if streams is not None and stream_id in streams:
+            task_id = self._wire_stream_tasks.pop(stream_id, None)
+            streams = self._wire_streams.get(task_id) if task_id is not None else None
+            if task_id is not None and streams is not None and stream_id in streams:
                 remaining = {key: value for key, value in streams.items() if key != stream_id}
                 if remaining:
                     self._wire_streams[task_id] = remaining
@@ -1134,6 +1151,8 @@ class A2AService:
                     )
         if self._built_push_dispatcher:
             await self.push_dispatcher.aclose()
+        if self._hub_broker is not None:
+            await self._hub_broker.aclose()
         self.close()
 
     async def handle_payload(self, body: bytes, context: AgentContext | None = None) -> bytes:
@@ -2161,6 +2180,8 @@ class A2AService:
         with self._events_lock:
             self._stream_topics.pop(task_id, None)
             streams = self._wire_streams.pop(task_id, {})
+            for stream_id in streams:
+                self._wire_stream_tasks.pop(stream_id, None)
         self.stream_broker.close_session(task_id)
         hub = self._hub_broker
         if hub is not None:

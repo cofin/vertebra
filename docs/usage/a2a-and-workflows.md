@@ -101,9 +101,10 @@ for delivery. Delivery is best-effort: events of one task arrive in order, a ful
 loops and go to the configured URL, so TLS verifies the webhook hostname. Each URL is validated when it is registered
 and again before delivery, with a validated DNS answer reused for `dns_ttl_seconds`. The client then refuses to
 connect to a private, loopback, or link-local address and does not follow redirects, so a DNS answer that changes
-after validation cannot reach an internal service. `allow_insecure_webhooks=True` lifts the address checks for local
-development. An injected `http_client` may be any `AsyncHttpRequester`; an injected `AsyncHttpClient` must use
-`address_policy="public"` unless insecure webhooks are allowed.
+after validation cannot reach an internal service. `allow_insecure_webhooks=True` allows private and loopback
+addresses for local development; link-local addresses such as `169.254.169.254` stay refused at connect time. An
+injected `http_client` must be an `AsyncHttpClient` with `address_policy="public"`; with insecure webhooks allowed it
+may be any `AsyncHttpRequester`.
 
 ```python
 from vertebra.agent.a2a import A2AConfig, A2AService, PushNotificationDispatcher

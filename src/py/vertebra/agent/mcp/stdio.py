@@ -53,7 +53,7 @@ async def run_stdio_server(
 
     async def _relay_session_notifications(session_id: str, owner_id: str | None) -> None:
         nonlocal relay_scope
-        stream = cast("AsyncIterator[bytes]", service.open_session_stream(session_id, owner_id=owner_id))
+        stream = cast("AsyncIterator[bytes]", await service.open_session_stream(session_id, owner_id=owner_id))
         with anyio.CancelScope() as scope:
             relay_scope = scope
             try:

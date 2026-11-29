@@ -1,5 +1,8 @@
 """Verify the pinned MCP Tasks extension through negotiated native requests."""
 
+import asyncio
+import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -604,6 +607,42 @@ async def test_wait_for_result_wakes_on_completion(shared: bool, remote: bool, b
         completed_at = anyio.current_time()
         await completer.complete(task.task_id, {"content": []})
     assert finished[0] - completed_at < bound_s
+
+
+class _GapCommitStore(MCPTaskStore):
+    """Task store that commits from another thread on the first clock read after a load."""
+
+    def __init__(self) -> None:
+        super().__init__(_clock=self._tick)
+        self.armed = False
+        self.fired = False
+        self.target = ""
+
+    def _tick(self) -> float:
+        if self.armed and not self.fired:
+            self.armed = False
+            self.fired = True
+            worker = threading.Thread(target=asyncio.run, args=(self.complete(self.target, {"content": []}),))
+            worker.start()
+            worker.join()
+        return time.time()
+
+    async def _load(self, task_id: str) -> TaskRecord | None:
+        task = await super()._load(task_id)
+        self.armed = bool(self.target) and not self.fired
+        return task
+
+
+@pytest.mark.anyio
+async def test_wait_for_result_sees_a_commit_from_another_thread_during_registration() -> None:
+    """A commit from another thread while the waiter checks and registers wakes that waiter."""
+    store = _GapCommitStore()
+    task = await store.create("gap", "owner")
+    store.target = task.task_id
+    with anyio.fail_after(1):
+        result = await store.wait_for_result(task.task_id, "owner", timeout_s=0.5)
+    assert store.fired
+    assert result.status == "completed"
 
 
 @pytest.mark.anyio

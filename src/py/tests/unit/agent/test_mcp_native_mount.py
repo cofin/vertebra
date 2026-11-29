@@ -2,11 +2,14 @@
 
 import asyncio
 import inspect
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import anyio
 import pytest
 
+from tests.unit.agent._sse import FakeSharedStore
 from vertebra._vertebra import Request
 from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
@@ -470,6 +473,63 @@ async def test_native_core_resolves_hub_broker_and_python_hosts_keep_python(hub:
     assert type(resolved.stream_broker) is HubStreamBroker
     with pytest.raises(RuntimeError, match="ingress hub"):
         resolved.require_python_streams()
+
+
+@pytest.fixture
+def shared_log(hub: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from vertebra.agent.core import sse_hub
+    from vertebra.cache import AsyncCacheStore
+
+    store = FakeSharedStore()
+    monkeypatch.setattr(AsyncCacheStore, "from_sync", staticmethod(lambda _sync: store))
+    yield store
+    for task in sse_hub._RELAY.tasks.values():
+        task.cancel()
+    sse_hub._RELAY.tasks.clear()
+
+
+@pytest.mark.anyio
+async def test_native_core_with_redis_cache_resumes_session_streams_from_the_shared_log(
+    shared_log: FakeSharedStore,
+) -> None:
+    """A Redis ``cache_url`` puts the hub in shared mode, so another process resumes a session cursor exactly."""
+    from vertebra._vertebra import TopicSubscription
+    from vertebra.agent.core.sse import SseFrame
+    from vertebra.agent.core.sse_hub import HubStreamBroker
+
+    first = _native_core(cache_url="redis://127.0.0.1:1")
+    second = _native_core(cache_url="redis://127.0.0.1:1")
+    try:
+        broker = first.stream_broker
+        assert isinstance(broker, HubStreamBroker)
+        assert cast("object", broker.shared_store) is shared_log
+        for index in (1, 2, 3):
+            broker.publish("sess", SseFrame(id=f"e{index}", data=b"x"))
+        with anyio.fail_after(2):
+            while sum(len(entries) for _, entries in shared_log.logs.values()) < 3:
+                await asyncio.sleep(0.005)
+        marker = await second.open_session_stream("sess", owner_id=None, last_event_id="e1")
+        assert type(marker) is TopicSubscription
+        assert b"id: e2\n" in marker.prelude
+        assert b"id: e3\n" in marker.prelude
+        assert b"id: e1\n" not in marker.prelude
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
+def test_embedded_worker_without_shared_mode_warns_once(
+    hub: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An embedded worker whose hub streams are process-local logs one warning at first broker use."""
+    from vertebra.agent.core import sse_hub
+
+    monkeypatch.setenv("VERTEBRA_EMBEDDED_WORKER", "1")
+    monkeypatch.setattr(sse_hub, "_process_local_warned", False)
+    with caplog.at_level(logging.WARNING, logger=sse_hub.__name__):
+        assert _native_core().stream_broker is not None
+        assert _native_core().stream_broker is not None
+    assert len([record for record in caplog.records if "process-local" in record.getMessage()]) == 1
 
 
 @pytest.mark.anyio

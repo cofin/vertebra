@@ -355,11 +355,11 @@ class CacheMCPSessionStore:
         if await self._active.count() >= self.max_sessions:
             raise SessionLimitExceededError(limit_message)
         session_id = f"mcp_{secrets.token_hex(16)}"
-        place = await self._active.append(session_id)
+        now_unix_ms = int(self._clock() * 1000)
+        place = await self._active.append(session_id, at=now_unix_ms / 1000.0)
         if await self._active.count() > self.max_sessions:
             await self._active.mark_removed(place)
             raise SessionLimitExceededError(limit_message)
-        now_unix_ms = int(self._clock() * 1000)
         session = MCPSession(
             session_id=session_id,
             owner_id=owner_id,

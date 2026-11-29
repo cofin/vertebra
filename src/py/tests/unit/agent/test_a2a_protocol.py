@@ -819,7 +819,7 @@ async def test_a2a_push_dispatcher_sends_to_validated_url_and_blocks_dns_rebindi
         ],
     )
     webhook = StubRequester(lambda *_: HttpResponse(202, content=b'{"ok": true}'))
-    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=False, http_client=webhook, dns_ttl_seconds=0)
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=webhook, dns_ttl_seconds=0)
     dispatcher.set_config(
         "task-pin-1",
         PushNotificationConfig(url="https://webhook.example.com/hooks/a2a", token="test-token-placeholder"),
