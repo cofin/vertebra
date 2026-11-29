@@ -15,8 +15,10 @@ interface ClientConfig {
   getAccessToken?: () => string | null | Promise<string | null>;
   /** Refresh credentials after a 401. Return true when refresh succeeds. */
   onUnauthorized?: () => Promise<boolean>;
-  /** Fetch credentials mode. Defaults to same-origin. */
+  /** Fetch credentials mode. Defaults to omit with a bearer supplier and same-origin otherwise. */
   credentials?: RequestCredentials;
+  /** Allow managed bearer requests to use HTTP on localhost or a loopback IP. */
+  allowInsecureLoopback?: boolean;
 }
 
 export type { ClientConfig };
@@ -25,8 +27,12 @@ export interface ClientCallOptions {
   headers?: Record<string, string>;
   timeout?: number;
   signal?: AbortSignal;
-  /** Allow credential-refresh replay for this request. Defaults to safe HTTP methods. */
+  /** Allow one credential-refresh replay. Defaults to GET and HEAD. */
   retryUnauthorized?: boolean;
+  /** Disable network and HTTP status retries for this call. */
+  retry?: boolean;
+  /** Require a managed bearer token and omit cookies for this call. */
+  requireBearer?: boolean;
 }
 
 export interface RetryConfig {

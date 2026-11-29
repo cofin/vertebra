@@ -1,3 +1,7 @@
+import type { HttpClient } from "../client/client";
+import { ClientError } from "../client/errors";
+import { type WebSocketBinaryFrame, WebSocketClient, type WebSocketClientOptions } from "../websocket";
+
 export const StateOpcode = {
   FieldSet: 0x01,
   FieldDelete: 0x02,
@@ -114,6 +118,31 @@ export class OfflineDeltaQueue {
 
 export type LiveStateListener<TState> = (state: Readonly<TState>) => void;
 
+export interface LiveStateTransportCodec {
+  /** Encode a compact MessagePack LiveState frame with its 64-bit fields intact. */
+  encode(delta: StateDeltaMessage): WebSocketBinaryFrame;
+  /** Decode a frame or return null for malformed input. */
+  decode(frame: WebSocketBinaryFrame): StateDeltaMessage | null;
+}
+
+export interface LiveStateTicketOptions {
+  client: HttpClient;
+  /** Guarded POST path on the configured API origin. */
+  path: string;
+  /** Replay issuance after credential refresh only. The endpoint rejects before minting. Defaults to true. */
+  retryUnauthorized?: boolean;
+}
+
+export interface LiveStateTransportOptions
+  extends Omit<WebSocketClientOptions, "getAuthTicket" | "onConnectionChange" | "onBinaryMessage"> {
+  url: string;
+  /** Room/topic corresponding to the configured socket route. */
+  topic: string;
+  codec: LiveStateTransportCodec;
+  /** Browser ticket authentication. Omit this to use cookies or an injected native bearer connector. */
+  ticket?: LiveStateTicketOptions;
+}
+
 export class LiveStateClient<TState extends Record<string, unknown>> {
   readonly stateName: string;
   readonly stateId: bigint;
@@ -125,6 +154,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
   private readonly offlineQueue = new OfflineDeltaQueue();
   private connected = true;
   private readonly onSend?: (delta: StateDeltaMessage) => void;
+  private transport: { socket: WebSocketClient; codec: LiveStateTransportCodec } | null = null;
 
   constructor(
     stateName: string,
@@ -159,6 +189,46 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     };
   }
 
+  /** Connect directly to a binary LiveState room. The returned cleanup cancels pending authentication and retries. */
+  connectTransport(options: LiveStateTransportOptions): () => void {
+    if (this.transport !== null) throw new TypeError("A LiveState transport is already attached");
+    const { url, topic, codec, ticket, ...socketOptions } = options;
+    if (!topic.trim()) throw new TypeError("LiveState transport requires a room topic");
+    if (ticket && socketOptions.getAccessToken) {
+      throw new TypeError("Choose browser ticket or native bearer authentication for the LiveState transport");
+    }
+    const ticketOrigin = ticket?.client.getOrigin();
+    if (ticket && ticketOrigin) validateTicketPath(ticket.path, ticketOrigin);
+    const socket = new WebSocketClient(url, {
+      ...socketOptions,
+      authOrigin: ticketOrigin ?? socketOptions.authOrigin,
+      getAuthTicket: ticket ? (signal) => requestTicket(ticket, topic, signal) : undefined,
+      onBinaryMessage: (frame) => {
+        let delta: StateDeltaMessage | null;
+        try {
+          delta = codec.decode(frame);
+        } catch {
+          return;
+        }
+        if (delta !== null) this.applyServerDelta(delta);
+      },
+      onConnectionChange: (connected) => {
+        if (this.transport?.socket !== socket) return;
+        if (connected) socket.sendBinary(codec.encode({ opcode: StateOpcode.SyncRequest, stateId: this.stateId }));
+        this.setConnected(connected);
+      },
+    });
+    this.transport = { socket, codec };
+    this.setConnected(false);
+    socket.connect();
+    return () => {
+      if (this.transport?.socket !== socket) return;
+      this.transport = null;
+      this.setConnected(false);
+      socket.close();
+    };
+  }
+
   setConnected(connected: boolean): StateDeltaMessage[] {
     this.connected = connected;
     if (connected) {
@@ -181,7 +251,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       value,
     };
     if (this.connected) {
-      this.onSend?.(delta);
+      this.sendDelta(delta);
     } else {
       this.offlineQueue.enqueue(delta);
     }
@@ -231,11 +301,21 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
   }
 
   flushOfflineQueue(): StateDeltaMessage[] {
+    if (this.transport && !this.transport.socket.isConnected()) return [];
     const drained = this.offlineQueue.drain();
     for (const delta of drained) {
-      this.onSend?.(delta);
+      this.sendDelta(delta);
     }
     return drained;
+  }
+
+  private sendDelta(delta: StateDeltaMessage): void {
+    if (this.transport) {
+      const { socket, codec } = this.transport;
+      if (!socket.sendBinary(codec.encode(delta))) this.offlineQueue.enqueue(delta);
+    } else {
+      this.onSend?.(delta);
+    }
   }
 
   private notify(): void {
@@ -243,5 +323,49 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     for (const listener of this.listeners) {
       listener(snapshot);
     }
+  }
+}
+
+function validateTicketPath(path: string, origin: string): void {
+  if (
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    /[?#{}\\]/.test(path) ||
+    new URL(path, origin).pathname !== path
+  ) {
+    throw new TypeError("LiveState ticket issuance requires a fixed path on the configured API origin");
+  }
+}
+
+async function requestTicket(
+  options: LiveStateTicketOptions,
+  topic: string,
+  signal: AbortSignal,
+): Promise<string | null> {
+  try {
+    const result = await options.client.call<{ topic: string }, { ticket?: unknown }>(
+      "POST",
+      options.path,
+      { topic },
+      {
+        signal,
+        requireBearer: true,
+        retry: false,
+        retryUnauthorized: options.retryUnauthorized ?? true,
+      },
+    );
+    return typeof result?.ticket === "string" ? result.ticket : null;
+  } catch (error: unknown) {
+    if (signal.aborted) throw error;
+    if (error instanceof SyntaxError || error instanceof TypeError) return null;
+    if (
+      error instanceof ClientError &&
+      error.status !== undefined &&
+      error.status < 500 &&
+      ![408, 429].includes(error.status)
+    ) {
+      return null;
+    }
+    throw error;
   }
 }

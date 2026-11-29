@@ -20,13 +20,19 @@ class HttpClient {
       wsURL: config.wsURL || `${config.baseURL.replace(/^http/, "ws")}/__vertebra/ws`,
       getAccessToken: config.getAccessToken,
       onUnauthorized: config.onUnauthorized,
-      credentials: config.credentials ?? "same-origin",
+      credentials: config.credentials ?? (config.getAccessToken ? "omit" : "same-origin"),
+      allowInsecureLoopback: config.allowInsecureLoopback ?? false,
       retry: {
         maxAttempts: config.retry?.maxAttempts ?? 3,
         initialDelay: config.retry?.initialDelay ?? 1000,
         retryableStatuses: config.retry?.retryableStatuses ?? [408, 429, 500, 502, 503, 504],
       },
     };
+  }
+
+  /** Return the configured API origin for transports sharing this client. */
+  getOrigin(): string {
+    return new URL(this.config.baseURL, globalThis.location?.href).origin;
   }
 
   /**
@@ -60,14 +66,16 @@ class HttpClient {
     });
     const managedAuth =
       !reqHeaders.has("authorization") && Boolean(this.config.getAccessToken || this.config.onUnauthorized);
+    if (options.requireBearer && (!this.config.getAccessToken || reqHeaders.has("authorization"))) {
+      throw new TypeError("This request requires a managed bearer token");
+    }
     if (managedAuth) {
       this.verifyAuthTarget(url);
     }
-    const canReplayUnauthorized =
-      options.retryUnauthorized ?? ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase());
+    const canReplayUnauthorized = options.retryUnauthorized ?? ["GET", "HEAD"].includes(method.toUpperCase());
 
     const body = bodyInput !== undefined ? JSON.stringify(bodyInput) : undefined;
-    const maxAttempts = this.config.retry.maxAttempts ?? 3;
+    const maxAttempts = options.retry === false ? 0 : (this.config.retry.maxAttempts ?? 3);
     const initialDelay = this.config.retry.initialDelay ?? 1000;
     const retryableStatuses = this.config.retry.retryableStatuses ?? [408, 429, 500, 502, 503, 504];
 
@@ -88,11 +96,14 @@ class HttpClient {
             headers,
             body,
             signal: controller.signal,
-            credentials: this.config.credentials,
+            credentials: options.requireBearer ? "omit" : this.config.credentials,
             redirect: managedAuth ? "manual" : undefined,
           });
         const generation = this.authGeneration;
         const headers = managedAuth ? await this.authHeaders(reqHeaders, controller.signal) : reqHeaders;
+        if (options.requireBearer && !headers.has("authorization")) {
+          throw new TypeError("This request requires a managed bearer token");
+        }
         let response = await fetchAttempt(headers);
         if (
           response.status === 401 &&
@@ -120,6 +131,7 @@ class HttpClient {
             !(managedAuth && response.status === 401)
           ) {
             const delay = parseRetryDelay(response, initialDelay, attempt);
+            void response.body?.cancel().catch(() => {});
             await sleep(delay, options.signal);
             continue;
           }
@@ -195,8 +207,18 @@ class HttpClient {
     const page = globalThis.location?.href;
     const base = new URL(this.config.baseURL, page);
     const target = new URL(url, page);
-    if (!["https:", "http:"].includes(base.protocol) || target.origin !== base.origin) {
-      throw new TypeError("Managed credentials require a request on the configured HTTP origin");
+    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
+    const permitsHttp = !this.config.getAccessToken || (loopback && this.config.allowInsecureLoopback);
+    const secure = base.protocol === "https:" || (base.protocol === "http:" && permitsHttp);
+    if (
+      !secure ||
+      target.origin !== base.origin ||
+      base.username ||
+      base.password ||
+      target.username ||
+      target.password
+    ) {
+      throw new TypeError("Managed credentials require the configured HTTPS origin or explicit HTTP loopback");
     }
   }
 

@@ -3,6 +3,7 @@ import { HttpClient } from "../src/client/client";
 import { HotReloadClient, initHotReload } from "../src/hmr/index";
 import { SseClient, WebSocketClient } from "../src/index";
 import { BoundedKeySet } from "../src/internal/lru_set";
+import type { WebSocketConnection, WebSocketConnectOptions } from "../src/websocket";
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -222,6 +223,99 @@ describe("SseClient & WebSocketClient", () => {
     });
 
     wsClient.close();
+  });
+
+  it("acquires one fresh ticket for an attempt and never exposes it as the negotiated protocol", async () => {
+    const getAuthTicket = vi.fn().mockResolvedValueOnce("first_123").mockResolvedValueOnce("second-456");
+    const client = new WebSocketClient("wss://api.example.com/live/room", {
+      getAuthTicket,
+      protocols: ["custom.v1"],
+      baseDelayMs: 10,
+    });
+    client.subscribe("room", () => {});
+    client.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getAuthTicket).toHaveBeenCalledTimes(1);
+    const first = MockWebSocket.instances[0];
+    if (!first) throw new Error("expected the first ticket connection");
+    expect(first.url).toBe("wss://api.example.com/live/room");
+    expect(first.protocols).toEqual(["custom.v1", "vertebra.livestate.v1", "vertebra.ticket.first_123"]);
+    first.simulateOpen("custom.v1");
+    expect(client.getNegotiatedSubprotocol()).toBe("custom.v1");
+    first.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const second = MockWebSocket.instances[1];
+    if (!second) throw new Error("expected a reconnected WebSocket");
+    expect(second.protocols).toEqual(["custom.v1", "vertebra.livestate.v1", "vertebra.ticket.second-456"]);
+    second.simulateOpen("vertebra.ticket.second-456");
+    expect(client.isConnected()).toBe(false);
+    expect(client.getNegotiatedSubprotocol()).toBe("");
+    client.close();
+  });
+
+  it("aborts pending tickets on close and prevents a late obsolete connection", async () => {
+    let release: (ticket: string) => void = () => {};
+    const getAuthTicket = vi.fn(
+      (_signal: AbortSignal) =>
+        new Promise<string>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const client = new WebSocketClient("wss://api.example.com/live/room", { getAuthTicket });
+    client.connect();
+    const signal = getAuthTicket.mock.calls[0]?.[0];
+    expect(signal?.aborted).toBe(false);
+    client.close();
+    expect(signal?.aborted).toBe(true);
+    release("expired");
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(getAuthTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds acquisition and handshake attempts by the timeout and reconnect limit", async () => {
+    const getAuthTicket = vi.fn((_signal: AbortSignal) => new Promise<string>(() => {}));
+    const client = new WebSocketClient("wss://api.example.com/live/room", {
+      getAuthTicket,
+      connectTimeoutMs: 20,
+      baseDelayMs: 10,
+      maxReconnectAttempts: 1,
+    });
+    client.connect();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(getAuthTicket).toHaveBeenCalledTimes(2);
+    expect(getAuthTicket.mock.calls.every(([signal]) => signal.aborted)).toBe(true);
+    expect(MockWebSocket.instances).toHaveLength(0);
+    client.close();
+  });
+
+  it("injects a native bearer header per attempt and closes a socket that completes after logout", async () => {
+    let complete: (socket: WebSocketConnection) => void = () => {};
+    const connectSocket = vi.fn(
+      (_url: string, _options: WebSocketConnectOptions) =>
+        new Promise<WebSocketConnection>((resolve) => {
+          complete = resolve;
+        }),
+    );
+    const getAccessToken = vi.fn().mockResolvedValue("native-secret");
+    const options = { connectSocket, getAccessToken, authOrigin: "https://api.example.com" };
+    expect(() => new WebSocketClient("ws://api.example.com/live/room", options)).toThrow();
+    expect(() => new WebSocketClient("wss://other.example.com/live/room", options)).toThrow();
+    const client = new WebSocketClient("wss://api.example.com/live/room", options);
+    client.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    const [url, params] = connectSocket.mock.calls[0] ?? [];
+    expect(url).toBe("wss://api.example.com/live/room");
+    expect(params?.headers).toEqual({ Authorization: "Bearer native-secret" });
+    expect(params?.protocols).toBeUndefined();
+    client.close();
+    expect(params?.signal.aborted).toBe(true);
+    const stale = new MockWebSocket("wss://api.example.com/live/room");
+    complete(stale as unknown as WebSocketConnection);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stale.readyState).toBe(MockWebSocket.CLOSED);
+    expect(stale.onopen).toBeNull();
+    expect(client.isConnected()).toBe(false);
   });
 
   it("HotReloadClient handles both msg.type and msg.event for css-update and full-reload", () => {

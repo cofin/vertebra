@@ -289,12 +289,38 @@ describe("HttpClient", () => {
     try {
       const getAccessToken = vi.fn(() => "managed");
       const sameOrigin = new HttpClient({ baseURL: "", getAccessToken });
-      await expect(sameOrigin.call("GET", "//other.test/private")).rejects.toThrow("configured HTTP origin");
+      await expect(sameOrigin.call("GET", "//other.test/private")).rejects.toThrow("configured HTTPS origin");
       expect(getAccessToken).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
     } finally {
       vi.stubGlobal("location", originalLocation);
     }
+  });
+
+  it("requires HTTPS for managed bearer and permits HTTP only on explicitly enabled loopback", async () => {
+    const getAccessToken = vi.fn(() => "managed");
+    const remote = new HttpClient({ baseURL: "http://api.test", allowInsecureLoopback: true, getAccessToken });
+    const local = new HttpClient({ baseURL: "http://127.0.0.1:8000", allowInsecureLoopback: true, getAccessToken });
+    await expect(remote.call("GET", "/private")).rejects.toThrow("configured HTTPS origin");
+    expect(getAccessToken).not.toHaveBeenCalled();
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("ok"));
+    await expect(local.call("GET", "/private")).resolves.toBe("ok");
+    expect(local.getOrigin()).toBe("http://127.0.0.1:8000");
+    expect(vi.mocked(fetch).mock.lastCall?.[1]?.credentials).toBe("omit");
+  });
+
+  it("requires a managed bearer for the ticket POST and disables status replay per call", async () => {
+    let token: string | null = null;
+    const client = new HttpClient({ baseURL: "https://api.test", getAccessToken: () => token, credentials: "include" });
+    const options = { requireBearer: true, retry: false };
+    await expect(client.call("POST", "/ticket", {}, options)).rejects.toThrow("requires a managed bearer token");
+    expect(fetch).not.toHaveBeenCalled();
+    token = "managed";
+    const mocked = vi.mocked(fetch);
+    mocked.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(client.call("POST", "/ticket", {}, options)).rejects.toMatchObject({ status: 503 });
+    expect(mocked).toHaveBeenCalledOnce();
+    expect(mocked.mock.lastCall?.[1]?.credentials).toBe("omit");
   });
 });
 

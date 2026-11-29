@@ -43,6 +43,9 @@ export {
   HybridLogicalClock,
   LiveStateClient,
   type LiveStateListener,
+  type LiveStateTicketOptions,
+  type LiveStateTransportCodec,
+  type LiveStateTransportOptions,
   OfflineDeltaQueue,
   type StateDeltaMessage,
   StateOpcode,
@@ -80,6 +83,10 @@ export {
 } from "./webmcp";
 export {
   type PubSubWireFrame,
+  type WebSocketBinaryFrame,
   WebSocketClient,
   type WebSocketClientOptions,
+  type WebSocketConnection,
+  type WebSocketConnectOptions,
+  type WebSocketConnector,
 } from "./websocket";
