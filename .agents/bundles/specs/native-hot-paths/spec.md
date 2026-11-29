@@ -14,7 +14,6 @@ current_task: "native-hot-paths:ch06:t09"
 parent_flow: null
 chapter_id: null
 planning_status: complete
-stop_check: advisory
 depends_on_chapters: []
 replan_trigger: null
 plan_revision: 1
