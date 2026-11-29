@@ -93,5 +93,14 @@ t=timeit.timeit(lambda: loop.run_until_complete(run()), number=1); print(t/n*1e6
 
 - Existing router tests pass unchanged.
 
+
+## Notes & Discoveries
+
+- `JSONRPCRouter.register` stores `(handler, callable_shape(handler))`; `_invoke_handler(handler, shape, params, context)` reads `shape.context_names` and `shape.parameters`. No `inspect.signature` call remains on the dispatch path.
+- `callable_shape` returns the module constant `UNKNOWN_CALL_SHAPE` itself when the signature is unavailable. A callable with no parameters returns an equal but distinct `CallableShape()`, so callers that must tell the two apart (t12 completion callbacks) compare with `is`. `UNKNOWN_CALL_SHAPE` is exported.
+- The predicate matches an annotation object whose `__name__` is `AgentContext`; `AgentContext | None` is a union without `__name__` and does not match, as before.
+- Measurement, no-op async handler, 20000 dispatches, minimum of 7 (load average 5–28 during the run): 4.41 µs before, 0.53 µs after. The whole dispatch cost less than the 5 µs gain the acceptance line names; the saving is 3.9 µs.
+- Verified: ruff, mypy, pyright clean on `jsonrpc.py` and the test file; `test_core_and_observability.py` passes.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 3.
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.4.

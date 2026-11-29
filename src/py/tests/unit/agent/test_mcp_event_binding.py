@@ -173,3 +173,50 @@ async def test_events_validate_annotated_routing_headers_and_filter_delivery() -
         core, "events/poll", {**params, "cursor": bootstrap["result"]["cursor"]}, parameter_headers=headers
     )
     assert [event["eventId"] for event in polled["result"]["events"]] == ["2"]
+
+
+def _scoped_core() -> MCPCore:
+    core = MCPCore(MCPConfig())
+    core.register_binding(
+        EventsBinding(
+            {
+                NOTICE: (
+                    EventType(name=NOTICE, input_schema={"type": "object"}),
+                    MemoryEventSource(matches=lambda *_: True),
+                )
+            },
+            authorize=lambda name, args, context: True,
+        ).binding()
+    )
+    return core
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("issued", "presented", "context", "accepted"),
+    [
+        ({"a": 1, "b": {"x": 1, "y": 2}}, {"b": {"y": 2, "x": 1}, "a": 1}, ALICE, True),
+        ({"region": "ouest-é"}, {"region": "ouest-é"}, ALICE, True),
+        ({"a": 1}, {"a": 1}, AgentContext(CallerIdentity(tenant_id="two", user_id="a")), False),
+        ({"a": 1}, {"a": 1}, BOB, False),
+    ],
+    ids=["key-order", "non-ascii", "other-tenant", "other-principal"],
+)
+async def test_event_cursor_scope_is_sorted_json_of_tenant_principal_and_arguments(
+    issued: dict[str, Any], presented: dict[str, Any], context: AgentContext, accepted: bool
+) -> None:
+    """A cursor is valid for equal arguments in any key order and only for the same tenant and principal."""
+    core = _scoped_core()
+    _, bootstrap = await request(core, "events/poll", {"name": NOTICE, "arguments": issued})
+    cursor = bootstrap["result"]["cursor"]
+    _, follow = await request(
+        core, "events/poll", {"name": NOTICE, "arguments": presented, "cursor": cursor}, context=context
+    )
+    assert ("result" in follow) is accepted
+
+
+def test_events_module_does_not_use_stdlib_json() -> None:
+    """The events binding encodes its key scope through the project serializers."""
+    import vertebra.agent.mcp.events as events_mod
+
+    assert not hasattr(events_mod, "json")

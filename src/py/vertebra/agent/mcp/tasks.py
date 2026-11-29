@@ -6,27 +6,42 @@ with owner isolation, TTL expiry, and background queue lane integration.
 
 import asyncio
 import contextlib
+import hashlib
+import heapq
 import inspect
 import secrets
+import threading
 import time
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
-from threading import RLock
 from typing import Any, Literal, cast, overload
 
 import anyio
 import msgspec
 
-from vertebra.agent.core.cursor import paginate_sequence
+from vertebra.agent.core.cursor import decode_cursor, encode_cursor, paginate_sequence
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
+from vertebra.agent.mcp._cache_index import (
+    CLAIM_LEASE_S,
+    CLAIM_WRITE_WINDOW_S,
+    CacheSlotIndex,
+    SlotPosition,
+    claim_revision,
+)
 from vertebra.agent.telemetry import AgentTelemetryRecorder
-from vertebra.cache import SyncCacheStore
+from vertebra.cache import AsyncCacheStore
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 MCPTaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 _UNSCOPED_OWNER: Any = object()
+_TRANSITION_ATTEMPTS = 3
+_FIRST_POLL_S = 0.02
+_OBJECT_STORE_SCHEMES = frozenset({"s3", "gs", "az", "r2", "oci", "file"})
+_SLOT_BITS = 32
+
+type _TransitionRule = Callable[[TaskRecord], dict[str, Any] | None]
 
 
 class TaskLookupError(Exception):
@@ -68,6 +83,8 @@ class TaskRecord(msgspec.Struct, frozen=True, kw_only=True):
     """Structured error details when `status` is `"failed"`."""
     notification_session: str | None = None
     """Actual session that created the task and may receive its status."""
+    revision: int = 0
+    """Number of state transitions committed since creation."""
 
     @property
     def is_terminal(self) -> bool:
@@ -93,7 +110,14 @@ class MCPTaskConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class MCPTaskStore:
-    """Owner-scoped store managing async task records and notifications."""
+    """Owner-scoped in-memory store managing async task records and notifications.
+
+    Expiry is driven by a min-heap of deadlines and listing by a per-owner index in creation
+    order, so no call walks every task. State is guarded by a ``threading.Lock`` held only
+    across synchronous sections; status frames and waiter callbacks run after it is released.
+    Transitions commit optimistically against the record they read, so subclasses that keep
+    records elsewhere reuse the same state rules.
+    """
 
     def __init__(
         self,
@@ -108,9 +132,11 @@ class MCPTaskStore:
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.stream_broker = stream_broker
         self._clock: Callable[[], float] = _clock if _clock is not None else time.time
-        self._lock = RLock()
+        self._lock = threading.Lock()
         self._tasks: dict[str, TaskRecord] = {}
-        self._created_at_ms: dict[str, int] = {}
+        self._deadline_ms: dict[str, int] = {}
+        self._expiry: list[tuple[int, str]] = []
+        self._by_owner: dict[str | None, dict[str, None]] = {}
         self._waiters: dict[str, set[Callable[[], None]]] = {}
 
     @property
@@ -118,23 +144,16 @@ class MCPTaskStore:
         """Whether this store can commit state changes atomically on its backing storage."""
         return True
 
-    def prune_expired(self) -> int:
-        """Remove task records whose creation timestamp plus ttl_ms has elapsed."""
-        with self._lock:
-            return self._prune_expired()
+    async def prune_expired(self) -> int:
+        """Remove task records whose creation timestamp plus ttl_ms has elapsed.
 
-    def _prune_expired(self) -> int:
-        now_ms = int(self._clock() * 1000)
-        expired_ids: list[str] = []
-        for task_id, task in self._tasks.items():
-            created_ms = self._created_at_ms.get(task_id)
-            if created_ms is None:
-                created_ms = int(datetime.fromisoformat(task.created_at_iso).timestamp() * 1000)
-            if now_ms >= created_ms + task.ttl_ms:
-                expired_ids.append(task_id)
-        for task_id in expired_ids:
-            self._remove_task(task_id)
-        return len(expired_ids)
+        Returns:
+            Number of records removed.
+        """
+        with self._lock:
+            removed = self._locked_expire_due(self._now_ms())
+        self._wake_removed(removed)
+        return len(removed)
 
     async def enqueue_execution(
         self,
@@ -165,7 +184,7 @@ class MCPTaskStore:
             return await outcome
         return outcome
 
-    def create(
+    async def create(
         self,
         tool_name: str,
         owner_id: str | None,
@@ -174,67 +193,63 @@ class MCPTaskStore:
         *,
         notification_session: str | None = None,
     ) -> TaskRecord:
-        """Create and persist a new task record in working state."""
+        """Create and persist a new task record in working state.
+
+        Raises:
+            ValueError: When the retention or poll interval is not positive.
+        """
         requested_ttl = self.config.default_ttl_ms if ttl_ms is None else ttl_ms
         poll_interval = self.config.poll_interval_ms if poll_interval_ms is None else poll_interval_ms
         if requested_ttl <= 0 or poll_interval <= 0:
             raise ValueError("MCP task retention and poll intervals must be positive")
-        with self._lock:
-            self._prune_expired()
-            task_id = f"task_{secrets.token_hex(16)}"
-            now_ms = int(self._clock() * 1000)
-            now = self._now_iso()
-            task = TaskRecord(
-                task_id=task_id,
-                owner_id=owner_id,
-                tool_name=tool_name,
-                status="working",
-                created_at_iso=now,
-                last_updated_at_iso=now,
-                ttl_ms=min(requested_ttl, self.config.max_ttl_ms),
-                poll_interval_ms=poll_interval,
-                notification_session=notification_session,
-            )
-            self._store_task(task, created_at_ms=now_ms)
-            self._emit_status(task)
-            return task
+        now_ms = self._now_ms()
+        now = self._now_iso()
+        task = TaskRecord(
+            task_id=f"task_{secrets.token_hex(16)}",
+            owner_id=owner_id,
+            tool_name=tool_name,
+            status="working",
+            created_at_iso=now,
+            last_updated_at_iso=now,
+            ttl_ms=min(requested_ttl, self.config.max_ttl_ms),
+            poll_interval_ms=poll_interval,
+            notification_session=notification_session,
+        )
+        await self._insert(task, now_ms)
+        self._emit_status(task)
+        return task
 
     @overload
-    def get(self, task_id: str) -> TaskRecord: ...
+    async def get(self, task_id: str) -> TaskRecord: ...
 
     @overload
-    def get(self, task_id: str, owner_id: str | None) -> TaskRecord: ...
+    async def get(self, task_id: str, owner_id: str | None) -> TaskRecord: ...
 
-    def get(self, task_id: str, owner_id: str | None = _UNSCOPED_OWNER) -> TaskRecord:
-        """Retrieve a task record enforcing owner isolation."""
-        with self._lock:
-            task = self._fetch_task(task_id)
-            if task is not None and self._expired(task):
-                self._remove_task(task_id)
-                task = None
-            if task is None or (owner_id is not _UNSCOPED_OWNER and task.owner_id != owner_id):
-                raise TaskLookupError(f"Task '{task_id}' not found")
-            return task
+    async def get(self, task_id: str, owner_id: str | None = _UNSCOPED_OWNER) -> TaskRecord:
+        """Retrieve a task record enforcing owner isolation.
 
-    def _expired(self, task: TaskRecord) -> bool:
-        created = self._created_at_ms.get(task.task_id)
-        if created is None:
-            created = int(datetime.fromisoformat(task.created_at_iso).timestamp() * 1000)
-        return int(self._clock() * 1000) >= created + task.ttl_ms
+        Raises:
+            TaskLookupError: When the task is unknown, expired, or owned by another caller.
+        """
+        task = await self._load(task_id)
+        if task is None or (owner_id is not _UNSCOPED_OWNER and task.owner_id != owner_id):
+            raise TaskLookupError(f"Task '{task_id}' not found")
+        return task
 
-    def list_for_owner(
+    async def list_for_owner(
         self,
         owner_id: str | None,
         cursor: str | None = None,
         limit: int = 50,
     ) -> tuple[list[TaskRecord], str | None]:
-        """List tasks matching owner_id using cursor pagination."""
+        """List tasks matching owner_id newest first using cursor pagination."""
         with self._lock:
-            self._prune_expired()
-            matched = [task for task in self._iter_tasks(owner_id=owner_id) if task.owner_id == owner_id]
-        matched.sort(key=lambda task: task.created_at_iso, reverse=True)
-        page = paginate_sequence(matched, cursor=cursor, page_size=limit)
-        return list(page.items), page.next_cursor
+            removed = self._locked_expire_due(self._now_ms())
+            ids = list(reversed(self._by_owner.get(owner_id, {})))
+            page = paginate_sequence(ids, cursor=cursor, page_size=limit)
+            tasks = [self._tasks[task_id] for task_id in page.items]
+        self._wake_removed(removed)
+        return tasks, page.next_cursor
 
     async def wait_for_result(
         self,
@@ -243,25 +258,236 @@ class MCPTaskStore:
         timeout_s: float = 30.0,
     ) -> TaskRecord:
         """Wait until a task reaches a terminal state or requires input."""
+        delay = _FIRST_POLL_S
         with anyio.fail_after(timeout_s):
             while True:
-                task = self.get(task_id, owner_id)
+                task = await self.get(task_id, owner_id)
                 if task.is_terminal or task.status == "input_required":
                     return task
-                await self._wait_for_change(task)
+                await self._wait_for_change(task, delay)
+                delay = min(delay * 2, max(_FIRST_POLL_S, task.poll_interval_ms / 1000))
 
     async def wait_for_input(self, task_id: str, owner_id: str | None, *, timeout_s: float = 30.0) -> dict[str, Any]:
         """Wait for the outstanding input round to clear, or fail if the task ends."""
+        delay = _FIRST_POLL_S
         with anyio.fail_after(timeout_s):
             while True:
-                task = self.get(task_id, owner_id)
+                task = await self.get(task_id, owner_id)
                 if task.is_terminal:
                     raise TaskStateError(f"Task {task_id} ended before input was available")
                 if task.status == "working" and task.inputs_received:
                     return deepcopy(task.inputs_received)
-                await self._wait_for_change(task)
+                await self._wait_for_change(task, delay)
+                delay = min(delay * 2, max(_FIRST_POLL_S, task.poll_interval_ms / 1000))
 
-    async def _wait_for_change(self, previous: TaskRecord) -> None:
+    async def require_input(
+        self,
+        task_id: str,
+        input_requests: dict[str, dict[str, Any]],
+        status_message: str | None = None,
+    ) -> TaskRecord:
+        """Publish a new input round with task-lifetime-unique request keys."""
+        if not input_requests or any(not isinstance(key, str) or not key for key in input_requests):
+            raise TaskStateError("MCP task input requests require nonempty keys")
+
+        def rule(current: TaskRecord) -> dict[str, Any]:
+            if current.status != "working":
+                raise TaskStateError(f"Cannot require input while task {task_id} is '{current.status}'")
+            if (current.inputs_received or {}).keys() & input_requests.keys():
+                raise TaskStateError("MCP task input request keys cannot be reused")
+            return {
+                "status": "input_required",
+                "status_message": status_message or "Additional input required",
+                "input_requests": deepcopy(input_requests),
+            }
+
+        return await self._transition(task_id, _UNSCOPED_OWNER, rule)
+
+    async def submit_input(
+        self,
+        task_id: str,
+        owner_id: str | None,
+        inputs: dict[str, Any],
+    ) -> TaskRecord:
+        """Resume a session-revision waiting task with its application-defined input values."""
+
+        def rule(current: TaskRecord) -> dict[str, Any]:
+            if current.status != "input_required":
+                raise TaskStateError(f"Task {task_id} is in status '{current.status}', expected 'input_required'")
+            return {
+                "status": "working",
+                "status_message": "Input received; resuming execution",
+                "input_requests": None,
+                "inputs_received": {**(current.inputs_received or {}), **deepcopy(inputs)},
+            }
+
+        return await self._transition(task_id, owner_id, rule)
+
+    async def submit_input_responses(
+        self,
+        task_id: str,
+        owner_id: str | None,
+        responses: Mapping[str, Any],
+        validate: Callable[[dict[str, Any], Any], dict[str, Any]],
+    ) -> TaskRecord:
+        """Apply responses to currently outstanding keys as one owner-scoped transition."""
+
+        def rule(current: TaskRecord) -> dict[str, Any] | None:
+            if current.status != "input_required":
+                return None
+            remaining = dict(current.input_requests or {})
+            matching = responses.keys() & remaining.keys()
+            if not matching:
+                return None
+            accepted = {key: validate(remaining.pop(key), responses[key]) for key in matching}
+            return {
+                "status": "input_required" if remaining else "working",
+                "status_message": "Additional input required" if remaining else "Input received; resuming execution",
+                "input_requests": remaining or None,
+                "inputs_received": {**(current.inputs_received or {}), **deepcopy(accepted)},
+            }
+
+        return await self._transition(task_id, owner_id, rule)
+
+    async def cancel(
+        self,
+        task_id: str,
+        owner_id: str | None = None,
+        reason: str | None = None,
+    ) -> TaskRecord:
+        """Cancel an owned task unless work already reached a terminal state."""
+        return (await self.cancel_if_active(task_id, owner_id, reason))[0]
+
+    async def cancel_if_active(
+        self,
+        task_id: str,
+        owner_id: str | None = None,
+        reason: str | None = None,
+    ) -> tuple[TaskRecord, bool]:
+        """Return the final task and whether this request won the cancellation."""
+        won: list[bool] = []
+
+        def rule(current: TaskRecord) -> dict[str, Any] | None:
+            won.clear()
+            if current.is_terminal:
+                return None
+            won.append(True)
+            return {
+                "status": "cancelled",
+                "status_message": reason or "Task cancelled by client",
+                "input_requests": None,
+                "result": None,
+                "error": None,
+            }
+
+        updated = await self._transition(task_id, owner_id, rule)
+        return updated, bool(won)
+
+    async def complete(self, task_id: str, result: dict[str, Any]) -> TaskRecord:
+        """Commit a completed tool result unless the task already reached a terminal state."""
+        return await self._transition(
+            task_id,
+            _UNSCOPED_OWNER,
+            lambda current: (
+                None
+                if current.is_terminal
+                else {
+                    "status": "completed",
+                    "status_message": "Completed successfully",
+                    "input_requests": None,
+                    "result": deepcopy(result),
+                    "error": None,
+                }
+            ),
+        )
+
+    async def fail(self, task_id: str, error: dict[str, Any]) -> TaskRecord:
+        """Commit a JSON-RPC failure unless the task already reached a terminal state."""
+        return await self._transition(
+            task_id,
+            _UNSCOPED_OWNER,
+            lambda current: (
+                None
+                if current.is_terminal
+                else {
+                    "status": "failed",
+                    "status_message": str(error.get("message") or "Task execution failed"),
+                    "input_requests": None,
+                    "result": None,
+                    "error": deepcopy(error),
+                }
+            ),
+        )
+
+    async def _transition(self, task_id: str, owner_id: Any, rule: _TransitionRule) -> TaskRecord:
+        """Apply ``rule`` to the stored record and commit the change against the record read.
+
+        Raises:
+            TaskLookupError: When the task is unknown, expired, or owned by another caller.
+            TaskStateError: When ``rule`` rejects the state, or the record changes during
+                three consecutive attempts.
+        """
+        for _ in range(_TRANSITION_ATTEMPTS):
+            current = await self.get(task_id, owner_id)
+            changes = rule(current)
+            if changes is None:
+                return current
+            updated = msgspec.structs.replace(
+                current, last_updated_at_iso=self._now_iso(), revision=current.revision + 1, **changes
+            )
+            if await self._commit(current, updated):
+                self._wake_waiters(task_id)
+                self._emit_status(updated)
+                return updated
+        msg = f"MCP task {task_id!r} changed during {_TRANSITION_ATTEMPTS} consecutive transition attempts"
+        raise TaskStateError(msg)
+
+    async def _insert(self, task: TaskRecord, created_ms: int) -> None:
+        """Store a new record and index it by owner and deadline."""
+        deadline = created_ms + task.ttl_ms
+        with self._lock:
+            removed = self._locked_expire_due(created_ms)
+            self._tasks[task.task_id] = task
+            self._deadline_ms[task.task_id] = deadline
+            heapq.heappush(self._expiry, (deadline, task.task_id))
+            self._by_owner.setdefault(task.owner_id, {})[task.task_id] = None
+        self._wake_removed(removed)
+
+    async def _load(self, task_id: str) -> TaskRecord | None:
+        """Return the live record for ``task_id``, removing it when its deadline has passed."""
+        removed: list[set[Callable[[], None]]] = []
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is not None and self._now_ms() >= self._deadline_ms[task_id]:
+                removed.append(self._locked_remove(task_id))
+                task = None
+        self._wake_removed(removed)
+        return task
+
+    async def _commit(self, current: TaskRecord, updated: TaskRecord) -> bool:
+        """Store ``updated`` when the stored record is still ``current``."""
+        with self._lock:
+            if self._tasks.get(current.task_id) is not current:
+                return False
+            self._tasks[current.task_id] = updated
+        return True
+
+    async def _wait_for_change(self, previous: TaskRecord, delay: float) -> None:
+        """Wait until ``previous`` changes in this process or its lifetime ends.
+
+        Args:
+            previous: Record the caller last read.
+            delay: Poll delay for subclasses whose records change in other processes.
+        """
+        _ = delay
+        with self._lock:
+            if self._tasks.get(previous.task_id) is not previous:
+                return
+            deadline_ms = self._deadline_ms[previous.task_id]
+        await self._await_wake(previous.task_id, max(0.001, (deadline_ms - self._now_ms()) / 1000))
+
+    async def _await_wake(self, task_id: str, timeout_s: float) -> None:
+        """Register a waiter for ``task_id`` and wait for it at most ``timeout_s`` seconds."""
         event = anyio.Event()
         try:
             loop = asyncio.get_running_loop()
@@ -273,18 +499,11 @@ class MCPTaskStore:
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(event.set)
 
-        task_id = previous.task_id
         with self._lock:
-            if self._fetch_task(task_id) is not previous:
-                return
             callbacks = self._waiters.setdefault(task_id, set())
             callbacks.add(wake)
         try:
-            remaining = max(
-                0.001,
-                previous.ttl_ms / 1000 - (self._clock() - datetime.fromisoformat(previous.created_at_iso).timestamp()),
-            )
-            with anyio.move_on_after(remaining):
+            with anyio.move_on_after(timeout_s):
                 await event.wait()
         finally:
             with self._lock:
@@ -293,158 +512,48 @@ class MCPTaskStore:
                     self._waiters.pop(task_id, None)
 
     def _wake_waiters(self, task_id: str) -> None:
-        for wake in self._waiters.pop(task_id, ()):
+        with self._lock:
+            callbacks = self._waiters.pop(task_id, ())
+        for wake in callbacks:
             wake()
 
-    def require_input(
-        self,
-        task_id: str,
-        input_requests: dict[str, dict[str, Any]],
-        status_message: str | None = None,
-    ) -> TaskRecord:
-        """Publish a new input round with task-lifetime-unique request keys."""
-        if not input_requests or any(not isinstance(key, str) or not key for key in input_requests):
-            raise TaskStateError("MCP task input requests require nonempty keys")
-        with self._lock:
-            current = self.get(task_id)
-            if current.status != "working":
-                raise TaskStateError(f"Cannot require input while task {task_id} is '{current.status}'")
-            if (current.inputs_received or {}).keys() & input_requests.keys():
-                raise TaskStateError("MCP task input request keys cannot be reused")
-            return self._transition(
-                current,
-                status="input_required",
-                status_message=status_message or "Additional input required",
-                input_requests=deepcopy(input_requests),
-            )
+    @staticmethod
+    def _wake_removed(removed: list[set[Callable[[], None]]]) -> None:
+        for callbacks in removed:
+            for wake in callbacks:
+                wake()
 
-    def submit_input(
-        self,
-        task_id: str,
-        owner_id: str | None,
-        inputs: dict[str, Any],
-    ) -> TaskRecord:
-        """Resume a session-revision waiting task with its application-defined input values."""
-        with self._lock:
-            current = self.get(task_id, owner_id)
-            if current.status != "input_required":
-                raise TaskStateError(f"Task {task_id} is in status '{current.status}', expected 'input_required'")
-            return self._transition(
-                current,
-                status="working",
-                status_message="Input received; resuming execution",
-                input_requests=None,
-                inputs_received={**(current.inputs_received or {}), **deepcopy(inputs)},
-            )
+    def _locked_expire_due(self, now_ms: int) -> list[set[Callable[[], None]]]:
+        """Pop due heap entries and remove their tasks; the lock must be held.
 
-    def submit_input_responses(
-        self,
-        task_id: str,
-        owner_id: str | None,
-        responses: Mapping[str, Any],
-        validate: Callable[[dict[str, Any], Any], dict[str, Any]],
-    ) -> TaskRecord:
-        """Apply responses to currently outstanding keys as one owner-scoped transition."""
-        with self._lock:
-            current = self.get(task_id, owner_id)
-            if current.status != "input_required":
-                return current
-            remaining = dict(current.input_requests or {})
-            matching = responses.keys() & remaining.keys()
-            if not matching:
-                return current
-            accepted = {key: validate(remaining.pop(key), responses[key]) for key in matching}
-            return self._transition(
-                current,
-                status="input_required" if remaining else "working",
-                status_message="Additional input required" if remaining else "Input received; resuming execution",
-                input_requests=remaining or None,
-                inputs_received={**(current.inputs_received or {}), **deepcopy(accepted)},
-            )
+        A popped entry whose deadline differs from the task's recorded deadline is stale and
+        ignored.
 
-    def cancel(
-        self,
-        task_id: str,
-        owner_id: str | None = None,
-        reason: str | None = None,
-    ) -> TaskRecord:
-        """Cancel an owned task unless work already reached a terminal state."""
-        return self.cancel_if_active(task_id, owner_id, reason)[0]
+        Returns:
+            Waiter callbacks of removed tasks, to be called after the lock is released.
+        """
+        removed: list[set[Callable[[], None]]] = []
+        expiry = self._expiry
+        while expiry and expiry[0][0] <= now_ms:
+            deadline, task_id = heapq.heappop(expiry)
+            if self._deadline_ms.get(task_id) == deadline:
+                removed.append(self._locked_remove(task_id))
+        return removed
 
-    def cancel_if_active(
-        self,
-        task_id: str,
-        owner_id: str | None = None,
-        reason: str | None = None,
-    ) -> tuple[TaskRecord, bool]:
-        """Return the final task and whether this request won the cancellation."""
-        with self._lock:
-            current = self.get(task_id, owner_id)
-            if current.is_terminal:
-                return current, False
-            updated = self._transition(
-                current,
-                status="cancelled",
-                status_message=reason or "Task cancelled by client",
-                input_requests=None,
-                result=None,
-                error=None,
-            )
-            return updated, True
+    def _locked_remove(self, task_id: str) -> set[Callable[[], None]]:
+        """Remove one task from every index; the lock must be held."""
+        task = self._tasks.pop(task_id, None)
+        self._deadline_ms.pop(task_id, None)
+        if task is not None:
+            owned = self._by_owner.get(task.owner_id)
+            if owned is not None:
+                owned.pop(task_id, None)
+                if not owned:
+                    del self._by_owner[task.owner_id]
+        return self._waiters.pop(task_id, set())
 
-    def complete(self, task_id: str, result: dict[str, Any]) -> TaskRecord:
-        """Commit a completed tool result under the task's state lock."""
-        with self._lock:
-            current = self.get(task_id)
-            if current.is_terminal:
-                return current
-            return self._transition(
-                current,
-                status="completed",
-                status_message="Completed successfully",
-                input_requests=None,
-                result=deepcopy(result),
-                error=None,
-            )
-
-    def fail(self, task_id: str, error: dict[str, Any]) -> TaskRecord:
-        """Commit a JSON-RPC failure under the task's state lock."""
-        with self._lock:
-            current = self.get(task_id)
-            if current.is_terminal:
-                return current
-            return self._transition(
-                current,
-                status="failed",
-                status_message=str(error.get("message") or "Task execution failed"),
-                input_requests=None,
-                result=None,
-                error=deepcopy(error),
-            )
-
-    def _transition(self, current: TaskRecord, **changes: Any) -> TaskRecord:
-        updated = msgspec.structs.replace(current, last_updated_at_iso=self._now_iso(), **changes)
-        self._store_task(updated)
-        self._wake_waiters(current.task_id)
-        self._emit_status(updated)
-        return updated
-
-    def _store_task(self, task: TaskRecord, *, created_at_ms: int | None = None) -> None:
-        self._tasks[task.task_id] = task
-        if created_at_ms is not None:
-            self._created_at_ms[task.task_id] = created_at_ms
-
-    def _fetch_task(self, task_id: str) -> TaskRecord | None:
-        return self._tasks.get(task_id)
-
-    def _iter_tasks(self, *, owner_id: str | None = None) -> list[TaskRecord]:
-        _ = owner_id
-        return list(self._tasks.values())
-
-    def _remove_task(self, task_id: str) -> None:
-        self._tasks.pop(task_id, None)
-        self._created_at_ms.pop(task_id, None)
-        self._wake_waiters(task_id)
+    def _now_ms(self) -> int:
+        return int(self._clock() * 1000)
 
     def _now_iso(self) -> str:
         return datetime.fromtimestamp(self._clock(), tz=UTC).isoformat()
@@ -463,19 +572,32 @@ class MCPTaskStore:
                     },
                 }
             )
-            frame = SseFrame(
-                event="notifications/tasks/status",
-                data=payload.decode("utf-8"),
+            self.stream_broker.publish(
+                task.notification_session, SseFrame(event="notifications/tasks/status", data=payload)
             )
-            self.stream_broker.publish(task.notification_session, frame)
+
+
+class _StoredTask(msgspec.Struct, frozen=True, gc=False):
+    """Cache value of one task: the record and its creation time in milliseconds."""
+
+    task: TaskRecord
+    created_at_ms: int
 
 
 class CacheMCPTaskStore(MCPTaskStore):
-    """Distributed owner-scoped MCP task store backed by SyncCacheStore."""
+    """Distributed owner-scoped MCP task store backed by AsyncCacheStore.
+
+    Each task is one cache item that expires with the task. Owners are listed through a
+    :class:`CacheSlotIndex` appended once per task, and every transition claims the next
+    ``revision`` with :func:`claim_revision` and follows its lease steps, so workers that
+    share a cache keep every task and order concurrent transitions. A waiter in the process
+    that commits a transition wakes at once; a waiter for a task changed by another worker
+    polls with a delay that doubles from 20 ms to the task's ``poll_interval_ms``.
+    """
 
     def __init__(
         self,
-        store: SyncCacheStore | None = None,
+        store: AsyncCacheStore | None = None,
         *,
         cache_url: str = "memory://",
         key_prefix: str = "vtb:mcp:task:",
@@ -485,6 +607,20 @@ class CacheMCPTaskStore(MCPTaskStore):
         stream_broker: SseStreamBroker | None = None,
         _clock: Callable[[], float] | None = None,
     ) -> None:
+        """Bind the task store to a cache store.
+
+        Args:
+            store: Cache store to use; one is created from ``cache_url`` when omitted.
+            cache_url: Backend URL of the cache store created when ``store`` is omitted.
+            key_prefix: Namespace of this store's keys inside the cache store.
+            config: Task retention and polling options.
+            queue_service: Queue service that runs promoted tool tasks.
+            telemetry: Telemetry recorder.
+            stream_broker: Broker that receives task status frames.
+            _clock: Callable returning Unix seconds. A ``store`` passed in must expire
+                entries on the same clock. When given, it also measures revision claim
+                leases, which otherwise run on ``time.monotonic``.
+        """
         super().__init__(
             config=config,
             queue_service=queue_service,
@@ -493,151 +629,128 @@ class CacheMCPTaskStore(MCPTaskStore):
             _clock=_clock,
         )
         self.key_prefix = key_prefix
+        self._lease_clock: Callable[[], float] = _clock if _clock is not None else time.monotonic
         self._owns_store = store is None
-        self._store: SyncCacheStore = (
-            store if store is not None else SyncCacheStore(cache_url, key_prefix=key_prefix, _clock=_clock)
+        self._store: AsyncCacheStore = (
+            store if store is not None else AsyncCacheStore(cache_url, key_prefix=key_prefix, _clock=_clock)
         )
-        memory = self._store._state
-        self._atomic_transitions = memory is not None and self._store._l1 is None
-        if memory is not None and self._atomic_transitions:
-            self._lock = memory.lock
+        self._atomic_transitions = self._store.scheme not in _OBJECT_STORE_SCHEMES
 
     @property
     def atomic_transitions(self) -> bool:
-        """Whether handles share the backing memory store's lock."""
+        """Whether the backing cache offers atomic ``add`` and ``incr``; false for object stores."""
         return self._atomic_transitions
 
-    def _prune_expired(self) -> int:
-        """Remove cached task records whose creation timestamp plus ttl_ms has elapsed."""
-        now_ms = int(self._clock() * 1000)
-        task_ids = self._load_id_list(self._all_key())
-        if not task_ids:
-            return 0
-        kept_ids: list[str] = []
-        pruned = 0
-        for task_id in task_ids:
-            entry = self._load_entry(task_id)
-            if entry is None:
-                pruned += 1
-                continue
-            task, created_ms = entry
-            if now_ms >= created_ms + task.ttl_ms:
-                self._store.delete(self._item_key(task_id))
-                pruned += 1
-            else:
-                kept_ids.append(task_id)
-        if pruned:
-            self._save_id_list(self._all_key(), kept_ids)
-        return pruned
+    async def prune_expired(self) -> int:
+        """Return 0; cache item lifetimes remove expired records."""
+        return 0
 
-    async def _wait_for_change(self, previous: TaskRecord) -> None:
-        await anyio.sleep(min(previous.poll_interval_ms / 1000, 0.02))
+    async def list_for_owner(
+        self,
+        owner_id: str | None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> tuple[list[TaskRecord], str | None]:
+        """List live tasks of ``owner_id`` newest first from the owner index."""
+        index = self._owner_index(owner_id)
+        after = _decode_position(cursor) if cursor is not None else None
+        found: list[tuple[SlotPosition, TaskRecord]] = []
+        exhausted = False
+        while len(found) <= limit and not exhausted:
+            wanted = limit + 1 - len(found)
+            members = await index.members(after=after, limit=wanted)
+            exhausted = len(members) < wanted
+            if not members:
+                break
+            after = members[-1][0]
+            keys = [self._item_key(task_id) for _, task_id in members]
+            values = await self._store.get_many(keys)
+            now_ms = self._now_ms()
+            for (position, _), key in zip(members, keys, strict=True):
+                raw = values.get(key)
+                if raw is None:
+                    continue
+                stored = _decode_stored(raw)
+                if stored.task.owner_id == owner_id and now_ms < stored.created_at_ms + stored.task.ttl_ms:
+                    found.append((position, stored.task))
+        page = found[:limit]
+        next_cursor = _encode_position(page[-1][0]) if len(found) > limit and page else None
+        return [task for _, task in page], next_cursor
 
-    def close(self) -> None:
-        """Release the backing SyncCacheStore if owned by this task store."""
+    async def aclose(self) -> None:
+        """Release the backing AsyncCacheStore if owned by this task store."""
         if self._owns_store:
-            self._store.close()
+            await self._store.aclose()
+
+    async def _insert(self, task: TaskRecord, created_ms: int) -> None:
+        await self._store.set(
+            self._item_key(task.task_id),
+            encode_json_bytes(_StoredTask(task, created_ms)),
+            ttl=task.ttl_ms / 1000.0,
+        )
+        await self._owner_index(task.owner_id).append(task.task_id)
+
+    async def _load(self, task_id: str) -> TaskRecord | None:
+        stored = await self._load_stored(task_id)
+        return stored.task if stored is not None else None
+
+    async def _commit(self, current: TaskRecord, updated: TaskRecord) -> bool:
+        """Store ``updated`` through the four lease steps of :func:`claim_revision`."""
+        item_key = self._item_key(current.task_id)
+        created_ms = datetime.fromisoformat(current.created_at_iso).timestamp() * 1000
+        remaining = (created_ms + current.ttl_ms - self._now_ms()) / 1000.0
+        if remaining <= 0:
+            return False
+        claimed_at = self._lease_clock()
+        if not await claim_revision(self._store, item_key, updated.revision, ttl=remaining):
+            return False
+        stored = await self._load_stored(current.task_id)
+        if stored is None or stored.task.revision != current.revision:
+            return False
+        remaining = (stored.created_at_ms + stored.task.ttl_ms - self._now_ms()) / 1000.0
+        if remaining <= 0 or self._lease_clock() - claimed_at >= CLAIM_WRITE_WINDOW_S:
+            return False
+        await self._store.set(item_key, encode_json_bytes(_StoredTask(updated, stored.created_at_ms)), ttl=remaining)
+        return self._lease_clock() - claimed_at < CLAIM_LEASE_S
+
+    async def _wait_for_change(self, previous: TaskRecord, delay: float) -> None:
+        """Wait for a local wake-up or ``delay`` seconds, whichever comes first."""
+        await self._await_wake(previous.task_id, delay)
+
+    async def _load_stored(self, task_id: str) -> _StoredTask | None:
+        raw = await self._store.get(self._item_key(task_id))
+        if raw is None:
+            return None
+        stored = _decode_stored(raw)
+        if self._now_ms() >= stored.created_at_ms + stored.task.ttl_ms:
+            return None
+        return stored
 
     def _item_key(self, task_id: str) -> str:
         return f"{self.key_prefix}item:{task_id}"
 
-    def _owner_key(self, owner_id: str | None) -> str:
-        encoded = owner_id if owner_id is not None else "__anonymous__"
-        return f"{self.key_prefix}owner:{encoded}"
-
-    def _all_key(self) -> str:
-        return f"{self.key_prefix}all"
-
-    def _load_entry(self, task_id: str) -> tuple[TaskRecord, int] | None:
-        raw = self._store.get(self._item_key(task_id))
-        if raw is None:
-            return None
-        parsed = decode_json(raw)
-        if not isinstance(parsed, dict) or "task" not in parsed:
-            return None
-        task = msgspec.convert(parsed["task"], TaskRecord)
-        created_ms = int(
-            parsed.get(
-                "created_at_ms",
-                int(datetime.fromisoformat(task.created_at_iso).timestamp() * 1000),
-            )
+    def _owner_index(self, owner_id: str | None) -> CacheSlotIndex:
+        digest = hashlib.sha256((owner_id if owner_id is not None else "__anonymous__").encode("utf-8")).hexdigest()
+        return CacheSlotIndex(
+            self._store,
+            f"{self.key_prefix}owner:{digest[:32]}",
+            horizon_s=self.config.max_ttl_ms / 1000.0,
+            clock=self._clock,
         )
-        return task, created_ms
 
-    def _load_id_list(self, key: str) -> list[str]:
-        raw = self._store.get(key)
-        if raw is None:
-            return []
-        parsed = decode_json(raw)
-        if not isinstance(parsed, list):
-            return []
-        return [str(item) for item in parsed]
 
-    def _save_id_list(self, key: str, ids: list[str]) -> None:
-        if not ids:
-            self._store.delete(key)
-            return
-        unique_ids = list(dict.fromkeys(ids))
-        self._store.set(key, encode_json_bytes(unique_ids), ttl=max(self.config.max_ttl_ms / 1000.0, 3600.0))
+def _decode_stored(raw: bytes) -> _StoredTask:
+    stored: _StoredTask = decode_json(raw, type=_StoredTask)
+    return stored
 
-    def _store_task(self, task: TaskRecord, *, created_at_ms: int | None = None) -> None:
-        existing = self._load_entry(task.task_id)
-        effective_created_ms = created_at_ms
-        if existing is not None:
-            existing_task, existing_created_ms = existing
-            if existing_task.is_terminal:
-                return
-            if effective_created_ms is None:
-                effective_created_ms = existing_created_ms
-        if effective_created_ms is None:
-            effective_created_ms = int(self._clock() * 1000)
 
-        elapsed_ms = max(0, int(self._clock() * 1000) - effective_created_ms)
-        remaining_ttl_s = max(0.001, (task.ttl_ms - elapsed_ms) / 1000.0)
-        payload = {"task": msgspec.to_builtins(task), "created_at_ms": effective_created_ms}
-        self._store.set(self._item_key(task.task_id), encode_json_bytes(payload), ttl=remaining_ttl_s)
+def _encode_position(position: SlotPosition) -> str:
+    return encode_cursor((position.bucket << _SLOT_BITS) | position.slot)
 
-        all_ids = self._load_id_list(self._all_key())
-        if task.task_id not in all_ids:
-            all_ids.append(task.task_id)
-            self._save_id_list(self._all_key(), all_ids)
 
-        owner_key = self._owner_key(task.owner_id)
-        owner_ids = self._load_id_list(owner_key)
-        if task.task_id not in owner_ids:
-            owner_ids.append(task.task_id)
-            self._save_id_list(owner_key, owner_ids)
-
-    def _fetch_task(self, task_id: str) -> TaskRecord | None:
-        entry = self._load_entry(task_id)
-        if entry is None:
-            return None
-        task, created_ms = entry
-        now_ms = int(self._clock() * 1000)
-        if now_ms >= created_ms + task.ttl_ms:
-            self._remove_task(task_id)
-            return None
-        return task
-
-    def _iter_tasks(self, *, owner_id: str | None = None) -> list[TaskRecord]:
-        owner_key = self._owner_key(owner_id)
-        task_ids = self._load_id_list(owner_key)
-        tasks: list[TaskRecord] = []
-        kept_ids: list[str] = []
-        dirty = False
-        for task_id in task_ids:
-            task = self._fetch_task(task_id)
-            if task is not None:
-                tasks.append(task)
-                kept_ids.append(task_id)
-            else:
-                dirty = True
-        if dirty:
-            self._save_id_list(owner_key, kept_ids)
-        return tasks
-
-    def _remove_task(self, task_id: str) -> None:
-        self._store.delete(self._item_key(task_id))
+def _decode_position(cursor: str) -> SlotPosition:
+    value = decode_cursor(cursor)
+    return SlotPosition(value >> _SLOT_BITS, value & ((1 << _SLOT_BITS) - 1))
 
 
 __all__ = [

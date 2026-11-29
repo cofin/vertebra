@@ -121,5 +121,11 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_core_and_plugin.py src/
 - Stateless ETag values change with this task. They are opaque validators.
 - `_catalog_pages.py` holds no reference to `MCPCore`; it is a plain bounded map.
 
+- The page cache serves stateless requests only. Session-mode list results carry no stateless `_meta`, and their `304` keeps using `registry.etag()`, which is read only for cacheable methods.
+- The page key also holds the registry, skill-catalog, and binding generations, so a page built across a catalog change is never served; `clear()` only frees memory. `register_binding` and `register_extension` advance the binding generation.
+- `_page_key` bypasses the cache when a catalog scope raises `JSONRPCException` (the experimental variants binding rejects unknown variants); the handler then returns that error as before.
+- Measurement through `MCPCore.handle`, 40 tools, stateless (load average 5–28 during the run): warm `tools/list` 76.8 µs before, 13.0 µs after; `304` 77.4 µs before (built the body first), 10.5 µs after; `tools/call` with 2000 tools 30.2 µs before, 28.6 µs after (t01 already removed the digest walk at the base commit).
+- Verified: `test_mcp_core_and_plugin.py` and `test_mcp_skills_and_ui_extensions.py` pass; ruff, mypy, pyright clean.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 items 4 and 5.
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.8.

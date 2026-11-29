@@ -342,7 +342,7 @@ def test_vtb_mcp_serve_litestar_delegation(monkeypatch: pytest.MonkeyPatch) -> N
     """Verify vtb ai mcp serve delegates Litestar apps with LitestarMCP plugin to litestar_mcp stdio."""
     called: list[Any] = []
     litestar_plugin = type("LitestarMCP", (), {})()
-    litestar_plugin.__class__.__module__ = "litestar_mcp.plugin"
+    type(litestar_plugin).__module__ = "litestar_mcp.plugin"
     fake_litestar_app = SimpleNamespace(state={"litestar_mcp_plugin": litestar_plugin}, plugins=(litestar_plugin,))
 
     async def fake_litestar_run_stdio(target_app: Any) -> int:
@@ -1033,3 +1033,43 @@ async def test_bridge_cancelled_notification_closes_the_active_post_stream() -> 
     assert closed.is_set()
     assert len(sent) == 1
     assert _progress_order(frames) == [0]
+
+
+@pytest.mark.parametrize(
+    "failure", [TimeoutError("read timed out"), OSError("connection reset")], ids=["timeout", "os"]
+)
+def test_bridge_reports_a_post_stream_transport_failure_and_keeps_running(failure: Exception) -> None:
+    """A read failure inside a POST SSE relay answers that request with an error and the bridge continues."""
+    frames: list[dict[str, Any]] = []
+    failed = anyio.Event()
+
+    async def stdin() -> AsyncIterator[bytes]:
+        yield b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+        with anyio.fail_after(2):
+            await failed.wait()
+        yield b'{"jsonrpc":"2.0","id":2,"method":"prompts/list"}'
+
+    async def output(payload: bytes) -> None:
+        frame = decode_json(payload)
+        frames.append(frame)
+        if frame.get("id") == 1:
+            failed.set()
+
+    async def broken_stream() -> AsyncIterator[bytes]:
+        yield b": open\n\n"
+        raise failure
+
+    class Peer:
+        async def request(
+            self, method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_s: float
+        ) -> BridgeResponse:
+            if decode_json(body)["id"] == 1:
+                return BridgeResponse(
+                    status=200, headers={"Content-Type": "text/event-stream"}, body=b"", stream=broken_stream()
+                )
+            return BridgeResponse(status=200, headers={}, body=b'{"jsonrpc":"2.0","id":2,"result":{"prompts":[]}}')
+
+    assert run_stdio_http_bridge(url="https://mcp.example", stdin=stdin(), stdout=output, transport=Peer()) == 0
+    assert frames[0]["id"] == 1
+    assert frames[0]["error"]["code"] == -32603
+    assert frames[1] == {"jsonrpc": "2.0", "id": 2, "result": {"prompts": []}}

@@ -1150,14 +1150,14 @@ async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellatio
     qs = QueueService(QueueBackendSettings(kind="memory"))
     store = MCPTaskStore(queue_service=qs, _clock=lambda: now[0])
 
-    short_task = store.create(tool_name="ephemeral", owner_id="t1:u1", ttl_ms=500)
-    long_task = store.create(tool_name="durable", owner_id="t1:u1", ttl_ms=5000)
+    short_task = await store.create(tool_name="ephemeral", owner_id="t1:u1", ttl_ms=500)
+    long_task = await store.create(tool_name="durable", owner_id="t1:u1", ttl_ms=5000)
 
     now[0] = 1000.5
-    assert store.prune_expired() == 1
+    assert await store.prune_expired() == 1
     with pytest.raises(TaskLookupError):
-        store.get(short_task.task_id, owner_id="t1:u1")
-    remaining, _ = store.list_for_owner("t1:u1")
+        await store.get(short_task.task_id, owner_id="t1:u1")
+    remaining, _ = await store.list_for_owner("t1:u1")
     assert [t.task_id for t in remaining] == [long_task.task_id]
 
     core = MCPCore(MCPConfig(task_promoter=lambda *_: True), task_store=store)
@@ -1191,11 +1191,11 @@ async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellatio
         return str(created["taskId"])
 
     task_id = await queue_job(10, "alpha")
-    assert store.get(task_id, "t1:u1").status == "working"
+    assert (await store.get(task_id, "t1:u1")).status == "working"
     assert executed == []
 
     await qs.drain_once()
-    completed = store.get(task_id, "t1:u1")
+    completed = await store.get(task_id, "t1:u1")
     assert completed.status == "completed"
     assert completed.result is not None
     assert completed.result["content"][0]["text"] == "done:alpha"
@@ -1215,7 +1215,7 @@ async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellatio
     )
     assert decode_json(cancelled.body)["result"]["resultType"] == "complete"
     await qs.drain_once()
-    assert store.get(cancelled_id, "t1:u1").status == "cancelled"
+    assert (await store.get(cancelled_id, "t1:u1")).status == "cancelled"
     assert executed == ["alpha"]
 
 
@@ -1235,12 +1235,12 @@ async def test_mcp_distributed_cache_stores_cross_worker_and_aclose() -> None:
 
     worker1 = MCPCore(
         session_store=CacheMCPSessionStore(shared_async, default_ttl=600.0),
-        task_store=CacheMCPTaskStore(shared_sync),
+        task_store=CacheMCPTaskStore(shared_async),
         stream_broker=CacheSseStreamBroker(shared_sync),
     )
     worker2 = MCPCore(
         session_store=CacheMCPSessionStore(shared_async, default_ttl=600.0),
-        task_store=CacheMCPTaskStore(shared_sync),
+        task_store=CacheMCPTaskStore(shared_async),
         stream_broker=CacheSseStreamBroker(shared_sync),
     )
 
@@ -1270,14 +1270,14 @@ async def test_mcp_distributed_cache_stores_cross_worker_and_aclose() -> None:
     )
     assert cross_tenant_ping.status == 404
 
-    task = worker1.task_store.create("report", owner_id="t1:alice")
-    worker1.task_store.complete(task.task_id, {"content": [{"type": "text", "text": "ok"}], "isError": False})
-    fetched_w2 = worker2.task_store.get(task.task_id, "t1:alice")
+    task = await worker1.task_store.create("report", owner_id="t1:alice")
+    await worker1.task_store.complete(task.task_id, {"content": [{"type": "text", "text": "ok"}], "isError": False})
+    fetched_w2 = await worker2.task_store.get(task.task_id, "t1:alice")
     assert fetched_w2.status == "completed"
-    regressed = worker2.task_store.cancel(task.task_id, "t1:alice", reason="late cancel")
+    regressed = await worker2.task_store.cancel(task.task_id, "t1:alice", reason="late cancel")
     assert regressed.status == "completed"
     with pytest.raises(TaskLookupError):
-        worker2.task_store.get(task.task_id, "t2:bob")
+        await worker2.task_store.get(task.task_id, "t2:bob")
 
     worker1.stream_broker.publish(sid, SseFrame(id="evt-1", event="message", data='{"seq":1}'))
     worker1.stream_broker.publish(sid, SseFrame(id="evt-2", event="message", data='{"seq":2}'))

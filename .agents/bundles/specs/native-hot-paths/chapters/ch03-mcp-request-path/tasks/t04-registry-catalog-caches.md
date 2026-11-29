@@ -81,5 +81,12 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_core_and_plugin.py -q
 - `list_specs(exposure="mcp")` with 2000 tools performs no sort after the first call; record before and after timings.
 - `tools/list`, `resources/templates/list`, and `resources/read` wire output is unchanged.
 
+
+## Notes & Discoveries
+
+- `ToolRegistry` stores sorted entry views per exposure, sorted resources, templates, prompts, projected tool mappings keyed by `(name, apps_enabled)` and validated with `stored_spec is spec`, and compiled template patterns rebuilt in registration order from `_templates`. `project_mcp_tool` is an instance method; `_handle_tools_list` copies the mapping with `dict(item)` only when a scope or binding may change it.
+- Measurement (load average 5–28 during the run): `match_resource_template` last of 30 templates 28.3 µs before, 2.7 µs after; `list_specs(exposure="mcp")` at 2000 tools 179 µs before, 31.9 µs after (the remaining cost is building the new list).
+- Verified: `test_mcp_core_and_plugin.py` and `test_mcp_extension_registration.py` pass; ruff, mypy, pyright clean.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 items 3, 5, and 9.
 [^chapter-spec]: [Chapter spec](../spec.md), requirements M3, M5, and M9.

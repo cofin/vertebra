@@ -64,6 +64,7 @@ from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSession
+from vertebra.agent.mcp.tasks import CacheMCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ConfirmationGate
 from vertebra.cache import AsyncCacheStore
@@ -180,7 +181,7 @@ async def test_mcp_tool_guards_execute_once_with_token_bucket(promoted: bool) ->
     assert second_parsed["error"]["data"]["tool"] == "limited_op"
     assert "Rate limit exceeded" in second_parsed["error"]["data"]["reason"]
     assert invocations == ["alpha"]
-    tasks_for_owner, _ = core.task_store.list_for_owner("t1:ana")
+    tasks_for_owner, _ = await core.task_store.list_for_owner("t1:ana")
     assert len(tasks_for_owner) == (1 if promoted else 0)
 
 
@@ -254,7 +255,7 @@ async def test_mcp_tool_guard_errors_map_to_typed_codes_before_confirmation_and_
     assert parsed["error"]["data"]["tool"] == "guarded_mutator"
     assert expected_reason in parsed["error"]["data"]["reason"]
     assert executed == []
-    tasks_for_viewer, _ = core.task_store.list_for_owner("t1:bob")
+    tasks_for_viewer, _ = await core.task_store.list_for_owner("t1:bob")
     assert tasks_for_viewer == []
 
 
@@ -1372,7 +1373,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     ls_inner = ls_service.stream_broker.open_stream(ls_sid, owner_id=None, heartbeat_seconds=5.0)
     ls_tracking, ls_stream_closed = _wrap_tracking_stream(ls_inner)
 
-    async def _ls_stream_handle(req: MCPHttpRequest) -> MCPHttpResponse:
+    async def _ls_stream_handle(req: MCPHttpRequest, *, adopt_context: bool = False) -> MCPHttpResponse:
         if req.method == "GET":
             return MCPHttpResponse(
                 status=200,
@@ -2385,3 +2386,125 @@ async def test_cache_session_store_never_admits_past_capacity_when_creates_race(
     assert len(await workers[0].active_session_ids()) == max_sessions
     with pytest.raises(SessionLimitExceededError):
         await workers[0].create(owner_id="o", protocol_version="2025-11-25")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("delete_delay", range(14))
+async def test_cache_session_store_delete_racing_update_removes_once_and_stays_deleted(delete_delay: int) -> None:
+    """An update interleaved with a delete never restores the session or frees two capacity places."""
+    (worker_a, worker_b), _ = _cache_session_workers(2, max_sessions=2)
+    victim = await worker_a.create(owner_id="o", protocol_version="2025-11-25")
+    await worker_a.create(owner_id="o", protocol_version="2025-11-25")
+    deleted: list[MCPSession | None] = []
+
+    async def update() -> None:
+        await worker_a.update(victim.session_id, "o", subscriptions=frozenset({"file:///a.txt"}))
+
+    async def delete() -> None:
+        for _ in range(delete_delay):
+            await anyio.lowlevel.checkpoint()
+        deleted.append(await worker_b.delete(victim.session_id, "o"))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(update)
+        tg.start_soon(delete)
+
+    assert deleted[0] is not None
+    assert await worker_a.get(victim.session_id, "o") is None
+    assert await worker_b.subscribed_session_ids("file:///a.txt") == ()
+    for _ in range(3):
+        assert await worker_a.update(victim.session_id, "o", log_level="debug") is None
+        assert await worker_b.delete(victim.session_id, "o") is None
+    assert await worker_a.get(victim.session_id, "o") is None
+    await worker_b.create(owner_id="o", protocol_version="2025-11-25")
+    with pytest.raises(SessionLimitExceededError):
+        await worker_a.create(owner_id="o", protocol_version="2025-11-25")
+
+
+def _replayed_methods(core: MCPCore, stream_id: str) -> list[str]:
+    return [decode_json(frame.data).get("method") for frame in core.stream_broker.replay_after(stream_id, "")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cache_tasks", [False, True], ids=["memory-tasks", "cache-tasks"])
+async def test_list_changed_reaches_session_streams_only(cache_tasks: bool) -> None:
+    """List-changed frames go to MCP session streams, never to other streams on the shared broker."""
+    core = MCPCore(task_store=CacheMCPTaskStore() if cache_tasks else None)
+    sid = await _init_session(core)
+    session_stream = core.open_session_stream(sid, owner_id=None)
+    foreign = core.stream_broker.open_stream("a2a-task-1", owner_id=None)
+    try:
+        core.registry.register_tool(Tool(_tool_fn_named("fresh_tool")))
+        assert "notifications/tools/list_changed" in _replayed_methods(core, sid)
+        assert _replayed_methods(core, "a2a-task-1") == []
+    finally:
+        await _aclose(session_stream)
+        await _aclose(foreign)
+        await core.aclose()
+
+
+def _tool_fn_named(name: str) -> Callable[..., Any]:
+    def run() -> str:
+        return name
+
+    run.__name__ = name
+    return run
+
+
+@pytest.mark.anyio
+async def test_log_visits_open_streams_only_and_honors_levels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``log`` reads levels for open streams only, skips quieter sessions, and serves anonymous streams."""
+    core = MCPCore()
+    for _ in range(1000):
+        await _init_session(core)
+    loud = await _init_session(core)
+    quiet = await _init_session(core)
+    await core.session_store.update(quiet, None, log_level="error")
+
+    async def forbidden() -> tuple[MCPSession, ...]:
+        raise AssertionError("log must not load every session")
+
+    monkeypatch.setattr(core.session_store, "active_sessions", forbidden)
+    streams = [
+        core.open_session_stream(loud, owner_id=None),
+        core.open_session_stream(quiet, owner_id=None),
+        core.open_session_stream("anon-viewer", owner_id=None),
+    ]
+    try:
+        assert await core.log("info", {"message": "line two"}) == 2
+        assert "notifications/message" in _replayed_methods(core, loud)
+        assert "notifications/message" in _replayed_methods(core, "anon-viewer")
+        assert "notifications/message" not in _replayed_methods(core, quiet)
+        core.close_session_stream(loud)
+        assert loud not in core._session_streams
+        assert await core.log("error", "late") == 2
+    finally:
+        for stream in streams:
+            await _aclose(stream)
+        await core.aclose()
+
+
+def test_event_ids_differ_between_core_instances() -> None:
+    """Two cores sharing a replay cache never emit the same event id."""
+    first = MCPCore()._next_event_id()
+    second = MCPCore()._next_event_id()
+    assert first.startswith("mcp-evt-")
+    assert first.rsplit("-", 1)[0] != second.rsplit("-", 1)[0]
+
+
+@pytest.mark.anyio
+async def test_task_status_frame_carries_payload_bytes_framed_once() -> None:
+    """A task status notification frames the encoded JSON payload without a text round trip."""
+    core = MCPCore()
+    task = await core.task_store.create("report", None, notification_session="sess-frames")
+    (frame,) = core.stream_broker.replay_after("sess-frames", "")
+    expected = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/tasks/status",
+            "params": {"taskId": task.task_id, "status": "working", "statusMessage": None, "isTerminal": False},
+        }
+    )
+    assert frame.data == expected
+    assert frame.encode() == b"event: notifications/tasks/status\ndata: " + expected + b"\n\n"
+    await core.aclose()

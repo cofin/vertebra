@@ -137,6 +137,15 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_native_mount.py src/py/
 - Removing the yield for dispatched requests needs the Rust stepper to run each coroutine in its own `contextvars.Context` and hand that context to the continuation task. No chapter owns `asgi.rs`; see planner notes.
 - `agent/a2a/routes.py` keeps its own `_enter_request_task` until ch04 switches to `enter_request_task`.
 
+- `enter_request_task` lives in `agent/core/context.py` with the yield unchanged; only its callers changed. The native mount calls `MCPCore.reject_early` first, so host, origin, and stateless `GET`/`DELETE` rejections return before the yield and before any context is built. Every request that reaches dispatch still yields once.
+- Native request headers arrive lower case; the mixed-case client headers in the existing mount test pass with `lowered=True`.
+- `LoweredHeaders` has a class-level `duplicates = frozenset()` default and a `without(name)` copy used for repeated `authorization` headers.
+- `MCPHttpHandler.dispatch` adopts the passed context and writes the authorized identity into it, so callers must pass a request-local context, as `request_context` builds; its docstring says so.
+- A test double for `MCPCore.handle` in `test_mcp_protocol_sessions_and_sse.py` accepts the new `adopt_context` keyword.
+- Measurement through the native invoker, 12 headers, inside a running task (load average 5–28 during the run): `tools/call` 83.6 µs before, 71.4 µs after; rejected origin 36.8 µs before, 24.2 µs after.
+- `agent/a2a/routes.py` still defines `_enter_request_task` (ch04).
+- Verified: `test_mcp_native_mount.py`, `test_core_and_observability.py`, `test_mcp_core_and_plugin.py` pass; ruff, mypy, pyright clean.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 7.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.9.
 [^native-stepper]: `src/rs/vertebra-py/src/asgi.rs` — `drive_native_batch`, `step_coro_once`, `SteppedCoroutine`.

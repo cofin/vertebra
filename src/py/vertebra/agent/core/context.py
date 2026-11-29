@@ -5,9 +5,10 @@ JWT claims, and ASGI/Litestar connections into an immutable CallerIdentity passe
 all agentic operations via AgentContext.
 """
 
+import asyncio
 import contextvars
-from collections.abc import Callable, Coroutine, Mapping
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Callable, Coroutine, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import anyio
 import msgspec
@@ -16,6 +17,61 @@ from vertebra.agent.core.identity import IdentityRequest
 
 if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
+
+
+class LoweredHeaders(dict[str, str]):
+    """Header mapping whose names are lower case, built once at the request edge.
+
+    Attributes:
+        duplicates: Lower-case names that arrived more than once; the mapping keeps the last value.
+    """
+
+    duplicates: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_pairs(cls, pairs: Iterable[tuple[str, str]], *, lowered: bool = False) -> Self:
+        """Build the mapping from header pairs.
+
+        Args:
+            pairs: Header name and value pairs in arrival order.
+            lowered: Whether the names are already lower case, as native request headers are.
+
+        Returns:
+            The mapping, keeping the last value per name and recording repeated names.
+        """
+        headers = cls()
+        repeated: set[str] = set()
+        for name, value in pairs:
+            key = name if lowered else name.lower()
+            if key in headers:
+                repeated.add(key)
+            headers[key] = value
+        headers.duplicates = frozenset(repeated)
+        return headers
+
+    def without(self, name: str) -> Self:
+        """Return a copy without ``name``, keeping the recorded duplicates."""
+        copy = type(self)((key, value) for key, value in self.items() if key != name)
+        copy.duplicates = self.duplicates
+        return copy
+
+
+async def enter_request_task() -> None:
+    """Yield once when a native handler runs outside an asyncio task.
+
+    The native ingress steps each handler coroutine with ``PyIter_Send`` outside any task and
+    in the shared ambient ``contextvars`` context. The yield moves the rest of the request into
+    a task for two reasons: ``anyio`` primitives (thread offload, task groups, timeouts) need a
+    current task, and ``bind_agent_context`` before the first suspension would set the
+    caller's context in the ambient context, where the next stepped request would read it
+    through ``AgentContext.current()``. Code already running in a task returns at once.
+    """
+    try:
+        if asyncio.current_task() is not None:
+            return
+    except RuntimeError:
+        pass
+    await asyncio.sleep(0)
 
 
 class CallerIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -148,9 +204,27 @@ class AgentContext:
         user: Any = None,
         auth: Any = None,
         session_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> "AgentContext":
-        """Construct context using trusted application identity and an optional proxy policy."""
-        lowered = {str(key).lower(): str(value) for key, value in headers.items()}
+        """Construct context using trusted application identity and an optional proxy policy.
+
+        Args:
+            headers: Request headers; a :class:`LoweredHeaders` is used without lowering again.
+            identity_source: Application identity resolver.
+            peer: Immediate peer address.
+            user: Authenticated framework user.
+            auth: Framework authentication state carrying roles and scopes.
+            session_id: Session identifier.
+            metadata: Initial request metadata.
+
+        Returns:
+            The request context.
+        """
+        lowered: Mapping[str, str] = (
+            headers
+            if type(headers) is LoweredHeaders
+            else {str(key).lower(): str(value) for key, value in headers.items()}
+        )
         identity = CallerIdentity()
         if identity_source is not None:
             identity = identity_source.resolve(IdentityRequest(headers=lowered, peer=peer)) or identity
@@ -195,6 +269,7 @@ class AgentContext:
                 auth_scheme=scheme,
             ),
             session_id=session_id,
+            metadata=metadata,
         )
 
     @classmethod
@@ -296,9 +371,11 @@ __all__ = [
     "AgentContext",
     "CallerIdentity",
     "CancellationToken",
+    "LoweredHeaders",
     "ProgressCallback",
     "ProgressReporter",
     "bind_agent_context",
     "current_agent_context",
+    "enter_request_task",
     "reset_agent_context",
 ]

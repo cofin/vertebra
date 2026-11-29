@@ -81,5 +81,12 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_event_binding.py -q
 - `_key` is faster for a five-field argument mapping; record before and after with `timeit` over 50000 calls.
 - A poll and a follow-up poll through the binding's public methods succeed for each test row.
 
+
+## Notes & Discoveries
+
+- `_key` encodes the scope with `encode_json_sorted` from `vertebra.utils.serializers` (committed by ch04); `import json` is gone. Event arguments arrive as decoded JSON, so encoding cannot fail on them.
+- Measurement, five-field arguments, 50000 calls: 2.11 µs before (`json.dumps` + `encode`), 0.36 µs after, scope encoding only.
+- Verified: `test_mcp_event_binding.py` passes; ruff and mypy clean.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 13.
 [^root-spec]: [Root spec](../../../spec.md), section 2.2, sorted-order JSON encode owned by ch04.

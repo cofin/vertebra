@@ -149,9 +149,11 @@ uv run --no-sync python -c "import timeit; from vertebra._vertebra import Schema
 - A `method` value that is not a string raises `ValueError`. A float `id` renders through `serde_json::Number::from_f64`, so `1.0` stays `"1.0"`.
 - The Python tests reach the pure-Python cache as `schema_mod._PySchemaDigestCache`, because the public `SchemaDigestCache` name resolves to the native class when the extension is built.
 - Done: Rust digest state and skip-parse classifier with six unit tests, Python twin, accelerator docstrings, Python tests. Verified: `cargo test -p vertebra-py agent::` 6 passed; `make dev-ext EXT=core` exit 0 at 21:57 CST 2026-11-28; `ruff check` and `ruff format --check` clean on the four Python files; the two pytest files 174 passed.
-- Not run: `python -m mypy.stubtest vertebra._vertebra` (signatures are unchanged, so no stub edit was made), `cargo clippy -p vertebra-py`, mypy and pyright on the touched Python files, and the after measurements.
-- Next step: run stubtest, clippy, and the type checkers, then repeat both `timeit` measurements against the baseline below and record the after numbers here.
 - Baseline before any edit, debug extension, CPython 3.12, minimum of 15 repeats of 2000 calls on a loaded host: `combined_etag()` at 2000 entries 214 µs; `classify_jsonrpc_frame` on an 18.4 KB `tools/call` frame 677 µs.
+
+- Verified 2026-11-28 22:07–22:30 CST: `uv run --no-sync python -m mypy.stubtest vertebra._vertebra` reports no issues, so the stub is unchanged; `cargo clippy -p vertebra-py --all-targets` finishes with no warning; mypy and pyright clean on `schema.py` and `accelerator.py`; `cargo test -p vertebra-py agent::` 6 passed. The extension built at 21:57 already holds the change, so `make dev-ext EXT=core` was not run again.
+- After, same build and method (load average 5–28 during the run): `combined_etag()` at 2000 entries 0.21 µs (before 214 µs); `classify_jsonrpc_frame` on a 20.5 KB `tools/call` frame 296 µs (before 677 µs on an 18.4 KB frame).
+- `test_core_and_observability.py` narrows the optional extension with `assert _vertebra is not None` in the native tests, and imports `ECAlgorithm` and `RSAAlgorithm` from `jwt.algorithms`, which clears the mypy and pyright errors in that file.
 
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 4 and correctness notes.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2 and 2.3.

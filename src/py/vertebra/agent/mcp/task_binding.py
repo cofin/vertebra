@@ -84,7 +84,7 @@ class TasksBinding:
     async def get(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """Return the wire projection of the current task state and its matching payload."""
         try:
-            task = self.store.get(_task_id(params), context.identity.owner_key())
+            task = await self.store.get(_task_id(params), context.identity.owner_key())
         except TaskLookupError:
             raise _missing_task() from None
         result = {"resultType": "complete", **_task_fields(task)}
@@ -122,7 +122,7 @@ class TasksBinding:
             return _check_response(request, value)
 
         try:
-            self.store.submit_input_responses(_task_id(params), context.identity.owner_key(), responses, validate)
+            await self.store.submit_input_responses(_task_id(params), context.identity.owner_key(), responses, validate)
         except TaskLookupError:
             raise _missing_task() from None
         return {"resultType": "complete"}
@@ -131,7 +131,7 @@ class TasksBinding:
         """Acknowledge cancellation after making the intent visible to the scheduler."""
         task_id = _task_id(params)
         try:
-            _, changed = self.store.cancel_if_active(task_id, context.identity.owner_key())
+            _, changed = await self.store.cancel_if_active(task_id, context.identity.owner_key())
         except TaskLookupError:
             raise _missing_task() from None
         if changed and self._cancel_execution is not None:

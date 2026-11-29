@@ -421,6 +421,7 @@ async def test_mcp_client_tasks_flat_results_and_deduplicated_input() -> None:
         )
         task = await client.call_tool("lookup")
         final = await client.poll_task(task["taskId"], on_task=lambda value: observed.append(value["status"]))
+        assert "result" in final
         assert final["result"]["content"][0]["text"] == "done"
         assert await client.cancel_task("task") == {"resultType": "complete"}
 

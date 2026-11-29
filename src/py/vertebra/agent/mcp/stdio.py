@@ -52,12 +52,7 @@ async def run_stdio_server(
 
     async def _relay_session_notifications(session_id: str, owner_id: str | None) -> None:
         nonlocal relay_scope
-        stream = service.stream_broker.open_stream(
-            session_id,
-            owner_id=owner_id,
-            heartbeat_seconds=service.config.sse_heartbeat_seconds,
-            max_streams_per_owner=service.config.max_streams_per_owner,
-        )
+        stream = service.open_session_stream(session_id, owner_id=owner_id)
         with anyio.CancelScope() as scope:
             relay_scope = scope
             try:
@@ -145,7 +140,7 @@ async def run_stdio_server(
             await anyio.lowlevel.checkpoint()
             if relay_scope is not None:
                 relay_scope.cancel()
-            service.stream_broker.close_session(created_session_id)
+            service.close_session_stream(created_session_id)
             await service.session_store.delete(created_session_id, created_owner_id)
 
     return 0

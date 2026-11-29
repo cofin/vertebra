@@ -703,6 +703,10 @@ async def _relay_stdio_session(
                     await _consume_sse_stream(response, last_event_id=None, emit_payload=emit, limit=max_message_bytes)
             except ValueError:
                 await _emit_line(_build_jsonrpc_error_frame(req_id, -32600, "Invalid MCP SSE response"))
+            except Exception as exc:
+                await _emit_line(
+                    _build_jsonrpc_error_frame(req_id, -32603, f"MCP SSE response failed: {type(exc).__name__}")
+                )
             finally:
                 active_posts.pop(req_id, None)
 

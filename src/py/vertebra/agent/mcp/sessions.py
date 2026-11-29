@@ -39,6 +39,7 @@ __all__ = [
 _INDEX_BUCKETS = 16
 _UPDATE_ATTEMPTS = 3
 _UPDATE_RETRY_DELAY_S = 0.002
+_REMOVAL_MIN_TTL_S = 1.0
 
 
 class SessionLimitExceededError(VertebraError):
@@ -391,7 +392,9 @@ class CacheMCPSessionStore:
         """Update mutable session attributes while preserving owner isolation and expiry.
 
         The writer that claims the next revision stores the record, following the lease
-        steps of :func:`claim_revision`. A writer that loses the claim, finds the revision
+        steps of :func:`claim_revision`. It checks the removal marker that ``delete`` claims
+        before and after its write; a write that lands after a delete is removed again and
+        the update returns ``None``. A writer that loses the claim, finds the revision
         already written, or outlives its lease reloads the session and applies its change to
         the stored record.
 
@@ -433,7 +436,12 @@ class CacheMCPSessionStore:
                 subscriptions=next_subs,
                 revision=revision,
             )
+            if await self._store.get(self._removal_key(session_id)) is not None:
+                return None
             await self._store.set(item_key, encode_json_bytes(updated), ttl=remaining)
+            if await self._store.get(self._removal_key(session_id)) is not None:
+                await self._store.delete(item_key)
+                return None
             for uri in next_subs - stored.subscriptions:
                 await self._index(_subscription_index_name(uri)).append(session_id)
             if self._lease_clock() - claimed_at >= CLAIM_LEASE_S:
@@ -443,12 +451,21 @@ class CacheMCPSessionStore:
         raise VertebraError(msg)
 
     async def delete(self, session_id: str, owner_id: str | None) -> MCPSession | None:
-        """Delete an active session and stop counting it toward capacity."""
+        """Delete an active session and stop counting it toward capacity.
+
+        The first caller to ``add`` the session's removal marker owns the removal: it deletes
+        the record and gives the capacity place back exactly once. Concurrent and repeated
+        deletes return ``None``. The marker lives as long as the session would have, and
+        ``update`` checks it around its write, so an update racing this delete cannot
+        restore the session.
+        """
         current = await self._load_session(session_id)
         if current is None or current.owner_id != owner_id:
             return None
-        if not await self._store.delete(self._item_key(session_id)):
+        remaining = current.expires_at_unix_ms / 1000.0 - self._clock()
+        if not await self._store.add(self._removal_key(session_id), b"1", ttl=max(remaining, _REMOVAL_MIN_TTL_S)):
             return None
+        await self._store.delete(self._item_key(session_id))
         bucket = int(current.created_at_unix_ms / 1000.0 // self._bucket_width)
         await self._active.mark_removed(SlotPosition(bucket, 0))
         return current
@@ -490,6 +507,9 @@ class CacheMCPSessionStore:
 
     def _item_key(self, session_id: str) -> str:
         return f"{self.key_prefix}item:{session_id}"
+
+    def _removal_key(self, session_id: str) -> str:
+        return f"{self.key_prefix}removed:{session_id}"
 
     def _index(self, name: str) -> CacheSlotIndex:
         """Build the slot index ``name`` under this store's key prefix, one session lifetime long."""

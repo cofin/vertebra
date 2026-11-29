@@ -108,7 +108,8 @@ class CallableShape(msgspec.Struct, frozen=True, gc=False):
     context_names: tuple[str, ...] = ()
 
 
-_EMPTY_SHAPE = CallableShape()
+UNKNOWN_CALL_SHAPE = CallableShape()
+"""Shape ``callable_shape`` returns when the signature is unavailable; compare with ``is``."""
 _POSITIONAL_KINDS = frozenset({inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD})
 
 
@@ -119,12 +120,12 @@ def callable_shape(fn: Callable[..., Any]) -> CallableShape:
         fn: Handler or callback to inspect.
 
     Returns:
-        The call shape, or an empty shape when the signature is unavailable.
+        The call shape, or ``UNKNOWN_CALL_SHAPE`` itself when the signature is unavailable.
     """
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return _EMPTY_SHAPE
+        return UNKNOWN_CALL_SHAPE
     params = sig.parameters
     return CallableShape(
         positional=tuple(name for name, p in params.items() if p.kind in _POSITIONAL_KINDS),
@@ -340,5 +341,6 @@ __all__ = [
     "JSONRPCRouter",
     "METHOD_NOT_FOUND",
     "PARSE_ERROR",
+    "UNKNOWN_CALL_SHAPE",
     "callable_shape",
 ]

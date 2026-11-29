@@ -10,6 +10,7 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 from litestar import Litestar
 
 from tests.unit.agent.test_mcp_native_mount import NativeRoutes, stateless
@@ -84,7 +85,7 @@ def server_metadata() -> OAuthServerMetadata:
 @pytest.mark.anyio
 async def test_mcp_native_bearer_challenge_metadata_and_scope_step_up(caplog: pytest.LogCaptureFixture) -> None:
     signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
+    jwk = RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
 
     def issue(**claims: Any) -> str:
         return signed(key=signing_key, **claims)

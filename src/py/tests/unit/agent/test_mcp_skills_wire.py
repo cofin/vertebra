@@ -13,7 +13,13 @@ from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, SKILLS_EXTENSION, MCPConfig, MCPHttpRequest
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
-from vertebra.agent.mcp.skills import FilesystemSkillSource, MCPSkillsConfig, Skill, SkillCatalog
+from vertebra.agent.mcp.skills import (
+    FilesystemSkillSource,
+    MCPSkillsConfig,
+    Skill,
+    SkillCatalog,
+    parse_skill_frontmatter,
+)
 from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -389,3 +395,96 @@ async def test_native_skill_notifications_recheck_visibility_at_delivery() -> No
         for stream in opened:
             assert hasattr(stream, "aclose")
             await stream.aclose()
+
+
+def _write_skill(base: Path, name: str, description: str) -> None:
+    package = base / name
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n\nBody\n", encoding="utf-8")
+    (package / "notes.md").write_text(f"notes for {name}", encoding="utf-8")
+
+
+class _RecordingSource:
+    """Skill source whose SKILL.md bytes travel with each descriptor and whose loads are counted."""
+
+    def __init__(self) -> None:
+        self.loads = 0
+        self.notes = "first notes"
+
+    def load_skills(self) -> list[Skill]:
+        self.loads += 1
+        document = "---\nname: alpha\ndescription: First\n---\n\nBody\n"
+        return [Skill.build("alpha", "First", body="Body", files={"SKILL.md": document, "notes.md": self.notes})]
+
+
+@pytest.mark.anyio
+async def test_skill_index_parses_frontmatter_once_per_catalog_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Warm skills/list and skill:// reads reuse the index; a catalog change rebuilds it."""
+    import vertebra.agent.mcp.skills_binding as binding_mod
+
+    parsed: list[str] = []
+    original = parse_skill_frontmatter
+
+    def counting(text: str) -> Any:
+        parsed.append(text)
+        return original(text)
+
+    monkeypatch.setattr(binding_mod, "parse_skill_frontmatter", counting)
+    source = _RecordingSource()
+    catalog = SkillCatalog(sources=(source,))
+    binding = SkillsBinding(catalog)
+    context = AgentContext()
+    first = await binding.list_skills({}, context)
+    second = await binding.list_skills({}, context)
+    await binding.read_resource({"uri": "skill://alpha/notes.md"}, context)
+    assert first == second
+    assert (source.loads, len(parsed)) == (1, 1)
+    catalog.register_skill(Skill.build("beta", "Registered", body="instructions"))
+    names = [entry["frontmatter"]["name"] for entry in (await binding.list_skills({}, context))["skills"]]
+    assert names == ["alpha", "beta"]
+    assert len(parsed) == 2
+    catalog.unregister_skill("beta")
+    names = [entry["frontmatter"]["name"] for entry in (await binding.list_skills({}, context))["skills"]]
+    assert names == ["alpha"]
+    source.notes = "changed notes"
+    assert catalog.refresh() is True
+    resources = (await binding.list_skills({}, context))["skills"][0]["resources"]
+    assert _manifest_entry("skill://alpha/notes.md", b"changed notes") in resources
+
+
+@pytest.mark.anyio
+async def test_skill_index_copies_entries_returned_to_callers() -> None:
+    """Mutating a returned manifest entry does not change the cached index."""
+    binding = SkillsBinding(SkillCatalog((Skill.build("alpha", "First", body="instructions"),)))
+    context = AgentContext()
+    listed = (await binding.list_skills({}, context))["skills"][0]
+    listed["uri"] = "changed"
+    fetched = (await binding.get_skill({"uri": "skill://alpha/SKILL.md"}, context))["skill"]
+    assert fetched["uri"] == "skill://alpha/SKILL.md"
+
+
+def test_skill_catalog_generation_and_listener_shapes(tmp_path: Path) -> None:
+    """Generation counts real changes, and listeners with or without a parameter both run."""
+    _write_skill(tmp_path, "alpha", "First")
+    catalog = SkillCatalog(sources=(FilesystemSkillSource((tmp_path,)),))
+    calls: list[object] = []
+
+    def bare() -> None:
+        calls.append("bare")
+
+    def with_kind(kind: str) -> None:
+        calls.append(kind)
+
+    catalog.add_listener(bare)
+    catalog.add_listener(with_kind)
+    assert catalog.generation == 0
+    catalog.register_skill(Skill.build("beta", "Registered", body="instructions"))
+    assert catalog.generation == 1
+    catalog.unregister_skill("beta")
+    assert catalog.generation == 2
+    assert catalog.refresh() is False
+    assert catalog.generation == 2
+    _write_skill(tmp_path, "gamma", "Third")
+    assert catalog.refresh() is True
+    assert catalog.generation == 3
+    assert calls == ["bare", "skills"] * 3

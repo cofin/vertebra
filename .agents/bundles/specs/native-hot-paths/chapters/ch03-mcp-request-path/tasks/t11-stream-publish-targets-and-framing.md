@@ -99,6 +99,16 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_protocol_sessions_and_s
 - `service.py` contains no `task_store._tasks` access and no `.decode("utf-8")` on a frame payload.
 - A 20 KB final progress frame is framed without a `str` round trip; record the frame-build time before and after.
 
+
+## Notes & Discoveries
+
+- Event ids come from ch02's `SseEventIdSequence("mcp-evt")`, which draws a random token per instance and guards its counter with a lock.
+- `MCPCore.open_session_stream` and `close_session_stream` record and drop session stream ids; `_handle_get`, the `DELETE` branch, and `stdio.py` use them. `_emit_list_changed` and `log` target recorded ids that are still open on this worker.
+- `log` reaches only streams open on this worker. Before, it published to every live session, which on a shared cache broker also reached streams held by other workers through the replay log. Cross-worker log delivery now needs each worker to log, or a broker-level fan-out (ch06).
+- No `agent/mcp` module calls `replay_after`, `replay_after_checked`, or `replay_subscription`, so there is nothing to switch to ch02's `areplay_*` variants.
+- Measurement (load average 5–28 during the run): `log` with 10,000 sessions and two open streams 4892 µs before, 3.7 µs after; building and encoding a 20 KB final frame 2.9 µs from `str`, 1.5 µs from bytes.
+- Verified: `test_mcp_protocol_sessions_and_sse.py` and `test_mcp_tasks_wire.py` pass; ruff, mypy, pyright clean.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 8, section 4 correctness notes, and section 3 bullets that cite `mcp/service.py`.
 [^chapter-spec]: [Chapter spec](../spec.md), requirements M8, M14, and M15.
 [^ch02-spec]: [ch02 chapter spec](../../ch02-sse-framing-and-broker/spec.md), `SseFrame` byte framing.

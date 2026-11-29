@@ -121,8 +121,9 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_protocol_sessions_and_s
 - New subscription index entries are appended before the late-write check, so a write that returns after the lease is still indexed; a retry can append a duplicate, which readers drop.
 - `create` no longer admits past `max_sessions`. It counts (a full store refuses here and writes nothing), appends to the active index to reserve a place, counts again, and on overflow calls `mark_removed` on its place and raises. The session record is now written after the index entry. Workers racing for the last place can all be refused; with the yielding test store every racer is refused and the places are given back. An admitted create costs two `count` calls (72 reads on remote drivers); dropping the first count would halve that but lets refusals at capacity grow the index. A worker that stops between the reservation and the record write leaves a place counted until its bucket leaves the index.
 - Tests added at the end of the test file: lease lapse and single winner on `claim_revision`, recovery after an abandoned claim, lapsed-lease writers at three stall points, late-write indexing, and the capacity race. Last run: `pytest -k "cache_ or session_store"` 66 passed; ruff check and format pass on both modules and the test file.
-- Not done: mypy and pyright on `_cache_index.py`, `sessions.py`, and the test file; the whole test file run. Next step: run those three commands.
-- `docs/reference/mcp.md` and `docs/reference/agent.md` do not yet describe `log_levels`, `MCPSession.revision`, or the approximate cache capacity.
+
+- Verified: mypy and pyright clean on `_cache_index.py`, `sessions.py`, and the test file; the whole test file passes (157 tests after the chapter's later additions), including the stateless subscription test that failed earlier.
+- `delete` claims a removal marker before it removes the record, and `update` checks that marker around its write; see t05 notes. The capacity place of a session is given back exactly once.
 
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 8.
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.5 and 2.6.

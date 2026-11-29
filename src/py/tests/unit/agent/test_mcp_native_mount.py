@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig
@@ -375,7 +375,7 @@ async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest
     plugin.mcp_registry.register_tool(who)
     routes = NativeRoutes(plugin)
     entered: list[None] = []
-    original_enter = routes_mod.enter_request_task
+    original_enter = enter_request_task
 
     async def counting_enter() -> None:
         entered.append(None)

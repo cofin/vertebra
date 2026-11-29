@@ -103,5 +103,16 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_skills_wire.py src/py/t
 - A warm `skill://` read does not call `parse_skill_frontmatter`.
 - Wire output of `skills/list`, `skills/get`, `resources/list`, `resources/read`, and `resources/directory/read` is unchanged for existing fixtures.
 
+
+## Notes & Discoveries
+
+- `SkillCatalog.generation` increases in `_notify` and also when `unregister_skill` removes only a wire-only manual skill without notifying, so the binding never serves a stale index.
+- `SkillsBinding` keeps `_PackageIndex` plus a private `_Visible(packages, files)` value for one caller. Without an authorizer `resource_entries` returns the indexed `ResourceEntry` tuple as a list and `read_directory` uses the indexed directory set.
+- `get_skill` checks visibility by identity of the indexed package, because a parent package also lists the files of a nested child.
+- `list_skills` and `get_skill` return shallow `dict(entry)` copies; nested `frontmatter` and `resources` stay shared with the index.
+- The test source carries `SKILL.md` bytes in each descriptor, because `FilesystemSkillSource` descriptors hold no content and `_package` parses nothing for them.
+- Measurement, 20 skills × 11 files, warm `list_skills` over 2000 calls, minimum of 5 (load average 5–28 during the run): 2235 µs before, 3.5 µs after.
+- Verified: `test_mcp_skills_wire.py` and `test_mcp_skills_and_ui_extensions.py` pass; ruff, mypy, pyright clean.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 items 1 and 3.
 [^chapter-spec]: [Chapter spec](../spec.md), requirement M1 and section 2.4.

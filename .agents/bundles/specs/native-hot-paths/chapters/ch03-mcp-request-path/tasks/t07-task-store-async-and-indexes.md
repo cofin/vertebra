@@ -126,5 +126,12 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_tasks_wire.py src/py/te
 - `require_input` has no caller in `src/py/vertebra`; tests and applications call it. It becomes a coroutine with the rest.
 - `MCPCore._emit_list_changed` reads `task_store._tasks`. Leave that line working in this task; t11 removes it.
 
+- t07 and t08 run as one pass because both rewrite `tasks.py`: the base store keeps the state rules and commits each transition against the record it read (`_load`, `_insert`, `_commit`), and `CacheMCPTaskStore` overrides those three on `AsyncCacheStore`. No interim `SyncCacheStore` version was written.
+- `MCPTaskStore` uses `threading.Lock`, a deadline heap with stale-entry checks, and a per-owner index in creation order. Waiter callbacks and status frames run after the lock is released. `_transition` retries three times and then raises `TaskStateError`.
+- `wait_for_result` and `wait_for_input` pass a poll delay to `_wait_for_change`; the memory store ignores it and waits for a wake-up or the task deadline.
+- `_emit_status` passes the encoded payload bytes to `SseFrame` (t11).
+- Measurement, in-memory store with 5000 live tasks (load average 5–28 during the run): `create` 305 µs before, 3.5 µs after; `list_for_owner` for 10 of 5000 tasks 395 µs before, 1.2 µs after; `complete` 4.1 µs before and after.
+- Verified: the three test files in this worksheet pass; ruff, mypy, pyright clean on `tasks.py`, `task_binding.py`, `service.py`.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 6.
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.7.

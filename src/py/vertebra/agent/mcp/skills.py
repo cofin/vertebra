@@ -5,7 +5,6 @@ to load and serve skill packages with SHA-256 integrity verification.
 """
 
 import hashlib
-import inspect
 import math
 import mimetypes
 import os
@@ -22,6 +21,7 @@ import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.jsonrpc import CallableShape, callable_shape
 from vertebra.agent.mcp.models import MCPIcon, ResourceEntry, coerce_mcp_icons
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.typing import VertebraError
@@ -425,7 +425,8 @@ class SkillCatalog:
         self.list_changed: bool = (
             list_changed if list_changed is not None else (config.list_changed if config is not None else True)
         )
-        self._listeners: list[Callable[..., Any]] = []
+        self._listeners: list[tuple[Callable[..., Any], CallableShape]] = []
+        self._generation = 0
         self._manual_skills: dict[str, Skill] = {s.name: s for s in skills}
         self._manual_wire_skills: dict[str, Skill] = {s.resource_path or s.name: s for s in skills}
         self._wire_source_skills: dict[str, Skill] = {}
@@ -468,9 +469,18 @@ class SkillCatalog:
                 sources.append(src)
         return cls(telemetry=telemetry, sources=sources, config=config)
 
+    @property
+    def generation(self) -> int:
+        """Return the change counter, increased once per catalog change before listeners run."""
+        return self._generation
+
     def add_listener(self, listener: Callable[..., Any]) -> None:
-        """Register a listener invoked when the skill catalog changes."""
-        self._listeners.append(listener)
+        """Register a listener invoked when the skill catalog changes.
+
+        A listener that accepts a positional argument receives ``"skills"``; others are called
+        with no arguments. The call shape is read once here.
+        """
+        self._listeners.append((listener, callable_shape(listener)))
 
     def register_skill(self, skill: Skill) -> None:
         """Register or replace a skill in the catalog and notify listeners if changed."""
@@ -484,10 +494,13 @@ class SkillCatalog:
     def unregister_skill(self, name: str) -> Skill | None:
         """Remove a skill by name from the catalog, notifying listeners if present."""
         self._manual_skills.pop(name, None)
+        wire_count = len(self._manual_wire_skills)
         self._manual_wire_skills = {key: skill for key, skill in self._manual_wire_skills.items() if skill.name != name}
         removed = self._skills.pop(name, None)
         if removed is not None:
             self._notify()
+        elif len(self._manual_wire_skills) != wire_count:
+            self._generation += 1
         return removed
 
     def refresh(self) -> bool:
@@ -672,23 +685,10 @@ class SkillCatalog:
         self._wire_source_skills = wire
         return loaded
 
-    @staticmethod
-    def _listener_accepts_arg(listener: Callable[..., Any]) -> bool:
-        try:
-            sig = inspect.signature(listener)
-        except (TypeError, ValueError):
-            return False
-        positional = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
-        return has_varargs or len(positional) >= 1
-
     def _notify(self) -> None:
-        for listener in list(self._listeners):
-            if self._listener_accepts_arg(listener):
+        self._generation += 1
+        for listener, shape in list(self._listeners):
+            if shape.has_varargs or shape.positional:
                 listener("skills")
             else:
                 listener()

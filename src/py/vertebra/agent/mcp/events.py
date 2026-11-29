@@ -4,7 +4,6 @@ import base64
 import binascii
 import hmac
 import inspect
-import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
@@ -20,6 +19,7 @@ from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.protocol import MCPParameterHeaders, compile_mcp_parameter_headers
+from vertebra.utils.serializers import encode_json_sorted
 
 MCP_EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 EVENTS_REVISION = "c77b84395eff0ae32f53b0516c2214fe276ed050"
@@ -301,8 +301,8 @@ class EventsBinding:
     def _key(self, name: str, arguments: dict[str, Any], context: AgentContext) -> bytes:
         identity = context.identity
         principal = identity.user_id or identity.email or identity.client_cert_subject
-        scope = json.dumps([identity.tenant_id, principal, name, arguments], sort_keys=True, separators=(",", ":"))
-        return hmac.digest(self._secret, b"mcp-events/v1:" + scope.encode(), "sha256")
+        scope = encode_json_sorted([identity.tenant_id, principal, name, arguments])
+        return hmac.digest(self._secret, b"mcp-events/v1:" + scope, "sha256")
 
     @staticmethod
     def _encode_position(position: str, key: bytes) -> str:

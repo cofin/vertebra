@@ -87,5 +87,13 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_mcp_core_and_plugin.py -q
 - `completion/complete` and `resources/subscribe` through `MCPCore.handle` no longer call `inspect.signature`; assert with a patch that raises if it is called after startup.
 - Wire output for the tested cases is unchanged.
 
+
+## Notes & Discoveries
+
+- `_invoke_completion_callback` receives the shape from `registry.get_completion_shape` and calls `callback(arg_name, arg_value)` when the shape is `UNKNOWN_CALL_SHAPE` (no signature), and `callback()` for a callback with no parameters, as before.
+- `MCPCore.__init__` stores `_subscription_authorizer_shape`; a callable without a signature gets `UNKNOWN_CALL_SHAPE` and is called with no arguments, where before `inspect.signature` raised inside the `try` and the subscription was denied. A callable that rejects zero arguments is still denied.
+- Measurement, ten-field Struct, 20000 calls (load average 5–28 during the run): 1.84 µs before, 1.55 µs after.
+- Verified: `test_mcp_core_and_plugin.py` passes; the completion and subscription tests patch `inspect.signature` to raise after startup.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 items 3 and 10 and correctness notes.
 [^chapter-spec]: [Chapter spec](../spec.md), requirements M3, M10, M14, and section 2.4.

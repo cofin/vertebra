@@ -3,7 +3,7 @@
 import base64
 import inspect
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -48,12 +48,37 @@ class _Package(msgspec.Struct, frozen=True, gc=False):
     directories: set[_Path]
 
 
+class _PackageIndex(msgspec.Struct, frozen=True, gc=False):
+    """Packages and derived maps built once per catalog generation."""
+
+    generation: int
+    packages: tuple[_Package, ...]
+    conflicted: frozenset[_Path]
+    files: dict[_Path, tuple[_Package, SkillFile]]
+    directories: frozenset[_Path]
+    entries: dict[_Path, dict[str, Any]]
+    resources: tuple[ResourceEntry, ...]
+
+
+class _Visible(msgspec.Struct, frozen=True, gc=False):
+    """Packages and file map visible to one caller."""
+
+    packages: tuple[_Package, ...]
+    files: dict[_Path, tuple[_Package, SkillFile]]
+
+
 class SkillsBinding:
-    """Project and authorize URI-addressed local skill resources for stateless MCP."""
+    """Project and authorize URI-addressed local skill resources for stateless MCP.
+
+    Packages, nested-file merges, resource maps, and manifest entries are built once per
+    ``SkillCatalog.generation`` and reused until the catalog changes.
+    """
 
     def __init__(self, catalog: SkillCatalog, *, authorize: SkillResourceAuthorizer | None = None) -> None:
         self.catalog = catalog
         self.authorize = authorize if authorize is not None else catalog.config.authorize if catalog.config else None
+        self._package_index: _PackageIndex | None = None
+        catalog.add_listener(self._clear_index)
 
     @property
     def capability_settings(self) -> dict[str, bool]:
@@ -81,20 +106,33 @@ class SkillsBinding:
 
     async def list_skills(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """Return a page of complete, authorized catalog manifests."""
-        packages = await self._visible_packages(context)
-        return _page_result("skills", [_entry(package) for package in packages], params)
+        index = self._index()
+        visible = await self._visible(index, context)
+        return _page_result(
+            "skills",
+            [dict(index.entries[(*package.root, SKILL_FILE_NAME)]) for package in visible.packages],
+            params,
+        )
 
     async def get_skill(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """Return the full manifest for a canonical SKILL.md URI."""
         path = _requested_path(params)
-        for package in await self._visible_packages(context):
-            if path == (*package.root, SKILL_FILE_NAME):
-                return _result(skill=_entry(package))
+        index = self._index()
+        entry = index.entries.get(path)
+        if entry is not None:
+            package = index.files[path][0]
+            if path == (*package.root, SKILL_FILE_NAME) and any(
+                item is package for item in (await self._visible(index, context)).packages
+            ):
+                return _result(skill=dict(entry))
         raise _invalid("Skill resource is unavailable")
 
     async def resource_entries(self, context: AgentContext) -> list[ResourceEntry]:
         """Return authorized file descriptors for the core resources/list handler."""
-        files = _resource_files(await self._visible_packages(context))
+        index = self._index()
+        if self.authorize is None:
+            return list(index.resources)
+        files = (await self._visible(index, context)).files
         return [_resource_entry(path, *files[path]) for path in sorted(files)]
 
     async def can_read_resource(self, uri: str, context: AgentContext) -> bool:
@@ -103,7 +141,7 @@ class SkillsBinding:
             path = _requested_path({"uri": uri})
         except JSONRPCException:
             return False
-        return path in _resource_files(await self._visible_packages(context))
+        return path in (await self._visible(self._index(), context)).files
 
     async def can_read_slug_resource(self, uri: str, context: AgentContext) -> bool:
         """Authorize a slug-addressed resource without changing its wire shape."""
@@ -138,7 +176,7 @@ class SkillsBinding:
     async def read_resource(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """Return the exact verified bytes of a file in an authorized skill."""
         path = _requested_path(params)
-        entry = _resource_files(await self._visible_packages(context)).get(path)
+        entry = (await self._visible(self._index(), context)).files.get(path)
         if entry is None:
             raise _invalid("Skill resource is unavailable")
         package, descriptor = entry
@@ -168,9 +206,14 @@ class SkillsBinding:
         path = _requested_path(params)
         if not self.catalog.directory_read or not await self._allowed(context, path):
             raise _invalid("Skill directory is unavailable")
-        packages = await self._visible_packages(context)
-        files = _resource_files(packages)
-        dirs = {directory for item in packages for directory in item.directories}
+        index = self._index()
+        visible = await self._visible(index, context)
+        files = visible.files
+        dirs = (
+            index.directories
+            if self.authorize is None
+            else frozenset(directory for item in visible.packages for directory in item.directories)
+        )
         if path not in dirs or path in files:
             raise _invalid("Skill directory is unavailable")
         depth = len(path) + 1
@@ -206,22 +249,52 @@ class SkillsBinding:
         allowed = self.authorize(context, _uri(path))
         return await allowed if inspect.isawaitable(allowed) else allowed
 
-    async def _visible_packages(self, context: AgentContext) -> list[_Package]:
-        packages = sorted(
-            (package for skill in self.catalog.list_wire_skills() if (package := _package(skill)) is not None),
-            key=lambda package: package.root,
-        )
+    def _clear_index(self) -> None:
+        self._package_index = None
+
+    def _index(self) -> _PackageIndex:
+        """Return the package index for the current catalog generation, building it when stale."""
+        index = self._package_index
+        generation = self.catalog.generation
+        if index is None or index.generation != generation:
+            index = _build_index(generation, self.catalog.list_wire_skills())
+            self._package_index = index
+        return index
+
+    async def _visible(self, index: _PackageIndex, context: AgentContext) -> _Visible:
+        """Filter indexed packages through the authorizer without rebuilding any package."""
+        if self.authorize is None:
+            return _Visible(index.packages, index.files)
         visible: list[_Package] = []
-        conflicted = _include_nested_files(packages)
-        for package in packages:
-            if not _valid_manifest(package):
-                continue
+        for package in index.packages:
             for path in package.files:
                 if not await self._allowed(context, path):
                     break
             else:
                 visible.append(package)
-        return [package for package in visible if package.files.keys().isdisjoint(conflicted)]
+        return _Visible(tuple(visible), _resource_files(visible))
+
+
+def _build_index(generation: int, skills: list[Skill]) -> _PackageIndex:
+    """Build packages, merge nested files, and derive every map for one catalog generation."""
+    packages = sorted(
+        (package for skill in skills if (package := _package(skill)) is not None),
+        key=lambda package: package.root,
+    )
+    conflicted = _include_nested_files(packages)
+    survivors = tuple(
+        package for package in packages if _valid_manifest(package) and package.files.keys().isdisjoint(conflicted)
+    )
+    files = _resource_files(survivors)
+    return _PackageIndex(
+        generation=generation,
+        packages=survivors,
+        conflicted=frozenset(conflicted),
+        files=files,
+        directories=frozenset(directory for package in survivors for directory in package.directories),
+        entries={(*package.root, SKILL_FILE_NAME): _entry(package) for package in survivors},
+        resources=tuple(_resource_entry(path, *files[path]) for path in sorted(files)),
+    )
 
 
 def _package(skill: Skill) -> _Package | None:
@@ -295,7 +368,7 @@ def _valid_manifest(package: _Package) -> bool:
     )
 
 
-def _resource_files(packages: list[_Package]) -> dict[_Path, tuple[_Package, SkillFile]]:
+def _resource_files(packages: Sequence[_Package]) -> dict[_Path, tuple[_Package, SkillFile]]:
     return {path: (package, descriptor) for package in packages for path, descriptor in package.files.items()}
 
 

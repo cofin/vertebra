@@ -129,5 +129,8 @@ uv run --no-sync pytest src/py/tests/unit/cli/test_mcp_cli.py -q
 - A before/after loop that opens more than a few thousand loopback connections with the urllib transport fails with `URLError: Operation timed out` on macOS once sockets pile up in `TIME_WAIT`.
 - `make lint-py` was not run; `ruff check`, `ruff format --check`, `mypy`, and `pyright` pass on `bridge.py`, and `ruff` and `mypy` pass on `test_mcp_cli.py`.
 
+- `_relay_post` answers its request with JSON-RPC error `-32603` ("MCP SSE response failed: <type>") when the POST SSE stream raises a transport error (read timeout, socket error, or an `httpx2` error), and the bridge keeps running. Test: `test_bridge_reports_a_post_stream_transport_failure_and_keeps_running`.
+- `PooledBridgeTransport` is in `vertebra.agent.mcp.bridge.__all__` with the other bridge types; `vertebra.agent.mcp` exports only `run_stdio_http_bridge` from this module and no other bridge type, so it is not added there.
+
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 12.
 [^chapter-spec]: [Chapter spec](../spec.md), requirement M12.
