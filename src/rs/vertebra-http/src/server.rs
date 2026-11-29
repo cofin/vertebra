@@ -48,7 +48,7 @@ use crate::realtime::RealtimeIngress;
 use crate::response::handle_tls_with_peer_shard;
 use crate::response::handle_with_peer_shard;
 use crate::routing::Router;
-use crate::sse::SseHub;
+use crate::sse::{SseHub, SseHubConfig};
 use crate::ws_mount::{WsConfig, WsConnectionRegistry};
 use crate::zpages::ZPagesEndpoint;
 
@@ -309,13 +309,21 @@ impl ServerState {
             .access_log
             .clone()
             .map(|fmt| Arc::new(AccessLogger::new(fmt)));
-        let sse_hub = Arc::new(SseHub::new(256, std::time::Duration::from_secs(15)));
+        let sse_hub = Arc::new(SseHub::with_config(SseHubConfig::default()));
+        dispatcher.bind_sse_hub(Arc::clone(&sse_hub));
+        sse_hub.spawn_sweeper();
         let pubsub_broker = Arc::new(PubSubBroker::new(0, 256, Some(Arc::clone(&sse_hub)), None));
         if matches!(
             dispatcher.backend(),
             crate::dispatcher::DispatchBackend::Bridge(_)
         ) && let Some(bridge) = vertebra_core::bridge::BatchBridge::get()
         {
+            sse_hub.set_detach_sink(Arc::new(|_channel, topic| {
+                if let Some(bridge) = vertebra_core::bridge::BatchBridge::get() {
+                    bridge.push_sse_detached(topic);
+                }
+                true
+            }));
             let broker_weak = Arc::downgrade(&pubsub_broker);
             bridge.set_pubsub_sink(Arc::new(move |topic, payload, idempotency_key| {
                 broker_weak

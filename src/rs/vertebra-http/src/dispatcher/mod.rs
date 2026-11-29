@@ -145,6 +145,17 @@ impl Dispatcher {
         self.backpressure.as_ref()
     }
 
+    /// Route SSE hub control frames to `hub` on the active backend.
+    ///
+    /// Returns `false` for the `Direct` backend or when a hub is already bound.
+    pub fn bind_sse_hub(&self, hub: Arc<crate::sse::SseHub>) -> bool {
+        match &self.backend {
+            DispatchBackend::Direct(_) => false,
+            DispatchBackend::Bridge(bridge) => bridge.stream_registry().bind_hub(hub),
+            DispatchBackend::Shm(shm) => shm.bind_sse_hub(hub),
+        }
+    }
+
     /// Get the SHM dispatcher (for response reader access).
     pub fn shm_dispatcher(&self) -> Option<&Arc<ShmDispatcher>> {
         match &self.backend {

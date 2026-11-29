@@ -335,6 +335,10 @@ impl StreamPumpTable {
         dispatcher: &Arc<Dispatcher>,
         shutdown: &CancellationToken,
     ) {
+        if frame.is_sse_publish() {
+            let _ = dispatcher.deliver_stream_frame(frame).await;
+            return;
+        }
         if frame.is_first() {
             let request_id = frame.request_id;
             let terminal = frame.is_terminal();

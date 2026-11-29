@@ -1082,6 +1082,44 @@ mod tests {
     }
 
     #[test]
+    fn sse_detach_queue_drains_in_order_and_drops_oldest_past_cap() {
+        let bridge = make_bridge();
+        assert!(bridge.drain_sse_detached().is_empty());
+        bridge.push_sse_detached("mcp:a");
+        bridge.push_sse_detached("mcp:b");
+        assert_eq!(bridge.drain_sse_detached(), vec!["mcp:a", "mcp:b"]);
+        assert!(bridge.drain_sse_detached().is_empty());
+        for index in 0..=SSE_DETACH_QUEUE_CAP {
+            bridge.push_sse_detached(&index.to_string());
+        }
+        let drained = bridge.drain_sse_detached();
+        assert_eq!(drained.len(), SSE_DETACH_QUEUE_CAP);
+        assert_eq!(drained[0], "1");
+    }
+
+    #[test]
+    fn sse_flag_helpers_and_stream_sink_presence() {
+        use crate::ipc::{
+            FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_SSE_ATTACH, FLAG_SSE_PUBLISH, FLAG_STREAMING,
+        };
+        let publish = stream_frame(b"data", FLAG_STREAMING | FLAG_SSE_PUBLISH);
+        assert!(publish.is_sse_publish() && !publish.is_sse_attach());
+        assert!(!publish.is_first());
+        let attach = stream_frame(
+            b"",
+            FLAG_STREAMING | FLAG_HEADERS_SENT | FLAG_FINAL | FLAG_SSE_ATTACH,
+        );
+        assert!(attach.is_sse_attach() && !attach.is_sse_publish());
+        assert!(attach.is_first() && attach.is_terminal());
+        let bridge = make_bridge();
+        assert!(!bridge.has_stream_sink());
+        bridge.set_stream_sink(Arc::new(|_| StreamDelivery::Accepted));
+        assert!(bridge.has_stream_sink());
+        bridge.clear_stream_sink();
+        assert!(!bridge.has_stream_sink());
+    }
+
+    #[test]
     fn stream_frame_flags_and_headers_are_exposed() {
         use crate::ipc::{
             FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,

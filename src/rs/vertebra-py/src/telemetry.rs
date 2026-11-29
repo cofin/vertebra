@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict, PyString};
 
 use vertebra_core::logger::{AsyncLogCore, OverflowPolicy};
 use vertebra_core::telemetry::W3cTraceContext;
@@ -38,6 +38,7 @@ pub struct LogSink {
     memory_buf: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
     overflow_policy: String,
     flush_interval_ms: u64,
+    blocking: bool,
 }
 
 #[pymethods]
@@ -56,6 +57,7 @@ impl LogSink {
             "block" | "block_timeout" => OverflowPolicy::BlockTimeoutMs(5000),
             _ => OverflowPolicy::BlockTimeoutMs(5000),
         };
+        let blocking = matches!(policy, OverflowPolicy::BlockTimeoutMs(_));
         let interval = Duration::from_millis(flush_interval_ms.max(1));
 
         let (core, memory_buf) = match target {
@@ -92,6 +94,7 @@ impl LogSink {
             memory_buf,
             overflow_policy: overflow_policy.to_string(),
             flush_interval_ms,
+            blocking,
         })
     }
 
@@ -100,7 +103,11 @@ impl LogSink {
             return Err(PyRuntimeError::new_err("logger is shut down"));
         };
         let slice = record;
-        let success = py.detach(|| core.write_bytes(slice));
+        let success = if self.blocking {
+            py.detach(|| core.write_bytes(slice))
+        } else {
+            core.write_bytes(slice)
+        };
         if !success && self.overflow_policy == "block" {
             return Err(PyRuntimeError::new_err(
                 "log queue full and timeout expired",
@@ -382,8 +389,210 @@ impl RateLimiter {
     }
 }
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+struct IdSource {
+    pid: u32,
+    state: [u64; 4],
+}
+
+thread_local! {
+    static ID_SOURCE: std::cell::RefCell<Option<IdSource>> = const { std::cell::RefCell::new(None) };
+}
+
+fn seeded_state() -> [u64; 4] {
+    let mut bytes = [0u8; 32];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        bytes[..16].copy_from_slice(&nanos.to_le_bytes());
+        bytes[16..20].copy_from_slice(&std::process::id().to_le_bytes());
+    }
+    let (chunks, _) = bytes.as_chunks::<8>();
+    let mut state = [0u64; 4];
+    for (word, chunk) in state.iter_mut().zip(chunks) {
+        *word = u64::from_le_bytes(*chunk);
+    }
+    if state.iter().all(|word| *word == 0) {
+        state[0] = 0x9e37_79b9_7f4a_7c15;
+    }
+    state
+}
+
+/// Draw `N` 64-bit words from a per-thread xoshiro256++ generator seeded from the OS.
+///
+/// The generator reseeds when the process id changes, so a forked child never repeats its
+/// parent's ids.
+fn random_words<const N: usize>() -> [u64; N] {
+    let pid = std::process::id();
+    ID_SOURCE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let source = match slot.as_mut() {
+            Some(source) if source.pid == pid => source,
+            _ => slot.insert(IdSource {
+                pid,
+                state: seeded_state(),
+            }),
+        };
+        let mut out = [0u64; N];
+        for word in &mut out {
+            let s = &mut source.state;
+            let result = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
+            let t = s[1] << 17;
+            s[2] ^= s[0];
+            s[3] ^= s[1];
+            s[1] ^= s[2];
+            s[0] ^= s[3];
+            s[2] ^= t;
+            s[3] = s[3].rotate_left(45);
+            *word = if result == 0 { 1 } else { result };
+        }
+        out
+    })
+}
+
+fn hex_into(words: &[u64], out: &mut [u8]) {
+    for (index, word) in words.iter().enumerate() {
+        for (offset, byte) in word.to_be_bytes().iter().enumerate() {
+            let at = (index * 8 + offset) * 2;
+            out[at] = HEX[(byte >> 4) as usize];
+            out[at + 1] = HEX[(byte & 0x0f) as usize];
+        }
+    }
+}
+
+fn hex_string<'py>(py: Python<'py>, words: &[u64]) -> Bound<'py, PyString> {
+    let mut buffer = [0u8; 32];
+    let out = &mut buffer[..words.len() * 16];
+    hex_into(words, out);
+    PyString::new(py, std::str::from_utf8(out).unwrap_or_default())
+}
+
+/// Report whether a header mapping may carry a W3C trace parent.
+///
+/// For a `dict` it is true only when a key equals `traceparent` or `x-traceparent` ignoring ASCII
+/// case. Any other mapping returns true, so the caller runs its full parser.
+#[pyfunction]
+pub fn has_trace_header(headers: &Bound<'_, PyAny>) -> bool {
+    let Ok(dict) = headers.cast::<PyDict>() else {
+        return true;
+    };
+    for key in dict.keys() {
+        let Ok(text) = key.cast::<PyString>() else {
+            return true;
+        };
+        let Ok(name) = text.to_str() else {
+            return true;
+        };
+        if (name.len() == 11 && name.eq_ignore_ascii_case("traceparent"))
+            || (name.len() == 13 && name.eq_ignore_ascii_case("x-traceparent"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return a new random W3C span id: 16 lowercase hex digits, never all zero.
+#[pyfunction]
+pub fn new_span_id(py: Python<'_>) -> Bound<'_, PyString> {
+    hex_string(py, &random_words::<1>())
+}
+
+/// Return a new random W3C trace id (32 hex digits) and span id (16 hex digits), never all zero.
+#[pyfunction]
+pub fn new_trace_ids(py: Python<'_>) -> (Bound<'_, PyString>, Bound<'_, PyString>) {
+    let words = random_words::<3>();
+    (hex_string(py, &words[..2]), hex_string(py, &words[2..]))
+}
+
+/// Bounded ring of completed span records shared across threads.
+///
+/// Records are stored as the Python objects passed to `push`; the oldest record is dropped when the
+/// ring is full.
+#[pyclass(name = "SpanRing", frozen)]
+pub struct SpanRing {
+    capacity: usize,
+    records: Mutex<std::collections::VecDeque<Py<PyAny>>>,
+}
+
+#[pymethods]
+impl SpanRing {
+    #[new]
+    #[pyo3(signature = (capacity=4096))]
+    pub fn py_new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            records: Mutex::new(std::collections::VecDeque::with_capacity(
+                capacity.min(4096),
+            )),
+        }
+    }
+
+    /// Maximum number of records kept.
+    #[getter]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Append one record, dropping the oldest when the ring is full.
+    pub fn push(&self, record: Py<PyAny>) -> PyResult<()> {
+        let evicted = {
+            let mut records = self.lock()?;
+            let evicted = if records.len() >= self.capacity {
+                records.pop_front()
+            } else {
+                None
+            };
+            records.push_back(record);
+            evicted
+        };
+        drop(evicted);
+        Ok(())
+    }
+
+    /// Return every record, oldest first, without removing them.
+    pub fn snapshot(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        Ok(self
+            .lock()?
+            .iter()
+            .map(|record| record.clone_ref(py))
+            .collect())
+    }
+
+    /// Remove and return every record, oldest first.
+    pub fn drain(&self) -> PyResult<Vec<Py<PyAny>>> {
+        Ok(self.lock()?.drain(..).collect())
+    }
+
+    pub fn __len__(&self) -> PyResult<usize> {
+        Ok(self.lock()?.len())
+    }
+}
+
+impl SpanRing {
+    fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, std::collections::VecDeque<Py<PyAny>>>> {
+        self.records
+            .lock()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_random_words_are_nonzero_and_distinct() {
+        let first = random_words::<3>();
+        let second = random_words::<3>();
+        assert!(first.iter().chain(second.iter()).all(|word| *word != 0));
+        assert_ne!(first, second);
+        let mut out = [0u8; 16];
+        hex_into(&[0x00ff_10ab_0000_0001], &mut out);
+        assert_eq!(&out, b"00ff10ab00000001");
+    }
+
     use super::*;
 
     #[test]

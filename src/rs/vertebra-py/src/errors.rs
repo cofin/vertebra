@@ -5,6 +5,8 @@
 //! `SpannerError`, `SpannerAbortedError`, `BigQueryError`, `BigQueryRowError`) using safe
 //! `PyType` construction (zero `unsafe` and zero `google-cloud-*` dependencies).
 
+use std::ffi::CStr;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -312,6 +314,110 @@ pub fn exception_types(py: Python<'_>) -> PyResult<&'static GcpExceptionTypes> {
     Ok(&all_exception_types(py)?.gcp)
 }
 
+/// Cached Python exception type objects for outbound HTTP and provider streams.
+pub struct HttpExceptionTypes {
+    pub client: Py<PyType>,
+    pub connect: Py<PyType>,
+    pub timeout: Py<PyType>,
+    pub pool_timeout: Py<PyType>,
+    pub address_denied: Py<PyType>,
+    pub too_large: Py<PyType>,
+    pub status: Py<PyType>,
+    pub provider_http: Py<PyType>,
+    pub provider_stream: Py<PyType>,
+}
+
+static HTTP_EXCEPTION_TYPES: PyOnceLock<HttpExceptionTypes> = PyOnceLock::new();
+
+const HTTP_EXCEPTIONS_SOURCE: &CStr = cr#"
+class HttpClientError(VertebraError):
+    """Raised when an outbound HTTP request fails."""
+
+
+class HttpConnectError(HttpClientError, ConnectionError):
+    """Raised when DNS resolution, TCP, or TLS setup fails or the connection resets."""
+
+
+class HttpTimeoutError(HttpClientError, TimeoutError):
+    """Raised when a connect, read, or whole-request deadline passes."""
+
+
+class HttpPoolTimeoutError(HttpClientError):
+    """Raised when no in-flight request permit frees up within the pool timeout."""
+
+
+class HttpAddressDeniedError(HttpClientError, ValueError):
+    """Raised when the client's address policy rejects every resolved address."""
+
+
+class HttpResponseTooLargeError(HttpClientError, ValueError):
+    """Raised when a buffered response body exceeds the configured limit."""
+
+
+class HttpStatusError(HttpClientError):
+    """Raised by ``HttpResponse.raise_for_status`` for a 4xx or 5xx status."""
+
+    status_code: int
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ProviderHTTPError(HttpClientError):
+    """Provider HTTP failure with an observable retry status and redacted message."""
+
+    status_code: int
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"Model provider returned HTTP {status_code}")
+
+
+class ProviderStreamError(HttpClientError, ValueError):
+    """Raised when a model provider stream violates its protocol or framing bounds."""
+"#;
+
+fn build_http_exception_types(
+    py: Python<'_>,
+    base: &Bound<'_, PyType>,
+) -> PyResult<HttpExceptionTypes> {
+    let globals = PyDict::new(py);
+    globals.set_item("__name__", "vertebra._vertebra")?;
+    globals.set_item("__builtins__", py.import("builtins")?)?;
+    globals.set_item("VertebraError", base)?;
+    py.run(HTTP_EXCEPTIONS_SOURCE, Some(&globals), None)?;
+    let get = |name: &str| -> PyResult<Py<PyType>> {
+        Ok(globals
+            .get_item(name)?
+            .ok_or_else(|| PyValueError::new_err(format!("missing {name}")))?
+            .cast_into::<PyType>()?
+            .unbind())
+    };
+    Ok(HttpExceptionTypes {
+        client: get("HttpClientError")?,
+        connect: get("HttpConnectError")?,
+        timeout: get("HttpTimeoutError")?,
+        pool_timeout: get("HttpPoolTimeoutError")?,
+        address_denied: get("HttpAddressDeniedError")?,
+        too_large: get("HttpResponseTooLargeError")?,
+        status: get("HttpStatusError")?,
+        provider_http: get("ProviderHTTPError")?,
+        provider_stream: get("ProviderStreamError")?,
+    })
+}
+
+/// Resolve or initialize the cached outbound HTTP exception hierarchy rooted at `VertebraError`.
+pub fn http_exception_types(py: Python<'_>) -> PyResult<&'static HttpExceptionTypes> {
+    HTTP_EXCEPTION_TYPES.get_or_try_init(py, || {
+        let base = py
+            .import("vertebra._typing")?
+            .getattr("VertebraError")?
+            .cast_into::<PyType>()?;
+        build_http_exception_types(py, &base)
+    })
+}
+
 fn db_error_with(
     py: Python<'_>,
     types: &DbExceptionTypes,
@@ -461,6 +567,17 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SpannerAbortedError", all.gcp.spanner_aborted.bind(py))?;
     m.add("BigQueryError", all.gcp.bigquery.bind(py))?;
     m.add("BigQueryRowError", all.gcp.bigquery_row.bind(py))?;
+
+    let http = http_exception_types(py)?;
+    m.add("HttpClientError", http.client.bind(py))?;
+    m.add("HttpConnectError", http.connect.bind(py))?;
+    m.add("HttpTimeoutError", http.timeout.bind(py))?;
+    m.add("HttpPoolTimeoutError", http.pool_timeout.bind(py))?;
+    m.add("HttpAddressDeniedError", http.address_denied.bind(py))?;
+    m.add("HttpResponseTooLargeError", http.too_large.bind(py))?;
+    m.add("HttpStatusError", http.status.bind(py))?;
+    m.add("ProviderHTTPError", http.provider_http.bind(py))?;
+    m.add("ProviderStreamError", http.provider_stream.bind(py))?;
     Ok(())
 }
 

@@ -84,8 +84,9 @@ impl Request {
 impl Request {
     /// Construct a single-node `Request` from raw method, path, and body bytes.
     ///
-    /// `tls=True` marks the request as received over TLS, so its protocol scopes report
-    /// `https`.
+    /// Header names are lowercased, as the HTTP/1.1, HTTP/2, and HTTP/3 ingress delivers
+    /// them, so `headers` keys are lowercase for every request. `tls=True` marks the
+    /// request as received over TLS, so its protocol scopes report `https`.
     #[staticmethod]
     #[pyo3(signature = (method, path, body=None, request_id=1, handler_id=1, headers=None, *, tls=false))]
     #[allow(clippy::too_many_arguments)]
@@ -104,7 +105,10 @@ impl Request {
             None => Bytes::new(),
         };
 
-        let raw_pairs = crate::response::extract_headers_list(headers)?;
+        let mut raw_pairs = crate::response::extract_headers_list(headers)?;
+        for (name, _) in &mut raw_pairs {
+            name.make_ascii_lowercase();
+        }
         let raw_headers = if raw_pairs.is_empty() {
             Vec::new()
         } else {

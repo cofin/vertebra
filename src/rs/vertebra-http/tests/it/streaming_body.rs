@@ -932,3 +932,106 @@ async fn bridge_correlation_with_queue_depth_sweeps_abandoned_streams() {
     assert_eq!(correlation.sweep_expired(std::time::Duration::ZERO), 0);
     assert_eq!(correlation.stream_registry().active_streams(), 0);
 }
+
+fn recording_close_sink(
+    registry: &vertebra_http::dispatcher::ResponseStreamRegistry,
+) -> std::sync::Arc<std::sync::Mutex<Vec<(u32, u64)>>> {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_seen = std::sync::Arc::clone(&seen);
+    registry.set_close_sink(std::sync::Arc::new(move |worker, request_id| {
+        sink_seen.lock().unwrap().push((worker, request_id));
+    }));
+    seen
+}
+
+#[tokio::test]
+async fn close_sink_fires_when_receiver_drops() {
+    use vertebra_core::bridge::StreamDelivery;
+    use vertebra_http::dispatcher::ResponseStreamRegistry;
+    for sweep in [false, true] {
+        let registry = ResponseStreamRegistry::default();
+        let seen = recording_close_sink(&registry);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            registry
+                .deliver(stream_frame(11, FLAG_HEADERS_SENT, b"a"), |_, response| {
+                    tx.send(response).is_ok()
+                })
+                .await,
+            StreamDelivery::Accepted
+        );
+        registry.set_worker(11, 3);
+        drop(rx.await.unwrap());
+        if sweep {
+            registry.sweep_closed();
+        } else {
+            assert_eq!(
+                registry
+                    .deliver(stream_frame(11, 0, b"b"), |_, _| false)
+                    .await,
+                StreamDelivery::Closed
+            );
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![(3, 11)]);
+        assert_eq!(registry.active_streams(), 0);
+    }
+}
+
+#[tokio::test]
+async fn close_sink_silent_on_normal_finish() {
+    use vertebra_core::bridge::StreamDelivery;
+    use vertebra_http::dispatcher::ResponseStreamRegistry;
+    let registry = ResponseStreamRegistry::default();
+    let seen = recording_close_sink(&registry);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    registry
+        .deliver(stream_frame(12, FLAG_HEADERS_SENT, b"a"), |_, response| {
+            tx.send(response).is_ok()
+        })
+        .await;
+    registry.set_worker(12, 1);
+    let pending = rx.await.unwrap();
+    assert_eq!(
+        registry
+            .deliver(stream_frame(12, FLAG_FINAL | FLAG_TRAILERS, b""), |_, _| {
+                false
+            })
+            .await,
+        StreamDelivery::Accepted
+    );
+    drop(pending);
+    registry.sweep_closed();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    registry
+        .deliver(stream_frame(13, FLAG_HEADERS_SENT, b"a"), |_, response| {
+            tx.send(response).is_ok()
+        })
+        .await;
+    registry.set_worker(13, 1);
+    assert_eq!(registry.close_worker(1), 1);
+    drop(rx);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shm_dispatcher_reports_closed_stream_to_its_worker_ring() {
+    use std::sync::Arc;
+    use vertebra_core::bridge::StreamDelivery;
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+    use vertebra_http::dispatcher::ShmDispatcher;
+    let pair = Arc::new(RingPair::create(RingPairConfig::compact()).unwrap());
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128);
+    let (id, response) = register_shm_stream(&shm);
+    assert_eq!(
+        shm.deliver_stream_frame(stream_frame(id, FLAG_HEADERS_SENT, b"a"))
+            .await,
+        StreamDelivery::Accepted
+    );
+    drop(response.await.unwrap());
+    shm.sweep_expired(std::time::Duration::from_secs(30));
+    let mut closed = Vec::new();
+    pair.drain_closed_streams(&mut closed);
+    assert_eq!(closed, vec![id]);
+    assert_eq!(shm.closed_stream_backlog(), 0);
+}

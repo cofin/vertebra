@@ -14,12 +14,15 @@ pub mod dbrpc;
 pub mod gcp_auth;
 #[cfg(feature = "gcp-auth")]
 pub mod gcp_identity;
+pub mod grpc;
 pub mod guards;
 pub mod id;
 pub mod ipc;
 pub mod layout;
 pub mod logger;
 pub mod notify;
+#[cfg(feature = "outbound-http")]
+pub mod outbound;
 pub mod platform;
 pub mod process;
 pub mod proto;
@@ -29,6 +32,7 @@ pub mod py_async;
 pub mod realtime;
 pub mod router;
 pub mod shm;
+pub mod sse_control;
 pub mod sync;
 pub mod telemetry;
 pub mod text;

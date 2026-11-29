@@ -4,6 +4,10 @@ pub const FLAG_ERROR: u16 = 1 << 2;
 pub const FLAG_COMPRESSED: u16 = 1 << 3;
 pub const FLAG_HEADERS_SENT: u16 = 1 << 4;
 pub const FLAG_TRAILERS: u16 = 1 << 5;
+/// Stream frame carries an ingress SSE hub topic operation; `request_id` and `status` are zero.
+pub const FLAG_SSE_PUBLISH: u16 = 1 << 6;
+/// First-and-final stream frame that completes `request_id` with an ingress SSE hub subscription.
+pub const FLAG_SSE_ATTACH: u16 = 1 << 7;
 
 /// Reserved stream request id that carries worker pub/sub publications to the ingress.
 pub const PUBSUB_STREAM_ID: u64 = u64::MAX - 1;

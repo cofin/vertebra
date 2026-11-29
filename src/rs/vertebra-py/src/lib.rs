@@ -14,13 +14,17 @@ pub mod errors;
 pub mod file_io;
 pub mod gcp_auth;
 pub mod gcp_identity;
+pub mod grpc;
 pub mod headers;
+pub mod http_client;
 pub mod msgspec_bridge;
+pub mod provider_stream;
 pub mod queue_ring;
 pub mod realtime;
 pub mod request;
 pub mod response;
 pub mod rsgi;
+pub mod sse;
 pub mod synthetic;
 pub mod telemetry;
 pub mod text;
@@ -108,6 +112,7 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<telemetry::LogSink>()?;
     m.add_class::<telemetry::JWTGuard>()?;
     m.add_class::<telemetry::RateLimiter>()?;
+    m.add_class::<telemetry::SpanRing>()?;
     m.add_class::<broker::BrokerAttachClient>()?;
     m.add_class::<broker::BrokerAttachServer>()?;
     m.add_class::<broker::BrokerEngineRegistry>()?;
@@ -126,6 +131,7 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(broker::pubsub_publish, m)?)?;
     m.add_function(wrap_pyfunction!(discovery::discovery_publish, m)?)?;
     realtime::register(m)?;
+    sse::register(m)?;
     m.add_class::<agent::SchemaDigestCache>()?;
 
     // Agentic JSON-RPC fastpath
@@ -161,6 +167,9 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(telemetry::parse_traceparent, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::format_traceparent, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::sanitize_sql, m)?)?;
+    m.add_function(wrap_pyfunction!(telemetry::new_span_id, m)?)?;
+    m.add_function(wrap_pyfunction!(telemetry::new_trace_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(telemetry::has_trace_header, m)?)?;
 
     // Zero-copy msgspec, gRPC LPM, and vectorcall hydration helpers
     m.add_function(wrap_pyfunction!(
@@ -178,12 +187,16 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(msgspec_bridge::pack_grpc_lpm_frame, m)?)?;
+    m.add_class::<grpc::GrpcResponseStream>()?;
+    m.add_function(wrap_pyfunction!(grpc::grpc_timeout_seconds, m)?)?;
 
     // Native database dialers, wire codecs, and SHM Arrow IPC cursors
     async_bridge::register(m)?;
     errors::register(m)?;
     gcp_auth::register(m)?;
     gcp_identity::register(m)?;
+    http_client::register(m)?;
+    provider_stream::register(m)?;
     db::register_db_bindings(m)?;
     vector::register_vector_bindings(m)?;
     text::register(m)?;

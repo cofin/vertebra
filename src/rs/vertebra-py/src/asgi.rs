@@ -2116,6 +2116,10 @@ fn try_submit_native_special<'py>(
     {
         return Ok(NativeSpecialOutcome::NotSpecial);
     }
+    if let Ok(stream) = raw.cast::<crate::grpc::GrpcResponseStream>() {
+        stream.get().finish_unfinished(py)?;
+        return Ok(NativeSpecialOutcome::SubmittedInline);
+    }
     let candidate = raw.is_instance_of::<PyTuple>()
         || raw.hasattr(pyo3::intern!(py, "__aiter__"))?
         || raw.hasattr(pyo3::intern!(py, "buffer_view"))?

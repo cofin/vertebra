@@ -768,6 +768,21 @@ async fn run_server(
     }
 
     #[cfg(all(feature = "python", unix))]
+    if let Some(factory) = shm_factory.as_ref() {
+        let lease_table = Arc::clone(factory.lock().unwrap().broker_table());
+        state
+            .sse_hub
+            .set_detach_sink(Arc::new(move |channel: &str, topic: &str| {
+                lease_table.publish_channel(
+                    channel.as_bytes(),
+                    topic.as_bytes(),
+                    vertebra_core::broker::monotonic_now_ns(),
+                    None,
+                )
+            }));
+    }
+
+    #[cfg(all(feature = "python", unix))]
     let pubsub_forwarder = shm_factory.as_ref().map(|factory| {
         let broker_table = Arc::clone(factory.lock().unwrap().broker_table());
         state

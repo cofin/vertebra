@@ -15,6 +15,7 @@
 //! ```
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -861,6 +862,106 @@ impl TieredRingSet {
     }
 }
 
+/// Capacity of the per-worker closed-stream ring, in request ids.
+pub const CLOSED_STREAM_RING_CAPACITY: usize = 1024;
+
+const CLOSED_STREAM_HEADER_BYTES: usize = 128;
+const CLOSED_STREAM_TAIL_OFFSET: usize = 64;
+const CLOSED_STREAM_RING_BYTES: usize =
+    CLOSED_STREAM_HEADER_BYTES + CLOSED_STREAM_RING_CAPACITY * std::mem::size_of::<u64>();
+
+/// Byte offset of the closed-stream ring inside the request ring's shared region.
+const fn closed_stream_offset(request_layout_size: usize) -> usize {
+    request_layout_size.next_multiple_of(CLOSED_STREAM_HEADER_BYTES)
+}
+
+/// Total request-region size: the request ring layout followed by the closed-stream ring.
+const fn request_region_size(request_layout_size: usize) -> usize {
+    closed_stream_offset(request_layout_size) + CLOSED_STREAM_RING_BYTES
+}
+
+/// Single-producer single-consumer ring of closed response-stream request ids.
+///
+/// The supervisor pushes the id of every response stream whose client went away; the
+/// worker drains them so producers stop writing. It lives after the request ring layout
+/// in the same shared region, so it needs no extra descriptor or environment variable.
+/// The head counter sits at offset `0`, the tail counter at offset `64`, and ids follow
+/// at offset `128`.
+pub struct ClosedStreamRing {
+    region: Arc<ShmRegion>,
+    offset: usize,
+}
+
+impl ClosedStreamRing {
+    fn new(region: Arc<ShmRegion>, request_layout_size: usize) -> Result<Self, RingPairError> {
+        let offset = closed_stream_offset(request_layout_size);
+        if region.len() < offset + CLOSED_STREAM_RING_BYTES {
+            return Err(RingPairError::Channel(ChannelError::InvalidLayout));
+        }
+        Ok(Self { region, offset })
+    }
+
+    #[inline]
+    fn counter(&self, at: usize) -> &AtomicU64 {
+        // SAFETY: `new` verified the region covers `offset + CLOSED_STREAM_RING_BYTES`;
+        // `offset` and `at` are multiples of 64, so the pointer is aligned for `AtomicU64`,
+        // and the mapping outlives `self` through the held `Arc<ShmRegion>`.
+        unsafe { &*(self.region.as_ptr().add(self.offset + at) as *const AtomicU64) }
+    }
+
+    #[inline]
+    fn slot(&self, index: u64) -> &AtomicU64 {
+        let slot = (index as usize) % CLOSED_STREAM_RING_CAPACITY;
+        self.counter(CLOSED_STREAM_HEADER_BYTES + slot * std::mem::size_of::<u64>())
+    }
+
+    /// Append `request_id`; returns `false` when the ring is full. One producer at a time.
+    pub fn push(&self, request_id: u64) -> bool {
+        let tail = self
+            .counter(CLOSED_STREAM_TAIL_OFFSET)
+            .load(Ordering::Relaxed);
+        let head = self.counter(0).load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= CLOSED_STREAM_RING_CAPACITY as u64 {
+            return false;
+        }
+        self.slot(tail).store(request_id, Ordering::Relaxed);
+        self.counter(CLOSED_STREAM_TAIL_OFFSET)
+            .store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Move every queued id into `into`, oldest first. One consumer at a time.
+    pub fn drain(&self, into: &mut Vec<u64>) {
+        let head = self.counter(0).load(Ordering::Relaxed);
+        let tail = self
+            .counter(CLOSED_STREAM_TAIL_OFFSET)
+            .load(Ordering::Acquire);
+        if head == tail {
+            return;
+        }
+        let mut index = head;
+        while index != tail {
+            into.push(self.slot(index).load(Ordering::Relaxed));
+            index = index.wrapping_add(1);
+        }
+        self.counter(0).store(tail, Ordering::Release);
+    }
+
+    /// Return `true` when no id is queued.
+    pub fn is_empty(&self) -> bool {
+        self.counter(0).load(Ordering::Acquire)
+            == self
+                .counter(CLOSED_STREAM_TAIL_OFFSET)
+                .load(Ordering::Acquire)
+    }
+
+    fn reset(&self) {
+        self.counter(0).store(0, Ordering::Release);
+        self.counter(CLOSED_STREAM_TAIL_OFFSET)
+            .store(0, Ordering::Release);
+    }
+}
+
 /// Extract the SHM handle from a SpscRing's underlying region.
 #[cfg(unix)]
 fn shm_handle_from_ring(ring: &Arc<SpscRing>) -> Option<RawFd> {
@@ -880,6 +981,8 @@ pub struct RingPair {
     pub request_notifier: Notifier,
     /// Notifier for response rings (worker signals supervisor).
     pub response_notifier: Notifier,
+    /// Closed response-stream ids (supervisor writes, worker reads).
+    pub closed_streams: ClosedStreamRing,
     /// Configuration used to create this pair.
     pub config: RingPairConfig,
 }
@@ -892,7 +995,10 @@ impl RingPair {
             config.request_slots,
             ChannelMode::Mpmc,
         );
-        let req_region = Arc::new(ShmRegion::create(req_layout.total_size)?);
+        let req_region = Arc::new(ShmRegion::create(request_region_size(
+            req_layout.total_size,
+        ))?);
+        let closed_streams = ClosedStreamRing::new(Arc::clone(&req_region), req_layout.total_size)?;
         let pid = std::process::id();
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -911,6 +1017,7 @@ impl RingPair {
             response_rings,
             request_notifier,
             response_notifier,
+            closed_streams,
             config,
         })
     }
@@ -941,7 +1048,10 @@ impl RingPair {
             ChannelMode::Mpmc,
         );
         // SAFETY: caller guarantees `req_ring_fd` is a valid, open SHM FD of `req_layout.total_size`.
-        let req_region = Arc::new(unsafe { ShmRegion::map(req_ring_fd, req_layout.total_size)? });
+        let req_region = Arc::new(unsafe {
+            ShmRegion::map(req_ring_fd, request_region_size(req_layout.total_size))?
+        });
+        let closed_streams = ClosedStreamRing::new(Arc::clone(&req_region), req_layout.total_size)?;
         // SAFETY: `req_region` was mapped with `req_layout.total_size` and initialized with `req_layout`.
         let request_ring = Arc::new(unsafe { MpmcRing::attach(req_region, req_layout)? });
 
@@ -977,6 +1087,7 @@ impl RingPair {
             response_rings,
             request_notifier,
             response_notifier,
+            closed_streams,
             config,
         })
     }
@@ -996,6 +1107,7 @@ impl RingPair {
             self.response_rings.large.reset();
             self.response_rings.xlarge.reset();
         }
+        self.closed_streams.reset();
         let _ = self.request_notifier.clear();
         let _ = self.response_notifier.clear();
     }
@@ -1177,6 +1289,19 @@ impl RingPair {
 
     pub fn max_stream_frame_payload(&self) -> usize {
         self.response_rings.max_stream_frame_payload()
+    }
+
+    /// Tell the worker that the client of response stream `request_id` went away.
+    ///
+    /// Returns `false` when the closed-stream ring is full; the caller keeps the id and
+    /// retries. Callers serialize pushes, since the ring has a single producer.
+    pub fn push_closed_stream(&self, request_id: u64) -> bool {
+        self.closed_streams.push(request_id)
+    }
+
+    /// Move every closed response-stream id the supervisor reported into `into`.
+    pub fn drain_closed_streams(&self, into: &mut Vec<u64>) {
+        self.closed_streams.drain(into);
     }
 
     pub fn drain_frames_with<F: FnMut(ResponseFrameView<'_>)>(

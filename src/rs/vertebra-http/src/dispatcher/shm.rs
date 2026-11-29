@@ -2,6 +2,7 @@
 //! MPMC rings with warm-worker affinity, Dekker sleep notifications, and sharded
 //! O(1) correlation releasing shard locks before `oneshot::send`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -26,6 +27,33 @@ use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
 
 const SHM_CORRELATION_SHARDS: usize = 8;
 const SHM_CORRELATION_MASK: usize = SHM_CORRELATION_SHARDS - 1;
+
+/// Closed-stream notices kept for retry while a worker's closed-stream ring is full.
+///
+/// Past this bound the oldest notice is dropped. A worker drains its ring only while a
+/// producer polls for close, so a full ring means no live producer is waiting on the
+/// oldest ids.
+pub const CLOSED_STREAM_PENDING_LIMIT: usize = 4096;
+
+type ClosedStreamBacklog = Arc<Mutex<VecDeque<(u32, u64)>>>;
+
+fn push_closed_stream(
+    rings: &[Arc<RingPair>],
+    backlog: &mut VecDeque<(u32, u64)>,
+    worker: u32,
+    request_id: u64,
+) {
+    let Some(ring_pair) = rings.get(worker as usize) else {
+        return;
+    };
+    if ring_pair.push_closed_stream(request_id) {
+        return;
+    }
+    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
+        backlog.pop_front();
+    }
+    backlog.push_back((worker, request_id));
+}
 
 /// Failure reason when dispatching a targeted single request to a specific SHM worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +125,7 @@ pub struct ShmDispatcher {
     active_requests: CacheLine<AtomicUsize>,
     correlation_shards: [Mutex<InFlightRequests>; SHM_CORRELATION_SHARDS],
     streams: ResponseStreamRegistry,
+    closed_backlog: ClosedStreamBacklog,
     lease_table: Mutex<Option<Arc<vertebra_core::broker::ShmLeaseTable>>>,
     pubsub_sink: RwLock<Option<PubSubMessageSink>>,
 }
@@ -122,6 +151,19 @@ impl ShmDispatcher {
             })
             .collect();
 
+        let streams = ResponseStreamRegistry::with_capacity(stream_queue_depth);
+        let closed_backlog: ClosedStreamBacklog = Arc::new(Mutex::new(VecDeque::new()));
+        let rings: Vec<Arc<RingPair>> = workers
+            .iter()
+            .map(|worker| Arc::clone(&worker.ring_pair))
+            .collect();
+        let backlog = Arc::clone(&closed_backlog);
+        streams.set_close_sink(Arc::new(move |worker, request_id| {
+            if let Ok(mut backlog) = backlog.lock() {
+                push_closed_stream(&rings, &mut backlog, worker, request_id);
+            }
+        }));
+
         let shard_capacity = max_inflight / SHM_CORRELATION_SHARDS;
         let correlation_shards =
             std::array::from_fn(|_| Mutex::new(InFlightRequests::new(shard_capacity)));
@@ -133,7 +175,8 @@ impl ShmDispatcher {
             next_batch: AtomicUsize::new(0),
             active_requests: CacheLine(AtomicUsize::new(0)),
             correlation_shards,
-            streams: ResponseStreamRegistry::with_capacity(stream_queue_depth),
+            streams,
+            closed_backlog,
             lease_table: Mutex::new(None),
             pubsub_sink: RwLock::new(None),
         })
@@ -791,6 +834,7 @@ impl ShmDispatcher {
     /// Sweep for expired entries across all shards, sending `504` outside shard locks.
     pub fn sweep_expired(&self, timeout: Duration) -> usize {
         self.streams.sweep_closed();
+        self.retry_closed_streams();
         let mut total = 0;
         for shard in &self.correlation_shards {
             let expired = {
@@ -812,6 +856,25 @@ impl ShmDispatcher {
             }
         }
         total
+    }
+
+    /// Retry closed-stream notices that found their worker's ring full.
+    fn retry_closed_streams(&self) {
+        let Ok(mut backlog) = self.closed_backlog.lock() else {
+            return;
+        };
+        backlog.retain(|&(worker, request_id)| {
+            self.workers
+                .get(worker as usize)
+                .is_some_and(|state| !state.ring_pair.push_closed_stream(request_id))
+        });
+    }
+
+    /// Count closed-stream notices waiting for room in a worker's ring.
+    pub fn closed_stream_backlog(&self) -> usize {
+        self.closed_backlog
+            .lock()
+            .map_or(0, |backlog| backlog.len())
     }
 
     /// Sweep for entries targeting a specific dead worker, sending `502` outside shard locks.
@@ -981,6 +1044,11 @@ impl ShmDispatcher {
 
     pub fn active_streams(&self) -> usize {
         self.streams.active_streams()
+    }
+
+    /// Route SSE hub control frames from worker response rings to `hub`.
+    pub fn bind_sse_hub(&self, hub: Arc<crate::sse::SseHub>) -> bool {
+        self.streams.bind_hub(hub)
     }
 
     fn fail_staged_slice(&self, slice: &[StagedShmRequest]) {

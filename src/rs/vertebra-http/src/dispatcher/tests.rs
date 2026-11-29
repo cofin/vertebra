@@ -955,3 +955,297 @@ fn shm_dispatch_carries_tls_into_each_transport_node() {
         vec![("/plain".to_owned(), false), ("/secure".to_owned(), true)]
     );
 }
+
+mod sse_hub_routing {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
+    use vertebra_core::ipc::{
+        FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_SSE_ATTACH, FLAG_SSE_PUBLISH, FLAG_STREAMING,
+    };
+    use vertebra_core::sse_control::{
+        AttachRequest, ReplayMode, TopicOp, TopicOpKind, encode_attach_request, encode_topic_op,
+    };
+
+    use super::super::ResponseStreamRegistry;
+    use crate::body::PendingResponse;
+    use crate::sse::{SseHub, SseHubConfig};
+
+    fn publish_frame(op: TopicOp<'_>, data: &'static [u8]) -> ResponseStreamFrame {
+        let mut control = Vec::new();
+        encode_topic_op(&op, &mut control).unwrap();
+        ResponseStreamFrame {
+            request_id: 0,
+            status: 0,
+            flags: FLAG_STREAMING | FLAG_SSE_PUBLISH,
+            headers_raw: control.into(),
+            body: Bytes::from_static(data),
+        }
+    }
+
+    fn event_frame(topic: &str, id: &str, data: &'static [u8]) -> ResponseStreamFrame {
+        let mut op = TopicOp::new(TopicOpKind::Event, topic);
+        op.id = id;
+        publish_frame(op, data)
+    }
+
+    fn attach_frame(request_id: u64, req: &AttachRequest<'_>) -> ResponseStreamFrame {
+        let mut body = Vec::new();
+        encode_attach_request(req, &mut body).unwrap();
+        ResponseStreamFrame {
+            request_id,
+            status: 200,
+            flags: FLAG_STREAMING | FLAG_HEADERS_SENT | FLAG_FINAL | FLAG_SSE_ATTACH,
+            headers_raw: Bytes::new(),
+            body: body.into(),
+        }
+    }
+
+    type Captured = Arc<Mutex<Option<(u64, PendingResponse)>>>;
+
+    fn capture() -> (Captured, impl FnOnce(u64, PendingResponse) -> bool) {
+        let slot: Captured = Arc::new(Mutex::new(None));
+        let writer = Arc::clone(&slot);
+        (slot, move |id, response| {
+            *writer.lock().unwrap() = Some((id, response));
+            true
+        })
+    }
+
+    fn take(slot: &Captured) -> PendingResponse {
+        slot.lock().unwrap().take().expect("completed").1
+    }
+
+    async fn first_data(response: &mut PendingResponse) -> Bytes {
+        let mut rx = response.stream_rx.take().expect("streaming").into_inner();
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+    }
+
+    fn hub() -> Arc<SseHub> {
+        Arc::new(SseHub::with_config(SseHubConfig::default()))
+    }
+
+    #[tokio::test]
+    async fn registry_routes_publish_then_attach_through_hub() {
+        let registry = ResponseStreamRegistry::default();
+        assert!(registry.bind_hub(hub()));
+        assert!(!registry.bind_hub(hub()));
+        let noop = |_: u64, _: PendingResponse| true;
+        let mut configure = TopicOp::new(TopicOpKind::Configure, "t");
+        configure.owner = "o";
+        assert_eq!(
+            registry.deliver(publish_frame(configure, b""), noop).await,
+            StreamDelivery::Accepted
+        );
+        registry
+            .deliver(event_frame("t", "1", b"hello"), noop)
+            .await;
+        let mut req = AttachRequest::new("t");
+        req.owner = "o";
+        req.replay = ReplayMode::Retained;
+        let (slot, complete) = capture();
+        assert_eq!(
+            registry.deliver(attach_frame(9, &req), complete).await,
+            StreamDelivery::Accepted
+        );
+        let mut response = take(&slot);
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            &first_data(&mut response).await[..],
+            b"id: 1\ndata: hello\n\n"
+        );
+        assert_eq!(registry.active_streams(), 0);
+    }
+
+    #[tokio::test]
+    async fn registry_attach_rejection_completes_unary_with_caller_status() {
+        let registry = ResponseStreamRegistry::default();
+        registry.bind_hub(hub());
+        let mut req = AttachRequest::new("t");
+        req.owner = "o";
+        req.max_owner_streams = 1;
+        req.reject_status = 429;
+        req.reject_body = b"{\"full\":true}";
+        let (first, complete) = capture();
+        registry.deliver(attach_frame(1, &req), complete).await;
+        let _held = take(&first);
+        let (second, complete) = capture();
+        registry.deliver(attach_frame(2, &req), complete).await;
+        let response = take(&second);
+        assert_eq!(response.status, 429);
+        assert_eq!(&response.body[..], b"{\"full\":true}");
+        assert!(response.stream_rx.is_none());
+    }
+
+    #[tokio::test]
+    async fn registry_without_hub_completes_attach_with_503_and_drops_publish() {
+        let registry = ResponseStreamRegistry::default();
+        assert_eq!(
+            registry
+                .deliver(event_frame("t", "1", b"x"), |_, _| true)
+                .await,
+            StreamDelivery::Accepted
+        );
+        let (slot, complete) = capture();
+        registry
+            .deliver(attach_frame(3, &AttachRequest::new("t")), complete)
+            .await;
+        assert_eq!(take(&slot).status, 503);
+    }
+
+    #[tokio::test]
+    async fn undecodable_attach_completes_with_500() {
+        let registry = ResponseStreamRegistry::default();
+        registry.bind_hub(hub());
+        let mut frame = attach_frame(4, &AttachRequest::new("t"));
+        frame.body = Bytes::from_static(b"\x09junk");
+        let (slot, complete) = capture();
+        registry.deliver(frame, complete).await;
+        assert_eq!(take(&slot).status, 500);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deliver_blocking_applies_publish_and_attach_outside_tokio() {
+        let registry = Arc::new(ResponseStreamRegistry::default());
+        registry.bind_hub(hub());
+        let worker = Arc::clone(&registry);
+        let mut response = tokio::task::spawn_blocking(move || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        assert_eq!(
+                            worker.deliver_blocking(event_frame("t", "1", b"a"), |_, _| true),
+                            StreamDelivery::Accepted
+                        );
+                        let mut req = AttachRequest::new("t");
+                        req.replay = ReplayMode::Retained;
+                        let (slot, complete) = capture();
+                        worker.deliver_blocking(attach_frame(5, &req), complete);
+                        take(&slot)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(&first_data(&mut response).await[..], b"id: 1\ndata: a\n\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shm_reader_forwards_publish_frames_in_order() {
+        use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+
+        let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
+        let shm = super::ShmDispatcher::new(vec![Arc::clone(&pair)], 128);
+        assert!(shm.bind_sse_hub(hub()));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let reader = super::super::shm_reader::spawn_response_readers(
+            vec![Arc::clone(&pair)],
+            Arc::new(super::Dispatcher::from_shm(Arc::clone(&shm))),
+            shutdown.clone(),
+        );
+        let (request, reply_rx) = super::make_pending_request(7, "/hub", Bytes::new());
+        assert_eq!(shm.dispatch_shm_vec(&mut vec![request]), 1);
+        let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
+        let len = pair.request_ring.try_recv(&mut buf).unwrap();
+        let id = vertebra_core::transport::BatchSnapshot::deserialize_from(&buf[..len])
+            .unwrap()
+            .node(0)
+            .correlation_id;
+
+        let producer_pair = Arc::clone(&pair);
+        let producer = tokio::task::spawn_blocking(move || {
+            let send = |frame: ResponseStreamFrame| {
+                producer_pair
+                    .send_stream_frame_blocking(
+                        frame.request_id,
+                        frame.status,
+                        frame.flags,
+                        &frame.headers_raw,
+                        &frame.body,
+                    )
+                    .unwrap();
+                producer_pair.response_notifier.notify().unwrap();
+            };
+            send(publish_frame(
+                TopicOp::new(TopicOpKind::Configure, "t"),
+                b"",
+            ));
+            let mut req = AttachRequest::new("t");
+            req.replay = ReplayMode::Retained;
+            let ids: Vec<String> = (1..=300).map(|n| n.to_string()).collect();
+            for event_id in &ids[..150] {
+                let mut op = TopicOp::new(TopicOpKind::Event, "t");
+                op.id = event_id;
+                let mut control = Vec::new();
+                encode_topic_op(&op, &mut control).unwrap();
+                producer_pair
+                    .send_stream_frame_blocking(
+                        0,
+                        0,
+                        FLAG_STREAMING | FLAG_SSE_PUBLISH,
+                        &control,
+                        b"x",
+                    )
+                    .unwrap();
+                producer_pair.response_notifier.notify().unwrap();
+            }
+            send(attach_frame(id, &req));
+            for event_id in &ids[150..] {
+                let mut op = TopicOp::new(TopicOpKind::Event, "t");
+                op.id = event_id;
+                if event_id == "300" {
+                    op.kind = TopicOpKind::Terminal;
+                }
+                let mut control = Vec::new();
+                encode_topic_op(&op, &mut control).unwrap();
+                producer_pair
+                    .send_stream_frame_blocking(
+                        0,
+                        0,
+                        FLAG_STREAMING | FLAG_SSE_PUBLISH,
+                        &control,
+                        b"x",
+                    )
+                    .unwrap();
+                producer_pair.response_notifier.notify().unwrap();
+            }
+            producer_pair.response_notifier.notify().unwrap();
+        });
+
+        let mut pending = tokio::time::timeout(Duration::from_secs(30), reply_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rx = pending.stream_rx.take().expect("hub stream").into_inner();
+        let mut seen = Vec::new();
+        while let Some(Ok(frame)) = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap()
+        {
+            seen.push(frame.into_data().unwrap());
+        }
+        producer.await.unwrap();
+        assert_eq!(seen.len(), 300);
+        for (index, frame) in seen.iter().enumerate() {
+            assert_eq!(
+                frame,
+                &Bytes::from(format!("id: {}\ndata: x\n\n", index + 1))
+            );
+        }
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
