@@ -152,3 +152,53 @@ def test_assigning_a_sink_flushes_the_backlog_into_it() -> None:
         pass
     uris: list[Any] = [decode_json(line)["attributes"]["mcp.resource.uri"] for line in _audit_lines(sink)]
     assert uris == ["file://a", "file://b"]
+
+
+def test_span_exporter_keeps_spans_in_the_native_ring() -> None:
+    """Return recorded spans oldest first, evict past capacity, and empty on drain."""
+    exporter = SpanExporter(capacity=3)
+    exporter.record_span(SpanData(name="first", trace_id="t", span_id="s1"))
+    exporter.record_fields("second", "t", "s2", "s1", 10, 5, 200, {"k": 1})
+    exporter.append_record(("third", "t", "s3", None, 20, 6, 500, {}))
+    exporter.record_fields("fourth", "t", "s4", None, 30, 7, 499, {})
+    spans = exporter.get_spans()
+    assert [span.name for span in spans] == ["second", "third", "fourth"]
+    assert spans[0] == SpanData(
+        name="second",
+        trace_id="t",
+        span_id="s2",
+        parent_span_id="s1",
+        start_ns=10,
+        duration_ns=5,
+        status_code=200,
+        attributes={"k": 1},
+    )
+    assert [span.name for span in exporter.drain_spans()] == ["second", "third", "fourth"]
+    assert exporter.get_spans() == []
+
+
+def test_exporter_subclass_receives_span_data() -> None:
+    """Hand `SpanData` to an exporter that overrides `record_span`."""
+    received: list[SpanData] = []
+
+    class Forwarding(SpanExporter):
+        def record_span(self, span: SpanData) -> None:
+            received.append(span)
+
+    recorder = AgentTelemetryRecorder(span_exporter=Forwarding())
+    with recorder.span_skill("skill", "skill://a"):
+        pass
+    assert [span.name for span in received] == ["mcp.skill.load"]
+    recorder.span_exporter = SpanExporter()
+    with recorder.span_skill("skill", "skill://b"):
+        pass
+    assert len(received) == 1 and len(recorder.span_exporter.get_spans()) == 1
+
+
+def test_non_dict_header_mappings_use_the_full_parser() -> None:
+    """Find a mixed-case trace parent in a read-only header mapping."""
+    from types import MappingProxyType
+
+    recorder = AgentTelemetryRecorder()
+    with recorder.span_rpc("a2a", "GetTask", headers=MappingProxyType({"TRACEPARENT": _PARENT})) as ctx:
+        assert ctx.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"

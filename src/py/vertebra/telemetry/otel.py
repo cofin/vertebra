@@ -8,14 +8,14 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar, Token
 from typing import Any, Literal
 
 import msgspec
 
-from vertebra._vertebra import format_traceparent, parse_traceparent
+from vertebra._vertebra import SpanRing, format_traceparent, parse_traceparent
 from vertebra.utils.module_loader import import_optional
 
 __all__ = (
@@ -118,31 +118,61 @@ class SpanData(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class SpanExporter:
-    """Bounded thread-safe ring buffer for completed telemetry spans."""
+    """Bounded thread-safe ring buffer for completed telemetry spans, held in a native ring.
 
-    __slots__ = ("_lock", "_ring", "capacity")
+    `record_fields` stores a span as its field tuple and `get_spans` and `drain_spans` build the
+    `SpanData` values when they are read, so recording a span allocates no `SpanData`.
+    """
+
+    __slots__ = ("_ring", "append_record", "capacity")
 
     def __init__(self, capacity: int = 4096) -> None:
         self.capacity = max(1, capacity)
-        self._ring: deque[SpanData] = deque(maxlen=self.capacity)
-        self._lock = threading.Lock()
+        self._ring = SpanRing(self.capacity)
+        self.append_record: Callable[[tuple[Any, ...]], None] = self._ring.push
+        """Append one span given as its `SpanData` field tuple, in field order."""
 
     def record_span(self, span: SpanData) -> None:
         """Append a completed span to the bounded ring buffer."""
-        with self._lock:
-            self._ring.append(span)
+        self._ring.push(span)
+
+    def record_fields(
+        self,
+        name: str,
+        trace_id: str,
+        span_id: str,
+        parent_span_id: str | None,
+        start_ns: int,
+        duration_ns: int,
+        status_code: int,
+        attributes: dict[str, Any],
+    ) -> None:
+        """Append a completed span given as its `SpanData` field values."""
+        self._ring.push((name, trace_id, span_id, parent_span_id, start_ns, duration_ns, status_code, attributes))
 
     def get_spans(self) -> list[SpanData]:
         """Return all buffered spans without draining the ring buffer."""
-        with self._lock:
-            return list(self._ring)
+        return [_span_data(record) for record in self._ring.snapshot()]
 
     def drain_spans(self) -> list[SpanData]:
         """Drain and return all buffered spans for batch OTLP export."""
-        with self._lock:
-            spans = list(self._ring)
-            self._ring.clear()
-            return spans
+        return [_span_data(record) for record in self._ring.drain()]
+
+
+def _span_data(record: SpanData | tuple[Any, ...]) -> SpanData:
+    if isinstance(record, SpanData):
+        return record
+    name, trace_id, span_id, parent_span_id, start_ns, duration_ns, status_code, attributes = record
+    return SpanData(
+        name=name,
+        trace_id=trace_id,
+        span_id=span_id,
+        parent_span_id=parent_span_id,
+        start_ns=start_ns,
+        duration_ns=duration_ns,
+        status_code=status_code,
+        attributes=attributes,
+    )
 
 
 class GenAiUsage(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=True):

@@ -6,8 +6,6 @@ https://github.com/open-telemetry/semantic-conventions-genai/tree/81b5d438519f86
 
 from __future__ import annotations
 
-import os
-import random
 import threading
 import time
 from collections import deque
@@ -17,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
+from vertebra._vertebra import has_trace_header, new_span_id, new_trace_ids
 from vertebra.telemetry.genai import (
     A2A_TASK_ID,
     A2A_TASK_STATE,
@@ -65,30 +64,19 @@ type _AuditRecord = tuple[str, str, str, str | None, int, str, float, dict[str, 
 
 _STATUS_CODES: dict[str, int] = {"ok": 200, "error": 500, "cancelled": 499}
 _AUDIT_BACKLOG = 8192
-_IDS = random.Random()
-os.register_at_fork(after_in_child=_IDS.seed)
 _current_trace = TraceContext.current
 _bind_trace = TraceContext.set_current
-_TRACE_KEYS = frozenset(("traceparent", "x-traceparent"))
-_TRACE_KEY_LENGTHS = frozenset(len(key) for key in _TRACE_KEYS)
-_RPC_NAMES: dict[tuple[str, str], tuple[str, dict[str, str]]] = {}
-
-
-def _nonzero(hex_id: str) -> str:
-    """Return a hex id, replacing the invalid all-zero value."""
-    return hex_id if hex_id.strip("0") else hex_id[:-1] + "1"
+_RPC_NAMES: dict[str, dict[str, tuple[str, dict[str, str]]]] = {"a2a": {}, "mcp": {}}
 
 
 def _remote_parent(headers: Mapping[str, str] | None, params: Mapping[str, Any] | None) -> TraceContext | None:
     """Return the validated remote parent with `parse_w3c_trace_context` semantics.
 
-    Only a key of the length of `traceparent` or `x-traceparent` can match, so other headers are
-    skipped without lowercasing or copying them.
+    The native `has_trace_header` scans a header `dict` for a trace parent key ignoring case, so
+    headers without one are neither lowercased nor copied.
     """
-    if headers:
-        for key in headers:
-            if len(key) in _TRACE_KEY_LENGTHS and key.lower() in _TRACE_KEYS:
-                return parse_w3c_trace_context(headers, params)
+    if headers and has_trace_header(headers):
+        return parse_w3c_trace_context(headers, params)
     return parse_w3c_trace_context(None, params) if params else None
 
 
@@ -134,6 +122,18 @@ class AgentTelemetryRecorder:
         )
 
     @property
+    def span_exporter(self) -> SpanExporter:
+        """Ring receiving one `SpanData` per completed span."""
+        return self._span_exporter
+
+    @span_exporter.setter
+    def span_exporter(self, exporter: SpanExporter) -> None:
+        self._span_exporter = exporter
+        self._record_span: Callable[[tuple[str, str, str, str | None, int, int, int, dict[str, Any]]], None] = (
+            exporter.append_record if type(exporter).record_span is SpanExporter.record_span else self._record_span_data
+        )
+
+    @property
     def log_sink(self) -> LogSink:
         """Audit sink receiving one encoded `AgentAuditEvent` per completed span.
 
@@ -160,6 +160,22 @@ class AgentTelemetryRecorder:
             self._audit_backlog = None
         if backlog is not None:
             self._flush_backlog(backlog, sink)
+
+    def _record_span_data(self, record: tuple[str, str, str, str | None, int, int, int, dict[str, Any]]) -> None:
+        """Hand a `SpanData` to an exporter subclass that overrides `record_span`."""
+        name, trace_id, span_id, parent_span_id, start_ns, duration_ns, status_code, attributes = record
+        self.span_exporter.record_span(
+            SpanData(
+                name=name,
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_span_id=parent_span_id,
+                start_ns=start_ns,
+                duration_ns=duration_ns,
+                status_code=status_code,
+                attributes=attributes,
+            )
+        )
 
     @staticmethod
     def _flush_backlog(backlog: deque[_AuditRecord], sink: LogSink) -> None:
@@ -192,14 +208,15 @@ class AgentTelemetryRecorder:
         params: Mapping[str, Any] | None = None,
     ) -> AbstractContextManager[TraceContext]:
         """Start an incoming MCP or A2A JSON-RPC span with a validated remote parent."""
-        cached = _RPC_NAMES.get((protocol, method))
+        names = _RPC_NAMES.setdefault(protocol, {})
+        cached = names.get(method)
         if cached is None:
             template = {"rpc.system": protocol, "rpc.method": method}
             if protocol == "mcp":
                 template[MCP_METHOD_NAME] = method
             cached = (f"{protocol}.rpc.{method}", template)
-            if len(_RPC_NAMES) < 1024:
-                _RPC_NAMES[(protocol, method)] = cached
+            if len(names) < 1024:
+                names[method] = cached
         name, template = cached
         return _Span(self, name, dict(template), _remote_parent(headers, params), "SERVER", None, None)
 
@@ -529,9 +546,6 @@ class _Span:
         self._kind = kind
         self._export_name = export_name
         self._finish = finish
-        self._sdk_span: Span | None = None
-        self._sdk_scope: AbstractContextManager[Span | None] | None = None
-        self._sdk_start_ns = 0
 
     def __enter__(self) -> TraceContext:
         old = _current_trace()
@@ -541,6 +555,9 @@ class _Span:
         ctx: TraceContext | None = None
         otel = self._recorder._otel
         if otel is not None:
+            self._sdk_span: Span | None = None
+            self._sdk_scope: AbstractContextManager[Span | None] | None = None
+            self._sdk_start_ns = 0
             with suppress(Exception):
                 parent = parent or otel.current()
                 self._sdk_start_ns = time.time_ns()
@@ -556,14 +573,14 @@ class _Span:
             if parent is not None:
                 ctx = TraceContext(
                     trace_id=parent.trace_id,
-                    span_id=f"{_IDS.getrandbits(64) or 1:016x}",
+                    span_id=new_span_id(),
                     trace_flags=parent.trace_flags,
                     version=parent.version,
                 )
             else:
-                ids = f"{_IDS.getrandbits(192):048x}"
-                ctx = TraceContext(trace_id=_nonzero(ids[:32]), span_id=_nonzero(ids[32:]))
-        if self._sdk_scope is not None:
+                trace_id, span_id = new_trace_ids()
+                ctx = TraceContext(trace_id=trace_id, span_id=span_id)
+        if otel is not None and self._sdk_scope is not None:
             self._sdk_scope.__enter__()
         self._old = old
         self._parent = parent
@@ -589,17 +606,8 @@ class _Span:
                 parent_span_id = parent.span_id if parent is not None else None
                 trace_id = ctx.trace_id
                 span_id = ctx.span_id
-                recorder.span_exporter.record_span(
-                    SpanData(
-                        name=name,
-                        trace_id=trace_id,
-                        span_id=span_id,
-                        parent_span_id=parent_span_id,
-                        start_ns=start_ns,
-                        duration_ns=duration_ns,
-                        status_code=_STATUS_CODES[outcome],
-                        attributes=attributes,
-                    )
+                recorder._record_span(
+                    (name, trace_id, span_id, parent_span_id, start_ns, duration_ns, _STATUS_CODES[outcome], attributes)
                 )
                 backlog = recorder._audit_backlog
                 if backlog is None:
@@ -624,10 +632,10 @@ class _Span:
                         recorder._flush_backlog(backlog, recorder._log_sink)
             finally:
                 _bind_trace(self._old)
-                sdk_span = self._sdk_span
+                sdk_span = self._sdk_span if recorder._otel is not None else None
                 if sdk_span is not None and recorder._otel is not None:
                     with suppress(Exception):
                         recorder._otel.finish_span(sdk_span, attributes, outcome, self._sdk_start_ns + duration_ns)
         finally:
-            if self._sdk_scope is not None:
+            if recorder._otel is not None and self._sdk_scope is not None:
                 self._sdk_scope.__exit__(exc_type, error, traceback)

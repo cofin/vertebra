@@ -211,4 +211,40 @@ Reaching 1.5 µs or less needs Rust work in `vertebra-py` (ch06): a native span 
 
 Other callers checked: all of `src/py/tests/unit/agent` (MCP, A2A, runtime, workflows, observability; 1,182 passed, 13 skipped), `src/py/tests/unit/extensions`, and `test_queue_worker_and_scheduler.py` (2,898 passed). In one earlier run `test_cache_sse_two_workers_keep_every_frame` failed once; it passes alone with both the HEAD and the new telemetry module and passed in the full run, so it is flaky on SSE replay slots under load. Three live zpages tests in `tests/unit/telemetry` fail because the embedded `vertebra-server` binary cannot import `encodings` in this environment, which is unrelated to telemetry.
 
+Native span recorder (coordinator direction; `src/rs/vertebra-py/src/telemetry.rs`, `src/py/vertebra/telemetry/otel.py`, the `_vertebra.pyi` stub):
+
+- `telemetry.rs` now holds:
+  - `new_trace_ids()` and `new_span_id()`: a per-thread xoshiro256++ generator seeded from `getrandom`, reseeded when the process id changes, and never returning zero, with lowercase hex built from a lookup table.
+  - `has_trace_header(headers)`: an ASCII case-insensitive scan of a `dict`'s keys for `traceparent` or `x-traceparent`; any other mapping returns true, so the full parser runs.
+  - `SpanRing`: a mutex-guarded bounded `VecDeque` of Python objects with `push`, `snapshot`, `drain`, `capacity`, and `__len__`.
+  - `LogSink.emit` no longer releases the GIL for the drop-oldest and drop-newest policies, which never block; the blocking policy still detaches.
+  - `lib.rs` gains four additive registration lines, and `vertebra-py` depends on `getrandom` (workspace).
+- `SpanExporter` stores spans in the native `SpanRing`. `record_span(SpanData)` stays, `record_fields(...)` and the `append_record` attribute (the ring's bound `push`) take the field tuple, and `get_spans` and `drain_spans` build `SpanData` on read.
+- `AgentTelemetryRecorder` draws ids natively and appends the field tuple straight to the ring. It hands `SpanData` to an exporter subclass that overrides `record_span`, and `span_exporter` became a property, so assigning an exporter rebinds the writer. Configured sinks still receive the same `AgentAuditEvent` bytes, in order, at span end.
+
+Measurements (load average 10–13; six lowercase headers):
+
+| Build | `span_rpc`, default sink | `span_rpc`, configured in-memory sink | JSON-RPC `SendMessage` |
+| --- | --- | --- | --- |
+| Release extension (`maturin develop --release`) | 1.36–1.41 µs (target ≤1.5 met) | 2.78–2.82 µs | 13.2–13.3 µs (7.1×) |
+| Debug extension (`make dev-ext EXT=core`) | 3.0–3.95 µs | 5.0–5.8 µs | not measured |
+
+The debug-profile numbers are worse than the pure-Python pass (2.12 µs) because unoptimized PyO3 calls cost about 0.4–0.8 µs each (`new_trace_ids` 0.81 µs in debug, 0.08 µs in release). Release wheels and `make build` use the release profile.
+
+Verification:
+
+- `cargo clippy -p vertebra-py --all-targets -- -D warnings` is clean.
+- `cargo test -p vertebra-py --lib telemetry` passes 4 tests, including the new id test.
+- `mypy.stubtest vertebra._vertebra` reports only `_sse_capture`, `_sse_captured`, and `_sse_push_detached` missing from the stub. Those are ch06's in-progress SSE hub symbols; this task's names are in the stub and its `__all__`.
+- `test_agent_telemetry.py` passes 9 tests, adding native-ring order and eviction, the exporter subclass path, and read-only header mappings.
+
+zpages failures, root cause: `vertebra-server` links whatever libpython `pyo3-build-config` finds. A `cargo` command run in `src/rs` without `PYO3_PYTHON` (as concurrent workers do) picks the first `python3` on PATH (the system 3.13 framework) and relinks `target/{debug,release}/vertebra-server`. The tests then run it with the venv's 3.12 `PYTHONHOME`, and it cannot import `encodings`. Both binaries were linked to 3.13.
+
+Fix:
+
+- `src/rs/.cargo/config.toml` sets `[env] PYO3_PYTHON = { value = "../../.venv/bin/python", relative = true }`, so plain `cargo` runs in the workspace use the repository venv as `make` does. An exported `PYO3_PYTHON` (CI, release workflows, maturin) still wins.
+- `.gitignore` re-includes only that file (`!src/rs/.cargo/`, `src/rs/.cargo/*`, `!src/rs/.cargo/config.toml`).
+- The zpages fixture calls `_require_binary_for_this_interpreter`, which reads `otool -L` or `ldd` and fails with the fix when the binary embeds another Python version than the tests.
+- Both server binaries were rebuilt through the pinned config and now link `libpython3.12.dylib` from the uv-managed 3.12.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4, 2.5, and 2.6.
