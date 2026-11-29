@@ -14,7 +14,7 @@
 </div>
 
 > [!WARNING]
-> Vertebra is experimental software. APIs and behavior may change without notice, and this project may be archived at any time.
+> Vertebra is experimental software. APIs and behavior may change without notice.
 
 Vertebra combines a Rust HTTP server, a typed Python web framework, database and object storage drivers, a frontend bundler, and a TypeScript client in one package. Serve existing ASGI, WSGI, or RSGI apps (Litestar, FastAPI, Starlette, Flask, Django) directly and adopt compiled routing, Rust middleware offload, native drivers, and shared-memory worker pools gradually.
 
