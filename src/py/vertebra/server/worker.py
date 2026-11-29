@@ -11,7 +11,6 @@ import signal
 from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
-from importlib import import_module
 from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra._vertebra import (
@@ -79,7 +78,7 @@ from vertebra.server.platform import (
 )
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import VertebraError
-from vertebra.utils.module_loader import import_app, import_optional
+from vertebra.utils.module_loader import ensure_module, import_app, import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -521,7 +520,7 @@ class Worker:
                 logger.exception("Failed to resolve mount %r target %r", prefix, app_obj)
                 raise WorkerStartupError(prefix, "import") from exc
             if was_lazy:
-                integrations = import_module("vertebra.cli.plugin_registry")
+                integrations = ensure_module("vertebra.cli.plugin_registry")
                 integrations.ensure_vertebra_integration(resolved_obj, native=native_mode)
             resolved_mounts.append((prefix, resolved_obj, protocol))
         resolved_mount_protocols = [
