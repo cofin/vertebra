@@ -15,7 +15,10 @@ Each ingress runs one SSE hub for agent streams. In the shared-memory
 topology every worker publishes into the supervisor's hub, so a stream attached
 through one worker receives events published by another. Embedded mode with
 `--workers > 1` runs one hub per `SO_REUSEPORT` child, and those streams stay
-in the child that attached them.
+in the child that attached them. With a Redis or Valkey `cache_url`, the hub
+broker runs in shared mode and relays each event between hubs, so a stream on
+any child or node receives it; see
+[Agent streams on the ingress SSE hub](agent-protocols.md#agent-streams-on-the-ingress-sse-hub).
 
 ## Worker Lanes & Task Runners
 

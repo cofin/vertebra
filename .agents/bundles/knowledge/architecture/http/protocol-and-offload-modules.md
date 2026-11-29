@@ -24,9 +24,6 @@ verified:
   - by: agent:flow-archive
     at: "2026-11-14T22:49:00Z"
     commit: ff9f78cb
-  - by: agent:flow-executor
-    at: "2026-11-14T22:27:00Z"
-    commit: ff9f78cb
   - by: agent:flow-setup
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
@@ -205,7 +202,7 @@ Later changes arrive through `_vertebra.discovery_publish`. Embedded workers han
 
 `AssetIndex::build` walks the canonical root once, drops symlinks that resolve outside it, skips protected build metadata, and records per file the path, length, mtime, MIME, `Cache-Control`, ETags, and sidecars. A directory above 50,000 files stays live. Misses, `304`, and `HEAD` perform no filesystem call; a file added after startup is a miss until restart. A full or range read compares `fstat` with the entry and refreshes it on a difference. Fingerprint status comes from the manifest (`file`, `css`, `assets`) when one exists, otherwise from the filename heuristic with its digit rule.
 
-Bodies above 256 KiB (`STREAM_THRESHOLD_BYTES`) stream through `stream_file` in 64 KiB frames read 1 MiB per blocking hop. Fingerprinted files up to `body_cache_file_bytes` (1 MiB) are cached in `OnceLock<Bytes>` slots within `body_cache_bytes` (64 MiB) per manager; `index.html` is read per request so an in-place replacement is seen. Every response sets `Content-Length`.
+Bodies above 256 KiB (`STREAM_THRESHOLD_BYTES`) stream through `stream_file` in frames of up to 128 KiB (`STREAM_FRAME_BYTES`). A blocking hop queues at most 32 frames (`STREAM_HOP_FRAMES`, 4 MiB) before it yields its reader slot, the connection queue holds two frames (`STREAM_QUEUE_FRAMES`), and at most two streams (`STREAM_READ_CONCURRENCY`) read from disk at once. Fingerprinted files up to `body_cache_file_bytes` (1 MiB) are cached in `OnceLock<Bytes>` slots within `body_cache_bytes` (64 MiB) per manager; `index.html` is read per request so an in-place replacement is seen. Every response sets `Content-Length`.
 
 Additional domain-specific modules:
 

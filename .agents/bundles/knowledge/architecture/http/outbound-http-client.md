@@ -70,7 +70,7 @@ Both Rust layers ship in the `vertebra-core` wheel, which already links `reqwest
 | `max_frame_bytes` | 16 MiB per line, SSE event, or event-stream message |
 | `max_buffered_bytes` | 1 MiB of undrained delta text before the reader pauses |
 
-`address_policy="public"` filters resolved addresses and literal-IP hosts to globally routable ones at connect time. `close()` on a stream aborts the reader, drops the response, and releases its permit; dropping the object does the same.
+`address_policy` filters literal-IP hosts, resolved addresses, and redirect targets at connect time: `"any"` (default) allows every address, `"public"` allows only globally routable ones, and `"private"` also allows private and loopback addresses but refuses link-local (such as `169.254.169.254`), multicast, unspecified, and broadcast. Under `"public"` and `"private"` the client ignores `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` even with `trust_env`, because a proxy would resolve the target outside the policy. `close()` on a stream aborts the reader, drops the response, and releases its permit; dropping the object does the same.
 
 ## Dialects
 

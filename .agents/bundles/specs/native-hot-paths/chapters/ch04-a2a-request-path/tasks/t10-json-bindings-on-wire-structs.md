@@ -246,9 +246,8 @@ zpages failures, root cause: `vertebra-server` links whatever libpython `pyo3-bu
 
 Fix:
 
-- `src/rs/.cargo/config.toml` sets `[env] PYO3_PYTHON = { value = "../../.venv/bin/python", relative = true }`, so plain `cargo` runs in the workspace use the repository venv as `make` does. An exported `PYO3_PYTHON` (CI, release workflows, maturin) still wins.
-- `.gitignore` re-includes only that file (`!src/rs/.cargo/`, `src/rs/.cargo/*`, `!src/rs/.cargo/config.toml`).
-- The zpages fixture calls `_require_binary_for_this_interpreter`, which reads `otool -L` or `ldd` and fails with the fix when the binary embeds another Python version than the tests.
-- Both server binaries were rebuilt through the pinned config and now link `libpython3.12.dylib` from the uv-managed 3.12.
+- The `Makefile` exports `PYO3_PYTHON` as the repository venv interpreter unless the caller sets it, so `make` targets and their `cargo` calls link the venv's libpython. A plain `cargo` command run in `src/rs` must export `PYO3_PYTHON=$PWD/../../.venv/bin/python` itself; `src/rs/.cargo/` is ignored and holds no pin.
+- The zpages fixture calls `_require_binary_for_this_interpreter`, which reads `otool -L` or `ldd` and fails fast with the rebuild command when the binary embeds another Python version than the tests.
+- Both server binaries are built with `PYO3_PYTHON` set to the venv interpreter and link `libpython3.12.dylib` from the uv-managed 3.12.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4, 2.5, and 2.6.

@@ -10,7 +10,7 @@ planning_degraded_reason: null
 has_chapters: true
 chapters: [ch01-protocol-naming, ch02-sse-framing-and-broker, ch03-mcp-request-path, ch04-a2a-request-path, ch05-agent-turn-streaming, ch06-native-sse-hub, ch07-native-outbound-http, ch08-native-realtime-auth, ch09-discovery-and-assets, ch10-sidecar-startup, ch11-client-realtime, ch12-a2a-native-grpc]
 current_chapter: ch06-native-sse-hub
-current_task: null
+current_task: "native-hot-paths:ch06:t09"
 parent_flow: null
 chapter_id: null
 planning_status: complete

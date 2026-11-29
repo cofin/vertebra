@@ -13,9 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
-- by: agent:codex
-  at: '2026-11-29T02:53:38.051053+00:00'
-  commit: 4a66a64f
+  - by: agent:codex
+    at: '2026-11-29T02:53:38.051053+00:00'
+    commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832

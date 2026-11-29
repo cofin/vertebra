@@ -141,7 +141,8 @@ The Vertebra ingress and Python split the work:
   endpoints cannot read it.
 
 Pass the mount to `app.mount` as an object; an import-string mount is not
-served by the ingress. The `Shm` topology and the single-process `Embedded`
+served by the ingress. The ingress routes sockets by a non-root path prefix,
+so a mount at `/` serves its tickets and sockets over ASGI. The `Shm` topology and the single-process `Embedded`
 topology serve these sockets. `Embedded` with several worker processes
 refuses to start while a `LiveStateTicketMount` is mounted; use
 `--topology shm` or `--workers 1`. In `Shm` one worker serves every socket
