@@ -1,0 +1,660 @@
+"""Opt-in MCP HTTP authorization with application-owned issuers and credential providers."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import inspect
+import math
+import re
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
+from urllib.parse import quote_plus, urlsplit, urlunsplit
+from uuid import uuid4
+
+import anyio
+import msgspec
+
+from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
+from vertebra.agent.mcp.extensions import ExtensionBinding
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPHttpResponse
+from vertebra.framework.security import AuthenticatedPrincipal
+from vertebra.utils.serializers import decode_json
+
+if TYPE_CHECKING:
+    from vertebra.agent.core.context import CallerIdentity
+
+__all__ = [
+    "ENTERPRISE_MANAGED_AUTHORIZATION",
+    "OAUTH_CLIENT_CREDENTIALS",
+    "EnterpriseIdentity",
+    "MCPAuthError",
+    "MCPAuthPolicy",
+    "MCPAuthPreview",
+    "MCPTokenProvider",
+    "OAuthClientRegistration",
+    "OAuthServerMetadata",
+    "discover_mcp_oauth_metadata",
+]
+
+OAUTH_CLIENT_CREDENTIALS: Final = "io.modelcontextprotocol/oauth-client-credentials"
+ENTERPRISE_MANAGED_AUTHORIZATION: Final = "io.modelcontextprotocol/enterprise-managed-authorization"
+
+_CLIENT_CREDENTIALS = "client_credentials"
+_CLIENT_ASSERTION = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+_JWT_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
+_ID_TOKEN = "urn:ietf:params:oauth:token-type:id_token"
+_ID_JAG = "urn:ietf:params:oauth:token-type:id-jag"
+_ID_JAG_PROFILE = "urn:ietf:params:oauth:grant-profile:id-jag"
+_METADATA_RESOURCE = "/.well-known/oauth-protected-resource"
+_METADATA_SERVER = "/.well-known/oauth-authorization-server"
+_METADATA_OIDC = "/.well-known/openid-configuration"
+_AUTH_REVISION = "2026-07-28"
+_AUTH_SOURCES = (
+    "https://github.com/modelcontextprotocol/ext-auth/blob/15ca394e00a66434520b9ade26294999295a43ae/"
+    "specification/stable/"
+)
+_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
+_BEARER_TOKEN = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
+_AUTH_METHODS = frozenset({"private_key_jwt", "client_secret_basic", "client_secret_post", "none"})
+
+
+type _VerifyToken = Callable[[str], AuthenticatedPrincipal | Awaitable[AuthenticatedPrincipal]]
+type _Credential = Callable[[], str | Awaitable[str]]
+type _SignAssertion = Callable[[Mapping[str, Any]], str | Awaitable[str]]
+type _AuthMethod = Literal["private_key_jwt", "client_secret_basic", "client_secret_post", "none"]
+
+
+class MCPAuthError(ValueError):
+    """An OAuth profile, token verification, or exchange failed."""
+
+
+def _https_url(value: str) -> None:
+    try:
+        parsed = urlsplit(value)
+        if parsed.port == 0:
+            raise ValueError
+    except ValueError:
+        raise MCPAuthError("Invalid OAuth HTTPS identifier or endpoint") from None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or any(ord(char) <= 32 or ord(char) >= 127 or char in {'"', "\\"} for char in value)
+        or "?" in value
+        or "#" in value
+    ):
+        raise MCPAuthError("Invalid OAuth HTTPS identifier or endpoint")
+
+
+def _well_known(uri: str, basename: str) -> str:
+    parts = urlsplit(uri)
+    return urlunsplit((parts.scheme, parts.netloc, basename + parts.path.rstrip("/"), "", ""))
+
+
+def _scopes(scopes: tuple[str, ...]) -> tuple[str, ...]:
+    if any(not _SCOPE_TOKEN.fullmatch(scope) for scope in scopes):
+        raise MCPAuthError("Invalid OAuth scope")
+    return tuple(dict.fromkeys(scopes))
+
+
+async def _await_value[T](value: T | Awaitable[T]) -> T:
+    return cast("T", await value if inspect.isawaitable(value) else value)
+
+
+def _expiry(principal: AuthenticatedPrincipal) -> float:
+    stamp = principal.claims.get("exp")
+    if isinstance(stamp, bool) or not isinstance(stamp, (float, int)):
+        return 0.0
+    try:
+        return float(stamp) if math.isfinite(stamp) else 0.0
+    except OverflowError:
+        return 0.0
+
+
+def _jwt_header(token: str) -> Mapping[str, Any]:
+    encoded, claims, signature = token.split(".")
+    header = decode_json(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    if not claims or not signature or not isinstance(header, Mapping):
+        raise ValueError("Invalid OAuth JWT envelope")
+    return header
+
+
+async def _verified(
+    verify: _VerifyToken, token: str, *, issuer: str, audience: str, clock: Callable[[], float]
+) -> AuthenticatedPrincipal:
+    try:
+        principal = await _await_value(verify(token))
+    except Exception:
+        raise MCPAuthError("OAuth token verification failed") from None
+    if not isinstance(principal, AuthenticatedPrincipal):
+        raise MCPAuthError("OAuth token verification failed")
+    claims = principal.claims
+    if (
+        claims.get("iss") != issuer
+        or claims.get("aud") not in (audience, [audience], (audience,))
+        or _expiry(principal) <= clock()
+        or not principal.sub.strip()
+    ):
+        raise MCPAuthError("OAuth token issuer, audience, expiry, or subject is invalid")
+    return principal
+
+
+class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Trusted RFC 8414 metadata for a preregistered OAuth authorization server."""
+
+    issuer: str
+    token_endpoint: str
+    grant_types: tuple[str, ...]
+    auth_methods: tuple[str, ...]
+    signing_algorithms: tuple[str, ...] = ()
+    grant_profiles: tuple[str, ...] = ()
+    jwks_uri: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate pinned OAuth endpoints and signing metadata."""
+        for url in (self.issuer, self.token_endpoint, self.jwks_uri):
+            if url is not None:
+                _https_url(url)
+        if "private_key_jwt" in self.auth_methods and not any(
+            alg != "none" and not alg.startswith("HS") for alg in self.signing_algorithms
+        ):
+            raise MCPAuthError("OAuth private_key_jwt metadata must declare an asymmetric signing algorithm")
+
+    @classmethod
+    def from_document(cls, document: Mapping[str, Any], *, issuer: str, token_endpoint: str) -> OAuthServerMetadata:
+        """Accept metadata only when its issuer and endpoint match application registration."""
+        if document.get("issuer") != issuer or document.get("token_endpoint") != token_endpoint:
+            raise MCPAuthError("OAuth metadata does not match the registered issuer and token endpoint")
+
+        def strings(name: str) -> tuple[str, ...]:
+            values = document.get(name, [])
+            if not isinstance(values, list) or any(not isinstance(item, str) or not item for item in values):
+                raise MCPAuthError("Invalid OAuth server metadata")
+            return tuple(values)
+
+        jwks = document.get("jwks_uri")
+        if jwks is not None and not isinstance(jwks, str):
+            raise MCPAuthError("Invalid OAuth server metadata")
+        return cls(
+            issuer=issuer,
+            token_endpoint=token_endpoint,
+            auth_methods=strings("token_endpoint_auth_methods_supported"),
+            grant_types=strings("grant_types_supported"),
+            signing_algorithms=strings("token_endpoint_auth_signing_alg_values_supported"),
+            grant_profiles=strings("authorization_grant_profiles_supported"),
+            jwks_uri=jwks,
+        )
+
+    def document(self) -> dict[str, Any]:
+        """Produce authorization-server metadata from public application configuration."""
+        document: dict[str, Any] = {
+            "issuer": self.issuer,
+            "token_endpoint": self.token_endpoint,
+            "grant_types_supported": list(self.grant_types),
+            "token_endpoint_auth_methods_supported": list(self.auth_methods),
+        }
+        if self.signing_algorithms:
+            document["token_endpoint_auth_signing_alg_values_supported"] = list(self.signing_algorithms)
+        if self.grant_profiles:
+            document["authorization_grant_profiles_supported"] = list(self.grant_profiles)
+        if self.jwks_uri is not None:
+            document["jwks_uri"] = self.jwks_uri
+        return document
+
+    def supports(self, extension: str) -> bool:
+        """Check whether metadata advertises a supported MCP OAuth profile."""
+        if extension == OAUTH_CLIENT_CREDENTIALS:
+            return _CLIENT_CREDENTIALS in self.grant_types and bool(
+                {"private_key_jwt", "client_secret_basic"}.intersection(self.auth_methods)
+            )
+        return extension == ENTERPRISE_MANAGED_AUTHORIZATION and (
+            _JWT_GRANT in self.grant_types and _ID_JAG_PROFILE in self.grant_profiles
+        )
+
+
+class MCPAuthPolicy:
+    """Verify inbound access tokens and supply MCP OAuth discovery and step-up challenges."""
+
+    def __init__(
+        self,
+        *,
+        resource: str,
+        metadata: OAuthServerMetadata,
+        verify_access: _VerifyToken,
+        scopes: tuple[str, ...] = (),
+        client_credentials: bool = False,
+        enterprise_managed: bool = False,
+        publish_authorization_metadata: bool = False,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        _https_url(resource)
+        self.resource = resource
+        self.metadata = metadata
+        self.scopes = _scopes(scopes)
+        self._resource_metadata = _well_known(resource, _METADATA_RESOURCE)
+        self._verify_access = verify_access
+        self._clock = clock
+        self._extensions = tuple(
+            extension
+            for extension, enabled in (
+                (OAUTH_CLIENT_CREDENTIALS, client_credentials),
+                (ENTERPRISE_MANAGED_AUTHORIZATION, enterprise_managed),
+            )
+            if enabled
+        )
+        if any(not metadata.supports(extension) for extension in self._extensions):
+            raise MCPAuthError("Configured MCP authorization profile is unavailable from the registered issuer")
+        if publish_authorization_metadata and urlsplit(resource).netloc != urlsplit(metadata.issuer).netloc:
+            raise MCPAuthError("Publish OAuth authorization-server metadata on the configured issuer origin")
+        self._publish_authorization_metadata = publish_authorization_metadata
+
+    def metadata_documents(self) -> dict[str, dict[str, Any]]:
+        """Return public, issuer-pinned RFC 9728 and optional RFC 8414 documents by path."""
+        protected_resource = {
+            "resource": self.resource,
+            "authorization_servers": [self.metadata.issuer],
+            "scopes_supported": list(self.scopes),
+            "bearer_methods_supported": ["header"],
+        }
+        documents = {urlsplit(self._resource_metadata).path: protected_resource}
+        if self._publish_authorization_metadata:
+            documents[urlsplit(_well_known(self.metadata.issuer, _METADATA_SERVER)).path] = self.metadata.document()
+        return documents
+
+    def extension_bindings(self) -> tuple[ExtensionBinding, ...]:
+        """Advertise only explicitly enabled and available stable HTTP auth profiles."""
+        return tuple(
+            ExtensionBinding(
+                identifier=identifier,
+                revision=_AUTH_REVISION,
+                source=_AUTH_SOURCES + f"{slug}/{_AUTH_REVISION}/{slug}.mdx",
+                protocol_versions=(MCP_PROTOCOL_VERSION,),
+                capability_only=True,
+                require_peer_opt_in=False,
+            )
+            for identifier in self._extensions
+            for slug in (identifier.split("/", 1)[1],)
+        )
+
+    async def authorize(self, headers: Mapping[str, str]) -> CallerIdentity | MCPHttpResponse:
+        """Return a verified connection identity or a redacted bearer challenge."""
+        raw_token = extract_bearer_token(headers)
+        origin = headers.get("origin")
+        if raw_token is None:
+            return self._challenge(401, origin)
+        if not _BEARER_TOKEN.fullmatch(raw_token):
+            return self._challenge(401, origin, "invalid_token")
+        try:
+            principal = await _verified(
+                self._verify_access, raw_token, issuer=self.metadata.issuer, audience=self.resource, clock=self._clock
+            )
+        except MCPAuthError:
+            return self._challenge(401, origin, "invalid_token")
+        if not set(self.scopes).issubset(principal.scopes):
+            return self._challenge(403, origin, "insufficient_scope")
+        return caller_identity_from_principal(principal)
+
+    def _challenge(self, status: int, origin: str | None, error: str | None = None) -> MCPHttpResponse:
+        fields = [f'resource_metadata="{self._resource_metadata}"']
+        if self.scopes:
+            fields.append(f'scope="{" ".join(self.scopes)}"')
+        if error is not None:
+            fields.append(f'error="{error}"')
+        headers = {"WWW-Authenticate": "Bearer " + ", ".join(fields), "Cache-Control": "no-store"}
+        if origin:
+            headers.update(
+                {
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Expose-Headers": "WWW-Authenticate",
+                    "Vary": "Origin",
+                }
+            )
+        return MCPHttpResponse(status=status, headers=headers)
+
+
+class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Credentials explicitly registered with one authorization server or IdP."""
+
+    metadata: OAuthServerMetadata
+    client_id: str
+    auth_method: _AuthMethod
+    secret_provider: _Credential | None = None
+    sign_assertion: _SignAssertion | None = None
+    signing_algorithm: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject unavailable or incorrectly registered authentication methods."""
+        if (
+            not self.client_id.strip()
+            or self.auth_method not in _AUTH_METHODS
+            or self.auth_method not in self.metadata.auth_methods
+        ):
+            raise MCPAuthError("Registered OAuth client authentication method is unavailable")
+        if self.auth_method == "private_key_jwt":
+            algorithm = self.signing_algorithm
+            if (
+                self.sign_assertion is None
+                or algorithm is None
+                or algorithm not in self.metadata.signing_algorithms
+                or algorithm == "none"
+                or algorithm.startswith("HS")
+            ):
+                raise MCPAuthError("OAuth private_key_jwt requires an advertised asymmetric signer")
+        elif self.auth_method in {"client_secret_basic", "client_secret_post"} and self.secret_provider is None:
+            raise MCPAuthError("Registered OAuth client authentication requires a secret provider")
+
+    async def authenticate(self, data: dict[str, str], headers: dict[str, str], now: float) -> None:
+        """Attach credentials scoped to the metadata issuer and selected authentication method."""
+        if self.auth_method == "none":
+            data["client_id"] = self.client_id
+            return
+        try:
+            if self.auth_method == "private_key_jwt" and self.sign_assertion is not None:
+                assertion = await _await_value(
+                    self.sign_assertion(
+                        {
+                            "iss": self.client_id,
+                            "sub": self.client_id,
+                            "aud": self.metadata.issuer,
+                            "iat": int(now),
+                            "exp": int(now) + 60,
+                            "jti": uuid4().hex,
+                        }
+                    )
+                )
+                if _jwt_header(assertion).get("alg") != self.signing_algorithm:
+                    raise ValueError
+                data.update({"client_assertion_type": _CLIENT_ASSERTION, "client_assertion": assertion})
+                return
+            if self.secret_provider is None:
+                raise ValueError
+            secret = await _await_value(self.secret_provider())
+            if not isinstance(secret, str) or not secret:
+                raise ValueError
+            if self.auth_method == "client_secret_basic":
+                pair = f"{quote_plus(self.client_id)}:{quote_plus(secret)}".encode()
+                headers["Authorization"] = "Basic " + base64.b64encode(pair).decode("ascii")
+            else:
+                data.update({"client_id": self.client_id, "client_secret": secret})
+        except Exception:
+            raise MCPAuthError("OAuth client credentials could not be obtained") from None
+
+
+class EnterpriseIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Enterprise SSO identity and issuer-specific verification for the ID-JAG exchange."""
+
+    registration: OAuthClientRegistration
+    identity_assertion: _Credential
+    verify_identity: _VerifyToken
+    verify_grant: _VerifyToken
+
+
+class MCPAuthPreview(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Non-secret description of the requested MCP authorization."""
+
+    resource: str
+    scopes: tuple[str, ...]
+    issuer: str
+    extension: str
+
+
+class _OAuthResponse(Protocol):
+    status_code: int
+
+    @property
+    def url(self) -> object: ...
+
+    def json(self) -> Any: ...
+
+
+class _OAuthTransport(Protocol):
+    async def post(
+        self, url: str, *, data: dict[str, str], headers: dict[str, str], follow_redirects: bool
+    ) -> _OAuthResponse: ...
+
+
+class _OAuthDiscoveryTransport(Protocol):
+    async def get(self, url: str, *, headers: dict[str, str], follow_redirects: bool) -> _OAuthResponse: ...
+
+
+async def _get_metadata(client: _OAuthDiscoveryTransport, *urls: str) -> Mapping[str, Any]:
+    for url in dict.fromkeys(urls):
+        try:
+            response = await client.get(url, headers={"Accept": "application/json"}, follow_redirects=False)
+            if str(response.url) != url:
+                raise ValueError
+            if response.status_code in (404, 410):
+                continue
+            if response.status_code != 200:
+                raise ValueError
+            document = response.json()
+            if not isinstance(document, Mapping):
+                raise ValueError
+            return document
+        except Exception:
+            raise MCPAuthError("OAuth metadata endpoint returned an invalid response") from None
+    raise MCPAuthError("OAuth metadata endpoint was not found")
+
+
+async def discover_mcp_oauth_metadata(
+    resource: str,
+    *,
+    issuer: str,
+    token_endpoint: str,
+    client: _OAuthDiscoveryTransport,
+    resource_metadata_url: str | None = None,
+) -> OAuthServerMetadata:
+    """Discover authorization metadata without changing the preregistered credential destination.
+
+    Pass the resource metadata URL from a Bearer challenge when the resource
+    supplies one. The discovery client must be configured without credentials.
+    """
+    for url in (resource, issuer, token_endpoint):
+        _https_url(url)
+    resource_parts = urlsplit(resource)
+    root = urlunsplit((resource_parts.scheme, resource_parts.netloc, "", "", ""))
+    urls: tuple[str, ...] = (_well_known(resource, _METADATA_RESOURCE), root + _METADATA_RESOURCE)
+    if resource_metadata_url is not None:
+        _https_url(resource_metadata_url)
+        if urlsplit(resource_metadata_url).netloc != resource_parts.netloc:
+            raise MCPAuthError("OAuth resource metadata must match the registered resource origin")
+        urls = (resource_metadata_url,)
+    protected = await _get_metadata(client, *urls)
+    authorization_servers = protected.get("authorization_servers")
+    if (
+        protected.get("resource") != resource
+        or not isinstance(authorization_servers, list)
+        or issuer not in authorization_servers
+    ):
+        raise MCPAuthError("OAuth metadata does not match the registered resource and issuer")
+    document = await _get_metadata(
+        client,
+        _well_known(issuer, _METADATA_SERVER),
+        _well_known(issuer, _METADATA_OIDC),
+        issuer.rstrip("/") + _METADATA_OIDC,
+    )
+    return OAuthServerMetadata.from_document(document, issuer=issuer, token_endpoint=token_endpoint)
+
+
+class MCPTokenProvider:
+    """Supply an expiring MCP access token through the Python MCP client token-provider seam."""
+
+    def __init__(
+        self,
+        *,
+        resource: str,
+        registration: OAuthClientRegistration,
+        verify_access: _VerifyToken,
+        client: _OAuthTransport,
+        scopes: tuple[str, ...] = (),
+        enterprise: EnterpriseIdentity | None = None,
+        max_cache_seconds: float = 60,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        _https_url(resource)
+        extension = ENTERPRISE_MANAGED_AUTHORIZATION if enterprise is not None else OAUTH_CLIENT_CREDENTIALS
+        if not registration.metadata.supports(extension) or (enterprise is None and registration.auth_method == "none"):
+            raise MCPAuthError("Requested MCP authorization profile is unavailable from the registered issuer")
+        if enterprise is not None and _TOKEN_EXCHANGE not in enterprise.registration.metadata.grant_types:
+            raise MCPAuthError("Registered enterprise IdP does not support token exchange")
+        if not math.isfinite(max_cache_seconds) or not 0 <= max_cache_seconds <= 300:
+            raise MCPAuthError("OAuth token cache lifetime must be between zero and 300 seconds")
+        self._preview = MCPAuthPreview(
+            resource=resource, scopes=_scopes(scopes), issuer=registration.metadata.issuer, extension=extension
+        )
+        self._registration = registration
+        self._verify_access = verify_access
+        self._client = client
+        self._enterprise = enterprise
+        self._ttl = max_cache_seconds
+        self._clock = clock
+        self._lock = anyio.Lock()
+        self._cache: tuple[bytes, str, float] | None = None
+
+    def preview(self) -> MCPAuthPreview:
+        """Return the pinned issuer, resource, requested scopes, and protocol profile."""
+        return self._preview
+
+    async def invalidate(self) -> None:
+        """Discard any cached access token after credential rotation or revocation."""
+        async with self._lock:
+            self._cache = None
+
+    async def __call__(self) -> str:
+        """Return a verified access token for the configured profile and current principal."""
+        async with self._lock:
+            assertion = ""
+            identity: AuthenticatedPrincipal | None = None
+            enterprise = self._enterprise
+            if enterprise is not None:
+                try:
+                    assertion = await _await_value(enterprise.identity_assertion())
+                except Exception:
+                    raise MCPAuthError("Enterprise identity assertion is unavailable") from None
+                if not isinstance(assertion, str) or not assertion:
+                    raise MCPAuthError("Enterprise identity assertion is unavailable")
+                identity = await _verified(
+                    enterprise.verify_identity,
+                    assertion,
+                    issuer=enterprise.registration.metadata.issuer,
+                    audience=enterprise.registration.client_id,
+                    clock=self._clock,
+                )
+            key = hashlib.sha256(assertion.encode()).digest()
+            now = self._clock()
+            if self._cache is not None and self._cache[0] == key and self._cache[2] > now:
+                return self._cache[1]
+
+            if enterprise is None or identity is None:
+                fields = self._target_fields()
+                fields["grant_type"] = _CLIENT_CREDENTIALS
+            else:
+                fields = await self._exchange_grant(enterprise, assertion, identity)
+            issued = await self._post(self._registration, fields)
+            token = issued.get("access_token")
+            kind = issued.get("token_type")
+            if (
+                not isinstance(kind, str)
+                or kind.lower() != "bearer"
+                or not isinstance(token, str)
+                or not _BEARER_TOKEN.fullmatch(token)
+                or token in {assertion, fields.get("assertion")}
+            ):
+                raise MCPAuthError("OAuth endpoint did not issue a usable access token")
+            principal = await _verified(
+                self._verify_access,
+                token,
+                issuer=self._preview.issuer,
+                audience=self._preview.resource,
+                clock=self._clock,
+            )
+            if not set(self._preview.scopes).issubset(principal.scopes):
+                raise MCPAuthError("OAuth access token lacks requested scopes")
+            token_ttl = issued.get("expires_in")
+            ttl = self._ttl
+            if type(token_ttl) is int or (isinstance(token_ttl, float) and math.isfinite(token_ttl)):
+                ttl = min(ttl, token_ttl)
+            now = self._clock()
+            expiry = min(_expiry(principal), now + ttl)
+            if identity is not None:
+                expiry = min(expiry, _expiry(identity))
+            self._cache = (key, token, expiry) if expiry > now else None
+            return token
+
+    def _target_fields(self) -> dict[str, str]:
+        fields = {"resource": self._preview.resource}
+        if self._preview.scopes:
+            fields["scope"] = " ".join(self._preview.scopes)
+        return fields
+
+    async def _exchange_grant(
+        self, enterprise: EnterpriseIdentity, assertion: str, identity: AuthenticatedPrincipal
+    ) -> dict[str, str]:
+        response = await self._post(
+            enterprise.registration,
+            {
+                **self._target_fields(),
+                "grant_type": _TOKEN_EXCHANGE,
+                "requested_token_type": _ID_JAG,
+                "audience": self._preview.issuer,
+                "subject_token": assertion,
+                "subject_token_type": _ID_TOKEN,
+            },
+        )
+        grant = response.get("access_token")
+        if (
+            response.get("issued_token_type") != _ID_JAG
+            or response.get("token_type") != "N_A"
+            or not isinstance(grant, str)
+            or not grant
+            or grant == assertion
+        ):
+            raise MCPAuthError("Enterprise IdP did not issue an ID-JAG")
+        try:
+            if _jwt_header(grant).get("typ") != "oauth-id-jag+jwt":
+                raise ValueError
+        except ValueError:
+            raise MCPAuthError("Enterprise IdP did not issue a typed ID-JAG") from None
+        verified = await _verified(
+            enterprise.verify_grant,
+            grant,
+            issuer=enterprise.registration.metadata.issuer,
+            audience=self._preview.issuer,
+            clock=self._clock,
+        )
+        issued_at = verified.claims.get("iat")
+        jwt_id = verified.claims.get("jti")
+        if (
+            not isinstance(jwt_id, str)
+            or not jwt_id
+            or not isinstance(issued_at, (int, float))
+            or isinstance(issued_at, bool)
+            or not 0 < issued_at <= self._clock() < _expiry(verified)
+        ):
+            raise MCPAuthError("Enterprise ID-JAG has invalid issuance claims")
+        if (
+            verified.sub != identity.sub
+            or verified.claims.get("resource") != self._preview.resource
+            or verified.claims.get("client_id") != self._registration.client_id
+            or not set(self._preview.scopes).issubset(verified.scopes)
+        ):
+            raise MCPAuthError("Enterprise ID-JAG has an invalid subject, resource, client, or scope")
+        return {**self._target_fields(), "grant_type": _JWT_GRANT, "assertion": grant}
+
+    async def _post(self, registration: OAuthClientRegistration, data: dict[str, str]) -> Mapping[str, Any]:
+        endpoint = registration.metadata.token_endpoint
+        headers = {"Accept": "application/json"}
+        await registration.authenticate(data, headers, self._clock())
+        try:
+            response = await self._client.post(endpoint, data=data, headers=headers, follow_redirects=False)
+            if response.status_code != 200 or str(response.url) != endpoint:
+                raise ValueError
+            document = response.json()
+            if not isinstance(document, Mapping):
+                raise ValueError
+        except Exception:
+            raise MCPAuthError("OAuth token endpoint returned an invalid response") from None
+        return document

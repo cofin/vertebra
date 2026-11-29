@@ -72,6 +72,7 @@ from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mc
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework._app import App
+from vertebra.server._dispatch import compile_handler_spec
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -830,28 +831,31 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
     plugin.mount_native(app)
     route_map = {(r.method.upper(), r.path): r.handler for r in app.routes}
 
-    post_mcp = route_map[("POST", "/mcp")]
-    get_mcp = route_map[("GET", "/mcp")]
     get_wk = route_map[("GET", "/.well-known/mcp.json")]
 
+    async def request(method: str, *, body: bytes = b"", headers: dict[str, str]) -> Any:
+        request = NativeRequest.from_parts(method, "/mcp", body, headers=list(headers.items()))
+        return await compile_handler_spec(route_map[(method, "/mcp")]).invoker(request)
+
     discovery_headers, discovery_body = _modern_request("server/discover")
-    status_disc, headers_disc, body_disc = await post_mcp(body=discovery_body, headers=discovery_headers)
+    status_disc, headers_disc, body_disc = await request("POST", body=discovery_body, headers=discovery_headers)
     assert status_disc == 200
     assert "ETag" in headers_disc
     assert "2026-07-28" in decode_json(body_disc)["result"]["supportedVersions"]
 
-    status_origin, _, _ = await post_mcp(
+    status_origin, _, _ = await request(
+        "POST",
         body=b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
         headers={"Origin": "https://evil.example.com", "Host": "api.example.com"},
     )
     assert status_origin == 403
 
-    status_get, headers_get, _ = await get_mcp(headers={})
+    status_get, headers_get, _ = await request("GET", headers={})
     assert status_get == 405
     assert "POST" in headers_get.get("Allow", "")
 
     notification_headers, notification_body = _modern_request("notifications/cancelled", request_id=None)
-    status_notif, _, body_notif = await post_mcp(body=notification_body, headers=notification_headers)
+    status_notif, _, body_notif = await request("POST", body=notification_body, headers=notification_headers)
     assert status_notif == 202
     assert body_notif == b""
 
@@ -1313,16 +1317,18 @@ async def test_native_plugin_context_and_delete_route(trusted: bool) -> None:
         "x-goog-authenticated-user-email": "ana@example.com",
         "MCP-Protocol-Version": "2025-11-25",
     }
-    header_obj = SimpleNamespace(as_dict=lambda: headers) if trusted else headers
-    status, _, raw = await routes[("POST", "/mcp")](
-        body=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}}),
-        headers=header_obj,
+    body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
+    status, _, raw = await compile_handler_spec(routes[("POST", "/mcp")]).invoker(
+        NativeRequest.from_parts("POST", "/mcp", body, headers=list(headers.items()))
     )
     assert status == 200
     assert decode_json(raw)["result"]["content"][0]["text"] == ("ana@example.com" if trusted else "None")
-    delete_status, _, _ = await routes[("DELETE", "/mcp")](headers={})
+    delete = compile_handler_spec(routes[("DELETE", "/mcp")]).invoker
+    delete_status, _, _ = await delete(NativeRequest.from_parts("DELETE", "/mcp"))
     assert delete_status == 405
-    delete_missing_status, _, _ = await routes[("DELETE", "/mcp")](headers={"Mcp-Session-Id": "missing"})
+    delete_missing_status, _, _ = await delete(
+        NativeRequest.from_parts("DELETE", "/mcp", headers=[("Mcp-Session-Id", "missing")])
+    )
     assert delete_missing_status == 404
 
 

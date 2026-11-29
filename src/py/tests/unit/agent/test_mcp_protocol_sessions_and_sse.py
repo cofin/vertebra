@@ -16,6 +16,7 @@ from starlette.responses import StreamingResponse
 
 import vertebra.agent.mcp as mcp_pkg
 import vertebra.agent.mcp.service as mcp_service_mod
+from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.guards import (
     BudgetExceededError,
@@ -63,6 +64,7 @@ from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ConfirmationGate
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp
 from vertebra.framework._app import App
+from vertebra.server._dispatch import compile_handler_spec
 from vertebra.utils.module_loader import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1329,8 +1331,10 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
 
     assert native_plugin.mcp_service is not None
     native_sid = await _init_legacy_session(native_plugin.mcp_service)
-    native_status, native_hdrs, native_body = await native_routes[("GET", "/mcp")](
-        headers={"Accept": "text/event-stream", "Mcp-Session-Id": native_sid}
+    native_status, native_hdrs, native_body = await compile_handler_spec(native_routes[("GET", "/mcp")]).invoker(
+        NativeRequest.from_parts(
+            "GET", "/mcp", headers=[("Accept", "text/event-stream"), ("Mcp-Session-Id", native_sid)]
+        )
     )
     assert native_status == 200
     assert native_hdrs["Content-Type"] == "text/event-stream"
@@ -1341,7 +1345,9 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     assert b"native-chunk" in await anext(native_body)
     await _aclose(native_body)
 
-    opt_status, opt_hdrs, _ = await native_routes[("OPTIONS", "/mcp")](headers={})
+    opt_status, opt_hdrs, _ = await compile_handler_spec(native_routes[("OPTIONS", "/mcp")]).invoker(
+        NativeRequest.from_parts("OPTIONS", "/mcp")
+    )
     assert opt_status == 204
     assert "DELETE" in opt_hdrs["Allow"]
 

@@ -1,0 +1,232 @@
+"""Native MCP route and static Server Card contracts."""
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from vertebra._vertebra import Request
+from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.core.identity import IdentityRequest
+from vertebra.agent.core.schema import tool
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+from vertebra.agent.mcp.routes import MCPBindingsConfig
+from vertebra.agent.mcp.server_card import MCPServerCard
+from vertebra.agent.mcp.skills import MCPSkillsConfig
+from vertebra.agent.mcp.webmcp import WebMCPConfig
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.framework import App
+from vertebra.framework.security import requires_scope
+from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._routing import RouterTable
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+
+class NativeRoutes:
+    """Dispatch the registered native handler with a real native Request."""
+
+    def __init__(self, plugin: AgentPlugin) -> None:
+        app = App()
+        plugin.mount_native(app)
+        self.table = RouterTable()
+        for entry in app.handler_index.values():
+            self.table.add_route(entry.method, entry.path, app._handlers[entry.handler_id], handler_id=entry.handler_id)
+
+    async def request(
+        self, method: str, path: str, headers: dict[str, str] | list[tuple[str, str]] | None = None, body: bytes = b""
+    ) -> tuple[int, dict[str, str], bytes]:
+        entry = self.table.match(method, path)
+        if entry is None:
+            return 404, {}, b""
+        pairs = headers if isinstance(headers, list) else list((headers or {}).items())
+        request = Request.from_parts(method, path, body, handler_id=entry.handler_id, headers=pairs)
+        result = await compile_handler_spec(entry.handler).invoker(request)
+        if isinstance(result, dict):
+            return 200, {"content-type": "application/json"}, encode_json_bytes(result)
+        status, response_headers, content = result
+        assert isinstance(content, bytes)
+        return status, {key.lower(): value for key, value in response_headers.items()}, content
+
+
+class HeaderIdentity:
+    """Observe the actual connection independently of forwarded headers."""
+
+    def __init__(self) -> None:
+        self.peers: list[str | None] = []
+
+    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+        raise AssertionError("Native MCP must use the asynchronous resolver")
+
+    async def resolve_async(self, request: IdentityRequest) -> CallerIdentity | None:
+        self.peers.append(request.peer)
+        return CallerIdentity(user_id=request.headers["x-test-identity"], auth_scheme="connection")
+
+
+def modern(method: str, params: dict[str, Any] | None = None, **headers: str) -> tuple[dict[str, str], bytes]:
+    metadata = {"_meta": modern_request_meta(), **(params or {})}
+    return {
+        "Accept": MCP_HTTP_ACCEPT,
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": method,
+        **headers,
+    }, encode_json_bytes({"jsonrpc": "2.0", "method": method, "id": 1, "params": metadata})
+
+
+@pytest.mark.anyio
+async def test_native_mcp_dispatch_resolves_identity_and_preserves_protocol_gates() -> None:
+    identity_source = HeaderIdentity()
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(path="/rpc/mcp"), identity_source=identity_source))
+
+    async def who() -> dict[str, Any]:
+        context = AgentContext.current()
+        assert context is not None
+        return {"user": context.identity.user_id, "scheme": context.metadata["mcp_http_scheme"]}
+
+    plugin.mcp_registry.register_tool(who)
+    routes = NativeRoutes(plugin)
+    for path, user in (("/rpc/mcp", "alice"), ("/rpc/mcp/", "bob")):
+        headers, body = modern(
+            "tools/call",
+            {"name": "who", "arguments": {}},
+            **{
+                "Mcp-Name": "who",
+                "X-Test-Identity": user,
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-For": "192.0.2.42",
+            },
+        )
+        status, _, raw = await routes.request("POST", path, headers, body)
+        assert status == 200
+        assert decode_json(raw)["result"]["structuredContent"] == {"user": user, "scheme": "http"}
+
+    assert len(identity_source.peers) == 2
+    assert "192.0.2.42" not in identity_source.peers
+    headers, body = modern("tools/list", **{"X-Test-Identity": "alice", "Origin": "https://forbidden.example"})
+    assert (await routes.request("POST", "/rpc/mcp", headers, body))[0] == 403
+    headers["Origin"] = "https://allowed.example"
+    headers["Host"] = "allowed.example"
+    headers["Mcp-Method"] = "server/discover"
+    assert (await routes.request("POST", "/rpc/mcp", headers, body))[0] == 400
+    headers["Mcp-Method"] = "tools/list"
+    duplicate = [*headers.items(), ("Mcp-Method", "tools/list")]
+    assert (await routes.request("POST", "/rpc/mcp", duplicate, body))[0] == 400
+
+
+@pytest.mark.anyio
+async def test_native_cards_are_opt_in_static_and_conditionally_cached() -> None:
+    unconfigured = NativeRoutes(AgentPlugin(AgentPluginConfig(mcp=MCPConfig(expose_well_known=False))))
+    assert (await unconfigured.request("GET", "/mcp/server-card"))[0] == 404
+    assert (await unconfigured.request("GET", "/.well-known/ai-catalog.json"))[0] == 404
+    assert (await unconfigured.request("GET", "/.well-known/mcp.json"))[0] == 404
+
+    card = MCPServerCard(
+        name="com.example/weather",
+        version="1.2.3",
+        description="Weather information for cities.",
+        public_url="https://mcp.example.com/edge/weather",
+        catalog_identifier="urn:air:example.com:mcp:weather",
+        max_age=120,
+    )
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=MCPConfig(path="/sandbox/mcp", server_name=card.name, server_version=card.version),
+            mcp_bindings=MCPBindingsConfig(server_card=card),
+        )
+    )
+    routes = NativeRoutes(plugin)
+    status, headers, body = await routes.request(
+        "GET",
+        "/sandbox/mcp/server-card",
+        {
+            "Host": "internal.example",
+            "X-Forwarded-Host": "wrong.example",
+            "Authorization": "Bearer private-token",
+            "Origin": "https://reader.example",
+        },
+    )
+    assert status == 200
+    assert headers["content-type"] == "application/mcp-server-card+json"
+    assert headers["cache-control"] == "public, max-age=120"
+    assert headers["access-control-allow-origin"] == "*"
+    assert decode_json(body) == {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+        "name": card.name,
+        "version": card.version,
+        "description": card.description,
+        "remotes": [
+            {
+                "type": "streamable-http",
+                "url": card.public_url,
+                "supportedProtocolVersions": [
+                    "2026-07-28",
+                    "2025-11-25",
+                    "2025-06-18",
+                    "2025-03-26",
+                ],
+            }
+        ],
+    }
+    status, cached, empty = await routes.request(
+        "GET", "/sandbox/mcp/server-card", {"If-None-Match": f'"other", W/{headers["etag"]}'}
+    )
+    assert (status, cached["etag"], cached["cache-control"], empty) == (
+        304,
+        headers["etag"],
+        headers["cache-control"],
+        b"",
+    )
+    assert (await routes.request("HEAD", "/sandbox/mcp/server-card"))[2] == b""
+    assert (await routes.request("OPTIONS", "/sandbox/mcp/server-card"))[0] == 204
+
+    status, headers, body = await routes.request("GET", "/.well-known/ai-catalog.json")
+    assert status == 200 and headers["content-type"] == "application/ai-catalog+json"
+    assert decode_json(body) == {
+        "specVersion": "1.0",
+        "entries": [
+            {
+                "identifier": card.catalog_identifier,
+                "type": "application/mcp-server-card+json",
+                "url": card.public_url + "/server-card",
+            }
+        ],
+    }
+    status, _, body = await routes.request("GET", "/.well-known/mcp.json")
+    assert status == 200 and decode_json(body)["endpoint"] == "/sandbox/mcp"
+
+
+@pytest.mark.anyio
+async def test_public_manifests_do_not_disclose_guarded_tools_or_protected_skills(tmp_path: Path) -> None:
+    private = tmp_path / "private-report"
+    private.mkdir()
+    (private / "SKILL.md").write_text(
+        "---\nname: private-report\ndescription: Read internal report\n---\n\n# Internal report\n"
+    )
+    config = MCPConfig(webmcp=WebMCPConfig())
+    plugin = AgentPlugin(
+        AgentPluginConfig(mcp=config, skills=MCPSkillsConfig(paths=(tmp_path,), authorize=lambda context, uri: False))
+    )
+
+    @tool(exposure=("mcp", "webmcp"))
+    def public_tool() -> str:
+        return "public"
+
+    @tool(exposure=("mcp", "webmcp"), guards=(requires_scope("private:read"),))
+    def private_tool() -> str:
+        return "private"
+
+    plugin.mcp_registry.register_tool(public_tool)
+    plugin.mcp_registry.register_tool(private_tool)
+    routes = NativeRoutes(plugin)
+    assert plugin.skill_catalog is not None
+    assert [skill.name for skill in plugin.skill_catalog.list_skills()] == ["private-report"]
+    for authorization in ("Bearer alice-test", "Bearer bob-test"):
+        request_headers = {"Authorization": authorization}
+        status, _, body = await routes.request("GET", "/.well-known/mcp.json", request_headers)
+        assert status == 200
+        manifest = decode_json(body)
+        assert (manifest["tools"], manifest["skills"]) == (["public_tool"], [])
+        status, _, body = await routes.request("GET", config.webmcp.manifest_path, request_headers)
+        assert status == 200
+        assert [entry["name"] for entry in decode_json(body)["tools"]] == ["public_tool"]

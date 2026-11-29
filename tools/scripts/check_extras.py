@@ -36,6 +36,8 @@ _MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = (
     ("jwt", "iap"),
 )
 
+_MODULE_TO_DIST = {"yaml": "pyyaml"}
+
 _DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
 
 
@@ -240,7 +242,7 @@ def _resolve_module_target(module_name: str) -> tuple[str | None, str | None] | 
         if module_name == prefix or module_name.startswith(f"{prefix}."):
             return mapped_extra, None
 
-    return None, _normalize_dist_name(top_level)
+    return None, _normalize_dist_name(_MODULE_TO_DIST.get(top_level, top_level))
 
 
 def _resolve_package_target(package_name: str) -> tuple[str | None, str | None] | None:
