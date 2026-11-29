@@ -1,0 +1,202 @@
+"""Exercise real WebAuthn key creation, assertions, and atomic replay protection."""
+
+import base64
+import hashlib
+
+import anyio
+import cbor2
+import msgspec
+import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from vertebra.framework.auth.passkeys import (
+    PasskeyAssertion,
+    PasskeyAssertionResponse,
+    PasskeyConfig,
+    PasskeyError,
+    PasskeyMemoryStore,
+    PasskeyRegistrationCredential,
+    PasskeyRegistrationResponse,
+    PasskeyService,
+)
+from vertebra.framework.security import Principal
+from vertebra.utils.serializers import encode_json_bytes
+
+RP_ID = "signin.example.test"
+ORIGIN = f"https://{RP_ID}"
+CREDENTIAL = b"native-passkey-fixture-id"
+PRINCIPAL = Principal(subject="account-42", tenant_id="company")
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _client_data(challenge: str, operation: str, origin: str = ORIGIN, *, cross_origin: bool = False) -> bytes:
+    return encode_json_bytes({"type": operation, "challenge": challenge, "origin": origin, "crossOrigin": cross_origin})
+
+
+def _registration(key: ec.EllipticCurvePrivateKey, challenge: str) -> PasskeyRegistrationCredential:
+    coordinates = key.public_key().public_numbers()
+    public_key = cbor2.dumps(
+        {1: 2, 3: -7, -1: 1, -2: coordinates.x.to_bytes(32, "big"), -3: coordinates.y.to_bytes(32, "big")}
+    )
+    auth_data = (
+        hashlib.sha256(RP_ID.encode()).digest()
+        + bytes([0x45])
+        + bytes(4)
+        + bytes(16)
+        + len(CREDENTIAL).to_bytes(2, "big")
+        + CREDENTIAL
+        + public_key
+    )
+    attestation = cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth_data})
+    return PasskeyRegistrationCredential(
+        id=_b64(CREDENTIAL),
+        raw_id=_b64(CREDENTIAL),
+        response=PasskeyRegistrationResponse(
+            client_data_json=_b64(_client_data(challenge, "webauthn.create")),
+            attestation_object=_b64(attestation),
+            transports=("internal",),
+        ),
+    )
+
+
+def _assertion(
+    key: ec.EllipticCurvePrivateKey,
+    challenge: str,
+    user_handle: str,
+    sign_count: int,
+    *,
+    origin: str = ORIGIN,
+    verified: bool = True,
+    cross_origin: bool = False,
+) -> PasskeyAssertion:
+    client_data = _client_data(challenge, "webauthn.get", origin, cross_origin=cross_origin)
+    auth_data = hashlib.sha256(RP_ID.encode()).digest() + bytes([0x05 if verified else 0x01])
+    auth_data += sign_count.to_bytes(4, "big")
+    signature = key.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+    return PasskeyAssertion(
+        id=_b64(CREDENTIAL),
+        raw_id=_b64(CREDENTIAL),
+        response=PasskeyAssertionResponse(
+            client_data_json=_b64(client_data),
+            authenticator_data=_b64(auth_data),
+            signature=_b64(signature),
+            user_handle=user_handle,
+        ),
+    )
+
+
+@pytest.mark.anyio
+async def test_register_discoverable_passkey_and_verify_assertion_and_counter() -> None:
+    """A valid authenticator registers and signs in once under its configured relying party."""
+    first = PasskeyMemoryStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), first)
+    key = ec.generate_private_key(ec.SECP256R1())
+    options = await service.begin_registration(PRINCIPAL, ORIGIN, binding="session", user_name="alice")
+    assert options.public_key.authenticator_selection.user_verification == "required"
+    assert options.public_key.authenticator_selection.resident_key == "required"
+    saved = await service.finish_registration(
+        options.challenge_id, _registration(key, options.public_key.challenge), PRINCIPAL, binding="session"
+    )
+    assert saved.subject == "account-42" and saved.sign_count == 0
+
+    request = await service.begin_authentication(ORIGIN, binding="login", tenant_id="company")
+    proof = _assertion(key, request.public_key.challenge, options.public_key.user.id, 1)
+    result = await service.finish_authentication(request.challenge_id, proof, binding="login", tenant_id="company")
+    assert result == Principal(subject="account-42", tenant_id="company")
+    with pytest.raises(PasskeyError):
+        await service.finish_authentication(request.challenge_id, proof, binding="login", tenant_id="company")
+
+    clone = await service.begin_authentication(ORIGIN, binding="clone", tenant_id="company")
+    with pytest.raises(PasskeyError):
+        await service.finish_authentication(
+            clone.challenge_id,
+            _assertion(key, clone.public_key.challenge, options.public_key.user.id, 1),
+            binding="clone",
+            tenant_id="company",
+        )
+
+
+@pytest.mark.anyio
+async def test_authentication_checks_binding_origin_user_verification_and_expiry() -> None:
+    """Challenge ownership failures leave the owner able to use their grant."""
+    time = 100.0
+    config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), challenge_ttl_seconds=10)
+    service = PasskeyService(config, PasskeyMemoryStore(), clock=lambda: time)
+    key = ec.generate_private_key(ec.SECP256R1())
+    options = await service.begin_registration(PRINCIPAL, ORIGIN, binding="session", user_name="alice")
+    credential = _registration(key, options.public_key.challenge)
+    other = Principal(subject="someone-else", tenant_id="company")
+    with pytest.raises(PasskeyError):
+        await service.finish_registration(options.challenge_id, credential, other, binding="session")
+    await service.finish_registration(options.challenge_id, credential, PRINCIPAL, binding="session")
+
+    for origin, verified, frame in (
+        ("https://other.example.test", True, False),
+        (ORIGIN, False, False),
+        (ORIGIN, True, True),
+    ):
+        request = await service.begin_authentication(ORIGIN, binding="login", tenant_id="company")
+        proof = _assertion(
+            key,
+            request.public_key.challenge,
+            options.public_key.user.id,
+            0,
+            origin=origin,
+            verified=verified,
+            cross_origin=frame,
+        )
+        with pytest.raises(PasskeyError):
+            await service.finish_authentication(request.challenge_id, proof, binding="login", tenant_id="company")
+
+    expired = await service.begin_authentication(ORIGIN, binding="login", tenant_id="company")
+    proof = _assertion(key, expired.public_key.challenge, options.public_key.user.id, 0)
+    time += 10
+    with pytest.raises(PasskeyError):
+        await service.finish_authentication(expired.challenge_id, proof, binding="login", tenant_id="company")
+
+
+@pytest.mark.anyio
+async def test_single_use_android_assertion_with_synced_zero_counter() -> None:
+    """A configured native caller uses a stable opaque account handle and consumes its grant once."""
+    android_origin = "android:apk-key-hash:" + _b64(hashlib.sha256(b"certificate").digest())
+    store = PasskeyMemoryStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN, android_origin)), store)
+    key = ec.generate_private_key(ec.SECP256R1())
+    created = await service.begin_registration(PRINCIPAL, ORIGIN, binding="account", user_name="alice")
+    await service.finish_registration(
+        created.challenge_id, _registration(key, created.public_key.challenge), PRINCIPAL, binding="account"
+    )
+    repeat = await service.begin_registration(PRINCIPAL, ORIGIN, binding="account", user_name="new-display")
+    isolated = await service.begin_registration(
+        msgspec.structs.replace(PRINCIPAL, tenant_id="other"), ORIGIN, binding="account", user_name="alice"
+    )
+    assert created.public_key.user.id == repeat.public_key.user.id != isolated.public_key.user.id
+    request = await service.begin_authentication(android_origin, binding="login", tenant_id="company")
+    proof = _assertion(key, request.public_key.challenge, created.public_key.user.id, 0, origin=android_origin)
+    rejected = False
+    with pytest.raises(PasskeyError):
+        await service.finish_authentication(request.challenge_id, proof, binding="login", tenant_id="other")
+
+    owners: list[str] = []
+
+    async def verify() -> None:
+        nonlocal rejected
+        try:
+            principal = await service.finish_authentication(
+                request.challenge_id, proof, binding="login", tenant_id="company"
+            )
+        except PasskeyError:
+            rejected = True
+        else:
+            owners.append(principal.subject)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(verify)
+        tasks.start_soon(verify)
+    assert rejected and owners == ["account-42"]
+    saved = await store.get_credential(RP_ID, CREDENTIAL)
+    assert saved is not None and saved.sign_count == 0 and saved.revision == 1
