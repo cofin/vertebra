@@ -15,7 +15,7 @@ depends_on_chapters: [ch02-sse-framing-and-broker, ch03-mcp-request-path, ch04-a
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: "native-hot-paths:ch06:t04"
+current_task: "native-hot-paths:ch06:t09"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
@@ -412,12 +412,12 @@ Task t13 writes these.
 - [x] [f77a6fe2] t01 — Control frame wire and detach queue (tasks/t01-control-frame-wire.md)
 - [x] [f77a6fe2] t02 — Scoped topics, byte framing, and replay (tasks/t02-hub-scoped-topics.md)
 - [x] [f77a6fe2] t03 — Owner limits, eviction, and detach notices (tasks/t03-hub-limits-and-eviction.md)
-- [~] t04 — Dispatcher and server binding (tasks/t04-dispatcher-hub-binding.md)
+- [x] [f77a6fe2] t04 — Dispatcher and server binding (tasks/t04-dispatcher-hub-binding.md)
 - [x] [f77a6fe2] t05 — `_vertebra` binding and marker dispatch (tasks/t05-vertebra-sse-binding.md)
 - [x] [fa1fc070] t06 — Capped append in cache stores (tasks/t06-capped-append-store.md)
 - [x] [fa1fc070] t07 — Broker `attach` and capped replay (tasks/t07-broker-attach-and-capped-replay.md)
 - [x] [fa1fc070] t08 — Hub broker and transport selection (tasks/t08-hub-stream-broker.md)
-- [~] t09 — Shared mode for multi-ingress (tasks/t09-hub-shared-mode.md)
+- [!] t09 — Shared mode for multi-ingress (tasks/t09-hub-shared-mode.md)
 - [x] [fa1fc070] t10 — MCP streams on the hub (tasks/t10-mcp-streams-on-hub.md)
 - [x] [6952595d] t11 — A2A streams on the hub (tasks/t11-a2a-streams-on-hub.md)
 - [x] [fa1fc070] t12 — Controller turn streams on the hub (tasks/t12-controller-turn-streams.md)
@@ -439,7 +439,7 @@ Run `make dev` only when Rust changed since the last build. The other commands f
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Eleven of thirteen tasks are completed, in `f77a6fe2` (runtime), `fa1fc070` (Python brokers and consumers), `6952595d` (A2A v1.0 streams), `01537719` (relayed-event and drain fixes), and `e99876d6` (docs split). t04 is in progress: the `server_throughput` before/after comparison is not recorded. t09 is in progress: shared mode has no live Redis or Valkey run (Docker is unavailable on this host), and its 100 µs-append caller measurement is not recorded.
+Twelve of thirteen tasks are completed, in `f77a6fe2` (runtime), `fa1fc070` (Python brokers and consumers), `6952595d` (A2A v1.0 streams), `01537719` (relayed-event and drain fixes), and `e99876d6` (docs split). t04 `server_throughput` direct and adaptive dispatch match `dd43135e` within noise, and bridge dispatch reads 2.2 to 3.1 percent higher at the edge of noise. t09 is blocked: its shared-mode code and fake-store tests are landed and the caller cost is 0.65 µs per `publish` against a 2 µs bound, and the live Redis and Valkey run needs a running Docker or OrbStack, which this host does not have.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 7.
 [^root]: [Root spec](../../spec.md), requirement R6 and section 2.2.

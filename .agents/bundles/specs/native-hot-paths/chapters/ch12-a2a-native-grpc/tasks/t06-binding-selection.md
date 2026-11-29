@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Select the ingress binding in config and card
 description: Add A2ABindingsConfig.grpc_ingress, mount the native gRPC routes from A2AHttpHandler.mount when it is set, advertise the GRPC interface, and reject it on the Litestar mount.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: mount-and-card-unit-tests
 worksheet_format: compact
@@ -29,7 +29,7 @@ tests:
 estimated_loc: 120
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 9cfb5a8a
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch12-a2a-native-grpc/spec.md

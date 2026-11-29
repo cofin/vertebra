@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Ingress startup read and change sink
 description: Read App.discovery_documents at ingress startup, install the embedded discovery sink, and drain the shared-memory withdraw channel.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: unit-test
 worksheet_format: compact
@@ -27,7 +27,7 @@ tests:
 estimated_loc: 190
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: bd076ef6
 sources:
   - id: topologies
     resource: .agents/bundles/knowledge/architecture/runtime/topologies-and-embedding.md

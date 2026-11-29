@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: Discovery documents and asset serving
 description: Serve discovery documents from the Rust cache, index production assets at startup, and remove lock and rebuild costs from OAuth discovery and passkey challenges.
 status: draft
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -15,8 +15,8 @@ depends_on_chapters: [ch03-mcp-request-path, ch04-a2a-request-path]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: "native-hot-paths:ch09:t02"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: bd076ef6
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:32:52Z"}
 verified: []
@@ -341,9 +341,9 @@ The cache budget is 64 MiB per `AssetManager`, set by `StaticAssetServeConfig.bo
 ## 5. Implementation Plan
 
 - [x] [843fb8ec] t01 — Static and discovery serving benchmark (tasks/t01-static-serving-bench.md)
-- [~] t02 — Discovery cache document contract (tasks/t02-discovery-cache-contract.md)
+- [x] [bd076ef6] t02 — Discovery cache document contract (tasks/t02-discovery-cache-contract.md)
 - [x] [766d0986] t03 — Discovery publish bridge and binding (tasks/t03-discovery-publish-bridge.md)
-- [~] t04 — Ingress startup read and change sink (tasks/t04-ingress-discovery-wiring.md)
+- [x] [bd076ef6] t04 — Ingress startup read and change sink (tasks/t04-ingress-discovery-wiring.md)
 - [x] [766d0986] t05 — Discovery document and app associations (tasks/t05-discovery-document-and-associations.md)
 - [x] [766d0986] t06 — MCP discovery documents (tasks/t06-mcp-discovery-documents.md)
 - [x] [766d0986] t07 — A2A agent card publication (tasks/t07-a2a-agent-card-publication.md)
@@ -377,7 +377,7 @@ uv run --no-sync ruff check src/py/vertebra/server/_discovery.py src/py/vertebra
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Ten of twelve tasks are completed, in `843fb8ec`, `b45d97e1`, `766d0986`, `1210eaf4`, and `bd076ef6`. Two are in progress. t02 and t04: `discovery_get` and `discovery_not_modified` read 30 to 45 percent above the t01 baseline on a host at load average 26 to 46 and need a quiet-host comparison. t09 `frontend_miss` is 0.54 to 0.56 µs above the router-miss floor (bound 0.6 µs) and 37 percent of t01 (bound 40 percent). t10 first-burst RSS growth is 2.5 to 3.6 MiB above the 1.9 MiB small-file burst floor (bound 4 MiB). t11 `begin_authentication` saves 3.3 µs against the 2.4 µs round trip it removes. All six section 3 files are documented; the `knowledge/domains/framework/subdomains.md` update for the OAuth discovery rules and `ExpiringStore` is recorded in t05.
+All twelve tasks are completed, in `843fb8ec`, `b45d97e1`, `766d0986`, `1210eaf4`, and `bd076ef6`. t02 and t04: `discovery_get` reads 1.6 percent and `discovery_not_modified` 6.1 percent above `dd43135e` (bound 15 percent), and `isolation_off_route_miss` 2.5 percent below (bound 5 percent), after `bd076ef6` removed the per-request lock and the 404 string allocations. t09 `frontend_miss` is 0.54 to 0.56 µs above the router-miss floor (bound 0.6 µs) and 37 percent of t01 (bound 40 percent). t10 first-burst RSS growth is 2.5 to 3.6 MiB above the 1.9 MiB small-file burst floor (bound 4 MiB). t11 `begin_authentication` saves 3.3 µs against the 2.4 µs round trip it removes. All six section 3 files are documented; the `knowledge/domains/framework/subdomains.md` update for the OAuth discovery rules and `ExpiringStore` is recorded in t05.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 10.
 [^root-spec]: [Native hot paths and protocol naming](../../spec.md).

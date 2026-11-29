@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: MCP client and stdio bridge
 description: Move MCPStreamableHttpClient and the MCP stdio bridge to the native client and its SSE event reader, removing httpx, urllib, and Python SSE framing.
 status: draft
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: Python public-seam tests on a loopback server
 worksheet_format: compact
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 320
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 1c45da59
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

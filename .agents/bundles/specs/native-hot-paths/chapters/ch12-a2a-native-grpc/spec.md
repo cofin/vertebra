@@ -6,7 +6,7 @@ chapter_id: ch12-a2a-native-grpc
 title: A2A gRPC on the native ingress
 description: Add a trailer-emitting gRPC response contract to native routes and serve lf.a2a.v1.A2AService on the Vertebra ingress with Rust framing.
 status: draft
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,8 +15,8 @@ depends_on_chapters: [ch04-a2a-request-path, ch06-native-sse-hub]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: "native-hot-paths:ch12:t03"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: 9cfb5a8a
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
 verified: []
@@ -294,11 +294,11 @@ Brief section 13 has one finding and one gating check. The check is answered in 
 
 - [x] [f77a6fe2] native-hot-paths:ch12:t01 — Move the gRPC wire codec to vertebra-core (tasks/t01-core-grpc-codec.md)
 - [x] [f77a6fe2] native-hot-paths:ch12:t02 — Add `GrpcResponseStream` and `grpc_timeout_seconds` (tasks/t02-grpc-response-stream.md)
-- [~] native-hot-paths:ch12:t03 — Report client close to stream producers (tasks/t03-stream-close-notice.md)
-- [~] native-hot-paths:ch12:t04 — Add native gRPC route helpers (tasks/t04-native-grpc-routes.md)
+- [x] [f77a6fe2] native-hot-paths:ch12:t03 — Report client close to stream producers (tasks/t03-stream-close-notice.md)
+- [x] [9ca1c7e4] native-hot-paths:ch12:t04 — Add native gRPC route helpers (tasks/t04-native-grpc-routes.md)
 - [x] [9ca1c7e4] native-hot-paths:ch12:t05 — Register A2A methods as native routes (tasks/t05-a2a-grpc-routes.md)
-- [~] native-hot-paths:ch12:t06 — Select the ingress binding in config and card (tasks/t06-binding-selection.md)
-- [~] native-hot-paths:ch12:t07 — Live grpcio test and latency benchmark (tasks/t07-live-test-and-benchmark.md)
+- [x] [9cfb5a8a] native-hot-paths:ch12:t06 — Select the ingress binding in config and card (tasks/t06-binding-selection.md)
+- [x] [6952595d] native-hot-paths:ch12:t07 — Live grpcio test and latency benchmark (tasks/t07-live-test-and-benchmark.md)
 - [x] [9ca1c7e4] native-hot-paths:ch12:t08 — Document the ingress binding (tasks/t08-docs-and-knowledge.md)
 
 Tasks run in order. t07 and t08 touch separate files and can run together after t06.
@@ -316,7 +316,7 @@ uv run --no-sync ruff check src/py/vertebra/extensions/grpc src/py/vertebra/agen
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Four of eight tasks are completed, in `f77a6fe2` and `9ca1c7e4`; the live suite passes after the webhook enqueue fix in `6952595d`. Four are in progress. t03: the SHM `closed` figure on a release build is not measured. t04: the native-route versus ASGI comparison needs a native no-op sink. t06: router-matched path parameters on `Request` are not carried to workers, so the ch04 t09 plumbing reads 1.11 µs against 1.0 µs. t07: the benchmark JSON from a release build is not recorded.
+All eight tasks are completed, in `f77a6fe2`, `9ca1c7e4`, `6952595d` (webhook enqueue fix for the live suite), and `9cfb5a8a` (router path parameters in framework dispatch). t03 SHM `closed` reads 31 ns on a release build against a 200 ns bound. t04 `grpc_unary_route` costs 1.31 µs against 4.87 µs for `GrpcServiceRegistry.handle_asgi` with a native no-op sink on a release build. t06 plumbing reads 0.94 to 0.97 µs with a fresh `Request` against the 1.0 µs bound. t07 release-build ingress reads 39.2 to 39.4 µs per stream event against 58.4 to 58.5 µs for grpcio, and 358 to 372 µs unary p50 against 561 to 563 µs.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 13.
 [^root-spec]: [Root spec](../../spec.md), requirements R12 and R13.

@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Add native gRPC route helpers
 description: Add grpc_unary_route and grpc_stream_route, which decode one protobuf request, drive GrpcResponseStream, map errors to trailers, enforce grpc-timeout, and stop on client close.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: stream-sink-unit-tests
 worksheet_format: full
@@ -29,7 +29,7 @@ tests:
 estimated_loc: 260
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 9ca1c7e4
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch12-a2a-native-grpc/spec.md

@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: Native outbound HTTP and provider streams
 description: Add a pooled Rust HTTP client and a typed provider stream to _vertebra, move every model adapter and plain outbound request onto them, and remove httpx.
 status: draft
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -15,8 +15,8 @@ depends_on_chapters: [ch03-mcp-request-path, ch04-a2a-request-path, ch05-agent-t
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: "native-hot-paths:ch07:t13"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: 862808b7
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
 verified: []
@@ -518,8 +518,8 @@ Measured with `tools/benchmarks/provider_stream.py` against a local chunked SSE 
 - [x] [ff7215b3] t10 — `bedrock_eventstream` dialect and adapter (tasks/t10-bedrock-eventstream.md)
 - [x] [ff7215b3] t11 — Gemini dialects and adapter (tasks/t11-gemini-dialects.md)
 - [x] [ff7215b3] t12 — JWKS and OAuth clients (tasks/t12-framework-clients.md)
-- [~] t13 — A2A webhook and bridge clients (tasks/t13-a2a-clients.md)
-- [~] t14 — MCP client and stdio bridge (tasks/t14-mcp-clients.md)
+- [x] [862808b7] t13 — A2A webhook and bridge clients (tasks/t13-a2a-clients.md)
+- [x] [1c45da59] t14 — MCP client and stdio bridge (tasks/t14-mcp-clients.md)
 - [x] [ff7215b3] t15 — SES email transport (tasks/t15-email-transport.md)
 - [x] [862808b7] t16 — Remove `httpx`, framing, and unused extras (tasks/t16-remove-httpx.md)
 - [x] [ff7215b3] t17 — Measurement record and knowledge chapters (tasks/t17-evidence-and-knowledge.md)
@@ -538,7 +538,7 @@ uv run --no-sync pytest src/py/tests/unit/utils/test_http_client.py src/py/tests
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Fifteen of seventeen tasks are completed, in `f77a6fe2` (Rust core and bindings), `ff7215b3` (providers and clients), `1c45da59` (MCP OAuth tokens), `862808b7` (A2A webhooks), and `26cd2ccd` (line splitter fix). No Python module imports `httpx` or `httpx2`; `httpx2` stays in the `test` dependency group. t13 and t14 are in progress: their code is landed and each still needs its 1,000-call before/after measurement against `WireServer`.
+All seventeen tasks are completed, in `f77a6fe2` (Rust core and bindings), `ff7215b3` (providers and clients), `1c45da59` (MCP OAuth tokens), `862808b7` (A2A webhooks), and `26cd2ccd` (line splitter fix). No Python module imports `httpx` or `httpx2`; `httpx2` stays in the `test` dependency group. t13 and t14 record their 1,000-call webhook and `tools/call` measurements against `WireServer` on release builds.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 8.
 [^root-spec]: [Root spec](../../spec.md), requirement R7 and section 2.2.

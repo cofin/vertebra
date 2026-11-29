@@ -5,7 +5,7 @@ chapter_id: ch07-native-outbound-http
 title: A2A webhook and bridge clients
 description: Move A2A push-notification delivery and the A2A bridge transport to the native client with a connect-time public-address policy.
 status: draft
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: Python public-seam tests with in-process requesters and a loopback server
 worksheet_format: compact
@@ -32,7 +32,7 @@ tests:
 estimated_loc: 240
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 862808b7
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch07-native-outbound-http/spec.md

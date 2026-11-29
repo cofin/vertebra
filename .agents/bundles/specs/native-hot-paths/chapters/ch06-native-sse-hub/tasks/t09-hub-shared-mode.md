@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Shared mode for multi-ingress
 description: Let HubStreamBroker mirror events to a Redis or Valkey capped log and relay them between ingress processes with exact sequence-based resume.
 status: draft
-state: in_progress
+state: blocked
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -129,15 +129,17 @@ uv run --no-sync mypy src/py/vertebra/agent/core/sse_hub.py src/py/vertebra/cach
 
 ## Notes & Discoveries
 
-Done. `AsyncCacheStore.relay_listener(pattern)` yields `(channel, payload)` from one Redis or Valkey pattern subscription through the driver's notification source, and raises `ValueError` for other schemes. `HubStreamBroker(shared_store=..., key_prefix=...)` turns on shared mode; a non-Redis/Valkey store raises `ValueError`. `publish`, `publish_event`, `disconnect`, and `close_session` queue a log entry (`id_len u16`, id, `event_len u16`, event, `flags u8`: terminal, pause, end, close, assign_id; data) and do no I/O. A writer task per broker drains up to 64 entries per turn, appends them in order per topic and concurrently across topics, then applies each locally with the store's sequence; an append failure logs a warning and applies with `seq=0`. One relay task per process and key prefix applies other processes' entries with the relayed sequence and reconnects with 50 ms–5 s backoff; the hub drops echoes because it already applied their sequence. `attach_async` reads `read_capped`, passes the frames after the cursor as prelude, and sets `resume_seq` to the log's last sequence; a cursor outside the log returns a fresh topic whose prelude is the exceeded frame and which is ended at once. `aclose` flushes for up to 2 s and counts what it drops. `resolve_stream_broker` passes `AsyncCacheStore.from_sync(cache_store)` when the store is Redis or Valkey.
+blocked: needs a running Docker/OrbStack for the live Redis/Valkey run.
+
+`AsyncCacheStore.relay_listener(pattern)` yields `(channel, payload)` from one Redis or Valkey pattern subscription through the driver's notification source, and raises `ValueError` for other schemes. `HubStreamBroker(shared_store=..., key_prefix=...)` turns on shared mode; a non-Redis/Valkey store raises `ValueError`. `publish`, `publish_event`, `disconnect`, and `close_session` queue a log entry (`id_len u16`, id, `event_len u16`, event, `flags u8`: terminal, pause, end, close, assign_id; data) and do no I/O. A writer task per broker drains up to 64 entries per turn, appends them in order per topic and concurrently across topics, then applies each locally with the store's sequence; an append failure logs a warning and applies with `seq=0`. One relay task per process and key prefix applies other processes' entries with the relayed sequence and reconnects with 50 ms–5 s backoff; the hub drops echoes because it already applied their sequence. `attach_async` reads `read_capped`, passes the frames after the cursor as prelude, and sets `resume_seq` to the log's last sequence; a cursor outside the log returns a fresh topic whose prelude is the exceeded frame and which is ended at once. `aclose` flushes for up to 2 s and counts what it drops. `resolve_stream_broker` passes `AsyncCacheStore.from_sync(cache_store)` when the store is Redis or Valkey.
 
 Concurrent publishers on one topic keep every event: the hub records applied sequences in a 64-wide window rather than a high-water mark, so a local event whose store sequence is lower than a relayed one that arrived first is still retained in sequence order and delivered once to live subscribers. An event more than 64 sequences behind the newest applied one is dropped.
 
-Tests (fake Redis-like store in `test_core_and_observability.py`): store-sequence publish without I/O on the caller, relay delivery with the same sequence, prelude and `resume_seq` from the log, exceeded stream for a missing cursor, per-topic order under batching, append failure staying live, memory store refused; `test_relay_listener_rejects_non_driver_schemes`. No live Redis/Valkey run exists yet: Docker was unavailable when the live test was attempted.
+Tests (fake Redis-like store in `test_core_and_observability.py`): store-sequence publish without I/O on the caller, relay delivery with the same sequence, prelude and `resume_seq` from the log, exceeded stream for a missing cursor, per-topic order under batching, append failure staying live, memory store refused; `test_relay_listener_rejects_non_driver_schemes`. No live Redis or Valkey run exists: Docker is not running on this host.
 
 - Measured (release `_vertebra`, macOS arm64 M1 Max, CPython 3.12.13, 2026-11-29, load average 1.9 to 2.5, no other work running): 1,000 `HubStreamBroker.publish` calls in shared mode against a fake Redis-like store whose `append_capped` awaits `asyncio.sleep(100e-6)`, timed on the caller with the embedded transport capturing hub frames, seven fresh brokers. Caller cost 0.65 µs per `publish` (median and minimum), under the 2 µs bound. The writer drains the 1,000 appends in the background in a median 149.6 ms. For reference, awaiting the same append on the caller costs 146.2 µs per call (asyncio sleep granularity), which is what a publish that waited on the store would pay.
 
-- Remaining: a live Redis and Valkey run of shared mode. It needs Docker, which this host lacks. The shared-mode code is in `fa1fc070`, with the relayed-event fix in `01537719`.
+- Remaining: a live Redis and Valkey run of shared mode. The shared-mode code is in `fa1fc070`, with the relayed-event fix in `01537719`.
 
 [^chapter]: [Chapter spec](../spec.md), section 2.9.
 [^topologies]: [Runtime topologies and Python embedding](../../../../../knowledge/architecture/runtime/topologies-and-embedding.md).

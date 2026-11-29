@@ -5,7 +5,7 @@ chapter_id: ch06-native-sse-hub
 title: Dispatcher and server binding
 description: Route flagged stream frames from both dispatch backends into SseHub and install the detach sink per topology.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: unit
 worksheet_format: full
@@ -36,7 +36,7 @@ tests:
 estimated_loc: 280
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch06-native-sse-hub/spec.md

@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Discovery cache document contract
 description: Extend WellKnownDiscoveryCache with typed documents that carry their own headers, ETag, preflight reply, and any absolute path.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: unit-test
 worksheet_format: full
@@ -33,7 +33,7 @@ tests:
 estimated_loc: 300
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: bd076ef6
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md

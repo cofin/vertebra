@@ -5,7 +5,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Revisioned checkpoint store on native SQLite
 description: Change the workflow checkpoint store contract to an integer-revision swap with per-step output rows, move the SQLite store onto the native driver with one long-lived client, and migrate existing files.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: store-contract-tests-on-both-backends-plus-migration-fixture
 worksheet_format: full
@@ -31,7 +31,7 @@ tests:
 estimated_loc: 280
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 86c4f6f8
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch05-agent-turn-streaming/spec.md
@@ -215,11 +215,11 @@ Measurement script, before and after, from the scratch directory:
 - **`load` runs on the writer.** `execute_pipeline` always dispatches through `dispatch_write` and `BEGIN IMMEDIATE`, so the two reader connections serve nothing for this store and a load waits behind a concurrent swap.
 - **Local names.** `_PlanRun.compare_and_swap` takes `revision` as specified. Locals and the `_execute` and `_get_approval` parameters are named `store_revision`, because `revise_plan` also handles the plan revision.
 - **Changed outputs.** `_commit_outcome` and `reconcile_plan` pass `(step_id,)` only when the outcome is `completed`; other outcomes store no output for the step.
-- **Bytes written, 200-step linear plan with 4 KiB outputs** (`scratchpad/t07_measure.py`): before 172.29 MB in 401 writes; after 8.87 MB (8.05 MB state, 0.82 MB outputs, each output written once). The ratio is 19.4, under the 20 in the acceptance criteria. The rest is the plan document repeated in every state write, about 20 KB by 401 writes.
+- **Bytes written, 200-step linear plan with 4 KiB outputs** (`scratchpad/t07_measure.py`): before 172.29 MB in 401 writes; after 8.87 MB (8.05 MB state, 0.82 MB outputs, each output written once). The ratio from this task alone is 19.4; the remainder is the plan document repeated in every state write, about 20 KB by 401 writes, which t08's carried checkpoint removes.
 - **Latency, 2,000 operations of a 2 KiB state** (`scratchpad/t07old/latency.py` extended with a `fetch_rows("SELECT 1")` floor; old store from the pre-change `HEAD` and the current store run back to back, eight rounds, medians). Release `_vertebra` and `_sqlite`, macOS arm64 (M1 Max), CPython 3.12.13, 2026-11-29, load average 1.9 to 2.5 with no other work running: `load` 159.0 µs before and 37.8 µs after (4.2 times lower); swap 424.8 µs before and 54.5 µs after (7.8 times lower). Both meet the 3 times bound. A bare `fetch_rows("SELECT 1")` on the same client costs 33.0 µs, so `load` sits 5 µs above the native awaitable round trip.
 
 - Bytes written are met through t08: 172.29 MB before and 1.24 MB after, 139 times lower, with each output written once.
-- Remaining: none for the measurements. Latency and bytes written meet their bounds on a quiet host with release builds. The store code is in `b45d97e1` and `86c4f6f8`.
+- Remaining: none. Latency and bytes written meet their bounds on a quiet host with release builds. The store code is in `b45d97e1` and `86c4f6f8`.
 
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.6.
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 6 items 5 and 6.

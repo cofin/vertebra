@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Report client close to stream producers
 description: Tell the worker that owns a response stream when the client closes it, in embedded and SHM topologies, and expose it through GrpcResponseStream.closed.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: rust-registry-tests-and-live-topology-test
 worksheet_format: full
@@ -36,7 +36,7 @@ tests:
 estimated_loc: 280
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: f77a6fe2
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch12-a2a-native-grpc/spec.md

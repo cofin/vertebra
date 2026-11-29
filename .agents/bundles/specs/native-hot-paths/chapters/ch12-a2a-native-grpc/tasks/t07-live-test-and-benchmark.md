@@ -5,7 +5,7 @@ chapter_id: ch12-a2a-native-grpc
 title: Live grpcio test and latency benchmark
 description: Run the official A2A gRPC stub against a live Vertebra server over cleartext HTTP/2 in embedded and SHM topologies, and record unary and per-event costs against the grpcio binding.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: live-server-integration-test-and-benchmark-script
 worksheet_format: compact
@@ -28,7 +28,7 @@ tests:
 estimated_loc: 320
 plan_revision: 1
 plan_commit: null
-commit: null
+commit: 6952595d
 sources:
   - id: chapter-spec
     resource: .agents/bundles/specs/native-hot-paths/chapters/ch12-a2a-native-grpc/spec.md
@@ -122,7 +122,7 @@ The pytest command finishes in under 60 seconds on a built tree; it starts two s
 
 ## Notes & Discoveries
 
-The nine A2A tests and the three native-route tests pass in both topologies; the release-build benchmark run remains.
+The nine A2A tests and the three native-route tests pass in both topologies, and the release-build benchmark is recorded under Measured.
 
 - `conftest.py` has `launch_vertebra_server(module_source, topology, tmp_path_factory, *, extra_env)`; `live_vertebra_server` calls it. ch06's hub tests already use it.
 - `test_a2a_grpc_ingress.py` defines `live_a2a_grpc_server` (the A2A app module and fixture live in the test module, next to the tests that read them) and the nine A2A tests. `GET /subscriptions` counts live `on_subscribe_to_task` generators through a wrapper the fixture app installs.

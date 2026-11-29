@@ -6,7 +6,7 @@ chapter_id: ch05-agent-turn-streaming
 title: Agent turn streaming
 description: Cut per-token plumbing in agent turns, make provider accumulation linear, run ready workflow steps in parallel, and persist workflow checkpoints by integer revision with per-step output rows on the native SQLite driver.
 status: draft
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,8 +15,8 @@ depends_on_chapters: [ch01-protocol-naming]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: "native-hot-paths:ch05:t07"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: ff7215b3
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:31:56Z"}
 verified: []
@@ -351,7 +351,7 @@ Each provider instance owns one memo. `variant` carries everything besides the m
 - [x] [b45d97e1] t04 — Turn relay and batched providers (tasks/t04-turn-relay-and-batched-providers.md)
 - [x] [b45d97e1] t05 — Single session persistence owner (tasks/t05-session-persistence-owner.md)
 - [x] [b45d97e1] t06 — Typed checkpoint decode (tasks/t06-typed-checkpoint-decode.md)
-- [~] t07 — Revisioned checkpoint store on native SQLite (tasks/t07-checkpoint-store-revisions.md)
+- [x] [86c4f6f8] t07 — Revisioned checkpoint store on native SQLite (tasks/t07-checkpoint-store-revisions.md)
 - [x] [86c4f6f8] t08 — Carried checkpoint and loop-safe notify (tasks/t08-carried-checkpoint-and-notify.md)
 - [x] [86c4f6f8] t09 — Parallel ready steps (tasks/t09-parallel-ready-steps.md)
 - [x] [b45d97e1] t10 — Wire history memo for Chat Completions and Ollama (tasks/t10-wire-history-memo-chat-ollama.md)
@@ -373,7 +373,7 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_runtime_and_workflows.py sr
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Eleven of twelve tasks are completed, in `b45d97e1`, `86c4f6f8`, and `ff7215b3`. t02 Interactions accumulation at 64,000 six-character deltas is 12.7 times faster against a 10 times bound; native framing is about 9 percent of the call, and the rest is the one-`ModelDelta`-per-delta floor the public API sets. t07 is in progress: `load` latency is 2.1 times lower against a 3 times bound, measured on a host at load average above 50, and needs a quiet-host re-run of the current store. The `ConfirmationGate` thread tests run on the GIL build with forced thread switches; their 3.14t and 3.15t run applies once `.venv-ft` exists.
+All twelve tasks are completed, in `b45d97e1`, `86c4f6f8`, and `ff7215b3`. t02 Interactions accumulation at 64,000 six-character deltas is 12.7 times faster against a 10 times bound; native framing is about 9 percent of the call, and the rest is the one-`ModelDelta`-per-delta floor the public API sets. t07 `load` latency is 4.2 times lower and swap latency 7.8 times lower against a 3 times bound on a quiet host with release builds, and bytes written for the 200-step plan are 139 times lower with t08's carried checkpoint. The `ConfirmationGate` thread tests run on the GIL build with forced thread switches; their 3.14t and 3.15t run applies once `.venv-ft` exists.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 6.
 [^root-spec]: [Root spec](../../spec.md), requirements R5 and R13.
