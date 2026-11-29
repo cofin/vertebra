@@ -333,7 +333,9 @@ class MCPStreamableHttpClient:
         body: bytes,
         req_id: str | int | None,
     ) -> tuple[dict[str, Any], str | None]:
-        async with client.stream("POST", self.base_url, headers=headers, content=body) as response:
+        async with client.stream(
+            "POST", self.base_url, headers=headers, content=body, follow_redirects=False
+        ) as response:
             result = await self._read(response, response.status_code, response.headers, req_id)
             return result, _header(response.headers, "mcp-session-id")
 
@@ -553,7 +555,7 @@ class MCPStreamableHttpClient:
             )
         )
         if self._client is not None:
-            response = await self._client.delete(self.base_url, headers=headers)
+            response = await self._client.delete(self.base_url, headers=headers, follow_redirects=False)
             if response.status_code not in (404, 405):
                 response.raise_for_status()
         elif self.transport is None:
@@ -565,7 +567,7 @@ class MCPStreamableHttpClient:
                 b"",
                 self.timeout_s,
             )
-            if status >= 400 and status not in (404, 405):
+            if not 200 <= status < 300 and status not in (404, 405):
                 raise MCPClientError("MCP session termination failed", status=status)
         self.session_id = None
         self._connected = False
@@ -683,6 +685,12 @@ class MCPStreamableHttpClient:
                 await anyio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)
 
 
+class _MCPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        """Leave redirect handling to explicit endpoint configuration."""
+        return None
+
+
 def _default_http_request(
     method: str,
     url: str,
@@ -692,7 +700,7 @@ def _default_http_request(
 ) -> tuple[int, dict[str, str], bytes]:
     req = urllib.request.Request(url, data=body if method == "POST" else None, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.build_opener(_MCPRedirectHandler()).open(req, timeout=timeout_s) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as exc:
         with exc:

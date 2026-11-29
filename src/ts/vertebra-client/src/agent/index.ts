@@ -389,6 +389,7 @@ export class McpClient {
     const response = await this.transport(
       new Request(this.endpoint, {
         method: "POST",
+        redirect: "manual",
         headers,
         signal,
         body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
@@ -652,7 +653,7 @@ export class McpClient {
     const headers = await this.requestHeaders();
     headers.set("mcp-protocol-version", this.version);
     headers.set("mcp-session-id", this.sessionId);
-    const response = await this.transport(new Request(this.endpoint, { method: "DELETE", headers }));
+    const response = await this.transport(new Request(this.endpoint, { method: "DELETE", redirect: "manual", headers }));
     if (!response.ok && response.status !== 404 && response.status !== 405) {
       throw new McpClientError("MCP session termination failed", { status: response.status });
     }

@@ -15,6 +15,23 @@ CAPS = "io.modelcontextprotocol/clientCapabilities"
 
 
 @pytest.mark.anyio
+async def test_mcp_bearer_does_not_follow_even_same_origin_redirects() -> None:
+    """An injected client's redirect defaults cannot send the token to another MCP resource."""
+    requests: list[str] = []
+
+    def request(req: httpx.Request) -> httpx.Response:
+        requests.append(str(req.url))
+        assert req.headers["authorization"] == "Bearer resource-token"
+        return httpx.Response(307, headers={"location": "/other-resource"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(request), follow_redirects=True) as http:
+        client = MCPStreamableHttpClient("https://mcp.example/rpc", client=http, bearer_token="resource-token")
+        with pytest.raises(MCPClientError) as error:
+            await client.discover()
+    assert error.value.status == 307 and requests == ["https://mcp.example/rpc"]
+
+
+@pytest.mark.anyio
 async def test_mcp_client_drives_sse_mrtr_with_fresh_id_and_routing_headers() -> None:
     """The continuation repeats the request with an unchanged token and one response map."""
     calls: list[dict[str, Any]] = []
