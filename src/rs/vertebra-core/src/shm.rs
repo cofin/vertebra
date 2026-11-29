@@ -1547,16 +1547,24 @@ pub fn probe_owner_pid(name: &str) -> Option<u32> {
     pid
 }
 
+/// Maximum POSIX shared-memory name length in bytes, including the leading `/`.
+///
+/// macOS XNU caps names at `PSHMNAMLEN` (31 bytes); other Unix hosts accept `NAME_MAX` (255 bytes).
+#[cfg(target_os = "macos")]
+pub const SHM_NAME_MAX_LEN: usize = 31;
+/// Maximum POSIX shared-memory name length in bytes, including the leading `/`.
+///
+/// macOS XNU caps names at `PSHMNAMLEN` (31 bytes); other Unix hosts accept `NAME_MAX` (255 bytes).
+#[cfg(not(target_os = "macos"))]
+pub const SHM_NAME_MAX_LEN: usize = 255;
+
 #[cfg(unix)]
 fn validate_shm_name(name: &str) -> Result<(), ShmError> {
     let Some(rest) = name.strip_prefix('/') else {
         return Err(ShmError::InvalidName);
     };
-    #[cfg(target_os = "macos")]
-    let max_len = 31usize;
-    #[cfg(not(target_os = "macos"))]
-    let max_len = 255usize;
-    if rest.is_empty() || rest.contains('/') || rest.contains('\0') || name.len() > max_len {
+    if rest.is_empty() || rest.contains('/') || rest.contains('\0') || name.len() > SHM_NAME_MAX_LEN
+    {
         return Err(ShmError::InvalidName);
     }
     Ok(())

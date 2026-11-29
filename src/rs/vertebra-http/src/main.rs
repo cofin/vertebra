@@ -101,6 +101,54 @@ fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResul
     Ok(table)
 }
 
+/// Read `app.discovery_documents` into ingress discovery configs.
+///
+/// An app without the attribute yields no documents. An item whose fields cannot be read, or
+/// whose body is not UTF-8, is logged and skipped.
+#[cfg(feature = "python")]
+fn collect_discovery_documents(
+    app: &Bound<'_, PyAny>,
+) -> Vec<vertebra_http::discovery::DiscoveryDocumentConfig> {
+    use vertebra_http::discovery::DiscoveryDocumentConfig;
+
+    fn read_item(item: &Bound<'_, PyAny>) -> PyResult<(String, Vec<u8>, DiscoveryDocumentConfig)> {
+        let path: String = item.getattr("path")?.extract()?;
+        let body: Vec<u8> = item.getattr("body")?.extract()?;
+        let config = DiscoveryDocumentConfig {
+            content_type: item.getattr("content_type")?.extract()?,
+            etag: item.getattr("etag")?.extract()?,
+            headers: item.getattr("headers")?.extract()?,
+            preflight_headers: item.getattr("preflight_headers")?.extract()?,
+            ..DiscoveryDocumentConfig::default()
+        };
+        Ok((path, body, config))
+    }
+
+    let Ok(documents) = app.getattr("discovery_documents") else {
+        return Vec::new();
+    };
+    let Ok(items) = documents.try_iter() else {
+        tracing::warn!("app.discovery_documents is not iterable");
+        return Vec::new();
+    };
+    let mut collected = Vec::new();
+    for item in items {
+        let read = item.and_then(|item| read_item(&item));
+        match read {
+            Ok((path, body, config)) => match String::from_utf8(body) {
+                Ok(body) => collected.push(DiscoveryDocumentConfig {
+                    path,
+                    body,
+                    ..config
+                }),
+                Err(_) => tracing::warn!(%path, "skipping discovery document with non-UTF-8 body"),
+            },
+            Err(error) => tracing::warn!(%error, "skipping unreadable discovery document"),
+        }
+    }
+    collected
+}
+
 /// Spawn the fallback response reader task when running without the Python feature.
 #[cfg(not(feature = "python"))]
 fn spawn_response_reader(dispatcher: Arc<Dispatcher>) {
@@ -455,8 +503,8 @@ async fn run_server(
     #[cfg(feature = "python")]
     let (table, app_path) = {
         let app_path = std::env::var("VERTEBRA_APP").unwrap_or_else(|_| "app:app".to_string());
-        let (table, offload_json) =
-            Python::attach(|py| -> PyResult<(RouteTable, Option<String>)> {
+        let (table, offload_json, discovery_documents) =
+            Python::attach(|py| -> PyResult<(RouteTable, Option<String>, _)> {
                 ensure_embedded_python_path(py)?;
                 let native_mod = py.import("_vertebra")?;
                 let sys = py.import("sys")?;
@@ -477,7 +525,8 @@ async fn run_server(
                 let app_obj = module.getattr(parts[1])?;
                 let extracted_offload = extract_offload_json_from_app(&app_obj);
                 let route_table = build_route_table_from_app(py, &app_obj)?;
-                Ok((route_table, extracted_offload))
+                let documents = collect_discovery_documents(&app_obj);
+                Ok((route_table, extracted_offload, documents))
             })?;
         if std::env::var_os("VERTEBRA_OFFLOAD_CONFIG").is_none()
             && let Some(raw_json) = offload_json
@@ -485,6 +534,7 @@ async fn run_server(
         {
             error!("failed to apply extracted Litestar offload config: {e}");
         }
+        config.discovery.extend(discovery_documents);
         (table, app_path)
     };
 
@@ -656,11 +706,31 @@ async fn run_server(
     let state = server::ServerState::new(router, dispatcher, Arc::clone(&config), collector_shards);
 
     #[cfg(all(feature = "python", unix))]
+    if let Some(shm) = state.dispatcher.shm_dispatcher() {
+        let broker = Arc::downgrade(&state.pubsub_broker);
+        shm.set_pubsub_sink(Arc::new(
+            move |topic: &str, payload: bytes::Bytes, idempotency_key: Option<&str>| {
+                if let Some(broker) = broker.upgrade() {
+                    broker.pubsub_publish(topic, payload, idempotency_key);
+                }
+            },
+        ));
+    }
+
+    #[cfg(all(feature = "python", unix))]
     let pubsub_forwarder = shm_factory.as_ref().map(|factory| {
         let broker_table = Arc::clone(factory.lock().unwrap().broker_table());
         state
             .pubsub_broker
             .spawn_shm_channel_forwarder(broker_table, server_shutdown_token.clone())
+    });
+
+    #[cfg(all(feature = "python", unix))]
+    let discovery_forwarder = shm_factory.as_ref().map(|factory| {
+        let broker_table = Arc::clone(factory.lock().unwrap().broker_table());
+        state
+            .discovery_cache
+            .spawn_shm_withdraw_forwarder(broker_table, server_shutdown_token.clone())
     });
 
     let shutdown_token_for_loop = server_shutdown_token.clone();
@@ -680,10 +750,16 @@ async fn run_server(
         && let Some(bridge) = BatchBridge::get()
     {
         bridge.clear_webtransport_sink();
+        bridge.clear_discovery_sink();
     }
 
     #[cfg(all(feature = "python", unix))]
     if let Some(handle) = pubsub_forwarder {
+        let _ = handle.await;
+    }
+
+    #[cfg(all(feature = "python", unix))]
+    if let Some(handle) = discovery_forwarder {
         let _ = handle.await;
     }
 

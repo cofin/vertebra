@@ -32,6 +32,69 @@ use crate::dispatcher::Dispatcher;
 pub use vertebra_core::ipc::{
     FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,
 };
+use vertebra_core::ipc::{PUBSUB_STREAM_ID, decode_pubsub_message};
+
+/// Largest reassembled `PUBSUB_STREAM_ID` message a reader accepts from one worker.
+const MAX_PUBSUB_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reassembles one worker's `PUBSUB_STREAM_ID` chunks into whole publications.
+#[derive(Default)]
+struct PubSubAssembler {
+    buffer: Vec<u8>,
+    skipping: bool,
+}
+
+impl PubSubAssembler {
+    /// Append one chunk and return the whole message when `flags` carries `FLAG_FINAL`.
+    fn push(&mut self, flags: u16, chunk: &[u8]) -> Option<Bytes> {
+        let is_final = flags & FLAG_FINAL != 0;
+        if self.skipping {
+            self.skipping = !is_final;
+            return None;
+        }
+        let total = self.buffer.len() + chunk.len();
+        if total > MAX_PUBSUB_MESSAGE_BYTES {
+            warn!(
+                bytes = total,
+                limit = MAX_PUBSUB_MESSAGE_BYTES,
+                "dropping oversized worker pubsub message"
+            );
+            self.buffer = Vec::new();
+            self.skipping = !is_final;
+            return None;
+        }
+        if is_final && self.buffer.is_empty() {
+            return Some(Bytes::copy_from_slice(chunk));
+        }
+        self.buffer.extend_from_slice(chunk);
+        is_final.then(|| Bytes::from(std::mem::take(&mut self.buffer)))
+    }
+}
+
+/// Decode reassembled publications and hand each to the dispatcher's pub/sub sink.
+fn deliver_publications(dispatcher: &Dispatcher, messages: Vec<Bytes>) {
+    let Some(sink) = dispatcher
+        .shm_dispatcher()
+        .and_then(|shm| shm.pubsub_sink())
+    else {
+        debug!(
+            messages = messages.len(),
+            "dropping worker pubsub messages; no sink registered"
+        );
+        return;
+    };
+    for message in messages {
+        match decode_pubsub_message(&message) {
+            Some((topic, payload, idempotency_key)) => {
+                sink(topic, message.slice_ref(payload), idempotency_key);
+            }
+            None => warn!(
+                bytes = message.len(),
+                "dropping malformed worker pubsub message"
+            ),
+        }
+    }
+}
 
 /// Wrapper around a raw FD for `AsyncFd` registration.
 #[cfg(unix)]
@@ -423,16 +486,33 @@ async fn run_worker_reader_async(
     mut ready: Option<Arc<Notify>>,
 ) {
     let mut streams = StreamPumpTable::default();
+    let mut publications = PubSubAssembler::default();
 
     loop {
         let mut drained_any = false;
-        while drain_worker(&worker, &dispatcher, &shutdown, &mut streams).await {
+        while drain_worker(
+            &worker,
+            &dispatcher,
+            &shutdown,
+            &mut streams,
+            &mut publications,
+        )
+        .await
+        {
             drained_any = true;
         }
 
         if drained_any {
             tokio::task::yield_now().await;
-            if drain_worker(&worker, &dispatcher, &shutdown, &mut streams).await {
+            if drain_worker(
+                &worker,
+                &dispatcher,
+                &shutdown,
+                &mut streams,
+                &mut publications,
+            )
+            .await
+            {
                 continue;
             }
         }
@@ -491,7 +571,15 @@ async fn run_worker_reader_async(
     }
 
     // Final drain after shutdown
-    while drain_worker(&worker, &dispatcher, &shutdown, &mut streams).await {}
+    while drain_worker(
+        &worker,
+        &dispatcher,
+        &shutdown,
+        &mut streams,
+        &mut publications,
+    )
+    .await
+    {}
     streams.shutdown().await;
     if let Some(shm) = dispatcher.shm_dispatcher() {
         shm.sweep_worker(worker_id as u32);
@@ -509,6 +597,7 @@ async fn run_worker_reader_polling(
     use std::time::Duration;
     let poll_interval = Duration::from_micros(100);
     let mut streams = StreamPumpTable::default();
+    let mut publications = PubSubAssembler::default();
 
     if let Some(signal) = ready.take() {
         signal.notify_one();
@@ -519,28 +608,47 @@ async fn run_worker_reader_polling(
             biased;
             _ = shutdown.cancelled() => break,
             _ = tokio::time::sleep(poll_interval) => {
-                while drain_worker(&worker, &dispatcher, &shutdown, &mut streams).await {}
+                while drain_worker(&worker, &dispatcher, &shutdown, &mut streams, &mut publications).await {}
             }
         }
     }
 
-    while drain_worker(&worker, &dispatcher, &shutdown, &mut streams).await {}
+    while drain_worker(
+        &worker,
+        &dispatcher,
+        &shutdown,
+        &mut streams,
+        &mut publications,
+    )
+    .await
+    {}
     streams.shutdown().await;
     if let Some(shm) = dispatcher.shm_dispatcher() {
         shm.sweep_worker(worker_id as u32);
     }
 }
 
-/// Drain unary completions and route stream frames through per-stream bounded pumps.
+/// Drain unary completions, reassemble pub/sub publications, and route stream frames through
+/// per-stream bounded pumps.
 async fn drain_worker(
     worker: &Arc<RingPair>,
     dispatcher: &Arc<Dispatcher>,
     shutdown: &CancellationToken,
     streams: &mut StreamPumpTable,
+    publications: &mut PubSubAssembler,
 ) -> bool {
     let mut completions = Vec::new();
     let mut stream_frames = Vec::new();
+    let mut messages = Vec::new();
+    let mut publication_chunks = false;
     match worker.drain_frames_with(1024, |frame| {
+        if frame.flags & FLAG_STREAMING != 0 && frame.correlation_id == PUBSUB_STREAM_ID {
+            publication_chunks = true;
+            if let Some(message) = publications.push(frame.flags, frame.body) {
+                messages.push(message);
+            }
+            return;
+        }
         let headers = Bytes::copy_from_slice(frame.headers_raw);
         let body = Bytes::copy_from_slice(frame.body);
         if frame.flags & FLAG_STREAMING != 0 {
@@ -561,8 +669,11 @@ async fn drain_worker(
         Ok(_) => {}
         Err(error) => warn!(error = %error, "error reading response ring"),
     }
+    if !messages.is_empty() {
+        deliver_publications(dispatcher, messages);
+    }
     let had_completions = !completions.is_empty();
-    let any_received = had_completions || !stream_frames.is_empty();
+    let any_received = had_completions || publication_chunks || !stream_frames.is_empty();
     if completions.len() == 1 {
         let (id, response) = completions.pop().unwrap();
         dispatcher.complete(id, response);
@@ -570,7 +681,7 @@ async fn drain_worker(
         dispatcher.complete_many(completions);
     }
     if shutdown.is_cancelled() {
-        return had_completions && stream_frames.is_empty();
+        return (had_completions || publication_chunks) && stream_frames.is_empty();
     }
     if !stream_frames.is_empty() {
         streams.prune_finished();

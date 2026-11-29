@@ -3,13 +3,22 @@
 use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
+    HeaderName::from_static("cross-origin-resource-policy");
+const CROSS_ORIGIN_OPENER_POLICY: HeaderName =
+    HeaderName::from_static("cross-origin-opener-policy");
+const CROSS_ORIGIN_EMBEDDER_POLICY: HeaderName =
+    HeaderName::from_static("cross-origin-embedder-policy");
+const SEC_FETCH_DEST: HeaderName = HeaderName::from_static("sec-fetch-dest");
 
 /// Cross-origin embedder policy selected for a frontend deployment.
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, serde::Serialize)]
@@ -113,7 +122,7 @@ impl CrossOriginIsolationPolicy {
         let worker = explicit_worker
             || (script
                 && request_headers
-                    .get("sec-fetch-dest")
+                    .get(SEC_FETCH_DEST)
                     .and_then(|value| value.to_str().ok())
                     .is_some_and(|dest| {
                         matches!(dest, "worker" | "sharedworker" | "serviceworker")
@@ -122,16 +131,16 @@ impl CrossOriginIsolationPolicy {
             headers.append(header::VARY, HeaderValue::from_static("Sec-Fetch-Dest"));
         }
         headers.insert(
-            "cross-origin-resource-policy",
+            CROSS_ORIGIN_RESOURCE_POLICY,
             HeaderValue::from_static("same-origin"),
         );
         if document {
             headers.insert(
-                "cross-origin-opener-policy",
+                CROSS_ORIGIN_OPENER_POLICY,
                 HeaderValue::from_static("same-origin"),
             );
         } else {
-            headers.remove("cross-origin-opener-policy");
+            headers.remove(CROSS_ORIGIN_OPENER_POLICY);
         }
         if document || worker {
             let coep = match self.mode {
@@ -139,12 +148,9 @@ impl CrossOriginIsolationPolicy {
                 CrossOriginIsolationMode::Credentialless => "credentialless",
                 CrossOriginIsolationMode::Off => return,
             };
-            headers.insert(
-                "cross-origin-embedder-policy",
-                HeaderValue::from_static(coep),
-            );
+            headers.insert(CROSS_ORIGIN_EMBEDDER_POLICY, HeaderValue::from_static(coep));
         } else {
-            headers.remove("cross-origin-embedder-policy");
+            headers.remove(CROSS_ORIGIN_EMBEDDER_POLICY);
         }
     }
 }
@@ -221,6 +227,7 @@ pub struct ManifestEntry {
     pub is_entry: Option<bool>,
     pub imports: Option<Vec<String>>,
     pub css: Option<Vec<String>>,
+    pub assets: Option<Vec<String>>,
 }
 
 /// Parsed Vite manifest mapping source paths to build outputs.
@@ -231,12 +238,34 @@ pub struct AssetManager {
     static_dir: PathBuf,
     dev_proxy_url: Option<String>,
     manifest: Option<Manifest>,
+    fingerprinted: HashSet<String>,
+    index_links: Vec<HeaderValue>,
+    canonical_root: OnceLock<Option<PathBuf>>,
     config: StaticAssetServeConfig,
 }
 
 pub(crate) struct StaticAssetResponse {
     pub response: Response<Full<Bytes>>,
     pub mime: &'static str,
+}
+
+impl StaticAssetResponse {
+    fn new(status: StatusCode, headers: HeaderMap, body: Bytes, mime: &'static str) -> Self {
+        let mut response = Response::new(Full::new(body));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        Self { response, mime }
+    }
+}
+
+/// A live request resolved against the filesystem in one blocking hop.
+struct ResolvedAsset {
+    effective: PathBuf,
+    read_path: PathBuf,
+    len: u64,
+    mtime_secs: u64,
+    sidecar: Option<(PathBuf, &'static str)>,
+    spa_fallback: bool,
 }
 
 impl AssetManager {
@@ -257,10 +286,22 @@ impl AssetManager {
         } else {
             None
         };
+        let fingerprinted = manifest
+            .as_ref()
+            .map(fingerprinted_outputs)
+            .unwrap_or_default();
+        let index_links = manifest.as_ref().map(preload_links).unwrap_or_default();
+        let canonical_root = OnceLock::new();
+        if let Some(found) = canonicalize_existing(&static_path) {
+            let _ = canonical_root.set(found);
+        }
         Self {
             static_dir: static_path,
             dev_proxy_url,
             manifest,
+            fingerprinted,
+            index_links,
+            canonical_root,
             config,
         }
     }
@@ -319,225 +360,318 @@ impl AssetManager {
         confine_to_root: bool,
     ) -> Option<StaticAssetResponse> {
         let clean = path.trim_start_matches('/');
-        if clean.contains("..") {
+        if has_parent_segment(clean) {
             return None;
         }
         if is_protected_build_metadata(clean) {
-            return Some(StaticAssetResponse {
-                response: Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-                mime: "application/octet-stream",
-            });
+            return Some(StaticAssetResponse::new(
+                StatusCode::NOT_FOUND,
+                HeaderMap::new(),
+                Bytes::new(),
+                "application/octet-stream",
+            ));
         }
-        let is_index = clean.is_empty() || clean == "index.html";
-
-        let file_path = if clean.is_empty() {
-            self.static_dir.join("index.html")
-        } else {
-            self.static_dir.join(clean)
-        };
-
-        let effective = if file_path.exists() && file_path.is_file() {
-            file_path
-        } else if self.config.spa_fallback && allow_spa_fallback {
-            let index = self.static_dir.join("index.html");
-            if index.exists() {
-                index
-            } else {
-                return None;
-            }
-        } else {
-            return None;
-        };
-
-        let (static_root, read_effective) = if confine_to_root {
-            let root = tokio::fs::canonicalize(&self.static_dir).await.ok()?;
-            let resolved = tokio::fs::canonicalize(&effective).await.ok()?;
-            if !resolved.starts_with(&root) {
-                return None;
-            }
-            (Some(root), resolved)
-        } else {
-            (None, effective.clone())
-        };
-        let mime = mime_for_path(&effective);
-        let meta = tokio::fs::metadata(&read_effective).await.ok()?;
-        let total_len = meta.len();
-        let mtime_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let range_header = req_headers.get("range").and_then(|v| v.to_str().ok());
+        let range_header = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
         let accept_enc = req_headers
-            .get("accept-encoding")
+            .get(header::ACCEPT_ENCODING)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let (candidate, content_encoding) = if self.config.precompressed && range_header.is_none() {
-            resolve_precompressed_sidecar(&effective, accept_enc)
-        } else {
-            (effective.clone(), None)
-        };
-        let read_target = if content_encoding.is_none() {
-            read_effective.clone()
-        } else if let Some(root) = &static_root {
-            let resolved = tokio::fs::canonicalize(candidate).await.ok()?;
-            if !resolved.starts_with(root) {
-                return None;
-            }
-            resolved
-        } else {
-            candidate
-        };
+        let want_sidecar = self.config.precompressed && range_header.is_none();
+        let resolved = self
+            .resolve(
+                clean,
+                allow_spa_fallback,
+                confine_to_root,
+                accept_enc,
+                want_sidecar,
+            )
+            .await?;
 
-        let etag_value = match content_encoding {
-            Some(enc) => format!("W/\"{:x}-{:x}-{enc}\"", total_len, mtime_secs),
-            None => format!("W/\"{:x}-{:x}\"", total_len, mtime_secs),
-        };
+        let mime = mime_for_path(&resolved.effective);
+        let total_len = resolved.len;
+        let content_encoding = resolved.sidecar.as_ref().map(|(_, encoding)| *encoding);
+        let etag = HeaderValue::try_from(match content_encoding {
+            Some(enc) => format!("W/\"{:x}-{:x}-{enc}\"", total_len, resolved.mtime_secs),
+            None => format!("W/\"{:x}-{:x}\"", total_len, resolved.mtime_secs),
+        })
+        .ok()?;
 
-        let cache_control = if is_fingerprinted_filename(&effective) {
-            format!(
+        let fingerprinted = if self.manifest.is_some() {
+            !resolved.spa_fallback && self.fingerprinted.contains(clean)
+        } else {
+            is_fingerprinted_filename(&resolved.effective)
+        };
+        let cache_control = if fingerprinted {
+            HeaderValue::try_from(format!(
                 "public, max-age={}, immutable",
                 self.config.immutable_max_age_secs
-            )
+            ))
+            .ok()?
         } else if self.config.default_max_age_secs > 0 {
-            format!("public, max-age={}", self.config.default_max_age_secs)
+            HeaderValue::try_from(format!(
+                "public, max-age={}",
+                self.config.default_max_age_secs
+            ))
+            .ok()?
         } else {
-            "public, max-age=0, must-revalidate".to_string()
+            HeaderValue::from_static("public, max-age=0, must-revalidate")
         };
 
+        let mut headers = HeaderMap::new();
         if self.config.etag
             && let Some(inm) = req_headers
-                .get("if-none-match")
+                .get(header::IF_NONE_MATCH)
                 .and_then(|v| v.to_str().ok())
-            && (inm.trim() == "*" || inm.split(',').any(|tag| tag.trim() == etag_value))
+            && (inm.trim() == "*" || inm.split(',').any(|tag| tag.trim() == etag))
         {
-            let mut builder = Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header("etag", &etag_value)
-                .header("cache-control", &cache_control);
+            headers.insert(header::ETAG, etag);
+            headers.insert(header::CACHE_CONTROL, cache_control);
             if self.config.precompressed {
-                builder = builder.header("vary", "Accept-Encoding");
+                headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
             }
-            return Some(StaticAssetResponse {
-                response: builder.body(Full::new(Bytes::new())).unwrap(),
+            return Some(StaticAssetResponse::new(
+                StatusCode::NOT_MODIFIED,
+                headers,
+                Bytes::new(),
                 mime,
-            });
+            ));
         }
 
         if self.config.range_requests
             && let Some(raw_range) = range_header
         {
-            match parse_byte_range(raw_range, total_len) {
-                Some((start, end_inclusive)) => {
-                    let take_len = (end_inclusive - start + 1) as usize;
-                    let mut fh = tokio::fs::File::open(&read_effective).await.ok()?;
-                    fh.seek(SeekFrom::Start(start)).await.ok()?;
-                    let mut buf = vec![0u8; take_len];
-                    fh.read_exact(&mut buf).await.ok()?;
-                    let mut builder = Response::builder()
-                        .status(StatusCode::PARTIAL_CONTENT)
-                        .header("content-type", mime)
-                        .header("accept-ranges", "bytes")
-                        .header(
-                            "content-range",
-                            format!("bytes {start}-{end_inclusive}/{total_len}"),
-                        )
-                        .header("content-length", take_len.to_string())
-                        .header("cache-control", &cache_control);
-                    if self.config.etag {
-                        builder = builder.header("etag", &etag_value);
-                    }
-                    return Some(StaticAssetResponse {
-                        response: builder.body(Full::new(Bytes::from(buf))).unwrap(),
-                        mime,
-                    });
-                }
-                None => {
-                    return Some(StaticAssetResponse {
-                        response: Response::builder()
-                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                            .header("content-range", format!("bytes */{total_len}"))
-                            .body(Full::new(Bytes::new()))
-                            .unwrap(),
-                        mime,
-                    });
-                }
+            let Some((start, end_inclusive)) = parse_byte_range(raw_range, total_len) else {
+                headers.insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::try_from(format!("bytes */{total_len}")).ok()?,
+                );
+                return Some(StaticAssetResponse::new(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    headers,
+                    Bytes::new(),
+                    mime,
+                ));
+            };
+            let take_len = (end_inclusive - start + 1) as usize;
+            let mut fh = tokio::fs::File::open(&resolved.read_path).await.ok()?;
+            fh.seek(SeekFrom::Start(start)).await.ok()?;
+            let mut buf = vec![0u8; take_len];
+            fh.read_exact(&mut buf).await.ok()?;
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            headers.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::try_from(format!("bytes {start}-{end_inclusive}/{total_len}")).ok()?,
+            );
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(take_len));
+            headers.insert(header::CACHE_CONTROL, cache_control);
+            if self.config.etag {
+                headers.insert(header::ETAG, etag);
             }
+            return Some(StaticAssetResponse::new(
+                StatusCode::PARTIAL_CONTENT,
+                headers,
+                Bytes::from(buf),
+                mime,
+            ));
         }
 
+        let is_index_document = resolved.effective.ends_with("index.html");
+        let read_target = match resolved.sidecar {
+            Some((sidecar, _)) => sidecar,
+            None => resolved.read_path,
+        };
         let content = tokio::fs::read(&read_target).await.ok()?;
 
-        let mut builder = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", mime)
-            .header("accept-ranges", "bytes")
-            .header("cache-control", &cache_control)
-            .header("vary", "Accept-Encoding");
-
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert(header::CACHE_CONTROL, cache_control);
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         if self.config.etag {
-            builder = builder.header("etag", &etag_value);
+            headers.insert(header::ETAG, etag);
         }
         if let Some(enc) = content_encoding {
-            builder = builder.header("content-encoding", enc);
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
         }
-
-        if (is_index || effective.ends_with("index.html"))
-            && let Some(manifest) = &self.manifest
-            && let Some(entry) = manifest.get("index.html")
-        {
-            builder = builder.header("Link", format!("</{}>; rel=preload; as=script", entry.file));
-            let mut visited: HashSet<&str> = HashSet::new();
-            visited.insert("index.html");
-            let mut css_seen: HashSet<&str> = HashSet::new();
-            let mut preload_seen: HashSet<&str> = HashSet::new();
-            if let Some(css) = &entry.css {
-                for c in css {
-                    if css_seen.insert(c.as_str()) {
-                        builder =
-                            builder.header("Link", format!("</{}>; rel=preload; as=style", c));
-                    }
-                }
-            }
-            if let Some(imports) = &entry.imports {
-                let mut stack: Vec<&str> = imports.iter().map(String::as_str).collect();
-                while let Some(key) = stack.pop() {
-                    if !visited.insert(key) {
-                        continue;
-                    }
-                    if let Some(chunk) = manifest.get(key) {
-                        if preload_seen.insert(chunk.file.as_str()) {
-                            builder = builder.header(
-                                "Link",
-                                format!("</{}>; rel=preload; as=script", chunk.file),
-                            );
-                        }
-                        if let Some(css) = &chunk.css {
-                            for c in css {
-                                if css_seen.insert(c.as_str()) {
-                                    builder = builder
-                                        .header("Link", format!("</{}>; rel=preload; as=style", c));
-                                }
-                            }
-                        }
-                        if let Some(sub_imports) = &chunk.imports {
-                            for sub in sub_imports {
-                                stack.push(sub.as_str());
-                            }
-                        }
-                    }
-                }
+        if is_index_document {
+            for link in &self.index_links {
+                headers.append(header::LINK, link.clone());
             }
         }
 
-        Some(StaticAssetResponse {
-            response: builder.body(Full::new(Bytes::from(content))).unwrap(),
+        Some(StaticAssetResponse::new(
+            StatusCode::OK,
+            headers,
+            Bytes::from(content),
             mime,
-        })
+        ))
     }
+
+    /// Resolve one live request on the blocking pool, canonicalizing the root on first use.
+    async fn resolve(
+        &self,
+        clean: &str,
+        allow_spa_fallback: bool,
+        confine: bool,
+        accept_encoding: &str,
+        want_sidecar: bool,
+    ) -> Option<ResolvedAsset> {
+        let root = self.static_dir.clone();
+        let known_root = if confine {
+            self.canonical_root.get().cloned()
+        } else {
+            Some(None)
+        };
+        let clean = clean.to_owned();
+        let accept_encoding = accept_encoding.to_owned();
+        let allow_spa_fallback = self.config.spa_fallback && allow_spa_fallback;
+        let (resolved, found_root) = tokio::task::spawn_blocking(move || {
+            let found_root = if known_root.is_none() {
+                canonicalize_existing(&root)
+            } else {
+                None
+            };
+            let canonical_root = known_root
+                .as_ref()
+                .or(found_root.as_ref())
+                .and_then(Option::as_deref);
+            let resolved = resolve_live(
+                &root,
+                canonical_root,
+                &clean,
+                allow_spa_fallback,
+                confine,
+                &accept_encoding,
+                want_sidecar,
+            );
+            (resolved, found_root)
+        })
+        .await
+        .ok()?;
+        if let Some(found) = found_root {
+            let _ = self.canonical_root.set(found);
+        }
+        resolved
+    }
+}
+
+/// Canonicalize `root` when it is a directory; `None` means it does not exist yet.
+fn canonicalize_existing(root: &Path) -> Option<Option<PathBuf>> {
+    root.is_dir().then(|| std::fs::canonicalize(root).ok())
+}
+
+/// True when any `/`- or `\`-separated segment of `clean` is `..`.
+fn has_parent_segment(clean: &str) -> bool {
+    clean.split(['/', '\\']).any(|segment| segment == "..")
+}
+
+/// Every build output a Vite manifest names as `file`, `css`, or `assets`.
+fn fingerprinted_outputs(manifest: &Manifest) -> HashSet<String> {
+    manifest
+        .values()
+        .flat_map(|entry| {
+            std::iter::once(&entry.file)
+                .chain(entry.css.iter().flatten())
+                .chain(entry.assets.iter().flatten())
+        })
+        .cloned()
+        .collect()
+}
+
+/// `Link` preload values for the `index.html` entry: its script, its CSS, and each transitive import once.
+fn preload_links(manifest: &Manifest) -> Vec<HeaderValue> {
+    let Some(entry) = manifest.get("index.html") else {
+        return Vec::new();
+    };
+    let mut links = Vec::new();
+    let mut push = |file: &str, kind: &str| {
+        if let Ok(value) = HeaderValue::try_from(format!("</{file}>; rel=preload; as={kind}")) {
+            links.push(value);
+        }
+    };
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut css_seen: HashSet<&str> = HashSet::new();
+    let mut script_seen: HashSet<&str> = HashSet::from([entry.file.as_str()]);
+    push(&entry.file, "script");
+    let mut stack: Vec<&str> = vec!["index.html"];
+    while let Some(key) = stack.pop() {
+        if !visited.insert(key) {
+            continue;
+        }
+        let Some(chunk) = manifest.get(key) else {
+            continue;
+        };
+        if script_seen.insert(chunk.file.as_str()) {
+            push(&chunk.file, "script");
+        }
+        for css in chunk.css.iter().flatten() {
+            if css_seen.insert(css.as_str()) {
+                push(css, "style");
+            }
+        }
+        stack.extend(chunk.imports.iter().flatten().map(String::as_str));
+    }
+    links
+}
+
+/// Resolve `clean` under `root`: target or SPA index, confinement, metadata, and sidecar.
+fn resolve_live(
+    root: &Path,
+    canonical_root: Option<&Path>,
+    clean: &str,
+    allow_spa_fallback: bool,
+    confine: bool,
+    accept_encoding: &str,
+    want_sidecar: bool,
+) -> Option<ResolvedAsset> {
+    let canonical_root = if confine { Some(canonical_root?) } else { None };
+    let confined = |path: &Path| -> Option<PathBuf> {
+        let resolved = std::fs::canonicalize(path).ok()?;
+        resolved.starts_with(canonical_root?).then_some(resolved)
+    };
+    let requested = root.join(if clean.is_empty() {
+        "index.html"
+    } else {
+        clean
+    });
+    let (effective, meta, spa_fallback) = match std::fs::metadata(&requested) {
+        Ok(meta) if meta.is_file() => (requested, meta, false),
+        _ if allow_spa_fallback => {
+            let index = root.join("index.html");
+            let meta = std::fs::metadata(&index)
+                .ok()
+                .filter(|meta| meta.is_file())?;
+            (index, meta, true)
+        }
+        _ => return None,
+    };
+    let read_path = if confine {
+        confined(&effective)?
+    } else {
+        effective.clone()
+    };
+    let sidecar = if want_sidecar {
+        match resolve_precompressed_sidecar(&effective, accept_encoding) {
+            Some((path, encoding)) if confine => Some((confined(&path)?, encoding)),
+            other => other,
+        }
+    } else {
+        None
+    };
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(ResolvedAsset {
+        effective,
+        read_path,
+        len: meta.len(),
+        mtime_secs,
+        sidecar,
+        spa_fallback,
+    })
 }
 
 pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
@@ -589,7 +723,7 @@ fn accepts_encoding(accept_encoding: &str, target: &str) -> bool {
 fn resolve_precompressed_sidecar(
     base_path: &Path,
     accept_encoding: &str,
-) -> (PathBuf, Option<&'static str>) {
+) -> Option<(PathBuf, &'static str)> {
     let base_os = base_path.as_os_str();
     for (token, ext, encoding) in [
         ("zstd", ".zst", "zstd"),
@@ -601,11 +735,11 @@ fn resolve_precompressed_sidecar(
             candidate_os.push(ext);
             let candidate = PathBuf::from(candidate_os);
             if candidate.is_file() {
-                return (candidate, Some(encoding));
+                return Some((candidate, encoding));
             }
         }
     }
-    (base_path.to_path_buf(), None)
+    None
 }
 
 fn is_fingerprinted_filename(path: &Path) -> bool {
@@ -784,5 +918,250 @@ mod tests {
         let mgr = AssetManager::new(Some(dir.path().to_str().unwrap()), None);
         let resp = mgr.serve_static("/missing.txt").await;
         assert!(resp.is_none());
+    }
+
+    const HASHED_MANIFEST: &str = r#"{
+        "index.html": {
+            "file": "assets/index-AbCdEfGh.js",
+            "isEntry": true,
+            "imports": ["_shared.js"],
+            "css": ["assets/index-B_x-9aQz.css"],
+            "assets": ["assets/logo-QwErTyUi.svg"]
+        },
+        "_shared.js": {"file": "assets/index-B_x-9aQz.js"}
+    }"#;
+
+    fn write_tree(root: &Path, manifest: Option<&str>, files: &[&str]) {
+        if let Some(manifest) = manifest {
+            fs::create_dir_all(root.join(".vite")).unwrap();
+            fs::write(root.join(".vite/manifest.json"), manifest).unwrap();
+        }
+        for file in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "payload").unwrap();
+        }
+    }
+
+    async fn cache_control(manifest: Option<&str>, file: &str) -> String {
+        let dir = tempdir().unwrap();
+        write_tree(dir.path(), manifest, &[file]);
+        let mgr = AssetManager::new(Some(dir.path().to_str().unwrap()), None);
+        let resp = mgr
+            .serve_static(&format!("/{file}"))
+            .await
+            .unwrap_or_else(|| panic!("{file} is served"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn serves_names_with_double_dots() {
+        let dir = tempdir().unwrap();
+        write_tree(dir.path(), None, &["chunk..abc.js"]);
+        let mgr = AssetManager::new(Some(dir.path().to_str().unwrap()), None);
+        let resp = mgr.serve_static("/chunk..abc.js").await.expect("served");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rejects_parent_segments() {
+        let dir = tempdir().unwrap();
+        write_tree(dir.path(), None, &["secret", "root/b", "root/a/keep"]);
+        let root = dir.path().join("root");
+        let mgr = AssetManager::new(Some(root.to_str().unwrap()), None);
+        assert!(mgr.serve_static("/b").await.is_some());
+        for path in ["/../secret", "/a/../b", "/a\\..\\b"] {
+            assert!(mgr.serve_static(path).await.is_none(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_marks_letter_only_hash_immutable() {
+        for file in ["assets/index-AbCdEfGh.js", "assets/logo-QwErTyUi.svg"] {
+            let policy = cache_control(Some(HASHED_MANIFEST), file).await;
+            assert!(policy.contains("immutable"), "{file}: {policy}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_marks_hash_with_separator_immutable() {
+        for file in ["assets/index-B_x-9aQz.js", "assets/index-B_x-9aQz.css"] {
+            let policy = cache_control(Some(HASHED_MANIFEST), file).await;
+            assert!(policy.contains("immutable"), "{file}: {policy}");
+        }
+        let unlisted = cache_control(Some(HASHED_MANIFEST), "app.a1b2c3d4.js").await;
+        assert!(!unlisted.contains("immutable"), "{unlisted}");
+    }
+
+    #[tokio::test]
+    async fn heuristic_keeps_digit_rule_without_manifest() {
+        for (file, immutable) in [("jquery.plugin.js", false), ("app.a1b2c3d4.js", true)] {
+            let policy = cache_control(None, file).await;
+            assert_eq!(policy.contains("immutable"), immutable, "{file}: {policy}");
+        }
+    }
+
+    #[tokio::test]
+    async fn preload_links_are_built_once_and_deduplicated() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{
+                "index.html": {
+                    "file": "assets/index-a1.js",
+                    "imports": ["_vendor.js", "_router.js"],
+                    "css": ["assets/index-a1.css"]
+                },
+                "_vendor.js": {"file": "assets/vendor-b2.js", "imports": ["_router.js"]},
+                "_router.js": {
+                    "file": "assets/router-c3.js",
+                    "imports": ["_vendor.js", "index.html"],
+                    "css": ["assets/index-a1.css", "assets/router-c3.css"]
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut links: Vec<String> = preload_links(&manifest)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(links[0], "</assets/index-a1.js>; rel=preload; as=script");
+        links.sort();
+        assert_eq!(
+            links,
+            [
+                "</assets/index-a1.css>; rel=preload; as=style",
+                "</assets/index-a1.js>; rel=preload; as=script",
+                "</assets/router-c3.css>; rel=preload; as=style",
+                "</assets/router-c3.js>; rel=preload; as=script",
+                "</assets/vendor-b2.js>; rel=preload; as=script",
+            ]
+        );
+
+        let dir = tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            Some(
+                &serde_json::to_string(&serde_json::json!({
+                    "index.html": {"file": "assets/index-a1.js", "css": ["assets/index-a1.css"]}
+                }))
+                .unwrap(),
+            ),
+            &["index.html", "assets/index-a1.js"],
+        );
+        let mgr = AssetManager::new(Some(dir.path().to_str().unwrap()), None);
+        for (path, expected) in [("/", 2), ("/dashboard", 2), ("/assets/index-a1.js", 0)] {
+            let resp = mgr.serve_static(path).await.expect("served");
+            assert_eq!(
+                resp.headers().get_all(header::LINK).iter().count(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn confined_symlink_escape_is_refused() {
+        let dir = tempdir().unwrap();
+        write_tree(dir.path(), None, &["secret.txt", "root/inside.txt"]);
+        let root = dir.path().join("root");
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("leak.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join("inside.txt"), root.join("alias.txt")).unwrap();
+        let mgr = AssetManager::new(Some(root.to_str().unwrap()), None);
+        let headers = HeaderMap::new();
+        for (path, confine, served) in [
+            ("/leak.txt", true, false),
+            ("/alias.txt", true, true),
+            ("/inside.txt", true, true),
+            ("/leak.txt", false, true),
+        ] {
+            let asset = mgr
+                .serve_static_representation(path, &headers, false, confine)
+                .await;
+            assert_eq!(asset.is_some(), served, "{path} confine={confine}");
+        }
+    }
+
+    #[tokio::test]
+    async fn confined_root_created_after_startup_is_served() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("late");
+        let mgr = AssetManager::new(Some(root.to_str().unwrap()), None);
+        let headers = HeaderMap::new();
+        assert!(
+            mgr.serve_static_representation("/app.js", &headers, false, true)
+                .await
+                .is_none()
+        );
+        assert!(mgr.canonical_root.get().is_none());
+
+        write_tree(&root, None, &["app.js"]);
+        let asset = mgr
+            .serve_static_representation("/app.js", &headers, false, true)
+            .await
+            .expect("served once the directory exists");
+        assert_eq!(asset.response.status(), StatusCode::OK);
+        assert_eq!(
+            mgr.canonical_root.get(),
+            Some(&Some(fs::canonicalize(&root).unwrap()))
+        );
+    }
+
+    #[test]
+    fn isolation_headers_use_constants() {
+        let policy = CrossOriginIsolationPolicy {
+            mode: CrossOriginIsolationMode::RequireCorp,
+            frontend_prefix: "/site".into(),
+            ..CrossOriginIsolationPolicy::default()
+        };
+        let corp = ("cross-origin-resource-policy", "same-origin");
+        let coop = ("cross-origin-opener-policy", "same-origin");
+        let coep = ("cross-origin-embedder-policy", "require-corp");
+        let vary = ("vary", "Sec-Fetch-Dest");
+        let cases = [
+            (
+                "/site/index.html",
+                "text/html",
+                None,
+                vec![coep, coop, corp],
+            ),
+            (
+                "/site/worker.js",
+                "application/javascript",
+                Some("worker"),
+                vec![coep, corp, vary],
+            ),
+            (
+                "/site/app.js",
+                "application/javascript",
+                Some("script"),
+                vec![corp, vary],
+            ),
+        ];
+        for (path, mime, dest, expected) in cases {
+            let mut request = HeaderMap::new();
+            if let Some(dest) = dest {
+                request.insert("sec-fetch-dest", HeaderValue::from_static(dest));
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "cross-origin-opener-policy",
+                HeaderValue::from_static("stale"),
+            );
+            headers.insert(
+                "cross-origin-embedder-policy",
+                HeaderValue::from_static("stale"),
+            );
+            policy.apply(path, mime, &request, StatusCode::OK, &mut headers);
+            let mut actual: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+                .collect();
+            actual.sort();
+            assert_eq!(actual, expected, "{path}");
+        }
     }
 }

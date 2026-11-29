@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::layout::CacheLine;
 use crate::notify::Notifier;
 use crate::protocol::codec::CompressionCodec;
+use crate::realtime::{GrantPut, GrantRecord};
 use crate::transport::{
     BatchSnapshot, BufferPool, DataSlab, InProcessRequest, Transport, TransportArena,
     TransportError, TransportNode, iter_raw_headers,
@@ -74,6 +75,30 @@ pub type StreamSink = Arc<dyn Fn(ResponseStreamFrame) -> StreamDelivery + Send +
 /// Returns `0` when suppressed (for example by idempotency deduplication) and a non-zero
 /// event ID when delivered.
 pub type PubSubSink = Arc<dyn Fn(&str, &[u8], Option<&str>) -> u64 + Send + Sync>;
+
+/// Discovery document handed from a Python worker to the embedded HTTP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryUpdate {
+    pub path: String,
+    pub body: bytes::Bytes,
+    pub content_type: String,
+    pub etag: String,
+    pub headers: Vec<(String, String)>,
+    pub preflight_headers: Vec<(String, String)>,
+}
+
+/// Discovery document callback registered by the embedded HTTP server.
+///
+/// Returns `true` when the server holds the document after the call.
+pub type DiscoverySink = Arc<dyn Fn(DiscoveryUpdate) -> bool + Send + Sync>;
+
+/// Ticket grant insert callback registered by the embedded HTTP server.
+///
+/// Returns the outcome of the insert into the ingress grant store.
+pub type RealtimeGrantSink = Arc<dyn Fn(GrantRecord) -> GrantPut + Send + Sync>;
+
+/// Distinct discovery paths [`BatchBridge`] holds before a sink is registered.
+const DISCOVERY_PENDING_MAX_PATHS: usize = 64;
 
 /// Boxed `Send + 'static` future returned by transport-agnostic WebTransport trait methods.
 pub type WebTransportFuture<T> =
@@ -188,6 +213,44 @@ pub fn decode_shm_pubsub_frame(raw: &[u8]) -> Option<(&str, &[u8], Option<&str>)
     Some((topic, payload, key))
 }
 
+/// Shared-memory broker channel name carrying worker discovery withdraw frames.
+pub const SHM_DISCOVERY_CHANNEL: &[u8] = b"__vtb_discovery__";
+
+/// Longest discovery document path a withdraw frame carries.
+pub const SHM_DISCOVERY_MAX_PATH_BYTES: usize = 180;
+
+/// Encode `[path_len: u8][path][etag]` for the SHM broker channel.
+///
+/// Returns `Err(total_len)` when the path exceeds [`SHM_DISCOVERY_MAX_PATH_BYTES`] or the frame
+/// exceeds [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`].
+pub fn encode_shm_discovery_frame(path: &str, etag: &str) -> Result<Vec<u8>, usize> {
+    let path_bytes = path.as_bytes();
+    let etag_bytes = etag.as_bytes();
+    let total_len = 1usize
+        .saturating_add(path_bytes.len())
+        .saturating_add(etag_bytes.len());
+    if path_bytes.len() > SHM_DISCOVERY_MAX_PATH_BYTES
+        || total_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES
+    {
+        return Err(total_len);
+    }
+    let mut frame = Vec::with_capacity(total_len);
+    frame.push(path_bytes.len() as u8);
+    frame.extend_from_slice(path_bytes);
+    frame.extend_from_slice(etag_bytes);
+    Ok(frame)
+}
+
+/// Decode `[path_len: u8][path][etag]` from a raw SHM channel payload into `(path, etag)`.
+pub fn decode_shm_discovery_frame(raw: &[u8]) -> Option<(&str, &str)> {
+    let (&path_len, rest) = raw.split_first()?;
+    let (path, etag) = rest.split_at_checked(path_len as usize)?;
+    Some((
+        std::str::from_utf8(path).ok()?,
+        std::str::from_utf8(etag).ok()?,
+    ))
+}
+
 /// Response data sent from Python workers back to the HTTP server.
 #[derive(Debug, Clone)]
 pub struct BridgeResponse {
@@ -238,6 +301,9 @@ pub struct BatchBridge {
     override_batch_sink: RwLock<Option<BatchResponseSink>>,
     stream_sink: RwLock<Option<StreamSink>>,
     pubsub_sink: RwLock<Option<PubSubSink>>,
+    discovery_sink: RwLock<Option<DiscoverySink>>,
+    discovery_pending: Mutex<Vec<DiscoveryUpdate>>,
+    realtime_grant_sink: RwLock<Option<RealtimeGrantSink>>,
     webtransport_sink: RwLock<Option<WebTransportSink>>,
     request_notifier: Option<Notifier>,
     consumer_sleeping: CacheLine<AtomicBool>,
@@ -298,6 +364,9 @@ impl BatchBridge {
                 override_batch_sink: RwLock::new(None),
                 stream_sink: RwLock::new(None),
                 pubsub_sink: RwLock::new(None),
+                discovery_sink: RwLock::new(None),
+                discovery_pending: Mutex::new(Vec::new()),
+                realtime_grant_sink: RwLock::new(None),
                 webtransport_sink: RwLock::new(None),
                 request_notifier: Notifier::new().ok(),
                 consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
@@ -463,6 +532,79 @@ impl BatchBridge {
         let sink = self.pubsub_sink.read().ok()?.clone()?;
         let event_id = sink(topic, payload, idempotency_key);
         (event_id != 0).then_some(event_id)
+    }
+
+    /// Register the discovery document callback and deliver pending updates in insertion order.
+    pub fn set_discovery_sink(&self, sink: DiscoverySink) {
+        if let Ok(mut registered) = self.discovery_sink.write() {
+            *registered = Some(Arc::clone(&sink));
+        }
+        let pending = std::mem::take(&mut *self.lock_discovery_pending());
+        for update in pending {
+            sink(update);
+        }
+    }
+
+    /// Clear any registered discovery document callback and drop pending updates.
+    pub fn clear_discovery_sink(&self) {
+        if let Ok(mut registered) = self.discovery_sink.write() {
+            *registered = None;
+        }
+        self.lock_discovery_pending().clear();
+    }
+
+    /// Hand a discovery document to the registered sink without holding the sink lock.
+    ///
+    /// Without a sink the update waits for [`Self::set_discovery_sink`], replacing any pending
+    /// update for the same path. Returns `false` when the sink rejects the document or the
+    /// pending list already holds its maximum of distinct paths.
+    pub fn publish_discovery(&self, update: DiscoveryUpdate) -> bool {
+        let sink = self
+            .discovery_sink
+            .read()
+            .ok()
+            .and_then(|registered| registered.clone());
+        if let Some(sink) = sink {
+            return sink(update);
+        }
+        let mut pending = self.lock_discovery_pending();
+        if let Some(existing) = pending.iter_mut().find(|held| held.path == update.path) {
+            *existing = update;
+            return true;
+        }
+        if pending.len() >= DISCOVERY_PENDING_MAX_PATHS {
+            return false;
+        }
+        pending.push(update);
+        true
+    }
+
+    fn lock_discovery_pending(&self) -> MutexGuard<'_, Vec<DiscoveryUpdate>> {
+        self.discovery_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Register the ticket grant insert callback for embedded workers.
+    pub fn set_realtime_grant_sink(&self, sink: RealtimeGrantSink) {
+        if let Ok(mut registered) = self.realtime_grant_sink.write() {
+            *registered = Some(sink);
+        }
+    }
+
+    /// Clear any registered ticket grant insert callback.
+    pub fn clear_realtime_grant_sink(&self) {
+        if let Ok(mut registered) = self.realtime_grant_sink.write() {
+            *registered = None;
+        }
+    }
+
+    /// Insert a ticket grant through the registered sink without holding the sink lock.
+    ///
+    /// Returns `None` when no sink is registered.
+    pub fn put_realtime_grant(&self, record: GrantRecord) -> Option<GrantPut> {
+        let sink = self.realtime_grant_sink.read().ok()?.clone()?;
+        Some(sink(record))
     }
 
     /// Register a direct WebTransport session handler callback for embedded workers.
@@ -771,6 +913,9 @@ mod tests {
             override_batch_sink: RwLock::new(None),
             stream_sink: RwLock::new(None),
             pubsub_sink: RwLock::new(None),
+            discovery_sink: RwLock::new(None),
+            discovery_pending: Mutex::new(Vec::new()),
+            realtime_grant_sink: RwLock::new(None),
             webtransport_sink: RwLock::new(None),
             request_notifier: Notifier::new().ok(),
             consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
@@ -1334,6 +1479,9 @@ mod tests {
             override_batch_sink: RwLock::new(None),
             stream_sink: RwLock::new(None),
             pubsub_sink: RwLock::new(None),
+            discovery_sink: RwLock::new(None),
+            discovery_pending: Mutex::new(Vec::new()),
+            realtime_grant_sink: RwLock::new(None),
             webtransport_sink: RwLock::new(None),
             request_notifier: Notifier::new().ok(),
             consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
@@ -1573,6 +1721,155 @@ mod tests {
             Err(crate::broker::CHAN_MAX_PAYLOAD_BYTES + 1)
         );
         assert_eq!(decode_shm_pubsub_frame(&[1, 0, 0]), None);
+    }
+
+    fn discovery_update(path: &str, etag: &str) -> DiscoveryUpdate {
+        DiscoveryUpdate {
+            path: path.to_owned(),
+            body: bytes::Bytes::from_static(b"{}"),
+            content_type: "application/json".to_owned(),
+            etag: etag.to_owned(),
+            headers: Vec::new(),
+            preflight_headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn discovery_sink_delivers_pending_then_live() {
+        let bridge = make_bridge();
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/a.json", "\"a1\"")));
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/b.json", "\"b1\"")));
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/a.json", "\"a2\"")));
+
+        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_ref = Arc::clone(&captured);
+        bridge.set_discovery_sink(Arc::new(move |update| {
+            let accepted = update.etag != "\"rejected\"";
+            captured_ref
+                .lock()
+                .unwrap()
+                .push((update.path, update.etag));
+            accepted
+        }));
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/c.json", "\"c1\"")));
+        assert!(!bridge.publish_discovery(discovery_update("/.well-known/c.json", "\"rejected\"")));
+
+        let delivered = |path: &str, etag: &str| (path.to_owned(), etag.to_owned());
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![
+                delivered("/.well-known/a.json", "\"a2\""),
+                delivered("/.well-known/b.json", "\"b1\""),
+                delivered("/.well-known/c.json", "\"c1\""),
+                delivered("/.well-known/c.json", "\"rejected\""),
+            ]
+        );
+
+        bridge.clear_discovery_sink();
+        assert!(bridge.publish_discovery(discovery_update("/.well-known/d.json", "\"d1\"")));
+        bridge.clear_discovery_sink();
+        bridge.set_discovery_sink(Arc::new(|_| panic!("cleared updates are not delivered")));
+    }
+
+    fn grant_record(digest_byte: u8) -> GrantRecord {
+        GrantRecord {
+            digest: [digest_byte; crate::realtime::GRANT_DIGEST_BYTES],
+            mount: "/rooms".to_owned(),
+            audience: "app".to_owned(),
+            origin: "https://app.example".to_owned(),
+            topic: "lobby".to_owned(),
+            session: vec![digest_byte; 8],
+            expires_at_ms: 1_000,
+            session_expires_at_ms: 2_000,
+        }
+    }
+
+    #[test]
+    fn realtime_grant_sink_roundtrips_and_clears() {
+        let bridge = make_bridge();
+        assert_eq!(bridge.put_realtime_grant(grant_record(1)), None);
+
+        let captured: Arc<Mutex<Vec<GrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_ref = Arc::clone(&captured);
+        bridge.set_realtime_grant_sink(Arc::new(move |record| {
+            let mut held = captured_ref.lock().unwrap();
+            if held.iter().any(|stored| stored.digest == record.digest) {
+                return GrantPut::Duplicate;
+            }
+            if held.len() == 2 {
+                return GrantPut::Full;
+            }
+            held.push(record);
+            GrantPut::Stored
+        }));
+
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(1)),
+            Some(GrantPut::Stored)
+        );
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(1)),
+            Some(GrantPut::Duplicate)
+        );
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(2)),
+            Some(GrantPut::Stored)
+        );
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(3)),
+            Some(GrantPut::Full)
+        );
+
+        bridge.clear_realtime_grant_sink();
+        assert_eq!(bridge.put_realtime_grant(grant_record(4)), None);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![grant_record(1), grant_record(2)]
+        );
+    }
+
+    #[test]
+    fn discovery_pending_is_bounded() {
+        let bridge = make_bridge();
+        for index in 0..DISCOVERY_PENDING_MAX_PATHS {
+            assert!(bridge.publish_discovery(discovery_update(&format!("/doc/{index}"), "\"e\"")));
+        }
+        assert!(!bridge.publish_discovery(discovery_update("/doc/overflow", "\"e\"")));
+        assert!(bridge.publish_discovery(discovery_update("/doc/0", "\"replaced\"")));
+    }
+
+    #[test]
+    fn shm_discovery_frame_roundtrips_and_rejects_oversize() {
+        let frame = encode_shm_discovery_frame("/.well-known/x.json", "\"abc\"").unwrap();
+        assert_eq!(
+            decode_shm_discovery_frame(&frame),
+            Some(("/.well-known/x.json", "\"abc\""))
+        );
+        let no_etag = encode_shm_discovery_frame("/x", "").unwrap();
+        assert_eq!(decode_shm_discovery_frame(&no_etag), Some(("/x", "")));
+
+        let max_path = format!("/{}", "p".repeat(SHM_DISCOVERY_MAX_PATH_BYTES - 1));
+        let max_etag = "e".repeat(crate::broker::CHAN_MAX_PAYLOAD_BYTES - 1 - max_path.len());
+        let at_limit = encode_shm_discovery_frame(&max_path, &max_etag).unwrap();
+        assert_eq!(at_limit.len(), crate::broker::CHAN_MAX_PAYLOAD_BYTES);
+        assert_eq!(
+            decode_shm_discovery_frame(&at_limit),
+            Some((max_path.as_str(), max_etag.as_str()))
+        );
+
+        assert_eq!(
+            encode_shm_discovery_frame(&max_path, &format!("{max_etag}e")),
+            Err(crate::broker::CHAN_MAX_PAYLOAD_BYTES + 1)
+        );
+        assert_eq!(
+            encode_shm_discovery_frame(&format!("{max_path}p"), ""),
+            Err(SHM_DISCOVERY_MAX_PATH_BYTES + 2)
+        );
+
+        assert_eq!(decode_shm_discovery_frame(&[]), None);
+        assert_eq!(decode_shm_discovery_frame(&[4, b'/', b'x']), None);
+        assert_eq!(decode_shm_discovery_frame(&[2, b'/', 0xff]), None);
+        assert_eq!(decode_shm_discovery_frame(&[1, b'/', 0xff]), None);
     }
 
     struct MockWtStream {

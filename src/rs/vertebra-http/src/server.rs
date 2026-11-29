@@ -36,7 +36,7 @@ use crate::compression::CompressionOffloadConfig;
 use crate::config::{OpenApiCacheConfig, ServerConfig, StaticMountConfig};
 use crate::cors::CompiledCorsOffload;
 use crate::dev_proxy::DevAssetProxy;
-use crate::discovery::WellKnownDiscoveryCache;
+use crate::discovery::{DiscoveryDocument, WellKnownDiscoveryCache};
 use crate::dispatcher::Dispatcher;
 use crate::h2c::{CleartextProtocol, detect_cleartext_protocol};
 use crate::health::HealthEndpoint;
@@ -221,7 +221,7 @@ pub struct ServerState {
     pub openapi_cache: Option<CompiledOpenApiCache>,
     pub profile_endpoint: ProfileEndpoint,
     pub zpages_endpoint: ZPagesEndpoint,
-    pub discovery_cache: WellKnownDiscoveryCache,
+    pub discovery_cache: Arc<WellKnownDiscoveryCache>,
     pub access_logger: Option<Arc<AccessLogger>>,
     pub sse_hub: Arc<SseHub>,
     pub pubsub_broker: Arc<PubSubBroker>,
@@ -272,18 +272,12 @@ impl ServerState {
         let profile_endpoint = ProfileEndpoint::new(config.profile.clone());
         let zpages_endpoint =
             ZPagesEndpoint::new(config.zpages.clone(), config.bind.ip().is_loopback());
-        let discovery_cache = WellKnownDiscoveryCache::new();
-        for (doc_path, body_str) in &config.discovery {
-            let body_bytes = Bytes::copy_from_slice(body_str.as_bytes());
-            match doc_path.as_str() {
-                "/.well-known/agent-card.json" => discovery_cache.register_agent_card(body_bytes),
-                "/.well-known/mcp.json" => discovery_cache.register_mcp_manifest(body_bytes),
-                "/.well-known/oauth-protected-resource" => {
-                    discovery_cache.register_oauth_protected_resource(body_bytes);
-                }
-                other => {
-                    discovery_cache.register_document(other, "application/json", None, body_bytes);
-                }
+        let discovery_cache = Arc::new(WellKnownDiscoveryCache::new());
+        for document in &config.discovery {
+            if let Err(error) =
+                discovery_cache.register_document(DiscoveryDocument::from(document.clone()))
+            {
+                warn!(path = %document.path, ?error, "skipping rejected discovery document");
             }
         }
         let access_logger = config
@@ -309,6 +303,12 @@ impl ServerState {
                         )
                     })
                     .unwrap_or(0)
+            }));
+            let cache_weak = Arc::downgrade(&discovery_cache);
+            bridge.set_discovery_sink(Arc::new(move |update| {
+                cache_weak
+                    .upgrade()
+                    .is_some_and(|cache| cache.register_document(update.into()).is_ok())
             }));
         }
         let ws_registry = Arc::new(WsConnectionRegistry::new());

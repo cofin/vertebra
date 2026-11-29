@@ -3,7 +3,7 @@
 //! O(1) correlation releasing shard locks before `oneshot::send`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -85,6 +85,9 @@ fn recycle_slice_vec<'a, 'b>(mut v: Vec<&'a [u8]>) -> Vec<&'b [u8]> {
     v.into_iter().map(|_| -> &'b [u8] { &[] }).collect()
 }
 
+/// Receiver of worker pub/sub publications as `(topic, payload, idempotency_key)`.
+pub type PubSubMessageSink = Arc<dyn Fn(&str, bytes::Bytes, Option<&str>) + Send + Sync>;
+
 /// SharedMemory dispatcher with whole-batch routing, warm-worker affinity, and sharded O(1) correlation.
 pub struct ShmDispatcher {
     workers: Vec<WorkerState>,
@@ -95,6 +98,7 @@ pub struct ShmDispatcher {
     correlation_shards: [Mutex<InFlightRequests>; SHM_CORRELATION_SHARDS],
     streams: ResponseStreamRegistry,
     lease_table: Mutex<Option<Arc<vertebra_core::broker::ShmLeaseTable>>>,
+    pubsub_sink: RwLock<Option<PubSubMessageSink>>,
 }
 
 impl ShmDispatcher {
@@ -131,6 +135,7 @@ impl ShmDispatcher {
             correlation_shards,
             streams: ResponseStreamRegistry::with_capacity(stream_queue_depth),
             lease_table: Mutex::new(None),
+            pubsub_sink: RwLock::new(None),
         })
     }
 
@@ -343,6 +348,22 @@ impl ShmDispatcher {
     #[inline]
     pub fn in_flight(&self) -> usize {
         self.active_requests.0.load(Ordering::Relaxed)
+    }
+
+    /// Register the receiver of publications that workers send on `PUBSUB_STREAM_ID`.
+    pub fn set_pubsub_sink(&self, sink: PubSubMessageSink) {
+        *self
+            .pubsub_sink
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Return the registered publication receiver, if any.
+    pub(crate) fn pubsub_sink(&self) -> Option<PubSubMessageSink> {
+        self.pubsub_sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Attach a shared-memory lease table for dead-worker lease reclamation.

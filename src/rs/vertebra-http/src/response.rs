@@ -282,25 +282,22 @@ async fn dispatch_request_inner(
         };
     }
 
-    // Zero-GIL `/.well-known/*` discovery cache.
-    if req_path.starts_with("/.well-known/") && matches!(parts.method, Method::GET | Method::HEAD) {
-        let inm = parts
-            .headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok());
-        if let Some(disc) = state.discovery_cache.serve(req_path, inm) {
-            let resp_body = if parts.method == Method::HEAD {
-                Bytes::new()
-            } else {
-                disc.body
-            };
-            let mut resp = Response::builder()
-                .status(disc.status)
-                .body(full_body(resp_body))
-                .unwrap();
-            *resp.headers_mut() = disc.headers;
-            return resp;
-        }
+    // Zero-GIL discovery document cache; `If-None-Match` is read only for paths it may serve.
+    if state.discovery_cache.may_serve(req_path)
+        && matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && let Some(disc) = state.discovery_cache.serve(
+            &parts.method,
+            req_path,
+            parts
+                .headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok()),
+        )
+    {
+        let mut resp = Response::new(full_body(disc.body));
+        *resp.status_mut() = disc.status;
+        *resp.headers_mut() = disc.headers;
+        return resp;
     }
 
     // Native Rust SSE topic subscription fastpath (`/__vertebra/sse/{topic}`).
@@ -1475,6 +1472,7 @@ mod tests {
     use crate::backpressure::BackpressureConfig;
     use crate::batcher::Batch;
     use crate::config::{ServerConfig, StaticMountConfig};
+    use crate::discovery::DiscoveryDocumentConfig;
     use crate::dispatcher::{Dispatcher, ShmDispatcher};
     use crate::routing::{RouteEntry, Router, ZPAGES_HANDLER_ID, handler_id};
     use crate::zpages::{ZPagesConfig, ZPagesRequest};
@@ -1495,6 +1493,97 @@ mod tests {
             Arc::new(config),
             Vec::new(),
         ))
+    }
+
+    #[tokio::test]
+    async fn discovery_documents_answer_get_head_options_and_conditional_requests() {
+        let preflight = vec![
+            ("access-control-allow-origin".to_owned(), "*".to_owned()),
+            ("allow".to_owned(), "GET, HEAD, OPTIONS".to_owned()),
+        ];
+        let documents = [
+            (
+                "/mcp/server-card",
+                r#"{"name":"vertebra"}"#,
+                "application/mcp-server-card+json",
+            ),
+            (
+                "/.well-known/ai-catalog.json",
+                r#"{"entries":[]}"#,
+                "application/json",
+            ),
+        ];
+        let state = isolation_state(
+            ServerConfig {
+                discovery: documents
+                    .iter()
+                    .map(|(path, body, content_type)| DiscoveryDocumentConfig {
+                        path: (*path).to_owned(),
+                        body: (*body).to_owned(),
+                        content_type: (*content_type).to_owned(),
+                        headers: vec![("access-control-allow-origin".to_owned(), "*".to_owned())],
+                        preflight_headers: preflight.clone(),
+                        ..DiscoveryDocumentConfig::default()
+                    })
+                    .chain([DiscoveryDocumentConfig {
+                        path: "/rejected?query".to_owned(),
+                        ..DiscoveryDocumentConfig::default()
+                    }])
+                    .collect(),
+                ..ServerConfig::default()
+            },
+            Vec::new(),
+        );
+        let send = |method: Method, path: &'static str, if_none_match: Option<String>| {
+            let state = Arc::clone(&state);
+            async move {
+                let mut request = Request::builder().method(method).uri(path);
+                if let Some(value) = if_none_match {
+                    request = request.header(header::IF_NONE_MATCH, value);
+                }
+                handle_buffered(request.body(Bytes::new()).unwrap(), state)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        for (path, body, content_type) in documents {
+            let get = send(Method::GET, path, None).await;
+            assert_eq!(get.status(), StatusCode::OK, "{path}");
+            assert_eq!(get.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(get.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+            assert_eq!(
+                get.headers()[header::CACHE_CONTROL],
+                "public, max-age=60, must-revalidate"
+            );
+            let etag = get.headers()[header::ETAG].to_str().unwrap().to_owned();
+            assert_eq!(read_http_body(get).await, body.as_bytes());
+
+            let head = send(Method::HEAD, path, None).await;
+            assert_eq!(head.status(), StatusCode::OK, "{path}");
+            assert_eq!(head.headers()[header::ETAG], etag.as_str());
+            assert!(read_http_body(head).await.is_empty());
+
+            let options = send(Method::OPTIONS, path, None).await;
+            assert_eq!(options.status(), StatusCode::NO_CONTENT, "{path}");
+            assert_eq!(options.headers()[header::ALLOW], "GET, HEAD, OPTIONS");
+            assert!(!options.headers().contains_key(header::ETAG));
+            assert!(read_http_body(options).await.is_empty());
+
+            let conditional = send(Method::GET, path, Some(format!("\"other\", W/{etag}"))).await;
+            assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED, "{path}");
+            assert_eq!(conditional.headers()[header::ETAG], etag.as_str());
+            assert!(read_http_body(conditional).await.is_empty());
+        }
+
+        for (method, path) in [
+            (Method::GET, "/rejected"),
+            (Method::GET, "/mcp/unregistered"),
+            (Method::GET, "/.well-known/unregistered"),
+        ] {
+            let miss = send(method, path, None).await;
+            assert_eq!(miss.status(), StatusCode::NOT_FOUND, "{path}");
+        }
     }
 
     #[tokio::test]

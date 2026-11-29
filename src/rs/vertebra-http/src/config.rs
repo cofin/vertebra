@@ -12,6 +12,7 @@ use crate::backpressure::{BackpressureConfig, CircuitBreakerConfig};
 use crate::compression::CompressionOffloadConfig;
 use crate::cors::CorsOffloadConfig;
 use crate::dev_proxy::DevAssetProxy;
+use crate::discovery::DiscoveryDocumentConfig;
 use crate::grpc::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use crate::http3::Http3Config;
 use crate::multipart::MultipartLimits;
@@ -49,7 +50,7 @@ struct OffloadPlanPayload {
     pub static_mounts: Vec<StaticMountConfig>,
     pub cross_origin_isolation: Option<CrossOriginIsolationPolicy>,
     pub openapi: Option<OpenApiCacheConfig>,
-    pub discovery: HashMap<String, String>,
+    pub discovery: Vec<DiscoveryDocumentConfig>,
     pub payload_limits: Option<PayloadLimits>,
 }
 
@@ -133,8 +134,8 @@ pub struct ServerConfig {
     pub zpages: ZPagesConfig,
     /// Optional compiled HTTP access log format.
     pub access_log: Option<AccessLogFormat>,
-    /// Pre-registered `/.well-known/*` discovery documents served in Rust.
-    pub discovery: HashMap<String, String>,
+    /// Pre-registered discovery documents served in Rust.
+    pub discovery: Vec<DiscoveryDocumentConfig>,
 }
 
 /// Runtime topology for Vertebra.
@@ -241,7 +242,7 @@ impl Default for ServerConfig {
             profile: ProfileConfig::default(),
             zpages: ZPagesConfig::default(),
             access_log: None,
-            discovery: HashMap::new(),
+            discovery: Vec::new(),
         }
     }
 }
@@ -268,9 +269,7 @@ impl ServerConfig {
         if let Some(openapi) = parsed.openapi {
             self.openapi_cache = Some(openapi);
         }
-        if !parsed.discovery.is_empty() {
-            self.discovery.extend(parsed.discovery);
-        }
+        self.discovery.extend(parsed.discovery);
         if let Some(limits) = parsed.payload_limits {
             self.payload_limits = limits;
         }
@@ -751,6 +750,62 @@ mod tests {
         let openapi = cfg.openapi_cache.expect("openapi cache populated");
         assert_eq!(openapi.schema_path, "/schema/openapi.json");
         assert_eq!(openapi.etag, "\"abc123\"");
+    }
+
+    #[test]
+    fn apply_offload_json_parses_discovery_documents() {
+        let payload = r#"{
+            "discovery": [
+                {
+                    "path": "/mcp/server-card",
+                    "body": "{\"name\":\"vertebra\"}",
+                    "content_type": "application/mcp-server-card+json",
+                    "etag": "\"card-1\"",
+                    "headers": [["cache-control", "public, max-age=120"], ["vary", "origin"]],
+                    "preflight_headers": [["allow", "GET, HEAD, OPTIONS"]]
+                },
+                {"path": "/.well-known/mcp.json", "body": "{}"}
+            ]
+        }"#;
+
+        let mut cfg = ServerConfig::default();
+        cfg.discovery.push(DiscoveryDocumentConfig {
+            path: "/.well-known/agent-card.json".into(),
+            ..DiscoveryDocumentConfig::default()
+        });
+        cfg.apply_offload_json(payload)
+            .expect("valid offload payload");
+
+        let paths: Vec<&str> = cfg.discovery.iter().map(|doc| doc.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/.well-known/agent-card.json",
+                "/mcp/server-card",
+                "/.well-known/mcp.json"
+            ]
+        );
+        let card = &cfg.discovery[1];
+        assert_eq!(card.body, r#"{"name":"vertebra"}"#);
+        assert_eq!(card.content_type, "application/mcp-server-card+json");
+        assert_eq!(card.etag, "\"card-1\"");
+        assert_eq!(
+            card.headers,
+            [
+                (
+                    "cache-control".to_string(),
+                    "public, max-age=120".to_string()
+                ),
+                ("vary".to_string(), "origin".to_string())
+            ]
+        );
+        assert_eq!(
+            card.preflight_headers,
+            [("allow".to_string(), "GET, HEAD, OPTIONS".to_string())]
+        );
+        let manifest = &cfg.discovery[2];
+        assert!(manifest.content_type.is_empty() && manifest.etag.is_empty());
+        assert!(manifest.headers.is_empty() && manifest.preflight_headers.is_empty());
     }
 
     #[test]

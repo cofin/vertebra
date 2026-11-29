@@ -9,6 +9,7 @@ pub mod asgi;
 pub mod async_bridge;
 pub mod broker;
 pub mod db;
+pub mod discovery;
 pub mod errors;
 pub mod file_io;
 pub mod gcp_auth;
@@ -16,6 +17,7 @@ pub mod gcp_identity;
 pub mod headers;
 pub mod msgspec_bridge;
 pub mod queue_ring;
+pub mod realtime;
 pub mod request;
 pub mod response;
 pub mod rsgi;
@@ -122,6 +124,8 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<queue_ring::ShmQueueRing>()?;
     m.add_function(wrap_pyfunction!(broker::stable_hash64, m)?)?;
     m.add_function(wrap_pyfunction!(broker::pubsub_publish, m)?)?;
+    m.add_function(wrap_pyfunction!(discovery::discovery_publish, m)?)?;
+    realtime::register(m)?;
     m.add_class::<agent::SchemaDigestCache>()?;
 
     // Agentic JSON-RPC fastpath

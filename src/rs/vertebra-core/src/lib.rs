@@ -26,6 +26,7 @@ pub mod proto;
 pub mod protocol;
 #[cfg(feature = "pyo3")]
 pub mod py_async;
+pub mod realtime;
 pub mod router;
 pub mod shm;
 pub mod sync;

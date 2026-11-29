@@ -1,22 +1,49 @@
 use bytes::Bytes;
-use http::StatusCode;
+use http::{Method, StatusCode};
 use vertebra_http::discovery::{
-    WellKnownDiscoveryCache, is_excluded_from_spa_fallback, is_excluded_from_spa_fallback_custom,
+    DiscoveryDocument, WellKnownDiscoveryCache, is_excluded_from_spa_fallback,
+    is_excluded_from_spa_fallback_custom,
 };
+
+fn document(path: &str, body: &'static [u8], headers: &[(&str, &str)]) -> DiscoveryDocument {
+    DiscoveryDocument {
+        path: path.to_owned(),
+        body: Bytes::from_static(body),
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..DiscoveryDocument::default()
+    }
+}
 
 #[test]
 fn test_well_known_discovery_cache_etag_and_304() {
     let cache = WellKnownDiscoveryCache::new();
-    cache.register_agent_card(Bytes::from_static(
-        br#"{"name":"vertebra-agent","version":"1.0"}"#,
-    ));
-    cache.register_mcp_manifest(Bytes::from_static(br#"{"protocolVersion":"2026-07-28"}"#));
-    cache.register_oauth_protected_resource(Bytes::from_static(
-        br#"{"resource":"https://api.example.com/mcp"}"#,
-    ));
+    for (path, body, headers) in [
+        (
+            "/.well-known/agent-card.json",
+            &br#"{"name":"vertebra-agent","version":"1.0"}"#[..],
+            vec![("a2a-version", "1.0")],
+        ),
+        (
+            "/.well-known/mcp.json",
+            &br#"{"protocolVersion":"2026-07-28"}"#[..],
+            vec![("mcp-protocol-version", "2026-07-28")],
+        ),
+        (
+            "/.well-known/oauth-protected-resource",
+            &br#"{"resource":"https://api.example.com/mcp"}"#[..],
+            Vec::new(),
+        ),
+    ] {
+        cache
+            .register_document(document(path, body, &headers))
+            .expect("valid discovery document");
+    }
 
     let resp_200 = cache
-        .serve("/.well-known/agent-card.json", None)
+        .serve(&Method::GET, "/.well-known/agent-card.json", None)
         .expect("agent card should be cached");
     assert_eq!(resp_200.status, StatusCode::OK);
     assert_eq!(resp_200.headers.get("a2a-version").unwrap(), "1.0");
@@ -29,13 +56,13 @@ fn test_well_known_discovery_cache_etag_and_304() {
         .to_string();
 
     let resp_304 = cache
-        .serve("/.well-known/agent-card.json", Some(&etag))
+        .serve(&Method::GET, "/.well-known/agent-card.json", Some(&etag))
         .expect("agent card 304");
     assert_eq!(resp_304.status, StatusCode::NOT_MODIFIED);
     assert!(resp_304.body.is_empty());
 
     let mcp_200 = cache
-        .serve("/.well-known/mcp.json", None)
+        .serve(&Method::GET, "/.well-known/mcp.json", None)
         .expect("mcp manifest should be cached");
     assert_eq!(
         mcp_200.headers.get("mcp-protocol-version").unwrap(),
@@ -46,9 +73,15 @@ fn test_well_known_discovery_cache_etag_and_304() {
 #[test]
 fn test_well_known_discovery_cache_custom_version() {
     let cache = WellKnownDiscoveryCache::new();
-    cache.register_mcp_manifest_with_version("2026-10-01", Bytes::from_static(br#"{"v":"next"}"#));
+    cache
+        .register_document(document(
+            "/.well-known/mcp.json",
+            br#"{"v":"next"}"#,
+            &[("mcp-protocol-version", "2026-10-01")],
+        ))
+        .expect("valid discovery document");
     let resp = cache
-        .serve("/.well-known/mcp.json", None)
+        .serve(&Method::GET, "/.well-known/mcp.json", None)
         .expect("mcp manifest with custom version");
     assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(

@@ -82,6 +82,12 @@ fn lock_shm_response_detached() -> ShmResponseGuard {
     ShmResponseGuard
 }
 
+/// Report whether `init_transport(mode="shm")` installed the SHM ring transport in this process.
+#[inline]
+pub(crate) fn shm_transport_initialized() -> bool {
+    SHM_TRANSPORT.get().is_some()
+}
+
 /// Initialize the transport channel. Called once during worker startup.
 ///
 /// # Modes

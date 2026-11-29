@@ -62,14 +62,22 @@ struct CachedShmPubSubTable {
     size: usize,
     dev: u64,
     ino: u64,
+    region_id: u64,
     table: Arc<ShmLeaseTable>,
 }
 
 #[cfg(unix)]
 static SHM_PUBSUB_TABLE_CACHE: Mutex<Option<CachedShmPubSubTable>> = Mutex::new(None);
 
+/// Resolve the lease table named by `VERTEBRA_BROKER_SHM_FD` and `VERTEBRA_BROKER_SHM_SIZE`.
+///
+/// The cached mapping is reused while the descriptor still names the same region. The cache
+/// entry holds a duplicate descriptor, so a non-zero `(st_dev, st_ino)` pair stays unique to that
+/// region for as long as the entry lives. Darwin reports `0, 0` for every POSIX shared-memory
+/// descriptor, so there the region identity is the `region_id` in the lease header, read through
+/// a header-sized read-only mapping.
 #[cfg(unix)]
-fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
+pub(crate) fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
     let fd_val = match std::env::var("VERTEBRA_BROKER_SHM_FD") {
         Ok(v) => v,
         Err(_) => return Ok(None),
@@ -93,6 +101,11 @@ fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
     }
     let dev = stat.st_dev as u64;
     let ino = stat.st_ino as u64;
+    let region_id = if ino == 0 {
+        peek_lease_region_id(fd)
+    } else {
+        0
+    };
     {
         let guard = SHM_PUBSUB_TABLE_CACHE
             .lock()
@@ -102,6 +115,7 @@ fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
             && cached.size == size
             && cached.dev == dev
             && cached.ino == ino
+            && (ino != 0 || (region_id != 0 && cached.region_id == region_id))
         {
             return Ok(Some(Arc::clone(&cached.table)));
         }
@@ -116,12 +130,51 @@ fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
         size,
         dev,
         ino,
+        region_id: table.region_id(),
         table: Arc::clone(&table),
     });
     Ok(Some(table))
 }
 
+/// Read the `region_id` of the lease header that `fd` maps, or `0` when the header is not a broker header.
+#[cfg(unix)]
+fn peek_lease_region_id(fd: i32) -> u64 {
+    let header_len = std::mem::size_of::<vertebra_core::broker::ShmLeaseHeader>();
+    // SAFETY: a read-only shared mapping of `header_len` bytes at offset 0; failure returns `MAP_FAILED`.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            header_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return 0;
+    }
+    let header = ptr.cast::<vertebra_core::broker::ShmLeaseHeader>();
+    // SAFETY: `ptr` is a page-aligned mapping of at least `header_len` readable bytes.
+    let (magic, region_id) = unsafe {
+        (
+            std::ptr::addr_of!((*header).magic).read_volatile(),
+            std::ptr::addr_of!((*header).region_id).read_volatile(),
+        )
+    };
+    // SAFETY: `ptr` and `header_len` are the exact values returned by and passed to `mmap` above.
+    unsafe {
+        libc::munmap(ptr, header_len);
+    }
+    if magic == vertebra_core::broker::BROKER_MAGIC {
+        region_id
+    } else {
+        0
+    }
+}
+
 fn pubsub_publish_bytes(
+    py: Python<'_>,
     topic: &str,
     payload: &[u8],
     idempotency_key: Option<&str>,
@@ -129,6 +182,25 @@ fn pubsub_publish_bytes(
     let is_shm = std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm");
     if !is_shm && let Some(bridge) = vertebra_core::bridge::BatchBridge::get() {
         return Ok(bridge.publish_pubsub(topic, payload, idempotency_key));
+    }
+
+    if is_shm && crate::transport::shm_transport_initialized() {
+        let message = vertebra_core::ipc::encode_pubsub_message(topic, payload, idempotency_key)
+            .map_err(|len| {
+                PyValueError::new_err(format!(
+                    "pubsub topic or idempotency key length {len} exceeds {} bytes",
+                    u16::MAX
+                ))
+            })?;
+        crate::transport::ResponseSubmitter::submit_stream_frame_inner(
+            py,
+            vertebra_core::ipc::PUBSUB_STREAM_ID,
+            0,
+            vertebra_core::ipc::FLAG_STREAMING | vertebra_core::ipc::FLAG_FINAL,
+            b"",
+            &message,
+        )?;
+        return Ok(None);
     }
 
     if is_shm || std::env::var_os("VERTEBRA_BROKER_SHM_FD").is_some() {
@@ -168,16 +240,18 @@ pub fn pubsub_publish(
 ) -> PyResult<Option<u64>> {
     if let Ok(py_str) = payload.cast::<PyString>() {
         let utf8 = py_str.to_str()?;
-        return pubsub_publish_bytes(topic, utf8.as_bytes(), idempotency_key);
+        return pubsub_publish_bytes(py, topic, utf8.as_bytes(), idempotency_key);
     }
     crate::transport::with_buffer_slice(py, payload, |slice| {
-        pubsub_publish_bytes(topic, slice, idempotency_key)
+        pubsub_publish_bytes(py, topic, slice, idempotency_key)
     })
 }
 
 fn broker_err_to_py(err: BrokerError) -> PyErr {
     match err {
-        BrokerError::InvalidCapacity | BrokerError::InvalidPartition(_) => {
+        BrokerError::InvalidCapacity
+        | BrokerError::InvalidName { .. }
+        | BrokerError::InvalidPartition(_) => {
             pyo3::exceptions::PyValueError::new_err(err.to_string())
         }
         BrokerError::RegionTooSmall { .. } | BrokerError::MisalignedRegion { .. } => {

@@ -632,3 +632,285 @@ async fn immediate_correlation_cancellation_shm_and_bridge() {
     assert!(!bridge.cancel_correlation(b_cid));
     assert!(b_rx.await.is_err());
 }
+
+type ReceivedPublication = (String, bytes::Bytes, Option<String>);
+
+struct PubSubReaderHarness {
+    pair: Arc<vertebra_core::transport::ring_pair::RingPair>,
+    shm: Arc<ShmDispatcher>,
+    received: Arc<std::sync::Mutex<Vec<ReceivedPublication>>>,
+    shutdown: tokio_util::sync::CancellationToken,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl PubSubReaderHarness {
+    fn start() -> Self {
+        use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+
+        let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
+        let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128);
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_received = Arc::clone(&received);
+        shm.set_pubsub_sink(Arc::new(
+            move |topic: &str, payload: bytes::Bytes, key: Option<&str>| {
+                sink_received.lock().unwrap().push((
+                    topic.to_owned(),
+                    payload,
+                    key.map(str::to_owned),
+                ));
+            },
+        ));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let reader = super::shm_reader::spawn_response_readers(
+            vec![Arc::clone(&pair)],
+            Arc::new(Dispatcher::from_shm(Arc::clone(&shm))),
+            shutdown.clone(),
+        );
+        Self {
+            pair,
+            shm,
+            received,
+            shutdown,
+            reader,
+        }
+    }
+
+    async fn wait_for(&self, count: usize) -> Vec<ReceivedPublication> {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                if self.received.lock().unwrap().len() >= count {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("publications should reach the sink");
+        self.received.lock().unwrap().clone()
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.reader)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+fn send_pubsub_chunks(
+    pair: &vertebra_core::transport::ring_pair::RingPair,
+    message: &[u8],
+    chunk_len: usize,
+) {
+    use vertebra_core::ipc::{FLAG_FINAL, FLAG_STREAMING, PUBSUB_STREAM_ID};
+
+    let mut chunks = message.chunks(chunk_len.max(1)).peekable();
+    if chunks.peek().is_none() {
+        pair.send_stream_frame_blocking(PUBSUB_STREAM_ID, 0, FLAG_STREAMING | FLAG_FINAL, b"", b"")
+            .unwrap();
+    }
+    while let Some(chunk) = chunks.next() {
+        let flags = if chunks.peek().is_none() {
+            FLAG_STREAMING | FLAG_FINAL
+        } else {
+            FLAG_STREAMING
+        };
+        pair.send_stream_frame_blocking(PUBSUB_STREAM_ID, 0, flags, b"", chunk)
+            .unwrap();
+        pair.response_notifier.notify().unwrap();
+    }
+    pair.response_notifier.notify().unwrap();
+}
+
+fn publish_pubsub_message(
+    pair: &vertebra_core::transport::ring_pair::RingPair,
+    topic: &str,
+    payload: &[u8],
+    key: Option<&str>,
+) {
+    let message = vertebra_core::ipc::encode_pubsub_message(topic, payload, key).unwrap();
+    send_pubsub_chunks(pair, &message, pair.max_stream_frame_payload());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pubsub_stream_frames_reassemble_and_reach_sink() {
+    let harness = PubSubReaderHarness::start();
+    let payload: Vec<u8> = (0..5 * 1024).map(|i| (i % 251) as u8).collect();
+    let message =
+        vertebra_core::ipc::encode_pubsub_message("orders.created", &payload, Some("idem-1"))
+            .unwrap();
+    send_pubsub_chunks(&harness.pair, &message, message.len().div_ceil(3));
+
+    let received = harness.wait_for(1).await;
+    assert_eq!(
+        received,
+        vec![(
+            "orders.created".to_owned(),
+            bytes::Bytes::from(payload),
+            Some("idem-1".to_owned())
+        )]
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pubsub_stream_preserves_order_across_sizes() {
+    let harness = PubSubReaderHarness::start();
+    let sizes: Vec<usize> = (0..200)
+        .map(|i| if i % 2 == 0 { 64 } else { 64 * 1024 })
+        .collect();
+    let pair = Arc::clone(&harness.pair);
+    let producer_sizes = sizes.clone();
+    let producer = tokio::task::spawn_blocking(move || {
+        for (index, size) in producer_sizes.into_iter().enumerate() {
+            let mut payload = vec![(index % 251) as u8; size];
+            payload[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            publish_pubsub_message(&pair, "room", &payload, None);
+        }
+    });
+
+    let received = harness.wait_for(sizes.len()).await;
+    producer.await.unwrap();
+    assert_eq!(received.len(), sizes.len());
+    for (index, ((topic, payload, key), size)) in received.iter().zip(&sizes).enumerate() {
+        assert_eq!(topic, "room");
+        assert_eq!(key, &None);
+        assert_eq!(payload.len(), *size, "message {index} has the wrong size");
+        assert_eq!(payload[..8], (index as u64).to_le_bytes());
+        assert!(payload[8..].iter().all(|byte| *byte == (index % 251) as u8));
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pubsub_stream_does_not_reach_stream_pumps() {
+    use vertebra_core::ipc::{FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
+
+    let harness = PubSubReaderHarness::start();
+    let (request, reply_rx) = make_pending_request(7, "/stream", bytes::Bytes::new());
+    assert_eq!(harness.shm.dispatch_shm_vec(&mut vec![request]), 1);
+    let mut buf = vec![0u8; harness.pair.request_ring.payload_capacity()];
+    let len = harness.pair.request_ring.try_recv(&mut buf).unwrap();
+    let id = vertebra_core::transport::BatchSnapshot::deserialize_from(&buf[..len])
+        .unwrap()
+        .node(0)
+        .correlation_id;
+
+    harness
+        .pair
+        .send_stream_frame(id, 200, FLAG_STREAMING | FLAG_HEADERS_SENT, b"", b"a")
+        .unwrap();
+    publish_pubsub_message(&harness.pair, "room", &vec![7u8; 100 * 1024], None);
+    harness
+        .pair
+        .send_stream_frame(id, 200, FLAG_STREAMING, b"", b"b")
+        .unwrap();
+    publish_pubsub_message(&harness.pair, "room", b"small", None);
+    harness
+        .pair
+        .send_stream_frame(id, 200, FLAG_STREAMING | FLAG_FINAL, b"", b"c")
+        .unwrap();
+    harness.pair.response_notifier.notify().unwrap();
+
+    let received = harness.wait_for(2).await;
+    assert_eq!(received[0].1.len(), 100 * 1024);
+    assert_eq!(received[1].1.as_ref(), b"small");
+
+    let mut pending = tokio::time::timeout(std::time::Duration::from_secs(30), reply_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.status, 200);
+    let mut body = pending.body.to_vec();
+    let mut stream = pending
+        .stream_rx
+        .take()
+        .expect("streaming response")
+        .into_inner();
+    while let Some(Ok(frame)) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), stream.recv())
+            .await
+            .unwrap()
+    {
+        if let Ok(data) = frame.into_data() {
+            body.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(body, b"abc");
+    assert_eq!(harness.shm.active_streams(), 0);
+    assert_eq!(harness.received.lock().unwrap().len(), 2);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_pubsub_message_is_dropped_and_reader_recovers() {
+    let harness = PubSubReaderHarness::start();
+    let pair = Arc::clone(&harness.pair);
+    let producer = tokio::task::spawn_blocking(move || {
+        publish_pubsub_message(&pair, "room", b"before", None);
+        publish_pubsub_message(&pair, "room", &vec![1u8; 16 * 1024 * 1024 + 1], None);
+        send_pubsub_chunks(&pair, &[1, 0, 0], 16);
+        publish_pubsub_message(&pair, "room", b"after", Some("k"));
+    });
+
+    let received = harness.wait_for(2).await;
+    producer.await.unwrap();
+    assert_eq!(
+        received,
+        vec![
+            (
+                "room".to_owned(),
+                bytes::Bytes::from_static(b"before"),
+                None
+            ),
+            (
+                "room".to_owned(),
+                bytes::Bytes::from_static(b"after"),
+                Some("k".to_owned())
+            ),
+        ]
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pubsub_stream_without_sink_drops_messages_and_keeps_reading() {
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+
+    let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128);
+    assert!(shm.pubsub_sink().is_none());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let reader = super::shm_reader::spawn_response_readers(
+        vec![Arc::clone(&pair)],
+        Arc::new(Dispatcher::from_shm(Arc::clone(&shm))),
+        shutdown.clone(),
+    );
+    publish_pubsub_message(&pair, "room", b"dropped", None);
+
+    let (request, reply_rx) = make_pending_request(7, "/unary", bytes::Bytes::new());
+    assert_eq!(shm.dispatch_shm_vec(&mut vec![request]), 1);
+    let mut buf = vec![0u8; pair.request_ring.payload_capacity()];
+    let len = pair.request_ring.try_recv(&mut buf).unwrap();
+    let id = vertebra_core::transport::BatchSnapshot::deserialize_from(&buf[..len])
+        .unwrap()
+        .node(0)
+        .correlation_id;
+    pair.response_rings
+        .send_response(id, 201, b"", b"ok")
+        .unwrap();
+    pair.response_notifier.notify().unwrap();
+    let unary = tokio::time::timeout(std::time::Duration::from_secs(30), reply_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unary.status, 201);
+    assert_eq!(shm.active_streams(), 0);
+
+    shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(10), reader)
+        .await
+        .unwrap()
+        .unwrap();
+}

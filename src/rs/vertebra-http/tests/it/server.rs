@@ -710,16 +710,18 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
             bearer_token: Some("secret-prof-token".to_string()),
         },
         access_log: Some(AccessLogFormat::Json),
-        discovery: std::collections::HashMap::from([
-            (
-                "/.well-known/agent-card.json".to_string(),
-                r#"{"name":"vertebra-agent","version":"1.0"}"#.to_string(),
-            ),
-            (
-                "/.well-known/mcp.json".to_string(),
-                r#"{"mcpVersion":"2026-07-28"}"#.to_string(),
-            ),
-        ]),
+        discovery: vec![
+            vertebra_http::discovery::DiscoveryDocumentConfig {
+                path: "/.well-known/agent-card.json".to_string(),
+                body: r#"{"name":"vertebra-agent","version":"1.0"}"#.to_string(),
+                ..Default::default()
+            },
+            vertebra_http::discovery::DiscoveryDocumentConfig {
+                path: "/.well-known/mcp.json".to_string(),
+                body: r#"{"mcpVersion":"2026-07-28"}"#.to_string(),
+                ..Default::default()
+            },
+        ],
         ..ServerConfig::default()
     });
 

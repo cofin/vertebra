@@ -27,6 +27,7 @@ pub mod multipart;
 pub mod payload;
 pub mod profile;
 pub mod pubsub;
+pub mod realtime;
 pub mod response;
 pub mod routing;
 pub mod server;
