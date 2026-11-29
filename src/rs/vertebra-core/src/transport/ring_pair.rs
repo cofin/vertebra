@@ -1635,6 +1635,7 @@ mod tests {
                         http_version_tag: 1,
                         request_flags: 0,
                         _pad: 0,
+                        path_params_len: 0,
                         handler_id: i as u64,
                         correlation_id: i as u64 * 7,
                         path_offset: 0,

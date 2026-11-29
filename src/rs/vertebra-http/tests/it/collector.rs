@@ -39,6 +39,7 @@ fn dummy_request(handler_id: u64) -> (PendingRequest, oneshot::Receiver<PendingR
         path_and_query: http::uri::PathAndQuery::from_static("/hello"),
         headers_mp: bytes::Bytes::new(),
         body: bytes::Bytes::new(),
+        path_params: bytes::Bytes::new(),
         reply: tx,
     };
     (req, rx)

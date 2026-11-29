@@ -216,14 +216,16 @@ async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> 
         table.add_route(entry.method, entry.path, app._handlers[entry.handler_id], handler_id=entry.handler_id)
 
     async def dispatch(method: str, path: str, principal: str, body: bytes = b"") -> tuple[int, dict[str, Any]]:
-        binding = table.match(method, path)
-        assert binding is not None
+        matched = table.match_with_params(method, path)
+        assert matched is not None
+        binding, params = matched
         request = Request.from_parts(
             method,
             path,
             body,
             handler_id=binding.handler_id,
             headers=list({**headers, "Authorization": principal}.items()),
+            path_params=params,
         )
         response_status, _, content = await compile_handler_spec(binding.handler).invoker(request)
         assert isinstance(content, bytes)
@@ -420,6 +422,7 @@ class _NativeRequest:
         self.body = body
         self.query = ""
         self.headers = _CountingHeaders({**headers, **(extra or {})})
+        self.path_params: dict[str, str] = {}
         self.scope_reads = 0
 
     def asgi_scope(self) -> dict[str, Any]:
@@ -443,9 +446,14 @@ class _EndpointCapture:
         return register
 
     def endpoint(self, request: Any) -> Any:
-        """Return the coroutine of the endpoint registered for the request's method and path."""
-        binding = self.table.match(request.method, request.path.partition("?")[0])
-        assert binding is not None, (request.method, request.path)
+        """Return the coroutine of the endpoint registered for the request's method and path.
+
+        The router's matched parameters stand in for the ones the ingress router carries on `Request`.
+        """
+        matched = self.table.match_with_params(request.method, request.path.partition("?")[0])
+        assert matched is not None, (request.method, request.path)
+        binding, params = matched
+        request.path_params = params
         return binding.handler(request)
 
     def add_route(self, route: Any) -> None:
@@ -540,6 +548,63 @@ async def test_native_endpoint_skips_the_public_normalizing_entry(monkeypatch: p
         assert request.headers.reads == 1
     finally:
         await service.aclose()
+
+
+@pytest.mark.parametrize(
+    ("method", "template", "params", "expected"),
+    [
+        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t%2D1"}, ("GetTask", {"id": "t-1"}, "")),
+        (
+            "POST",
+            "/rest/{tenant}/tasks/{task_segment}",
+            {"tenant": "r%2Fd", "task_segment": "t1:cancel"},
+            ("CancelTask", {"id": "t1"}, "r/d"),
+        ),
+        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t%3Acancel"}, ("GetTask", {"id": "t:cancel"}, "")),
+        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t1:archive"}, None),
+        (
+            "GET",
+            "/rest/tasks/{task_id}/pushNotificationConfigs/{config_id}",
+            {"task_id": "t1", "config_id": "c%201"},
+            ("GetTaskPushNotificationConfig", {"taskId": "t1", "id": "c 1"}, ""),
+        ),
+        ("GET", "/rest/tasks/{task_id}/pushNotificationConfigs", {"task_id": "a:b"}, None),
+        ("GET", "/rest/{tenant}/extendedAgentCard", {"tenant": "blue"}, ("GetExtendedAgentCard", {}, "blue")),
+        ("GET", "/rest/tasks/{task_segment}", {}, None),
+    ],
+)
+@pytest.mark.anyio
+async def test_rest_endpoint_reads_router_matched_path_params(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    template: str,
+    params: dict[str, str],
+    expected: tuple[str, dict[str, str], str] | None,
+) -> None:
+    """Resolve each HTTP+JSON operation from `Request.path_params`, splitting the raw task verb before unquoting."""
+    from vertebra._vertebra import Request
+
+    service = A2AService(A2AConfig(enable_push_notifications=False, enable_streaming=False))
+    handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
+    app = _EndpointCapture()
+    handler.mount(cast("App", app))
+    resolved: list[tuple[str, dict[str, str], str]] = []
+
+    async def capture(name: str, _headers: Any, _body: Any, _query: Any, fields: Any, tenant: str, _ctx: Any) -> Any:
+        resolved.append((name, fields, tenant))
+        return 200, {}, b""
+
+    monkeypatch.setattr(handler, "_handle_rest", capture)
+    endpoint = next(e.handler for e in app.table.routes.values() if (e.method, e.path_template) == (method, template))
+    request = Request.from_parts(method, "/rest/ignored", b"", headers=list(headers.items()), path_params=params)
+    try:
+        response = await endpoint(request)
+    finally:
+        await service.aclose()
+    if expected is None:
+        assert response == (404, {"Content-Type": "text/plain"}, b"Not Found") and resolved == []
+    else:
+        assert resolved == [expected]
 
 
 @pytest.mark.anyio
@@ -1212,10 +1277,10 @@ async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.Mo
         service.mark_native_mount()
         service.set_wire_encoder("1.0", handler._stream_payload)
         alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
-        status, _, payload = await handler.handle_request("POST", "/rpc", headers, rpc("SendMessage", message), alice)
+        _, _, payload = await handler.handle_request("POST", "/rpc", headers, rpc("SendMessage", message), alice)
         task_id = decode_json(cast("bytes", payload))["result"]["task"]["id"]
         _sse_captured()
-        status, _, payload = await handler.handle_request(
+        _, _, payload = await handler.handle_request(
             "POST", "/rpc", headers, rpc("SubscribeToTask", {"id": task_id}), alice
         )
         assert isinstance(payload, bytes) and b"error" in payload
@@ -1227,9 +1292,7 @@ async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.Mo
 
         monkeypatch.setattr(service, "attach_wire_stream", broken_attach)
         streaming = {**message, "message": {**message["message"], "messageId": "m-leak"}}
-        status, _, payload = await handler.handle_request(
-            "POST", "/rpc", headers, rpc("SendStreamingMessage", streaming), alice
-        )
+        await handler.handle_request("POST", "/rpc", headers, rpc("SendStreamingMessage", streaming), alice)
         assert service._wire_streams == {}
         ops = [frame["op"] for frame in _sse_captured()]
         assert ops.count("configure") == ops.count("close") == 1

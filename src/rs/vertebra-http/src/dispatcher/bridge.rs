@@ -174,7 +174,7 @@ impl BridgeCorrelation {
             req.path_and_query,
             req.headers_mp,
             req.body,
-            Bytes::new(),
+            req.path_params,
         );
         inproc_req.node.request_flags = node_request_flags(req.flags);
 
@@ -456,7 +456,7 @@ pub(super) fn dispatch_bridge_vec(
             req.path_and_query,
             req.headers_mp,
             req.body,
-            Bytes::new(),
+            req.path_params,
         );
         inproc_req.node.request_flags = node_request_flags(req.flags);
         inproc_reqs.push(inproc_req);
@@ -545,6 +545,7 @@ mod tests {
             path_and_query: path.parse().unwrap(),
             headers_mp: Bytes::new(),
             body: Bytes::new(),
+            path_params: Bytes::new(),
             reply: tx,
         };
         (req, rx)
@@ -596,6 +597,50 @@ mod tests {
             assert_eq!(resp.status, 200);
             assert_eq!(resp.body.as_ref(), format!("ok-{i}").as_bytes());
         }
+    }
+
+    #[test]
+    fn bridge_dispatch_carries_router_path_params_into_the_snapshot() {
+        let guard = lock_test_bridge();
+        let bridge = guard.bridge;
+        let corr = Arc::new(BridgeCorrelation::with_capacity(64));
+        let params =
+            vertebra_core::transport::encode_path_params([("tenant", "red"), ("task_id", "t%2F1")]);
+
+        let (mut single, _single_rx) = make_pending("/rest/red/tasks/t%2F1", 0);
+        single.path_params = params.clone();
+        corr.dispatch_single(single).expect("single dispatch");
+        let snap = bridge
+            .poll_batch(Duration::from_millis(100))
+            .expect("single request delivered");
+        assert_eq!(snap.path_params_raw(0), params.as_ref());
+
+        let (mut with_params, _rx1) = make_pending("/rest/red/tasks/t%2F1?x=1", 0);
+        with_params.path_params = params.clone();
+        let (plain, _rx2) = make_pending("/plain", 0);
+        let mut reqs = vec![with_params, plain];
+        assert_eq!(dispatch_bridge_vec(&corr, Some(0), &mut reqs), 2);
+        let snap = bridge
+            .poll_batch(Duration::from_millis(100))
+            .expect("batch delivered");
+        let decoded: Vec<(&[u8], &[u8])> =
+            vertebra_core::transport::iter_raw_headers(snap.path_params_raw(0)).collect();
+        assert_eq!(
+            decoded,
+            vec![
+                (&b"tenant"[..], &b"red"[..]),
+                (&b"task_id"[..], &b"t%2F1"[..])
+            ]
+        );
+        assert_eq!(snap.query(0), Some("x=1"));
+        assert!(snap.path_params_raw(1).is_empty());
+
+        let mut wire = vec![0u8; snap.serialized_size()];
+        snap.serialize_into(&mut wire);
+        let shm_copy = vertebra_core::transport::BatchSnapshot::deserialize_from(&wire).unwrap();
+        assert_eq!(shm_copy.path_params_raw(0), params.as_ref());
+        assert_eq!(shm_copy.path(1), "/plain");
+        assert!(shm_copy.path_params_raw(1).is_empty());
     }
 
     #[test]

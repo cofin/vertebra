@@ -39,6 +39,32 @@ fn intern_or_alloc_header_key<'py>(py: Python<'py>, name: &[u8]) -> Bound<'py, P
     PyString::new(py, &name_str)
 }
 
+/// Return the interned Python string for a common lowercase header name, matched exactly.
+#[inline]
+fn interned_header_name<'py>(py: Python<'py>, name: &[u8]) -> Option<Bound<'py, PyString>> {
+    let interned = match name {
+        b"host" => pyo3::intern!(py, "host"),
+        b"accept" => pyo3::intern!(py, "accept"),
+        b"user-agent" => pyo3::intern!(py, "user-agent"),
+        b"content-type" => pyo3::intern!(py, "content-type"),
+        b"content-length" => pyo3::intern!(py, "content-length"),
+        b"authorization" => pyo3::intern!(py, "authorization"),
+        b"accept-encoding" => pyo3::intern!(py, "accept-encoding"),
+        b"connection" => pyo3::intern!(py, "connection"),
+        b"cookie" => pyo3::intern!(py, "cookie"),
+        b"origin" => pyo3::intern!(py, "origin"),
+        b"traceparent" => pyo3::intern!(py, "traceparent"),
+        b"x-forwarded-for" => pyo3::intern!(py, "x-forwarded-for"),
+        b"x-forwarded-proto" => pyo3::intern!(py, "x-forwarded-proto"),
+        b"a2a-version" => pyo3::intern!(py, "a2a-version"),
+        b"a2a-extensions" => pyo3::intern!(py, "a2a-extensions"),
+        b"mcp-session-id" => pyo3::intern!(py, "mcp-session-id"),
+        b"mcp-protocol-version" => pyo3::intern!(py, "mcp-protocol-version"),
+        _ => return None,
+    };
+    Some(interned.clone())
+}
+
 /// Decode raw compact headers directly into an ASGI-compliant list of `(bytes, bytes)` tuples
 /// with lowercased header names, avoiding intermediate `Bytes` or `String` allocations.
 pub(crate) fn decode_asgi_headers<'py>(
@@ -189,9 +215,11 @@ impl Headers {
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         for (name, value) in iter_raw_headers(&self.raw) {
-            let name_str = String::from_utf8_lossy(name);
-            let val_str = String::from_utf8_lossy(value);
-            d.set_item(name_str.as_ref(), val_str.as_ref())?;
+            let key = match interned_header_name(py, name) {
+                Some(key) => key,
+                None => PyString::new(py, &String::from_utf8_lossy(name)),
+            };
+            d.set_item(key, PyString::new(py, &String::from_utf8_lossy(value)))?;
         }
         Ok(d)
     }

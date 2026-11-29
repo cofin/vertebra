@@ -23,11 +23,16 @@ pub(super) struct TransportRequestView<'a> {
     pub(super) query: Option<&'a str>,
     pub(super) headers_mp: &'a bytes::Bytes,
     pub(super) body: &'a bytes::Bytes,
+    pub(super) path_params: &'a bytes::Bytes,
 }
 
 #[inline]
 pub(super) fn request_slab_size(req: &TransportRequestView<'_>) -> usize {
-    req.path.len() + req.query.map_or(0, str::len) + req.headers_mp.len() + req.body.len()
+    req.path.len()
+        + req.query.map_or(0, str::len)
+        + req.headers_mp.len()
+        + req.body.len()
+        + req.path_params.len()
 }
 
 #[inline]

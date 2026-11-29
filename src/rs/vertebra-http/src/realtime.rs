@@ -488,6 +488,7 @@ pub(crate) async fn dispatch_op(
         path_and_query: path.clone(),
         headers_mp,
         body,
+        path_params: bytes::Bytes::new(),
         reply,
     };
     let mut guard = match state.dispatcher.backend() {

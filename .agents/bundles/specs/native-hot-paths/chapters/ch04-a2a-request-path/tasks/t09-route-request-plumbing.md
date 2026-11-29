@@ -154,6 +154,6 @@ Second performance pass:
 
 Measured again (load average 15–20): `handle_request` to `_handle_rest` stays at 1.66–1.67 µs for the worksheet's mixed-case headers (1.8×). Breakdown: lowercasing six mixed-case keys 0.48 µs (0.20 µs when already lowercase), `_resolve_rest` 0.54 µs, path normalization 0.12 µs, `_route` 0.21 µs, two coroutine frames about 0.3 µs.
 
-The 3× target (about 1.0 µs) is out of reach in Python while the public entry must lowercase mixed-case keys and resolve the path again. The native-path work belongs to ch12 t06, which owns `src/rs/vertebra-py/src/request.rs`. ch12 t06 lowercases header names in `Request.from_parts` and registers one endpoint per route template, which brings the plumbing to 1.11 µs. Router-matched path parameters on `Request` remain open there, and ch12 t06 tracks the rest of this target.
+The 3× target (about 1.0 µs) is out of reach in Python while the public entry must lowercase mixed-case keys and resolve the path again. The native path meets it: ch12 t06 lowercases header names in `Request.from_parts`, registers one endpoint per route template, and reads the router-matched `Request.path_params` that vertebra-http carries to Python in both topologies. The native endpoint plumbing measures 0.78–0.79 µs with a plain-attribute request and 1.16–1.17 µs with a real `Request` on a release build (ch12 t06 notes hold the table).
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.11.

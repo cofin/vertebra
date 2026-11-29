@@ -1395,6 +1395,7 @@ mod tests {
                     http_version_tag: 1,
                     request_flags: vertebra_core::transport::NODE_FLAG_TLS,
                     _pad: 0,
+                    path_params_len: 0,
                     handler_id: 0,
                     correlation_id: 2,
                     path_offset: 0,

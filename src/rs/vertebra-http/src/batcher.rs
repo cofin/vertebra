@@ -93,6 +93,8 @@ pub struct PendingRequest {
     pub path_and_query: http::uri::PathAndQuery,
     pub headers_mp: bytes::Bytes,
     pub body: bytes::Bytes,
+    /// Router-matched path parameters ([`vertebra_core::transport::encode_path_params`] format).
+    pub path_params: bytes::Bytes,
     pub reply: oneshot::Sender<PendingResponse>,
 }
 

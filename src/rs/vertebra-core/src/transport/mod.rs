@@ -398,8 +398,9 @@ pub enum TransportError {
 
 /// Compact request descriptor with slab offsets (no raw pointers).
 ///
-/// All variable-length data (path, query, headers, body) lives in a
-/// [`DataSlab`]. This struct holds only u32 offsets and lengths.
+/// All variable-length data (path, query, headers, body, path parameters) lives in a
+/// [`DataSlab`]. This struct holds only u32 offsets and lengths. Path parameter bytes
+/// sit directly after the body, so their offset is `body_offset + body_len`.
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct TransportNode {
@@ -410,6 +411,8 @@ pub struct TransportNode {
     /// Per-request flags ([`NODE_FLAG_TLS`]).
     pub request_flags: u8,
     pub _pad: u8,
+    /// Length of the router-matched path parameter bytes ([`encode_path_params`] format).
+    pub path_params_len: u32,
     /// Handler ID from the native router (FNV-1a hash).
     pub handler_id: u64,
     /// Monotonic correlation ID for request/response matching.
@@ -450,6 +453,12 @@ impl TransportNode {
     #[inline]
     pub const fn is_tls(&self) -> bool {
         self.request_flags & NODE_FLAG_TLS != 0
+    }
+
+    /// Slab offset of the path parameter bytes, which follow the body.
+    #[inline]
+    pub const fn path_params_offset(&self) -> u32 {
+        self.body_offset.wrapping_add(self.body_len)
     }
 
     /// Convert the method tag to its string representation.
@@ -776,6 +785,7 @@ impl InProcessRequest {
                 http_version_tag,
                 request_flags: 0,
                 _pad: 0,
+                path_params_len: path_params_raw.len().min(u32::MAX as usize) as u32,
                 handler_id,
                 correlation_id,
                 path_offset: 0,
@@ -813,6 +823,7 @@ impl InProcessRequest {
                 http_version_tag,
                 request_flags: 0,
                 _pad: 0,
+                path_params_len: path_params_raw.len().min(u32::MAX as usize) as u32,
                 handler_id,
                 correlation_id,
                 path_offset: 0,
@@ -1278,6 +1289,13 @@ impl BatchSnapshot {
             if body_end > slab_len {
                 return Err(TransportError::CorruptSegment("body out of bounds"));
             }
+
+            let path_params_end = body_end.checked_add(node.path_params_len as usize).ok_or(
+                TransportError::CorruptSegment("path params offset overflow"),
+            )?;
+            if path_params_end > slab_len {
+                return Err(TransportError::CorruptSegment("path params out of bounds"));
+            }
         }
         Ok(())
     }
@@ -1497,11 +1515,34 @@ impl BatchSnapshot {
         }
     }
 
-    /// Read raw encoded path parameter bytes (`empty` when unpopulated).
+    /// Read the router-matched path parameter bytes in [`encode_path_params`] format (empty when none matched).
     pub fn path_params_raw(&self, index: usize) -> &[u8] {
         match &self.backing {
-            SnapshotBacking::Slab { .. } | SnapshotBacking::ShmSlot { .. } => &[],
+            SnapshotBacking::Slab {
+                slab,
+                nodes,
+                #[cfg(feature = "compression")]
+                decompressed_slab,
+                ..
+            } => {
+                let n = &nodes[index];
+                #[cfg(feature = "compression")]
+                let s = decompressed_slab.as_deref().unwrap_or(slab);
+                #[cfg(not(feature = "compression"))]
+                let s = slab;
+                Self::slice_range(s, n.path_params_offset(), n.path_params_len).unwrap_or(b"")
+            }
             SnapshotBacking::InProcess { requests } => &requests[index].path_params_raw,
+            SnapshotBacking::ShmSlot {
+                slot,
+                node_count,
+                slab_start,
+                slab_len,
+            } => {
+                let n = &Self::shm_nodes(slot, *node_count)[index];
+                let s = Self::shm_slab_slice(slot, *slab_start, *slab_len);
+                Self::slice_range(s, n.path_params_offset(), n.path_params_len).unwrap_or(b"")
+            }
         }
     }
 
@@ -1523,6 +1564,7 @@ impl BatchSnapshot {
                             + r.query_bytes().map_or(0, <[u8]>::len)
                             + r.headers_raw.len()
                             + r.body.len()
+                            + r.path_params_raw.len()
                     })
                     .sum();
                 BATCH_HEADER_SIZE + node_bytes + slab_len
@@ -1592,6 +1634,7 @@ impl BatchSnapshot {
                     node.query_len = query.map_or(0, <[u8]>::len) as u32;
                     node.headers_len = req.headers_raw.len() as u32;
                     node.body_len = req.body.len() as u32;
+                    node.path_params_len = req.path_params_raw.len() as u32;
                     writer.nodes.push(node);
                     writer.components.push(path);
                     if let Some(q) = query {
@@ -1599,6 +1642,9 @@ impl BatchSnapshot {
                     }
                     writer.components.push(&req.headers_raw);
                     writer.components.push(&req.body);
+                    if !req.path_params_raw.is_empty() {
+                        writer.components.push(&req.path_params_raw);
+                    }
                 }
                 writer.serialize_into(slot)
             }
@@ -1697,6 +1743,9 @@ const BATCH_HEADER_SIZE: usize = 16; // flags(4) + node_count(4) + slab_len(4) +
 pub const REQUEST_OVERFLOW_MAGIC: u32 = 0x56_51_4F_56;
 
 /// Helper for packing multiple request components into a single contiguous slab.
+///
+/// Per node, `components` holds the path, the query when `query_len > 0`, the headers,
+/// the body, and the path parameters when `path_params_len > 0`, in that order.
 pub struct ShmBatchWriter<'a> {
     pub nodes: Vec<TransportNode>,
     pub components: Vec<&'a [u8]>,
@@ -1744,7 +1793,7 @@ impl<'a> ShmBatchWriter<'a> {
             node.headers_offset = slab_offset as u32;
             slab_offset += node.headers_len as usize;
             node.body_offset = slab_offset as u32;
-            slab_offset += node.body_len as usize;
+            slab_offset += node.body_len as usize + node.path_params_len as usize;
         }
 
         // SAFETY: `TransportNode` is `#[repr(C)]`, `Copy`, and contains only primitive integers.
@@ -1856,6 +1905,32 @@ pub fn encode_headers_compact(headers: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     buf
 }
 
+/// Encode router-matched path parameters in the compact header format.
+///
+/// Format per parameter: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`;
+/// [`iter_raw_headers`] decodes it. Values stay percent-encoded as matched. Returns an
+/// empty buffer, without allocating, when there are no parameters.
+pub fn encode_path_params<'a>(
+    params: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bytes::Bytes {
+    let mut params = params.into_iter().peekable();
+    if params.peek().is_none() {
+        return bytes::Bytes::new();
+    }
+    let mut buf = Vec::with_capacity(32);
+    for (name, value) in params {
+        let name = name.as_bytes();
+        let value = value.as_bytes();
+        let name_len = name.len().min(u8::MAX as usize);
+        let value_len = value.len().min(u16::MAX as usize);
+        buf.push(name_len as u8);
+        buf.extend_from_slice(&name[..name_len]);
+        buf.extend_from_slice(&(value_len as u16).to_le_bytes());
+        buf.extend_from_slice(&value[..value_len]);
+    }
+    buf.into()
+}
+
 /// Decode headers from the compact binary format.
 ///
 /// Format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`
@@ -1888,6 +1963,7 @@ mod tests {
             http_version_tag: 2,
             request_flags: 0,
             _pad: 0,
+            path_params_len: 0,
             handler_id: 0x_DEAD_BEEF_CAFE_BABE,
             correlation_id: 0x_1234_5678_9ABC_DEF0,
             path_offset: 100,
@@ -2069,6 +2145,7 @@ mod tests {
             http_version_tag: 1,
             request_flags: 0,
             _pad: 0,
+            path_params_len: 0,
             handler_id: 42,
             correlation_id: 1,
             path_offset: 0,
@@ -2199,6 +2276,7 @@ mod tests {
             http_version_tag: 1,
             request_flags: 0,
             _pad: 0,
+            path_params_len: 0,
             handler_id: 42,
             correlation_id: 99,
             path_offset: 4,
@@ -2247,6 +2325,7 @@ mod tests {
                 http_version_tag: 1,
                 request_flags: 0,
                 _pad: 0,
+                path_params_len: 0,
                 handler_id: i as u64,
                 correlation_id: i as u64 + 1000,
                 path_offset: 0,
@@ -2272,6 +2351,55 @@ mod tests {
             assert_eq!(deserialized.node(i).handler_id, i as u64);
             assert_eq!(deserialized.node(i).correlation_id, i as u64 + 1000);
         }
+    }
+
+    #[test]
+    fn shm_batch_writer_places_path_params_after_each_body() {
+        let params = encode_path_params([("tenant", "red"), ("id", "a%2Fb")]);
+        let node = |params_len: usize, body: &[u8]| TransportNode {
+            path_len: 4,
+            headers_len: 0,
+            body_len: body.len() as u32,
+            path_params_len: params_len as u32,
+            ..Default::default()
+        };
+        let mut writer = ShmBatchWriter {
+            nodes: vec![node(params.len(), b"body"), node(0, b"xy")],
+            components: vec![b"/one", b"body", &params, b"/two", b"xy"],
+            flags: 0,
+        };
+        let mut wire = vec![0u8; writer.serialized_size()];
+        writer.serialize_into(&mut wire);
+
+        let snap = BatchSnapshot::deserialize_from(&wire).expect("deserialize");
+        assert_eq!(size_of::<TransportNode>(), 56);
+        assert_eq!(snap.body(0), b"body");
+        assert_eq!(snap.path_params_raw(0), params.as_ref());
+        assert_eq!(snap.path(1), "/two");
+        assert_eq!(snap.body(1), b"xy");
+        assert!(snap.path_params_raw(1).is_empty());
+        let decoded: Vec<(&[u8], &[u8])> = iter_raw_headers(snap.path_params_raw(0)).collect();
+        assert_eq!(
+            decoded,
+            vec![(&b"tenant"[..], &b"red"[..]), (&b"id"[..], &b"a%2Fb"[..])]
+        );
+    }
+
+    #[test]
+    fn path_params_past_the_slab_are_rejected() {
+        let node = TransportNode {
+            path_len: 2,
+            body_offset: 2,
+            body_len: 2,
+            path_params_len: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            BatchSnapshot::validate_nodes(&[node], 4),
+            Err(TransportError::CorruptSegment("path params out of bounds"))
+        ));
+        assert!(BatchSnapshot::validate_nodes(&[node], 5).is_ok());
+        assert!(encode_path_params(std::iter::empty()).is_empty());
     }
 
     #[test]
@@ -2438,6 +2566,7 @@ mod tests {
             http_version_tag: 1,
             request_flags: 0,
             _pad: 0,
+            path_params_len: 0,
             handler_id: 7,
             correlation_id: 100,
             path_offset: 0,
@@ -2499,6 +2628,7 @@ mod tests {
                 http_version_tag: 1,
                 request_flags: 0,
                 _pad: 0,
+                path_params_len: 0,
                 handler_id: i,
                 correlation_id: i + 1_000_000,
                 path_offset: 0,

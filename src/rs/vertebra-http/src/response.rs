@@ -554,6 +554,7 @@ async fn dispatch_request_inner(
     };
 
     let handler_id = route_match.handler_id;
+    let path_params = route_match.encoded_params();
     debug!(handler_id, method = %method, path, "routed request");
 
     // 2. Collect bounded body and optionally decompress Content-Encoding.
@@ -740,6 +741,7 @@ async fn dispatch_request_inner(
         path_and_query,
         headers_mp,
         body: body_bytes,
+        path_params,
         reply: reply_tx,
     };
 
@@ -1227,6 +1229,7 @@ fn build_zpage_pending(path: &'static str) -> (PendingRequest, oneshot::Receiver
         path_and_query: PathAndQuery::from_static(path),
         headers_mp: Bytes::new(),
         body: Bytes::new(),
+        path_params: Bytes::new(),
         reply: tx,
     };
     (pending, rx)

@@ -155,6 +155,20 @@ pub struct RouteMatch<'a> {
     pub params: matchit::Params<'a, 'a>,
 }
 
+impl RouteMatch<'_> {
+    /// Encode the matched path parameters for the worker transport.
+    ///
+    /// Mounted sub-application catch-alls return an empty buffer: the mounted protocol
+    /// adapter reads the path itself and has no use for the `rest` capture.
+    #[inline]
+    pub fn encoded_params(&self) -> bytes::Bytes {
+        if self.params.is_empty() || self.handler_id & MOUNT_HANDLER_BASE == MOUNT_HANDLER_BASE {
+            return bytes::Bytes::new();
+        }
+        vertebra_core::transport::encode_path_params(self.params.iter())
+    }
+}
+
 /// Method-tag-indexed immutable router.
 pub struct Router {
     standard: [Option<MatchitRouter<HandlerId>>; 9],

@@ -739,6 +739,7 @@ impl BatchBridge {
                 http_version_tag: req.http_version_tag,
                 request_flags: 0,
                 _pad: 0,
+                path_params_len: 0,
                 handler_id: req.handler_id,
                 correlation_id: req.correlation_id,
                 path_offset: path_off,
@@ -1491,7 +1492,7 @@ mod tests {
             bytes::Bytes::from_static(b"stream=0"),
             headers_raw.clone(),
             payload.clone(),
-            bytes::Bytes::from_static(b"id\x0042"),
+            crate::transport::encode_path_params([("id", "42")]),
         );
 
         bridge.submit_inprocess_batch(vec![req]).unwrap();
@@ -1506,7 +1507,7 @@ mod tests {
         assert_eq!(snap.headers_raw(0), headers_raw.as_ref());
         assert_eq!(snap.body(0).len(), 2 * 1024 * 1024);
         assert_eq!(snap.body_bytes_owned(0), payload);
-        assert_eq!(snap.path_params_raw(0), b"id\x0042");
+        assert_eq!(snap.path_params_raw(0), b"\x02id\x02\x0042");
 
         let mut wire = vec![0u8; snap.serialized_size()];
         let written = snap.serialize_into(&mut wire);
@@ -1515,6 +1516,7 @@ mod tests {
         assert_eq!(roundtripped.path(0), "/large");
         assert_eq!(roundtripped.query(0), Some("stream=0"));
         assert_eq!(roundtripped.body(0).len(), 2 * 1024 * 1024);
+        assert_eq!(roundtripped.path_params_raw(0), b"\x02id\x02\x0042");
 
         bridge
             .submit_response(BridgeResponse {

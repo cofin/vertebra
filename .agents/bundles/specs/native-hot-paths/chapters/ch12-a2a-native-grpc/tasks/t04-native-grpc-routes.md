@@ -138,8 +138,17 @@ Done. `src/py/vertebra/extensions/grpc/routes.py` exports `grpc_unary_route`, `g
 
 Verification: `pytest test_grpc_service.py test_runner.py` (all pass; 12 new route tests and 4 dispatch tests including the Rust native return path), ruff, mypy, and pyright clean on `extensions/grpc` and `_dispatch.py`. `routes.py` imports no `grpc` module. Live: `test_native_route_unary_and_error_trailers` and `test_native_route_stream_ends_with_ok_trailers` pass against vertebra-server over h2c in both topologies.
 
-Measured (debug extension, Python no-op stream sink, 50,000 calls, best of 5, load average 11–12): native `grpc_unary_route` echo 12.1 µs per call; `GrpcServiceRegistry.handle_asgi` 4.9–5.0 µs per call. The acceptance check fails under this harness: the native path pays two Python sink callbacks per call (GIL re-attach and list building), while the ASGI path's `send` is a no-op coroutine. Under the same sink `reply` alone is about 5.4 µs. The production comparison belongs to t07's live benchmark.
+Measured (`scratchpad/ch12/t04_bench2.py`, protobuf `StringValue` echo, 50,000 calls, best of 5, load average 7–14). The native no-op sink is the existing test-only `_sse_capture(True, record=False)` in `vertebra-py/src/sse.rs`, which installs a Rust stream sink that accepts and drops each frame; a captured run confirms one message frame and one trailers frame per call.
 
-- Remaining: the acceptance comparison. With the Python no-op sink, the native route pays two sink callbacks per call that the ASGI path does not, so the harness cannot show the native path's cost. Time both paths with a native no-op stream sink (or through the live server) and record them here; the native route must be faster. The route helpers are in `9ca1c7e4`.
+| Build | Sink | `grpc_unary_route` | `GrpcServiceRegistry.handle_asgi` |
+| --- | --- | --- | --- |
+| Release | Native no-op | 1.31 µs | 4.87 µs |
+| Release | Python no-op (`_set_stream_sink`) | 1.75 µs | 4.86 µs |
+| Debug | Native no-op | 9.10 µs | 4.79 µs |
+| Debug | Python no-op | 12.12 µs | 4.79 µs |
+
+The native route is 3.7 times faster than `handle_asgi` on the release build. The earlier 12.1 µs reading came from the debug build: the route's Rust frame encoding and GIL hand-offs run unoptimized there, while the ASGI path is pure Python and costs the same in both builds. The Python sink adds about 0.45 µs per call (two callbacks that re-attach the GIL and build header lists).
+
+- Remaining: none. The route helpers are in `9ca1c7e4`.
 
 [^chapter-spec]: [Chapter spec](../spec.md).

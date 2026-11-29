@@ -873,3 +873,25 @@ def test_sse_hub_ready_reflects_stream_sink_registration() -> None:
         assert sse_hub_ready() is True
     finally:
         _sse_capture(False)
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        (None, {}),
+        ({}, {}),
+        ({"tenant": "red", "task_segment": "t%3A1:cancel"}, {"tenant": "red", "task_segment": "t%3A1:cancel"}),
+        ({"name": "café"}, {"name": "café"}),
+    ],
+)
+def test_request_path_params_round_trip_through_the_slab(
+    params: dict[str, str] | None, expected: dict[str, str]
+) -> None:
+    """`Request.path_params` returns a fresh dict of the carried parameters, beside the body."""
+    request = Request.from_parts("POST", "/rest/red/tasks/x?view=1", b"payload", path_params=params)
+    first = request.path_params
+    assert first == expected
+    first["mutated"] = "yes"
+    assert request.path_params == expected
+    assert request.body == b"payload"
+    assert request.query == "view=1"

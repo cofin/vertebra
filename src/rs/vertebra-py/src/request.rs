@@ -7,7 +7,9 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
-use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
+use vertebra_core::transport::{
+    BatchSnapshot, encode_headers_compact, encode_path_params, iter_raw_headers,
+};
 
 use crate::asgi::AsgiScope;
 use crate::headers::Headers;
@@ -86,9 +88,10 @@ impl Request {
     ///
     /// Header names are lowercased, as the HTTP/1.1, HTTP/2, and HTTP/3 ingress delivers
     /// them, so `headers` keys are lowercase for every request. `tls=True` marks the
-    /// request as received over TLS, so its protocol scopes report `https`.
+    /// request as received over TLS, so its protocol scopes report `https`. `path_params`
+    /// stands in for the parameters the ingress router matches.
     #[staticmethod]
-    #[pyo3(signature = (method, path, body=None, request_id=1, handler_id=1, headers=None, *, tls=false))]
+    #[pyo3(signature = (method, path, body=None, request_id=1, handler_id=1, headers=None, *, tls=false, path_params=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         py: Python<'_>,
@@ -99,6 +102,7 @@ impl Request {
         handler_id: u64,
         headers: Option<Bound<'_, PyAny>>,
         tls: bool,
+        path_params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let body_bytes = match body {
             Some(b) => crate::response::extract_buffer_bytes(py, b)?,
@@ -115,7 +119,20 @@ impl Request {
             encode_headers_compact(&raw_pairs)
         };
 
-        let snapshot = SyntheticRequest::build_with_flags(
+        let raw_params = match path_params {
+            Some(params) => {
+                let pairs = params
+                    .iter()
+                    .map(|(name, value)| {
+                        Ok((name.extract::<String>()?, value.extract::<String>()?))
+                    })
+                    .collect::<PyResult<Vec<(String, String)>>>()?;
+                encode_path_params(pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+            }
+            None => Bytes::new(),
+        };
+
+        let snapshot = SyntheticRequest::build_with_path_params(
             method,
             path,
             None,
@@ -129,6 +146,7 @@ impl Request {
             } else {
                 0
             },
+            &raw_params,
         );
 
         Ok(Self::new(snapshot, 0))
@@ -304,6 +322,22 @@ impl Request {
     #[getter]
     fn headers(&self) -> Headers {
         self.get_headers()
+    }
+
+    /// Path parameters the ingress router matched, as a new `dict` per access.
+    ///
+    /// Values are percent-encoded exactly as they appear in `path`. Mounted
+    /// sub-application routes and requests built without parameters return `{}`.
+    #[getter]
+    fn path_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let params = PyDict::new(py);
+        for (name, value) in iter_raw_headers(self.batch.path_params_raw(self.index)) {
+            params.set_item(
+                PyString::new(py, &String::from_utf8_lossy(name)),
+                PyString::new(py, &String::from_utf8_lossy(value)),
+            )?;
+        }
+        Ok(params)
     }
 
     /// Return a lazy ASGI scope backed by this request's snapshot slot.

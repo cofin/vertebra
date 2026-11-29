@@ -4,6 +4,7 @@ import asyncio
 import base64
 import textwrap
 import time
+import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -15,6 +16,7 @@ from a2a.types.a2a_pb2_grpc import A2AServiceStub
 from google.protobuf import empty_pb2
 
 from tests.integration.server.conftest import LiveServerHandle, launch_vertebra_server
+from vertebra.utils.serializers import decode_json
 
 pytestmark = pytest.mark.anyio
 
@@ -109,7 +111,7 @@ _A2A_GRPC_APP_MODULE = textwrap.dedent(
         AgentPluginConfig(
             mcp=None,
             a2a=A2AConfig(agent_card=AgentCard(name="grpc-ingress"), allow_insecure_webhooks=True),
-            a2a_bindings=A2ABindingsConfig(grpc_ingress=True, grpc_require_auth=True),
+            a2a_bindings=A2ABindingsConfig(grpc_ingress=True, grpc_require_auth=True, http_json_path="/a2a/http"),
             identity_source=CallableIdentitySource(resolver=resolve),
         )
     )
@@ -206,6 +208,30 @@ async def test_ingress_unary_send_and_get_task(stub: Any) -> None:
         proto.GetTaskRequest(id=sent.task.id, tenant="stock"), metadata=_ALICE, timeout=_TIMEOUT
     )
     assert fetched.id == sent.task.id
+
+
+async def test_http_json_routes_read_router_matched_path_params(
+    stub: Any, live_a2a_grpc_server: LiveServerHandle
+) -> None:
+    """HTTP+JSON task routes resolve the tenant and task id the ingress router captured, in both topologies."""
+    sent = await stub.SendMessage(_send("plain-rest"), metadata=_ALICE, timeout=_TIMEOUT)
+    task_id = sent.task.id
+    base = f"http://{live_a2a_grpc_server.host}:{live_a2a_grpc_server.port}/a2a/http"
+
+    def get(path: str) -> tuple[int, bytes]:
+        request = urllib.request.Request(base + path, headers=dict(_ALICE))
+        try:
+            with urllib.request.urlopen(request, timeout=_TIMEOUT) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    for path in (f"/stock/tasks/{task_id}", f"/stock/tasks/{task_id.replace('-', '%2D')}"):
+        status, body = await asyncio.to_thread(get, path)
+        assert status == 200, (path, body)
+        assert decode_json(body)["id"] == task_id
+    status, _ = await asyncio.to_thread(get, f"/stock/tasks/{task_id}:archive")
+    assert status == 404
 
 
 async def test_ingress_scopes_tasks_to_caller(stub: Any) -> None:

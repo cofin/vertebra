@@ -342,6 +342,7 @@ fn tiered_ring_set_default_absorbs_256_burst_active_mask_and_zero_copy_drain() {
         http_version_tag: 1,
         request_flags: 0,
         _pad: 0,
+        path_params_len: 0,
         handler_id: 99,
         correlation_id: 777,
         path_offset: 0,

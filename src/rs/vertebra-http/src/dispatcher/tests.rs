@@ -49,6 +49,7 @@ async fn direct_mode_sends_batch() {
             path_and_query: PathAndQuery::from_static("/test"),
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
+            path_params: bytes::Bytes::new(),
             reply: reply_tx,
         }],
     };
@@ -75,6 +76,7 @@ async fn direct_mode_fnf_has_no_reply() {
             path_and_query: PathAndQuery::from_static("/fire"),
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
+            path_params: bytes::Bytes::new(),
             reply: reply_tx,
         }],
     };
@@ -113,6 +115,7 @@ async fn shm_dispatcher_round_robin() {
                 path_and_query: path_str.parse().unwrap(),
                 headers_mp: bytes::Bytes::new(),
                 body: bytes::Bytes::new(),
+                path_params: bytes::Bytes::new(),
                 reply: reply_tx,
             }],
         };
@@ -154,6 +157,7 @@ async fn shm_dispatcher_complete_through_correlation() {
             path_and_query: PathAndQuery::from_static("/hello"),
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
+            path_params: bytes::Bytes::new(),
             reply: reply_tx,
         }],
     };
@@ -207,6 +211,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
             path_and_query: PathAndQuery::from_static("/batch"),
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::from_static(b"payload"),
+            path_params: bytes::Bytes::new(),
             reply: tx,
         });
         rxs.push(rx);
@@ -262,6 +267,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
             path_and_query: PathAndQuery::from_static("/warm"),
             headers_mp: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
+            path_params: bytes::Bytes::new(),
             reply: tx,
         }],
     });
@@ -317,6 +323,7 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
                 path_and_query: PathAndQuery::from_static("/sticky"),
                 headers_mp: bytes::Bytes::new(),
                 body: bytes::Bytes::new(),
+                path_params: bytes::Bytes::new(),
                 reply: tx,
             },
             rx,
@@ -396,6 +403,7 @@ fn make_pending_request(
             path_and_query: PathAndQuery::from_static(path),
             headers_mp: bytes::Bytes::new(),
             body,
+            path_params: bytes::Bytes::new(),
             reply: tx,
         },
         rx,
@@ -953,6 +961,79 @@ fn shm_dispatch_carries_tls_into_each_transport_node() {
     assert_eq!(
         seen,
         vec![("/plain".to_owned(), false), ("/secure".to_owned(), true)]
+    );
+}
+
+#[test]
+fn shm_dispatch_carries_router_path_params_after_each_body() {
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+    use vertebra_core::transport::{BatchSnapshot, encode_path_params, iter_raw_headers};
+
+    let params = encode_path_params([("tenant", "red"), ("task_id", "t%3A1")]);
+    let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 64);
+    let (mut targeted, _targeted_rx) =
+        make_pending_request(3, "/rest/red/tasks/t%3A1", bytes::Bytes::from_static(b"{}"));
+    targeted.path_params = params.clone();
+    shm.dispatch_to_worker(0, targeted)
+        .expect("targeted dispatch");
+    let view = pair.request_ring.try_recv_view().expect("targeted request");
+    let snap = BatchSnapshot::from_mpmc_slot(view).unwrap();
+    assert_eq!(snap.body(0), b"{}");
+    assert_eq!(snap.path_params_raw(0), params.as_ref());
+
+    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 64);
+    let (mut first, _rx1) = make_pending_request(
+        4,
+        "/rest/red/tasks/t%3A1?view=full",
+        bytes::Bytes::from_static(b"one"),
+    );
+    first.path_params = params.clone();
+    let (second, _rx2) = make_pending_request(5, "/plain", bytes::Bytes::from_static(b"two"));
+    let (mut third, _rx3) = make_pending_request(6, "/items/9", bytes::Bytes::new());
+    third.path_params = encode_path_params([("item", "9")]);
+    let mut requests = vec![first, second, third];
+    assert_eq!(dispatcher.dispatch_requests(&mut requests), 3);
+
+    let mut seen = Vec::new();
+    while let Ok(view) = pair.request_ring.try_recv_view() {
+        let snap = BatchSnapshot::from_mpmc_slot(view).unwrap();
+        for index in 0..snap.len() {
+            let decoded: Vec<(String, String)> = iter_raw_headers(snap.path_params_raw(index))
+                .map(|(name, value)| {
+                    (
+                        String::from_utf8(name.to_vec()).unwrap(),
+                        String::from_utf8(value.to_vec()).unwrap(),
+                    )
+                })
+                .collect();
+            seen.push((
+                snap.node(index).handler_id,
+                snap.path(index).to_owned(),
+                snap.body(index).to_vec(),
+                decoded,
+            ));
+        }
+    }
+    seen.sort();
+    let pair_of = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    assert_eq!(
+        seen,
+        vec![
+            (
+                4,
+                "/rest/red/tasks/t%3A1".to_owned(),
+                b"one".to_vec(),
+                vec![pair_of("tenant", "red"), pair_of("task_id", "t%3A1")],
+            ),
+            (5, "/plain".to_owned(), b"two".to_vec(), Vec::new()),
+            (
+                6,
+                "/items/9".to_owned(),
+                Vec::new(),
+                vec![pair_of("item", "9")]
+            ),
+        ]
     );
 }
 

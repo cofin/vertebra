@@ -77,6 +77,7 @@ struct StagedShmRequest {
     path_and_query: http::uri::PathAndQuery,
     headers_mp: bytes::Bytes,
     body: bytes::Bytes,
+    path_params: bytes::Bytes,
 }
 
 /// Reusable per-batcher scratch storage for `ShmDispatcher` to avoid per-batch heap allocations.
@@ -239,6 +240,7 @@ impl ShmDispatcher {
             path_and_query,
             headers_mp,
             body,
+            path_params,
             reply,
         } = req;
 
@@ -249,6 +251,7 @@ impl ShmDispatcher {
             query: query_str,
             headers_mp: &headers_mp,
             body: &body,
+            path_params: &path_params,
         });
         let max_payload = worker.ring_pair.request_ring.payload_capacity();
         if batch_snapshot_serialized_size(1, req_slab_bytes) > max_payload {
@@ -286,6 +289,7 @@ impl ShmDispatcher {
             http_version_tag,
             request_flags: vertebra_core::transport::node_request_flags(req_flags),
             _pad: 0,
+            path_params_len: path_params.len() as u32,
             handler_id,
             correlation_id,
             path_offset: 0,
@@ -298,13 +302,16 @@ impl ShmDispatcher {
             body_len: body.len() as u32,
         };
 
-        let mut components = Vec::with_capacity(4);
+        let mut components = Vec::with_capacity(5);
         components.push(path_str.as_bytes());
         if let Some(q) = query_str {
             components.push(q.as_bytes());
         }
         components.push(headers_mp.as_ref());
         components.push(body.as_ref());
+        if !path_params.is_empty() {
+            components.push(path_params.as_ref());
+        }
 
         let mut writer = ShmBatchWriter {
             nodes: vec![node],
@@ -598,6 +605,7 @@ impl ShmDispatcher {
                     path_and_query,
                     headers_mp,
                     body,
+                    path_params,
                     reply,
                 } = req;
 
@@ -608,6 +616,7 @@ impl ShmDispatcher {
                     query: query_str,
                     headers_mp: &headers_mp,
                     body: &body,
+                    path_params: &path_params,
                 });
 
                 let is_fnf = (req_flags & flags::FIRE_AND_FORGET) != 0;
@@ -662,6 +671,7 @@ impl ShmDispatcher {
                     http_version_tag,
                     request_flags: vertebra_core::transport::node_request_flags(req_flags),
                     _pad: 0,
+                    path_params_len: path_params.len() as u32,
                     handler_id,
                     correlation_id,
                     path_offset: 0,
@@ -680,6 +690,7 @@ impl ShmDispatcher {
                     path_and_query,
                     headers_mp,
                     body,
+                    path_params,
                 });
             }
         }
@@ -741,6 +752,9 @@ impl ShmDispatcher {
                 }
                 components.push(item.headers_mp.as_ref());
                 components.push(item.body.as_ref());
+                if !item.path_params.is_empty() {
+                    components.push(item.path_params.as_ref());
+                }
             }
             let mut writer = ShmBatchWriter {
                 nodes,
@@ -1085,6 +1099,7 @@ mod tests {
                 path_and_query: PathAndQuery::from_static(path),
                 headers_mp: Bytes::new(),
                 body: Bytes::from_static(b"payload"),
+                path_params: bytes::Bytes::new(),
                 reply: tx,
             },
             rx,

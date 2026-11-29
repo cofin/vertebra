@@ -456,10 +456,11 @@ class A2AHttpHandler:
             )
             return response if isinstance(response, tuple) else await response
 
-        def rest_endpoint(resolve_rest: Callable[[str], _RestRoute | None]) -> Callable[..., Awaitable[HttpResponse]]:
+        def rest_endpoint(
+            resolve_rest: Callable[[Mapping[str, str]], _RestRoute | None],
+        ) -> Callable[..., Awaitable[HttpResponse]]:
             async def operation(request: Request) -> HttpResponse:
-                raw_path, _, raw_query = request.path.partition("?")
-                rest = resolve_rest(raw_path)
+                rest = resolve_rest(request.path_params)
                 if rest is None:
                     return _NOT_FOUND
                 headers = request.headers.as_dict()
@@ -468,9 +469,9 @@ class A2AHttpHandler:
                 if current is not None and inline_allowed and name in _INLINE_REST:
                     context: AgentContext | None = current
                 else:
-                    context = await resolve(request, headers, raw_path, False, rest)
+                    context = await resolve(request, headers, request.path, False, rest)
                 return await self._handle_rest(
-                    name, headers, request.body or b"", request.query or raw_query, fields, tenant, context
+                    name, headers, request.body or b"", request.query or "", fields, tenant, context
                 )
 
             return operation
@@ -682,62 +683,66 @@ class A2AHttpHandler:
             return None
         return name, {"taskId": _unquoted(task_segment), "id": _unquoted(config_id)}, tenant
 
-    def _rest_resolver(self, method: str, template: str) -> Callable[[str], _RestRoute | None]:
-        """Return a resolver for one registered HTTP+JSON route template.
+    def _rest_resolver(self, method: str, template: str) -> Callable[[Mapping[str, str]], _RestRoute | None]:
+        """Return a resolver that reads one HTTP+JSON route's fields from router-matched path parameters.
 
-        The router has already matched the template, so the resolver reads path fields at fixed
-        segment positions and checks only the task verb and the segments a parameter can absorb.
+        The ingress router has matched the template and captured each `{name}` segment as it appears
+        in the request path, so the resolver only splits the task verb and unquotes the values. A
+        request without the template's parameters resolves to `None`.
         """
         assert self._rest_lead is not None
-        lead_len = len(self._rest_lead)
-        segments = template[lead_len:].split("/")
+        segments = template[len(self._rest_lead) :].split("/")
         has_tenant = segments[0] == "{tenant}"
-        base = 1 if has_tenant else 0
-        count = len(segments) - base
-        head = segments[base]
-
-        def tenant_of(parts: list[str]) -> str:
-            return _unquoted(parts[0]) if has_tenant else ""
+        tenant_key = "tenant" if has_tenant else ""
+        count = len(segments) - 1 if has_tenant else len(segments)
 
         if count == 1:
-            name = _REST_SINGLE[(method, head)]
+            name = _REST_SINGLE[(method, segments[-1])]
             if not has_tenant:
                 fixed: _RestRoute = (name, {}, "")
-                return lambda _path: fixed
+                return lambda _params: fixed
 
-            def single(path: str) -> _RestRoute | None:
-                tenant = path[lead_len:].partition("/")[0]
-                return (name, {}, _unquoted(tenant)) if tenant else None
+            def single(params: Mapping[str, str]) -> _RestRoute | None:
+                tenant = params.get("tenant")
+                if not tenant:
+                    return None
+                return name, {}, unquote(tenant) if "%" in tenant else tenant
 
             return single
         if count == 2:
+            verbs = {
+                (":" + verb if verb else ""): name
+                for (verb_method, verb), name in _REST_TASK.items()
+                if verb_method == method
+            }
 
-            def task(path: str) -> _RestRoute | None:
-                parts = path[lead_len:].split("/")
-                if len(parts) != base + 2:
+            def task(params: Mapping[str, str]) -> _RestRoute | None:
+                segment = params.get("task_segment", "")
+                task_id = segment.partition(":")[0]
+                name = verbs.get(segment[len(task_id) :])
+                if name is None or not task_id:
                     return None
-                task_id, colon, verb = parts[base + 1].partition(":")
-                name = _REST_TASK.get((method, verb))
-                if name is None or not task_id or (colon and not verb) or ":" in verb:
-                    return None
-                return name, {"id": _unquoted(task_id)}, tenant_of(parts)
+                tenant = params.get(tenant_key, "")
+                return (
+                    name,
+                    {"id": unquote(task_id) if "%" in task_id else task_id},
+                    unquote(tenant) if "%" in tenant else tenant,
+                )
 
             return task
         name = _REST_CONFIGS[(method, count)]
 
-        def configs(path: str) -> _RestRoute | None:
-            parts = path[lead_len:].split("/")
-            if len(parts) != base + count:
-                return None
-            task_id = parts[base + 1]
+        def configs(params: Mapping[str, str]) -> _RestRoute | None:
+            task_id = params.get("task_id", "")
             if not task_id or ":" in task_id:
                 return None
+            tenant = _unquoted(params.get(tenant_key, ""))
             if count == 3:
-                return name, {"taskId": _unquoted(task_id)}, tenant_of(parts)
-            config_id = parts[base + 3]
+                return name, {"taskId": _unquoted(task_id)}, tenant
+            config_id = params.get("config_id")
             if not config_id:
                 return None
-            return name, {"taskId": _unquoted(task_id), "id": _unquoted(config_id)}, tenant_of(parts)
+            return name, {"taskId": _unquoted(task_id), "id": _unquoted(config_id)}, tenant
 
         return configs
 
