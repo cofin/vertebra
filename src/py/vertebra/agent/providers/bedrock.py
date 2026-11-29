@@ -263,6 +263,7 @@ class BedrockProvider:
                 continue
             role = "assistant" if message.role == "assistant" else "user"
             replay = message.provider_replay
+            content: list[dict[str, Any]]
             if (
                 role == "assistant"
                 and replay is not None

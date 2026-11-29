@@ -11,6 +11,7 @@ import signal
 from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra._vertebra import (
@@ -520,9 +521,8 @@ class Worker:
                 logger.exception("Failed to resolve mount %r target %r", prefix, app_obj)
                 raise WorkerStartupError(prefix, "import") from exc
             if was_lazy:
-                from vertebra.cli.plugin_registry import ensure_vertebra_integration
-
-                ensure_vertebra_integration(resolved_obj, native=native_mode)
+                integrations = import_module("vertebra.cli.plugin_registry")
+                integrations.ensure_vertebra_integration(resolved_obj, native=native_mode)
             resolved_mounts.append((prefix, resolved_obj, protocol))
         resolved_mount_protocols = [
             detect_interface(app_obj, configured=configured_iface) if protocol == "auto" else protocol

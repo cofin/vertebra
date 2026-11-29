@@ -215,6 +215,7 @@ class AnthropicProvider:
             if role == "system":
                 continue
             replay = message.provider_replay
+            content: list[dict[str, Any]]
             if role == "tool":
                 role = "user"
                 content = [self._tool_output(message)]

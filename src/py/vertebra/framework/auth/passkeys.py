@@ -348,6 +348,10 @@ class PasskeyService:
     def __init__(self, config: PasskeyConfig, store: PasskeyStore, *, clock: Callable[[], float] = time.time) -> None:
         """Use the optional WebAuthn verifier and the caller's persistence backend."""
         self._webauthn = ensure_module("webauthn", extra="passkeys", install_package="webauthn")
+        self._webauthn_types = ensure_module("webauthn.helpers.structs", extra="passkeys", install_package="webauthn")
+        self._invalid_proof: type[Exception] = ensure_module(
+            "webauthn.helpers.exceptions", extra="passkeys", install_package="webauthn"
+        ).WebAuthnException
         self._config = config
         self._store = store
         self._clock = clock
@@ -364,12 +368,6 @@ class PasskeyService:
         self, principal: Principal, origin: str, *, binding: str, user_name: str, display_name: str | None = None
     ) -> PasskeyRegistrationStart:
         """Issue creation options to an already authenticated account."""
-        from webauthn.helpers.structs import (
-            AuthenticatorSelectionCriteria,
-            ResidentKeyRequirement,
-            UserVerificationRequirement,
-        )
-
         if not principal.subject or not user_name.strip():
             raise PasskeyError("Passkey registration requires an authenticated account and user name")
         grant = self._challenge("registration", origin, binding, principal.tenant_id, principal.subject)
@@ -383,10 +381,10 @@ class PasskeyService:
             user_id=user_handle,
             challenge=grant.challenge,
             timeout=self._config.challenge_ttl_seconds * 1000,
-            authenticator_selection=AuthenticatorSelectionCriteria(
-                resident_key=ResidentKeyRequirement.REQUIRED,
+            authenticator_selection=self._webauthn_types.AuthenticatorSelectionCriteria(
+                resident_key=self._webauthn_types.ResidentKeyRequirement.REQUIRED,
                 require_resident_key=True,
-                user_verification=UserVerificationRequirement.REQUIRED,
+                user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
             ),
         )
         result = decode_json(self._webauthn.options_to_json(options), type=_CreationOptions)
@@ -398,8 +396,6 @@ class PasskeyService:
         self, challenge_id: str, credential: PasskeyRegistrationCredential, principal: Principal, *, binding: str
     ) -> PasskeyCredential:
         """Consume a registration grant, verify attestation, then insert the credential."""
-        from webauthn.helpers.exceptions import WebAuthnException
-
         grant = await self._consume(challenge_id, "registration", binding, principal.tenant_id, principal.subject)
         if grant.user_handle is None:
             raise PasskeyError("Passkey challenge is invalid or expired")
@@ -416,7 +412,7 @@ class PasskeyService:
                     require_user_verification=True,
                 )
             )
-        except (WebAuthnException, ValueError, TypeError):
+        except (self._invalid_proof, ValueError, TypeError):
             raise PasskeyError("Passkey registration proof is invalid") from None
         if verified.credential_id != credential_id:
             raise PasskeyError("Passkey registration proof is invalid")
@@ -440,14 +436,12 @@ class PasskeyService:
         self, origin: str, *, binding: str, tenant_id: str | None = None, subject: str | None = None
     ) -> PasskeyAuthenticationStart:
         """Issue assertion options for discoverable sign-in within the selected tenant."""
-        from webauthn.helpers.structs import UserVerificationRequirement
-
         grant = self._challenge("authentication", origin, binding, tenant_id, subject)
         options = self._webauthn.generate_authentication_options(
             rp_id=grant.rp_id,
             challenge=grant.challenge,
             timeout=self._config.challenge_ttl_seconds * 1000,
-            user_verification=UserVerificationRequirement.REQUIRED,
+            user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
         )
         result = decode_json(self._webauthn.options_to_json(options), type=_RequestOptions)
         await self._store.put_challenge(grant, now=self._clock())
@@ -464,8 +458,6 @@ class PasskeyService:
         subject: str | None = None,
     ) -> Principal:
         """Verify a single-use assertion and return the stored subject and tenant."""
-        from webauthn.helpers.exceptions import WebAuthnException
-
         grant = await self._consume(challenge_id, "authentication", binding, tenant_id, subject)
         try:
             _validate_client_data(assertion.response.client_data_json)
@@ -494,7 +486,7 @@ class PasskeyService:
                     require_user_verification=True,
                 )
             )
-        except (WebAuthnException, ValueError, TypeError):
+        except (self._invalid_proof, ValueError, TypeError):
             raise PasskeyError("Passkey assertion is invalid") from None
         if verified.credential_device_type.value != saved.device_type:
             raise PasskeyError("Passkey assertion is invalid")

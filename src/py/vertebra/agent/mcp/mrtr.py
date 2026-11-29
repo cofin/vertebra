@@ -69,12 +69,15 @@ class MCPContinuationStore(Protocol):
 
     def save(self, identifier: str, record: MCPContinuationRecord, now: float) -> bool:
         """Insert a grant if capacity is available."""
+        ...
 
     def get(self, identifier: str) -> MCPContinuationRecord | None:
         """Inspect a grant before validating input responses."""
+        ...
 
     def take(self, identifier: str, now: float) -> bool:
         """Remove a non-expired grant exactly once."""
+        ...
 
 
 class _MemoryStore:

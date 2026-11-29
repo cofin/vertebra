@@ -34,7 +34,11 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope
+from vertebra._vertebra import Response as NativeResponse
+from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.controllers import mcp_tool
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.protocol import modern_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.extensions.alchemy import (
@@ -87,7 +91,7 @@ from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.server._channels import ChannelBus
 from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._fastpath_core import CompiledRouteBase, get_attached_fastpath
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from tests.unit.conftest import Resp3FakeServer
@@ -417,48 +421,43 @@ async def test_starlette_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
     mcp_app = getattr(app.state, "mcp_app", None)
     assert isinstance(mcp_app, AsgiMCPApp)
 
-    proto_discover = AsgiProtocol(b'{"jsonrpc":"2.0","id":1,"method":"server/discover"}')
-    scope_discover = AsgiScope.from_parts(
-        method="POST",
-        path="/mcp",
-        headers=[(b"content-type", b"application/json")],
-        body=b'{"jsonrpc":"2.0","id":1,"method":"server/discover"}',
-    )
-    await mcp_app(scope_discover, proto_discover.receive, proto_discover.send)
-    resp_discover = proto_discover.take_response()
+    async def post(
+        method: str, *, request_id: int | None = 1, extra_headers: dict[str, str] | None = None
+    ) -> NativeResponse:
+        params: dict[str, Any] = {"_meta": modern_request_meta()}
+        if request_id is None:
+            params["requestId"] = 1
+        frame: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request_id is not None:
+            frame["id"] = request_id
+        headers = {**mcp_request_headers(frame), **(extra_headers or {})}
+        body = encode_json_bytes(frame)
+        protocol = AsgiProtocol(body)
+        scope = AsgiScope.from_parts(
+            method="POST",
+            path="/mcp",
+            headers=[(key.lower().encode(), value.encode()) for key, value in headers.items()],
+            body=body,
+        )
+        await mcp_app(scope, protocol.receive, protocol.send)
+        return protocol.take_response()
+
+    resp_discover = await post("server/discover")
     assert resp_discover.status == 200
-    body_discover = decode_json(resp_discover.body)
-    assert body_discover["result"]["protocolVersion"] == "2026-07-28"
-    assert body_discover["result"]["_meta"]["resultType"] == "server/discover"
+    result = decode_json(resp_discover.body)["result"]
+    assert MCP_PROTOCOL_VERSION in result["supportedVersions"]
+    assert result["resultType"] == "complete"
 
     proto_get = AsgiProtocol(b"")
-    scope_get = AsgiScope.from_parts(method="GET", path="/mcp")
-    await mcp_app(scope_get, proto_get.receive, proto_get.send)
+    await mcp_app(AsgiScope.from_parts(method="GET", path="/mcp"), proto_get.receive, proto_get.send)
     assert proto_get.take_response().status == 405
 
-    proto_origin = AsgiProtocol(b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
-    scope_origin = AsgiScope.from_parts(
-        method="POST",
-        path="/mcp",
-        headers=[
-            (b"content-type", b"application/json"),
-            (b"host", b"api.example.com"),
-            (b"origin", b"https://evil.example.com"),
-        ],
-        body=b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
+    resp_origin = await post(
+        "tools/list", request_id=2, extra_headers={"host": "api.example.com", "origin": "https://evil.example.com"}
     )
-    await mcp_app(scope_origin, proto_origin.receive, proto_origin.send)
-    assert proto_origin.take_response().status == 403
+    assert resp_origin.status == 403
 
-    proto_notify = AsgiProtocol(b'{"jsonrpc":"2.0","method":"notifications/cancelled"}')
-    scope_notify = AsgiScope.from_parts(
-        method="POST",
-        path="/mcp",
-        headers=[(b"content-type", b"application/json")],
-        body=b'{"jsonrpc":"2.0","method":"notifications/cancelled"}',
-    )
-    await mcp_app(scope_notify, proto_notify.receive, proto_notify.send)
-    resp_notify = proto_notify.take_response()
+    resp_notify = await post("notifications/cancelled", request_id=None)
     assert resp_notify.status == 202
     assert bytes(resp_notify.body) == b""
 

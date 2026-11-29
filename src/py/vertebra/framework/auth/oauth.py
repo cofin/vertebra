@@ -414,9 +414,11 @@ class OAuthTransactionStore(Protocol):
 
     async def put(self, key: str, transaction: OAuthTransaction, *, now: float) -> bool:
         """Insert if absent and expire the record by its absolute timestamp."""
+        ...
 
     async def consume(self, key: str, binding: OAuthTransactionBinding, *, now: float) -> OAuthTransaction | None:
         """Atomically return and remove an unexpired record only when its binding matches."""
+        ...
 
 
 class MemoryOAuthTransactionStore:

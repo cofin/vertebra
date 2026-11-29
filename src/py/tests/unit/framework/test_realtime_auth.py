@@ -137,7 +137,7 @@ async def test_denied_session_cannot_redeem_and_room_rechecks_authority() -> Non
     revoked = False
     room = LiveStateRoom("team:document", Document())
 
-    async def authenticate(headers: dict[str, str]) -> RealtimeSession | None:
+    async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
         return RealtimeSession(Principal(subject="editor", tenant_id="team"), 105) if headers else None
 
     async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom | None:
@@ -172,7 +172,7 @@ async def test_cookie_and_native_bearer_have_the_same_verified_room_identity() -
     owner = Principal(subject="editor", tenant_id="team")
     room = LiveStateRoom("team:document", Document())
 
-    async def verify(headers: dict[str, str]) -> RealtimeSession | None:
+    async def verify(headers: Mapping[str, str]) -> RealtimeSession | None:
         if headers.get("cookie") == "id=session" or headers.get("authorization") == "Bearer verified":
             return RealtimeSession(owner, time.time() + 60)
         raise ValueError("Invalid client credential")

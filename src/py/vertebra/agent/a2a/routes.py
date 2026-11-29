@@ -5,6 +5,8 @@ import hashlib
 import logging
 import re
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, KeysView, Mapping
+from functools import cache
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 from urllib.parse import parse_qs, unquote
 
@@ -18,11 +20,13 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.sse import SseFrame
 from vertebra.framework._router import Route
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from a2a.server.context import ServerCallContext
     from a2a.types import a2a_pb2 as wire
+    from a2a.utils.errors import A2AError
     from google.protobuf.message import Message as ProtobufMessage
     from starlette.datastructures import QueryParams
 
@@ -49,6 +53,32 @@ class _Operation(NamedTuple):
     handler: str
     request_type: str
     stream: bool = False
+
+
+class _HttpSdk(NamedTuple):
+    adapter: ModuleType
+    context: ModuleType
+    proto: ModuleType
+    errors: ModuleType
+    responses: ModuleType
+    rest_errors: ModuleType
+    proto_utils: ModuleType
+    json: ModuleType
+
+
+@cache
+def _load_http_sdk() -> _HttpSdk:
+    """Resolve the optional SDK once for official HTTP bindings."""
+    return _HttpSdk(
+        adapter=ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", extra="a2a"),
+        context=ensure_module("a2a.server.context", package="a2a-sdk", extra="a2a"),
+        proto=ensure_module("a2a.types.a2a_pb2", package="a2a-sdk", extra="a2a"),
+        errors=ensure_module("a2a.utils.errors", package="a2a-sdk", extra="a2a"),
+        responses=ensure_module("a2a.server.request_handlers.response_helpers", package="a2a-sdk", extra="a2a"),
+        rest_errors=ensure_module("a2a.utils.error_handlers", package="a2a-sdk", extra="a2a"),
+        proto_utils=ensure_module("a2a.utils.proto_utils", package="a2a-sdk", extra="a2a"),
+        json=ensure_module("google.protobuf.json_format", package="a2a-sdk", extra="a2a"),
+    )
 
 
 _OPERATIONS = {
@@ -144,10 +174,10 @@ def _event_frame(payload: dict[str, Any], event: str = "message") -> bytes:
     return SseFrame(data=encode_json_bytes(payload).decode(), event=event).encode()
 
 
-def _card_document(card: "wire.AgentCard") -> dict[str, Any]:
-    from google.protobuf.json_format import MessageToDict
-
-    payload: dict[str, Any] = MessageToDict(card)
+def _card_document(
+    card: "wire.AgentCard", message_to_dict: Callable[["ProtobufMessage"], dict[str, Any]]
+) -> dict[str, Any]:
+    payload = message_to_dict(card)
     for key in ("name", "description", "version"):
         payload.setdefault(key, getattr(card, key))
     for key in ("supportedInterfaces", "defaultInputModes", "defaultOutputModes", "skills"):
@@ -212,6 +242,7 @@ class A2AHttpHandler:
         self.registry = registry if registry is not None else getattr(service, "tool_registry", None)
         self.bindings = bindings
         self.request_handler: A2ARequestHandler | None = None
+        self._http_sdk: _HttpSdk | None = None
         self._rpc_path = _route_path(self.config.path)
         self._card_path = _route_path(self.config.agent_card_path)
         self._legacy_path = (
@@ -235,8 +266,6 @@ class A2AHttpHandler:
         ):
             raise ValueError("A2A card signing requires a configured public base URL or absolute interfaces")
         if bindings is not None:
-            from vertebra.agent.a2a.sdk import A2ARequestHandler as SdkRequestHandler
-
             if bindings.card_signer is not None and not (self.config.base_url or "").strip():
                 raise ValueError("A2A card signing requires a configured public base URL")
             if self._legacy_path == self._rpc_path:
@@ -249,11 +278,18 @@ class A2AHttpHandler:
                     for mount_prefix in prefixes
                     for method, pattern, name in _REST_OPERATIONS
                 )
-            self.request_handler = SdkRequestHandler(service, bindings, resolve_interfaces=self._interfaces)
+            self._http_sdk = _load_http_sdk()
+            self.request_handler = self._http_sdk.adapter.A2ARequestHandler(
+                service, bindings, resolve_interfaces=self._interfaces
+            )
+
+    @property
+    def _sdk(self) -> _HttpSdk:
+        assert self._http_sdk is not None
+        return self._http_sdk
 
     def _interfaces(self, headers: Mapping[str, str]) -> tuple["wire.AgentInterface", ...]:
-        from a2a.types import a2a_pb2 as proto
-
+        proto = self._sdk.proto
         origin = AgentCard._resolve_origin(base_url=self.config.base_url, headers=headers)
         interfaces = [
             proto.AgentInterface(url=origin + self._rpc_path, protocol_binding="JSONRPC", protocol_version="1.0")
@@ -362,7 +398,7 @@ class A2AHttpHandler:
     def _card_bytes(self, headers: Mapping[str, str]) -> bytes | None:
         if self.request_handler is not None:
             card = self.request_handler.card(headers)
-            return encode_json_bytes(_card_document(card)) if card is not None else None
+            return encode_json_bytes(_card_document(card, self._sdk.json.MessageToDict)) if card is not None else None
         legacy_card = self.service.resolve_agent_card(headers=headers, registry=self.registry)
         return legacy_card.to_json_bytes() if legacy_card is not None else None
 
@@ -476,24 +512,26 @@ class A2AHttpHandler:
         resp_bytes = await self.service.handle_payload(body, context)
         return 200, {"Content-Type": "application/json", "A2A-Version": "1.0"}, resp_bytes
 
-    @staticmethod
     def _call_context(
+        self,
         headers: Mapping[str, str],
         context: AgentContext | None,
         transport: str,
         tenant: str = "",
     ) -> "ServerCallContext":
-        from a2a.server.context import ServerCallContext
-
-        from vertebra.agent.a2a.sdk import AGENT_CONTEXT, TRANSPORT
-
-        return ServerCallContext(
-            state={"headers": headers, AGENT_CONTEXT: context or AgentContext.current(), TRANSPORT: transport},
+        sdk = self._sdk
+        call_context: ServerCallContext = sdk.context.ServerCallContext(
+            state={
+                "headers": headers,
+                sdk.adapter.AGENT_CONTEXT: context or AgentContext.current(),
+                sdk.adapter.TRANSPORT: transport,
+            },
             tenant=tenant,
             requested_extensions={
                 value.strip() for value in headers.get("a2a-extensions", "").split(",") if value.strip()
             },
         )
+        return call_context
 
     async def _handle_rpc(
         self,
@@ -501,11 +539,8 @@ class A2AHttpHandler:
         body: bytes,
         context: AgentContext | None,
     ) -> HttpResponse:
-        from a2a.server.request_handlers.response_helpers import build_error_response
-        from a2a.types import a2a_pb2 as proto
-        from a2a.utils import errors
-        from google.protobuf.json_format import ParseDict, ParseError
-
+        sdk = self._sdk
+        errors = sdk.errors
         request_id: str | int | None = None
         notification = False
         response_headers = {"Content-Type": "application/json", **_VERSION_HEADER}
@@ -530,7 +565,9 @@ class A2AHttpHandler:
             params = obj.get("params", {})
             if not isinstance(params, dict):
                 raise errors.InvalidParamsError
-            request = ParseDict(params, getattr(proto, operation.request_type)(), ignore_unknown_fields=True)
+            request = sdk.json.ParseDict(
+                params, getattr(sdk.proto, operation.request_type)(), ignore_unknown_fields=True
+            )
             call_context = self._call_context(headers, context, "JSONRPC")
             response = await self._execute(operation, request, call_context, response_headers, request_id, rpc=True)
             if not notification:
@@ -538,8 +575,8 @@ class A2AHttpHandler:
             if not isinstance(response[2], bytes):
                 await response[2].aclose()
             return 204, dict(_VERSION_HEADER), b""
-        except ParseError:
-            error: errors.A2AError = errors.InvalidParamsError("Invalid A2A request fields")
+        except sdk.json.ParseError:
+            error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")
         except errors.A2AError as exc:
             error = exc
         except Exception:
@@ -547,7 +584,7 @@ class A2AHttpHandler:
             error = errors.InternalError()
         if notification:
             return 204, dict(_VERSION_HEADER), b""
-        return 200, response_headers, encode_json_bytes(build_error_response(request_id, error))
+        return 200, response_headers, encode_json_bytes(sdk.responses.build_error_response(request_id, error))
 
     async def _handle_rest(
         self,
@@ -559,25 +596,21 @@ class A2AHttpHandler:
         tenant: str,
         context: AgentContext | None,
     ) -> HttpResponse:
-        from a2a.types import a2a_pb2 as proto
-        from a2a.utils import errors
-        from a2a.utils.error_handlers import build_rest_error_payload
-        from a2a.utils.proto_utils import parse_params
-        from google.protobuf.json_format import ParseDict, ParseError
-
+        sdk = self._sdk
+        errors = sdk.errors
         response_headers = {"Content-Type": "application/a2a+json", **_VERSION_HEADER}
         operation = _OPERATIONS[name]
         try:
-            request = getattr(proto, operation.request_type)()
+            request = getattr(sdk.proto, operation.request_type)()
             if query:
-                parse_params(cast("QueryParams", _QueryParameters(query)), request)
+                sdk.proto_utils.parse_params(cast("QueryParams", _QueryParameters(query)), request)
             if body:
                 if _content_type(headers) not in {"", "application/a2a+json", "application/json"}:
                     raise errors.ContentTypeNotSupportedError("HTTP+JSON requires an A2A JSON request")
                 obj = decode_json(body)
                 if not isinstance(obj, dict):
                     raise errors.InvalidParamsError
-                ParseDict(obj, request, ignore_unknown_fields=True)
+                sdk.json.ParseDict(obj, request, ignore_unknown_fields=True)
             for field, value in fields.items():
                 descriptor = request.DESCRIPTOR.fields_by_camelcase_name[field]
                 existing = getattr(request, descriptor.name)
@@ -586,14 +619,14 @@ class A2AHttpHandler:
                 setattr(request, descriptor.name, value)
             call_context = self._call_context(headers, context, "HTTP+JSON", tenant)
             return await self._execute(operation, request, call_context, response_headers)
-        except (msgspec.DecodeError, ParseError):
-            error: errors.A2AError = errors.InvalidParamsError("Invalid A2A request fields")
+        except (msgspec.DecodeError, sdk.json.ParseError):
+            error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")
         except errors.A2AError as exc:
             error = exc
         except Exception:
             _logger.exception("A2A HTTP+JSON dispatch failed")
             error = errors.InternalError()
-        payload = build_rest_error_payload(error)
+        payload = sdk.rest_errors.build_rest_error_payload(error)
         return cast("int", payload["error"]["code"]), response_headers, encode_json_bytes(payload)
 
     async def _execute(
@@ -606,20 +639,16 @@ class A2AHttpHandler:
         *,
         rpc: bool = False,
     ) -> HttpResponse:
-        from a2a.server.request_handlers.response_helpers import build_error_response
-        from a2a.types import a2a_pb2 as proto
-        from a2a.utils import errors
-        from a2a.utils.error_handlers import build_rest_error_payload
-        from a2a.utils.proto_utils import to_stream_response
-        from google.protobuf.json_format import MessageToDict
-
+        sdk = self._sdk
+        proto = sdk.proto
+        errors = sdk.errors
         invoke = getattr(self.request_handler, operation.handler)
 
         def serialize(response: "ProtobufMessage | None") -> dict[str, Any]:
             if isinstance(response, proto.AgentCard):
-                payload = _card_document(response)
+                payload = _card_document(cast("wire.AgentCard", response), sdk.json.MessageToDict)
             else:
-                payload = MessageToDict(response) if response is not None else {}
+                payload = sdk.json.MessageToDict(response) if response is not None else {}
             return {"jsonrpc": "2.0", "id": request_id, "result": payload} if rpc else payload
 
         if not operation.stream:
@@ -635,7 +664,7 @@ class A2AHttpHandler:
         source = invoke(request, call_context)
 
         def encode(event: "WireEvent") -> bytes:
-            return _event_frame(serialize(to_stream_response(event)))
+            return _event_frame(serialize(sdk.proto_utils.to_stream_response(event)))
 
         try:
             first_event = await anext(source)
@@ -653,7 +682,11 @@ class A2AHttpHandler:
             else:
                 _logger.exception("A2A stream failed")
                 safe = errors.InternalError()
-            payload = build_error_response(request_id, safe) if rpc else build_rest_error_payload(safe)
+            payload = (
+                sdk.responses.build_error_response(request_id, safe)
+                if rpc
+                else sdk.rest_errors.build_rest_error_payload(safe)
+            )
             return _event_frame(payload, "message" if rpc else "error")
 
         return 200, dict(_SSE_HEADERS), _PrimedStream(source, first, encode, error_frame)

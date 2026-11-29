@@ -559,7 +559,13 @@ def test_bench_comparators_group_isolation() -> None:
     project_deps = {_extract_package_name(entry) for entry in pyproject["project"].get("dependencies", [])}
     optional_deps_map = pyproject["project"].get("optional-dependencies", {})
     assert "bench-comparators" not in optional_deps_map
-    optional_deps = {_extract_package_name(entry) for entries in optional_deps_map.values() for entry in entries}
+    optional_deps = {
+        _extract_package_name(entry)
+        for extra, entries in optional_deps_map.items()
+        if extra != "bedrock"
+        for entry in entries
+    }
+    bedrock_deps = {_extract_package_name(entry) for entry in optional_deps_map["bedrock"]}
     dev_entries = dep_groups["dev"]
     assert not any(
         isinstance(entry, dict) and entry.get("include-group") == "bench-comparators" for entry in dev_entries
@@ -581,6 +587,7 @@ def test_bench_comparators_group_isolation() -> None:
     }
     comparator_names = {_extract_package_name(entry) for entry in comparators}
     assert comparator_exclusive_packages.issubset(comparator_names)
+    assert bedrock_deps & comparator_exclusive_packages == {"boto3"}
     assert comparator_exclusive_packages.isdisjoint(project_deps)
     assert comparator_exclusive_packages.isdisjoint(optional_deps)
     assert comparator_exclusive_packages.isdisjoint(dev_direct_deps)
