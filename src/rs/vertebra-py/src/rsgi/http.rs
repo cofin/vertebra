@@ -1393,7 +1393,8 @@ mod tests {
                 nodes: vec![vertebra_core::transport::TransportNode {
                     method_tag: 0,
                     http_version_tag: 1,
-                    _pad: [0; 2],
+                    request_flags: 0,
+                    _pad: 0,
                     handler_id: 0,
                     correlation_id: 2,
                     path_offset: 0,

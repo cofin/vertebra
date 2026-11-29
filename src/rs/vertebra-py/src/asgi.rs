@@ -328,8 +328,7 @@ impl AsgiScope {
                 .into_any()
                 .unbind(),
             4 => {
-                let is_tls = (self.batch.flags() & 1) != 0;
-                if is_tls {
+                if node.is_tls() {
                     pyo3::intern!(py, "https").clone().into_any().unbind()
                 } else {
                     pyo3::intern!(py, "http").clone().into_any().unbind()
@@ -398,7 +397,7 @@ impl AsgiScope {
                         .map(|s| s == "https" || s == "wss")
                         .unwrap_or(false)
                 } else {
-                    (self.batch.flags() & 1) != 0
+                    node.is_tls()
                 };
                 build_extensions_dict(py, is_tls)?.into_any().unbind()
             }

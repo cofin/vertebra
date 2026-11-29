@@ -92,6 +92,18 @@ def test_asgi_scope_advertises_extensions() -> None:
     assert "tls" in cast("dict[str, Any]", https_scope["extensions"])
 
 
+@pytest.mark.parametrize(("tls", "http_scheme", "ws_scheme"), [(True, "https", "wss"), (False, "http", "ws")])
+def test_request_scopes_report_the_transport_scheme(tls: bool, http_scheme: str, ws_scheme: str) -> None:
+    """A request received over TLS reports https and wss in its ASGI, RSGI, and WSGI views."""
+    request = Request.from_parts("GET", "/secure", tls=tls)
+    scope = request.asgi_scope()
+    assert scope["scheme"] == http_scheme
+    assert ("tls" in cast("dict[str, Any]", scope["extensions"])) is tls
+    assert request.rsgi_scope().scheme == http_scheme
+    assert request.rsgi_scope(scheme="ws").scheme == ws_scheme
+    assert request.wsgi_environ()["wsgi.url_scheme"] == http_scheme
+
+
 @pytest.mark.anyio
 async def test_zero_copy_send_response_extension() -> None:
     """Verify ZeroCopySendResponse emits http.response.zerocopysend when supported."""

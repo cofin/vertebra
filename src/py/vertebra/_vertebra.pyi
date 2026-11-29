@@ -250,6 +250,8 @@ class Request:
         request_id: int = 1,
         handler_id: int = 1,
         headers: list[tuple[str, str]] | list[tuple[bytes, bytes]] | None = None,
+        *,
+        tls: bool = False,
     ) -> Request: ...
     @property
     def handler_id(self) -> int: ...

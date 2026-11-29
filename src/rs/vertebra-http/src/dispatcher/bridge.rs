@@ -13,7 +13,7 @@ use tracing::{debug, error, warn};
 use vertebra_core::bridge::{BatchBridge, BridgeResponse, StreamDelivery};
 use vertebra_core::buffer::CacheLine;
 use vertebra_core::protocol::flags;
-use vertebra_core::transport::InProcessRequest;
+use vertebra_core::transport::{InProcessRequest, node_request_flags};
 
 use super::correlation::{CorrelationId, InFlightRequests};
 use super::streams::{DEFAULT_STREAM_QUEUE_DEPTH, ResponseStreamRegistry};
@@ -166,7 +166,7 @@ impl BridgeCorrelation {
             self.register_pending(req.reply)?
         };
 
-        let inproc_req = InProcessRequest::from_path_and_query(
+        let mut inproc_req = InProcessRequest::from_path_and_query(
             req.method_tag,
             req.http_version_tag,
             req.handler_id,
@@ -176,6 +176,7 @@ impl BridgeCorrelation {
             req.body,
             Bytes::new(),
         );
+        inproc_req.node.request_flags = node_request_flags(req.flags);
 
         if let Err(e) = bridge.submit_inprocess_batch(vec![inproc_req]) {
             error!(error = %e, "in-process single request submit failed");
@@ -447,7 +448,7 @@ pub(super) fn dispatch_bridge_vec(
             }
         };
 
-        inproc_reqs.push(InProcessRequest::from_path_and_query(
+        let mut inproc_req = InProcessRequest::from_path_and_query(
             req.method_tag,
             req.http_version_tag,
             req.handler_id,
@@ -456,7 +457,9 @@ pub(super) fn dispatch_bridge_vec(
             req.headers_mp,
             req.body,
             Bytes::new(),
-        ));
+        );
+        inproc_req.node.request_flags = node_request_flags(req.flags);
+        inproc_reqs.push(inproc_req);
     }
 
     drop(current_guard);
@@ -732,13 +735,13 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_bridge_vec_handles_mixed_fire_and_forget_batch() {
+    fn dispatch_bridge_vec_handles_mixed_fire_and_forget_and_tls_batch() {
         let guard = lock_test_bridge();
         let bridge = guard.bridge;
 
         let corr = Arc::new(BridgeCorrelation::with_capacity(512));
         let (fnf_req, _fnf_rx) = make_pending("/fnf", flags::FIRE_AND_FORGET);
-        let (norm_req, mut norm_rx) = make_pending("/normal", 0);
+        let (norm_req, mut norm_rx) = make_pending("/normal", flags::TLS);
         let mut reqs = vec![fnf_req, norm_req];
 
         let dispatched = dispatch_bridge_vec(&corr, Some(2), &mut reqs);
@@ -748,6 +751,8 @@ mod tests {
         let snap = bridge
             .poll_batch(Duration::from_millis(100))
             .expect("mixed batch delivered");
+        assert!(!snap.node(0).is_tls());
+        assert!(snap.node(1).is_tls());
         assert_eq!(snap.node(0).correlation_id, 0);
         let norm_id = snap.node(1).correlation_id;
         assert_ne!(norm_id, 0);

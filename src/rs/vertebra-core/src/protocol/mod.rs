@@ -28,6 +28,8 @@ pub mod flags {
     pub const TRAILERS: u32 = 1 << 9;
     /// Batch or response payload lives in an out-of-line named SHM overflow region.
     pub const SHM_OVERFLOW: u32 = 1 << 10;
+    /// Request arrived over TLS (HTTPS, WSS, or HTTP/3); carried per request in `TransportNode::request_flags`.
+    pub const TLS: u32 = 1 << 11;
 }
 
 /// Response flags for IPC messages.

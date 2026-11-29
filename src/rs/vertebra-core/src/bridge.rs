@@ -8,6 +8,7 @@
 //! callback on the submitting worker thread or through an unbounded lock-free
 //! `tokio::sync::mpsc` channel.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
@@ -52,6 +53,16 @@ impl ResponseStreamFrame {
 
     pub fn is_error(&self) -> bool {
         self.flags & crate::ipc::FLAG_ERROR != 0
+    }
+
+    /// Frame carries an SSE hub topic operation instead of response data.
+    pub fn is_sse_publish(&self) -> bool {
+        self.flags & crate::ipc::FLAG_SSE_PUBLISH != 0
+    }
+
+    /// Frame completes its request with an SSE hub subscription.
+    pub fn is_sse_attach(&self) -> bool {
+        self.flags & crate::ipc::FLAG_SSE_ATTACH != 0
     }
 
     pub fn iter_headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
@@ -279,6 +290,9 @@ pub struct WriteRequest<'a> {
     pub body: &'a [u8],
 }
 
+/// Most SSE hub detach notices held for embedded workers before the oldest is dropped.
+pub const SSE_DETACH_QUEUE_CAP: usize = 65_536;
+
 /// Global batch bridge singleton.
 static BRIDGE: OnceLock<BatchBridge> = OnceLock::new();
 
@@ -301,6 +315,7 @@ pub struct BatchBridge {
     override_batch_sink: RwLock<Option<BatchResponseSink>>,
     stream_sink: RwLock<Option<StreamSink>>,
     pubsub_sink: RwLock<Option<PubSubSink>>,
+    sse_detached: Mutex<VecDeque<String>>,
     discovery_sink: RwLock<Option<DiscoverySink>>,
     discovery_pending: Mutex<Vec<DiscoveryUpdate>>,
     realtime_grant_sink: RwLock<Option<RealtimeGrantSink>>,
@@ -364,6 +379,7 @@ impl BatchBridge {
                 override_batch_sink: RwLock::new(None),
                 stream_sink: RwLock::new(None),
                 pubsub_sink: RwLock::new(None),
+                sse_detached: Mutex::new(VecDeque::new()),
                 discovery_sink: RwLock::new(None),
                 discovery_pending: Mutex::new(Vec::new()),
                 realtime_grant_sink: RwLock::new(None),
@@ -506,6 +522,29 @@ impl BatchBridge {
             .clone()
             .ok_or(TransportError::Disconnected)?;
         Ok(sink(frame))
+    }
+
+    /// Whether an embedded stream sink is registered, so stream frames have a delivery path.
+    pub fn has_stream_sink(&self) -> bool {
+        self.stream_sink.read().is_ok_and(|sink| sink.is_some())
+    }
+
+    /// Queue an SSE hub detach notice for embedded workers, dropping the oldest past the cap.
+    pub fn push_sse_detached(&self, topic: &str) {
+        if let Ok(mut queue) = self.sse_detached.lock() {
+            if queue.len() >= SSE_DETACH_QUEUE_CAP {
+                queue.pop_front();
+            }
+            queue.push_back(topic.to_owned());
+        }
+    }
+
+    /// Take every queued SSE hub detach notice in arrival order.
+    pub fn drain_sse_detached(&self) -> Vec<String> {
+        self.sse_detached
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// Register a direct pub/sub publish callback for embedded workers.
@@ -698,7 +737,8 @@ impl BatchBridge {
             self.arena.push(TransportNode {
                 method_tag: req.method_tag,
                 http_version_tag: req.http_version_tag,
-                _pad: [0; 2],
+                request_flags: 0,
+                _pad: 0,
                 handler_id: req.handler_id,
                 correlation_id: req.correlation_id,
                 path_offset: path_off,
@@ -923,6 +963,7 @@ mod tests {
             override_batch_sink: RwLock::new(None),
             stream_sink: RwLock::new(None),
             pubsub_sink: RwLock::new(None),
+            sse_detached: Mutex::new(VecDeque::new()),
             discovery_sink: RwLock::new(None),
             discovery_pending: Mutex::new(Vec::new()),
             realtime_grant_sink: RwLock::new(None),
@@ -1489,6 +1530,7 @@ mod tests {
             override_batch_sink: RwLock::new(None),
             stream_sink: RwLock::new(None),
             pubsub_sink: RwLock::new(None),
+            sse_detached: Mutex::new(VecDeque::new()),
             discovery_sink: RwLock::new(None),
             discovery_pending: Mutex::new(Vec::new()),
             realtime_grant_sink: RwLock::new(None),

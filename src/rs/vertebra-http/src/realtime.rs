@@ -646,6 +646,7 @@ pub async fn handle_realtime_upgrade(
     parts: &http::request::Parts,
     on_upgrade: Option<OnUpgrade>,
     peer_ip: IpAddr,
+    secure: bool,
     mount: &RealtimeMount,
     topic: &str,
     state: &Arc<ServerState>,
@@ -668,9 +669,9 @@ pub async fn handle_realtime_upgrade(
     let Some(on_upgrade) = on_upgrade else {
         return rejection(StatusCode::UPGRADE_REQUIRED);
     };
-    let secure = state.config.tls.is_some()
-        || (config.allow_insecure_loopback && state.config.bind.ip().is_loopback());
-    if !secure {
+    let transport_allowed =
+        secure || (config.allow_insecure_loopback && state.config.bind.ip().is_loopback());
+    if !transport_allowed {
         return rejection(StatusCode::FORBIDDEN);
     }
     let mut origins = headers.get_all(header::ORIGIN).iter();

@@ -83,8 +83,12 @@ impl Request {
 #[pymethods]
 impl Request {
     /// Construct a single-node `Request` from raw method, path, and body bytes.
+    ///
+    /// `tls=True` marks the request as received over TLS, so its protocol scopes report
+    /// `https`.
     #[staticmethod]
-    #[pyo3(signature = (method, path, body=None, request_id=1, handler_id=1, headers=None))]
+    #[pyo3(signature = (method, path, body=None, request_id=1, handler_id=1, headers=None, *, tls=false))]
+    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         py: Python<'_>,
         method: &str,
@@ -93,6 +97,7 @@ impl Request {
         request_id: u64,
         handler_id: u64,
         headers: Option<Bound<'_, PyAny>>,
+        tls: bool,
     ) -> PyResult<Self> {
         let body_bytes = match body {
             Some(b) => crate::response::extract_buffer_bytes(py, b)?,
@@ -106,7 +111,7 @@ impl Request {
             encode_headers_compact(&raw_pairs)
         };
 
-        let snapshot = SyntheticRequest::build(
+        let snapshot = SyntheticRequest::build_with_flags(
             method,
             path,
             None,
@@ -115,6 +120,11 @@ impl Request {
             request_id,
             handler_id,
             "1.1",
+            if tls {
+                vertebra_core::transport::NODE_FLAG_TLS
+            } else {
+                0
+            },
         );
 
         Ok(Self::new(snapshot, 0))

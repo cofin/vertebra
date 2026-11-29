@@ -44,6 +44,8 @@ use crate::hmr::HmrState;
 use crate::profile::ProfileEndpoint;
 use crate::pubsub::PubSubBroker;
 use crate::realtime::RealtimeIngress;
+#[cfg(feature = "tls")]
+use crate::response::handle_tls_with_peer_shard;
 use crate::response::handle_with_peer_shard;
 use crate::routing::Router;
 use crate::sse::SseHub;
@@ -965,7 +967,7 @@ async fn serve_tls(
         io,
         service_fn(move |req: Request<Incoming>| {
             let state = Arc::clone(&state);
-            async move { handle_with_peer_shard(req, peer, collector_shard, state).await }
+            async move { handle_tls_with_peer_shard(req, peer, collector_shard, state).await }
         }),
     );
     watcher.watch(conn.into_owned()).await?;

@@ -267,7 +267,9 @@ impl WsgiEnviron {
                 tup.clone_ref(py).into_any()
             }
             "wsgi.url_scheme" => {
-                if self.config.url_scheme == "http" {
+                if self.config.url_scheme == "http" && self.batch.node(self.index).is_tls() {
+                    pyo3::intern!(py, "https").clone().into_any().unbind()
+                } else if self.config.url_scheme == "http" {
                     pyo3::intern!(py, "http").clone().into_any().unbind()
                 } else if self.config.url_scheme == "https" {
                     pyo3::intern!(py, "https").clone().into_any().unbind()

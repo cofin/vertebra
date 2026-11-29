@@ -1508,7 +1508,8 @@ mod tests {
                     .map(|i| TransportNode {
                         method_tag: (i % 9) as u8,
                         http_version_tag: 1,
-                        _pad: [0; 2],
+                        request_flags: 0,
+                        _pad: 0,
                         handler_id: i as u64,
                         correlation_id: i as u64 * 7,
                         path_offset: 0,

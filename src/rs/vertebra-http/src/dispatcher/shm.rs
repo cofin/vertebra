@@ -241,7 +241,8 @@ impl ShmDispatcher {
         let node = TransportNode {
             method_tag,
             http_version_tag,
-            _pad: [0; 2],
+            request_flags: vertebra_core::transport::node_request_flags(req_flags),
+            _pad: 0,
             handler_id,
             correlation_id,
             path_offset: 0,
@@ -616,7 +617,8 @@ impl ShmDispatcher {
                 let node = TransportNode {
                     method_tag,
                     http_version_tag,
-                    _pad: [0; 2],
+                    request_flags: vertebra_core::transport::node_request_flags(req_flags),
+                    _pad: 0,
                     handler_id,
                     correlation_id,
                     path_offset: 0,

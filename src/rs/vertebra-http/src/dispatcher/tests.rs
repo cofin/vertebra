@@ -914,3 +914,44 @@ async fn pubsub_stream_without_sink_drops_messages_and_keeps_reading() {
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn shm_dispatch_carries_tls_into_each_transport_node() {
+    use vertebra_core::protocol::flags::TLS;
+    use vertebra_core::transport::BatchSnapshot;
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+
+    let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 64);
+    for (secure, path) in [(true, "/secure"), (false, "/plain")] {
+        let (mut req, _rx) = make_pending_request(7, path, bytes::Bytes::new());
+        req.flags = if secure { TLS } else { 0 };
+        shm.dispatch_to_worker(0, req).expect("targeted dispatch");
+        let view = pair
+            .request_ring
+            .try_recv_view()
+            .expect("dispatched request");
+        let snap = BatchSnapshot::from_mpmc_slot(view).unwrap();
+        assert_eq!(snap.path(0), path);
+        assert_eq!(snap.node(0).is_tls(), secure, "{path}");
+    }
+
+    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 64);
+    let (mut secure, _secure_rx) = make_pending_request(8, "/secure", bytes::Bytes::new());
+    secure.flags = TLS;
+    let (plain, _plain_rx) = make_pending_request(9, "/plain", bytes::Bytes::new());
+    let mut requests = vec![secure, plain];
+    assert_eq!(dispatcher.dispatch_requests(&mut requests), 2);
+    let mut seen = Vec::new();
+    while let Ok(view) = pair.request_ring.try_recv_view() {
+        let snap = BatchSnapshot::from_mpmc_slot(view).unwrap();
+        for index in 0..snap.len() {
+            seen.push((snap.path(index).to_owned(), snap.node(index).is_tls()));
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![("/plain".to_owned(), false), ("/secure".to_owned(), true)]
+    );
+}

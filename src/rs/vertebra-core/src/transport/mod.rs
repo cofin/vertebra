@@ -407,7 +407,9 @@ pub struct TransportNode {
     pub method_tag: u8,
     /// HTTP version tag (0=1.0, 1=1.1, 2=2, 3=3).
     pub http_version_tag: u8,
-    pub _pad: [u8; 2],
+    /// Per-request flags ([`NODE_FLAG_TLS`]).
+    pub request_flags: u8,
+    pub _pad: u8,
     /// Handler ID from the native router (FNV-1a hash).
     pub handler_id: u64,
     /// Monotonic correlation ID for request/response matching.
@@ -430,7 +432,26 @@ pub struct TransportNode {
     pub body_len: u32,
 }
 
+/// [`TransportNode::request_flags`] bit: the request arrived over TLS (HTTPS, WSS, or HTTP/3).
+pub const NODE_FLAG_TLS: u8 = 1 << 0;
+
+/// Map ingress request flags ([`crate::protocol::flags`]) to [`TransportNode::request_flags`].
+#[inline]
+pub const fn node_request_flags(request_flags: u32) -> u8 {
+    if request_flags & crate::protocol::flags::TLS != 0 {
+        NODE_FLAG_TLS
+    } else {
+        0
+    }
+}
+
 impl TransportNode {
+    /// Return `true` when the request arrived over TLS.
+    #[inline]
+    pub const fn is_tls(&self) -> bool {
+        self.request_flags & NODE_FLAG_TLS != 0
+    }
+
     /// Convert the method tag to its string representation.
     pub fn method_name(&self) -> &'static str {
         match self.method_tag {
@@ -753,7 +774,8 @@ impl InProcessRequest {
             node: TransportNode {
                 method_tag,
                 http_version_tag,
-                _pad: [0; 2],
+                request_flags: 0,
+                _pad: 0,
                 handler_id,
                 correlation_id,
                 path_offset: 0,
@@ -789,7 +811,8 @@ impl InProcessRequest {
             node: TransportNode {
                 method_tag,
                 http_version_tag,
-                _pad: [0; 2],
+                request_flags: 0,
+                _pad: 0,
                 handler_id,
                 correlation_id,
                 path_offset: 0,
@@ -1863,7 +1886,8 @@ mod tests {
         let node = TransportNode {
             method_tag: 1,
             http_version_tag: 2,
-            _pad: [0; 2],
+            request_flags: 0,
+            _pad: 0,
             handler_id: 0x_DEAD_BEEF_CAFE_BABE,
             correlation_id: 0x_1234_5678_9ABC_DEF0,
             path_offset: 100,
@@ -2043,7 +2067,8 @@ mod tests {
         let nodes = vec![TransportNode {
             method_tag: 0,
             http_version_tag: 1,
-            _pad: [0; 2],
+            request_flags: 0,
+            _pad: 0,
             handler_id: 42,
             correlation_id: 1,
             path_offset: 0,
@@ -2172,7 +2197,8 @@ mod tests {
         let node = TransportNode {
             method_tag: 0,
             http_version_tag: 1,
-            _pad: [0; 2],
+            request_flags: 0,
+            _pad: 0,
             handler_id: 42,
             correlation_id: 99,
             path_offset: 4,
@@ -2219,7 +2245,8 @@ mod tests {
             .map(|i| TransportNode {
                 method_tag: 0,
                 http_version_tag: 1,
-                _pad: [0; 2],
+                request_flags: 0,
+                _pad: 0,
                 handler_id: i as u64,
                 correlation_id: i as u64 + 1000,
                 path_offset: 0,
@@ -2409,7 +2436,8 @@ mod tests {
         let node = TransportNode {
             method_tag: 0,
             http_version_tag: 1,
-            _pad: [0; 2],
+            request_flags: 0,
+            _pad: 0,
             handler_id: 7,
             correlation_id: 100,
             path_offset: 0,
@@ -2469,7 +2497,8 @@ mod tests {
             let node = TransportNode {
                 method_tag: (i % 9) as u8,
                 http_version_tag: 1,
-                _pad: [0; 2],
+                request_flags: 0,
+                _pad: 0,
                 handler_id: i,
                 correlation_id: i + 1_000_000,
                 path_offset: 0,

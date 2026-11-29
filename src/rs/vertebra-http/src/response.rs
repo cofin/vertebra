@@ -80,7 +80,7 @@ pub async fn handle_with_peer(
     peer: SocketAddr,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, None, state).await
+    handle_with_peer_inner(req, peer, None, false, state).await
 }
 
 /// Top-level request handler pinned to a per-connection collector shard.
@@ -90,13 +90,26 @@ pub async fn handle_with_peer_shard(
     collector_shard: usize,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    handle_with_peer_inner(req, peer, Some(collector_shard), state).await
+    handle_with_peer_inner(req, peer, Some(collector_shard), false, state).await
+}
+
+/// Top-level request handler for a TLS connection pinned to a per-connection collector shard.
+///
+/// Requests carry [`vertebra_core::protocol::flags::TLS`], so Python sees `https`/`wss`.
+pub async fn handle_tls_with_peer_shard(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    collector_shard: usize,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
+    handle_with_peer_inner(req, peer, Some(collector_shard), true, state).await
 }
 
 async fn handle_with_peer_inner(
     mut req: Request<Incoming>,
     peer: SocketAddr,
     collector_shard: Option<usize>,
+    secure: bool,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
     if state.config.dev_mode && hmr::is_hmr_path(req.uri().path()) {
@@ -115,12 +128,15 @@ async fn handle_with_peer_inner(
         on_upgrade,
         peer.ip(),
         collector_shard,
+        secure,
         state,
     )
     .await
 }
 
 /// Shared ingress request handler for protocols supplying pre-buffered request bodies (HTTP/3 QUIC).
+///
+/// HTTP/3 always runs over TLS, so every request carries [`vertebra_core::protocol::flags::TLS`].
 pub async fn handle_buffered(
     req: Request<Bytes>,
     state: Arc<ServerState>,
@@ -132,6 +148,7 @@ pub async fn handle_buffered(
         None,
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         None,
+        true,
         state,
     )
     .await
@@ -143,10 +160,19 @@ async fn dispatch_request(
     on_upgrade: Option<OnUpgrade>,
     peer_ip: IpAddr,
     collector_shard: Option<usize>,
+    secure: bool,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    let mut resp =
-        dispatch_request_inner(parts, body, on_upgrade, peer_ip, collector_shard, &state).await;
+    let mut resp = dispatch_request_inner(
+        parts,
+        body,
+        on_upgrade,
+        peer_ip,
+        collector_shard,
+        secure,
+        &state,
+    )
+    .await;
     if let Some(port) = state.http3_port {
         crate::http3::inject_alt_svc_header(
             resp.headers_mut(),
@@ -241,6 +267,7 @@ async fn dispatch_request_inner(
     on_upgrade: Option<OnUpgrade>,
     peer_ip: IpAddr,
     collector_shard: Option<usize>,
+    secure: bool,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
     // Health endpoint sits above routing and backpressure so probes always
@@ -325,7 +352,10 @@ async fn dispatch_request_inner(
         if let Some(realtime) = state.realtime.as_ref()
             && let Some((mount, topic)) = realtime.match_mount(req_path)
         {
-            return handle_realtime_upgrade(&parts, on_upgrade, peer_ip, mount, topic, state).await;
+            return handle_realtime_upgrade(
+                &parts, on_upgrade, peer_ip, secure, mount, topic, state,
+            )
+            .await;
         }
         if let Some(ws_mount) = match_ws_mount(req_path, state) {
             if is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers) {
@@ -702,7 +732,11 @@ async fn dispatch_request_inner(
         handler_id,
         method_tag: method_tag(method),
         http_version_tag: http_version_tag(parts.version),
-        flags: vertebra_core::protocol::flags::NONE,
+        flags: if secure {
+            vertebra_core::protocol::flags::TLS
+        } else {
+            vertebra_core::protocol::flags::NONE
+        },
         path_and_query,
         headers_mp,
         body: body_bytes,
@@ -2397,6 +2431,7 @@ mod tests {
             None,
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             Some(1),
+            false,
             Arc::clone(&state),
         ));
         let pending = rx1

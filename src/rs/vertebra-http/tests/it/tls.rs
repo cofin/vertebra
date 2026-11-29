@@ -131,3 +131,98 @@ async fn tls_handshake_and_https_request() {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "hello");
 }
+
+/// Serve one `GET /scheme` request and return the flags of the `PendingRequest` the worker saw.
+async fn request_flags_for(tls: bool) -> u32 {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use vertebra_http::batcher::{BatchLimit, PendingResponse, RequestBatcher};
+    use vertebra_http::config::ServerConfig;
+    use vertebra_http::dispatcher::Dispatcher;
+    use vertebra_http::routing::{RouteTable, Router};
+    use vertebra_http::server;
+
+    let (cert_file, key_file, certified_key) = generate_self_signed();
+    let mut table = RouteTable::new();
+    table.insert("GET", "/scheme");
+    let router = Arc::new(Router::from_entries(table.into_entries()).unwrap());
+    let (dispatcher, mut direct_rx) = Dispatcher::new_direct(8);
+    let dispatcher = Arc::new(dispatcher);
+    let (collector, collector_tx) =
+        RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::default(), 16);
+    let collector_handle = tokio::spawn(collector.run());
+    let worker = tokio::spawn(async move {
+        let mut batch = direct_rx.recv().await.expect("worker batch");
+        let request = batch.requests.pop().expect("one request");
+        let flags = request.flags;
+        let _ = request.reply.send(PendingResponse::unary(
+            200,
+            Bytes::new(),
+            Bytes::from_static(b"ok"),
+        ));
+        flags
+    });
+
+    let listener = server::bind_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        drain_timeout: Duration::from_millis(200),
+        tls: tls.then(|| TlsConfig {
+            cert_path: cert_file.path().to_path_buf(),
+            key_path: key_file.path().to_path_buf(),
+            ..Default::default()
+        }),
+        ..ServerConfig::default()
+    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener(
+            listener,
+            config,
+            router,
+            dispatcher,
+            vec![collector_tx],
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let ca_cert = reqwest::Certificate::from_pem(certified_key.cert.pem().as_bytes()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(ca_cert)
+        .build()
+        .unwrap();
+    let scheme = if tls { "https" } else { "http" };
+    let response = client
+        .get(format!("{scheme}://localhost:{}/scheme", addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let flags = worker.await.unwrap();
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    collector_handle.abort();
+    flags
+}
+
+#[tokio::test]
+async fn tls_connections_mark_requests_and_plaintext_does_not() {
+    use vertebra_core::protocol::flags::TLS;
+    use vertebra_core::transport::{NODE_FLAG_TLS, node_request_flags};
+
+    let tls_flags = request_flags_for(true).await;
+    let plain_flags = request_flags_for(false).await;
+    assert_eq!(tls_flags & TLS, TLS);
+    assert_eq!(plain_flags & TLS, 0);
+    assert_eq!(node_request_flags(tls_flags), NODE_FLAG_TLS);
+    assert_eq!(node_request_flags(plain_flags), 0);
+}
