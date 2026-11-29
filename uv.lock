@@ -1109,16 +1109,16 @@ wheels = [
 
 [[package]]
 name = "django"
-version = "6.1.3"
+version = "6.0.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "asgiref" },
     { name = "sqlparse" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/55/79/49a609ea76ec51404b482932e33f1e6858946b920232c11b11a25bea3032/django-6.1.3.tar.gz", hash = "sha256:b5d2d9e35295065d13b1927b3f19a59bd119f737aa6299def14ccca1ae3c8c0d", size = 11306257, upload-time = "2026-11-03T15:21:26.142Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fb/6a/9dd67bd0d1e3c610faf3d1fab5b233adca77735397807c7e4f438201a140/django-6.0.10.tar.gz", hash = "sha256:6005d030df924f85088454c18bd35dcf082b058aa355ad3df520d8de9aef9f41", size = 11007536, upload-time = "2026-11-03T15:21:49.768Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/77/f2/adbe0352c6673f7b608724be5f69962c80ba1d06f8ed60fa4bfbec258b08/django-6.1.3-py3-none-any.whl", hash = "sha256:a0530e3fdac55d34ccc5893c36f6c57d7a7083064f3d414537e51473648b3290", size = 8424610, upload-time = "2026-11-03T15:21:19.64Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/55/ee40b1865bd0ba5fc4e2d747a1a753c1122047137a17b852667287c057a6/django-6.0.10-py3-none-any.whl", hash = "sha256:2a6fe22f319d71fd0ea1e70cded76c6449225cb9903234f8992ee3d21eded5e8", size = 8380913, upload-time = "2026-11-03T15:21:43.691Z" },
 ]
 
 [[package]]
@@ -1152,15 +1152,16 @@ wheels = [
 
 [[package]]
 name = "django-google-spanner"
-version = "5.0.0"
+version = "5.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "django" },
     { name = "google-cloud-spanner" },
     { name = "sqlparse" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bd/50/74075dda07272660cbae3a592c1fa1fde7d325bf65dab5c6e296ea94c25c/django_google_spanner-5.0.0.tar.gz", hash = "sha256:0d00f2573b87c83c9b84131dcbd659bc109f74979611c72ebcd732d00d8d1e15", size = 83427, upload-time = "2026-04-30T19:03:25.343Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/69/a8/f19c2ba21d541ff25fe3fe96403c87d11d088fccfcc362dd002e970aa013/django_google_spanner-5.2.1.tar.gz", hash = "sha256:3291fdd289bc3a80b0bed4b5b5d5ff112dcb58075519f762da9d9533f50594af", size = 88613, upload-time = "2026-11-12T15:11:55.502Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/03/dc/be730077b298b78d60b8818916ef8c3b8adb88fb5207383b2ad44bcaea41/django_google_spanner-5.0.0-py3-none-any.whl", hash = "sha256:099860a089223b172f21b12614cb0cb12725743167d27a64d7d224c1fef649c9", size = 58180, upload-time = "2026-04-30T19:03:23.98Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/f1/e51d215e402d5bd2f59be93e8ff6ed26ae1a841c54335f5e89c1b9b1594d/django_google_spanner-5.2.1-py3-none-any.whl", hash = "sha256:159cd090a93844287b50c04f43020711df4f8ef135b94646a4cb3a35cbfa0e8a", size = 60116, upload-time = "2026-11-12T15:11:54.186Z" },
 ]
 
 [[package]]
