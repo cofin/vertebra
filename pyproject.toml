@@ -472,6 +472,8 @@ module = [
     "google.cloud.sqlalchemy_spanner",
     "google.cloud.sqlalchemy_spanner.*",
     "google.protobuf.*",
+    "google.rpc",
+    "google.rpc.*",
     "grpc",
     "grpc.*",
     "django_spanner",

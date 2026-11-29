@@ -185,14 +185,12 @@ def _eager_task_factory(
 
 def configure_worker_affinity(worker_index: int, *, enable_pinning: bool = False) -> bool:
     """Pin the calling worker process or thread to an allowed CPU core on Linux."""
-    if not enable_pinning or not hasattr(os, "sched_setaffinity"):
+    if not enable_pinning or sys.platform != "linux":
         return False
-    allowed_cpus: list[int] = []
-    if hasattr(os, "sched_getaffinity"):
-        try:
-            allowed_cpus = sorted(os.sched_getaffinity(0))
-        except OSError:
-            allowed_cpus = []
+    try:
+        allowed_cpus = sorted(os.sched_getaffinity(0))
+    except OSError:
+        allowed_cpus = []
     if allowed_cpus:
         target_core = allowed_cpus[abs(worker_index) % len(allowed_cpus)]
     else:

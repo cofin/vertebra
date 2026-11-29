@@ -12,6 +12,7 @@ from litestar.testing import TestClient as LitestarTestClient
 from starlette.applications import Starlette
 from starlette.testclient import TestClient as StarletteTestClient
 
+from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import (
@@ -163,7 +164,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     assert len(zero_arg_calls) == 3
     assert kind_calls == ["tools", "resources", "prompts"]
 
-    list_changed_methods = [_decode_sse_json(await anext(sse_resp.stream))["method"] for _ in range(3)]
+    list_changed_methods = [_decode_sse_json(await anext(python_stream(sse_resp.stream)))["method"] for _ in range(3)]
     assert list_changed_methods == [
         "notifications/tools/list_changed",
         "notifications/resources/list_changed",
@@ -172,7 +173,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
 
     assert await core.log("info", "ignored-below-default") == 0
     assert await core.log("warning", {"detail": "warn-msg"}, logger="mcp.test") == 1
-    log_evt = _decode_sse_json(await anext(sse_resp.stream))
+    log_evt = _decode_sse_json(await anext(python_stream(sse_resp.stream)))
     assert log_evt["method"] == "notifications/message"
     assert log_evt["params"] == {"level": "warning", "data": {"detail": "warn-msg"}, "logger": "mcp.test"}
 
@@ -184,7 +185,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     assert set_level_resp.status == 200
     assert await core.log("warning", "suppressed-after-setlevel") == 0
     assert await core.log("error", "delivered-error") == 1
-    assert _decode_sse_json(await anext(sse_resp.stream))["params"]["data"] == "delivered-error"
+    assert _decode_sse_json(await anext(python_stream(sse_resp.stream)))["params"]["data"] == "delivered-error"
 
     session_prog_resp = await _post_mcp(
         core,
@@ -198,8 +199,8 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     )
     assert session_prog_resp.status == 200
     assert decode_json(session_prog_resp.body)["result"]["content"][0]["text"] == "finished"
-    p1 = _decode_sse_json(await anext(sse_resp.stream))
-    p2 = _decode_sse_json(await anext(sse_resp.stream))
+    p1 = _decode_sse_json(await anext(python_stream(sse_resp.stream)))
+    p2 = _decode_sse_json(await anext(python_stream(sse_resp.stream)))
     assert p1["method"] == "notifications/progress"
     assert p1["params"] == {"progressToken": "tok-sess", "progress": 1, "total": 2, "message": "halfway"}
     assert p2["params"]["progress"] == 2
@@ -218,7 +219,7 @@ async def test_mcp_list_changed_logging_and_progress_notifications() -> None:
     assert post_sse_resp.status == 200
     assert post_sse_resp.headers["Content-Type"] == "text/event-stream"
     assert post_sse_resp.stream is not None
-    post_frames = [_decode_sse_json(chunk) async for chunk in post_sse_resp.stream]
+    post_frames = [_decode_sse_json(chunk) async for chunk in python_stream(post_sse_resp.stream)]
     assert len(post_frames) == 3
     assert post_frames[0]["method"] == "notifications/progress"
     assert post_frames[0]["params"]["progressToken"] == "tok-post"
@@ -319,7 +320,7 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
     )
     assert listen_resp.status == 200
     assert listen_resp.stream is not None
-    listen_init = _decode_sse_json(await anext(listen_resp.stream))
+    listen_init = _decode_sse_json(await anext(python_stream(listen_resp.stream)))
     assert listen_init["method"] == "notifications/subscriptions/acknowledged"
     sub_id = listen_init["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"]
     assert sub_id == 6
@@ -327,13 +328,13 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
     delivered = await core.notify_resource_updated("doc://allowed")
     assert delivered == 2
 
-    session_notif = _decode_sse_json(await anext(get_resp.stream))
+    session_notif = _decode_sse_json(await anext(python_stream(get_resp.stream)))
     assert session_notif == {
         "jsonrpc": "2.0",
         "method": "notifications/resources/updated",
         "params": {"uri": "doc://allowed"},
     }
-    listen_notif = _decode_sse_json(await anext(listen_resp.stream))
+    listen_notif = _decode_sse_json(await anext(python_stream(listen_resp.stream)))
     assert listen_notif["method"] == "notifications/resources/updated"
     assert listen_notif["params"]["uri"] == "doc://allowed"
     assert listen_notif["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == sub_id
@@ -343,8 +344,8 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
         return "ok"
 
     core.registry.register_tool(listen_added)
-    _ = await anext(get_resp.stream)
-    listen_lc = _decode_sse_json(await anext(listen_resp.stream))
+    _ = await anext(python_stream(get_resp.stream))
+    listen_lc = _decode_sse_json(await anext(python_stream(listen_resp.stream)))
     assert listen_lc["method"] == "notifications/tools/list_changed"
     assert listen_lc["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == sub_id
 
@@ -640,8 +641,12 @@ async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(t
             encoding="utf-8",
         )
         assert catalog.refresh() is True
-        first_evt = decode_json((await anext(sse_resp.stream)).decode("utf-8").split("data: ", 1)[1].strip())
-        second_evt = decode_json((await anext(sse_resp.stream)).decode("utf-8").split("data: ", 1)[1].strip())
+        first_evt = decode_json(
+            (await anext(python_stream(sse_resp.stream))).decode("utf-8").split("data: ", 1)[1].strip()
+        )
+        second_evt = decode_json(
+            (await anext(python_stream(sse_resp.stream))).decode("utf-8").split("data: ", 1)[1].strip()
+        )
         assert {first_evt["method"], second_evt["method"]} == {
             "notifications/skills/list_changed",
             "notifications/resources/list_changed",
@@ -1297,7 +1302,7 @@ async def test_mcp_distributed_cache_stores_cross_worker_and_aclose() -> None:
     )
     assert sse_resp.status == 200
     assert sse_resp.stream is not None
-    chunk = await sse_resp.stream.__anext__()
+    chunk = await anext(python_stream(sse_resp.stream))
     assert b"id: evt-2" in chunk
     assert b'{"seq":2}' in chunk
     await _aclose(sse_resp.stream)

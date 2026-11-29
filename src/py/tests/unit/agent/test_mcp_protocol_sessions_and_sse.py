@@ -18,6 +18,7 @@ from starlette.responses import StreamingResponse
 
 import vertebra.agent.mcp as mcp_pkg
 import vertebra.agent.mcp.service as mcp_service_mod
+from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.guards import (
@@ -33,6 +34,7 @@ from vertebra.agent.core.jsonrpc import (
 )
 from vertebra.agent.core.schema import Tool, tool
 from vertebra.agent.core.sse import SseFrame, StreamLimitExceededError
+from vertebra.agent.core.sse_hub import HubStreamBroker
 from vertebra.agent.mcp import (
     HEADER_MISMATCH,
     MCP_LOG_LEVELS,
@@ -68,6 +70,7 @@ from vertebra.agent.mcp.tasks import CacheMCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ConfirmationGate
 from vertebra.cache import AsyncCacheStore
+from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp
 from vertebra.framework._app import App
 from vertebra.server._dispatch import compile_handler_spec
@@ -1074,8 +1077,8 @@ async def test_mcp_get_sse_session_replay_keepalive_and_owner_limit() -> None:
     assert get_resp.headers["Content-Type"] == "text/event-stream"
     assert get_resp.headers["Mcp-Session-Id"] == sid
     assert get_resp.stream is not None
-    assert await anext(get_resp.stream) == b'id: ev-2\ndata: {"jsonrpc":"2.0","method":"n2"}\n\n'
-    assert await anext(get_resp.stream) == b": keepalive\n\n"
+    assert await anext(python_stream(get_resp.stream)) == b'id: ev-2\ndata: {"jsonrpc":"2.0","method":"n2"}\n\n'
+    assert await anext(python_stream(get_resp.stream)) == b": keepalive\n\n"
 
     extra_streams = [get_resp.stream]
     for _ in range(7):
@@ -1119,6 +1122,21 @@ async def test_mcp_get_sse_session_replay_keepalive_and_owner_limit() -> None:
     for stream in extra_streams:
         await _aclose(stream)
     assert core.stream_broker.owner_stream_count("t1:alice") == 0
+
+
+@pytest.mark.parametrize("mount", ["attach", "dispatch"])
+def test_django_mcp_mount_keeps_streams_off_the_ingress_hub(monkeypatch: pytest.MonkeyPatch, mount: str) -> None:
+    """Django mounts pin MCPCore streams to a Python broker even when a native mount and the hub are available."""
+    monkeypatch.setattr(mcp_service_mod, "hub_transport_ready", lambda: True)
+    if mount == "attach":
+        registry, _ = attach_django_mcp([])
+    else:
+        registry = ToolRegistry()
+        dispatch_django_mcp(registry, b"{}")
+    app = getattr(registry, "_mcp_app", None)
+    assert isinstance(app, WsgiMCPApp)
+    app.core.mark_native_mount()
+    assert not isinstance(app.core.stream_broker, HubStreamBroker)
 
 
 @pytest.mark.anyio
@@ -1526,8 +1544,8 @@ async def test_stateless_subscription_acknowledges_requested_notifications_and_c
             body=encode_json_bytes(body),
         )
     )
-    stream = response.stream
-    assert response.status == 200 and stream is not None
+    assert response.status == 200
+    stream = python_stream(response.stream)
     within = "io.modelcontextprotocol/subscriptionId"
 
     def decode_frame(raw: bytes) -> dict[str, Any]:

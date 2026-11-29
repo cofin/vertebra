@@ -7,6 +7,7 @@ from typing import Any
 import anyio
 import pytest
 
+from tests.unit.agent._sse import python_stream
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import JSONRPCError, JSONRPCException
 from vertebra.agent.core.schema import tool
@@ -426,7 +427,7 @@ async def test_polling_binding_does_not_subscribe_to_task_status() -> None:
             )
         )
         assert response.status == 200 and response.stream is not None
-        payload = await anext(response.stream)
+        payload = await anext(python_stream(response.stream))
         acknowledgement = decode_json(payload.removeprefix(b"data: ").strip())
         assert acknowledgement["method"] == "notifications/subscriptions/acknowledged"
         assert acknowledgement["params"]["notifications"] == {}

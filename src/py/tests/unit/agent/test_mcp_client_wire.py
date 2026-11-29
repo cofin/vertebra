@@ -146,9 +146,12 @@ async def test_mcp_client_reads_sse_response_split_across_chunks() -> None:
         chunks = tuple(wire[offset : offset + 7] for offset in range(0, len(wire), 7))
         return WireResponse(headers=(("Content-Type", "text/event-stream"),), chunks=chunks, delay_s=0.001)
 
-    async with WireServer(request) as server, MCPStreamableHttpClient(
-        f"{server.url}/rpc", on_notification=lambda frame: observed.append(frame["method"])
-    ) as client:
+    async with (
+        WireServer(request) as server,
+        MCPStreamableHttpClient(
+            f"{server.url}/rpc", on_notification=lambda frame: observed.append(frame["method"])
+        ) as client,
+    ):
         assert await client.call_tool("lookup") == {"content": []}
     assert observed == ["notifications/progress"]
 

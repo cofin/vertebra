@@ -531,7 +531,7 @@ class _RecordingDriver:
 
 
 class _AsyncRecordingDriver(_RecordingDriver):
-    async def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[object, ...]) -> object:  # type: ignore[override]
+    async def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[object, ...]) -> object:
         return _RecordingDriver.eval_script(self, script, keys, args)
 
     async def execute_command(self, *parts: object) -> int:  # type: ignore[override]

@@ -24,6 +24,7 @@ import msgspec
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
+from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, ProviderHTTPError
 from vertebra.agent import (
     A2AConfig,
@@ -1301,9 +1302,8 @@ async def test_chat_persists_complete_tool_round_in_all_modes(mode: str) -> None
             assert status == 200
         else:
             stream = await controller.chat(request, context=owner)
-        assert not isinstance(stream, bytes)
         with anyio.fail_after(2):
-            frames = [frame async for frame in stream]
+            frames = [frame async for frame in python_stream(stream)]
         assert sum(b"event: done\n" in frame for frame in frames) == 1
 
     history = (await controller.get_session("inventory", context=owner)).messages
@@ -1357,10 +1357,10 @@ async def test_controller_saves_each_turn_once(mode: str) -> None:
             assert (await controller.turns(request, context=owner)).response == "Saved"
         else:
             if mode == "chat":
-                stream = await controller.chat(request, context=owner)
+                stream = python_stream(await controller.chat(request, context=owner))
             else:
                 ticket = await controller.turns_async(request, context=owner)
-                stream = await controller.get_turn_stream(ticket.turn_id, context=owner)
+                stream = python_stream(await controller.get_turn_stream(ticket.turn_id, context=owner))
             with anyio.fail_after(5):
                 async for frame in stream:
                     if b"event: done\n" in frame:
@@ -1398,7 +1398,7 @@ async def test_live_queued_stream_recovers_burst_from_replay() -> None:
 
     controller = AgentChatController(AgentRuntime(model_provider=BurstProvider()))
     ticket = await controller.turns_async(ChatRequest(message="Hello"))
-    stream = aiter(await controller.get_turn_stream(ticket.turn_id))
+    stream = python_stream(await controller.get_turn_stream(ticket.turn_id))
     with anyio.fail_after(2):
         opening = await anext(stream)
         assert opening.startswith(b"id: 1\n")
@@ -1443,7 +1443,7 @@ async def _finish_turn(controller: AgentChatController, provider: _GatedProvider
     provider.gate.set()
     ticket = await controller.turns_async(ChatRequest(message="Hello"))
     with anyio.fail_after(2):
-        frames = [frame async for frame in await controller.get_turn_stream(ticket.turn_id)]
+        frames = [frame async for frame in python_stream(await controller.get_turn_stream(ticket.turn_id))]
     assert b"event: done\n" in frames[-1]
     return ticket.turn_id
 
@@ -1479,7 +1479,7 @@ async def test_unexpired_turn_stream_survives_pruning(monkeypatch: pytest.Monkey
     with pytest.raises(SessionNotFoundError):
         await controller.get_turn_stream(earlier)
     with anyio.fail_after(2):
-        frames = [frame async for frame in await controller.get_turn_stream(later)]
+        frames = [frame async for frame in python_stream(await controller.get_turn_stream(later))]
     assert b"event: done\n" in frames[-1]
 
 
@@ -1497,7 +1497,7 @@ async def test_running_turn_is_never_pruned(monkeypatch: pytest.MonkeyPatch) -> 
     clock.now += 7200.0
     with pytest.raises(SessionNotFoundError):
         await controller.get_turn_stream(finished)
-    stream = aiter(await controller.get_turn_stream(running.turn_id))
+    stream = python_stream(await controller.get_turn_stream(running.turn_id))
     with anyio.fail_after(2):
         assert b"Working" in await anext(stream)
         provider.gate.set()
@@ -2849,10 +2849,12 @@ async def test_turn_stream_reconnect_replays_after_cursor_and_ends_at_terminal()
     controller = AgentChatController(AgentRuntime(model_provider=provider))
     turn_id = await _finish_turn(controller, provider)
     with anyio.fail_after(2):
-        everything = [frame async for frame in await controller.get_turn_stream(turn_id)]
-        later = [frame async for frame in await controller.get_turn_stream(turn_id, last_event_id="1")]
+        everything = [frame async for frame in python_stream(await controller.get_turn_stream(turn_id))]
+        later = [frame async for frame in python_stream(await controller.get_turn_stream(turn_id, last_event_id="1"))]
         last_id = everything[-1].splitlines()[0].removeprefix(b"id: ").decode()
-        after_terminal = [frame async for frame in await controller.get_turn_stream(turn_id, last_event_id=last_id)]
+        after_terminal = [
+            frame async for frame in python_stream(await controller.get_turn_stream(turn_id, last_event_id=last_id))
+        ]
     assert later == everything[1:]
     assert after_terminal == []
 

@@ -8,6 +8,7 @@ from typing import Any, cast
 import anyio
 import pytest
 
+from tests.unit.agent._sse import python_stream
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, SKILLS_EXTENSION, MCPConfig, MCPHttpRequest
@@ -379,9 +380,10 @@ async def test_native_skill_notifications_recheck_visibility_at_delivery() -> No
                 )
             )
             assert response.stream is not None
-            opened.append(response.stream)
+            stream = python_stream(response.stream)
+            opened.append(stream)
             with anyio.fail_after(1):
-                acknowledgment = await anext(response.stream)
+                acknowledgment = await anext(stream)
             data = decode_json(next(line[6:] for line in acknowledgment.splitlines() if line.startswith(b"data: ")))
             assert data["params"]["notifications"].get("resourceSubscriptions", []) == available
 

@@ -699,7 +699,9 @@ def _grpc_request(body: bytes | None, *, timeout: str | None = None, request_id:
 def _string_value(text: str) -> bytes:
     from google.protobuf import wrappers_pb2
 
-    return wrappers_pb2.StringValue(value=text).SerializeToString()
+    payload = wrappers_pb2.StringValue(value=text).SerializeToString()
+    assert isinstance(payload, bytes)
+    return payload
 
 
 @pytest.mark.anyio
@@ -710,7 +712,9 @@ async def test_grpc_unary_route_replies_with_ok_trailers(frame_capture: _FrameCa
     from vertebra.extensions.grpc.routes import grpc_unary_route
 
     async def say(message: wrappers_pb2.StringValue, _request: Any) -> bytes:
-        return wrappers_pb2.StringValue(value=message.value.upper()).SerializeToString()
+        payload = wrappers_pb2.StringValue(value=message.value.upper()).SerializeToString()
+        assert isinstance(payload, bytes)
+        return payload
 
     route = grpc_unary_route("/echo.Echo/Say", wrappers_pb2.StringValue, say)
     assert (route.method, route.path, route.tags) == ("POST", "/echo.Echo/Say", ("grpc",))
