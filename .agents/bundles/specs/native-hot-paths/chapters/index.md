@@ -5,7 +5,7 @@
 - [ch03 — MCP request path](ch03-mcp-request-path/spec.md) — [completed] Remove per-request rebuilds, scans, and client churn from MCP.
 - [ch04 — A2A request path](ch04-a2a-request-path/spec.md) — [completed] Index the task store, drop protobuf round trips, and stop polling.
 - [ch05 — Agent turn streaming](ch05-agent-turn-streaming/spec.md) — [completed] Cut per-token plumbing and fix workflow persistence.
-- [ch06 — Native SSE hub](ch06-native-sse-hub/spec.md) — [active] Serve agent streams from the Rust SSE hub.
+- [ch06 — Native SSE hub](ch06-native-sse-hub/spec.md) — [completed] Serve agent streams from the Rust SSE hub.
 - [ch07 — Native outbound HTTP](ch07-native-outbound-http/spec.md) — [completed] Add a native HTTP client and provider stream and move every outbound client onto it.
 - [ch08 — Native realtime authorization](ch08-native-realtime-auth/spec.md) — [completed] Run authorized LiveState WebSockets on the Vertebra ingress.
 - [ch09 — Discovery and assets](ch09-discovery-and-assets/spec.md) — [completed] Register discovery documents in Rust and fix asset serving costs.

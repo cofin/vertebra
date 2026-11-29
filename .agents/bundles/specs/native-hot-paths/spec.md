@@ -4,13 +4,13 @@ flow_id: native-hot-paths
 title: Native hot paths and protocol naming
 description: Move agent, MCP, A2A, realtime, and asset hot paths onto the Rust runtime, remove Python per-request waste, and rename version-relative symbols on feat/agents-update.
 status: draft
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: true
 chapters: [ch01-protocol-naming, ch02-sse-framing-and-broker, ch03-mcp-request-path, ch04-a2a-request-path, ch05-agent-turn-streaming, ch06-native-sse-hub, ch07-native-outbound-http, ch08-native-realtime-auth, ch09-discovery-and-assets, ch10-sidecar-startup, ch11-client-realtime, ch12-a2a-native-grpc]
-current_chapter: ch06-native-sse-hub
-current_task: "native-hot-paths:ch06:t09"
+current_chapter: null
+current_task: null
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -18,9 +18,9 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-last_verified_checkpoint: null
-last_reviewed_chapter: null
-last_reviewed_commit: null
+last_verified_checkpoint: a34fb764cf4c193dc65af2712167081df989db38
+last_reviewed_chapter: ch06-native-sse-hub
+last_reviewed_commit: 6cbefb6d6339c925ecdfbeafd183816408f503e0
 generated: {by: flow/0.35.0, at: "2026-11-29T03:22:02Z"}
 verified: []
 sources:
@@ -154,7 +154,7 @@ Fixing only Python paths leaves the largest costs in place. Deferring Rust work 
 - [x] [11dfa042] ch03-mcp-request-path — MCP per-request costs (chapters/ch03-mcp-request-path/spec.md)
 - [x] [fa1fc070] ch04-a2a-request-path — A2A per-request costs (chapters/ch04-a2a-request-path/spec.md)
 - [x] [ff7215b3] ch05-agent-turn-streaming — Turn plumbing and workflow persistence (chapters/ch05-agent-turn-streaming/spec.md)
-- [~] ch06-native-sse-hub — Rust SSE hub for agent streams (chapters/ch06-native-sse-hub/spec.md)
+- [x] [c4587088] ch06-native-sse-hub — Rust SSE hub for agent streams (chapters/ch06-native-sse-hub/spec.md)
 - [x] [862808b7] ch07-native-outbound-http — Native HTTP client and provider streams (chapters/ch07-native-outbound-http/spec.md)
 - [x] [4341f381] ch08-native-realtime-auth — Authorized WebSockets on the ingress (chapters/ch08-native-realtime-auth/spec.md)
 - [x] [bd076ef6] ch09-discovery-and-assets — Discovery cache and asset serving (chapters/ch09-discovery-and-assets/spec.md)
@@ -168,9 +168,11 @@ Run the chapter's targeted test files and the lint for its languages in under 60
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Eleven chapters are completed: ch01, ch02, ch03, ch04, ch05, ch07, ch08, ch09, ch10, ch11, and ch12. ch06 is the one active chapter. Twelve of its thirteen tasks are completed, and t09 is blocked: shared mode needs a live Redis and Valkey run, which needs a running Docker or OrbStack on the host. Its code, fake-store tests, and caller measurement (0.65 µs per `publish` against a 2 µs bound) are landed.
+All twelve chapters are completed. ch06 closes with `c4587088`, which runs hub shared mode against live Redis and Valkey containers. The full check passes on `a34fb764`, which sets the version to 0.6.0.
 
-No chapter or task is deferred. Correctness and quality review run before `/flow:finish`.
+Remaining Plan: none.
+
+No chapter or task is deferred. Every chapter carries a correctness and quality review stamp.
 
 [^research]: [Branch hot-path and naming review](../../research/native-hot-paths_20261128.md).
 [^guidelines]: [Product and engineering guidelines](../../product/product-guidelines.md).

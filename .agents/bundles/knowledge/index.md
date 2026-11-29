@@ -110,3 +110,4 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [ADR-004: Optional Driver Wheels and Shared-Memory Ownership](decisions/adr-004-optional-driver-wheels-and-shm-ownership.md)
   - [ADR-005: Persistent Object-Store TTL Envelopes](decisions/adr-005-persistent-object-store-ttl-envelopes.md)
   - [ADR-006: Native Cursor and Connection-Scoped Leases](decisions/adr-006-native-cursor-and-connection-scoped-leases.md)
+  - [ADR-007: Agent Streams on the Ingress SSE Hub](decisions/adr-007-agent-streams-on-the-ingress-sse-hub.md)

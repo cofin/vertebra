@@ -110,7 +110,7 @@ sources:
 | Platform | Implementation |
 |---|---|
 | Linux ([`linux.rs`](../../../../../src/rs/vertebra-core/src/platform/linux.rs)[^src-vertebra-core-src-platform-linux-rs]) | `SYS_futex` `FUTEX_WAIT` / `FUTEX_WAKE`; also `pidfd_open(pid)` (flags `0`) |
-| macOS ([`macos.rs`](../../../../../src/rs/vertebra-core/src/platform/macos.rs)[^src-vertebra-core-src-platform-macos-rs]) | unconditional `__ulock_wait` / `__ulock_wake` using `UL_COMPARE_AND_WAIT | ULF_NO_ERRNO` (plus `ULF_WAKE_ALL` for `wake_all`) |
+| macOS ([`macos.rs`](../../../../../src/rs/vertebra-core/src/platform/macos.rs)[^src-vertebra-core-src-platform-macos-rs]) | unconditional `__ulock_wait` / `__ulock_wake` using `UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO` (plus `ULF_WAKE_ALL` for `wake_all`), so a wake reaches waiters in other processes |
 | Windows ([`windows.rs`](../../../../../src/rs/vertebra-core/src/platform/windows.rs)[^src-vertebra-core-src-platform-windows-rs]) | `WaitOnAddress`, `WakeByAddressSingle`, `WakeByAddressAll` |
 
 `sync.rs` also defines `WaitWord` (`#[repr(transparent)]` over `AtomicU32`) and falls back to bounded thread sleeps when platform wait syscalls return `Unsupported` / `ENOSYS`.

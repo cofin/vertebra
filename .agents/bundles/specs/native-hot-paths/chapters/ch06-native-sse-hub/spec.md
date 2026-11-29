@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: Native SSE hub for agent streams
 description: Bind the Rust SSE hub to Python so MCP, A2A, and chat-controller streams publish once and fan out, replay, and close in the ingress in both runtime topologies.
 status: draft
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -15,9 +15,9 @@ depends_on_chapters: [ch02-sse-framing-and-broker, ch03-mcp-request-path, ch04-a
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: "native-hot-paths:ch06:t09"
+current_task: null
 last_verified_checkpoint: null
-last_reviewed_commit: null
+last_reviewed_commit: 6cbefb6d6339c925ecdfbeafd183816408f503e0
 generated: {by: flow/0.35.0, at: "2026-11-29T04:10:00Z"}
 verified: []
 sources:
@@ -417,7 +417,7 @@ Task t13 writes these.
 - [x] [fa1fc070] t06 — Capped append in cache stores (tasks/t06-capped-append-store.md)
 - [x] [fa1fc070] t07 — Broker `attach` and capped replay (tasks/t07-broker-attach-and-capped-replay.md)
 - [x] [fa1fc070] t08 — Hub broker and transport selection (tasks/t08-hub-stream-broker.md)
-- [!] t09 — Shared mode for multi-ingress (tasks/t09-hub-shared-mode.md)
+- [x] [c4587088] t09 — Shared mode for multi-ingress (tasks/t09-hub-shared-mode.md)
 - [x] [fa1fc070] t10 — MCP streams on the hub (tasks/t10-mcp-streams-on-hub.md)
 - [x] [6952595d] t11 — A2A streams on the hub (tasks/t11-a2a-streams-on-hub.md)
 - [x] [fa1fc070] t12 — Controller turn streams on the hub (tasks/t12-controller-turn-streams.md)
@@ -439,7 +439,9 @@ Run `make dev` only when Rust changed since the last build. The other commands f
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Twelve of thirteen tasks are completed, in `f77a6fe2` (runtime), `fa1fc070` (Python brokers and consumers), `6952595d` (A2A v1.0 streams), `01537719` (relayed-event and drain fixes), and `e99876d6` (docs split). t04 `server_throughput` direct and adaptive dispatch match `dd43135e` within noise, and bridge dispatch reads 2.2 to 3.1 percent higher at the edge of noise. t09 is blocked: its shared-mode code and fake-store tests are landed and the caller cost is 0.65 µs per `publish` against a 2 µs bound, and the live Redis and Valkey run needs a running Docker or OrbStack, which this host does not have.
+All thirteen tasks are completed, in `f77a6fe2` (runtime), `fa1fc070` (Python brokers and consumers), `6952595d` (A2A v1.0 streams), `01537719` (relayed-event and drain fixes), `e99876d6` (docs split), and `c4587088` (live Redis and Valkey shared-mode tests). t04 `server_throughput` direct and adaptive dispatch match `dd43135e` within noise, and bridge dispatch reads 2.2 to 3.1 percent higher at the edge of noise. Shared mode costs the caller 0.65 µs per `publish` against a 2 µs bound and passes its live tests on Redis and Valkey.
+
+Remaining Plan: none.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 7.
 [^root]: [Root spec](../../spec.md), requirement R6 and section 2.2.
