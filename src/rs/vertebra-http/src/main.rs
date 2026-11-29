@@ -717,10 +717,11 @@ async fn run_server(
         if let Some(bridge) = BatchBridge::get() {
             let sink_store = Arc::downgrade(&store);
             bridge.set_realtime_grant_sink(Arc::new(move |record| {
-                sink_store.upgrade().map_or(
-                    vertebra_core::realtime::GrantPut::Full,
-                    |store| store.put(record, vertebra_core::realtime::unix_now_ms()),
-                )
+                sink_store
+                    .upgrade()
+                    .map_or(vertebra_core::realtime::GrantPut::Full, |store| {
+                        store.put(record, vertebra_core::realtime::unix_now_ms())
+                    })
             }));
         }
         realtime_grants = Some(store);

@@ -37,11 +37,11 @@ use crate::health::HealthState;
 use crate::hmr;
 use crate::mcp_bridge::extract_mcp_observability_headers;
 use crate::multipart::parse_multipart_body;
-use crate::pubsub::is_private_topic;
-use crate::realtime::handle_realtime_upgrade;
 use crate::payload::{
     PayloadError, collect_bounded_body, decode_buffered_body, is_active_content_encoding,
 };
+use crate::pubsub::is_private_topic;
+use crate::realtime::handle_realtime_upgrade;
 use crate::routing::{RouterError, ZPAGES_HANDLER_ID};
 use crate::server::{ServerState, StaticAssetMount};
 use crate::ws_mount::{
@@ -325,8 +325,7 @@ async fn dispatch_request_inner(
         if let Some(realtime) = state.realtime.as_ref()
             && let Some((mount, topic)) = realtime.match_mount(req_path)
         {
-            return handle_realtime_upgrade(&parts, on_upgrade, peer_ip, mount, topic, state)
-                .await;
+            return handle_realtime_upgrade(&parts, on_upgrade, peer_ip, mount, topic, state).await;
         }
         if let Some(ws_mount) = match_ws_mount(req_path, state) {
             if is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers) {

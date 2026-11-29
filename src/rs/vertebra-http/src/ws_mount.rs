@@ -83,6 +83,8 @@ pub enum WsIncoming {
 pub enum WsOutgoing {
     Text(String),
     Binary(Vec<u8>),
+    /// Binary message sharing the publisher's buffer, sent without a copy.
+    BinaryShared(Bytes),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
     Close(u16, String),
@@ -347,6 +349,17 @@ pub async fn run_ws_connection<S>(
                             break;
                         }
                         Message::Binary(bytes.into())
+                    }
+                    WsOutgoing::BinaryShared(bytes) => {
+                        if bytes.len() > config.max_message_size {
+                            let close = CloseFrame {
+                                code: CloseCode::Size,
+                                reason: "Message too big".into(),
+                            };
+                            let _ = ws.send(Message::Close(Some(close))).await;
+                            break;
+                        }
+                        Message::Binary(bytes)
                     }
                     WsOutgoing::Ping(payload) => Message::Ping(payload.into()),
                     WsOutgoing::Pong(payload) => Message::Pong(payload.into()),

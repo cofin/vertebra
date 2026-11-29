@@ -12,15 +12,6 @@ import msgspec
 
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
-try:
-    import vertebra._vertebra as _vtb
-
-    _native_field_id: Callable[[str], int] | None = getattr(_vtb, "field_id", None)
-    _native_state_id: Callable[[str], int] | None = getattr(_vtb, "state_id", None)
-except ImportError:
-    _native_field_id = None
-    _native_state_id = None
-
 __all__ = (
     "HybridLogicalClock",
     "LiveState",
@@ -129,7 +120,7 @@ class StateDeltaFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, array
     call_id: int = 0
 
     def encode(self) -> bytes:
-        """Encode this StateDeltaFrame into a compact MessagePack array matching vertebra-core."""
+        """Encode this StateDeltaFrame into a compact positional MessagePack array the TypeScript client decodes."""
         op = int(self.opcode)
         if self.opcode in (StateOpcode.FIELD_SET, StateOpcode.OBJECT_REPLACE):
             payload: list[Any] = [
@@ -233,9 +224,7 @@ class LiveState:
 
     @staticmethod
     def compute_state_id(name: str) -> int:
-        """Compute the deterministic 64-bit FNV-1a state identifier matching Rust state_id."""
-        if _native_state_id is not None:
-            return int(_native_state_id(name))
+        """Compute the deterministic 64-bit FNV-1a state identifier shared with the TypeScript client."""
         digest = _FNV64_OFFSET
         for byte in name.encode("utf-8"):
             digest ^= byte
@@ -244,9 +233,7 @@ class LiveState:
 
     @staticmethod
     def compute_field_id(name: str) -> int:
-        """Compute the deterministic 32-bit FNV-1a field identifier matching Rust field_id."""
-        if _native_field_id is not None:
-            return int(_native_field_id(name))
+        """Compute the deterministic 32-bit FNV-1a field identifier shared with the TypeScript client."""
         digest = _FNV32_OFFSET
         for byte in name.encode("utf-8"):
             digest ^= byte
@@ -442,6 +429,11 @@ class LiveStateRoom:
         self.state = state
         self._publish_fn = publish_fn
         self._history: list[bytes] = []
+
+    @property
+    def has_publisher(self) -> bool:
+        """Return whether the room publishes its own frames through a publish function."""
+        return self._publish_fn is not None
 
     @property
     def published_frames(self) -> list[bytes]:

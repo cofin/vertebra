@@ -74,12 +74,13 @@ pub fn realtime_grant_put(
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
     let is_shm = std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm");
-    if !is_shm
-        && let Some(bridge) = BatchBridge::get()
-        && let Some(outcome) = bridge.put_realtime_grant(record.clone())
-    {
-        return Ok(outcome == GrantPut::Stored);
-    }
+    let record = match BatchBridge::get().filter(|_| !is_shm) {
+        Some(bridge) => match bridge.put_realtime_grant(record) {
+            Ok(outcome) => return Ok(outcome == GrantPut::Stored),
+            Err(record) => *record,
+        },
+        None => record,
+    };
     let table = shared_grants()
         .ok_or_else(|| PyRuntimeError::new_err("no Vertebra ingress grant store is reachable"))?;
     Ok(table.put(&record, unix_now_ms()) == GrantPut::Stored)

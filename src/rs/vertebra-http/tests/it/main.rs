@@ -18,6 +18,7 @@ mod http3_quic;
 mod ingress_fastpath;
 mod mcp_discovery_bridge;
 mod pubsub_broker;
+mod realtime;
 mod router;
 mod server;
 mod spsc_violation;

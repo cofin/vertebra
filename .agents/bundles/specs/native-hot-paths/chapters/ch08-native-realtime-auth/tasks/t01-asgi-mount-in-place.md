@@ -17,10 +17,9 @@ read_set:
   - src/py/tests/unit/framework/test_realtime_auth.py
 files:
   - src/py/vertebra/framework/realtime_auth.py
-  - src/py/vertebra/framework/_expiring.py
 tests:
   - src/py/tests/unit/framework/test_realtime_auth.py
-  - src/py/tests/unit/framework/test_expiring.py
+  - src/py/tests/unit/framework/test_expiry_store.py
 estimated_loc: 220
 plan_revision: 1
 plan_commit: null
@@ -37,35 +36,21 @@ tags: [realtime, asgi, python, performance]
 
 The ASGI path of `LiveStateTicketMount` keeps working on non-Vertebra ASGI hosts and loses four costs listed in chapter spec section 2.11. [^chapter-spec]
 
-In scope: `realtime_auth.py` and the new `framework/_expiring.py`. Out of scope: `framework/auth/passkeys.py` (ch09 adopts `ExpiringTable`), the ingress methods (t07), and the `httpx` import in the test file (ch07).
+In scope: `realtime_auth.py`, which stores tickets in the shared `framework/_expiry.py::ExpiringStore`. Out of scope: `_expiry.py` and `framework/auth/passkeys.py` (ch09), the ingress methods (t07), and the `httpx` import in the test file (ch07).
 
 ## Bounded Read Manifest
 
 - `realtime_auth.py`: `MemoryRealtimeTicketStore`, `_websocket`, `_handle_frames`, `_headers`, `_auth_headers`, `_context`.
 - `live.py`: `StateDeltaFrame.encode` to confirm every frame is a MessagePack fixarray of 2 to 5 items with the opcode as the first item.
-- `passkeys.py`: `PasskeyMemoryStore.put_challenge` and `consume_challenge`, to keep `ExpiringTable` usable there without change.
+- `_expiry.py`: `ExpiringStore.put` and `ExpiringStore.take(key, now=, match=)`.
 
 ## Contracts & Edge Cases
 
-`framework/_expiring.py`:
-
-```python
-class ExpiringTable[K, V]:
-    def __init__(self, *, max_pending: int) -> None: ...
-    def put(self, key: K, value: V, *, expires_at: float, now: float) -> bool: ...
-    def get(self, key: K) -> V | None: ...
-    def pop(self, key: K) -> V | None: ...
-    def __len__(self) -> int: ...
-```
-
-- State: `dict[K, tuple[V, float]]` plus a `heapq` list of `(expires_at, sequence, key)`. The table holds no lock; callers keep their own.
-- `put` pops heap heads with `expires_at <= now` and deletes the matching dict entry only when its stored expiry equals the popped one. It returns `False` when the key exists or the table is still at `max_pending`.
-- `pop` removes the dict entry and leaves the heap item to expire lazily. When the heap grows past `2 * max_pending`, `put` rebuilds it from the dict once.
-- `max_pending <= 0` raises `ValueError`.
+`framework/_expiry.py::ExpiringStore[K, V]` (ch09) holds a dict, an expiry heap, and its own `threading.Lock`; `put` drops expired heads and refuses at `max_entries`, and `take` deletes an expired entry and leaves an entry that fails `match`.
 
 `realtime_auth.py`:
 
-- `MemoryRealtimeTicketStore` keeps its public signature and its `threading.Lock`, and stores tickets in `ExpiringTable[bytes, RealtimeTicket]`. `consume` keeps its current rule: an expired grant is deleted, a mismatched grant stays.
+- `MemoryRealtimeTicketStore` keeps its public signature and stores tickets in `ExpiringStore[bytes, RealtimeTicket](max_entries=max_pending)`. `consume` calls `take` with a binding `match`: an expired grant is deleted, a mismatched grant stays.
 - `_DIRECT_OPCODE_BYTES: frozenset[int] = frozenset({StateOpcode.SYNC_RESPONSE, StateOpcode.ACTION_RESULT})` at module level. `_is_direct_frame(frame: bytes) -> bool` returns `len(frame) >= 2 and 0x92 <= frame[0] <= 0x9F and frame[1] in _DIRECT_OPCODE_BYTES`. `_handle_frames` calls it and no longer calls `StateDeltaFrame.decode`.
 - `_UpgradeHeaders(msgspec.Struct, frozen=True, gc=False)` with `origin: str | None`, `authorization: str`, `cookie: str | None`, `fields: dict[str, str]`. One pass over `scope["headers"]` builds it. A duplicated `origin` or `authorization` becomes the empty string, as today. `fields` excludes `authorization`, `cookie`, and `sec-websocket-protocol`.
 - `_CredentialView(Mapping[str, str])` wraps `_UpgradeHeaders` and exposes `fields` plus `authorization` and, when allowed, `cookie`. The authenticate callbacks receive it. `SecurityContext.headers` receives `fields` itself.
@@ -81,19 +66,19 @@ class ExpiringTable[K, V]:
 | Resolver returns a room with another channel | `test_realtime_auth.py` | Close 1008 |
 | `subscribe` set; action call | `test_realtime_auth.py` | `ACTION_RESULT` arrives directly; the delta arrives only through the stream |
 | Authenticate callback header view | `test_realtime_auth.py` | Sees `authorization`; never `sec-websocket-protocol`; `cookie` only with `allow_credentials` and an origin; context headers hold no credentials |
-| Put at capacity with all entries live | `test_expiring.py` | Returns `False`, length unchanged |
-| Put at capacity with one expired entry | `test_expiring.py` | Returns `True`, expired key gone |
-| Pop then re-put the same key with a later expiry | `test_expiring.py` | Old heap item does not delete the new entry |
-| 10,000 put/pop cycles | `test_expiring.py` | Heap length stays at or below `2 * max_pending + 1` |
+| Put at capacity with all entries live | `test_expiry_store.py` | Returns `False`, length unchanged |
+| Put at capacity with one expired entry | `test_expiry_store.py` | Returns `True`, expired key gone |
+| Pop then re-put the same key with a later expiry | `test_expiry_store.py` | Old heap item does not delete the new entry |
+| 10,000 put/pop cycles | `test_expiry_store.py` | Heap length stays at or below `2 * max_pending + 1` |
 
 Existing tests in `test_realtime_auth.py` pass unchanged.
 
 ## Verification
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/framework/test_realtime_auth.py src/py/tests/unit/framework/test_expiring.py -q
-uv run --no-sync ruff check src/py/vertebra/framework/realtime_auth.py src/py/vertebra/framework/_expiring.py
-uv run --no-sync mypy src/py/vertebra/framework/realtime_auth.py src/py/vertebra/framework/_expiring.py
+uv run --no-sync pytest src/py/tests/unit/framework/test_realtime_auth.py src/py/tests/unit/framework/test_expiry_store.py -q
+uv run --no-sync ruff check src/py/vertebra/framework/realtime_auth.py
+uv run --no-sync mypy src/py/vertebra/framework/realtime_auth.py
 ```
 
 ## Acceptance Criteria
@@ -107,7 +92,7 @@ uv run --no-sync mypy src/py/vertebra/framework/realtime_auth.py src/py/vertebra
 
 ## Notes & Discoveries
 
-- Coordinator decision: `framework/_expiring.py::ExpiringTable` and `test_expiring.py` are not created. `MemoryRealtimeTicketStore` stores tickets in `framework/_expiry.py::ExpiringStore[bytes, RealtimeTicket]`, the helper the passkey challenge store uses. Verification runs against `test_expiry_store.py` and `_expiry.py`.
+- `MemoryRealtimeTicketStore` stores tickets in `framework/_expiry.py::ExpiringStore[bytes, RealtimeTicket]`, the helper the passkey challenge store uses. Verification runs against `test_expiry_store.py` and `_expiry.py`.
 - `ExpiringStore` holds its own `threading.Lock`, so `MemoryRealtimeTicketStore` holds none. `consume` maps to `ExpiringStore.take(digest, now=, match=)`: an expired grant is deleted and a mismatched grant stays.
 - `ExpiringStore.put` rejects an entry whose `expires_at <= now`. The mount never stores such a ticket; a direct caller of `MemoryRealtimeTicketStore.put` now gets `False` for one.
 - `ExpiringStore.put` rebuilds its expiry heap from the stored entries when the heap exceeds `2 * len(entries) + 16` records. Before this, records of taken entries stayed until their expiry time. The bound follows the live entry count, so it also holds for a store with no `max_entries`.

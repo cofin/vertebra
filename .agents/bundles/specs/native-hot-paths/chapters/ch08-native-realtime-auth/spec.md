@@ -267,7 +267,7 @@ def realtime_grant_put(
 - Raises `ValueError` for a digest that is not 32 bytes, a field above its limit, or a session above `GRANT_MAX_SESSION_BYTES`.
 - Raises `RuntimeError` when no ingress store is reachable.
 - Resolution order: the `BatchBridge` grant sink when the transport is not SHM; then the region named by `VERTEBRA_REALTIME_GRANTS`, opened once and cached in a `OnceLock`.
-- `vertebra-core/src/bridge.rs` gains `RealtimeGrantSink = Arc<dyn Fn(GrantRecord) -> GrantPut + Send + Sync>` with `set_realtime_grant_sink`, `clear_realtime_grant_sink`, and `put_realtime_grant`, modeled on the pub/sub sink.
+- `vertebra-core/src/bridge.rs` gains `RealtimeGrantSink = Arc<dyn Fn(GrantRecord) -> GrantPut + Send + Sync>` with `set_realtime_grant_sink`, `clear_realtime_grant_sink`, and `put_realtime_grant(record) -> Result<GrantPut, Box<GrantRecord>>`, modeled on the pub/sub sink. Without a sink the record comes back so the caller writes it to the shared region without a copy.
 - GIL: both paths are a short lock or a lock-free probe with one copy of at most 4.5 KB. The function does not call `py.detach`.
 
 ### 2.6 Python Operations
@@ -312,12 +312,19 @@ Rules for the Rust connection task:
 Python side, in the new module `vertebra/server/_realtime.py`:
 
 ```python
+class RealtimeRequest(msgspec.Struct, frozen=True, gc=False):
+    path: str
+    body: bytes
+    headers: Any
+
 class RealtimeConnections:
-    def register(self, prefix: str, mount: LiveStateTicketMount) -> None: ...
-    async def handle(self, request: Request) -> tuple[int, bytes]: ...
+    def __init__(self, mounts: Sequence[tuple[str, LiveStateTicketMount]]) -> None: ...
+    async def handle(self, request: RealtimeRequest) -> tuple[int, bytes]: ...
+
+def shared_connections(mounts: Sequence[tuple[str, LiveStateTicketMount]]) -> RealtimeConnections: ...
 ```
 
-`Worker` builds one `RealtimeConnections` from the `LiveStateTicketMount` instances in its mounts. It answers `_REALTIME_HANDLER_ID` requests the way it answers z-page requests: schedule `handle` on the loop and reply with `submit_response_raw`. The registry maps `conn_id` to the mount, room, security context, and session under a `threading.Lock`.
+`Worker` collects the `LiveStateTicketMount` instances in its mounts whose prefixes appear in the `realtime_mounts` of `VERTEBRA_OFFLOAD_CONFIG`, and takes the process-wide registry from `shared_connections`, because embedded worker threads share mount objects and the ingress may send a connection's operations to any of them. It answers `_REALTIME_HANDLER_ID` requests the way it answers z-page requests: copy the request into a `RealtimeRequest`, schedule `handle` on the loop, and reply with `submit_response_raw`. The registry maps `conn_id` to the mount, room socket, and the event loop that opened it under a `threading.Lock`.
 
 `LiveStateTicketMount` gains the methods the registry calls:
 
@@ -328,6 +335,7 @@ async def open_socket(self, *, topic: str, origin: str | None, client_ip: str,
                       headers: Mapping[str, str], session: bytes | None) -> RoomSocket | int: ...
 async def socket_frame(self, socket: RoomSocket, payload: bytes) -> tuple[list[bytes], list[bytes]]: ...
 async def recheck_socket(self, socket: RoomSocket) -> bool: ...
+def room_topic(self, socket: RoomSocket) -> str: ...
 async def publish(self, channel: str, payload: bytes) -> None: ...
 ```
 
@@ -356,7 +364,7 @@ In SHM mode with an initialized ring transport, `pubsub_publish_bytes` sends ord
 
 - `LiveStateTicketMount(store=...)` becomes optional. The Python store serves the ASGI path only.
 - `cli/plugin_registry.py` adds `_attach_realtime_mounts(app, raw)`, called next to `_attach_frontend_policy`. It writes `realtime_mounts` from `mount.ingress_config(prefix)` for each `LiveStateTicketMount` in `app.mounts`.
-- `Worker` calls `mount.attach_ingress(prefix)` when the process serves requests from the Vertebra ingress with `VERTEBRA_NATIVE` routes active. After that the ticket POST calls `realtime_grant_put` and never touches `store`.
+- `RealtimeConnections` calls `mount.attach_ingress(prefix)` for each mount the ingress serves, as listed in `VERTEBRA_OFFLOAD_CONFIG`. After that the ticket POST calls `realtime_grant_put` and never touches `store`.
 - The ticket POST and preflight keep their current ASGI `http` code path through the Vertebra mount runner.
 
 ### 2.11 ASGI Path In Place
@@ -364,11 +372,11 @@ In SHM mode with an initialized ring transport, `pubsub_publish_bytes` sends ord
 | Item | Fix |
 | --- | --- |
 | Opcode decode per outbound frame | `_DIRECT_OPCODE_BYTES = frozenset({0x05, 0x07})` at module level; test `frame[1]` after checking `len(frame) >= 2` and a fixarray header `0x92..0x9F` |
-| Store rebuild at capacity | `ExpiringTable[K, V]` in the new `framework/_expiring.py`: a dict plus a `heapq` of `(expires_at, sequence, key)`; `put` pops expired heads, so the cost is amortized O(log n) |
+| Store rebuild at capacity | `MemoryRealtimeTicketStore` stores tickets in `framework/_expiry.py::ExpiringStore`: a dict plus an expiry heap; `put` pops expired heads, so the cost is amortized O(log n) |
 | Three header dicts per upgrade | One pass builds `_UpgradeHeaders` with `origin`, `authorization`, `cookie`, and `fields` (non-credential headers). `fields` feeds `SecurityContext`. A `Mapping` view adds the allowed credentials for the authenticate callback without a copy |
 | Recheck closes on a new room object | `_same_room` from 2.7 |
 
-`ExpiringTable` is the shared helper for the passkey challenge store. `framework/auth/passkeys.py` belongs to ch09, which adopts it.
+`ExpiringStore` is the helper the passkey challenge store also uses; `_expiry.py` and `framework/auth/passkeys.py` belong to ch09.
 
 ### 2.12 Edge-Case & Failure-Mode Matrix
 
@@ -443,7 +451,7 @@ Run after `make dev`. Each command finishes in under 60 seconds.
 ```bash
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core realtime
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http realtime
-uv run --no-sync pytest src/py/tests/unit/framework/test_realtime_auth.py src/py/tests/unit/framework/test_expiring.py src/py/tests/unit/server/test_realtime_dispatch.py src/py/tests/unit/server/test_realtime_grants.py src/py/tests/unit/cli/test_realtime_offload.py -q
+uv run --no-sync pytest src/py/tests/unit/framework/test_realtime_auth.py src/py/tests/unit/framework/test_expiry_store.py src/py/tests/unit/server/test_realtime_dispatch.py src/py/tests/unit/server/test_realtime_grants.py src/py/tests/unit/cli/test_realtime_offload.py -q
 make lint-all
 ```
 

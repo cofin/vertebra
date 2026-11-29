@@ -29,9 +29,9 @@ class LiveSocket {
     LiveSocket.instances.push(this);
   }
 
-  open(): void {
+  open(protocol = "vertebra.livestate.v1"): void {
     this.readyState = 1;
-    this.protocol = "vertebra.livestate.v1";
+    this.protocol = protocol;
     this.onopen?.(new Event("open"));
   }
 
@@ -432,6 +432,33 @@ describe("LiveState ticket transport", () => {
     dispose();
     expect(second.readyState).toBe(3);
     expect(second.onmessage).toBeNull();
+  });
+
+  it.each([
+    ["vertebra.livestate.v1", true],
+    ["vertebra.ticket.first", false],
+  ])("opens on server protocol %s only when it is the LiveState protocol", async (selected, accepted) => {
+    const live = new LiveStateClient("GameState", { score: 0 });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ ticket: "first" })),
+    );
+    const client = new HttpClient({ baseURL: "https://api.example.com", getAccessToken: () => "secret" });
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      codec: { encode: (delta: StateDeltaMessage) => Uint8Array.of(delta.opcode), decode: vi.fn() },
+      ticket: { client, path: "/live/ticket" },
+      baseDelayMs: 10,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = LiveSocket.instances[0];
+    if (!socket) throw new Error("expected a LiveState socket");
+    expect(socket.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.first"]);
+    socket.open(selected);
+    expect(socket.sent).toEqual(accepted ? [Uint8Array.of(StateOpcode.SyncRequest)] : []);
+    expect(socket.readyState).toBe(accepted ? 1 : 3);
+    dispose();
   });
 
   it("replaces state from a transport snapshot and stays silent when the snapshot repeats", async () => {

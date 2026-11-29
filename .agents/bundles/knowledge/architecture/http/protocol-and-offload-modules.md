@@ -91,6 +91,12 @@ sources:
   - id: src-vertebra-http-src-ws-mount-rs
     resource: src/rs/vertebra-http/src/ws_mount.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/ws_mount.rs)"
+  - id: src-vertebra-http-src-realtime-rs
+    resource: src/rs/vertebra-http/src/realtime.rs
+    title: "Authorized realtime upgrade, grant store, and connection task"
+  - id: src-vertebra-core-src-ipc-rs
+    resource: src/rs/vertebra-core/src/ipc.rs
+    title: "IPC frame flags and the reserved PUBSUB_STREAM_ID"
   - id: src-vertebra-http-src-pubsub-rs
     resource: src/rs/vertebra-http/src/pubsub.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/pubsub.rs)"
@@ -139,6 +145,7 @@ sources:
 | [`body.rs`](../../../../../src/rs/vertebra-http/src/body.rs)[^src-vertebra-http-src-body-rs] | `FrameReceiver`, `ResponseBody` (`Either<Full<Bytes>, FrameReceiver>`), `HttpResponse`, `PendingResponse` (`unary`, `streaming`), `full_body`, `stream_body` | Re-exported by `response.rs`; carries unary `Full<Bytes>` and progressive chunk/SSE/gRPC trailer streams through `batcher.rs` and `response::handle` |
 | [`mcp_bridge.rs`](../../../../../src/rs/vertebra-http/src/mcp_bridge.rs)[^src-vertebra-http-src-mcp-bridge-rs] | `extract_mcp_observability_headers`, `McpObservabilityHeaders` | Wired into `response.rs` to inspect JSON-RPC 2.0 `method` and `params.name` fields on MCP requests |
 | [`sse.rs`](../../../../../src/rs/vertebra-http/src/sse.rs)[^src-vertebra-http-src-sse-rs], [`pubsub.rs`](../../../../../src/rs/vertebra-http/src/pubsub.rs)[^src-vertebra-http-src-pubsub-rs], [`ws_mount.rs`](../../../../../src/rs/vertebra-http/src/ws_mount.rs)[^src-vertebra-http-src-ws-mount-rs] | `SseHub`, `PubSubBroker`, `WsConnectionRegistry`, `WsMount`, `is_websocket_upgrade_parts` | Wired on `ServerState` and `response.rs`: `/__vertebra/sse/{topic}` subscribes to `sse_hub`, `/__vertebra/ws/{topic}` and `ws_mounts` upgrade RFC 6455 connections via `ws_mount` (`handle_ws_upgrade`), `PubSubBroker::pubsub_publish` receives events from `BatchBridge` (`Embedded`) or `spawn_shm_channel_forwarder` (`Shm`), and `ws_registry.close_all(1001, "Server shutting down")` drains WebSockets on shutdown |
+| [`realtime.rs`](../../../../../src/rs/vertebra-http/src/realtime.rs)[^src-vertebra-http-src-realtime-rs] | `RealtimeIngress`, `RealtimeMount`, `GrantStore` (`Local`, `Shared`), `LocalGrantTable`, `RealtimeOp`, `ReplyRecord`, `handle_realtime_upgrade`, `parse_offer`, `ticket_digest`, `home_worker`; `config::RealtimeMountConfig`; `routing::REALTIME_HANDLER_ID` (`0xFFFE_0000_0000_0002`) | The `realtime_mounts` offload key builds `ServerState::realtime` (`None` without a mount). Inside the `Upgrade` branch `response.rs` matches `{path_prefix}/{topic}` before `match_ws_mount`, authorizes the ticket or socket credentials, sends `open`/`frame`/`recheck`/`close` to Python under `REALTIME_HANDLER_ID`, and fans room publications out with `WsOutgoing::BinaryShared`. `pubsub::PRIVATE_TOPIC_PREFIX` (`"\0rt:"`) topics skip pattern and SSE fan-out and are refused by `/__vertebra/ws/` and `/__vertebra/sse/`. SHM workers publish payloads above one channel slot as stream frames on `ipc::PUBSUB_STREAM_ID` (`u64::MAX - 1`)[^src-vertebra-core-src-ipc-rs], which `shm_reader` reassembles for `ShmDispatcher::set_pubsub_sink` |
 
 ## Library only (no production caller in `response::handle`)
 
@@ -192,6 +199,8 @@ Additional domain-specific modules:
 [^src-vertebra-http-src-grpc-rs]: `src/rs/vertebra-http/src/grpc.rs` — Rust implementation module (src/rs/vertebra-http/src/grpc.rs).
 [^src-vertebra-http-src-sse-rs]: `src/rs/vertebra-http/src/sse.rs` — Rust implementation module (src/rs/vertebra-http/src/sse.rs).
 [^src-vertebra-http-src-ws-mount-rs]: `src/rs/vertebra-http/src/ws_mount.rs` — Rust implementation module (src/rs/vertebra-http/src/ws_mount.rs).
+[^src-vertebra-http-src-realtime-rs]: `src/rs/vertebra-http/src/realtime.rs` and `src/rs/vertebra-http/tests/it/realtime.rs` — authorized realtime ingress.
+[^src-vertebra-core-src-ipc-rs]: `src/rs/vertebra-core/src/ipc.rs` — `PUBSUB_STREAM_ID` and `encode_pubsub_message`.
 [^src-vertebra-http-src-pubsub-rs]: `src/rs/vertebra-http/src/pubsub.rs` — Rust implementation module (src/rs/vertebra-http/src/pubsub.rs).
 [^src-vertebra-http-src-dispatcher-direct-rs]: `src/rs/vertebra-http/src/dispatcher/direct.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/direct.rs).
 [^src-vertebra-http-src-webtransport-rs]: `src/rs/vertebra-http/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-http/src/webtransport.rs).

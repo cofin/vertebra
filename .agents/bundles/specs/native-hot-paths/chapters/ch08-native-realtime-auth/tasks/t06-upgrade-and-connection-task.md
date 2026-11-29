@@ -162,4 +162,12 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,h
 
 `payload_to_ws_outgoing` turns valid UTF-8 into text frames. `[4, 1]` in MessagePack is valid UTF-8, so the authorized mount must not use it.
 
+- Done: `RealtimeOp`, `ReplyRecord`, `decode_reply`, `OpError`, `home_worker`, `dispatch_op`, `handle_realtime_upgrade`, and the connection loop in `realtime.rs`; the hook before `match_ws_mount`, the private-topic refusal in `match_ws_mount` and the SSE fast path (raw `\0rt:` and percent-encoded `%00`), and `pub(crate)` `CorrelationCancelGuard` in `response.rs`; `WsOutgoing::BinaryShared` in `ws_mount.rs`.
+- The grant's session moves from the consumed record into the `open` body; nothing clones it.
+- Secure transport (step 2) is `state.config.tls.is_some()`, or `allow_insecure_loopback` with a loopback bind. The ingress sets no TLS flag on `PendingRequest`, so the ASGI scope the ticket POST sees always has scheme `http` and server `127.0.0.1`; on a TLS deployment the Python POST passes `_secure` only with `allow_insecure_loopback`. Fixing that needs the ingress to set the TLS batch flag (`response.rs` request build and `vertebra-py/src/asgi.rs`), outside this chapter's files.
+- `on_upgrade` and `Sec-WebSocket-Key` are checked before the ticket is consumed, so an HTTP/2 request never spends a ticket. An `open` reply that is malformed (502) or already expired (401) is followed by a `close` operation so Python drops its entry.
+- `permessage-deflate` is off on this mount; the server `WsConfig` limits apply.
+- Verified: `cargo test -p vertebra-http --test it realtime` (14 passed, including every blueprint case plus `operation_codec_and_reply_decoder_round_trip` and `open_reply_without_topic_is_502`); `--test it ws_mount` passes unchanged, which covers public-mount delivery after the new variant. The raw `\0` path case cannot be sent over HTTP, so the test sends the percent-encoded form.
+- Measurement, `cargo test --release -p vertebra-http --test it fanout_cost -- --ignored --nocapture`, load average 43: 200 sockets x 1,000 frames of 5 KiB, 200,000 deliveries in 485 ms, 2,062 frames/s, 2,425 ns per delivery, 742 ns per `pubsub_publish` call. The "before" shape is in t10.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.4, 2.6, and 2.8.

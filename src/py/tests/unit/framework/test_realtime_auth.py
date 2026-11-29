@@ -1,6 +1,7 @@
 """Verify single-use browser ticket exchange at the WebSocket handshake boundary."""
 
 import asyncio
+import hashlib
 import time
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
@@ -9,6 +10,7 @@ import anyio
 import httpx
 import pytest
 
+from vertebra.framework import realtime_auth
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
@@ -19,6 +21,7 @@ from vertebra.framework.realtime_auth import (
 )
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server._asgi import run_asgi_websocket
+from vertebra.utils.serializers import decode_msgpack
 
 ORIGIN = "tauri://localhost"
 
@@ -50,6 +53,10 @@ async def _authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
 @pytest.fixture
 def mount() -> LiveStateTicketMount:
     """Build an ASGI fixture with a policy that rechecks the exact tenant and room."""
+    return _document_mount(MemoryRealtimeTicketStore())
+
+
+def _document_mount(store: MemoryRealtimeTicketStore) -> LiveStateTicketMount:
     room = LiveStateRoom("team:document", Document())
 
     async def resolve(context: SecurityContext, topic: str) -> LiveStateRoom | None:
@@ -62,7 +69,7 @@ def mount() -> LiveStateTicketMount:
     return LiveStateTicketMount(
         audience="project",
         origins=WebViewOriginPolicy(tauri=True, browser_origins=("https://app.test",)),
-        store=MemoryRealtimeTicketStore(),
+        store=store,
         authenticate=_authenticate,
         resolve_room=resolve,
     )
@@ -434,3 +441,89 @@ async def test_authenticate_callback_sees_only_allowed_credentials(
     assert ("cookie" in headers) is cookie_visible
     assert "sec-websocket-protocol" not in headers
     assert policy_headers == [fields]
+
+
+class _GrantRecorder:
+    """Stand-in for ``realtime_grant_put`` that records each grant and returns a fixed outcome."""
+
+    def __init__(self, outcome: bool | type[Exception]) -> None:
+        self.outcome = outcome
+        self.calls: list[tuple[Any, ...]] = []
+
+    def __call__(self, *args: Any) -> bool:
+        self.calls.append(args)
+        if isinstance(self.outcome, bool):
+            return self.outcome
+        raise self.outcome("refused")
+
+
+async def _post_ticket(mount: LiveStateTicketMount) -> httpx.Response:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mount, root_path="/live"), base_url="https://api.test"
+    ) as http:
+        return await http.post(
+            "/ticket", headers={"Origin": ORIGIN, "Authorization": "Bearer verified"}, json={"topic": "document"}
+        )
+
+
+@pytest.mark.anyio
+async def test_attached_mount_inserts_grant_through_ingress_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ingress-attached mount sends the grant to the ingress store and leaves the Python store empty."""
+    store = MemoryRealtimeTicketStore()
+    mount = _document_mount(store)
+    recorder = _GrantRecorder(True)
+    monkeypatch.setattr(realtime_auth, "realtime_grant_put", recorder)
+    mount.attach_ingress("/live/")
+    before = time.time()
+    response = await _post_ticket(mount)
+    assert response.status_code == 200
+    ticket = response.json()["ticket"]
+
+    ((digest, prefix, audience, origin, topic, session_blob, expires_at_ms, session_expires_at_ms),) = recorder.calls
+    assert digest == hashlib.sha256(ticket.encode("ascii")).digest()
+    assert (prefix, audience, origin, topic) == ("/live", "project", ORIGIN, "document")
+    session = decode_msgpack(session_blob, type=RealtimeSession)
+    assert session.principal == Principal(subject="editor", tenant_id="team")
+    assert expires_at_ms == pytest.approx((before + 30) * 1000, abs=2000)
+    assert session_expires_at_ms == int(session.expires_at * 1000)
+    assert (
+        await store.consume(digest, audience="project", mount="/live", origin=ORIGIN, topic="document", now=time.time())
+        is None
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", [False, RuntimeError, ValueError], ids=["full", "no-store", "too-large"])
+async def test_attached_mount_answers_503_when_store_refuses(
+    monkeypatch: pytest.MonkeyPatch, mount: LiveStateTicketMount, outcome: bool | type[Exception]
+) -> None:
+    """A full, unreachable, or rejecting ingress store answers the ticket POST with 503."""
+    monkeypatch.setattr(realtime_auth, "realtime_grant_put", _GrantRecorder(outcome))
+    mount.attach_ingress("/live")
+    response = await _post_ticket(mount)
+    assert response.status_code == 503
+    assert "ticket" not in response.text
+
+
+def test_ingress_config_and_attach_rules(mount: LiveStateTicketMount) -> None:
+    """The offload entry carries the nine ingress fields and the mount attaches at one prefix only."""
+    config = mount.ingress_config("/live/")
+    assert config == {
+        "path_prefix": "/live",
+        "audience": "project",
+        "origins": ["https://app.test", "tauri://localhost"],
+        "protocols": [LIVE_STATE_PROTOCOL],
+        "socket_credentials": False,
+        "cookie_credentials": False,
+        "recheck_ms": 30000,
+        "max_pending": 4096,
+        "allow_insecure_loopback": False,
+    }
+    with pytest.raises(ValueError, match="non-root"):
+        mount.ingress_config("/")
+    with pytest.raises(RuntimeError, match="not attached"):
+        asyncio.run(mount.publish("team:document", b"frame"))
+    mount.attach_ingress("/live")
+    mount.attach_ingress("live")
+    with pytest.raises(ValueError, match="one prefix"):
+        mount.attach_ingress("/other")

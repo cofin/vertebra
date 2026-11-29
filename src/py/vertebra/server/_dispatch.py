@@ -71,6 +71,7 @@ __all__ = (
     "_MOUNT_HANDLER_MASK",
     "_MOUNT_INDEX_MASK",
     "_RAW_BUFFER_TYPES",
+    "_REALTIME_HANDLER_ID",
     "_ZPAGES_HANDLER_ID",
     "_AsyncErrorStub",
     "_await_async_item",
@@ -103,6 +104,7 @@ _RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
 _MOUNT_HANDLER_MASK = 0xFFFF_0000_0000_0000
 _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
+_REALTIME_HANDLER_ID: int = 0xFFFE_0000_0000_0002
 _SCALAR_QUERY_TYPES: dict[type[Any], Callable[[str], Any]] = {
     str: str,
     int: int,

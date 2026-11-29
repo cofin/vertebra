@@ -149,4 +149,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-py --all-targets -- -
 - The stub entry sits after `discovery_publish`, which ch09 placed directly after `pubsub_publish`.
 - `make dev-ext EXT=core` rebuilds only `_vertebra` and is enough for this task's Python and stubtest checks.
 
+- `BatchBridge::put_realtime_grant` returns `Result<GrantPut, Box<GrantRecord>>`; without a sink the record comes back and `realtime_grant_put` writes it to the shared region, so the session is copied once. The box keeps `clippy::result_large_err` clean and allocates only on the no-sink path.
+
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.5.

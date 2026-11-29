@@ -142,14 +142,14 @@ Stream frames all use the `xlarge` response tier (`ResponseRings::write_stream_f
 
 `PubSubMessageSink` lives in the private module `dispatcher::shm`; `dispatcher/mod.rs` does not re-export it. `main.rs` registers the sink with an annotated closure and does not name the type.
 
-`resolve_env_lease_table` caches the lease table only when `fstat` reports a non-zero `st_ino`. Darwin reports `0, 0` for shared-memory descriptors, so there each call attaches the region the descriptor names. The function body is the same at `origin/main` apart from visibility, so the stale-table failure of `test_pubsub_bridge.py` on macOS exists there too (read from the diff, not run at `origin/main`). A cached macOS path needs a per-region identity in `ShmLeaseHeader` (`vertebra-core/src/broker.rs`).
+`resolve_env_lease_table` reuses its cached lease table while the descriptor names the same region. Linux identifies the region by a non-zero `(st_dev, st_ino)`. Darwin reports `0, 0` for every shared-memory descriptor, so `ShmLeaseHeader` carries `region_id: u64` (the former `_pad0` bytes in cache line 0, so the layout and size are unchanged), set from the pid, a process-local sequence, and the clock when the region is initialized. On Darwin the resolver maps the header read-only, compares `region_id` with the cached table, and attaches again only on a mismatch. The `broker.rs` edit is additive: the field, its initialization, `ShmLeaseTable::region_id`, the private `next_lease_region_id`, and the test `lease_region_id_is_unique_per_region_and_shared_by_attach`.
 
-State at stop:
+Verification:
 
-- Done and passing: `cargo test -p vertebra-core pubsub_message` (2 passed), `cargo test -p vertebra-http --lib pubsub` (5 passed), `cargo test -p vertebra-http --lib dispatcher` (35 passed), `shm_pubsub_frame_codec_enforces_256_byte_limit` (passed).
-- `cargo clippy -p vertebra-http -p vertebra-py -p vertebra-core --all-targets --keep-going -- -D warnings` reports one error, in `vertebra-http/tests/it/server.rs:713` (ch09); every other target, including `vertebra-py`, checks clean.
-- Not verified: `make dev-ext EXT=core`, `stubtest`, and `test_pubsub_bridge.py` after the fix have not run, so the macOS cache fix is untested at runtime. Before the fix that test fails on macOS at its second parameter (`assert 0 == 1` on drained frames).
-- `cargo clippy --all-targets` and `cargo test -p vertebra-http --test it` stop on `vertebra-http/tests/it/server.rs:713` (`discovery` expects `Vec<DiscoveryDocumentConfig>`), which belongs to ch09.
-- Next step: `cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http -p vertebra-py -p vertebra-core --all-targets --keep-going -- -D warnings`, then `make dev-ext EXT=core`, `uv run --no-sync python -m mypy.stubtest vertebra._vertebra`, and `uv run --no-sync pytest src/py/tests/unit/server/test_pubsub_bridge.py -q`. Record the 5 KB before/after once t10 runs.
+- `cargo test -p vertebra-core pubsub_message` (2 passed), `cargo test -p vertebra-http --lib pubsub` (5 passed), `cargo test -p vertebra-http --lib dispatcher` (35 passed), `shm_pubsub_frame_codec_enforces_256_byte_limit` passes, `cargo test -p vertebra-core lease_region_id` (1 passed).
+- `cargo clippy -p vertebra-http -p vertebra-py -p vertebra-core --all-targets --features vertebra-http/tls,vertebra-http/http3,vertebra-http/compression -- -D warnings` is clean.
+- `make dev-ext EXT=core`, then `uv run --no-sync python -m mypy.stubtest vertebra._vertebra` (no issues) and `uv run --no-sync pytest src/py/tests/unit/server/test_pubsub_bridge.py` (all SHM parameters pass on macOS with the cached path).
+- Before, a 5 KB `pubsub_publish` from an SHM worker raises `ValueError` (256-byte channel slot). After, `test_server_broadcast_of_5kb_frame_reaches_all_sockets[shm]` in `test_realtime_ingress.py` receives a frame above 5,000 bytes on two sockets.
+- `make dev` is replaced by `make dev-ext EXT=core` on the shared machine.
 
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.9.

@@ -86,21 +86,19 @@ application's event stream or another transport.
 
 ### Authenticated LiveState for a native webview
 
-Use `LiveStateTicketMount` with a WebSocket-capable ASGI server to expose a
-guarded ticket POST and MessagePack room sockets. Mount it at `/live` to
-serve `POST /live/ticket` and `wss://api.example.com/live/<topic>`.
-Its authentication callback takes the request headers and returns a
-`RealtimeSession` containing a verified `Principal` and its absolute expiry.
-The room resolver receives the same `SecurityContext` for ticket and cookie
+Mount `LiveStateTicketMount` on a Vertebra `App` and serve it with
+`vtb run`. Mounted at `/live`, it serves `POST /live/ticket` and the room
+sockets at `wss://api.example.com/live/<topic>`. Its authentication
+callback takes the request headers and returns a `RealtimeSession`
+containing a verified `Principal` and its absolute expiry. The room
+resolver receives the same `SecurityContext` for ticket and cookie
 sessions and authorizes the specific tenant and topic.
 
 ```python
-from starlette.applications import Starlette
-from starlette.routing import Mount
-
+from vertebra import App
+from vertebra.framework.live import LiveStateRoom
 from vertebra.framework.realtime_auth import (
     LiveStateTicketMount,
-    MemoryRealtimeTicketStore,
     WebViewOriginPolicy,
 )
 
@@ -110,12 +108,40 @@ origins = WebViewOriginPolicy(
 live = LiveStateTicketMount(
     audience="inventory",
     origins=origins,
-    store=MemoryRealtimeTicketStore(),
     authenticate=verify_api_bearer,
     resolve_room=resolve_authorized_room,
 )
-app = Starlette(routes=[Mount("/live", app=live)])
+inventory = LiveStateRoom("inventory", Inventory(), publish_fn=live.publish)
+
+app = App()
+app.mount("/live", live)
 ```
+
+The Vertebra ingress and Python split the work:
+
+- Rust checks the transport, the `Origin`, the ticket, and the session
+  expiry, picks the subprotocol, and closes the socket with 1008 when the
+  session expires. It writes every room frame to every socket without
+  the GIL.
+- Python authenticates the ticket POST, resolves the room once per
+  connection and once per recheck, and handles each client frame.
+- `publish_fn=live.publish` sends room changes to the ingress on a
+  private topic. The public `/__vertebra/ws/` and `/__vertebra/sse/`
+  endpoints cannot read it.
+
+Pass the mount to `app.mount` as an object; an import-string mount is not
+served by the ingress. The `Shm` topology and the single-process `Embedded`
+topology serve these sockets. `Embedded` with several worker processes
+refuses to start while a `LiveStateTicketMount` is mounted; use
+`--topology shm` or `--workers 1`. In `Shm` one worker serves every socket
+of a topic, and the ticket POST may run `resolve_room` on another worker as
+an authorization check.
+
+The resolver may return a new `LiveStateRoom` on each call. The socket
+stays open while the returned room has the same `channel`. A ticket
+lives at most 300 seconds and its session encodes to at most 4,096 bytes.
+`max_pending` (default 4,096) bounds outstanding tickets. A ticket that is
+presented for another topic, origin, or mount is spent.
 
 Reuse the application's existing JWT or session verifier in the
 authentication callback. A cookie-based socket can use
@@ -174,12 +200,14 @@ after a connection stays open for `stableConnectionMs` (default 5000). A
 server that accepts each socket and closes it inside that period uses up
 `maxReconnectAttempts`, and the client stops.
 
-The memory ticket store is process-local. For multiple workers,
-implement `RealtimeTicketStore` with an atomic conditional consume and one
-shared namespace per deployment. Ticket expiry is capped by session
-expiry. The room resolver can reject revoked authority before upgrade or
-during the connection's periodic check. Return the same room instance while
-the connection still has access to it.
+#### Other ASGI servers
+
+On another WebSocket-capable ASGI server the mount serves the socket in
+Python and keeps tickets in `store`, a process-local
+`MemoryRealtimeTicketStore` by default. Supply `subscribe` to stream room
+publications to each socket. For several workers, implement
+`RealtimeTicketStore` with an atomic conditional consume and one shared
+namespace per deployment.
 
 The Apple arm64 Tauri fixture sends `tauri://localhost` from WKWebView.
 It shares one refresh across concurrent HTTP 401s, negotiates

@@ -169,4 +169,13 @@ uv run --no-sync pyright src/py/vertebra/server/_realtime.py src/py/vertebra/fra
 
 `LiveStateRoom.handle_client_frame` both publishes through `publish_fn` and returns the frames. `has_publisher` is what prevents a second publication from the reply records.
 
+- Done: `LiveStateRoom.has_publisher`; `_REALTIME_HANDLER_ID`; `RoomSocket`, `ingress_config`, `attach_ingress`, `_room_topic`, `room_topic`, `publish`, `open_socket`, `socket_frame`, `recheck_socket`, the ingress grant branch of `_http`, and optional `store=` with `max_pending=` in `realtime_auth.py`; `server/_realtime.py`; the worker hook.
+- The worker copies each operation into `RealtimeRequest(path, body, headers)` before scheduling, so the registry never holds a batch-backed `Request`. `handle` takes that struct.
+- The registry is process-wide (`shared_connections`): embedded free-threaded workers run one `Worker` per thread over the same mount objects, and the bridge may deliver a connection's `frame` to any thread. Frames run on the loop that opened the connection when that loop is running, else on the current loop, so an idle inline loop cannot stall a frame.
+- A worker attaches only the mounts whose prefix appears in `realtime_mounts` of `VERTEBRA_OFFLOAD_CONFIG`; without that entry the Rust side has no grant store, and the ticket POST keeps the Python store.
+- The z-page sites compare with `handler_id in _RESERVED_HANDLER_IDS` and route through `_handle_reserved_request`.
+- Adjacent cleanup: `live.py` lost the dead `_vertebra.field_id`/`state_id` lookups (neither symbol exists) and its docstrings no longer claim a Rust LiveState implementation.
+- Verified: `uv run --no-sync pytest src/py/tests/unit/server/test_realtime_dispatch.py src/py/tests/unit/framework/test_realtime_auth.py -q` (34 passed); ruff, mypy, and pyright clean on the five files; `pytest src/py/tests/unit/server -q -k "worker or zpage"` (35 passed). `make dev` is replaced by `make dev-ext EXT=core`.
+- Measurement (debug build, load average 10): one `handle` call for a `frame` carrying `SYNC_REQUEST` against a 20-field state costs 4,614 ns; the ASGI `_handle_frames` iteration for the same frame costs 3,312 ns. The ingress path adds the op parse and reply encoding but removes every per-subscriber write from Python.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.6, 2.7, 2.8, and 2.10.

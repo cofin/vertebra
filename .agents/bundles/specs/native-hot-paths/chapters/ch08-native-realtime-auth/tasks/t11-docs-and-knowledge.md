@@ -98,4 +98,11 @@ The full `make docs` build runs at `/flow:finish`.
 - Both knowledge chapters describe current behavior only, with every new source matched by a footnote.
 - The verification commands pass.
 
+## Notes & Discoveries
+
+- Done: `queues-and-realtime.md` leads with `App.mount("/live", live)` and `publish_fn=live.publish`, states the Rust/Python split, topology rules, room identity, and limits once, and keeps the third-party server in "Other ASGI servers". `native-webview.md` and `native-webview-identity.md` name no ASGI server and need no change.
+- `live-state.md` no longer claims Rust LiveState types (`StateOpcode`, `HybridLogicalClock`, `LwwStateRegister`, `encode_delta`): `vertebra_core::protocol` holds IPC flags only. The wire table covers Python and TypeScript, and "Authenticated room sockets" describes the ingress path with new sources and footnotes.
+- `protocol-and-offload-modules.md` gains the `realtime.rs` row with `realtime_mounts`, `REALTIME_HANDLER_ID`, private topics, and `PUBSUB_STREAM_ID`.
+- Verified: `pytest src/py/tests/unit/docs/test_examples.py` (20 passed); `git grep -i "WebSocket-capable ASGI"` returns only the "Other ASGI servers" subsection; the anchor link targets the unchanged heading.
+
 [^chapter-spec]: [Chapter spec](../spec.md), section 3.

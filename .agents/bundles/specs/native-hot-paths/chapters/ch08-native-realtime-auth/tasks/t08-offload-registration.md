@@ -81,4 +81,9 @@ uv run --no-sync mypy src/py/vertebra/cli/plugin_registry.py
 - `test_lifespan_adds_realtime_mounts` asserts the entry's key set equals the nine field names of `RealtimeMountConfig` in chapter spec section 2.2, so the Python writer and the Rust parser cannot drift.
 - An app with no realtime mount sees no change in startup output or timing.
 
+## Notes & Discoveries
+
+- Done: `_attach_realtime_mounts` in `cli/plugin_registry.py`, called after `_attach_frontend_policy`. The duplicate check runs on the prefixes `collect_realtime_mounts` returns, before the JSON is decoded.
+- Verified: `uv run --no-sync pytest src/py/tests/unit/cli/test_realtime_offload.py src/py/tests/unit/framework/test_cross_origin_isolation.py -q` (16 passed); ruff and mypy clean.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2 and 2.10.

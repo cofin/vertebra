@@ -152,4 +152,10 @@ Use the feature set the Makefile `dev` target passes for the `vertebra-server` b
 
 `config.rs`, `server.rs`, and `main.rs` are also edited by ch06 and ch09. Each edit here is additive: one field, one builder, one block.
 
+- Done: `RealtimeMountConfig` with `validate` and the list-level duplicate-prefix check in `config.rs`; `REALTIME_HANDLER_ID` in `routing.rs`; `ServerState::realtime` and `with_realtime`; `RealtimeMount`, `RealtimeIngress` (`new`, `match_mount`, `next_conn_id`, `capacity`) in `realtime.rs`; `RingFactory::set_realtime_grants_env` with the value copied to each `WorkerLifecycle`, so spawn and respawn both pass `VERTEBRA_REALTIME_GRANTS`.
+- `main.rs`: `realtime_needs_single_ingress` refuses `Embedded` with `workers > 1` before the supervisor spawns children and again inside `run_server` (which covers mounts extracted from the app after import). In `Shm` on Unix the region `vertebra-rtg-{pid}` is created before `spawn_all`; every other topology uses a `LocalGrantTable` behind the bridge grant sink. Shutdown clears the sink and unlinks the region.
+- Verified: `cargo test -p vertebra-http --lib realtime` (9 passed, 1 ignored) and `--lib apply_offload_json` (both new tests pass); clippy clean as recorded in t09; `cargo build -p vertebra-http --bin vertebra-server` succeeds (default features include `python`).
+- The clippy command in Verification names a `gcp` feature that `vertebra-http` lacks; the run uses `--features vertebra-http/tls,vertebra-http/http3,vertebra-http/compression`.
+- `make rs-test` cleanup and stale-segment reaping cover the region because its name contains `vertebra`.
+
 [^chapter-spec]: [Chapter spec](../spec.md), sections 2.2, 2.3, and 2.6.

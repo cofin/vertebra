@@ -17,6 +17,7 @@ import msgspec
 
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.framework._app import App
+from vertebra.server._realtime import collect_realtime_mounts
 from vertebra.utils.module_loader import import_app
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -376,6 +377,7 @@ def enter_app_server_lifespan(
         offload_json = _extract_offload_config_json(resolved_app) or os.environ.get("VERTEBRA_OFFLOAD_CONFIG")
         if isinstance(resolved_app, App):
             offload_json = _attach_frontend_policy(resolved_app, offload_json)
+            offload_json = _attach_realtime_mounts(resolved_app, offload_json)
         prev_offload = os.environ.get("VERTEBRA_OFFLOAD_CONFIG")
         if isinstance(offload_json, str) and offload_json:
             os.environ["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
@@ -622,6 +624,28 @@ def _attach_frontend_policy(app: App, raw: str | None) -> str | None:
         config.pop(key, None)
     else:
         config[key] = policy
+    return encode_json(config)
+
+
+def _attach_realtime_mounts(app: App, raw: str | None) -> str | None:
+    """Add one ``realtime_mounts`` entry per mounted ``LiveStateTicketMount`` to the offload JSON.
+
+    Raises:
+        ValueError: When the offload configuration is not a JSON object or two mounts share a prefix.
+    """
+    found = collect_realtime_mounts(app.mounts)
+    if not found:
+        return raw
+    prefixes = [prefix for prefix, _mount in found]
+    duplicate = next((prefix for prefix in prefixes if prefixes.count(prefix) > 1), None)
+    if duplicate is not None:
+        msg = f"Two LiveState mounts use the prefix {duplicate}"
+        raise ValueError(msg)
+    config = decode_json(raw) if raw else {}
+    if not isinstance(config, dict):
+        msg = "Vertebra offload configuration must be a JSON object"
+        raise ValueError(msg)
+    config["realtime_mounts"] = [mount.ingress_config(prefix) for prefix, mount in found]
     return encode_json(config)
 
 

@@ -5851,6 +5851,7 @@ dev = [
     { name = "starlette" },
     { name = "uvloop", marker = "sys_platform != 'win32'" },
     { name = "webauthn" },
+    { name = "websockets" },
     { name = "winloop", marker = "sys_platform == 'win32'" },
 ]
 doc = [
@@ -5912,6 +5913,7 @@ test = [
     { name = "starlette" },
     { name = "uvloop", marker = "sys_platform != 'win32'" },
     { name = "webauthn" },
+    { name = "websockets" },
     { name = "winloop", marker = "sys_platform == 'win32'" },
 ]
 
@@ -6057,6 +6059,7 @@ dev = [
     { name = "starlette", specifier = ">=0.40.0" },
     { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.23.0" },
     { name = "webauthn", specifier = ">=3.0.1" },
+    { name = "websockets", specifier = ">=15.0" },
     { name = "winloop", marker = "sys_platform == 'win32'", specifier = ">=0.8.1" },
 ]
 doc = [
@@ -6116,6 +6119,7 @@ test = [
     { name = "starlette", specifier = ">=0.40.0" },
     { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.23.0" },
     { name = "webauthn", specifier = ">=3.0.1" },
+    { name = "websockets", specifier = ">=15.0" },
     { name = "winloop", marker = "sys_platform == 'win32'", specifier = ">=0.8.1" },
 ]
 

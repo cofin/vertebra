@@ -601,10 +601,20 @@ impl BatchBridge {
 
     /// Insert a ticket grant through the registered sink without holding the sink lock.
     ///
-    /// Returns `None` when no sink is registered.
-    pub fn put_realtime_grant(&self, record: GrantRecord) -> Option<GrantPut> {
-        let sink = self.realtime_grant_sink.read().ok()?.clone()?;
-        Some(sink(record))
+    /// # Errors
+    ///
+    /// Returns the boxed record when no sink is registered, so the caller can store it
+    /// elsewhere without copying the session.
+    pub fn put_realtime_grant(&self, record: GrantRecord) -> Result<GrantPut, Box<GrantRecord>> {
+        let sink = self
+            .realtime_grant_sink
+            .read()
+            .ok()
+            .and_then(|registered| registered.clone());
+        match sink {
+            Some(sink) => Ok(sink(record)),
+            None => Err(Box::new(record)),
+        }
     }
 
     /// Register a direct WebTransport session handler callback for embedded workers.
@@ -1787,7 +1797,10 @@ mod tests {
     #[test]
     fn realtime_grant_sink_roundtrips_and_clears() {
         let bridge = make_bridge();
-        assert_eq!(bridge.put_realtime_grant(grant_record(1)), None);
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(1)),
+            Err(Box::new(grant_record(1)))
+        );
 
         let captured: Arc<Mutex<Vec<GrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_ref = Arc::clone(&captured);
@@ -1805,23 +1818,26 @@ mod tests {
 
         assert_eq!(
             bridge.put_realtime_grant(grant_record(1)),
-            Some(GrantPut::Stored)
+            Ok(GrantPut::Stored)
         );
         assert_eq!(
             bridge.put_realtime_grant(grant_record(1)),
-            Some(GrantPut::Duplicate)
+            Ok(GrantPut::Duplicate)
         );
         assert_eq!(
             bridge.put_realtime_grant(grant_record(2)),
-            Some(GrantPut::Stored)
+            Ok(GrantPut::Stored)
         );
         assert_eq!(
             bridge.put_realtime_grant(grant_record(3)),
-            Some(GrantPut::Full)
+            Ok(GrantPut::Full)
         );
 
         bridge.clear_realtime_grant_sink();
-        assert_eq!(bridge.put_realtime_grant(grant_record(4)), None);
+        assert_eq!(
+            bridge.put_realtime_grant(grant_record(4)),
+            Err(Box::new(grant_record(4)))
+        );
         assert_eq!(
             *captured.lock().unwrap(),
             vec![grant_record(1), grant_record(2)]

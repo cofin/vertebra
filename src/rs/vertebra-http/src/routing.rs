@@ -17,6 +17,9 @@ pub const MOUNT_HANDLER_BASE: HandlerId = 0xFFFF_0000_0000_0000;
 /// Reserved internal handler ID for HTTP diagnostic Z-Pages (`/taskz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`).
 pub const ZPAGES_HANDLER_ID: HandlerId = 0xFFFE_0000_0000_0001;
 
+/// Reserved internal handler ID for the `open`, `frame`, `recheck`, and `close` realtime operations.
+pub const REALTIME_HANDLER_ID: HandlerId = 0xFFFE_0000_0000_0002;
+
 /// HTTP methods registered on mounted ASGI/RSGI/WSGI prefix catch-alls.
 pub const MOUNT_METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"];
 
@@ -327,5 +330,7 @@ mod tests {
     fn zpages_handler_id_is_distinct_from_mount_range() {
         assert_ne!(ZPAGES_HANDLER_ID, MOUNT_HANDLER_BASE);
         assert_ne!(ZPAGES_HANDLER_ID & MOUNT_HANDLER_BASE, MOUNT_HANDLER_BASE);
+        assert_ne!(REALTIME_HANDLER_ID, ZPAGES_HANDLER_ID);
+        assert_ne!(REALTIME_HANDLER_ID & MOUNT_HANDLER_BASE, MOUNT_HANDLER_BASE);
     }
 }

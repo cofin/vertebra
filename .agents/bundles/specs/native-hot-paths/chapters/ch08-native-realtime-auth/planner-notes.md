@@ -20,7 +20,7 @@
 
 | Task | Title | Format | Est. LOC | Depends on |
 | --- | --- | --- | --- | --- |
-| t01 | Fix the ASGI mount in place: opcode byte check, `ExpiringTable`, one header view, channel identity | compact | 220 | none |
+| t01 | Fix the ASGI mount in place: opcode byte check, `ExpiringStore` ticket storage, one header view, channel identity | compact | 220 | none |
 | t02 | Grant record, codec, `ShmCache::add_no_evict`, `SharedGrantTable` in `vertebra-core` | full | 330 | none |
 | t03 | `GrantStore`, `LocalGrantTable`, handshake checks, private pub/sub topics in `vertebra-http` | full | 320 | t02 |
 | t04 | `_vertebra.realtime_grant_put`, bridge grant sink, stub and stubtest | full | 230 | t02 |
@@ -61,7 +61,7 @@ Shared files this chapter edits that other chapters also plausibly edit:
 
 Shared contracts and cross-chapter notes:
 
-- **Shared helper for ch09**: t01 creates `vertebra.framework._expiring.ExpiringTable`. `framework/auth/passkeys.py` belongs to ch09, which replaces the dict rebuild in `PasskeyMemoryStore.put_challenge` with it. The root shared-contract table should list `ExpiringTable` with owner ch08 and consumer ch09, and ch09 should depend on ch08 t01 or run after it.
+- **Shared helper from ch09**: `MemoryRealtimeTicketStore` stores tickets in ch09's `vertebra.framework._expiry.ExpiringStore`, the helper `PasskeyMemoryStore` uses.
 - **Root spec section 6 ordering**: ch06, ch07, and ch08 run one at a time. That holds here because all three add `_vertebra` symbols and edit `bridge.rs` and `_vertebra.pyi`.
 - **Root spec section 2.4, "Multiple workers"**: this chapter satisfies it by a shared grant region in `Shm`, a home worker per topic, and a startup refusal for `Embedded` with several worker processes. The root row could name the refusal.
 - **Private topics affect ch06**: `PubSubBroker::publish_internal` mirrors every publication into `SseHub` as lossy UTF-8 text. t03 skips that for private topics only. ch06 should decide whether public topics keep paying that conversion when no SSE subscriber exists.

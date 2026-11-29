@@ -42,6 +42,97 @@ pub struct OpenApiCacheConfig {
     pub content_type: String,
 }
 
+/// Prefix of the `Sec-WebSocket-Protocol` item that carries a realtime ticket.
+const REALTIME_TICKET_PROTOCOL_PREFIX: &str = "vertebra.ticket.";
+const REALTIME_MAX_FIELD_BYTES: usize = 128;
+
+/// Authorized realtime WebSocket mount offloaded from a `LiveStateTicketMount`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RealtimeMountConfig {
+    /// Normalized mount prefix, also the grant `mount` binding.
+    pub path_prefix: String,
+    /// Ticket audience the grant must carry.
+    pub audience: String,
+    /// Byte-exact allowed `Origin` values.
+    pub origins: Vec<String>,
+    /// Application subprotocols in server preference order.
+    pub protocols: Vec<String>,
+    /// Accept upgrades without a ticket and authenticate them in Python.
+    pub socket_credentials: bool,
+    /// Forward `Cookie` to Python on the socket-credential path when an `Origin` is present.
+    pub cookie_credentials: bool,
+    /// Interval between authorization rechecks, in milliseconds.
+    pub recheck_ms: u64,
+    /// Bound on live grants this mount contributes to the ingress store.
+    pub max_pending: u32,
+    /// Accept plain HTTP upgrades when the server binds a loopback address.
+    pub allow_insecure_loopback: bool,
+}
+
+impl RealtimeMountConfig {
+    /// Check the field bounds the ingress relies on.
+    pub fn validate(&self) -> Result<(), String> {
+        let prefix = self.path_prefix.as_str();
+        if !prefix.starts_with('/')
+            || prefix.ends_with('/')
+            || prefix.len() > REALTIME_MAX_FIELD_BYTES
+        {
+            return Err(format!(
+                "realtime mount prefix {prefix:?} must start with '/', not end with '/', and be at most {REALTIME_MAX_FIELD_BYTES} bytes"
+            ));
+        }
+        if self.audience.is_empty() || self.audience.len() > REALTIME_MAX_FIELD_BYTES {
+            return Err(format!(
+                "realtime mount {prefix} needs an audience of 1 to {REALTIME_MAX_FIELD_BYTES} bytes"
+            ));
+        }
+        if self.origins.is_empty()
+            || self
+                .origins
+                .iter()
+                .any(|origin| origin.is_empty() || origin.len() > REALTIME_MAX_FIELD_BYTES)
+        {
+            return Err(format!(
+                "realtime mount {prefix} needs at least one origin of 1 to {REALTIME_MAX_FIELD_BYTES} bytes"
+            ));
+        }
+        if self.protocols.is_empty()
+            || self.protocols.iter().any(|protocol| {
+                protocol.is_empty() || protocol.starts_with(REALTIME_TICKET_PROTOCOL_PREFIX)
+            })
+        {
+            return Err(format!(
+                "realtime mount {prefix} needs at least one application protocol and no {REALTIME_TICKET_PROTOCOL_PREFIX} protocol"
+            ));
+        }
+        if self.recheck_ms == 0 {
+            return Err(format!("realtime mount {prefix} needs recheck_ms >= 1"));
+        }
+        if self.max_pending == 0 {
+            return Err(format!("realtime mount {prefix} needs max_pending >= 1"));
+        }
+        Ok(())
+    }
+}
+
+/// Validate every realtime mount and reject two mounts with the same prefix.
+fn validate_realtime_mounts(mounts: &[RealtimeMountConfig]) -> Result<(), String> {
+    for (index, mount) in mounts.iter().enumerate() {
+        mount.validate()?;
+        if mounts[..index]
+            .iter()
+            .any(|earlier| earlier.path_prefix == mount.path_prefix)
+        {
+            return Err(format!(
+                "realtime mount prefix {} is configured twice",
+                mount.path_prefix
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct OffloadPlanPayload {
@@ -52,6 +143,7 @@ struct OffloadPlanPayload {
     pub openapi: Option<OpenApiCacheConfig>,
     pub discovery: Vec<DiscoveryDocumentConfig>,
     pub payload_limits: Option<PayloadLimits>,
+    pub realtime_mounts: Vec<RealtimeMountConfig>,
 }
 
 /// Top-level server configuration.
@@ -136,6 +228,8 @@ pub struct ServerConfig {
     pub access_log: Option<AccessLogFormat>,
     /// Pre-registered discovery documents served in Rust.
     pub discovery: Vec<DiscoveryDocumentConfig>,
+    /// Authorized realtime WebSocket mounts served by the ingress.
+    pub realtime_mounts: Vec<RealtimeMountConfig>,
 }
 
 /// Runtime topology for Vertebra.
@@ -243,6 +337,7 @@ impl Default for ServerConfig {
             zpages: ZPagesConfig::default(),
             access_log: None,
             discovery: Vec::new(),
+            realtime_mounts: Vec::new(),
         }
     }
 }
@@ -272,6 +367,11 @@ impl ServerConfig {
         self.discovery.extend(parsed.discovery);
         if let Some(limits) = parsed.payload_limits {
             self.payload_limits = limits;
+        }
+        if !parsed.realtime_mounts.is_empty() {
+            validate_realtime_mounts(&parsed.realtime_mounts)
+                .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+            self.realtime_mounts = parsed.realtime_mounts;
         }
         Ok(())
     }
@@ -750,6 +850,75 @@ mod tests {
         let openapi = cfg.openapi_cache.expect("openapi cache populated");
         assert_eq!(openapi.schema_path, "/schema/openapi.json");
         assert_eq!(openapi.etag, "\"abc123\"");
+    }
+
+    fn realtime_mount_json(prefix: &str) -> String {
+        format!(
+            r#"{{
+                "path_prefix": "{prefix}",
+                "audience": "app",
+                "origins": ["https://app.test"],
+                "protocols": ["app.v2", "vertebra.livestate.v1"],
+                "socket_credentials": true,
+                "cookie_credentials": false,
+                "recheck_ms": 30000,
+                "max_pending": 64,
+                "allow_insecure_loopback": true
+            }}"#
+        )
+    }
+
+    #[test]
+    fn apply_offload_json_parses_realtime_mounts() {
+        let payload = format!(
+            r#"{{"realtime_mounts": [{}]}}"#,
+            realtime_mount_json("/live")
+        );
+        let mut cfg = ServerConfig::default();
+        cfg.apply_offload_json(&payload)
+            .expect("valid realtime mount");
+        assert_eq!(
+            cfg.realtime_mounts,
+            vec![RealtimeMountConfig {
+                path_prefix: "/live".to_owned(),
+                audience: "app".to_owned(),
+                origins: vec!["https://app.test".to_owned()],
+                protocols: vec!["app.v2".to_owned(), "vertebra.livestate.v1".to_owned()],
+                socket_credentials: true,
+                cookie_credentials: false,
+                recheck_ms: 30_000,
+                max_pending: 64,
+                allow_insecure_loopback: true,
+            }]
+        );
+
+        let mut untouched = ServerConfig::default();
+        untouched.apply_offload_json("{}").expect("empty payload");
+        assert!(untouched.realtime_mounts.is_empty());
+    }
+
+    #[test]
+    fn apply_offload_json_rejects_invalid_realtime_mount() {
+        let valid = realtime_mount_json("/live");
+        let cases = [
+            valid.replace(r#"["https://app.test"]"#, "[]"),
+            valid.replace(r#""app.v2""#, r#""vertebra.ticket.abc""#),
+            realtime_mount_json("/live/"),
+            realtime_mount_json("live"),
+            valid.replace(r#""recheck_ms": 30000"#, r#""recheck_ms": 0"#),
+            valid.replace(r#""max_pending": 64"#, r#""max_pending": 0"#),
+            valid.replace(r#""audience": "app""#, r#""audience": """#),
+            format!("{valid}, {valid}"),
+        ];
+        for entries in cases {
+            let payload = format!(r#"{{"realtime_mounts": [{entries}]}}"#);
+            let mut cfg = ServerConfig::default();
+            assert!(
+                cfg.apply_offload_json(&payload).is_err(),
+                "accepted {entries}"
+            );
+            assert!(cfg.realtime_mounts.is_empty());
+        }
     }
 
     #[test]
