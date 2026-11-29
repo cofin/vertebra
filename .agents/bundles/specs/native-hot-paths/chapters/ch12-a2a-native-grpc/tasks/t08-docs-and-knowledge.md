@@ -73,7 +73,7 @@ Readers learn that A2A gRPC can run on the Vertebra listener and when to keep th
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/docs/test_examples.py -q
-uv run --no-sync python /Users/cody/.claude/plugins/cache/flow-marketplace/flow/0.35.0/tools/validate.py --bundle .agents/bundles --project-root .
+uv run --no-sync python "$FLOW_PLUGIN_ROOT/tools/validate.py" --bundle .agents/bundles --project-root .
 ```
 
 Run `make docs` at `/flow:finish`; it exceeds the 60 second budget.
