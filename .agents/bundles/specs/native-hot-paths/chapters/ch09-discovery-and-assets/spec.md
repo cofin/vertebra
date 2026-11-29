@@ -312,7 +312,7 @@ The cache budget is 64 MiB per `AssetManager`, set by `StaticAssetServeConfig.bo
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[5/6 files documented]
+[6/6 files documented]
 
 - `docs/reference/mcp.md` and `docs/usage/agent-protocols.md`: discovery documents are served by the ingress; Python routes cover other hosts (t06, t07).
 - `docs/usage/native-webview.md`: asset index, streaming, and cache budget (t09, t10).
@@ -377,7 +377,7 @@ uv run --no-sync ruff check src/py/vertebra/server/_discovery.py src/py/vertebra
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Seven of twelve tasks are completed, in `843fb8ec`, `b45d97e1`, `766d0986`, and `1210eaf4`. Five are in progress. t02 and t04: `discovery_get` and `discovery_not_modified` read 30 to 45 percent above the t01 baseline on a host at load average 26 to 46 and need a quiet-host comparison. t09: `frontend_miss` is 24 to 38 percent of t01 against a 10 percent bound that sits at the router floor. t10: the first burst after startup grows RSS by 22 MiB against 4 MiB, pending a release-build re-measurement. t11: the `begin_authentication` bound asks for more saving than the removed round trip costs, so it needs a revise. Section 3 is one file short: no task owns the `knowledge/domains/framework/subdomains.md` update for the OAuth discovery rules and `ExpiringStore`.
+Seven of twelve tasks are completed, in `843fb8ec`, `b45d97e1`, `766d0986`, and `1210eaf4`. Five are in progress. t02 and t04: `discovery_get` and `discovery_not_modified` read 30 to 45 percent above the t01 baseline on a host at load average 26 to 46 and need a quiet-host comparison. t09: `frontend_miss` is 24 to 38 percent of t01 against a 10 percent bound that sits at the router floor. t10: the first burst after startup grows RSS by 22 MiB against 4 MiB, pending a release-build re-measurement. t11: the `begin_authentication` bound asks for more saving than the removed round trip costs, so it needs a revise. All six section 3 files are documented; the `knowledge/domains/framework/subdomains.md` update for the OAuth discovery rules and `ExpiringStore` is recorded in t05.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 10.
 [^root-spec]: [Native hot paths and protocol naming](../../spec.md).

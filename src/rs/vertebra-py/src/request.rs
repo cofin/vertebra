@@ -7,12 +7,10 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
-use vertebra_core::transport::{
-    BatchSnapshot, encode_headers_compact, encode_path_params, iter_raw_headers,
-};
+use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, encode_path_params};
 
 use crate::asgi::AsgiScope;
-use crate::headers::Headers;
+use crate::headers::{Headers, compact_pairs_dict, path_params_dict};
 use crate::rsgi::http::RsgiHttpProtocol;
 use crate::rsgi::scope::RsgiScope;
 use crate::synthetic::SyntheticRequest;
@@ -324,20 +322,21 @@ impl Request {
         self.get_headers()
     }
 
+    /// Return the request headers as a new `dict` with lowercase keys.
+    ///
+    /// Equal to `headers.as_dict()`, built straight from the request slot without the
+    /// `Headers` view or its copy of the header bytes.
+    fn headers_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        compact_pairs_dict(py, self.batch.headers_raw(self.index))
+    }
+
     /// Path parameters the ingress router matched, as a new `dict` per access.
     ///
     /// Values are percent-encoded exactly as they appear in `path`. Mounted
     /// sub-application routes and requests built without parameters return `{}`.
     #[getter]
     fn path_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let params = PyDict::new(py);
-        for (name, value) in iter_raw_headers(self.batch.path_params_raw(self.index)) {
-            params.set_item(
-                PyString::new(py, &String::from_utf8_lossy(name)),
-                PyString::new(py, &String::from_utf8_lossy(value)),
-            )?;
-        }
-        Ok(params)
+        path_params_dict(py, self.batch.path_params_raw(self.index))
     }
 
     /// Return a lazy ASGI scope backed by this request's snapshot slot.

@@ -1,6 +1,7 @@
 //! Lazy headers proxy for `Request`.
 
 use bytes::Bytes;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
@@ -63,6 +64,101 @@ fn interned_header_name<'py>(py: Python<'py>, name: &[u8]) -> Option<Bound<'py, 
         _ => return None,
     };
     Some(interned.clone())
+}
+
+unsafe extern "C" {
+    /// CPython's sized dictionary constructor (`Include/cpython/dictobject.h`), exported on 3.12+.
+    fn _PyDict_NewPresized(minused: ffi::Py_ssize_t) -> *mut ffi::PyObject;
+}
+
+/// Create a `str` from header or path bytes, copying ASCII directly into a compact string.
+///
+/// Non-ASCII bytes go through UTF-8 decoding with replacement characters.
+#[inline]
+pub(crate) fn wire_str<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py, PyString>> {
+    if !bytes.is_ascii() {
+        return Ok(PyString::new(py, &String::from_utf8_lossy(bytes)));
+    }
+    // SAFETY: `py` proves the GIL is held. `PyUnicode_New(len, 127)` returns a new, uninitialized
+    // compact ASCII string of exactly `len` one-byte code units, or NULL with an exception set.
+    // Every byte copied in is ASCII, so the string satisfies its declared maximum character.
+    unsafe {
+        let ptr = ffi::PyUnicode_New(bytes.len() as ffi::Py_ssize_t, 127);
+        let string = Bound::from_owned_ptr_or_err(py, ptr)?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ffi::PyUnicode_1BYTE_DATA(ptr), bytes.len());
+        Ok(string.cast_into_unchecked::<PyString>())
+    }
+}
+
+/// Most distinct path parameter names kept as shared `str` objects.
+const PATH_PARAM_NAME_LIMIT: usize = 256;
+
+/// A path parameter name and the `str` every request shares for it.
+type SharedName = (Box<[u8]>, Py<PyString>);
+
+/// Path parameter names seen so far, each with its shared `str`.
+///
+/// Names come from route templates, so the set is small and fixed after startup.
+static PATH_PARAM_NAMES: std::sync::Mutex<Vec<SharedName>> = std::sync::Mutex::new(Vec::new());
+
+/// Return the shared `str` for a path parameter name, creating it on first sight.
+///
+/// The lock is never held across a Python allocation, so a thread waiting on it cannot stall
+/// a free-threaded stop-the-world pause.
+fn path_param_name<'py>(py: Python<'py>, name: &[u8]) -> PyResult<Bound<'py, PyString>> {
+    if let Ok(names) = PATH_PARAM_NAMES.lock()
+        && let Some((_, shared)) = names.iter().find(|(known, _)| known.as_ref() == name)
+    {
+        return Ok(shared.bind(py).clone());
+    }
+    let created = wire_str(py, name)?;
+    if let Ok(mut names) = PATH_PARAM_NAMES.lock()
+        && names.len() < PATH_PARAM_NAME_LIMIT
+        && !names.iter().any(|(known, _)| known.as_ref() == name)
+    {
+        names.push((name.into(), created.clone().unbind()));
+    }
+    Ok(created)
+}
+
+/// Build the `dict` of router-matched path parameters with shared name strings.
+pub(crate) fn path_params_dict<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (name, value) in iter_raw_headers(raw) {
+        dict.set_item(path_param_name(py, name)?, wire_str(py, value)?)?;
+    }
+    Ok(dict)
+}
+
+/// Entries a fresh `dict` holds before its first resize.
+const DICT_INITIAL_USABLE: usize = 5;
+
+/// Build a `dict` from compact `[name_len][name][value_len][value]` pairs.
+///
+/// Above five pairs the dict is sized up front so it never resizes. Common lowercase header
+/// names map to interned keys; other names and every value become new `str` objects. Later
+/// duplicates replace earlier ones.
+pub(crate) fn compact_pairs_dict<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let count = iter_raw_headers(raw).take(DICT_INITIAL_USABLE + 1).count();
+    let dict = if count > DICT_INITIAL_USABLE {
+        let count = iter_raw_headers(raw).count();
+        // SAFETY: `py` proves the GIL is held; `_PyDict_NewPresized` returns a new reference to an
+        // empty dict or NULL with an exception set, which `from_owned_ptr_or_err` turns into `PyErr`.
+        unsafe {
+            Bound::from_owned_ptr_or_err(py, _PyDict_NewPresized(count as ffi::Py_ssize_t))?
+                .cast_into_unchecked::<PyDict>()
+        }
+    } else {
+        PyDict::new(py)
+    };
+    for (name, value) in iter_raw_headers(raw) {
+        let key = match interned_header_name(py, name) {
+            Some(key) => key,
+            None => wire_str(py, name)?,
+        };
+        dict.set_item(key, wire_str(py, value)?)?;
+    }
+    Ok(dict)
 }
 
 /// Decode raw compact headers directly into an ASGI-compliant list of `(bytes, bytes)` tuples
@@ -213,15 +309,7 @@ impl Headers {
     }
 
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (name, value) in iter_raw_headers(&self.raw) {
-            let key = match interned_header_name(py, name) {
-                Some(key) => key,
-                None => PyString::new(py, &String::from_utf8_lossy(name)),
-            };
-            d.set_item(key, PyString::new(py, &String::from_utf8_lossy(value)))?;
-        }
-        Ok(d)
+        compact_pairs_dict(py, &self.raw)
     }
 
     fn __iter__(&self) -> HeadersIterator {

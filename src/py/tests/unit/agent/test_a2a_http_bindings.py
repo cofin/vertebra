@@ -425,6 +425,9 @@ class _NativeRequest:
         self.path_params: dict[str, str] = {}
         self.scope_reads = 0
 
+    def headers_dict(self) -> dict[str, str]:
+        return self.headers.as_dict()
+
     def asgi_scope(self) -> dict[str, Any]:
         self.scope_reads += 1
         return {"scheme": "http", "client": ("203.0.113.9", 50000)}
@@ -586,8 +589,6 @@ async def test_rest_endpoint_reads_router_matched_path_params(
 
     service = A2AService(A2AConfig(enable_push_notifications=False, enable_streaming=False))
     handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
-    app = _EndpointCapture()
-    handler.mount(cast("App", app))
     resolved: list[tuple[str, dict[str, str], str]] = []
 
     async def capture(name: str, _headers: Any, _body: Any, _query: Any, fields: Any, tenant: str, _ctx: Any) -> Any:
@@ -595,6 +596,8 @@ async def test_rest_endpoint_reads_router_matched_path_params(
         return 200, {}, b""
 
     monkeypatch.setattr(handler, "_handle_rest", capture)
+    app = _EndpointCapture()
+    handler.mount(cast("App", app))
     endpoint = next(e.handler for e in app.table.routes.values() if (e.method, e.path_template) == (method, template))
     request = Request.from_parts(method, "/rest/ignored", b"", headers=list(headers.items()), path_params=params)
     try:

@@ -27,7 +27,7 @@ from vertebra._vertebra import Request
 from vertebra.agent.a2a import models, wire
 from vertebra.agent.a2a.models import AgentCard
 from vertebra.agent.a2a.service import _HUB_WIRE, A2AConfig, A2AService, HubWireRequest
-from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
+from vertebra.agent.core.context import AgentContext, CallerIdentity, current_agent_context, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.jsonrpc import JSONRPCException
 from vertebra.agent.core.sse import SseFrame
@@ -449,12 +449,15 @@ class A2AHttpHandler:
             path = _route_path(raw_path)
             rest = self._resolve_rest(method, path)
             discovery = method == "OPTIONS" or (method == "GET" and path == self._card_path)
-            headers = request.headers.as_dict()
+            headers = request.headers_dict()
             context = await resolve(request, headers, path, discovery, rest)
             response = self._route(
                 method, path, headers, request.body or b"", context, request.query or raw_query, rest
             )
             return response if isinstance(response, tuple) else await response
+
+        inline_rest = _INLINE_REST if inline_allowed else frozenset()
+        handle_rest = self._handle_rest
 
         def rest_endpoint(
             resolve_rest: Callable[[Mapping[str, str]], _RestRoute | None],
@@ -463,14 +466,12 @@ class A2AHttpHandler:
                 rest = resolve_rest(request.path_params)
                 if rest is None:
                     return _NOT_FOUND
-                headers = request.headers.as_dict()
+                headers = request.headers_dict()
                 name, fields, tenant = rest
-                current = AgentContext.current()
-                if current is not None and inline_allowed and name in _INLINE_REST:
-                    context: AgentContext | None = current
-                else:
+                context = current_agent_context() if name in inline_rest else None
+                if context is None:
                     context = await resolve(request, headers, request.path, False, rest)
-                return await self._handle_rest(
+                return await handle_rest(
                     name, headers, request.body or b"", request.query or "", fields, tenant, context
                 )
 

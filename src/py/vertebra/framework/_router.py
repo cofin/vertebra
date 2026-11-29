@@ -617,6 +617,58 @@ def _extract_params_from_segments(segments: "tuple[str | ParamSpec, ...]", path:
     return params
 
 
+def _path_remainder(value: str) -> str:
+    """Return a router-matched catch-all value in the form `_extract_params_from_segments` gives."""
+    if "//" in value or value.startswith("/") or value.endswith("/"):
+        return "/".join(part for part in value.split("/") if part)
+    return value
+
+
+def _param_converter(param_type: str) -> "Callable[[str], Any] | None":
+    """Return the converter `_coerce_param` applies for `param_type`, or `None` for text."""
+    if param_type in {"str", "string"}:
+        return None
+    if param_type == "path":
+        return _path_remainder
+    if param_type in {"int", "i64", "u64"}:
+        return int
+    if param_type in {"float", "f64"}:
+        return float
+    if param_type == "bool":
+        return _parse_bool
+    if param_type == "uuid":
+        return UUID
+    return functools.partial(_coerce_param, param_type)
+
+
+def _compile_path_extractor(segments: "tuple[str | ParamSpec, ...]") -> "Callable[[Any], dict[str, Any]]":
+    """Return a per-request path parameter extractor for one compiled route template.
+
+    A request from the native router carries its matched values on `Request.path_params`; the
+    extractor converts those without splitting the path. Requests that lack any of the
+    template's names, such as synthetic or ASGI-built requests, are parsed from `path` with
+    `_extract_params_from_segments`. Both give the same values and raise the same errors.
+    """
+    specs = tuple(
+        (segment.name, _param_converter(segment.param_type)) for segment in segments if isinstance(segment, ParamSpec)
+    )
+
+    def extract(request: Any) -> dict[str, Any]:
+        matched = getattr(request, "path_params", None)
+        if matched:
+            params: dict[str, Any] = {}
+            for name, convert in specs:
+                raw = matched.get(name)
+                if raw is None:
+                    break
+                params[name] = raw if convert is None else convert(raw)
+            else:
+                return params
+        return _extract_params_from_segments(segments, getattr(request, "path", "/"))
+
+    return extract
+
+
 def _coerce_param(param_type: str, value: str) -> Any:
     """Coerce a raw string path segment into the declared param_type."""
     if param_type in {"str", "string", "path"}:

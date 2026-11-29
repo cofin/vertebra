@@ -42,7 +42,7 @@ from vertebra.db.arrow import ArrowCursor
 from vertebra.framework._router import (
     ParamSpec,
     Route,
-    _extract_params_from_segments,
+    _compile_path_extractor,
     _parse_bool,
 )
 from vertebra.framework.di import (
@@ -360,16 +360,17 @@ def compile_handler_spec(
         )
 
     compiled_plans = tuple(param_plans)
+    path_extractor = _compile_path_extractor(segments)
 
     def _resolve_sync_args(
         request: Any,
         _plans: tuple[_CompiledParamPlan, ...] = compiled_plans,
-        _segments: tuple[str | ParamSpec, ...] = segments,
+        _read_path_params: Callable[[Any], dict[str, Any]] = path_extractor,
         _needs_path: bool = needs_path_params,
         _needs_query: bool = needs_query_map,
         _container: Container | None = bound_container,
     ) -> tuple[Any, ...]:
-        path_map = _extract_params_from_segments(_segments, getattr(request, "path", "/")) if _needs_path else {}
+        path_map = _read_path_params(request) if _needs_path else {}
         query_map = _parse_query_dict(getattr(request, "query", None)) if _needs_query else {}
         req_cache: dict[str, Any] = {}
         args: list[Any] = []
@@ -395,14 +396,14 @@ def compile_handler_spec(
             request: Any,
             _h: Any = handler,
             _plans: tuple[_CompiledParamPlan, ...] = compiled_plans,
-            _segments: tuple[str | ParamSpec, ...] = segments,
+            _read_path_params: Callable[[Any], dict[str, Any]] = path_extractor,
             _needs_path: bool = needs_path_params,
             _needs_query: bool = needs_query_map,
             _guards: tuple[Callable[..., Any], ...] = guards,
             _container: Container | None = bound_container,
             _has_gen: bool = has_gen_di,
         ) -> Any:
-            path_map = _extract_params_from_segments(_segments, getattr(request, "path", "/")) if _needs_path else {}
+            path_map = _read_path_params(request) if _needs_path else {}
             query_map = _parse_query_dict(getattr(request, "query", None)) if _needs_query else {}
             if _guards:
                 _enforce_guards_sync(_guards, request, _container, path_map)
@@ -446,14 +447,14 @@ def compile_handler_spec(
             request: Any,
             _h: Any = handler,
             _plans: tuple[_CompiledParamPlan, ...] = compiled_plans,
-            _segments: tuple[str | ParamSpec, ...] = segments,
+            _read_path_params: Callable[[Any], dict[str, Any]] = path_extractor,
             _needs_path: bool = needs_path_params,
             _needs_query: bool = needs_query_map,
             _guards: tuple[Callable[..., Any], ...] = guards,
             _container: Container | None = bound_container,
             _has_di: bool = has_di_params,
         ) -> Any:
-            path_map = _extract_params_from_segments(_segments, getattr(request, "path", "/")) if _needs_path else {}
+            path_map = _read_path_params(request) if _needs_path else {}
             query_map = _parse_query_dict(getattr(request, "query", None)) if _needs_query else {}
             if _guards:
                 _enforce_guards_sync(_guards, request, _container, path_map)
@@ -492,14 +493,14 @@ def compile_handler_spec(
         _h: Any = handler,
         _h_is_async: bool = handler_is_async,
         _plans: tuple[_CompiledParamPlan, ...] = compiled_plans,
-        _segments: tuple[str | ParamSpec, ...] = segments,
+        _read_path_params: Callable[[Any], dict[str, Any]] = path_extractor,
         _needs_path: bool = needs_path_params,
         _needs_query: bool = needs_query_map,
         _guards: tuple[Callable[..., Any], ...] = guards,
         _container: Container | None = bound_container,
         _has_di: bool = has_di_params,
     ) -> Any:
-        path_map = _extract_params_from_segments(_segments, getattr(request, "path", "/")) if _needs_path else {}
+        path_map = _read_path_params(request) if _needs_path else {}
         query_map = _parse_query_dict(getattr(request, "query", None)) if _needs_query else {}
         if _guards:
             await _enforce_guards_async(_guards, request, _container, path_map)

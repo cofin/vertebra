@@ -154,6 +154,17 @@ Second performance pass:
 
 Measured again (load average 15–20): `handle_request` to `_handle_rest` stays at 1.66–1.67 µs for the worksheet's mixed-case headers (1.8×). Breakdown: lowercasing six mixed-case keys 0.48 µs (0.20 µs when already lowercase), `_resolve_rest` 0.54 µs, path normalization 0.12 µs, `_route` 0.21 µs, two coroutine frames about 0.3 µs.
 
-The 3× target (about 1.0 µs) is out of reach in Python while the public entry must lowercase mixed-case keys and resolve the path again. The native path meets it: ch12 t06 lowercases header names in `Request.from_parts`, registers one endpoint per route template, and reads the router-matched `Request.path_params` that vertebra-http carries to Python in both topologies. The native endpoint plumbing measures 0.78–0.79 µs with a plain-attribute request and 1.16–1.17 µs with a real `Request` on a release build (ch12 t06 notes hold the table).
+The 3× target (about 1.0 µs) is out of reach in Python while the public entry must lowercase mixed-case keys and resolve the path again. The native path meets it: ch12 t06 lowercases header names in `Request.from_parts`, registers one endpoint per route template, and reads the router-matched `Request.path_params` that vertebra-http carries to Python in both topologies. The native endpoint plumbing measures 0.66 µs with a plain-attribute request and 0.94–0.97 µs with a fresh real `Request` on a release build (ch12 t06 notes hold the table).
+
+Framework dispatch reads router parameters too. `framework/_router.py::_compile_path_extractor(segments)` returns one extractor per compiled route; `server/_dispatch.py` calls it wherever it called `_extract_params_from_segments`. When `Request.path_params` holds every name in the template, the extractor converts those values with the converters `_coerce_param` applies (`int`, `float`, `_parse_bool`, `UUID`, and `_coerce_param` itself for other types) and never splits the path. A `path`-typed catch-all drops empty segments, as the split does. Values stay percent-encoded, as before. Any other request (synthetic, ASGI-built, or missing a name) falls back to `_extract_params_from_segments`. `test_router_path_params_bind_like_the_python_split` (five cases, including `a//b/` and a missing name) and `test_router_path_params_raise_the_same_conversion_error` in `src/py/tests/unit/server/test_routing.py` hold both paths to the same values and errors.
+
+Measured (`scratchpad/ch12/dispatch_bench.py`, `compile_handler_spec(...).invoker` on a sync native route, fresh `Request` per call, 50,000 calls, best of 7, release-built `_vertebra`, load average 6–8):
+
+| Route | Before (path split) | After, router parameters | After, fallback without parameters |
+| --- | --- | --- | --- |
+| `/orgs/{org_id:int}/items/{item_id:uuid}` | 1.74 µs | 1.25–1.27 µs | 1.82–1.84 µs |
+| `/orgs/{org}/files/{rest:path}` | 1.11 µs | 0.73–0.74 µs | 1.19–1.22 µs |
+
+The fallback pays about 80 ns for reading the empty `path_params` dict before it splits the path; requests from the native router never take it.
 
 [^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.11.
