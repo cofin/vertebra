@@ -13,9 +13,12 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
-- by: agent:codex
-  at: '2026-11-29T02:53:38.051053+00:00'
-  commit: 4a66a64f
+  - by: agent:flow-executor
+    at: "2026-11-29T03:55:00Z"
+    commit: dd43135e
+  - by: agent:codex
+    at: "2026-11-29T02:53:38Z"
+    commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T05:50:00Z"
     commit: 5a833832
@@ -68,7 +71,10 @@ Vertebra's Live Event State protocol synchronizes reactive state objects across 
 
 ## 3. TypeScript `LiveStateClient` (`@vertebra/client/live`)
 
-- **[`LiveStateClient<TState>`](../../../../../src/ts/vertebra-client/src/live/index.ts)**: Tracks per-field HLC timestamps (`Map<number, bigint>`), applies optimistic local mutations via `mutate(key, value)` (queuing into [`OfflineDeltaQueue`](../../../../../src/ts/vertebra-client/src/live/index.ts) when disconnected and flushing on `setConnected(true)`), reconciles inbound server deltas in `applyServerDelta(delta)`, and notifies subscribers with immutable state snapshots.
+- **[`LiveStateClient<TState>`](../../../../../src/ts/vertebra-client/src/live/index.ts)**: Tracks per-field HLC timestamps (`Map<number, bigint>`), caches each key's field id, applies optimistic local mutations via `mutate(key, value)` (queuing into [`OfflineDeltaQueue`](../../../../../src/ts/vertebra-client/src/live/index.ts) when disconnected and flushing on `setConnected(true)`), reconciles inbound server deltas in `applyServerDelta(delta)`, and notifies subscribers with immutable state snapshots. One inbound message causes at most one state copy and one notification, and a write or echo whose value is `Object.is`-equal to the held value records the timestamp without notifying.
+- **`OfflineDeltaQueue`**: Holds one delta per field, keeps the newest timestamp, and evicts the oldest entry at `maxOfflineDeltas` (default 256).
+- **`BatchPatch` (`0x08`)**: The client decodes `{ opcode, stateId, timestampNs, value }`, where `value` is a plain object keyed by field name, the same shape as a `SyncResponse` value. Every field shares `timestampNs`. The client merges the timestamp into its clock, then accepts or skips each field by per-field last-write-wins and applies the accepted fields with one copy. An empty object accepts nothing. Deletions travel as `FieldDelete` frames. Python `StateDeltaFrame` encodes the frame as `[0x08, state_id, timestamp_ns, value]` with arity 4, and no server code path emits it: `LiveStateRoom.broadcast_pending` sends one frame per field.
+- **Snapshot ordering**: `connectTransport` flushes the offline queue before `SyncRequest`. `SYNC_RESPONSE` carries no timestamps, so the client compares field timestamps with the mark it recorded when it sent the request, keeps fields stamped after that mark, and sends one follow-up `SyncRequest`. The same `SyncRequest` frame is the transport's liveness probe.
 - **Invariant**: FNV-1a 64-bit state IDs and 32-bit field IDs must remain byte-for-byte identical across Rust, Python, and TypeScript.
 
 ## 4. Native HTTP Counter

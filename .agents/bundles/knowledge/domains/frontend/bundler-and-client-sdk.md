@@ -13,9 +13,12 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
-- by: agent:codex
-  at: '2026-11-29T02:53:38.051053+00:00'
-  commit: 4a66a64f
+  - by: agent:flow-executor
+    at: "2026-11-29T03:36:55Z"
+    commit: dd43135e
+  - by: agent:codex
+    at: '2026-11-29T02:53:38.051053+00:00'
+    commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
@@ -112,9 +115,9 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 
 | Symbol | Module | Responsibility |
 | --- | --- | --- |
-| `BuildOrchestrator` | `build/_orchestrator.py` | Runs codegen, import map, and native bundler (`ensure_module("vertebra._bundler")`, Vite fallback) for `vtb js build`, `vtb dev`, `vtb build`, `vtb js generate-types`. |
+| `BuildOrchestrator` | `build/_orchestrator.py` | Runs codegen, import map, and native bundler (`ensure_module("vertebra._bundler")`, Vite when the bundler is absent) for `vtb js build`, `vtb dev`, `vtb build`, `vtb js generate-types`. |
 | `BuildConfig`, `JsConfig` | `build/_config.py` | Frozen `msgspec.Struct(gc=False)` views of `[tool.vertebra]` / `[tool.vtb]`. |
-| `DevServerProcess`, `run_vite_build` | `build/_fallback.py` | Vite dev server (`vite` or `npx vite`) and one-shot `run_vite_build`. |
+| `DevServerProcess`, `run_vite_build` | `build/_vite.py` | Vite dev server (`vite` or `npx vite`) and one-shot `run_vite_build`. |
 | `ImportMapGenerator`, `load_client_subpaths` | [`build/_import_map.py`](../../../../../src/py/vertebra/build/_import_map.py)[^src-build-import-map-py] | Derives `@vertebra/client*` subpaths dynamically from `package.json`, syncs wheel `server/_js/bundle/` into `<output_dir>/client/`, and writes `import_map.json` with `npm:<name>@<version>` specifiers. |
 | `RouteCollector`, `RouteMetadata`, `TypeExtractor`, `TypeNode`, `TypeBridge` | `build/codegen/_extractor.py`, `framework/dev.py` | Route collection, type IR, and live dev type cache. |
 | `TypeScriptGenerator`, `ZodGenerator`, `ValibotGenerator`, `OpenAPIGenerator`, `ProtobufGenerator`, `ProtobufParser`, `ManifestGenerator`, `ProcedureClientGenerator` | `build/codegen/` | Codegen targets. |

@@ -1,7 +1,7 @@
 ---
 type: Concept
 title: "Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols"
-description: "Dual-mode MCP 2026-07-28 and legacy Streamable HTTP/SSE/Stdio harness, skills and SEP-1865 MCP Apps UI extensions, A2A 1.0 AgentCards, DAG/PlanTree workflows, and IAP/OIDC identity."
+description: "Stateless MCP 2026-07-28 and session Streamable HTTP/SSE/Stdio harness, skills and SEP-1865 MCP Apps UI extensions, A2A 1.0 AgentCards, DAG/PlanTree workflows, and IAP/OIDC identity."
 status: stable
 tags:
   - domains
@@ -15,9 +15,12 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
-- by: agent:codex
-  at: '2026-11-29T02:53:38.051053+00:00'
-  commit: 4a66a64f
+  - by: agent:flow-executor
+    at: "2026-11-29T03:36:55Z"
+    commit: dd43135e
+  - by: agent:codex
+    at: '2026-11-29T02:53:38.051053+00:00'
+    commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-28T23:58:12.066942+00:00"
     commit: b826815c
@@ -75,7 +78,7 @@ sources:
     title: Exact-owner task access, TTL pruning, QueueService dispatch, and CacheMCPTaskStore
   - id: mcp-sessions
     resource: src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
-    title: Owner-scoped legacy MCP sessions, subscriptions, and AsyncCacheStore CacheMCPSessionStore
+    title: Owner-scoped MCP sessions, subscriptions, and AsyncCacheStore CacheMCPSessionStore
   - id: agent-plugin
     resource: src/py/vertebra/agent/plugin.py::AgentPlugin
     title: Native and framework MCP/A2A mounting with SkillCatalog and UI validation
@@ -108,7 +111,7 @@ sources:
     title: AsgiMCPApp, WsgiMCPApp, and .well-known/mcp.json handlers
   - id: src-agent-mcp-stdio-py
     resource: src/py/vertebra/agent/mcp/stdio.py
-    title: Incremental cancellable stdio server with legacy session relay
+    title: Incremental cancellable stdio server with session relay
   - id: src-agent-mcp-bridge-py
     resource: src/py/vertebra/agent/mcp/bridge.py
     title: Dual-mode stdio-to-HTTP bridge, GET SSE relay, and OidcTokenSource
@@ -145,8 +148,8 @@ sources:
 
 <!-- truth: start -->
 - `ToolSpec` and `ToolAnnotations` compile JSON Schemas once via `typing.get_type_hints` -> `msgspec.defstruct`; `Tool.authorize` runs guards once (`-32004`/`-32005`) before `Tool.call`, and `ConfirmationGate.consume_call_approval` enforces pending-only expiring single-use owner/argument-bound tickets (`-32003`).
-- `MCPCore` negotiates `SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26")` (`-32022` for unsupported versions and `-32020` for mismatched header/body versions), advertises `completions` (`completion/complete` via `ToolRegistry.get_completion`), validates `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` (`-32020`), and gates `LEGACY_ONLY_METHODS` (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`; `tasks/result` removed) to legacy sessions [^src-agent-mcp-service-py] [^mcp-sessions].
-- MCP distributed state uses the configured cache stores. A2A 1.0.1 requires an injected atomic store for shared deployments; the legacy cache-backed task store remains available to compatibility endpoints. [^mcp-sessions] [^mcp-tasks] [^src-agent-a2a-service-py]
+- `MCPCore` negotiates `SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26")` (`-32022` for unsupported versions and `-32020` for mismatched header/body versions), advertises `completions` (`completion/complete` via `ToolRegistry.get_completion`), validates `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` (`-32020`), and gates `SESSION_ONLY_METHODS` (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`; `tasks/result` removed) to session revisions [^src-agent-mcp-service-py] [^mcp-sessions].
+- MCP distributed state uses the configured cache stores. A2A 1.0.1 requires an injected atomic store for shared deployments; the cache-backed task store serves the 0.3 endpoint. [^mcp-sessions] [^mcp-tasks] [^src-agent-a2a-service-py]
 - Native `MCPCore` registers gated Skills, Apps and other MCP bindings. `litestar-mcp` 0.20.2 or later may own its configured endpoint and enforce its own guard and DI policy. The public descriptor reflects the filtered catalog for the owning endpoint. [^agent-plugin] [^src-agent-mcp-routes-py].
 - `run_stdio_server` dispatches incrementally with `notifications/cancelled` cancellation and `vtb ai mcp serve --app` discovery; `run_stdio_http_bridge` supports dual-mode SSE + `OidcTokenSource` (`AsyncGcpIdTokenCache`, `401` retry); `IapIdentitySource` verifies ES256 `x-goog-iap-jwt-assertion` JWTs and `BearerJWTGuard` delegates to `JWKSVerifier` [^src-agent-mcp-stdio-py] [^src-agent-mcp-bridge-py] [^agent-identity].
 - `A2AService.stream_message` cleans up broker subscriptions in `finally`, `PushNotificationDispatcher.validate_webhook_url` pins DNS-resolved public IPs against SSRF, and `MCPTaskStore` dispatches via `QueueService` and prunes TTL-expired records [^src-agent-a2a-service-py] [^mcp-tasks].
@@ -154,13 +157,13 @@ sources:
 
 ## 1. Dual-Mode MCP (`MCPCore`, Sessions, SSE, Skills & UI)
 
-`MCPCore` (`vertebra.agent.mcp`) replaces legacy `MCPService` aliases across Python, CLI, and ASGI/WSGI mounts (`AsgiMCPApp`, `WsgiMCPApp`) with unified `MCPHttpResponse.stream` SSE delivery [^src-agent-mcp-service-py] [^src-agent-mcp-models-py] [^src-agent-mcp-routes-py] (residual caveats live in [MCP Implementation Limitations](mcp-limitations.md)).
+`MCPCore` (`vertebra.agent.mcp`) is the MCP service across Python, CLI, and ASGI/WSGI mounts (`AsgiMCPApp`, `WsgiMCPApp`) with unified `MCPHttpResponse.stream` SSE delivery [^src-agent-mcp-service-py] [^src-agent-mcp-models-py] [^src-agent-mcp-routes-py] (residual caveats live in [MCP Implementation Limitations](mcp-limitations.md)).
 
 | Component | Responsibility |
 | :--- | :--- |
 | [`ToolSpec`, `Tool`, `SchemaBuilder`](../../../../../src/py/vertebra/agent/core/schema.py)[^src-agent-core-schema-py] | Derives input/output schemas without `eval()`; splits `Tool.authorize` (`-32004` permission, `-32005` rate/budget limit) from `Tool.call` (`Tool.invoke` composes both). Default `exposure` excludes `"webmcp"` unless opted in. |
 | [`ToolRegistry` & `SkillCatalog`](../../../../../src/py/vertebra/agent/mcp/registry.py)[^src-agent-mcp-registry-py] | Canonical protocol-neutral registry across MCP, A2A, WebMCP, and host extensions unifying `ToolProvider`, `@tool`, controllers, completion callbacks (`get_completion`), and route handlers. Validates `ui://` resource links (`validate_ui_links`) and exposes filtered `SKILL.md` resources/prompts under `SKILLS_EXTENSION` [^src-agent-mcp-skills-py]. |
-| [`MCPCore` & `MCPSessionStore` / `CacheMCPSessionStore`](../../../../../src/py/vertebra/agent/mcp/service.py) | Validates `Origin`, `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` (`-32020`), `ETag` `304`, and `SUPPORTED_PROTOCOL_VERSIONS` (`-32022`). Handles `completion/complete`, gates `LEGACY_ONLY_METHODS` (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`), and selects per-process (`MCPSessionStore`, `SseStreamBroker`) or `vertebra.cache`-backed (`CacheMCPSessionStore` over `AsyncCacheStore`, `CacheSseStreamBroker` over `SyncCacheStore`) stores via `MCPConfig(cache_url=...)` [^mcp-sessions] [^mcp-sse]. |
+| [`MCPCore` & `MCPSessionStore` / `CacheMCPSessionStore`](../../../../../src/py/vertebra/agent/mcp/service.py) | Validates `Origin`, `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` (`-32020`), `ETag` `304`, and `SUPPORTED_PROTOCOL_VERSIONS` (`-32022`). Handles `completion/complete`, gates `SESSION_ONLY_METHODS` (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`), and selects per-process (`MCPSessionStore`, `SseStreamBroker`) or `vertebra.cache`-backed (`CacheMCPSessionStore` over `AsyncCacheStore`, `CacheSseStreamBroker` over `SyncCacheStore`) stores via `MCPConfig(cache_url=...)` [^mcp-sessions] [^mcp-sse]. |
 | [`AgentPlugin` & WebMCP](../../../../../src/py/vertebra/agent/plugin.py) | Coerces `SkillCatalog` and runs `MCPCore.validate()` at mount across native `App`, Litestar (`litestar-mcp>=0.20.2` with awaitable `ObjectStoreSkillSource` reads), Starlette, FastAPI, Flask, and Django; `build_webmcp_manifest` filters `"webmcp"` tools and omits app-only tools for non-UI clients [^src-agent-mcp-webmcp-py]. |
 | [`run_stdio_server` & `run_stdio_http_bridge`](../../../../../src/py/vertebra/agent/mcp/stdio.py) | Incremental task-group stdio dispatch (`notifications/cancelled`, `notifications/progress` relay, EOF cleanup) wired into `vtb ai mcp serve --app`; dual-mode HTTP/GET SSE bridge (`Last-Event-ID`, `5` reconnects, EOF `DELETE`) + `OidcTokenSource` (`AsyncGcpIdTokenCache`, `401` single retry) for `vtb ai mcp bridge --audience` [^src-agent-mcp-bridge-py]. |
 
@@ -172,7 +175,7 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 
 ## 3. A2A 1.0, Workflows & Native FFI Acceleration
 
-- A2A 1.0.1 uses native JSON-RPC and HTTP+JSON with Vertebra SSE and the official Protobuf gRPC binding. Each transport uses version 1.0 and the same caller, tenant, task lifecycle, idempotency, and webhook configuration checks. Agent Cards use optional detached JWS after the active interface addresses are resolved. The compatibility endpoint serves the older slash-method dialect. [^native-a2a-bindings] [^a2a-sdk-binding] [^src-agent-a2a-service-py]
+- A2A 1.0.1 uses native JSON-RPC and HTTP+JSON with Vertebra SSE and the official Protobuf gRPC binding. Each transport uses version 1.0 and the same caller, tenant, task lifecycle, idempotency, and webhook configuration checks. Agent Cards use optional detached JWS after the active interface addresses are resolved. The 0.3 endpoint (`v03_path`) serves the slash-method dialect. [^native-a2a-bindings] [^a2a-sdk-binding] [^src-agent-a2a-service-py]
 - **Workflows, Planning, Agents & Native Caches ([`workflow.py`](../../../../../src/py/vertebra/agent/workflow.py)[^src-agent-workflow-py], [`planning.py`](../../../../../src/py/vertebra/agent/planning.py)[^src-agent-planning-py], [`agents.py`](../../../../../src/py/vertebra/agent/agents.py)[^src-agent-agents-py], [`agent.rs`](../../../../../src/rs/vertebra-py/src/agent.rs)[^src-vertebra-py-src-agent-rs], [`discovery.rs`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs])**: `Workflow`, `WorkflowStep`, `WorkflowStepResult`, `WorkflowEngine`, and `WorkflowLiveState` (`workflow.py`), hierarchical `PlanTree`/`PlanNode` (`planning.py`), multi-agent `Agent`/`AgentGroup`/`AgentMessage` (`agents.py`), and `AgentRuntime` (`runtime.py`) pair with PyO3 `classify_jsonrpc_frame`, `SchemaDigestCache`, and lock-free `WellKnownDiscoveryCache` `304` handling.
 
 The shared agent turn runner preserves ordered tool calls and results, resolves specialist providers at handoff, and coordinates approval resumption. The chat controller persists terminal transcripts before streaming outcomes, scopes background replay to the caller, and keeps provider replay and pending approvals out of public session history. Background turns run in the serving process. [^agent-runtime] [^agent-chat-controller]
@@ -189,7 +192,7 @@ The repository keeps engineering knowledge in OKF Markdown bundles. Validate sta
 | Surface | Implemented scope |
 | --- | --- |
 | Skills Beta | `SkillsBinding` publishes authorized `SKILL.md` packages, projected URI manifests, and bounded digest-verified file and optional directory reads. [Skills pin](https://github.com/modelcontextprotocol/ext-skills/blob/ba23984ab9859c88663d1ce1d93fa81942cae5a2/specification/beta/skills.mdx) |
-| Tasks Beta | `TasksBinding` exposes modern `tasks/get`, `tasks/update`, and `tasks/cancel` after registration and peer opt-in. The app promotes eligible tools. Results and partial inputs remain caller-scoped. [Tasks schema](https://github.com/modelcontextprotocol/ext-tasks/blob/cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json) |
+| Tasks Beta | `TasksBinding` exposes `tasks/get`, `tasks/update`, and `tasks/cancel` after registration and peer opt-in. The app promotes eligible tools. Results and partial inputs remain caller-scoped. [Tasks schema](https://github.com/modelcontextprotocol/ext-tasks/blob/cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json) |
 | Events Beta | `EventsBinding` advertises `events/list` and poll delivery through authorized configured sources and signed, caller- and arguments-bound cursors. [Events pin](https://github.com/modelcontextprotocol/ext-events/tree/c77b84395eff0ae32f53b0516c2214fe276ed050) |
 | Server Cards Beta | `MCPBindingsConfig.server_card` mounts a static card at the MCP endpoint suffix and optionally an AI Catalog. Static cards carry configured public identity and transport information. Vertebra's `/.well-known/mcp.json` remains a separate descriptor. [Server Card pin](https://github.com/modelcontextprotocol/ext-server-card/tree/28db12c9b4a379489d46e49bf1bd4a991f05c9b7) |
 | Draft bindings | Explicit policy/backend registration and matching peer revision admit ordered request Interceptors, static Server Variants, Action Metadata and Trust Annotations, single-stage Files transfers, and Resource Operations `stat/create/update/delete` with conditional writes. These bindings only advertise configured operations. [Interceptors](https://github.com/modelcontextprotocol/experimental-ext-interceptors/tree/b488d14e34564dbe4e325632bd73d5f29b25af78) · [Variants](https://github.com/modelcontextprotocol/experimental-ext-variants/tree/cfc05d6f5eb8829f9896d44a6d47360bd15c3b5c) · [Annotations](https://github.com/modelcontextprotocol/experimental-ext-tool-annotations/tree/fecace78a9552f70ba735d750fc3c4b190e20429) · [Files](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/tree/8a859b8f268926fe4beb84d78565e7cc6f9fa617) · [Resource Operations](https://github.com/modelcontextprotocol/experimental-ext-filesystems/tree/80238acb936513e74cb82359585215fe6299dd59) |
@@ -203,7 +206,7 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 [^agent-identity]: `src/py/vertebra/agent/core/identity.py::IapIdentitySource` — ES256 IAP JWT, mTLS CIDR, and callable identity policies.
 [^mcp-sse]: `src/py/vertebra/agent/core/sse.py::CacheSseStreamBroker` — `SyncCacheStore`-backed SSE replay broker alongside `SseStreamBroker`.
 [^mcp-tasks]: `src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore` — Owner-isolated task records, TTL pruning, `QueueService` dispatch, and `CacheMCPTaskStore`.
-[^mcp-sessions]: `src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore` — Owner-scoped legacy sessions, subscriptions, and `CacheMCPSessionStore`.
+[^mcp-sessions]: `src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore` — Owner-scoped sessions, subscriptions, and `CacheMCPSessionStore`.
 [^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin` — Native and host-framework MCP/A2A mounting.
 [^src-typing-public-py]: `src/py/vertebra/typing.py` — Neutral `ToolProvider` and `ToolPolicyError` exports.
 [^src-db-tools-py]: `src/py/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery/Spanner `ToolProvider` policies.

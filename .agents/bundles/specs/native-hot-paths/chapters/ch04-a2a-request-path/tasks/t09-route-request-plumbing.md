@@ -1,0 +1,127 @@
+---
+type: Task
+id: "native-hot-paths:ch04:t09"
+chapter_id: ch04-a2a-request-path
+title: Route plumbing and request-task rule
+description: Normalize headers once, resolve HTTP+JSON routes without regex scans, read the scope lazily, decode the 0.3 body once without mutating it, and narrow _enter_request_task to the requests that need a task.
+status: draft
+state: pending
+priority: high
+verification_strategy: native-mount-and-handle-request-tests
+worksheet_format: compact
+depends_on: ["native-hot-paths:ch04:t07"]
+read_set:
+  - .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md
+  - src/py/vertebra/agent/a2a/routes.py
+  - src/py/vertebra/agent/a2a/service.py
+  - src/py/vertebra/agent/mcp/routes.py
+  - src/py/vertebra/server/_dispatch.py
+  - src/rs/vertebra-py/src/asgi.rs
+  - src/py/tests/unit/agent/test_a2a_http_bindings.py
+files:
+  - src/py/vertebra/agent/a2a/routes.py
+tests:
+  - src/py/tests/unit/agent/test_a2a_http_bindings.py
+estimated_loc: 200
+plan_revision: 1
+plan_commit: null
+commit: null
+sources:
+  - id: chapter-spec
+    resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md
+    title: Chapter spec sections 1.3 and 2.11
+tags: [a2a, routing, native-dispatch, performance]
+---
+# Route plumbing and request-task rule
+
+## Objective & Scope Boundary
+
+Remove per-request plumbing waste in `agent/a2a/routes.py` and apply chapter spec section 2.11. [^chapter-spec] Covers brief item 11, the route half of item 12, and the mutated-params correctness note. Edit the native endpoint in `mount`, `handle_request`, `_handle_v03`, route resolution, and `_Operation`. Leave `_handle_rpc`, `_handle_rest`, `_execute`, and the card branch bodies to t10 and t11. Do not edit `agent/mcp/routes.py`; it keeps importing `_enter_request_task` and `_ResolvedIdentitySource` from this module, and ch03 applies the rule there.
+
+## Bounded Read Manifest
+
+Read `routes.py` in full. In `server/_dispatch.py` read the `async_native` branch of `dispatch_batch`. In `asgi.rs` read `drive_native_items_inline`, `step_coro_once`, and `spawn_stepped_coroutine`. In `mcp/routes.py` read the `transport` endpoint. In `service.py` read `handle_decoded`, `stream_message`, and `stream_resubscribe`.
+
+## Contracts & Edge Cases
+
+Headers (item 11):
+
+- Add the public method `dispatch(method, path, lower_headers, body, context, *, query)` holding today's `handle_request` body without the lowercasing. Its docstring states that header keys must be lowercase.
+- `handle_request` keeps its public signature, lowercases once, and calls `dispatch`.
+- The native endpoint reads `request.headers.as_dict()` once, which is already lowercase, and calls `dispatch` directly.
+
+Scope (item 11):
+
+- The native endpoint calls `request.asgi_scope()` only when a value from it is needed: `client`, `user`, and `auth` when `AgentContext.current()` is `None` and the request has a call context; `scheme` when `x-forwarded-proto` is absent and the request is an agent card GET or an `OPTIONS` origin check with no `base_url`.
+- `request_context` keeps its signature. ch12 reads the peer through it.
+
+Route resolution (item 11):
+
+- Delete `_REST_OPERATIONS`, `_TASK`, `_CONFIGS`, `self._rest_routes`, and the `re` import.
+- Add `_resolve_rest(method, path) -> tuple[str, dict[str, str], str] | None`, returning operation name, path fields, and tenant. It strips `self._rest_prefix`, splits the remainder on `/`, and matches on segment count and literals.
+- A first segment that is not `message:send`, `message:stream`, `tasks`, or `extendedAgentCard` is the tenant.
+- A task segment is split with `rpartition(":")` into the id and the verb `cancel` or `subscribe`. Path values are `unquote`d.
+- The field names stay `id` and `taskId`, as the patterns named them.
+
+Paths that must resolve, for the bare prefix and for `/{tenant}`:
+
+| Method | Path under the prefix | Operation |
+| --- | --- | --- |
+| POST | `/message:send` | `SendMessage` |
+| POST | `/message:stream` | `SendStreamingMessage` |
+| GET | `/tasks` | `ListTasks` |
+| GET | `/tasks/{id}` | `GetTask` |
+| POST | `/tasks/{id}:cancel` | `CancelTask` |
+| GET, POST | `/tasks/{id}:subscribe` | `SubscribeToTask` |
+| POST, GET | `/tasks/{taskId}/pushNotificationConfigs` | `CreateTaskPushNotificationConfig`, `ListTaskPushNotificationConfigs` |
+| GET, DELETE | `/tasks/{taskId}/pushNotificationConfigs/{id}` | `GetTaskPushNotificationConfig`, `DeleteTaskPushNotificationConfig` |
+| GET | `/extendedAgentCard` | `GetExtendedAgentCard` |
+
+Anything else returns `_NOT_FOUND`, including a task id containing `:` with an unknown verb and a config id containing `/`.
+
+0.3 body (item 12 and correctness):
+
+- `_handle_v03` decodes the body once. Stream methods use the decoded object. Every other request calls `self.service.handle_decoded(parsed, context)`.
+- A body that fails to decode calls `self.service.handle_payload(body, context)` for the parse-error response.
+- For `tasks/resubscribe`, build `params = {**parsed_params, "lastEventId": header}` when the header applies. The decoded object is not mutated.
+- A non-object `params` value is treated as `{}`, as `or {}` does today for falsy values; a truthy non-object returns `INVALID_PARAMS` through `handle_decoded`.
+
+Request task (section 2.11):
+
+- `_Operation` gains `inline: bool = False`. It is `True` for `GetTask`, `ListTasks`, `GetTaskPushNotificationConfig`, `ListTaskPushNotificationConfigs`, `DeleteTaskPushNotificationConfig`, and `GetExtendedAgentCard`.
+- `mount` computes `inline_allowed` once: `bindings is not None and bindings.authorize_tenant is None and not service.task_store.blocking_io`.
+- The endpoint calls `_resolve_rest` before any `await` and passes the result on, so the path is resolved once. JSON-RPC and 0.3 POSTs always enter the task, because their operation is known only after the body is decoded.
+- The endpoint skips `_enter_request_task` for `OPTIONS`, the card GET, and an HTTP+JSON request whose operation is `inline` when `inline_allowed` holds and either `AgentContext.current()` is bound or `identity_source` is `None`.
+- `_enter_request_task` keeps its name, body, and docstring. Add one sentence to the docstring naming the rule.
+
+## Test Matrix
+
+Add to `test_a2a_http_bindings.py`:
+
+| Test | Asserts |
+| --- | --- |
+| `test_rest_paths_resolve_to_operations` | Each row of the table above, with and without a tenant, percent-encoded ids, and the not-found cases |
+| `test_native_endpoint_skips_the_public_normalizing_entry` | With `handle_request` patched to fail, a native request still succeeds, and a `Headers` double counts one `as_dict` call |
+| `test_v03_resubscribe_does_not_mutate_decoded_params` | With `decode_json` patched to return a shared object, the object is unchanged after the request and the stream honors `Last-Event-ID` |
+| `test_v03_body_is_decoded_once` | A counting wrapper around `decode_json` in `routes` and `service` sees one decode per non-stream 0.3 request |
+| `test_inline_read_completes_without_a_loop_yield` | Driving the native endpoint coroutine with `send(None)` outside a task returns `StopIteration` for `GET /tasks/{id}` with no identity source |
+| `test_send_message_enters_a_task_before_work` | The same drive for `POST /message:send` yields once before any service call |
+| `test_identity_source_keeps_the_task_entry_for_reads` | With a synchronous identity source, `GET /tasks/{id}` yields before `request_context` runs |
+
+## Verification
+
+```bash
+uv run --no-sync ruff check src/py/vertebra/agent/a2a/routes.py
+uv run --no-sync mypy src/py/vertebra/agent/a2a/routes.py
+uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_http_bindings.py src/py/tests/unit/agent/test_a2a_protocol.py src/py/tests/unit/agent/test_mcp_native_mount.py -q
+```
+
+## Acceptance Criteria
+
+- The new tests pass; the HTTP binding, protocol, and MCP native mount suites pass.
+- `git grep -nE "^import re|re\.compile|fullmatch" src/py/vertebra/agent/a2a/routes.py` returns nothing.
+- `agent/mcp/routes.py` is unchanged and still imports from this module.
+- Measurement, recorded here before and after: time `handle_request("GET", prefix + "/tenant-a/tasks/" + id, …)` to the point `_handle_rest` is entered, over 50,000 calls with a stub `_handle_rest`. The after value is at least 3× lower.
+- Measurement: event-loop iterations for a native `GET /tasks/{id}` with no identity source. Before is one forced yield; after is zero.
+
+[^chapter-spec]: [Chapter spec](../spec.md), sections 1.3 and 2.11.

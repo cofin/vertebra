@@ -7,7 +7,7 @@ description: Use when implementing or debugging the @vertebra/client TypeScript 
 - **Package**: `src/ts/vertebra-client` (`@vertebra/client` v0.3.0, zero runtime dependencies, `sideEffects: false`, pure ESM + `.d.ts` via `tsup`).
 - **Entrypoints**: Root `src/index.ts` exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`, `LiveStateClient`, `routeUrl`, `registerWebMCPTools` (`WebMCPRegistrationHandle` over `document.modelContext ?? navigator.modelContext`), `ArrowStreamClient`, `WASMClient`, `ApexRegion`, `McpClient`/`A2aClient`, and typed client errors (`ClientError`, `NetworkError`, `TimeoutError`, `ServerError`, `ValidationError`); 16 subpath exports cover `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, and `./agent` (`TS-01`, `TS-02`).
 - **Strictness**: `strict: true` and `noUncheckedIndexedAccess: true` in `tsconfig.json`; validate external JSON payloads before narrowing (`TS-03`).
-- **Resilience**: Realtime transports (`WebSocketClient`, `SseClient`) enforce exponential backoff with random jitter (`computeBackoffDelay`) and clean up listeners on `dispose()`/`AbortSignal` (`TS-04`, `TS-05`).
+- **Resilience**: Realtime transports (`WebSocketClient`, `SseClient`) enforce capped exponential backoff with equal jitter (`computeBackoffDelay` returns a delay in `[capped / 2, capped]`), reset attempts only after `stableConnectionMs` of open time, and clean up listeners on `dispose()`/`AbortSignal` (`TS-04`, `TS-05`).
 - **Wheel Sync**: `@vertebra/client` ships inside the `vertebra-core` Python wheel under `src/py/vertebra/server/_js/bundle/` and is served over `/__vertebra/client/*` via `.vertebra/import_map.json` configured from `[tool.vertebra.js]` (`TS-07`).
 - **Verify**: `cd src/ts/vertebra-client && bunx biome check . && bun run test && bun run build`
 <!-- truth: end -->
@@ -34,7 +34,8 @@ Implementation guide for `@vertebra/client` (`src/ts/vertebra-client/`), framewo
 
 2. **Transport Lifecycle & Reconnection (`TS-04`, `TS-05`)**:
    - Every realtime subscription, `EventSource`, `WebSocket`, and `AbortController` must release listeners and timers on `close()`/`dispose()`.
-   - Reconnect loops (`src/client/retry.ts`) must compute bounded exponential backoff with randomized jitter.
+   - Reconnect loops go through `ReconnectScheduler` (`src/internal/reconnect.ts`) and `computeBackoffDelay` (`src/client/retry.ts`): cap the exponential delay first, then apply equal jitter so the delay stays in `[capped / 2, capped]`.
+   - Call `opened()` and `closed()` on the scheduler; attempts return to zero only after the connection stays open for `stableConnectionMs` (default 5000 ms).
 
 3. **Codegen & Wheel Bundle Parity (`TS-07`)**:
    - Keep TypeScript interfaces synchronized with Python `TypeExtractor`/`TypeBridge` (`src/py/vertebra/build/codegen/`) and sync built `dist/` files into `src/py/vertebra/server/_js/bundle/`.

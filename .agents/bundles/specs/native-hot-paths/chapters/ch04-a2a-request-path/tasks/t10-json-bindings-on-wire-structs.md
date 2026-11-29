@@ -1,0 +1,136 @@
+---
+type: Task
+id: "native-hot-paths:ch04:t10"
+chapter_id: ch04-a2a-request-path
+title: JSON bindings on wire structs
+description: Serve A2A 1.0 JSON-RPC and HTTP+JSON by decoding into ProtoJSON structs, calling the model operations once, and encoding results and stream frames as bytes, with protobuf used only for non-canonical input.
+status: draft
+state: pending
+priority: high
+verification_strategy: binding-tests-plus-differential-against-protobuf-path
+worksheet_format: compact
+depends_on: ["native-hot-paths:ch04:t03", "native-hot-paths:ch04:t08", "native-hot-paths:ch04:t09"]
+read_set:
+  - .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md
+  - .agents/bundles/specs/native-hot-paths/chapters/ch02-sse-framing-and-broker/spec.md
+  - src/py/vertebra/agent/a2a/routes.py
+  - src/py/vertebra/agent/a2a/wire.py
+  - src/py/vertebra/agent/a2a/sdk.py
+  - src/py/vertebra/agent/core/sse.py
+  - src/py/tests/unit/agent/test_a2a_http_bindings.py
+files:
+  - src/py/vertebra/agent/a2a/routes.py
+tests:
+  - src/py/tests/unit/agent/test_a2a_http_bindings.py
+estimated_loc: 280
+plan_revision: 1
+plan_commit: null
+commit: null
+sources:
+  - id: chapter-spec
+    resource: .agents/bundles/specs/native-hot-paths/chapters/ch04-a2a-request-path/spec.md
+    title: Chapter spec sections 2.4, 2.5, and 2.6
+tags: [a2a, protojson, json-rpc, sse, performance]
+---
+# JSON bindings on wire structs
+
+## Objective & Scope Boundary
+
+Rewrite `_handle_rpc`, `_handle_rest`, `_execute`, `_call_context`, `_event_frame`, and `_PrimedStream` in `agent/a2a/routes.py` on the request and response flow of chapter spec section 2.5. [^chapter-spec] Covers the binding halves of brief items 2 and 4. Leave the card branch to t11 and the 0.3 path as t09 left it. Wire bytes for canonical requests do not change.
+
+## Bounded Read Manifest
+
+Read `routes.py`, `wire.py`, and `sdk.py` in full after t03, t08, and t09. Read the ch02 chapter spec for the byte-framing entry point of `SseFrame`.
+
+## Contracts & Edge Cases
+
+Operation table:
+
+- `_Operation` gains `params: type` (the struct from `wire.py`) and keeps `request_type`, `stream`, and `inline`. `CreateTaskPushNotificationConfig` uses `PushConfigJson`; get and delete use `PushConfigSelector`.
+
+Request decode, one function used by both bindings:
+
+```python
+def _decode_params(self, operation: _Operation, raw: bytes | msgspec.Raw | Mapping[str, Any]) -> Any:
+    """Return the operation's params struct, through protobuf when the input is not canonical ProtoJSON."""
+```
+
+- Bytes are decoded with `decode_json(raw, type=operation.params)`. A mapping is converted with `msgspec.convert`.
+- On `msgspec.ValidationError` or `WireShapeError`: `ParseDict(obj, request, ignore_unknown_fields=True)`, `validate_proto_required_fields(request)`, `MessageToDict(request)`, then `msgspec.convert` into the same struct.
+- `ParseError`, a second `ValidationError`, or `WireShapeError` becomes `InvalidParamsError("Invalid A2A request fields")`. The SDK's required-field error passes through unchanged.
+
+JSON-RPC:
+
+- Decode the body once as `RpcEnvelope`. Any envelope failure runs the existing dict-based checks to produce the same `JSONParseError`, `InvalidRequestError`, `MethodNotFoundError`, `InvalidParamsError`, or `ContentTypeNotSupportedError` as today.
+- `envelope.params` is decoded from its raw bytes without an intermediate `dict`.
+- The response is `b'{"jsonrpc":"2.0","id":' + id_bytes + b',"result":' + payload + b'}'`, where `id_bytes` is the encoded request id.
+- A notification (no `id`) still runs the operation, closes a returned stream, and answers 204.
+
+HTTP+JSON:
+
+- Path fields and the tenant come from `_resolve_rest` (t09). A path field that conflicts with a non-empty body field raises `InvalidParamsError("Conflicting parameter selectors")`.
+- A query string is parsed with `parse_qs`; single values are converted with `msgspec.convert(values, operation.params, strict=False)`. Repeated keys, unknown keys, and conversion failures take the protobuf `parse_params` route, then the normalization above.
+- `_QueryParameters` stays; the protobuf route uses it.
+
+Execution, once per request:
+
+- Build `A2ACall(headers=…, transport=…, context=context or AgentContext.current(), tenant=tenant, requested_extensions=…)`. `requested_extensions` is `frozenset()` when the `a2a-extensions` header is absent. Delete `_call_context`.
+- Map each operation to its model method: `send`, `open_send_stream`, `task`, `tasks`, `cancel`, `open_task_stream`, `create_push_config`, `push_config`, `push_configs`, `delete_push_config`, and `extended_card`.
+- `ListTasksParams.status_timestamp_after` is passed as `wire_timestamp` text, `status` through `state_from_wire`, and `page_size` as 50 when absent. `ListPushConfigsParams.page_size` of 0 also means 50.
+
+Response encode:
+
+- Encode the `wire.py` struct for the result with `encode_json_bytes`. `SendMessage` wraps in `SendMessageResponseJson`. Delete returns `b"{}"`.
+- On `WireShapeError`, encode the same model through the `sdk.py` protobuf converters and `MessageToDict`. The operation is not re-run.
+- `GetExtendedAgentCard` keeps `_card_document`.
+
+Streams:
+
+- `_PrimedStream` wraps an `A2AEventStream`. Its first frame is encoded before the response is returned, so setup errors still produce a JSON error response.
+- Each frame is the payload from `wire.encode_stream_event` (wrapped in the JSON-RPC envelope bytes for JSON-RPC), framed through the ch02 byte-framing entry point with no `str` round trip.
+- Error frames keep today's content and event name.
+- `aclose` closes the `A2AEventStream` exactly once.
+
+| Case | Behavior |
+| --- | --- |
+| snake_case keys, numeric enum, string number | Accepted through protobuf normalization; same result as today |
+| Unknown key | Ignored, as `ignore_unknown_fields=True` does today |
+| Missing required field | Same `InvalidParamsError` with `data.errors` as today |
+| Unknown JSON-RPC method | `MethodNotFoundError` with the request id |
+| Wrong content type | `ContentTypeNotSupportedError`, request id kept |
+| Agent-role message | `InvalidParamsError` from `A2ARequestHandler._accept` |
+| Executor result with a timestamp outside the direct form | Response encoded through protobuf |
+
+## Test Matrix
+
+Add to `test_a2a_http_bindings.py`:
+
+| Test | Asserts |
+| --- | --- |
+| `test_canonical_requests_do_not_touch_protobuf` | With `sdk.json.ParseDict`, `MessageToDict`, and `validate_proto_required_fields` patched to fail, all eleven operations succeed on both bindings |
+| `test_non_canonical_requests_match_canonical_results` | snake_case, numeric-enum, and string-number forms give the same response as the canonical form |
+| `test_invalid_requests_keep_their_error_codes_and_data` | Missing `messageId`, empty `parts`, agent role, conflicting selectors, unknown method, and bad content type return today's codes |
+| `test_operation_runs_once_when_response_needs_protobuf_encoding` | An executor returning a nine-digit fractional timestamp yields a valid response and the executor ran once |
+| `test_stream_frames_are_built_from_bytes` | With the `str` encoder `encode_json` patched to fail in `routes` and `service`, a stream still delivers frames, and each frame parses as a ProtoJSON `StreamResponse` |
+| `test_rpc_stream_frames_carry_the_request_id` | Every JSON-RPC stream frame has the request's `id` |
+| `test_list_tasks_query_parameters_decode_directly` | `GET /tasks?pageSize=2&status=TASK_STATE_COMPLETED&includeArtifacts=true` works with protobuf patched to fail |
+
+Keep every existing test in the file green without weakening assertions.
+
+## Verification
+
+```bash
+uv run --no-sync ruff check src/py/vertebra/agent/a2a/routes.py
+uv run --no-sync mypy src/py/vertebra/agent/a2a/routes.py
+uv run --no-sync pytest src/py/tests/unit/agent/test_a2a_http_bindings.py src/py/tests/unit/agent/test_a2a_wire.py src/py/tests/unit/agent/test_a2a_sdk.py src/py/tests/unit/agent/test_a2a_protocol.py -q
+```
+
+## Acceptance Criteria
+
+- The new tests pass; the four suites pass.
+- `ServerCallContext` is no longer constructed in `routes.py`.
+- Measurement, recorded here before and after: `handle_request` for a JSON-RPC `SendMessage` with a direct responder (no task store work), over 20,000 calls. The brief measured 128 µs in and 60 µs out for protobuf alone; the after total is at least 5× lower than before.
+- Measurement: bytes-out cost per stream event from model to framed bytes, over 20,000 events. The brief measured 33.8 µs; after is under 5 µs.
+- Measurement: `GetTask` over HTTP+JSON at 10,000 stored tasks, before and after.
+
+[^chapter-spec]: [Chapter spec](../spec.md), sections 2.4, 2.5, and 2.6.
