@@ -1,0 +1,141 @@
+"""Apple associated domains and Android Digital Asset Links."""
+
+import re
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+import msgspec
+
+from vertebra.utils.serializers import encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.framework import App
+
+__all__ = (
+    "AndroidAppAssociation",
+    "AppAssociations",
+    "AppleAppAssociation",
+    "mount_app_associations",
+)
+
+_TEAM_ID = re.compile(r"[A-Z0-9]{10}")
+_BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_ANDROID_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
+_FINGERPRINT = re.compile(r"(?:[\dA-Fa-f]{2}:){31}[\dA-Fa-f]{2}|[\dA-Fa-f]{64}", re.ASCII)
+
+
+class AppleAppAssociation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """An Apple application allowed to share credentials with this domain."""
+
+    team_id: str
+    bundle_id: str
+    link_paths: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not _TEAM_ID.fullmatch(self.team_id):
+            raise ValueError("An Apple Team ID must contain ten uppercase letters or digits")
+        if not _BUNDLE_ID.fullmatch(self.bundle_id):
+            raise ValueError("Invalid Apple bundle identifier")
+        if any(
+            not path.startswith("/") or path.startswith("//") or any(ord(char) < 32 for char in path)
+            for path in self.link_paths
+        ):
+            raise ValueError("Apple universal link patterns must be absolute paths")
+
+    @property
+    def app_id(self) -> str:
+        """Return the application identifier used by Apple association documents."""
+        return f"{self.team_id}.{self.bundle_id}"
+
+
+class AndroidAppAssociation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """A package and its trusted Android signing certificates."""
+
+    package_name: str
+    sha256_cert_fingerprints: tuple[str, ...]
+    get_login_credentials: bool = True
+    handle_all_urls: bool = False
+
+    def __post_init__(self) -> None:
+        if not _ANDROID_PACKAGE.fullmatch(self.package_name):
+            raise ValueError("Invalid Android application package name")
+        if not self.get_login_credentials and not self.handle_all_urls:
+            raise ValueError("An Android association requires at least one relation")
+        if not self.sha256_cert_fingerprints or not all(
+            _FINGERPRINT.fullmatch(value) for value in self.sha256_cert_fingerprints
+        ):
+            raise ValueError("Android associations require SHA-256 certificate fingerprints")
+        fingerprints = tuple(dict.fromkeys(_normalize_fingerprint(item) for item in self.sha256_cert_fingerprints))
+        msgspec.structs.force_setattr(self, "sha256_cert_fingerprints", fingerprints)
+
+
+class AppAssociations(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Declare the application associations this HTTPS origin publishes."""
+
+    apple: tuple[AppleAppAssociation, ...] = ()
+    android: tuple[AndroidAppAssociation, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len({item.app_id for item in self.apple}) != len(self.apple):
+            raise ValueError("An Apple application identifier may appear once per association document")
+        if len({item.package_name for item in self.android}) != len(self.android):
+            raise ValueError("An Android package may appear once per association document")
+
+    def apple_document(self) -> dict[str, Any]:
+        """Build the Apple site association document for the configured applications."""
+        document: dict[str, Any] = {"webcredentials": {"apps": [item.app_id for item in self.apple]}}
+        links = [
+            {"appIDs": [item.app_id], "components": [{"/": path} for path in item.link_paths]}
+            for item in self.apple
+            if item.link_paths
+        ]
+        if links:
+            document["applinks"] = {"details": links}
+        return document
+
+    def android_document(self) -> list[dict[str, Any]]:
+        """Build Digital Asset Links statements with the configured app permissions."""
+        result: list[dict[str, Any]] = []
+        for item in self.android:
+            relations = []
+            if item.handle_all_urls:
+                relations.append("delegate_permission/common.handle_all_urls")
+            if item.get_login_credentials:
+                relations.append("delegate_permission/common.get_login_creds")
+            result.append(
+                {
+                    "relation": relations,
+                    "target": {
+                        "namespace": "android_app",
+                        "package_name": item.package_name,
+                        "sha256_cert_fingerprints": item.sha256_cert_fingerprints,
+                    },
+                }
+            )
+        return result
+
+
+def mount_app_associations(app: "App", associations: AppAssociations) -> None:
+    """Publish the configured well-known JSON documents on a Vertebra App."""
+    documents: dict[str, bytes] = {}
+    if associations.apple:
+        documents["/.well-known/apple-app-site-association"] = encode_json_bytes(associations.apple_document())
+    if associations.android:
+        documents["/.well-known/assetlinks.json"] = encode_json_bytes(associations.android_document())
+    for route in app.handler_index.values():
+        if route.method in {"GET", "ANY"} and route.path in documents:
+            raise ValueError(f"Application association path already registered: {route.path}")
+    for path, body in documents.items():
+        app.get(path)(_document_handler(body))
+
+
+def _document_handler(body: bytes) -> Callable[[], Awaitable[tuple[int, dict[str, str], bytes]]]:
+    async def serve() -> tuple[int, dict[str, str], bytes]:
+        return 200, {"Content-Type": "application/json"}, body
+
+    return serve
+
+
+def _normalize_fingerprint(value: str) -> str:
+    characters = value.upper().replace(":", "")
+    return ":".join(characters[index : index + 2] for index in range(0, len(characters), 2))
