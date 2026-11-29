@@ -150,11 +150,29 @@ const disconnect = state.connectTransport({
 ```
 
 Use a codec that preserves 64-bit fields as `bigint`. The client obtains a
-fresh one-use ticket on every connection attempt and requests a state
-snapshot after the socket opens. The WebSocket offer carries the ticket
-in a reserved subprotocol; the server selects the ordinary application
-protocol. Configure reverse-proxy header logging to omit
-`Sec-WebSocket-Protocol` so it never captures the ticket offer.
+fresh one-use ticket on every connection attempt. The WebSocket offer
+carries the ticket in a reserved subprotocol; the server selects the
+ordinary application protocol. Configure reverse-proxy header logging to
+omit `Sec-WebSocket-Protocol` so it never captures the ticket offer.
+
+When the socket opens, the client sends its queued offline writes first
+and then a `SyncRequest`. The queue holds the newest write per field, up to
+`maxOfflineDeltas` fields (default 256). A snapshot keeps the local value of
+any field written after the matching request, so an in-flight local write is
+never replaced by older server state. The client then sends one more
+`SyncRequest`, and that snapshot carries the value the server settled on.
+
+The transport probes liveness with a `SyncRequest` after each 20 second
+interval with no inbound frame. After 45 seconds of silence it closes the
+socket locally with code 4000 and reconnects with a new ticket. Set
+`heartbeatIntervalMs` and `heartbeatTimeoutMs` on the transport options to
+change either period. Each probe costs the server one snapshot encode.
+
+Reconnect delays double from `baseDelayMs` up to `maxDelayMs`, with equal
+jitter over the upper half of each delay. The attempt count returns to zero
+after a connection stays open for `stableConnectionMs` (default 5000). A
+server that accepts each socket and closes it inside that period uses up
+`maxReconnectAttempts`, and the client stops.
 
 The memory ticket store is process-local. For multiple workers,
 implement `RealtimeTicketStore` with an atomic conditional consume and one

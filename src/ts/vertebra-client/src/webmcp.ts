@@ -154,6 +154,28 @@ export async function registerWebMCPTools(
   }
 
   const defaultEndpoint = manifest.mcpEndpoint || "/mcp";
+  const clients = new Map<string, McpClient>();
+  const clientFor = (endpoint: string): McpClient => {
+    const resolved = new URL(endpoint, globalThis.location?.href).href;
+    let client = clients.get(resolved);
+    if (!client) {
+      client = new McpClient({
+        endpoint: resolved,
+        headers: resolvedOptions.headers,
+        clientCapabilities: resolvedOptions.clientCapabilities,
+        inputHandlers: resolvedOptions.inputHandlers,
+        transport: async (request) =>
+          fetchFn(request.url, {
+            method: request.method,
+            headers: request.headers,
+            body: request.body ? await request.text() : undefined,
+            signal: request.signal,
+          }),
+      });
+      clients.set(resolved, client);
+    }
+    return client;
+  };
   const candidateTools: Array<{ tool: BrowserModelContextTool; controller: AbortController }> = manifest.tools.map(
     (descriptor) => {
       const endpoint = descriptor.endpoint || defaultEndpoint;
@@ -184,20 +206,7 @@ export async function registerWebMCPTools(
             }
           }
           const activeSignal = execOptions?.signal ?? toolController.signal;
-          const client = new McpClient({
-            endpoint,
-            headers: resolvedOptions.headers,
-            clientCapabilities: resolvedOptions.clientCapabilities,
-            inputHandlers: resolvedOptions.inputHandlers,
-            transport: async (request) =>
-              fetchFn(request.url, {
-                method: request.method,
-                headers: request.headers,
-                body: request.body ? await request.text() : undefined,
-                signal: activeSignal,
-              }),
-          });
-          return client.callTool(descriptor.name, normalizedArgs, {
+          return clientFor(endpoint).callTool(descriptor.name, normalizedArgs, {
             inputSchema: descriptor.inputSchema,
             signal: activeSignal,
           });
@@ -260,6 +269,7 @@ export async function registerWebMCPTools(
     }
     disposed = true;
     handleController.abort();
+    clients.clear();
     if (ctx) {
       const ctxMap = activeContextRegistrations.get(ctx);
       for (const tool of registeredTools) {

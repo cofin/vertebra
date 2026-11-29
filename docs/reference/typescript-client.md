@@ -71,7 +71,7 @@ import {
 | `routeUrl` | Function | Resolves a named route or path template into a formatted HTTP URL with interpolated parameters and query string. |
 | `wsUrl` | Function | Resolves a named route or path template into a `ws://` or `wss://` WebSocket URL. |
 | `interpolateRoutePath` | Function | Interpolates `{param}` placeholders in a route template with URL-encoded parameter values. |
-| `computeBackoffDelay` | Function | Computes exponential backoff delay with bounded jitter for a retry attempt. |
+| `computeBackoffDelay` | Function | Computes an exponential delay capped at `maxDelayMs` (default `30000`) with equal jitter. The result lies in `[capped / 2, capped]`. |
 | `ClientError` | Class | Base error class carrying an optional HTTP `status` code. |
 | `NetworkError` | Class | Raised when the underlying `fetch` call fails due to a transport error. |
 | `TimeoutError` | Class | Raised when a request exceeds the configured timeout (`status = 408`). |
@@ -99,11 +99,11 @@ import {
 | Export | Kind | Description |
 | --- | --- | --- |
 | `SseClient` | Class | Reconnecting Server-Sent Events client with `Last-Event-ID` tracking. |
-| `SseClientOptions` | Type | Connection URL, headers, and reconnection backoff settings for `SseClient`. |
+| `SseClientOptions` | Type | Connection URL, headers, reconnection backoff settings, and `stableConnectionMs` for `SseClient`. |
 | `SseEventHandler` | Type | Callback signature invoked for each parsed SSE event frame. |
 | `SseMessageMeta` | Type | Event ID, event type, and retry metadata accompanying an SSE payload. |
 | `WebSocketClient` | Class | Multiplexed WebSocket client supporting pub/sub channels and automatic reconnect. |
-| `WebSocketClientOptions` | Type | Protocols, reconnect policy, ticket supplier, and native connector configuration. |
+| `WebSocketClientOptions` | Type | Protocols, reconnect policy (`stableConnectionMs`), heartbeat timing, `binaryHeartbeat` probe, ticket supplier, and native connector configuration. |
 | `WebSocketBinaryFrame` | Type | Binary frame represented as an `ArrayBuffer` or view. |
 | `WebSocketConnection` | Type | Socket interface used by a browser or custom native connector. |
 | `WebSocketConnectOptions` | Type | Per-attempt endpoint, protocol, header, and cancellation settings. |
@@ -112,6 +112,24 @@ import {
 | `HotReloadClient` | Class | Development HMR client that applies CSS updates and page reloads from `vertebra-bundler`. |
 | `initHotReload` | Function | Bootstraps a singleton `HotReloadClient` in browser development mode. |
 | `ServerMessage` | Type | Discriminated union of HMR build, reload, and error messages from the dev server. |
+
+### Reconnect and liveness
+
+`WebSocketClient` and `SseClient` wait `computeBackoffDelay(attempt, baseDelayMs, maxDelayMs)` before each reconnect, so clients that lose the same server spread their retries across the upper half of the capped delay.
+
+| Option | Applies to | Default | Behavior |
+| --- | --- | --- | --- |
+| `stableConnectionMs` | `WebSocketClientOptions`, `SseClientOptions` | `5000` | Time a connection must stay open before the reconnect attempt count returns to zero. `0` resets the count as soon as the connection opens. |
+| `maxReconnectAttempts` | `WebSocketClientOptions`, `SseClientOptions` | `20` | Attempts allowed before the client stops reconnecting. |
+| `heartbeatIntervalMs` | `WebSocketClientOptions` | `20000` | Interval between liveness checks. |
+| `heartbeatTimeoutMs` | `WebSocketClientOptions` | `45000` | Silence after which the client ends the connection locally with close code `4000` and schedules a reconnect. Every inbound frame restarts the timeout. |
+| `binaryHeartbeat` | `WebSocketClientOptions` | unset | Builds the probe frame for binary mode (`onBinaryMessage`). The server must answer it. |
+
+A server that accepts each connection and closes it inside the stable period never resets the count. The delay grows to `maxDelayMs`, and the client stops after `maxReconnectAttempts`.
+
+In JSON pub/sub mode the client sends `{ "type": "ping" }` every heartbeat interval. The heartbeat timeout reconnects any client that was not closed with `close()`, including one opened by `connect()` with no subscriptions. In binary mode the client sends the `binaryHeartbeat` frame only after an interval with no inbound frame. A binary client without `binaryHeartbeat` runs no probe and no timeout.
+
+`WebSocketClient.getLastEventId(topic)` returns a value only for a subscribed topic. Removing the last subscription for a topic discards its event ID, and a late frame for an unsubscribed topic records nothing.
 
 ## Live State & Session Store
 
@@ -137,16 +155,25 @@ import {
 | `LiveStateListener` | Type | Listener callback invoked whenever a state snapshot or delta patch is applied. |
 | `LiveStateTicketOptions` | Type | Authenticated HTTP client and fixed path used for ticket issuance. |
 | `LiveStateTransportCodec` | Type | MessagePack encoder and decoder preserving 64-bit state and timestamp fields. |
-| `LiveStateTransportOptions` | Type | Room URL, topic, codec, authentication, and socket settings. |
+| `LiveStateTransportOptions` | Type | Room URL, topic, codec, authentication, and socket settings. `connectTransport` supplies `binaryHeartbeat` itself. |
 | `StateDeltaMessage` | Type | Decoded state transition message containing `StateOpcode`, field hash, and HLC timestamp. |
 | `StateOpcode` | Const | Numeric opcodes (`FieldSet`, `FieldDelete`, `ObjectReplace`, `SyncRequest`, `SyncResponse`, `ActionCall`, `ActionResult`, `BatchPatch`) for binary state deltas. |
 | `StateOpcodeValue` | Type | Union of valid `StateOpcode` numeric values. |
 | `HybridLogicalClock` | Class | Monotonic physical + logical timestamp generator for causal ordering of offline mutations. |
-| `OfflineDeltaQueue` | Class | Persistent queue buffering local state mutations while disconnected. |
+| `OfflineDeltaQueue` | Class | Bounded in-memory queue (`new OfflineDeltaQueue(maxEntries = 256)`) holding one delta per field for local mutations made while disconnected. |
 | `fnv1aFieldId` | Function | Computes a 32-bit FNV-1a hash for a state field name. |
 | `fnv1aStateId` | Function | Computes a 64-bit FNV-1a hash for a state room identifier. |
 | `SessionStore` | Class | Reactive key-value store backed by `sessionStorage` / `localStorage` with cross-tab sync. |
 | `store` | Const | Default shared `SessionStore` instance. |
+
+### LiveState client behavior
+
+- **Offline queue**: `new LiveStateClient(name, initial, { maxOfflineDeltas })` sizes the client's `OfflineDeltaQueue` (default `256`). A value that is not a positive integer throws `TypeError`. A later write to a queued field replaces the queued delta when its timestamp is equal or newer. A new field arriving at capacity evicts the oldest entry.
+- **Local writes**: `mutate(key, value)` always stamps the field and sends or queues the delta. It copies state and notifies listeners only when the value differs under `Object.is`.
+- **Inbound frames**: one decoded message causes at most one state copy and one listener notification. An echo that carries the value the field already holds records the timestamp and notifies nobody.
+- **`BatchPatch`**: the decoded message is `{ opcode: StateOpcode.BatchPatch, stateId, timestampNs, value }`, where `value` is a plain object keyed by field name. Every field shares `timestampNs`. Each field is accepted or skipped by the per-field last-write-wins rule, and the accepted fields apply together. `applyServerDelta` returns `false` when no field is accepted. Deletions travel as `FieldDelete` frames.
+- **Connect order**: a transport from `connectTransport` flushes the offline queue and then sends `SyncRequest`. A snapshot keeps the local value of every field written after the matching request, and the client then sends one more `SyncRequest` to converge on the server's resolution.
+- **Liveness**: a transport from `connectTransport` sends a `SyncRequest` as its `binaryHeartbeat` probe after each quiet `heartbeatIntervalMs`, and reconnects after `heartbeatTimeoutMs` of silence.
 
 ## Agent Protocols: MCP, WebMCP & A2A
 
@@ -185,17 +212,23 @@ import {
 | `encodeMcpHeaderValue` | Function | Encodes values requiring the MCP UTF-8 Base64 routing header envelope. |
 | `A2aClient` | Class | Agent-to-Agent client for fetching `AgentCard` metadata and managing remote tasks. |
 | `A2aClientOptions` | Type | Configuration options for `A2aClient`. |
-| `AgentStreamClient` | Class | Streams token deltas, tool call events, and confirmation tickets from `AgentRuntime`. |
+| `AgentStreamClient` | Class | Streams token deltas, tool call events, and confirmation tickets from `AgentRuntime`. `streamChat(request, onFrame, { signal })` accepts an `AbortSignal`. |
 | `AgentStreamClientOptions` | Type | Connection and replay options for `AgentStreamClient`. |
-| `WorkflowLiveSubscriber` | Class | Subscribes to step transitions emitted by `vertebra.agent.workflow.WorkflowEngine`. |
+| `WorkflowLiveSubscriber` | Class | Subscribes to step transitions emitted by `vertebra.agent.workflow.WorkflowEngine`. `dispose()` releases its `LiveStateClient` subscription and drops every listener. |
 | `WorkflowLiveStatePayload` | Type | Typed state payload delivered to `WorkflowLiveSubscriber` listeners. |
 | `registerWebMCPTools` | Function | Fetches `/.well-known/webmcp.json` and registers advertised tools with `document.modelContext` or `navigator.modelContext`. |
-| `RegisterWebMCPOptions` | Type | Options (`manifestUrl`, `modelContext`, `fetchImpl`, `headers`, `signal`) for `registerWebMCPTools`. |
+| `RegisterWebMCPOptions` | Type | Options (`manifestUrl`, `modelContext`, `fetchImpl`, `headers`, `signal`) for `registerWebMCPTools`. Tool calls reach `fetchImpl` with an `AbortSignal` derived from the caller's signal. |
 | `WebMCPRegistrationHandle` | Type | Handle returned by `registerWebMCPTools` containing `tools`, per-tool `errors`, and `dispose()`. |
 | `WebMCPManifest` | Type | Discovery payload schema served at `/.well-known/webmcp.json`. |
 | `WebMCPToolDescriptor` | Type | Tool descriptor schema with `name`, `title`, `description`, `inputSchema`, `outputSchema`, `endpoint`, and `requiresConfirmation`. |
 | `BrowserModelContext` | Type | W3C WebMCP `document.modelContext` / `navigator.modelContext` browser interface (`registerTool`, `unregisterTool`). |
 | `BrowserModelContextTool` | Type | Tool registration object passed to `modelContext.registerTool(tool, { signal })`. |
+
+### Streaming and cancellation
+
+`AgentStreamClient.streamChat` reads the response as a WHATWG event stream: lines end with LF, CR, or CRLF, and consecutive `data:` lines join with a newline. Each event's data is parsed as JSON and passed to `onFrame`; data that is not JSON arrives as the raw string, and an event with an empty `data:` field arrives as `""`. A final event that the stream ends without terminating is still delivered. Aborting `signal` rejects the promise with `signal.reason`. The stream reader is released on every exit, including when `onFrame` throws.
+
+`registerWebMCPTools` keeps one `McpClient` per resolved tool endpoint for the life of the registration. The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
 
 ## Oracle APEX Island Bridge
 

@@ -16,6 +16,7 @@ class HttpClient {
     { generation: number; result: Promise<boolean>; finished: boolean }
   >();
   private ws: WebSocketClient | null = null;
+  private parsedBase: { origin: string; protocol: string; loopback: boolean; hasUserInfo: boolean } | null = null;
 
   constructor(config: ClientConfig) {
     this.config = {
@@ -37,7 +38,7 @@ class HttpClient {
 
   /** Return the configured API origin for transports sharing this client. */
   getOrigin(): string {
-    return new URL(this.config.baseURL, globalThis.location?.href).origin;
+    return this.base().origin;
   }
 
   /**
@@ -124,11 +125,11 @@ class HttpClient {
         ) {
           authRetried = true;
           if (await waitForSignal(this.refreshAuth(headers.get("authorization"), generation), controller.signal)) {
-            const refreshed = await this.authHeaders(reqHeaders, controller.signal);
-            if (!this.config.getAccessToken || refreshed.has("authorization")) {
+            await this.authHeaders(reqHeaders, controller.signal);
+            if (!this.config.getAccessToken || reqHeaders.has("authorization")) {
               void response.body?.cancel().catch(() => {});
               controller.signal.throwIfAborted();
-              response = await fetchAttempt(refreshed);
+              response = await fetchAttempt(reqHeaders);
             }
           }
         }
@@ -213,34 +214,40 @@ class HttpClient {
     return this.ws.subscribe<T>(channel, (data) => callback(data));
   }
 
+  /** Parse the configured base URL on first use and reuse the result. */
+  private base(): { origin: string; protocol: string; loopback: boolean; hasUserInfo: boolean } {
+    if (!this.parsedBase) {
+      const url = new URL(this.config.baseURL, globalThis.location?.href);
+      this.parsedBase = {
+        origin: url.origin,
+        protocol: url.protocol,
+        loopback: ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+        hasUserInfo: Boolean(url.username || url.password),
+      };
+    }
+    return this.parsedBase;
+  }
+
   private verifyAuthTarget(url: string, bearerProtected: boolean): void {
-    const page = globalThis.location?.href;
-    const base = new URL(this.config.baseURL, page);
-    const target = new URL(url, page);
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
-    const permitsHttp = !bearerProtected || (loopback && this.config.allowInsecureLoopback);
+    const base = this.base();
+    const target = new URL(url, globalThis.location?.href);
+    const permitsHttp = !bearerProtected || (base.loopback && this.config.allowInsecureLoopback);
     const secure = base.protocol === "https:" || (base.protocol === "http:" && permitsHttp);
-    if (
-      !secure ||
-      target.origin !== base.origin ||
-      base.username ||
-      base.password ||
-      target.username ||
-      target.password
-    ) {
+    if (!secure || target.origin !== base.origin || base.hasUserInfo || target.username || target.password) {
       throw new TypeError("Managed credentials require the configured HTTPS origin or explicit HTTP loopback");
     }
   }
 
+  /** Set or clear the managed bearer on the per-call headers and return them. */
   private async authHeaders(headers: Headers, signal: AbortSignal): Promise<Headers> {
     signal.throwIfAborted();
     const token = await waitForSignal(this.config.getAccessToken?.(), signal);
-    if (!token) {
-      return headers;
+    if (token) {
+      headers.set("authorization", `Bearer ${token}`);
+    } else {
+      headers.delete("authorization");
     }
-    const authenticated = new Headers(headers);
-    authenticated.set("authorization", `Bearer ${token}`);
-    return authenticated;
+    return headers;
   }
 
   private refreshAuth(credential: string | null, generation: number): Promise<boolean> {
@@ -321,18 +328,15 @@ async function fetchResponse(url: string, init: RequestInit): Promise<Response> 
   }
 }
 
-async function waitForSignal<T>(value: T | PromiseLike<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) {
-    return value;
+async function waitForSignal<T>(value: T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  if (typeof (value as PromiseLike<T> | null | undefined)?.then !== "function") {
+    return value as T;
   }
   let abort = () => {};
   const canceled = new Promise<never>((_, reject) => {
     abort = () => reject(signal.reason);
-    if (signal.aborted) {
-      abort();
-    } else {
-      signal.addEventListener("abort", abort, { once: true });
-    }
+    signal.addEventListener("abort", abort, { once: true });
   });
   try {
     return await Promise.race([value, canceled]);

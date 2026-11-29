@@ -374,16 +374,87 @@ describe("HttpClient", () => {
     await expect(client.call("POST", "/private", {}, { retry: true })).resolves.toBe("ok");
     expect(mocked).toHaveBeenCalledTimes(3);
   });
+
+  it("parses the configured base URL once across bearer calls", async () => {
+    const RealURL = globalThis.URL;
+    const parsed: string[] = [];
+    class CountingURL extends RealURL {
+      constructor(url: string | URL, base?: string | URL) {
+        super(url, base);
+        parsed.push(String(url));
+      }
+    }
+    vi.stubGlobal("URL", CountingURL);
+    try {
+      const bearer = new HttpClient({ baseURL: "https://api.test", getAccessToken: () => "managed" });
+      vi.mocked(fetch).mockImplementation(async () => new Response("ok"));
+      expect(parsed).toEqual([]);
+      for (let call = 0; call < 10; call++) {
+        await expect(bearer.call("GET", `/items/${call}`)).resolves.toBe("ok");
+      }
+      expect(bearer.getOrigin()).toBe("https://api.test");
+      expect(parsed.filter((url) => url === "https://api.test")).toHaveLength(1);
+      expect(parsed).toHaveLength(11);
+    } finally {
+      vi.stubGlobal("URL", RealURL);
+    }
+  });
+
+  it.each([
+    { name: "drops a token that becomes null", tokens: ["a", null], sent: ["Bearer a", null] },
+    { name: "sends a rotated token", tokens: ["a", "b"], sent: ["Bearer a", "Bearer b"] },
+  ])("$name on a status retry", async ({ tokens, sent }) => {
+    const getAccessToken = vi.fn<() => string | null>();
+    for (const token of tokens) getAccessToken.mockReturnValueOnce(token);
+    const bearer = new HttpClient({ baseURL: "https://api.test", getAccessToken, retry: { initialDelay: 1 } });
+    const seen: (string | null)[] = [];
+    vi.mocked(fetch).mockImplementation(async (_url, options) => {
+      seen.push(new Headers(options?.headers).get("authorization"));
+      return seen.length === 1 ? new Response(null, { status: 503 }) : new Response("ok");
+    });
+
+    await expect(bearer.call("GET", "/private", undefined, { retry: true })).resolves.toBe("ok");
+    expect(seen).toEqual(sent);
+  });
+
+  it("rejects with the caller's abort reason before a synchronous token is read", async () => {
+    const getAccessToken = vi.fn(() => "managed");
+    const bearer = new HttpClient({ baseURL: "https://api.test", getAccessToken });
+    const stop = new DOMException("Stopped by caller", "AbortError");
+    await expect(bearer.call("GET", "/private", undefined, { signal: AbortSignal.abort(stop) })).rejects.toBe(stop);
+    expect(getAccessToken).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe("computeBackoffDelay", () => {
-  it("computes exponential delay with jitter capped at maxDelayMs", () => {
-    const d0 = computeBackoffDelay(0, 1000, 30_000);
-    expect(d0).toBeGreaterThanOrEqual(1000);
-    expect(d0).toBeLessThanOrEqual(1500);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
-    const capped = computeBackoffDelay(10, 1000, 5000);
-    expect(capped).toBe(5000);
+  it.each([
+    { attempt: 0, base: 1000, cap: 30_000, low: 500, high: 1000 },
+    { attempt: 3, base: 1000, cap: 30_000, low: 4000, high: 8000 },
+    { attempt: 10, base: 1000, cap: 5000, low: 2500, high: 5000 },
+    { attempt: 2000, base: 1000, cap: 5000, low: 2500, high: 5000 },
+  ])("spreads attempt $attempt across [$low, $high] with equal jitter", ({ attempt, base, cap, low, high }) => {
+    const random = vi.spyOn(Math, "random");
+    random.mockReturnValue(0);
+    expect(computeBackoffDelay(attempt, base, cap)).toBe(low);
+    random.mockReturnValue(0.5);
+    expect(computeBackoffDelay(attempt, base, cap)).toBe((low + high) / 2);
+    random.mockReturnValue(0.999);
+    const top = computeBackoffDelay(attempt, base, cap);
+    expect(Number.isFinite(top)).toBe(true);
+    expect(top).toBeCloseTo(high, -1);
+    expect(top).toBeLessThanOrEqual(high);
+  });
+
+  it("keeps unmocked delays inside the capped range and distinct across calls", () => {
+    const delays = Array.from({ length: 200 }, () => computeBackoffDelay(10, 1000, 5000));
+    expect(Math.min(...delays)).toBeGreaterThanOrEqual(2500);
+    expect(Math.max(...delays)).toBeLessThanOrEqual(5000);
+    expect(new Set(delays).size).toBeGreaterThan(100);
   });
 });
 

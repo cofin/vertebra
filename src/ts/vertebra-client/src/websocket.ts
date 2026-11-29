@@ -29,6 +29,8 @@ export interface WebSocketClientOptions {
   maxReconnectAttempts?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** Time a connection must stay open before reconnect attempts reset. Defaults to 5 seconds; 0 resets on open. */
+  stableConnectionMs?: number;
   /** Mint a one-use browser ticket per attempt. Return null to stop until explicitly reconnected. */
   getAuthTicket?: (signal: AbortSignal) => string | null | Promise<string | null>;
   /** Supply the current token to a native connector that supports Authorization headers. */
@@ -42,6 +44,8 @@ export interface WebSocketClientOptions {
   onConnectionChange?: (connected: boolean) => void;
   /** Enable binary frame mode instead of the JSON PubSub protocol. */
   onBinaryMessage?: (frame: WebSocketBinaryFrame) => void;
+  /** Build the binary-mode liveness probe, sent each quiet heartbeat interval. The server must answer it. */
+  binaryHeartbeat?: () => WebSocketBinaryFrame;
 }
 
 export interface PubSubWireFrame<T = unknown> {
@@ -88,6 +92,7 @@ export class WebSocketClient {
   private negotiatedSubprotocol = "";
   private heartbeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastInboundAt = 0;
 
   private subscriptions = new Map<string, Set<TopicCallback>>();
   private lastEventIds = new Map<string, string>();
@@ -117,6 +122,7 @@ export class WebSocketClient {
       options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS,
       options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS,
       options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
+      options.stableConnectionMs,
     );
   }
 
@@ -163,6 +169,7 @@ export class WebSocketClient {
       current.delete(wrapped);
       if (current.size === 0) {
         this.subscriptions.delete(topic);
+        this.lastEventIds.delete(topic);
         if (this.connected) {
           this.sendFrame({ type: "unsubscribe", topic, channels: [topic] });
         }
@@ -277,11 +284,14 @@ export class WebSocketClient {
         return;
       }
       this.clearTimeout(attempt);
-      this.reconnect.reset();
+      this.reconnect.opened();
       this.negotiatedSubprotocol = protocol;
       this.connected = true;
-      if (!this.options.onBinaryMessage) {
-        this.startHeartbeat();
+      this.lastInboundAt = 0;
+      if (this.options.onBinaryMessage) {
+        if (this.options.binaryHeartbeat) this.startHeartbeat(attempt);
+      } else {
+        this.startHeartbeat(attempt);
         for (const topic of this.subscriptions.keys()) {
           this.sendSubscribeFrame(topic);
         }
@@ -291,12 +301,13 @@ export class WebSocketClient {
     socket.onopen = onOpen;
     socket.onmessage = (event) => {
       if (this.attempt !== attempt || !this.connected) return;
+      this.lastInboundAt = Date.now();
+      if (this.heartbeatTimeoutTimer !== null) this.resetHeartbeatTimeout(attempt);
       if (this.options.onBinaryMessage) {
         if (event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data)) {
           this.options.onBinaryMessage(event.data);
         }
       } else {
-        this.resetHeartbeatTimeout();
         this.handleIncomingMessage(event.data);
       }
     };
@@ -324,6 +335,7 @@ export class WebSocketClient {
     if (this.attempt !== attempt) return false;
     this.attempt = null;
     this.clearTimeout(attempt);
+    this.reconnect.closed();
     this.stopHeartbeat();
     const socket = this.ws;
     this.ws = null;
@@ -395,34 +407,47 @@ export class WebSocketClient {
     const topic = frame.topic ?? frame.channel;
     if (!topic) return;
 
+    const callbacks = this.subscriptions.get(topic);
+    if (!callbacks) return;
+
     if (frame.eventId !== undefined && frame.eventId !== null) {
       this.lastEventIds.set(topic, String(frame.eventId));
     }
-
-    const callbacks = this.subscriptions.get(topic);
-    if (callbacks) {
-      for (const cb of callbacks) {
-        cb(frame.data, frame);
-      }
+    for (const cb of callbacks) {
+      cb(frame.data, frame);
     }
   }
 
-  private startHeartbeat(): void {
+  /** Start the liveness interval and timeout. Binary mode probes only after an interval with no inbound frame. */
+  private startHeartbeat(attempt: ConnectionAttempt): void {
     this.stopHeartbeat();
-    this.resetHeartbeatTimeout();
+    this.resetHeartbeatTimeout(attempt);
+    const probe = this.options.onBinaryMessage ? this.options.binaryHeartbeat : undefined;
+    let previousTickAt = Date.now();
     this.heartbeatIntervalTimer = setInterval(() => {
-      this.sendFrame({ type: "ping" });
+      const quiet = this.lastInboundAt < previousTickAt;
+      previousTickAt = Date.now();
+      if (!probe) {
+        this.sendFrame({ type: "ping" });
+        return;
+      }
+      if (!quiet || this.ws?.readyState !== OPEN) return;
+      try {
+        this.sendBinary(probe());
+      } catch {
+        this.failAttempt(attempt);
+      }
     }, this.heartbeatIntervalMs);
   }
 
-  private resetHeartbeatTimeout(): void {
+  /** Restart the timeout that ends `attempt` locally with code 4000 and schedules a reconnect. */
+  private resetHeartbeatTimeout(attempt: ConnectionAttempt): void {
     if (this.heartbeatTimeoutTimer !== null) {
       clearTimeout(this.heartbeatTimeoutTimer);
     }
     this.heartbeatTimeoutTimer = setTimeout(() => {
-      if (this.ws) {
-        this.ws.close(4000, "heartbeat timeout");
-      }
+      this.heartbeatTimeoutTimer = null;
+      if (this.endAttempt(attempt, 4000)) this.scheduleReconnect();
     }, this.heartbeatTimeoutMs);
   }
 
