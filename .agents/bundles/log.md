@@ -1,5 +1,7 @@
 # Bundle Activity Log
 
+- 2026-11-29 **archive**: `native-webview-platform` — Vertebra native webview platform (verified at `0659b44`). Four chapters, `ea28c9e8..4a66a64f`. The framework and frontend domains, frontend architecture, client SDK patterns, and test matrix record trust boundaries and verified build and browser behavior. Chromium verifies real passkeys and isolated WASM. Tauri WKWebView verifies bearer refresh and LiveState on macOS arm64.
+- 2026-11-29 **archive**: `agent-runtime-and-protocols` — Vertebra Agent Runtime and Protocols (verified at `0659b44`). Seven chapters, `1c16948b..4a66a64f`. The agent protocol harness, MCP limitations, Litestar integration, GenAI telemetry, and test matrix record the runtime and interoperability contracts. The A2A suite passed 198 cases with 31 skips. The MCP 2026-07-28 runner recorded 118 required successes and two signed-state warnings.
 - 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch05-a2a-bindings`) — Native HTTP and gRPC A2A bindings are verified at `b826815c`.
 - 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch04-provider-adapters`) — Streaming provider adapters, cancellation, scoped replay, and usage accounting are verified at `4c730da7`.
 - 2026-11-28 `chapter-complete` (`agent-runtime-and-protocols`, `ch03-durable-workflows`) — Typed planning, owner-scoped checkpoints, and durable action reservations are verified at `7ab011a7`.
