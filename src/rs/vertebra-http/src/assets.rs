@@ -540,7 +540,7 @@ impl AssetManager {
     }
 }
 
-fn is_protected_build_metadata(clean_path: &str) -> bool {
+pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
     const PROTECTED: &[&str] = &[
         "manifest.json",
         ".vite/manifest.json",

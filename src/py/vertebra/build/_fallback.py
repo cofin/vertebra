@@ -41,11 +41,13 @@ def _resolve_vite_argv(*args: str) -> list[str]:
 class DevServerProcess:
     """Manage a Vite dev server subprocess lifecycle."""
 
-    __slots__ = ("_port", "_process", "_project_dir")
+    __slots__ = ("_base", "_port", "_process", "_project_dir")
 
-    def __init__(self, project_dir: Path, port: int) -> None:
+    def __init__(self, project_dir: Path, port: int, *, base: str | None = None) -> None:
+        """Configure optional loopback binding and base for a proxied frontend."""
         self._project_dir = project_dir
         self._port = port
+        self._base = base
         self._process: subprocess.Popen[str] | None = None
 
     @property
@@ -60,6 +62,9 @@ class DevServerProcess:
 
     def start(self) -> None:
         """Start the Vite dev server and block until it accepts connections."""
+        if self._base is not None:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", self._port))
         argv = self._resolve_argv()
         env = {**os.environ, "BROWSER": "none", "PORT": str(self._port)}
 
@@ -67,7 +72,7 @@ class DevServerProcess:
             argv,
             cwd=self._project_dir,
             env=env,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.PIPE if self._base is None else None,
             stderr=subprocess.STDOUT,
             text=True,
             start_new_session=True,
@@ -112,7 +117,8 @@ class DevServerProcess:
                 process.wait(timeout=2)
 
     def _resolve_argv(self) -> list[str]:
-        return _resolve_vite_argv("--port", str(self._port))
+        options = ("--host", "127.0.0.1", "--strictPort", "--base", self._base) if self._base is not None else ()
+        return _resolve_vite_argv("--port", str(self._port), *options)
 
     def _resolve_command(self) -> str:
         return " ".join(self._resolve_argv())

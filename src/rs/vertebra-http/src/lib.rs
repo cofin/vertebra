@@ -14,6 +14,7 @@ pub mod body;
 pub mod compression;
 pub mod config;
 pub mod cors;
+mod dev_proxy;
 pub mod discovery;
 pub mod dispatcher;
 pub mod grpc;

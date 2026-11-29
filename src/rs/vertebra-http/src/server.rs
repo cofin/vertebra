@@ -35,6 +35,7 @@ use crate::batcher::PendingRequest;
 use crate::compression::CompressionOffloadConfig;
 use crate::config::{OpenApiCacheConfig, ServerConfig, StaticMountConfig};
 use crate::cors::CompiledCorsOffload;
+use crate::dev_proxy::DevAssetProxy;
 use crate::discovery::WellKnownDiscoveryCache;
 use crate::dispatcher::Dispatcher;
 use crate::h2c::{CleartextProtocol, detect_cleartext_protocol};
@@ -216,6 +217,7 @@ pub struct ServerState {
     pub compression: Option<CompressionOffloadConfig>,
     pub static_mounts: Vec<StaticAssetMount>,
     pub(crate) frontend_assets: Option<AssetManager>,
+    pub(crate) frontend_dev_proxy: Option<DevAssetProxy>,
     pub openapi_cache: Option<CompiledOpenApiCache>,
     pub profile_endpoint: ProfileEndpoint,
     pub zpages_endpoint: ZPagesEndpoint,
@@ -254,6 +256,15 @@ impl ServerState {
                 config.cross_origin_isolation.enabled() && std::path::Path::new(directory).is_dir()
             })
             .map(|directory| AssetManager::new(Some(directory), None));
+        let frontend_dev_proxy = config
+            .frontend_dev_proxy
+            .filter(|address| {
+                config.dev_mode
+                    && config.cross_origin_isolation.enabled()
+                    && address.ip().is_loopback()
+                    && address.port() != 0
+            })
+            .map(DevAssetProxy::new);
         let openapi_cache = config
             .openapi_cache
             .as_ref()
@@ -314,6 +325,7 @@ impl ServerState {
             compression,
             static_mounts,
             frontend_assets,
+            frontend_dev_proxy,
             openapi_cache,
             profile_endpoint,
             zpages_endpoint,

@@ -515,9 +515,14 @@ class App:
         is_dev = bool(force_dev or self._debug or dev_env)
         has_user_get_root = any(route.path == "/" and route.method.upper() in {"GET", "ANY"} for route in self._routes)
         has_root_mount = any(prefix in {"", "/"} for prefix, _, _ in self._mounts)
+        has_frontend_root = (
+            self._cross_origin_isolation.mode != "off"
+            and self._cross_origin_isolation.frontend_prefix == "/"
+            and bool(os.environ.get("VERTEBRA_VITE_PROXY") or os.environ.get("VERTEBRA_STATIC_DIR"))
+        )
         welcome_id = _make_handler_id("GET", "/")
 
-        if not is_dev or has_user_get_root or has_root_mount:
+        if not is_dev or has_user_get_root or has_root_mount or has_frontend_root:
             if self._welcome_route_active:
                 if not any(route.path == "/" and route.method.upper() == "GET" for route in self._routes):
                     self._handler_index.pop(welcome_id, None)

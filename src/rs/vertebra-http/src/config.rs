@@ -11,6 +11,7 @@ use crate::assets::CrossOriginIsolationPolicy;
 use crate::backpressure::{BackpressureConfig, CircuitBreakerConfig};
 use crate::compression::CompressionOffloadConfig;
 use crate::cors::CorsOffloadConfig;
+use crate::dev_proxy::DevAssetProxy;
 use crate::grpc::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use crate::http3::Http3Config;
 use crate::multipart::MultipartLimits;
@@ -116,6 +117,8 @@ pub struct ServerConfig {
     pub cross_origin_isolation: CrossOriginIsolationPolicy,
     /// Built frontend directory used for otherwise unmatched frontend GET/HEAD requests.
     pub frontend_asset_dir: Option<String>,
+    /// Loopback Vite upstream for the selected frontend in development mode.
+    pub frontend_dev_proxy: Option<SocketAddr>,
     /// Optional pre-rendered OpenAPI schema cache served directly in Rust.
     pub openapi_cache: Option<OpenApiCacheConfig>,
     /// Request body and decompression byte limits (`413 Payload Too Large`).
@@ -230,6 +233,7 @@ impl Default for ServerConfig {
             static_mounts: Vec::new(),
             cross_origin_isolation: CrossOriginIsolationPolicy::default(),
             frontend_asset_dir: None,
+            frontend_dev_proxy: None,
             openapi_cache: None,
             payload_limits: PayloadLimits::default(),
             multipart_limits: MultipartLimits::default(),
@@ -373,6 +377,16 @@ impl ServerConfig {
             config.frontend_asset_dir = std::env::var("VERTEBRA_STATIC_DIR")
                 .ok()
                 .filter(|path| !path.is_empty());
+            if config.dev_mode
+                && let Ok(upstream) = std::env::var("VERTEBRA_VITE_PROXY")
+            {
+                config.frontend_dev_proxy = DevAssetProxy::parse_target(&upstream);
+                if config.frontend_dev_proxy.is_none() {
+                    eprintln!(
+                        "[vertebra] warning: dev frontend proxy requires an explicit loopback HTTP address"
+                    );
+                }
+            }
         }
 
         // TLS config

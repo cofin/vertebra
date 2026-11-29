@@ -467,6 +467,19 @@ async fn dispatch_request_inner(
         Ok(m) => m,
         Err(RouterError::NotFound { .. }) => {
             let policy = &state.config.cross_origin_isolation;
+            if let Some(proxy) = state.frontend_dev_proxy.as_ref()
+                && let Some(relative) = policy.relative_path(path)
+                && let Some(asset) = proxy
+                    .serve(
+                        &parts,
+                        relative,
+                        !policy.is_shared(path) && accepts_spa_fallback(relative, &parts.headers),
+                        policy,
+                    )
+                    .await
+            {
+                return static_asset_response(asset, &parts, None, false, state);
+            }
             if matches!(parts.method, Method::GET | Method::HEAD)
                 && let Some(manager) = state.frontend_assets.as_ref()
                 && let Some(relative) = policy.relative_path(path)

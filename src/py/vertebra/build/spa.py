@@ -20,7 +20,22 @@ from vertebra.utils.serializers import decode_json, encode_json
 __all__ = ("export_static_spa",)
 
 _RUNTIME_FILE = "vertebra-config.js"
+_HMR_FILE = "vertebra-hmr.js"
 _RESERVED = frozenset({"index.html", "manifest.json", _RUNTIME_FILE})
+_HMR_CLIENT = """let delay = 100;
+function connect() {
+  const socket = new WebSocket("/__vertebra/hmr");
+  socket.addEventListener("open", () => { delay = 100; });
+  socket.addEventListener("message", ({ data }) => {
+    if (JSON.parse(data).type === "full-reload") location.reload();
+  });
+  socket.addEventListener("close", () => {
+    setTimeout(connect, delay);
+    delay = Math.min(4_000, delay * 2);
+  });
+}
+connect();
+"""
 _JAVASCRIPT = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
 _BUN_DRIVER = """
 import { relative } from "node:path";
@@ -52,6 +67,7 @@ def export_static_spa(
     entry: str | None = None,
     api_base_url: str | None = None,
     asset_base_url: str | None = None,
+    development: bool = False,
 ) -> Path:
     """Build the selected frontend and atomically publish its verified output tree."""
     project = project.resolve()
@@ -70,8 +86,8 @@ def export_static_spa(
         stage = scratch / "output"
         stage.mkdir()
         manifest = _bundle(bun, project, source, stage, scratch, asset_base)
+        _write_document(stage, manifest, asset_base, api_base, development=development)
         _copy_public(project / "public", stage)
-        _write_document(stage, manifest, asset_base, api_base)
         _publish(stage, output, scratch / "previous")
     return output
 
@@ -192,6 +208,7 @@ def _manifest(stage: Path, metadata: Mapping[str, Any]) -> AssetManifest:
     if len(static_entries) != 1 or any(not (stage / path).is_file() for path in artifacts):
         raise RuntimeError("Bun must emit one entry module and a complete browser asset graph")
     graph = {_relative_artifact(path): spec for path, spec in metadata["graph"].items()}
+    wasm_assets = tuple(sorted(path for path in artifacts if path.endswith(".wasm")))
     types = ("import-statement", "dynamic-import", "require-call")
     entries: dict[str, ManifestEntry] = {}
     for path, spec in graph.items():
@@ -214,6 +231,7 @@ def _manifest(stage: Path, metadata: Mapping[str, Any]) -> AssetManifest:
             imports=tuple(imports),
             dynamic_imports=tuple(dynamic),
             css=(css,) if css in artifacts else (),
+            assets=wasm_assets if path == static_entries[0] else (),
             integrity=_integrity(stage / path),
         )
     if static_entries[0] not in entries:
@@ -244,7 +262,7 @@ def _integrity(file: Path) -> str:
     return "sha384-" + base64.b64encode(digest).decode("ascii")
 
 
-def _write_document(stage: Path, manifest: AssetManifest, asset_base: str, api_base: str) -> None:
+def _write_document(stage: Path, manifest: AssetManifest, asset_base: str, api_base: str, *, development: bool) -> None:
     runtime = stage / _RUNTIME_FILE
     defaults = escape_html_json(encode_json({"apiBaseURL": api_base}))
     runtime.write_text(
@@ -261,6 +279,11 @@ def _write_document(stage: Path, manifest: AssetManifest, asset_base: str, api_b
     main = next(name for name, entry in manifest.entries.items() if entry.is_entry)
     tags = manifest.resolve_entry(main, asset_url=asset_base).to_html()
     href = html.escape(f"{asset_base}{_RUNTIME_FILE}", quote=True)
+    hmr = ""
+    if development:
+        (stage / _HMR_FILE).write_text(_HMR_CLIENT, encoding="utf-8")
+        hmr_href = html.escape(f"{asset_base}{_HMR_FILE}", quote=True)
+        hmr = f'\n    <script type="module" src="{hmr_href}"></script>'
     (stage / "index.html").write_text(
         f"""<!doctype html>
 <html lang="en">
@@ -269,7 +292,7 @@ def _write_document(stage: Path, manifest: AssetManifest, asset_base: str, api_b
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Vertebra</title>
     <script src="{href}"></script>
-    {tags}
+    {tags}{hmr}
   </head>
   <body>
     <div id="app"></div>

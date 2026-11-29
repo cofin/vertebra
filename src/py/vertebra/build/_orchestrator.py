@@ -40,11 +40,13 @@ class BuildOrchestrator:
         *,
         app_path: str | None = None,
         hmr_base_url: str | None = None,
+        frontend_prefix: str | None = None,
     ) -> None:
         self.project_dir = project_dir.resolve()
         self.config = config or BuildConfig.load(self.project_dir)
         self._app_path = app_path or self.config.app
         self._hmr_base_url = hmr_base_url
+        self._frontend_base = frontend_prefix.rstrip("/") + "/" if frontend_prefix is not None else None
         self._dev_port: int | None = None
         self._vite_server: DevServerProcess | None = None
         self._native_bundler: Any = None
@@ -60,6 +62,11 @@ class BuildOrchestrator:
             and self._dev_watch_thread is not None
             and self._dev_watch_thread.is_alive()
         )
+
+    @property
+    def dev_proxy_url(self) -> str | None:
+        """Return the upstream selected after Vite is ready."""
+        return self._vite_server.proxy_url if self._vite_server is not None else None
 
     def stop(self) -> None:
         """Stop background dev watchers, dev threads, and Vite server processes."""
@@ -178,7 +185,7 @@ class BuildOrchestrator:
         return port
 
     def _run_bundler(self, *, dev: bool) -> None:
-        if not self.config.entry:
+        if not self.config.entry and not (dev and self._frontend_base is not None and self.config.has_frontend):
             return
         if self.config.bundler == "native":
             try:
@@ -191,24 +198,46 @@ class BuildOrchestrator:
 
     def _run_native(self, *, dev: bool) -> None:
         bundler_mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
+        entry = self.config.entry or (self.config.entries[0] if self.config.entries else "")
         bundle_config = bundler_mod.BundleConfig(
-            entry=str(self.project_dir / self.config.entry),
+            entry=str(self.project_dir / entry),
             outdir=str(self.project_dir / self.config.outdir),
             minify=True,
             sourcemap=True,
         )
-        dev_config = (
-            bundler_mod.BundleDevConfig(
-                entry=str(self.project_dir / self.config.entry),
-                watch_dirs=[str(self.project_dir / "src")],
+        dev_config = None
+        if dev:
+            watch_dirs = [str(self.project_dir / "src")]
+            if self._frontend_base is not None:
+                roots = {self.project_dir / "src", self.project_dir / "public", (self.project_dir / entry).parent}
+                watch_dirs = sorted(str(directory) for directory in roots if directory.is_dir())
+            dev_config = bundler_mod.BundleDevConfig(
+                entry=str(self.project_dir / entry),
+                watch_dirs=watch_dirs,
                 hmr_port=self._dev_port or 5173,
             )
-            if dev
-            else None
-        )
+            if self._frontend_base is not None:
+                dev_config.extensions = [
+                    *dev_config.extensions,
+                    "wasm",
+                    "html",
+                    "css",
+                    "json",
+                    "svg",
+                    "png",
+                    "jpg",
+                    "webp",
+                ]
         bundler = bundler_mod.Bundler(bundle_config, dev_config=dev_config)
-        result = bundler.build()
-        logger.info("Build: %d files in %dms", len(result.outputs), result.duration_ms)
+
+        def build() -> None:
+            if dev and self._frontend_base is not None:
+                export_static_spa(self.project_dir, self.config, asset_base_url=self._frontend_base, development=True)
+            else:
+                result = bundler.build()
+                logger.info("Build: %d files in %dms", len(result.outputs), result.duration_ms)
+
+        build()
 
         if dev:
             self._stop_event.clear()
@@ -228,7 +257,7 @@ class BuildOrchestrator:
                     if not changed:
                         continue
                     try:
-                        bundler.build()
+                        build()
                         if self._hmr_base_url:
                             HmrNotifier(self._hmr_base_url).notify_reload(reason=changed[0])
                     except Exception:
@@ -243,9 +272,10 @@ class BuildOrchestrator:
 
     def _run_vite_fallback(self, *, dev: bool) -> None:
         if dev:
-            self._vite_server = DevServerProcess(self.project_dir, self._dev_port or 5173)
+            self._vite_server = DevServerProcess(self.project_dir, self._dev_port or 5173, base=self._frontend_base)
             self._vite_server.start()
-            os.environ["VERTEBRA_VITE_PROXY"] = self._vite_server.proxy_url
+            if self._frontend_base is None:
+                os.environ["VERTEBRA_VITE_PROXY"] = self._vite_server.proxy_url
             atexit.register(self.stop)
         else:
             run_vite_build(self.project_dir)

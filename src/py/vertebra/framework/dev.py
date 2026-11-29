@@ -210,6 +210,8 @@ class DevMiddleware:
                         content_type = "application/javascript"
                         if candidate.endswith(".json"):
                             content_type = "application/json"
+                        elif candidate.endswith(".wasm"):
+                            content_type = "application/wasm"
                         elif candidate.endswith(".d.ts"):
                             content_type = "application/typescript"
                         await self.send_response(send, js_data, content_type)

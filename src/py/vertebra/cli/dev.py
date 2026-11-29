@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 
 import click
+import msgspec
 
 from vertebra.build import BuildConfig, BuildOrchestrator
 from vertebra.cli._launch import (
@@ -19,6 +20,7 @@ from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
 from vertebra.server._loops import LOOP_BACKEND_CHOICES
 from vertebra.supervisor._supervisor import build_server_command, run_supervisor
+from vertebra.utils.serializers import decode_json
 
 __all__ = ("dev",)
 
@@ -115,13 +117,9 @@ def dev(
     if not no_reload:
         env["VERTEBRA_RELOAD"] = "1"
 
-    frontend_orch, _ = _start_frontend_dev(Path.cwd(), resolved_app)
-
     try:
         server_cmd = build_server_command()
     except SystemExit as e:
-        if frontend_orch is not None:
-            frontend_orch.stop()
         raise CLIError(
             str(e), hint="Ensure vertebra-server binary is available/built.", exit_code=EXIT_CONFIG_ERROR
         ) from e
@@ -131,38 +129,82 @@ def dev(
 
     use_tui = sys.stderr.isatty() and not no_tui
 
-    with enter_app_server_lifespan(resolved_app, app_path=resolved_app, native=not asgi) as offload_json:
-        if offload_json:
-            env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
-        try:
-            exit_code = run_supervisor(
-                server_cmd=server_cmd,
-                env=env,
-                drain_timeout_ms=2000,
-                shutdown_timeout_ms=5000,
-                tui=use_tui,
+    frontend_orch = None
+    try:
+        with enter_app_server_lifespan(resolved_app, app_path=resolved_app, native=not asgi) as offload_json:
+            if offload_json:
+                env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
+            scope = _isolated_frontend_prefix(offload_json)
+            notify_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else (f"[{host}]" if ":" in host else host)
+            frontend_orch, _ = _start_frontend_dev(
+                Path.cwd(),
+                resolved_app,
+                frontend_prefix=scope,
+                hmr_base_url=f"http://{notify_host}:{port}" if scope is not None else None,
             )
-        except SystemExit as e:
-            if frontend_orch is not None:
-                frontend_orch.stop()
-            raise CLIError(
-                str(e),
-                hint="Ensure shared libpython is available or set VERTEBRA_SERVER_BINARY.",
-                exit_code=EXIT_CONFIG_ERROR,
-            ) from e
-    if frontend_orch is not None:
-        frontend_orch.stop()
+            if scope is not None and frontend_orch is not None:
+                if upstream := frontend_orch.dev_proxy_url:
+                    env["VERTEBRA_VITE_PROXY"] = upstream
+                else:
+                    env["VERTEBRA_STATIC_DIR"] = str(frontend_orch.project_dir / frontend_orch.config.outdir)
+            try:
+                exit_code = run_supervisor(
+                    server_cmd=server_cmd,
+                    env=env,
+                    drain_timeout_ms=2000,
+                    shutdown_timeout_ms=5000,
+                    tui=use_tui,
+                )
+            except SystemExit as e:
+                raise CLIError(
+                    str(e),
+                    hint="Ensure shared libpython is available or set VERTEBRA_SERVER_BINARY.",
+                    exit_code=EXIT_CONFIG_ERROR,
+                ) from e
+    finally:
+        if frontend_orch is not None:
+            frontend_orch.stop()
     sys.exit(exit_code)
 
 
-def _start_frontend_dev(project_dir: Path, app_path: str) -> tuple[BuildOrchestrator | None, threading.Thread | None]:
+def _isolated_frontend_prefix(offload_json: str | None) -> str | None:
+    """Read the frontend scope from the same launch plan consumed by Rust."""
+    if not offload_json:
+        return None
+    try:
+        plan = decode_json(offload_json)
+    except msgspec.DecodeError:
+        return None
+    policy = plan.get("cross_origin_isolation") if isinstance(plan, dict) else None
+    if isinstance(policy, dict) and policy.get("mode") in ("require-corp", "credentialless"):
+        prefix = policy.get("frontend_prefix", "/")
+        return prefix if isinstance(prefix, str) else None
+    return None
+
+
+def _start_frontend_dev(
+    project_dir: Path,
+    app_path: str,
+    *,
+    frontend_prefix: str | None = None,
+    hmr_base_url: str | None = None,
+) -> tuple[BuildOrchestrator | None, threading.Thread | None]:
     """Start the frontend build orchestrator in dev mode if configured."""
     config = BuildConfig.load(project_dir)
     if not config.has_frontend:
         return None, None
 
     logger.info("Starting frontend dev server…")
-    orchestrator = BuildOrchestrator(project_dir, config, app_path=app_path)
+    orchestrator = BuildOrchestrator(
+        project_dir, config, app_path=app_path, hmr_base_url=hmr_base_url, frontend_prefix=frontend_prefix
+    )
+    if frontend_prefix is not None:
+        try:
+            orchestrator.dev()
+        except (OSError, RuntimeError, ValueError) as exc:
+            orchestrator.stop()
+            raise CLIError(f"Unable to start the isolated frontend: {exc}", exit_code=EXIT_CONFIG_ERROR) from exc
+        return orchestrator, None
     thread = threading.Thread(
         target=orchestrator.dev,
         name="vertebra-frontend-dev",

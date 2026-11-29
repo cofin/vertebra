@@ -106,6 +106,7 @@ class ResolvedAssetTags(msgspec.Struct, frozen=True, gc=False):
     dynamic_preload_files: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     early_hints: EarlyHintsSpec = msgspec.field(default_factory=EarlyHintsSpec)
+    asset_files: tuple[str, ...] = ()
 
     def to_html(self) -> str:
         """Join all resolved HTML tags with newlines."""
@@ -163,6 +164,7 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
         css_seen: dict[str, str | None] = {}
         preload_seen: dict[str, str | None] = {}
         dynamic_seen: dict[str, str | None] = {}
+        asset_seen = dict.fromkeys(root.assets)
 
         for css_path in root.css:
             css_seen.setdefault(css_path, None)
@@ -177,6 +179,7 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
             preload_seen.setdefault(chunk.file, chunk.integrity)
             for css_path in chunk.css:
                 css_seen.setdefault(css_path, None)
+            asset_seen.update(dict.fromkeys(chunk.assets))
             for sub_key in chunk.imports:
                 _walk_static(sub_key)
             if preload_dynamic:
@@ -195,6 +198,7 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
             dynamic_seen.setdefault(chunk.file, chunk.integrity)
             for css_path in chunk.css:
                 css_seen.setdefault(css_path, None)
+            asset_seen.update(dict.fromkeys(chunk.assets))
             for sub_key in chunk.imports:
                 _walk_dynamic(sub_key)
 
@@ -243,4 +247,5 @@ class AssetManifest(msgspec.Struct, frozen=True, gc=False):
             dynamic_preload_files=tuple(f"{prefix}/{d.lstrip('/')}" for d in dynamic_seen),
             tags=tuple(tags),
             early_hints=EarlyHintsSpec(links=tuple(links)),
+            asset_files=tuple(f"{prefix}/{path.lstrip('/')}" for path in asset_seen),
         )
