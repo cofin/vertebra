@@ -54,7 +54,7 @@ def mount_mcp_routes(
     skills: MCPSkillsConfig | SkillCatalog | None = None,
 ) -> ToolRegistry:
     """Discover @mcp_tool/@mcp_resource/@mcp_prompt on ``app`` routes and mount shared AsgiMCPApp."""
-    ensure_module("fastapi", extra="fastapi")
+    ensure_module("fastapi", package="fastapi")
     resolved_config = config or MCPConfig(webmcp=webmcp_config)
     resolved_webmcp = webmcp_config or (
         resolved_config.webmcp if isinstance(resolved_config.webmcp, WebMCPConfig) else None

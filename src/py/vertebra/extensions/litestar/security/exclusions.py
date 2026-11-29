@@ -20,7 +20,7 @@ def configure_vertebra_exclusions(
     routes: Sequence[Any] | None = None,
 ) -> SecurityConfig[Any]:
     """Safely configure /__vertebra route exclusions without triggering unmatched-exclusion warnings."""
-    ensure_module("litestar_security", extra="security")
+    ensure_module("litestar_security", package="litestar-security")
     should_exclude = has_vertebra_routes
     if not should_exclude and routes:
         for r in routes:
@@ -39,7 +39,7 @@ def configure_vertebra_exclusions(
 
 def exempt_vertebra_routes(app_config: AppConfig) -> AppConfig:
     """Exempt all registered /__vertebra routes from authentication via route opt."""
-    ensure_module("litestar_security", extra="security")
+    ensure_module("litestar_security", package="litestar-security")
     for handler in getattr(app_config, "route_handlers", ()):
         paths = getattr(handler, "paths", None)
         if paths and any(str(p).startswith("/__vertebra") for p in paths):

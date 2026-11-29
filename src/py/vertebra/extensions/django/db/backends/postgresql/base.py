@@ -23,30 +23,22 @@ if TYPE_CHECKING:
     from django.db.backends.base.validation import BaseDatabaseValidation
     from django.db.backends.postgresql.client import DatabaseClient as PostgreSQLDatabaseClient
 else:
-    BaseDatabaseWrapper = ensure_module(
-        "django.db.backends.base.base", package="django", extra="django"
-    ).BaseDatabaseWrapper
-    BaseDatabaseCreation = ensure_module(
-        "django.db.backends.base.creation", package="django", extra="django"
-    ).BaseDatabaseCreation
-    BaseDatabaseFeatures = ensure_module(
-        "django.db.backends.base.features", package="django", extra="django"
-    ).BaseDatabaseFeatures
-    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django", extra="django")
+    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
+    BaseDatabaseCreation = ensure_module("django.db.backends.base.creation", package="django").BaseDatabaseCreation
+    BaseDatabaseFeatures = ensure_module("django.db.backends.base.features", package="django").BaseDatabaseFeatures
+    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django")
     BaseDatabaseIntrospection = _introspection_mod.BaseDatabaseIntrospection
     TableInfo = _introspection_mod.TableInfo
     BaseDatabaseOperations = ensure_module(
-        "django.db.backends.base.operations", package="django", extra="django"
+        "django.db.backends.base.operations", package="django"
     ).BaseDatabaseOperations
     BaseDatabaseSchemaEditor = ensure_module(
-        "django.db.backends.base.schema", package="django", extra="django"
+        "django.db.backends.base.schema", package="django"
     ).BaseDatabaseSchemaEditor
     BaseDatabaseValidation = ensure_module(
-        "django.db.backends.base.validation", package="django", extra="django"
+        "django.db.backends.base.validation", package="django"
     ).BaseDatabaseValidation
-    PostgreSQLDatabaseClient = ensure_module(
-        "django.db.backends.postgresql.client", package="django", extra="django"
-    ).DatabaseClient
+    PostgreSQLDatabaseClient = ensure_module("django.db.backends.postgresql.client", package="django").DatabaseClient
 
 __all__ = ("DatabaseWrapper",)
 

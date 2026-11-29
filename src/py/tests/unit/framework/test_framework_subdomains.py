@@ -311,7 +311,7 @@ def test_wasm_module_config_and_litestar_mcp_optional_dependency(
     with pytest.raises(MissingDependencyError, match="litestar-mcp") as mcp_exc:
         plugin.on_app_init(fake_app_config)
     assert mcp_exc.value.package == "litestar-mcp"
-    assert mcp_exc.value.install_package == "vertebra-core[mcp]"
+    assert mcp_exc.value.install_package == "litestar-mcp"
 
 
 def test_guard_requires_and_security_middleware() -> None:

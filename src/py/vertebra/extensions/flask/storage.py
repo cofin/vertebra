@@ -57,7 +57,7 @@ def attach_storage(
     attribute: str = "storage",
 ) -> SyncStorageRegistry | AsyncStorageRegistry:
     """Attach a ``SyncStorageRegistry`` or ``AsyncStorageRegistry`` to a Flask application and ``app.extensions``."""
-    ensure_module("flask", extra="flask")
+    ensure_module("flask", package="flask")
     registry: SyncStorageRegistry | AsyncStorageRegistry
     if isinstance(stores, (SyncStorageRegistry, AsyncStorageRegistry)):
         registry = stores

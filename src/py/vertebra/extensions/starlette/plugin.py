@@ -277,7 +277,7 @@ class VertebraPlugin:
 
     def init_app(self, app: Any) -> Any:
         """Attach Vertebra state, lifespan wrapper, ASGI offload middleware, and fastpath to a Starlette app."""
-        ensure_module("starlette", extra="starlette")
+        ensure_module("starlette", package="starlette")
         state = _ensure_app_state(app)
         if _get_state_item(state, "_vertebra_initialized"):
             return app
@@ -419,7 +419,7 @@ class VertebraPlugin:
             _set_state_item(state, "_vertebra_middleware_attached", True)
             return
         user_mw = getattr(app, "user_middleware", None)
-        mw_mod = ensure_module("starlette.middleware", package="starlette", extra="starlette")
+        mw_mod = ensure_module("starlette.middleware", package="starlette")
         if isinstance(user_mw, list) and hasattr(mw_mod, "Middleware"):
             user_mw.insert(0, mw_mod.Middleware(StarletteOffloadMiddleware, plugin=self))
             build_stack = getattr(app, "build_middleware_stack", None)
@@ -496,8 +496,8 @@ def _mount_health_endpoint(app: Any, health_path: str) -> None:
         if getattr(existing, "path", None) == health_path:
             return
 
-    routing_mod = ensure_module("starlette.routing", package="starlette", extra="starlette")
-    responses_mod = ensure_module("starlette.responses", package="starlette", extra="starlette")
+    routing_mod = ensure_module("starlette.routing", package="starlette")
+    responses_mod = ensure_module("starlette.responses", package="starlette")
 
     async def _vertebra_health_endpoint(_request: Any) -> Any:
         return responses_mod.Response(

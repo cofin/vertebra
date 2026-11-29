@@ -34,14 +34,14 @@ __all__ = ("TaskBackend",)
 def __getattr__(name: str) -> Any:
     """Lazily resolve optional Django task base classes on demand."""
     if name == "BaseTaskBackend":
-        return ensure_module("django.tasks.backends.base", package="django", extra="django").BaseTaskBackend
+        return ensure_module("django.tasks.backends.base", package="django").BaseTaskBackend
     if name in {"TaskResult", "TaskResultStatus"}:
-        return getattr(ensure_module("django.tasks", package="django", extra="django"), name)
+        return getattr(ensure_module("django.tasks", package="django"), name)
     if name in {"DjangoTask", "TaskError"}:
         attr = "Task" if name == "DjangoTask" else name
-        return getattr(ensure_module("django.tasks.base", package="django", extra="django"), attr)
+        return getattr(ensure_module("django.tasks.base", package="django"), attr)
     if name == "TaskResultDoesNotExist":
-        return ensure_module("django.tasks.exceptions", package="django", extra="django").TaskResultDoesNotExist
+        return ensure_module("django.tasks.exceptions", package="django").TaskResultDoesNotExist
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 
@@ -49,9 +49,9 @@ def __getattr__(name: str) -> Any:
 def _ensure_django_tasks() -> tuple[Any, Any, Any]:
     """Import and return ``(django.tasks, django.tasks.base, django.tasks.exceptions)``."""
     return (
-        ensure_module("django.tasks", package="django", extra="django"),
-        ensure_module("django.tasks.base", package="django", extra="django"),
-        ensure_module("django.tasks.exceptions", package="django", extra="django"),
+        ensure_module("django.tasks", package="django"),
+        ensure_module("django.tasks.base", package="django"),
+        ensure_module("django.tasks.exceptions", package="django"),
     )
 
 
@@ -87,7 +87,7 @@ class TaskBackend(_BaseTaskBackend):
     def __init__(self, alias: str = "default", params: dict[str, Any] | None = None) -> None:
         """Initialize the task backend."""
         if _tasks_backend_mod is None:
-            ensure_module("django.tasks.backends.base", package="django", extra="django")
+            ensure_module("django.tasks.backends.base", package="django")
         params_dict = dict(params or {})
         super().__init__(alias=alias, params=params_dict)
         self._container: Container | None = self.options.get("container")

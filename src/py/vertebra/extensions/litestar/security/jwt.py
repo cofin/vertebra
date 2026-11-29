@@ -33,12 +33,12 @@ class BearerTokenSlot:
 
     def __init__(self, name: str = "bearer") -> None:
         """Initialize the bearer token slot."""
-        ensure_module("litestar_security", extra="security")
+        ensure_module("litestar_security", package="litestar-security")
         self.name = name
 
     def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> Any:
         """Extract Bearer credential from connection headers."""
-        sec_mod = ensure_module("litestar_security", extra="security")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
         auth_header = connection.headers.get("authorization")
         if not auth_header:
             return sec_mod.NoCredentials()
@@ -67,7 +67,7 @@ class JWTAuthenticator:
         jwks_verifier: JWKSVerifier | None = None,
     ) -> None:
         """Initialize the JWT authenticator with secret or JWKS verifier and leeway."""
-        ensure_module("litestar_security", extra="security")
+        ensure_module("litestar_security", package="litestar-security")
         if jwks_verifier is None and secret is None:
             msg = "Either secret or jwks_verifier must be provided"
             raise ValueError(msg)
@@ -84,7 +84,7 @@ class JWTAuthenticator:
     ) -> Any:
         """Verify the presented JWT token and produce claims."""
         _ = connection
-        sec_mod = ensure_module("litestar_security", extra="security")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
         token = getattr(credential, "value", credential)
         if not isinstance(token, str):
             return sec_mod.InvalidCredentials("Invalid token format")
@@ -123,12 +123,12 @@ class JWTIdentityResolver:
         principal_factory: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         """Initialize the identity resolver with an optional principal factory."""
-        ensure_module("litestar_security", extra="security")
+        ensure_module("litestar_security", package="litestar-security")
         self._principal_factory = principal_factory
 
     async def resolve(self, claims: dict[str, Any]) -> Any:
         """Resolve verified claims to an application principal."""
-        sec_mod = ensure_module("litestar_security", extra="security")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
         sub = claims.get("sub")
         if sub is None:
             return sec_mod.InvalidCredentials("Missing subject claim in JWT")
@@ -158,8 +158,8 @@ class _JWTAuthenticationMechanismImpl:
         jwks_verifier: JWKSVerifier | None = None,
     ) -> None:
         """Initialize the JWT authentication mechanism."""
-        sec_mod = ensure_module("litestar_security", extra="security")
-        spec_mod = ensure_module("litestar.openapi.spec", extra="litestar")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
+        spec_mod = ensure_module("litestar.openapi.spec", package="litestar")
         authenticator = JWTAuthenticator(
             secret,
             leeway_secs=leeway_secs,
@@ -193,7 +193,7 @@ if TYPE_CHECKING:
 def _get_mechanism_cls() -> type[JWTAuthenticationMechanism]:
     global _CACHED_MECHANISM_CLS
     if _CACHED_MECHANISM_CLS is None:
-        sec_mod = ensure_module("litestar_security", extra="security")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
         base_cls = sec_mod.AuthenticationMechanism
         _CACHED_MECHANISM_CLS = type(
             "JWTAuthenticationMechanism",

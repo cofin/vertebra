@@ -18,9 +18,7 @@ if TYPE_CHECKING:
 else:
     _BaseDuckDBDialect = ensure_module(
         "duckdb_engine",
-        package="vertebra-core[sqlalchemy-duckdb]",
-        extra="sqlalchemy-duckdb",
-        install_package="vertebra-core[sqlalchemy-duckdb]",
+        package="duckdb-engine",
     ).Dialect
 
 __all__ = (

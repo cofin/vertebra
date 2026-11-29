@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 
     from vertebra.extensions.sqlspec.adapters.duckdb.config import DuckDBAsyncConfig, DuckDBSyncConfig
 else:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk", extra="adk")
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 __all__ = (
     "DuckDBADKConfig",

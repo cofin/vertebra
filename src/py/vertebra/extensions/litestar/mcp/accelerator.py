@@ -15,7 +15,7 @@ class JSONRPCFrameAccelerator:
 
     def __init__(self) -> None:
         """Initialize the JSON-RPC frame accelerator."""
-        ensure_module("litestar_mcp", extra="mcp")
+        ensure_module("litestar_mcp", package="litestar-mcp")
 
     @staticmethod
     def classify(payload: bytes) -> tuple[int, str | None, str | None]:

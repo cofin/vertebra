@@ -477,8 +477,8 @@ class AgentPlugin:
             raise ValueError(f"A2A route collision: {', '.join(sorted(collisions))}")
         self.a2a_http_handler = handler
         service.require_python_streams()
-        response_module = ensure_module("litestar.response", extra="litestar")
-        background = ensure_module("litestar.background_tasks", extra="litestar")
+        response_module = ensure_module("litestar.response", package="litestar")
+        background = ensure_module("litestar.background_tasks", package="litestar")
 
         async def endpoint(request: "LitestarRequest[Any, Any, Any]") -> "LitestarResponse[bytes] | Any":
             path = request.scope["path"]

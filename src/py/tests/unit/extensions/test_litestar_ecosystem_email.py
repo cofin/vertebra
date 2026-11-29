@@ -71,8 +71,8 @@ def test_missing_dependency_error_on_missing_email(monkeypatch: pytest.MonkeyPat
     """Verify MissingDependencyError with extra='email' when litestar_email is absent."""
     monkeypatch.setattr("vertebra.utils.module_loader.import_optional", lambda name: None)
     with pytest.raises(MissingDependencyError) as exc_info:
-        ensure_module("litestar_email", extra="email")
-    assert "email" in exc_info.value.install_package
+        ensure_module("litestar_email", package="litestar-email")
+    assert exc_info.value.install_package == "litestar-email"
 
 
 def test_email_backend_module_imports_with_litestar_email_blocked() -> None:

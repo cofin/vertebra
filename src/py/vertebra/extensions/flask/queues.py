@@ -68,7 +68,7 @@ class QueueBackend:
 
     def init_app(self, app: Flask | Any) -> None:
         """Attach queue service to Flask app extensions."""
-        ensure_module("flask", extra="flask")
+        ensure_module("flask", package="flask")
         if hasattr(app, "extensions"):
             app.extensions["vertebra_queue_backend"] = self
             app.extensions[QUEUE_SERVICE_STATE_KEY] = self._queue_service

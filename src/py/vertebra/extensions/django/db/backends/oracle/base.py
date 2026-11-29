@@ -23,32 +23,24 @@ if TYPE_CHECKING:
     from django.db.backends.oracle.validation import DatabaseValidation as OracleDatabaseValidation
     from django.db.backends.utils import strip_quotes, truncate_name
 else:
-    BaseDatabaseWrapper = ensure_module(
-        "django.db.backends.base.base", package="django", extra="django"
-    ).BaseDatabaseWrapper
-    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django", extra="django")
+    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
+    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django")
     BaseDatabaseIntrospection = _introspection_mod.BaseDatabaseIntrospection
     TableInfo = _introspection_mod.TableInfo
     BaseDatabaseOperations = ensure_module(
-        "django.db.backends.base.operations", package="django", extra="django"
+        "django.db.backends.base.operations", package="django"
     ).BaseDatabaseOperations
-    _utils_mod = ensure_module("django.db.backends.utils", package="django", extra="django")
+    _utils_mod = ensure_module("django.db.backends.utils", package="django")
     strip_quotes = _utils_mod.strip_quotes
     truncate_name = _utils_mod.truncate_name
-    OracleDatabaseClient = ensure_module(
-        "django.db.backends.oracle.client", package="django", extra="django"
-    ).DatabaseClient
-    OracleDatabaseCreation = ensure_module(
-        "django.db.backends.oracle.creation", package="django", extra="django"
-    ).DatabaseCreation
-    OracleDatabaseFeatures = ensure_module(
-        "django.db.backends.oracle.features", package="django", extra="django"
-    ).DatabaseFeatures
+    OracleDatabaseClient = ensure_module("django.db.backends.oracle.client", package="django").DatabaseClient
+    OracleDatabaseCreation = ensure_module("django.db.backends.oracle.creation", package="django").DatabaseCreation
+    OracleDatabaseFeatures = ensure_module("django.db.backends.oracle.features", package="django").DatabaseFeatures
     OracleDatabaseSchemaEditor = ensure_module(
-        "django.db.backends.oracle.schema", package="django", extra="django"
+        "django.db.backends.oracle.schema", package="django"
     ).DatabaseSchemaEditor
     OracleDatabaseValidation = ensure_module(
-        "django.db.backends.oracle.validation", package="django", extra="django"
+        "django.db.backends.oracle.validation", package="django"
     ).DatabaseValidation
 
 __all__ = ("DatabaseWrapper",)

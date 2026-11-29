@@ -21,11 +21,11 @@ if TYPE_CHECKING:
     from sqlspec.extensions.adk.memory.store import BaseAsyncADKMemoryStore as _BaseAsyncADKMemoryStore
     from sqlspec.extensions.adk.memory.store import BaseSyncADKMemoryStore as _BaseSyncADKMemoryStore
 else:
-    _memory_store_mod = ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk", extra="adk")
-    _artifact_store_mod = ensure_module("sqlspec.extensions.adk.artifact.store", package="google-adk", extra="adk")
-    _converters_mod = ensure_module("sqlspec.extensions.adk.converters", package="google-adk", extra="adk")
-    _artifact_types_mod = ensure_module("sqlspec.extensions.adk.artifact", package="google-adk", extra="adk")
-    _memory_types_mod = ensure_module("sqlspec.extensions.adk.memory", package="google-adk", extra="adk")
+    _memory_store_mod = ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
+    _artifact_store_mod = ensure_module("sqlspec.extensions.adk.artifact.store", package="google-adk")
+    _converters_mod = ensure_module("sqlspec.extensions.adk.converters", package="google-adk")
+    _artifact_types_mod = ensure_module("sqlspec.extensions.adk.artifact", package="google-adk")
+    _memory_types_mod = ensure_module("sqlspec.extensions.adk.memory", package="google-adk")
     _BaseAsyncADKMemoryStore = _memory_store_mod.BaseAsyncADKMemoryStore
     _BaseSyncADKMemoryStore = _memory_store_mod.BaseSyncADKMemoryStore
     _BaseAsyncADKArtifactStore = _artifact_store_mod.BaseAsyncADKArtifactStore

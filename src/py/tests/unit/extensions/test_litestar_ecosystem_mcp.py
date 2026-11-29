@@ -134,13 +134,13 @@ def test_missing_dependency_error_on_missing_mcp(monkeypatch: pytest.MonkeyPatch
     """Verify MissingDependencyError with extra='mcp' when litestar_mcp is absent."""
     monkeypatch.setattr("vertebra.utils.module_loader.import_optional", lambda name: None)
     with pytest.raises(MissingDependencyError) as exc_info:
-        ensure_module("litestar_mcp", extra="mcp")
-    assert "mcp" in exc_info.value.install_package
+        ensure_module("litestar_mcp", package="litestar-mcp")
+    assert exc_info.value.install_package == "litestar-mcp"
 
     with pytest.raises(MissingDependencyError) as plugin_exc:
         create_mcp_plugin(name="Vertebra Agent MCP")
     assert plugin_exc.value.package == "litestar-mcp"
-    assert plugin_exc.value.install_package == "vertebra-core[mcp]"
+    assert plugin_exc.value.install_package == "litestar-mcp"
 
 
 def test_litestar_mcp_delegation_no_duplicate_opt_mcp_tool_and_canonical_well_known() -> None:

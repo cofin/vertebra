@@ -103,7 +103,7 @@ class VertebraPlugin:
 
     def init_app(self, app: Flask | Any) -> VertebraPlugin:
         """Bind this ``VertebraPlugin`` to a Flask application and compile routes and fastpaths."""
-        ensure_module("flask", extra="flask")
+        ensure_module("flask", package="flask")
         self._app = app
         if self._config.vite is not None:
             self._vite_bridge = attach_vite(app, self._config.vite)

@@ -54,7 +54,7 @@ def attach_mcp_routes(
     skills: MCPSkillsConfig | SkillCatalog | None = None,
 ) -> ToolRegistry:
     """Scan Flask ``view_functions`` for ``@mcp_tool``, ``@mcp_resource``, and ``@mcp_prompt``."""
-    ensure_module("flask", extra="flask")
+    ensure_module("flask", package="flask")
     resolved = config or MCPConfig(server_name="vertebra-flask-mcp")
     registry = ToolRegistry()
 

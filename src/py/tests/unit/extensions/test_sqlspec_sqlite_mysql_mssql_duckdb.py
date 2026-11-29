@@ -1154,7 +1154,7 @@ def test_sqlite_adk_upstream_bases_config_slots_and_missing_dependency(monkeypat
         with pytest.raises(MissingDependencyError) as exc_info:
             spec.loader.exec_module(isolated_mod)
         assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "vertebra-core[adk]"
+        assert exc_info.value.install_package == "google-adk"
 
 
 @pytest.mark.anyio
@@ -2697,7 +2697,7 @@ def test_mysql_adk_upstream_bases_config_slots_and_missing_dependency(monkeypatc
         with pytest.raises(MissingDependencyError) as exc_info:
             spec.loader.exec_module(isolated_mod)
         assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "vertebra-core[adk]"
+        assert exc_info.value.install_package == "google-adk"
 
 
 @pytest.mark.anyio
@@ -4225,7 +4225,7 @@ def test_mssql_adk_upstream_bases_config_slots_and_missing_dependency(monkeypatc
         with pytest.raises(MissingDependencyError) as exc_info:
             spec.loader.exec_module(isolated_mod)
         assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "vertebra-core[adk]"
+        assert exc_info.value.install_package == "google-adk"
 
 
 @pytest.mark.anyio
@@ -5273,7 +5273,7 @@ def test_duckdb_adk_upstream_bases_config_slots_and_missing_dependency(monkeypat
         with pytest.raises(MissingDependencyError) as exc_info:
             spec.loader.exec_module(isolated_mod)
         assert exc_info.value.package == "google-adk"
-        assert exc_info.value.install_package == "vertebra-core[adk]"
+        assert exc_info.value.install_package == "google-adk"
 
 
 @pytest.mark.anyio

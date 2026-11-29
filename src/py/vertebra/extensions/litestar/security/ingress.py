@@ -41,13 +41,13 @@ class IngressIdentitySlot:
         ),
     ) -> None:
         """Initialize the ingress identity slot with target header names."""
-        ensure_module("litestar_security", extra="security")
+        ensure_module("litestar_security", package="litestar-security")
         self.name = name
         self._header_names = tuple(h.lower() for h in header_names)
 
     def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> Any:
         """Extract ingress identity header from connection headers."""
-        sec_mod = ensure_module("litestar_security", extra="security")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
         for header_name in self._header_names:
             val = connection.headers.get(header_name)
             if val:
@@ -69,7 +69,7 @@ class IngressIdentityAuthenticator:
         participates_by_default: bool = True,
     ) -> None:
         """Initialize the authenticator with optional trusted SAN prefixes."""
-        ensure_module("litestar_security", extra="security")
+        ensure_module("litestar_security", package="litestar-security")
         self._trusted_san_prefixes = tuple(trusted_san_prefixes)
         self.name = name
         self.slot = slot
@@ -82,7 +82,7 @@ class IngressIdentityAuthenticator:
     ) -> Any:
         """Verify the presented ingress certificate or XFCC headers."""
         _ = connection
-        sec_mod = ensure_module("litestar_security", extra="security")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
         payload = getattr(credential, "value", credential)
         if not isinstance(payload, dict):
             return sec_mod.InvalidCredentials("Malformed ingress credential")
@@ -133,12 +133,12 @@ class IngressIdentityResolver:
         principal_factory: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         """Initialize the identity resolver with an optional principal factory."""
-        ensure_module("litestar_security", extra="security")
+        ensure_module("litestar_security", package="litestar-security")
         self._principal_factory = principal_factory
 
     async def resolve(self, claims: dict[str, Any]) -> Any:
         """Resolve verified ingress claims to a Principal."""
-        sec_mod = ensure_module("litestar_security", extra="security")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
         identity = claims.get("uri") or claims.get("subject") or claims.get("identity")
         if not identity:
             return sec_mod.InvalidCredentials("Missing identity in ingress claims")
@@ -166,8 +166,8 @@ class _IngressIdentityMechanismImpl:
         session_capable: bool = False,
     ) -> None:
         """Initialize the ingress identity mechanism."""
-        sec_mod = ensure_module("litestar_security", extra="security")
-        spec_mod = ensure_module("litestar.openapi.spec", extra="litestar")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
+        spec_mod = ensure_module("litestar.openapi.spec", package="litestar")
         authenticator = IngressIdentityAuthenticator(
             trusted_san_prefixes=trusted_san_prefixes,
             slot=slot,
@@ -202,7 +202,7 @@ if TYPE_CHECKING:
 def _get_mechanism_cls() -> type[IngressIdentityMechanism]:
     global _CACHED_MECHANISM_CLS
     if _CACHED_MECHANISM_CLS is None:
-        sec_mod = ensure_module("litestar_security", extra="security")
+        sec_mod = ensure_module("litestar_security", package="litestar-security")
         base_cls = sec_mod.AuthenticationMechanism
         _CACHED_MECHANISM_CLS = type(
             "IngressIdentityMechanism",

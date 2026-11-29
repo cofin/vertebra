@@ -4147,14 +4147,14 @@ pg_idx = PostgresEventQueueStore(
 assert len(pg_idx) == 1 and pg_idx[0].table and pg_idx[0].ddl
 
 probes = (
-    (lambda: SQLiteSyncConfig.adk_store_class, "vertebra-core[adk]", "google-adk"),
-    (lambda: OracleSyncConfig.adk_store_class, "vertebra-core[adk]", "google-adk"),
-    (lambda: PostgresSyncConfig.adk_store_class, "vertebra-core[adk]", "google-adk"),
-    (lambda: SQLiteSyncConfig.litestar_store_class, "vertebra-core[litestar]", "litestar"),
-    (lambda: OracleSyncConfig.litestar_store_class, "vertebra-core[litestar]", "litestar"),
-    (lambda: PostgresSyncConfig.litestar_store_class, "vertebra-core[litestar]", "litestar"),
-    (lambda: plugin_mod.SQLSpecPlugin, "vertebra-core[litestar]", "litestar"),
-    (lambda: plugin_mod.create_sqlspec_plugin(), "vertebra-core[litestar]", "litestar"),
+    (lambda: SQLiteSyncConfig.adk_store_class, "google-adk", "google-adk"),
+    (lambda: OracleSyncConfig.adk_store_class, "google-adk", "google-adk"),
+    (lambda: PostgresSyncConfig.adk_store_class, "google-adk", "google-adk"),
+    (lambda: SQLiteSyncConfig.litestar_store_class, "litestar", "litestar"),
+    (lambda: OracleSyncConfig.litestar_store_class, "litestar", "litestar"),
+    (lambda: PostgresSyncConfig.litestar_store_class, "litestar", "litestar"),
+    (lambda: plugin_mod.SQLSpecPlugin, "litestar", "litestar"),
+    (lambda: plugin_mod.create_sqlspec_plugin(), "litestar", "litestar"),
 )
 for probe, expected_install, expected_pkg in probes:
     try:

@@ -14,7 +14,6 @@ except ImportError as exc:
     raise MissingDependencyError(
         "litestar-asyncapi",
         install_package="litestar-asyncapi",
-        extra="asyncapi",
     ) from exc
 
 
@@ -27,7 +26,7 @@ def create_asyncapi_plugin(
     **kwargs: Any,
 ) -> AsyncAPIPlugin:
     """Create an AsyncAPIPlugin configured for Vertebra message and channel schemas."""
-    ensure_module("litestar_asyncapi", extra="asyncapi")
+    ensure_module("litestar_asyncapi", package="litestar-asyncapi")
     if config is not None:
         return AsyncAPIPlugin(config)
 

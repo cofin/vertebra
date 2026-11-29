@@ -38,7 +38,7 @@ def create_mcp_plugin(
     The published catalog follows the upstream MCP plugin's route registration.
     """
     del registry
-    module = ensure_module("litestar_mcp", package="litestar-mcp", extra="mcp")
+    module = ensure_module("litestar_mcp", package="litestar-mcp")
     supported = getattr(module, "SUPPORTED_PROTOCOL_VERSIONS", ())
     installed = re.match(r"(\d+)\.(\d+)\.(\d+)(?:[.+]|$)", version("litestar-mcp"))
     if (
@@ -49,7 +49,7 @@ def create_mcp_plugin(
             "2025-11-25",
         }.issubset(supported)
     ):
-        raise MissingDependencyError("litestar-mcp", install_package="litestar-mcp>=0.20.2", extra="mcp")
+        raise MissingDependencyError("litestar-mcp", install_package="litestar-mcp>=0.20.2")
     resolved = (
         config
         if config is not None
@@ -69,7 +69,7 @@ def normalized_path(path: str) -> str:
 
 def route_paths(handlers: Iterable[Any]) -> set[str]:
     """Resolve effective paths using Litestar's router without changing original ownership."""
-    litestar = ensure_module("litestar", extra="litestar")
+    litestar = ensure_module("litestar", package="litestar")
     paths: set[str] = set()
     for handler in handlers:
         if isinstance(handler, litestar.Router):
@@ -84,7 +84,7 @@ def route_paths(handlers: Iterable[Any]) -> set[str]:
 
 def configure_app_mcp(app_config: Any, config: MCPConfig) -> LitestarMCP:
     """Resolve one upstream MCP owner before either plugin installs its routes."""
-    module = ensure_module("litestar_mcp", package="litestar-mcp", extra="mcp")
+    module = ensure_module("litestar_mcp", package="litestar-mcp")
     endpoint = normalized_path(config.base_path)
     plugins = app_config.plugins
     existing = [plugin for plugin in plugins if isinstance(plugin, module.LitestarMCP)]
@@ -117,8 +117,8 @@ def bind_skill_sources(plugin: LitestarMCP) -> None:
 
 def mcp_descriptor_handler(plugin: LitestarMCP, path: str) -> Any:
     """Create a descriptor honoring the actual endpoint's filters and request context."""
-    litestar = ensure_module("litestar", extra="litestar")
-    service = ensure_module("litestar_mcp.mcp.service", package="litestar-mcp", extra="mcp")
+    litestar = ensure_module("litestar", package="litestar")
+    service = ensure_module("litestar_mcp.mcp.service", package="litestar-mcp")
     config = plugin.config
     opt = dict(config.route_opt or {})
     if config.auth is not None:

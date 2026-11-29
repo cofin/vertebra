@@ -2,8 +2,10 @@
 
 `vertebra.extensions` connects Vertebra's HTTP server, worker pools, database drivers, and object storage to Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, gRPC, and Oracle APEX.
 
+Install the frameworks and libraries your app uses; Vertebra has no extras for them:
+
 ```bash
-uv add "vertebra-core[sqlspec,alchemy]"
+uv add vertebra-core sqlspec advanced-alchemy
 ```
 
 ## Litestar Integration
@@ -76,7 +78,7 @@ app = Litestar(
 `vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.74.1+, statement pipelining, shared-memory connection proxying, and ADK, Events, and Litestar stores.
 
 ```bash
-uv add "vertebra-core[sqlspec,adk]"
+uv add sqlspec google-adk
 ```
 
 - **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres, each paired with sync and async data dictionaries for schema introspection.
@@ -102,10 +104,10 @@ sqlspec_plugin = create_sqlspec_plugin(sqlite_cfg, pg_cfg)
 
 `vertebra.extensions.alchemy` and `vertebra.extensions.sqlalchemy` support SQLAlchemy 2.1+, Alembic 1.18+, and Advanced Alchemy 1.12+ on top of Vertebra's native drivers and caching backends.
 
-For DuckDB or GCP SQLAlchemy dialects, add the matching extra:
+For DuckDB or GCP SQLAlchemy dialects, add the upstream dialect packages:
 
 ```bash
-uv add "vertebra-core[sqlalchemy-duckdb,sqlalchemy-gcp]"
+uv add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
 ```
 
 - **URL schemes and pooling**: Registers sync and async `+vertebra` and `+vtb` dialect schemes across PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres over [`vertebra.db.dbapi`](../reference/db.md).
@@ -140,7 +142,7 @@ backend = ObjectStoreBackend(store=store, prefix="uploads")
 
 ## Django Integration
 
-Install the `django` extra for Django 6.0+ integration across databases, caching, background tasks, and channels:
+With Django 6.0+ installed in your project, Vertebra integrates across databases, caching, background tasks, and channels:
 
 - **Databases**: Native backends for PostgreSQL, MySQL, Oracle, SQLite, and Spanner (requires `django-google-spanner`). BigQuery, DuckDB, and SQL Server are not supported as Django database backends and raise `ImproperConfigurationError` at startup; use SQLAlchemy or SQLSpec for those engines.
 - **Caching**: `CacheBackend` supports shared memory, Valkey, Redis, object storage, and in-memory stores.

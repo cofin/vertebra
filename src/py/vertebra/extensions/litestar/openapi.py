@@ -33,7 +33,7 @@ __all__ = (
 
 def build_docs_route_handlers(config: OpenAPIConfig | None = None) -> list[Any]:
     """Create Litestar GET route handlers for all enabled documentation backends."""
-    litestar_mod = ensure_module("litestar", extra="litestar")
+    litestar_mod = ensure_module("litestar", package="litestar")
     media_type_html = litestar_mod.MediaType.HTML
     get_decorator = litestar_mod.get
     cfg = config or OpenAPIConfig()

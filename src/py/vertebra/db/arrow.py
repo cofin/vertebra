@@ -348,16 +348,16 @@ class ArrowCursor:
         """Deserialize the Arrow IPC buffer into a `polars.DataFrame`."""
         self._check_not_released()
         if self._shm_cursor is not None:
-            pl = ensure_module("polars", package="polars", extra="polars")
+            pl = ensure_module("polars", package="polars")
             if hasattr(self._shm_cursor, "to_polars"):
                 return self._shm_cursor.to_polars()
             return _unnest_polars_arrow_result(pl, pl.from_arrow(self))
         view = self._validated_buffer_view()
         if len(view) > 0:
             self._ensure_native_ipc_cursor()
-            pl = ensure_module("polars", package="polars", extra="polars")
+            pl = ensure_module("polars", package="polars")
             return _unnest_polars_arrow_result(pl, pl.from_arrow(self))
-        pl = ensure_module("polars", package="polars", extra="polars")
+        pl = ensure_module("polars", package="polars")
         cols = self._columns or tuple(f"col_{i}" for i in range(len(self._rows[0]) if self._rows else 0))
         pydict = {col: [r[idx] if idx < len(r) else None for r in self._rows] for idx, col in enumerate(cols)}
         return pl.DataFrame(pydict)

@@ -312,7 +312,7 @@ def _resolve_litestar_store(spec: AdapterReconcilerSpec, config: Any) -> BaseSQL
         msg = f"Failed to import {spec.label} Litestar store: {exc}"
         raise MigrationError(msg) from exc
     if store_cls is None:
-        mod = ensure_module(spec.litestar_module, package="litestar", extra="litestar")
+        mod = ensure_module(spec.litestar_module, package="litestar")
         store_cls = getattr(mod, spec.litestar_class)
     try:
         return cast("BaseSQLSpecStore[Any]", store_cls(config))
@@ -337,7 +337,7 @@ def _resolve_events_store(
         msg = f"Failed to import {spec.label} events store: {exc}"
         raise MigrationError(msg) from exc
     if store_cls is None:
-        mod = ensure_module(spec.events_module, package="sqlspec", extra="sqlspec")
+        mod = ensure_module(spec.events_module, package="sqlspec")
         store_cls = getattr(mod, spec.events_class)
     try:
         store = cast("BaseEventQueueStore[Any]", store_cls(config))
@@ -356,8 +356,8 @@ def _resolve_adk_stores(
     *,
     is_async: bool,
 ) -> tuple[list[Any], bool, bool]:
-    adk_mod = ensure_module("sqlspec.extensions.adk", package="sqlspec", extra="sqlspec")
-    sess_mod = ensure_module("sqlspec.extensions.adk.store", package="sqlspec", extra="sqlspec")
+    adk_mod = ensure_module("sqlspec.extensions.adk", package="sqlspec")
+    sess_mod = ensure_module("sqlspec.extensions.adk.store", package="sqlspec")
 
     try:
         validated = adk_mod.resolve_adk_config(config)
@@ -389,14 +389,14 @@ def _resolve_adk_stores(
             session_store_cls = adk_mod.resolve_adk_store_class(config, "ADKStore")
             stores.append(session_store_cls(config=config))
         if enable_memory:
-            mem_mod = ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk", extra="adk")
+            mem_mod = ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
             memory_store_cls = adk_mod.resolve_adk_memory_store_class(config)
             if memory_store_cls is None:
                 msg = "ADK memory reconciliation is enabled, but no ADKMemoryStore class could be resolved."
                 raise MigrationError(msg)
             stores.append(memory_store_cls(config=config))
         if has_artifacts:
-            art_mod = ensure_module("sqlspec.extensions.adk.artifact.store", package="google-adk", extra="adk")
+            art_mod = ensure_module("sqlspec.extensions.adk.artifact.store", package="google-adk")
             artifact_store_cls = adk_mod.resolve_adk_artifact_store_class(config)
             if artifact_store_cls is not None:
                 stores.append(artifact_store_cls(config=config))

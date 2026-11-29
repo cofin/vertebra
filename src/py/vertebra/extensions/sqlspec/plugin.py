@@ -39,7 +39,7 @@ try:
     from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 except ImportError as exc:
-    raise MissingDependencyError("sqlspec", install_package="sqlspec", extra="sqlspec") from exc
+    raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
 
 __all__ = (
     "SQLSPEC_PLUGIN_PRIORITY",
@@ -603,7 +603,7 @@ def create_sqlspec_plugin(
 
 def _load_litestar_sqlspec_plugin() -> type[Any]:
     """Lazily resolve ``sqlspec.extensions.litestar.SQLSpecPlugin`` requiring the ``litestar`` extra."""
-    mod = ensure_module("sqlspec.extensions.litestar", package="litestar", extra="litestar")
+    mod = ensure_module("sqlspec.extensions.litestar", package="litestar")
     return cast("type[Any]", mod.SQLSpecPlugin)
 
 

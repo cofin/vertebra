@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 
     from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
 else:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk", extra="adk")
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 __all__ = (
     "JULIAN_EPOCH",

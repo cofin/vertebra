@@ -22,7 +22,7 @@ def create_shm_mcp_task_config(
     poll_interval_ms: int = 1_000,
 ) -> MCPTaskConfig:
     """Create an MCPTaskConfig backed by Vertebra ResponseCacheStore."""
-    litestar_mcp_mod = ensure_module("litestar_mcp", extra="mcp")
+    litestar_mcp_mod = ensure_module("litestar_mcp", package="litestar-mcp")
     resolved_store = store if store is not None else litestar_store.ResponseCacheStore()
     return cast(
         "MCPTaskConfig",

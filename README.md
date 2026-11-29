@@ -24,7 +24,7 @@ Vertebra combines a Rust HTTP server, a typed Python web framework, database and
 uv add vertebra-core
 ```
 
-Add optional extras (such as `[postgres]`, `[storage]`, or `[litestar]`) as needed — see the [installation guide](https://cofin.github.io/vertebra/getting-started/installation/) for the full list.
+Add optional extras (such as `[postgres]`, `[storage]`, or `[redis]`) as needed — see the [installation guide](https://cofin.github.io/vertebra/getting-started/installation/) for the full list.
 
 ## Run an Existing App
 

@@ -199,19 +199,16 @@ class OracleSyncConfig(
         "vertebra.extensions.sqlspec.adapters.oracle.adk",
         "OracleSyncADKStore",
         package="google-adk",
-        extra="adk",
     )
     adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
         "vertebra.extensions.sqlspec.adapters.oracle.adk",
         "OracleSyncADKMemoryStore",
         package="google-adk",
-        extra="adk",
     )
     adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
         "vertebra.extensions.sqlspec.adapters.oracle.adk",
         "OracleSyncADKArtifactStore",
         package="google-adk",
-        extra="adk",
     )
     events_store_class: ClassVar[type[Any] | None] = OracleEventQueueStore
     events_backend_class: ClassVar[type[OracleSyncEventsBackend]] = OracleSyncEventsBackend
@@ -219,7 +216,6 @@ class OracleSyncConfig(
         "vertebra.extensions.sqlspec.adapters.oracle.litestar",
         "OracleLitestarStore",
         package="litestar",
-        extra="litestar",
     )
 
     def __init__(
@@ -302,19 +298,16 @@ class OracleAsyncConfig(
         "vertebra.extensions.sqlspec.adapters.oracle.adk",
         "OracleAsyncADKStore",
         package="google-adk",
-        extra="adk",
     )
     adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
         "vertebra.extensions.sqlspec.adapters.oracle.adk",
         "OracleAsyncADKMemoryStore",
         package="google-adk",
-        extra="adk",
     )
     adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
         "vertebra.extensions.sqlspec.adapters.oracle.adk",
         "OracleAsyncADKArtifactStore",
         package="google-adk",
-        extra="adk",
     )
     events_store_class: ClassVar[type[Any] | None] = OracleEventQueueStore
     events_backend_class: ClassVar[type[OracleAsyncEventsBackend]] = OracleAsyncEventsBackend
@@ -322,7 +315,6 @@ class OracleAsyncConfig(
         "vertebra.extensions.sqlspec.adapters.oracle.litestar",
         "OracleLitestarStore",
         package="litestar",
-        extra="litestar",
     )
 
     def __init__(

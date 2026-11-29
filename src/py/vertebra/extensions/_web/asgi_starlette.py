@@ -379,8 +379,8 @@ def mount_starlette_docs_routes(
         return rendered
 
     if require_starlette:
-        routing_mod: Any = ensure_module("starlette.routing", package="starlette", extra="starlette")
-        responses_mod: Any = ensure_module("starlette.responses", package="starlette", extra="starlette")
+        routing_mod: Any = ensure_module("starlette.routing", package="starlette")
+        responses_mod: Any = ensure_module("starlette.responses", package="starlette")
     else:
         routing_mod = import_optional("starlette.routing")
         responses_mod = import_optional("starlette.responses")

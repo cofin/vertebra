@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
     from vertebra.extensions.sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
 else:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk", extra="adk")
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 type StoredSessionRecord = StoredSession
 type StoredEventRecord = StoredEvent

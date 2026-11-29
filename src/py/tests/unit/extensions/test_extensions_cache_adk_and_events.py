@@ -700,7 +700,7 @@ def test_postgres_adk_stores_subclass_upstream_and_require_google_adk() -> None:
         "try:\n"
         "    import vertebra.extensions.sqlspec.adapters.postgres.adk\n"
         "except MissingDependencyError as exc:\n"
-        "    assert exc.install_package == 'vertebra-core[adk]'\n"
+        "    assert exc.install_package == 'google-adk'\n"
         "else:\n"
         "    raise AssertionError('Expected MissingDependencyError when google.adk is absent')\n"
     )
@@ -1154,7 +1154,7 @@ def test_oracle_adk_stores_subclass_upstream_and_require_google_adk() -> None:
         "try:\n"
         "    import vertebra.extensions.sqlspec.adapters.oracle.adk\n"
         "except MissingDependencyError as exc:\n"
-        "    assert exc.install_package == 'vertebra-core[adk]'\n"
+        "    assert exc.install_package == 'google-adk'\n"
         "else:\n"
         "    raise AssertionError('Expected MissingDependencyError when google.adk is absent')\n"
     )

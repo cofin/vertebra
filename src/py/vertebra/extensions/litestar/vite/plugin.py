@@ -65,7 +65,7 @@ _CACHED_VITE_PLUGIN_CLS: type[Any] | None = None
 def _get_bundler_vite_plugin_cls() -> type[BundlerVitePlugin]:
     global _CACHED_VITE_PLUGIN_CLS
     if _CACHED_VITE_PLUGIN_CLS is None:
-        vite_mod = ensure_module("litestar_vite", extra="vite")
+        vite_mod = ensure_module("litestar_vite", package="litestar-vite")
         base_cls: Any = vite_mod.VitePlugin
 
         def __init__(
@@ -115,7 +115,7 @@ class _StaticBeforeRequestHook:
             else path.lstrip("/")
         )
         if is_protected_build_metadata_path(rel_path) or is_protected_build_metadata_path(path):
-            response_mod = ensure_module("litestar.response", extra="litestar")
+            response_mod = ensure_module("litestar.response", package="litestar")
             return response_mod.Response(content=b"", status_code=404, media_type="text/plain")
         return None
 
@@ -152,8 +152,8 @@ def create_vite_plugin(
     if config is not None:
         return plugin_cls(config, client_aliases=aliases)
 
-    vite_mod = ensure_module("litestar_vite", extra="vite")
-    paths_mod = ensure_module("litestar_vite.config._paths", extra="vite")
+    vite_mod = ensure_module("litestar_vite", package="litestar-vite")
+    paths_mod = ensure_module("litestar_vite.config._paths", package="litestar-vite")
     resolved_config = vite_mod.ViteConfig(
         paths=paths_mod.PathConfig(
             bundle_dir=Path(bundle_dir),

@@ -99,7 +99,7 @@ def attach_vite(
     bridge_name: str = "default",
 ) -> ViteAssetBridge:
     """Attach a ``ViteAssetBridge`` to a Flask app and register Jinja2 template helpers."""
-    ensure_module("flask", extra="flask")
+    ensure_module("flask", package="flask")
     bridge = ViteAssetBridge(config or ViteConfig())
     register_vite_bridge(bridge.bridge, name=bridge_name)
     setattr(app, attribute, bridge)

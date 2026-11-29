@@ -41,7 +41,7 @@ try:
     from sqlspec.storage.backends.base import ObjectStoreBase
     from sqlspec.storage.registry import StorageRegistry
 except ImportError as exc:
-    raise MissingDependencyError("sqlspec", install_package="sqlspec", extra="sqlspec") from exc
+    raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -897,7 +897,7 @@ class ObjectStoreRegistry(StorageRegistry):
 def get_object_store_registry() -> ObjectStoreRegistry:
     """Return the shared `ObjectStoreRegistry` delegating global aliases to SQLSpec's `storage_registry`."""
     global _OBJECT_STORE_REGISTRY
-    reg_mod = ensure_module("sqlspec.storage.registry", package="sqlspec", extra="sqlspec")
+    reg_mod = ensure_module("sqlspec.storage.registry", package="sqlspec")
     ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
     if _OBJECT_STORE_REGISTRY is None:
         _OBJECT_STORE_REGISTRY = ObjectStoreRegistry(fallback_registry=reg_mod.storage_registry)
@@ -920,7 +920,7 @@ def register_storage_alias(
     instance alias via SQLSpec's public `StorageRegistry.register_alias(..., backend=instance)` contract
     so signing keys, credentials, endpoints, and in-memory state are preserved.
     """
-    reg_mod = ensure_module("sqlspec.storage.registry", package="sqlspec", extra="sqlspec")
+    reg_mod = ensure_module("sqlspec.storage.registry", package="sqlspec")
     ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
 
     targets = [registry] if registry is not None else [get_object_store_registry(), reg_mod.storage_registry]

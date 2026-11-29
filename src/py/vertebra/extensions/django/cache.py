@@ -29,7 +29,7 @@ __all__ = ("CacheBackend",)
 def __getattr__(name: str) -> Any:
     """Lazily resolve optional Django BaseCache classes on demand."""
     if name == "BaseCache":
-        return ensure_module("django.core.cache.backends.base", package="django", extra="django").BaseCache
+        return ensure_module("django.core.cache.backends.base", package="django").BaseCache
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 
@@ -57,7 +57,7 @@ class CacheBackend(_BaseCache):
     def __init__(self, server: str = "", params: Mapping[str, Any] | None = None) -> None:
         """Initialize CacheBackend with server location URL and Django params."""
         if _cache_base_module is None:
-            ensure_module("django.core.cache.backends.base", package="django", extra="django")
+            ensure_module("django.core.cache.backends.base", package="django")
         cfg = dict(params or {})
         super().__init__(cfg)
         raw_timeout = cfg.get("timeout", cfg.get("TIMEOUT", 300))

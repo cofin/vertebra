@@ -31,7 +31,6 @@ except ImportError as exc:
     raise MissingDependencyError(
         "advanced-alchemy",
         install_package="advanced-alchemy",
-        extra="alchemy",
     ) from exc
 
 if TYPE_CHECKING:

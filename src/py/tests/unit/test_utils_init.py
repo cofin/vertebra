@@ -80,25 +80,24 @@ def test_framework_channels_and_stores_do_not_import_litestar_extension() -> Non
 
 
 @pytest.mark.parametrize(
-    ("module_name", "extra_name", "loader_fn"),
+    ("module_name", "expected_dist", "loader_fn"),
     [
-        ("numpy", "numpy", ensure_numpy),
+        ("numpy", "vertebra-core[numpy]", ensure_numpy),
         ("pandas", "pandas", ensure_pandas),
     ],
 )
-def test_optional_array_loaders_surface_extra_hints(
+def test_optional_array_loaders_surface_install_hints(
     monkeypatch: pytest.MonkeyPatch,
     module_name: str,
-    extra_name: str,
+    expected_dist: str,
     loader_fn: Any,
 ) -> None:
-    """ensure_numpy and ensure_pandas include matching [extra] hints in MissingDependencyError."""
+    """ensure_numpy names the numpy extra, and ensure_pandas names pandas, which the app installs."""
     monkeypatch.setitem(sys.modules, module_name, None)
     reset_dependency_cache(module_name)
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
             loader_fn()
-        expected_dist = f"vertebra-core[{extra_name}]"
         assert exc_info.value.install_package == expected_dist
         assert expected_dist in exc_info.value.hint
     finally:
@@ -106,27 +105,26 @@ def test_optional_array_loaders_surface_extra_hints(
 
 
 @pytest.mark.parametrize(
-    ("attr_name", "module_name", "extra_name"),
+    ("attr_name", "module_name", "expected_dist"),
     [
         ("BaseModel", "pydantic", "pydantic"),
-        ("ndarray", "numpy", "numpy"),
-        ("Table", "pyarrow", "arrow"),
+        ("ndarray", "numpy", "vertebra-core[numpy]"),
+        ("Table", "pyarrow", "vertebra-core[arrow]"),
     ],
 )
-def test_typing_lazy_attributes_raise_with_extra_hints(
+def test_typing_lazy_attributes_raise_with_install_hints(
     monkeypatch: pytest.MonkeyPatch,
     attr_name: str,
     module_name: str,
-    extra_name: str,
+    expected_dist: str,
 ) -> None:
-    """Lazy attributes on vertebra.typing raise MissingDependencyError naming their extra."""
+    """Lazy attributes on vertebra.typing raise MissingDependencyError naming what to install."""
     monkeypatch.delitem(vertebra.typing.__dict__, attr_name, raising=False)
     monkeypatch.setitem(sys.modules, module_name, None)
     reset_dependency_cache(module_name)
     try:
         with pytest.raises(MissingDependencyError) as exc_info:
             getattr(vertebra.typing, attr_name)
-        expected_dist = f"vertebra-core[{extra_name}]"
         assert exc_info.value.install_package == expected_dist
         assert expected_dist in exc_info.value.hint
     finally:

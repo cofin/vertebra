@@ -214,8 +214,8 @@ def test_missing_dependency_error_on_missing_security(monkeypatch: pytest.Monkey
     """Verify MissingDependencyError with extra='security' when litestar_security is absent."""
     monkeypatch.setattr("vertebra.utils.module_loader.import_optional", lambda name: None)
     with pytest.raises(MissingDependencyError) as exc_info:
-        ensure_module("litestar_security", extra="security")
-    assert "security" in exc_info.value.install_package
+        ensure_module("litestar_security", package="litestar-security")
+    assert exc_info.value.install_package == "litestar-security"
 
 
 def test_rate_limit_guard_on_litestar_route() -> None:

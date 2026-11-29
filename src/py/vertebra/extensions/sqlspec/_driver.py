@@ -78,7 +78,7 @@ try:
         UniqueViolationError,
     )
 except ImportError as exc:
-    raise MissingDependencyError("sqlspec", install_package="sqlspec", extra="sqlspec") from exc
+    raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -852,7 +852,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         factory = self.storage_pipeline_factory
         if factory is not None:
             return cast("SyncStoragePipeline", factory())
-        pipeline_mod = ensure_module("sqlspec.storage.pipeline", package="sqlspec", extra="sqlspec")
+        pipeline_mod = ensure_module("sqlspec.storage.pipeline", package="sqlspec")
         storage_mod = ensure_module("vertebra.extensions.sqlspec.storage")
         return cast(
             "SyncStoragePipeline",
@@ -1335,7 +1335,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
         factory = self.storage_pipeline_factory
         if factory is not None:
             return cast("AsyncStoragePipeline", factory())
-        pipeline_mod = ensure_module("sqlspec.storage.pipeline", package="sqlspec", extra="sqlspec")
+        pipeline_mod = ensure_module("sqlspec.storage.pipeline", package="sqlspec")
         storage_mod = ensure_module("vertebra.extensions.sqlspec.storage")
         return cast(
             "AsyncStoragePipeline",

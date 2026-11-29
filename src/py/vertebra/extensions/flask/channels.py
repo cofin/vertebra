@@ -198,7 +198,7 @@ def attach_channels(
     **kwargs: Any,
 ) -> ChannelsBackend:
     """Attach ChannelsBackend to Flask app.extensions."""
-    ensure_module("flask", extra="flask")
+    ensure_module("flask", package="flask")
     resolved = backend if backend is not None else ChannelsBackend(**kwargs)
     extensions = getattr(app, "extensions", None)
     if extensions is not None and isinstance(extensions, dict):

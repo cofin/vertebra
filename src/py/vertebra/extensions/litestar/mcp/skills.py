@@ -43,7 +43,7 @@ class ObjectStoreSkillSource:
         max_bytes_per_skill: int = 16_777_216,
     ) -> None:
         """Initialize an index over the configured object storage key prefix."""
-        module = ensure_module("litestar_mcp", extra="mcp")
+        module = ensure_module("litestar_mcp", package="litestar-mcp")
         self._integrity_error = module.SkillIntegrityError
         self._store = store
         self._prefix = prefix.strip("/")

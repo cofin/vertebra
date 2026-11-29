@@ -529,7 +529,7 @@ def _get_store_class(name: str) -> type[Any]:
     if cached is not None:
         return cached
 
-    base_mod = ensure_module("litestar.stores.base", extra="litestar")
+    base_mod = ensure_module("litestar.stores.base", package="litestar")
     litestar_store = base_mod.Store
 
     impl_map: dict[str, type[Any]] = {

@@ -84,8 +84,8 @@ def mount_mcp_routes(
 
     routes = getattr(app, "routes", None)
     if isinstance(routes, list):
-        routing_mod = ensure_module("starlette.routing", package="starlette", extra="starlette")
-        responses_mod = ensure_module("starlette.responses", package="starlette", extra="starlette")
+        routing_mod = ensure_module("starlette.routing", package="starlette")
+        responses_mod = ensure_module("starlette.responses", package="starlette")
         existing_paths = {getattr(r, "path", None) for r in routes}
 
         if resolved_config.path not in existing_paths:

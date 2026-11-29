@@ -17,9 +17,7 @@ if TYPE_CHECKING:
 else:
     _BaseBigQueryDialect = ensure_module(
         "sqlalchemy_bigquery",
-        package="vertebra-core[sqlalchemy-gcp]",
-        extra="sqlalchemy-gcp",
-        install_package="vertebra-core[sqlalchemy-gcp]",
+        package="sqlalchemy-bigquery",
     ).BigQueryDialect
 
 __all__ = (

@@ -16,9 +16,7 @@ if TYPE_CHECKING:
         DatabaseWrapper as DjangoSQLiteDatabaseWrapper,
     )
 else:
-    DjangoSQLiteDatabaseWrapper = ensure_module(
-        "django.db.backends.sqlite3.base", package="django", extra="django"
-    ).DatabaseWrapper
+    DjangoSQLiteDatabaseWrapper = ensure_module("django.db.backends.sqlite3.base", package="django").DatabaseWrapper
 
 __all__ = ("DatabaseWrapper",)
 
@@ -26,7 +24,7 @@ __all__ = ("DatabaseWrapper",)
 def __getattr__(name: str) -> Any:
     """Lazily resolve optional Django SQLite3 backend classes on demand."""
     if name == "DjangoSQLiteDatabaseWrapper":
-        return ensure_module("django.db.backends.sqlite3.base", package="django", extra="django").DatabaseWrapper
+        return ensure_module("django.db.backends.sqlite3.base", package="django").DatabaseWrapper
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 

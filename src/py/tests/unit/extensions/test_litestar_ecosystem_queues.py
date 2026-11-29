@@ -646,18 +646,18 @@ def test_missing_dependency_error_on_missing_queues(monkeypatch: pytest.MonkeyPa
     """Verify MissingDependencyError with extra='queues' when litestar_queues is absent."""
     monkeypatch.setattr("vertebra.utils.module_loader.import_optional", lambda name: None)
     with pytest.raises(MissingDependencyError) as exc_info:
-        ensure_module("litestar_queues", package="litestar-queues", extra="queues")
-    assert "queues" in exc_info.value.install_package
+        ensure_module("litestar_queues", package="litestar-queues")
+    assert exc_info.value.install_package == "litestar-queues"
 
     with pytest.raises(MissingDependencyError) as shm_cfg_exc:
         create_shm_queue_config()
     assert shm_cfg_exc.value.package == "litestar-queues"
-    assert shm_cfg_exc.value.install_package == "vertebra-core[queues]"
+    assert shm_cfg_exc.value.install_package == "litestar-queues"
 
     with pytest.raises(MissingDependencyError) as shm_exec_exc:
         SHMExecutionBackend()
     assert shm_exec_exc.value.package == "litestar-queues"
-    assert shm_exec_exc.value.install_package == "vertebra-core[queues]"
+    assert shm_exec_exc.value.install_package == "litestar-queues"
 
 
 def test_shm_queue_backend_inherits_base_queue_backend_directly() -> None:

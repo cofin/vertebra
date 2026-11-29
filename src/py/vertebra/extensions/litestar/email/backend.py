@@ -96,7 +96,7 @@ class _NativeTransport:
         headers: dict[str, str] | None = None,
     ) -> _NativeResponse:
         """POST raw bytes, or a JSON document with a JSON content type."""
-        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email", extra="email")
+        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email")
         if data is not None or files is not None:
             msg = "The native transport sends JSON or raw bytes"
             raise NotImplementedError(msg)
@@ -138,7 +138,7 @@ class _SESEmailBackendImpl:
         default_from_name: str | None = None,
     ) -> None:
         """Initialize the SES email backend with optional configuration."""
-        base_mod = ensure_module("litestar_email.backends.base", package="litestar-email", extra="email")
+        base_mod = ensure_module("litestar_email.backends.base", package="litestar-email")
         base_mod.BaseEmailBackend.__init__(
             self,
             fail_silently=fail_silently,
@@ -158,7 +158,7 @@ class _SESEmailBackendImpl:
         if self._transport is not None:
             return False
 
-        trans_mod = ensure_module("litestar_email.transports", package="litestar-email", extra="email")
+        trans_mod = ensure_module("litestar_email.transports", package="litestar-email")
         selected = self._config.http_transport
         transport = trans_mod.get_transport(_NativeTransport if selected == "native" else selected)
         self._transport = transport
@@ -181,7 +181,7 @@ class _SESEmailBackendImpl:
         if not messages:
             return 0
 
-        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email", extra="email")
+        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email")
         new_connection = await self.open()
 
         try:
@@ -210,7 +210,7 @@ class _SESEmailBackendImpl:
             msg = "SES transport not initialized"
             raise RuntimeError(msg)
 
-        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email", extra="email")
+        exc_mod = ensure_module("litestar_email.exceptions", package="litestar-email")
         if getattr(message, "attachments", None):
             msg = (
                 "Amazon SES backend does not support attachments via Simple content type. Use SMTP backend or raw MIME."
@@ -307,7 +307,7 @@ def __getattr__(name: str) -> Any:
     global _CACHED_SES_BACKEND_CLS
     if name == "SESEmailBackend":
         if _CACHED_SES_BACKEND_CLS is None:
-            base_mod = ensure_module("litestar_email.backends.base", package="litestar-email", extra="email")
+            base_mod = ensure_module("litestar_email.backends.base", package="litestar-email")
             base_cls = base_mod.BaseEmailBackend
             _CACHED_SES_BACKEND_CLS = type(
                 "SESEmailBackend",

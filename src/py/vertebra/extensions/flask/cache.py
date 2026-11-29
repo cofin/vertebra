@@ -329,7 +329,7 @@ class _FlaskCachingBackendImpl:
         store: SyncCacheStore | None = None,
         capacity: int = 2048,
     ) -> None:
-        base_mod = ensure_module("flask_caching.backends.base", package="flask-caching", extra="flask")
+        base_mod = ensure_module("flask_caching.backends.base", package="flask-caching")
         base_mod.BaseCache.__init__(
             self,
             default_timeout=default_timeout,
@@ -572,7 +572,7 @@ def __getattr__(name: str) -> Any:
     global _CACHED_BACKEND_CLS
     if name == "FlaskCachingBackend":
         if _CACHED_BACKEND_CLS is None:
-            base_mod = ensure_module("flask_caching.backends.base", package="flask-caching", extra="flask")
+            base_mod = ensure_module("flask_caching.backends.base", package="flask-caching")
             base_cls = base_mod.BaseCache
             _CACHED_BACKEND_CLS = type(
                 "FlaskCachingBackend",

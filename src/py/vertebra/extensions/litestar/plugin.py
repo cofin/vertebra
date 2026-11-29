@@ -116,7 +116,7 @@ class VertebraPlugin:
             mcp_mod = import_optional("litestar_mcp")
             litestar_mcp_cls = getattr(mcp_mod, "LitestarMCP", None) if mcp_mod is not None else None
             if litestar_mcp_cls is None:
-                raise MissingDependencyError("litestar-mcp", extra="mcp")
+                raise MissingDependencyError("litestar-mcp")
             configure_app_mcp(app_config, self._config.mcp_config)
 
         if self._config.a2a_config is not None:

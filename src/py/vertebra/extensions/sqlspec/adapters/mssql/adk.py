@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 
     from vertebra.extensions.sqlspec.adapters.mssql.config import MSSQLAsyncConfig, MSSQLSyncConfig
 else:
-    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk", extra="adk")
+    ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
 
 __all__ = (
     "MSSQLADKConfig",

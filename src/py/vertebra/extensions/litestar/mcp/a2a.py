@@ -27,6 +27,6 @@ class LitestarA2AMount(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def build_plugin(self) -> LitestarA2A:
         """Use Litestar's native SSE transport with the application's SDK handler."""
-        ensure_module("litestar_mcp", package="litestar-mcp", extra="mcp")
+        ensure_module("litestar_mcp", package="litestar-mcp")
         module = ensure_module("litestar_mcp.a2a.plugin", package="a2a-sdk", extra="a2a")
         return cast("LitestarA2A", module.LitestarA2A(self.agent_card, self.request_handler, self.config))
