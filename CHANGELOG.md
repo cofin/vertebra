@@ -2,7 +2,7 @@
 
 All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
-## Unreleased
+## 0.6.0
 
 ### Added
 

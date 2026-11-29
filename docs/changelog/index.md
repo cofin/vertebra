@@ -2,7 +2,7 @@
 
 All notable changes to Vertebra are documented on this page.
 
-## Unreleased
+## 0.6.0
 
 ### Added
 
