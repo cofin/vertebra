@@ -202,3 +202,32 @@ def test_non_dict_header_mappings_use_the_full_parser() -> None:
     recorder = AgentTelemetryRecorder()
     with recorder.span_rpc("a2a", "GetTask", headers=MappingProxyType({"TRACEPARENT": _PARENT})) as ctx:
         assert ctx.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
+def test_otel_without_a_provider_records_native_spans_under_the_active_otel_span() -> None:
+    """With no tracer provider installed, spans skip the SDK yet follow an attached OTel span."""
+    trace = pytest.importorskip("opentelemetry.trace")
+    if not isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
+        pytest.skip("a global tracer provider is installed")
+    recorder = AgentTelemetryRecorder(emit_otel=True)
+    assert recorder._otel is not None and not recorder._otel.provider_ready()
+    upstream = trace.SpanContext(
+        trace_id=0x4BF92F3577B34DA6A3CE929D0E0E4736,
+        span_id=0x00F067AA0BA902B7,
+        is_remote=True,
+        trace_flags=trace.TraceFlags(1),
+    )
+    with (
+        trace.use_span(trace.NonRecordingSpan(upstream)),
+        recorder.span_tool("lookup", "call-1") as outer,
+        recorder.span_rpc("mcp", "tools/call") as inner,
+    ):
+        assert trace.get_current_span().get_span_context() is upstream
+    with recorder.span_tool("root", "call-2") as root:
+        pass
+    spans = recorder.span_exporter.get_spans()
+    assert [span.name for span in spans] == ["mcp.rpc.tools/call", "gen_ai.tool.lookup", "gen_ai.tool.root"]
+    assert outer.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert spans[1].parent_span_id == "00f067aa0ba902b7"
+    assert spans[0].parent_span_id == outer.span_id and inner.trace_id == outer.trace_id
+    assert spans[2].parent_span_id is None and _HEX32.fullmatch(root.trace_id)

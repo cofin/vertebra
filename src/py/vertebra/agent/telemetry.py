@@ -11,7 +11,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import msgspec
 
@@ -46,7 +46,14 @@ from vertebra.telemetry.genai import (
     parse_w3c_trace_context,
 )
 from vertebra.telemetry.logger import LogSink
-from vertebra.telemetry.otel import GenAiMetricSample, GenAiRecorder, SpanData, SpanExporter, TraceContext
+from vertebra.telemetry.otel import (
+    _ACTIVE_TRACE_CTX,
+    GenAiMetricSample,
+    GenAiRecorder,
+    SpanData,
+    SpanExporter,
+    TraceContext,
+)
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -64,8 +71,9 @@ type _AuditRecord = tuple[str, str, str, str | None, int, str, float, dict[str, 
 
 _STATUS_CODES: dict[str, int] = {"ok": 200, "error": 500, "cancelled": 499}
 _AUDIT_BACKLOG = 8192
-_current_trace = TraceContext.current
-_bind_trace = TraceContext.set_current
+_current_trace = _ACTIVE_TRACE_CTX.get
+_bind_trace = _ACTIVE_TRACE_CTX.set
+_UNKNOWN_PROVIDER: Final = object()
 _RPC_NAMES: dict[str, dict[str, tuple[str, dict[str, str]]]] = {"a2a": {}, "mcp": {}}
 
 
@@ -218,7 +226,8 @@ class AgentTelemetryRecorder:
             if len(names) < 1024:
                 names[method] = cached
         name, template = cached
-        return _Span(self, name, dict(template), _remote_parent(headers, params), "SERVER", None, None)
+        remote = _remote_parent(headers, params) if headers or params else None
+        return _Span(self, name, dict(template), remote, "SERVER", None, None)
 
     def span_tool(
         self,
@@ -412,6 +421,13 @@ class _OpenTelemetry:
         self._trace = ensure_module("opentelemetry.trace", package="opentelemetry-api", extra="opentelemetry")
         metrics = ensure_module("opentelemetry.metrics", package="opentelemetry-api", extra="opentelemetry")
         self._tracer: Tracer = self._trace.get_tracer("vertebra.agent", tracer_provider=tracer_provider)
+        self._get_current_span: Callable[[], Span] = self._trace.get_current_span
+        self._placeholder_providers = (self._trace.ProxyTracerProvider, self._trace.NoOpTracerProvider)
+        self._follows_global = tracer_provider is None or isinstance(tracer_provider, self._trace.ProxyTracerProvider)
+        self._ready = not self._follows_global and not isinstance(tracer_provider, self._trace.NoOpTracerProvider)
+        if self._follows_global:
+            self._trace.get_tracer_provider()
+            self.provider_ready()
         meter = metrics.get_meter("vertebra.agent", meter_provider=meter_provider)
         name = "gen_ai.client.inference"
         self._duration = meter.create_histogram(f"{name}.duration", unit="s")
@@ -441,8 +457,33 @@ class _OpenTelemetry:
             trace_flags=int(context.trace_flags),
         )
 
+    def provider_ready(self) -> bool:
+        """Return whether spans reach a real tracer provider.
+
+        An explicit provider is resolved at construction. Without one the tracer follows the global
+        provider, which OpenTelemetry sets at most once, so the answer is cached once it turns true.
+        Until then the check reads the module's provider slot (resolved from the environment by the
+        first ``get_tracer_provider`` call at construction), and the SDK span, its activation, and
+        its finish are skipped: the no-op tracer would return the parent's span context, which
+        yields the same native child context.
+        """
+        if self._ready:
+            return True
+        if not self._follows_global:
+            return False
+        trace = self._trace
+        provider = trace.__dict__.get("_TRACER_PROVIDER", _UNKNOWN_PROVIDER)
+        if provider is None:
+            return False
+        if provider is _UNKNOWN_PROVIDER:
+            provider = trace.get_tracer_provider()
+        if isinstance(provider, self._placeholder_providers):
+            return False
+        self._ready = True
+        return True
+
     def current(self) -> TraceContext | None:
-        return self.to_native_context(self._trace.get_current_span().get_span_context())
+        return self.to_native_context(self._get_current_span().get_span_context())
 
     def start_span(self, name: str, kind: str, parent: TraceContext | None, is_remote: bool, start_ns: int) -> Span:
         context = None
@@ -558,17 +599,22 @@ class _Span:
             self._sdk_span: Span | None = None
             self._sdk_scope: AbstractContextManager[Span | None] | None = None
             self._sdk_start_ns = 0
-            with suppress(Exception):
-                parent = parent or otel.current()
-                self._sdk_start_ns = time.time_ns()
-                sdk_span = self._sdk_span = otel.start_span(
-                    self._export_name or self._name, self._kind, parent, remote is not None, self._sdk_start_ns
-                )
-                ctx = otel.to_native_context(sdk_span.get_span_context())
-                if ctx is not None and ctx != parent:
-                    self._sdk_scope = otel.activate_span(sdk_span)
-                else:
-                    ctx = None
+            if not otel.provider_ready():
+                if parent is None:
+                    with suppress(Exception):
+                        parent = otel.current()
+            else:
+                with suppress(Exception):
+                    parent = parent or otel.current()
+                    self._sdk_start_ns = time.time_ns()
+                    sdk_span = self._sdk_span = otel.start_span(
+                        self._export_name or self._name, self._kind, parent, remote is not None, self._sdk_start_ns
+                    )
+                    ctx = otel.to_native_context(sdk_span.get_span_context())
+                    if ctx is not None and ctx != parent:
+                        self._sdk_scope = otel.activate_span(sdk_span)
+                    else:
+                        ctx = None
         if ctx is None:
             if parent is not None:
                 ctx = TraceContext(
@@ -590,6 +636,7 @@ class _Span:
 
     def __exit__(self, exc_type: type[BaseException] | None, error: BaseException | None, traceback: Any) -> None:
         recorder = self._recorder
+        otel = recorder._otel
         start_ns = self._start_ns
         duration_ns = time.perf_counter_ns() - start_ns
         outcome = "ok" if error is None else recorder._outcome(error)
@@ -632,10 +679,9 @@ class _Span:
                         recorder._flush_backlog(backlog, recorder._log_sink)
             finally:
                 _bind_trace(self._old)
-                sdk_span = self._sdk_span if recorder._otel is not None else None
-                if sdk_span is not None and recorder._otel is not None:
+                if otel is not None and (sdk_span := self._sdk_span) is not None:
                     with suppress(Exception):
-                        recorder._otel.finish_span(sdk_span, attributes, outcome, self._sdk_start_ns + duration_ns)
+                        otel.finish_span(sdk_span, attributes, outcome, self._sdk_start_ns + duration_ns)
         finally:
-            if recorder._otel is not None and self._sdk_scope is not None:
+            if otel is not None and self._sdk_scope is not None:
                 self._sdk_scope.__exit__(exc_type, error, traceback)
