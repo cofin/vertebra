@@ -25,7 +25,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
-from tests.unit.extensions.shm_test_support import read_shm_bytes, shm_exists
+from tests.unit.shm_test_support import read_shm_bytes, shm_exists
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import (
     AsyncSHMBrokerTransport,

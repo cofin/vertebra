@@ -18,7 +18,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.unit.extensions.shm_test_support import shm_exists, unique_shm_name
+from tests.unit.shm_test_support import shm_exists, unique_shm_name
 from vertebra._vertebra import LeaseBroker, StatementCache
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions import alchemy as alchemy_pkg

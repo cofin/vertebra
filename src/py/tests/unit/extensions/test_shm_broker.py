@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from tests.unit.extensions.shm_test_support import read_shm_bytes, shm_exists
+from tests.unit.shm_test_support import read_shm_bytes, shm_exists
 from vertebra._vertebra import (
     ArrowCursor,
     BrokerAttachClient,

@@ -19,7 +19,7 @@ import pytest
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-from tests.unit.extensions.shm_test_support import unique_shm_name
+from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import (
     BrokerEngineRegistry,
     DatabaseError,

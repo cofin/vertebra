@@ -9,11 +9,12 @@ import sys
 import threading
 import time
 import types
-from pathlib import Path
+import uuid
 from typing import Any
 
 import pytest
 
+from tests.unit.shm_test_support import shm_exists, write_shm_bytes
 from vertebra._vertebra import VectorBatchView
 from vertebra.embeddings import (
     MODEL_CATALOG,
@@ -28,10 +29,34 @@ from vertebra.embeddings import (
     get_model_spec,
     list_model_specs,
 )
+from vertebra.embeddings import _broker as broker_module
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 _LENGTH_BACKEND_TARGET = "tests.unit.embeddings.test_embedding_broker:build_length_backend"
 _FASTEMBED_BACKEND_TARGET = "vertebra.embeddings._local:FastEmbedder.build_backend"
+
+
+def _record_broker_shm_names(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every `/vtb-qvec-*` segment name the broker generates.
+
+    POSIX shared memory cannot be enumerated on macOS, so tests track generated names and probe
+    each one through ``shm_open`` instead of listing ``/dev/shm``.
+
+    Args:
+        monkeypatch: Fixture used to swap the broker module's ``uuid`` reference.
+
+    Returns:
+        A live list of segment names, appended as the broker generates them.
+    """
+    names: list[str] = []
+
+    def _recording_uuid4() -> uuid.UUID:
+        value = uuid.uuid4()
+        names.append(f"/vtb-qvec-{os.getpid()}-{value.hex[:10]}")
+        return value
+
+    monkeypatch.setattr(broker_module, "uuid", types.SimpleNamespace(uuid4=_recording_uuid4))
+    return names
 
 
 def build_length_backend(scale: float = 1.0) -> BackendInferenceCallable:
@@ -514,14 +539,11 @@ def test_embedding_broker_multi_loop_thread_isolation() -> None:
 
 @pytest.mark.anyio
 async def test_embedding_broker_sidecar_shm_cleanup_and_crash_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sidecar execution unlinks /dev/shm/vtb-qvec-* segments on success, errors, and EOF crash recovery."""
-    shm_prefix = f"vtb-qvec-{os.getpid()}-"
+    """Sidecar execution unlinks vtb-qvec-* shared-memory segments on success, errors, and EOF crash recovery."""
+    generated_names = _record_broker_shm_names(monkeypatch)
 
     def _current_pid_shm_entries() -> list[str]:
-        shm_dir = Path("/dev/shm")
-        if not shm_dir.is_dir():
-            return []
-        return [p.name for p in shm_dir.iterdir() if p.name.startswith(shm_prefix)]
+        return [name for name in generated_names if shm_exists(name)]
 
     healthy = EmbeddingBroker(
         dimensions=4,
@@ -578,7 +600,7 @@ async def test_embedding_broker_sidecar_shm_cleanup_and_crash_recovery(monkeypat
                     rest = text[idx + len(marker) :]
                     seg = rest.split('"', 1)[0]
                     self._holder.append(seg)
-                    Path(f"/dev/shm/{seg.lstrip('/')}").write_bytes(b"stale-shm")
+                    write_shm_bytes(seg, b"stale-shm")
 
             async def drain(self) -> None:
                 return None
@@ -609,10 +631,12 @@ async def test_embedding_broker_sidecar_shm_cleanup_and_crash_recovery(monkeypat
         with pytest.raises(RuntimeError, match="terminated unexpectedly"):
             await failing.submit_batch_in_subprocess(["boom"])
         assert created_segments
-        assert not Path(f"/dev/shm/{created_segments[0].lstrip('/')}").exists()
+        assert not shm_exists(created_segments[0])
     finally:
         monkeypatch.undo()
         await failing.close()
+
+    generated_names = _record_broker_shm_names(monkeypatch)
 
     real_error_broker = EmbeddingBroker(
         dimensions=4,
@@ -694,9 +718,11 @@ def test_gemma_embedder_precision_validation_and_fastembed_forwarding(
 
 
 @pytest.mark.anyio
-async def test_embedding_broker_sidecar_cancellation_kills_stale_pipe_and_recovers() -> None:
+async def test_embedding_broker_sidecar_cancellation_kills_stale_pipe_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Cancelling submit_batch_in_subprocess mid-readline kills the sidecar so the next request gets its own vectors."""
-    shm_prefix = f"vtb-qvec-{os.getpid()}-"
+    generated_names = _record_broker_shm_names(monkeypatch)
     broker = EmbeddingBroker(
         dimensions=4,
         config=EmbeddingBrokerConfig(isolate_gil_subprocess=True, coalesce_window_ms=0.0),
@@ -723,8 +749,7 @@ async def test_embedding_broker_sidecar_cancellation_kills_stale_pipe_and_recove
         assert second_proc is not None and second_proc.pid != first_pid
         expected_norm = math.sqrt(5.0)
         assert recovered.to_list() == [pytest.approx([2.0 / expected_norm, 1.0 / expected_norm, 0.0, 0.0], rel=1e-5)]
-        shm_dir = Path("/dev/shm")
-        if shm_dir.is_dir():
-            assert [p.name for p in shm_dir.iterdir() if p.name.startswith(shm_prefix)] == []
+        assert generated_names
+        assert [name for name in generated_names if shm_exists(name)] == []
     finally:
         await broker.close()

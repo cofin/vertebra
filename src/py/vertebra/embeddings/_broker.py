@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import os
 import sys
 import threading
@@ -11,7 +12,7 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import msgspec
 
@@ -29,6 +30,8 @@ __all__ = (
 )
 
 BackendInferenceCallable = Callable[[list[str], int], list[list[float]]]
+
+_POSIXSHMEM: Final[Any] = importlib.import_module("_posixshmem")
 
 
 class EmbeddingBrokerConfig(msgspec.Struct, frozen=True, gc=False):
@@ -326,7 +329,7 @@ class EmbeddingBroker:
         proc: asyncio.subprocess.Process,
         shm_names: list[str],
     ) -> bool:
-        """Schedule background process reaping and post-exit `/dev/shm` cleanup on an open event loop."""
+        """Schedule background process reaping and post-exit POSIX shared-memory cleanup on an open event loop."""
         if loop.is_closed():
             return False
 
@@ -567,13 +570,19 @@ class _BrokerLoopState(msgspec.Struct, weakref=True):
 
 
 def _unlink_shm_segment(shm_name: str) -> None:
-    """Best-effort unlink of a POSIX `/dev/shm` named embedding slab segment."""
+    """Best-effort `shm_unlink` of a POSIX named embedding slab segment.
+
+    Unlinks by segment name rather than through a `/dev/shm` path so cleanup also works on macOS,
+    which keeps POSIX shared memory in a kernel namespace with no filesystem mount.
+
+    Args:
+        shm_name: Segment name with or without the leading `/`.
+    """
     clean_name = shm_name.lstrip("/")
     if not clean_name:
         return
-    shm_path = f"/dev/shm/{clean_name}"
-    with contextlib.suppress(FileNotFoundError, OSError):
-        os.unlink(shm_path)
+    with contextlib.suppress(OSError):
+        _POSIXSHMEM.shm_unlink(f"/{clean_name}")
 
 
 def _run_sidecar_worker_main() -> None:

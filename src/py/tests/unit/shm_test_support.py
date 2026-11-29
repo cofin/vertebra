@@ -1,4 +1,4 @@
-"""Portable POSIX shared-memory helpers for extension unit tests.
+"""Portable POSIX shared-memory helpers for unit tests.
 
 Linux exposes POSIX shared memory under ``/dev/shm`` while macOS keeps it in a kernel namespace
 with a 31-byte name limit (``PSHMNAMLEN``), so tests probe segments through ``shm_open`` and keep
@@ -64,5 +64,21 @@ def read_shm_bytes(name: str) -> bytes:
         size = os.fstat(fd).st_size
         with mmap.mmap(fd, size, prot=mmap.PROT_READ) as mapped:
             return bytes(mapped)
+    finally:
+        os.close(fd)
+
+
+def write_shm_bytes(name: str, data: bytes) -> None:
+    """Create or replace a POSIX shared-memory segment holding ``data``.
+
+    Args:
+        name: Segment name with or without the leading ``/``.
+        data: Non-empty payload copied into the segment.
+    """
+    fd = _POSIXSHMEM.shm_open(f"/{name.lstrip('/')}", os.O_CREAT | os.O_RDWR, mode=0o600)
+    try:
+        os.ftruncate(fd, len(data))
+        with mmap.mmap(fd, len(data)) as mapped:
+            mapped[:] = data
     finally:
         os.close(fd)

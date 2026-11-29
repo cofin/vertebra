@@ -155,7 +155,21 @@ def assert_zero_native_linkage(
     forbidden_libs: tuple[str, ...],
     tech_label: str,
 ) -> None:
-    """Verify a compiled native extension references zero forbidden external C libraries."""
+    """Verify a compiled native extension references zero forbidden external C libraries.
+
+    The platform linker tool (`readelf`/`ldd` on Linux, `otool -L` on macOS) reports dynamic
+    dependencies, and a raw byte scan always runs as well. Tool output alone is not authoritative:
+    `otool -L` exits 0 with "is not an object file" for unparseable input, and a raw scan also
+    catches `dlopen` targets that never appear in the dynamic section.
+
+    Args:
+        shared_lib: Path to the extracted native extension binary.
+        forbidden_libs: Library stems (for example `libpq`) the binary must not reference.
+        tech_label: Human-readable technology name used in error messages.
+
+    Raises:
+        RuntimeError: If the linker tool output or the raw bytes reference a forbidden library.
+    """
     inspected_output = ""
     sys_name = platform.system()
     if sys_name == "Linux":
@@ -180,7 +194,6 @@ def assert_zero_native_linkage(
         if found:
             msg = f"{shared_lib.name} dynamically links forbidden {tech_label} C libraries {found}:\n{inspected_output}"
             raise RuntimeError(msg)
-        return
 
     raw_bytes = shared_lib.read_bytes().lower()
     found_raw = [lib for lib in forbidden_libs if f"{lib}.".encode("ascii") in raw_bytes]
