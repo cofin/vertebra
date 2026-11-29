@@ -275,37 +275,32 @@ class A2AHttpHandler:
 
         async def endpoint(request: Request) -> HttpResponse:
             method, path = request.method, request.path
-            if method != "OPTIONS" and path != self._card_path:
+            has_call_context = method != "OPTIONS" and (method != "GET" or path != self._card_path)
+            if has_call_context:
                 await _enter_request_task()
             scope = cast("Mapping[str, Any]", request.asgi_scope())
             headers = {name.lower(): value for name, value in request.headers.as_dict().items()}
             if scope.get("scheme") == "https":
                 headers.setdefault("x-forwarded-proto", "https")
-            context = AgentContext.current()
-            if context is None and method != "OPTIONS" and path != self._card_path:
-                client = scope.get("client")
-                peer = client[0] if client else None
-                resolved_source = None
-                if identity_source is not None:
-                    identity_request = IdentityRequest(headers=headers, peer=peer)
-                    resolve_async = getattr(identity_source, "resolve_async", None)
-                    identity = (
-                        await resolve_async(identity_request)
-                        if resolve_async is not None
-                        else await anyio.to_thread.run_sync(identity_source.resolve, identity_request)
-                    )
-                    resolved_source = _ResolvedIdentitySource(identity)
-                context = AgentContext.from_headers(
-                    headers,
-                    peer=peer,
-                    identity_source=resolved_source,
-                    user=scope.get("user"),
-                    auth=scope.get("auth"),
-                )
+            context = (
+                await self.request_context(scope, headers, identity_source)
+                if has_call_context
+                else AgentContext.current()
+            )
             return await self.handle_request(
                 method, path, headers, request.body or b"", context, query=request.query or ""
             )
 
+        for method, path in self.route_bindings():
+            app._route(method, path)(endpoint)
+        if self.request_handler is not None and self._rpc_path != "/":
+            for method in ("POST", "OPTIONS"):
+                app.add_route(
+                    Route(method=method, path=self._rpc_path + "/", handler=endpoint, preserve_trailing_slash=True)
+                )
+
+    def route_bindings(self) -> tuple[tuple[str, str], ...]:
+        """Return the configured route methods and paths for an HTTP framework mount."""
         mounts = {("GET", self._card_path)}
         if self.request_handler is not None:
             mounts.add(("POST", self._rpc_path))
@@ -316,13 +311,35 @@ class A2AHttpHandler:
                 mounts.add((method, self._rest_prefix + path))
                 mounts.add((method, self._rest_prefix + "/{tenant}" + path))
         mounts.update(("OPTIONS", path) for _, path in tuple(mounts))
-        for method, path in sorted(mounts):
-            app._route(method, path)(endpoint)
-        if self.request_handler is not None and self._rpc_path != "/":
-            for method in ("POST", "OPTIONS"):
-                app.add_route(
-                    Route(method=method, path=self._rpc_path + "/", handler=endpoint, preserve_trailing_slash=True)
-                )
+        return tuple(sorted(mounts))
+
+    async def request_context(
+        self,
+        scope: Mapping[str, Any],
+        headers: Mapping[str, str],
+        identity_source: "IdentitySource | None" = None,
+    ) -> AgentContext:
+        """Resolve trusted connection identity with the same policy on every HTTP mount."""
+        if (current := AgentContext.current()) is not None:
+            return current
+        client = scope.get("client")
+        peer = client[0] if client else None
+        resolved_source = None
+        if identity_source is not None:
+            identity_request = IdentityRequest(headers=headers, peer=peer)
+            resolve_async = cast(
+                "Callable[[IdentityRequest], Awaitable[CallerIdentity | None]] | None",
+                getattr(identity_source, "resolve_async", None),
+            )
+            identity = (
+                await resolve_async(identity_request)
+                if callable(resolve_async)
+                else await anyio.to_thread.run_sync(identity_source.resolve, identity_request)
+            )
+            resolved_source = _ResolvedIdentitySource(identity)
+        return AgentContext.from_headers(
+            headers, peer=peer, identity_source=resolved_source, user=scope.get("user"), auth=scope.get("auth")
+        )
 
     def register_in_discovery_cache(self, cache: Any) -> None:
         """Register the AgentCard in Rust WellKnownDiscoveryCache when URLs are static."""

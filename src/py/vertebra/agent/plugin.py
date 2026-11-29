@@ -6,10 +6,12 @@ vertebra.framework.App and Litestar applications with automatic opt-attribute ha
 """
 
 import contextlib
+import re
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
+from anyio import CancelScope
 
 from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AConfig, A2AService
@@ -23,9 +25,16 @@ from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
 from vertebra.agent.runtime import AgentRuntime
 from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.extensions.litestar.config import VertebraConfig
+from vertebra.extensions.litestar.mcp.plugin import (
+    bind_skill_sources,
+    configure_app_mcp,
+    mcp_descriptor_handler,
+    normalized_path,
+    route_paths,
+)
 from vertebra.framework._app import App
 from vertebra.utils.module_loader import ensure_module, import_optional
-from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from litestar import Request as LitestarRequest
@@ -121,22 +130,7 @@ class AgentPlugin:
             self.mcp_http_handler.mount(app, identity_source=self.config.identity_source)
 
         if self.a2a_service is not None:
-            bindings = self.config.a2a_bindings
-            if self.config.a2a_legacy_only:
-                if bindings is not None:
-                    raise ValueError("Legacy-only A2A cannot also configure official A2A bindings")
-            elif bindings is None:
-                sdk = ensure_module(
-                    "vertebra.agent.a2a.sdk",
-                    package="a2a-sdk",
-                    extra="a2a",
-                )
-                bindings = sdk.A2ABindingsConfig()
-            self.a2a_http_handler = A2AHttpHandler(
-                self.a2a_service,
-                registry=self.mcp_registry,
-                bindings=bindings,
-            )
+            self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
             self.a2a_http_handler.mount(app, identity_source=self.config.identity_source)
 
         ctrl = self.chat_controller
@@ -192,7 +186,12 @@ class AgentPlugin:
 
         handlers = getattr(app_config, "route_handlers", None)
         if handlers is not None:
-            self._discover_handlers(handlers)
+            for plugin in list(getattr(app_config, "plugins", None) or ()):
+                settings = getattr(plugin, "config", None)
+                if isinstance(settings, VertebraConfig) and settings.mcp_config is not None:
+                    configure_app_mcp(app_config, settings.mcp_config)
+            if not _litestar_plugins(app_config, "LitestarMCP"):
+                self._discover_handlers(handlers)
             if self.mcp_service is not None:
                 self.mcp_service.validate()
             self._mount_litestar_routes(handlers, app_config=app_config)
@@ -238,15 +237,15 @@ class AgentPlugin:
             for sub in sub_handlers:
                 self._inspect_item(sub)
 
-    @staticmethod
-    def _has_route_path(handlers: list[Any], target_path: str) -> bool:
-        for h in handlers:
-            paths = getattr(h, "paths", None)
-            if paths and target_path in paths:
-                return True
-            if getattr(h, "path", None) == target_path:
-                return True
-        return False
+    def _build_a2a_handler(self, service: A2AService) -> A2AHttpHandler:
+        bindings = self.config.a2a_bindings
+        if self.config.a2a_legacy_only:
+            if bindings is not None:
+                raise ValueError("Legacy-only A2A cannot also configure official A2A bindings")
+        elif bindings is None:
+            sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", extra="a2a")
+            bindings = sdk.A2ABindingsConfig()
+        return A2AHttpHandler(service, registry=self.mcp_registry, bindings=bindings)
 
     def _mount_litestar_routes(self, route_handlers: list[Any], *, app_config: Any = None) -> None:
         """Mount Litestar route handlers for MCP, A2A, and chat controller."""
@@ -254,20 +253,30 @@ class AgentPlugin:
         if litestar_mod is None:
             return
         get_fn = getattr(litestar_mod, "get", None)
-        post_fn = getattr(litestar_mod, "post", None)
-        if get_fn is None or post_fn is None:
+        if get_fn is None:
             return
 
-        plugins = list(getattr(app_config, "plugins", None) or ())
-        litestar_mcp_plugins = [p for p in plugins if type(p).__name__ == "LitestarMCP"]
-        has_litestar_mcp = bool(litestar_mcp_plugins)
+        occupied = route_paths(route_handlers)
+        litestar_mcp_plugins = _litestar_plugins(app_config, "LitestarMCP")
 
         srv = self.mcp_service
         handler = self.mcp_http_handler
         if srv is not None and handler is not None:
-            has_mcp_transport = has_litestar_mcp or self._has_route_path(route_handlers, srv.config.path)
-            if handler.bindings.authorization is not None and has_mcp_transport:
-                raise ValueError("AgentPlugin MCP authorization requires control of the configured MCP route")
+            endpoint_path = normalized_path(srv.config.path)
+            delegated = [
+                plugin for plugin in litestar_mcp_plugins if normalized_path(plugin.config.base_path) == endpoint_path
+            ]
+            if len(delegated) > 1:
+                raise ValueError(f"Multiple LitestarMCP plugins claim {endpoint_path}")
+            upstream = delegated[0] if delegated else None
+            if upstream is None and endpoint_path in occupied:
+                raise ValueError(f"AgentPlugin MCP route conflicts with an existing Litestar route at {endpoint_path}")
+            if upstream is not None:
+                if handler.bindings.authorization is not None or handler.bindings.server_card is not None:
+                    raise ValueError(
+                        "AgentPlugin MCP authorization and Server Card require ownership of the configured MCP route"
+                    )
+                bind_skill_sources(upstream)
 
             async def _litestar_mcp_metadata(
                 request: "LitestarRequest[Any, Any, Any]",
@@ -281,7 +290,7 @@ class AgentPlugin:
                 )
 
             for path in handler.metadata_paths():
-                if self._has_route_path(route_handlers, path):
+                if normalized_path(path) in occupied:
                     raise ValueError("MCP metadata requires a distinct Litestar route")
                 route_handlers.append(
                     litestar_mod.route(
@@ -295,24 +304,26 @@ class AgentPlugin:
                         },
                     )(_litestar_mcp_metadata)
                 )
-            well_known_already_mounted = self._has_route_path(route_handlers, srv.config.well_known_path) or any(
-                self._has_route_path(list(getattr(p, "_dynamic_handlers", None) or ()), srv.config.well_known_path)
-                for p in litestar_mcp_plugins
-            )
+            descriptors = set(occupied)
+            for plugin in litestar_mcp_plugins:
+                descriptors.update(route_paths(getattr(plugin, "_dynamic_handlers", ())))
+            well_known_already_mounted = normalized_path(srv.config.well_known_path) in descriptors
             if srv.config.expose_well_known and not well_known_already_mounted:
 
                 async def _litestar_mcp_well_known() -> dict[str, Any]:
                     return handler.well_known()
 
                 route_handlers.append(
-                    get_fn(
+                    mcp_descriptor_handler(upstream, srv.config.well_known_path)
+                    if upstream is not None
+                    else get_fn(
                         srv.config.well_known_path,
                         include_in_schema=False,
                         opt={"exclude_from_auth": True},
                     )(_litestar_mcp_well_known)
                 )
 
-            if not has_mcp_transport:
+            if upstream is None:
 
                 async def _litestar_mcp_endpoint(
                     request: "LitestarRequest[Any, Any, Any]",
@@ -386,7 +397,7 @@ class AgentPlugin:
             if (
                 srv.config.webmcp is not None
                 and srv.config.webmcp.enabled
-                and not self._has_route_path(route_handlers, srv.config.webmcp.manifest_path)
+                and normalized_path(srv.config.webmcp.manifest_path) not in occupied
             ):
                 webmcp_cfg = srv.config.webmcp
 
@@ -401,20 +412,92 @@ class AgentPlugin:
                     )(_litestar_webmcp_well_known)
                 )
 
-        a2a_srv = self.a2a_service
-        if a2a_srv is not None:
+        if self.a2a_service is not None:
+            self._mount_litestar_a2a(litestar_mod, app_config)
 
-            async def _litestar_a2a_agent_card(headers: dict[str, str] | None = None) -> dict[str, Any]:
-                card = a2a_srv.resolve_agent_card(headers=headers, registry=self.mcp_registry)
-                if card is None:
-                    return {}
-                return cast(dict[str, Any], decode_json(card.to_json_bytes()))
+    def _mount_litestar_a2a(self, litestar: Any, app_config: Any) -> None:
+        service = self.a2a_service
+        if service is None:
+            return
+        handler = self._build_a2a_handler(service)
+        card_path = normalized_path(handler.config.agent_card_path)
+        if "{" in card_path or "}" in card_path:
+            raise ValueError("The A2A Agent Card requires a static Litestar route")
+        route_methods: dict[str, list[str]] = {}
+        for method, path in handler.route_bindings():
+            route_methods.setdefault(re.sub(r"\{([^{}]+)\}", r"{\1:str}", path), []).append(method)
+        if any(method not in ("GET", "OPTIONS") for method in route_methods[card_path]):
+            raise ValueError("The Litestar A2A Agent Card requires a separate route")
+        occupied = route_paths(app_config.route_handlers)
+        for plugin in _litestar_plugins(app_config, "LitestarA2A"):
+            config = plugin.config
+            occupied.update((normalized_path(config.path), normalized_path(config.agent_card_path)))
+            if (
+                config.enable_http_json
+                and handler.bindings is not None
+                and handler.bindings.http_json_path
+                and normalized_path(handler.bindings.http_json_path) == normalized_path(config.path)
+            ):
+                raise ValueError(f"Multiple A2A HTTP+JSON bindings claim {config.path}")
+        collisions = occupied.intersection(route_methods)
+        if collisions:
+            raise ValueError(f"A2A route collision: {', '.join(sorted(collisions))}")
+        self.a2a_http_handler = handler
+        response_module = ensure_module("litestar.response", extra="litestar")
+        background = ensure_module("litestar.background_tasks", extra="litestar")
 
-            async def _litestar_a2a_endpoint(body: bytes) -> dict[str, Any]:
-                resp = await a2a_srv.handle_payload(body)
-                return cast(dict[str, Any], decode_json(resp) if resp else {})
-
-            route_handlers.append(
-                get_fn("/.well-known/agent-card.json", include_in_schema=False)(_litestar_a2a_agent_card)
+        async def endpoint(request: "LitestarRequest[Any, Any, Any]") -> "LitestarResponse[bytes] | Any":
+            path = request.scope["path"]
+            headers = dict(request.headers)
+            if request.scope.get("scheme") == "https":
+                headers.setdefault("x-forwarded-proto", "https")
+            context = None
+            if request.method != "OPTIONS" and normalized_path(path) != card_path:
+                context = await handler.request_context(request.scope, headers, self.config.identity_source)
+            status, response_headers, payload = await handler.handle_request(
+                request.method, path, headers, await request.body(), context, query=request.url.query
             )
-            route_handlers.append(post_fn("/a2a", include_in_schema=False)(_litestar_a2a_endpoint))
+            if isinstance(payload, bytes):
+                return litestar.Response(content=payload, status_code=status, headers=response_headers)
+
+            async def close() -> None:
+                with CancelScope(shield=True):
+                    await payload.aclose()
+
+            async def stream() -> AsyncIterator[bytes]:
+                try:
+                    async for chunk in payload:
+                        yield chunk
+                finally:
+                    await close()
+
+            return response_module.Stream(
+                stream(),
+                status_code=status,
+                headers=response_headers,
+                media_type="text/event-stream",
+                background=background.BackgroundTask(close),
+            )
+
+        for path, methods in route_methods.items():
+            app_config.route_handlers.append(
+                litestar.route(
+                    path,
+                    http_method=methods,
+                    status_code=200,
+                    include_in_schema=False,
+                    opt={"exclude_from_auth": True} if path == card_path else {},
+                    signature_namespace={"LitestarRequest": litestar.Request, "LitestarResponse": litestar.Response},
+                )(endpoint)
+            )
+        shutdown = getattr(app_config, "on_shutdown", None)
+        if isinstance(shutdown, list):
+            shutdown.append(service.aclose)
+
+
+def _litestar_plugins(app_config: Any, name: str) -> list[Any]:
+    return [
+        plugin
+        for plugin in getattr(app_config, "plugins", None) or ()
+        if any(cls.__name__ == name and cls.__module__.startswith("litestar_mcp.") for cls in type(plugin).__mro__)
+    ]

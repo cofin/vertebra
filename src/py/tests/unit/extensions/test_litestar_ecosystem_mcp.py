@@ -173,7 +173,7 @@ def test_litestar_mcp_delegation_no_duplicate_opt_mcp_tool_and_canonical_well_kn
     assert offload_doc["skills"] == []
 
 
-def test_create_mcp_plugin_requires_litestar_mcp_0_20_protocol_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_create_mcp_plugin_requires_litestar_mcp_0_20_2_protocol_versions(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify create_mcp_plugin fails loud when litestar_mcp lacks 2025-11-25 support."""
     monkeypatch.setattr(
         "vertebra.extensions.litestar.mcp.plugin.ensure_module",
@@ -182,7 +182,7 @@ def test_create_mcp_plugin_requires_litestar_mcp_0_20_protocol_versions(monkeypa
     with pytest.raises(MissingDependencyError) as exc_info:
         create_mcp_plugin(name="Old MCP", enable_tasks=False)
     assert exc_info.value.package == "litestar-mcp"
-    assert exc_info.value.install_package == "litestar-mcp>=0.20.0"
+    assert exc_info.value.install_package == "litestar-mcp>=0.20.2"
 
 
 def test_litestar_mcp_well_known_merges_skill_catalog_names(tmp_path: Path) -> None:
@@ -286,3 +286,309 @@ async def test_object_store_skill_source_read_file_sync_and_async(store_mode: st
 
     with pytest.raises(LookupError, match="missing.md"):
         await source.read_file(req_mock, skill, missing_file)
+
+
+def test_configured_upstream_and_native_mcp_paths_preserve_catalog_and_dispatch() -> None:
+    """Exercise configured route ownership, upstream tools filters and Litestar DI."""
+    from litestar.di import NamedDependency, Provide
+    from litestar.exceptions import NotAuthorizedException
+
+    from vertebra.agent.core.schema import tool
+    from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+    from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
+
+    def guard(connection: Any, route_handler: Any) -> None:
+        if connection.headers.get("x-tool-access") != "granted":
+            raise NotAuthorizedException()
+
+    @get(
+        "/orders",
+        tags=["public"],
+        mcp_tool="upstream_orders",
+        guards=[guard],
+        dependencies={"prefix": Provide(lambda: "DI", sync_to_thread=False)},
+        signature_namespace={"NamedDependency": NamedDependency},
+    )
+    async def orders(prefix: NamedDependency[str]) -> str:
+        return f"{prefix} order"
+
+    @get("/internal", tags=["internal"], mcp_tool="upstream_internal")
+    async def internal() -> str:
+        return "internal order"
+
+    @tool(name="native_only")
+    async def native_only() -> str:
+        return "native tool"
+
+    agent = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(path="/native", well_known_path="/native-card")))
+    agent.mcp_registry.register_tool(native_only)
+    vertebra = VertebraPlugin(
+        VertebraConfig(
+            mcp_config=LitestarMCPConfig(name="External", base_path="/external", include_tags=["public"], tasks=False),
+            agent_config=agent,
+        )
+    )
+    app = Litestar(route_handlers=[orders, internal], plugins=[vertebra])
+
+    with TestClient(app=app) as client:
+
+        def call(path: str, method: str, *, name: str | None = None, authorized: bool = False) -> Any:
+            headers = {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Accept": MCP_HTTP_ACCEPT}
+            params: dict[str, Any] = {"_meta": modern_request_meta(capabilities={})}
+            if name is not None:
+                headers["Mcp-Name"] = name
+                params["name"] = name
+            if authorized:
+                headers["X-Tool-Access"] = "granted"
+            return client.post(
+                path, headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            )
+
+        external = call("/external", "tools/list").json()["result"]["tools"]
+        assert [entry["name"] for entry in external] == ["upstream_orders"]
+        assert client.get("/.well-known/mcp.json").json()["tools"] == ["upstream_orders"]
+        assert "DI order" in str(call("/external", "tools/call", name="upstream_orders", authorized=True).json())
+        denial = call("/external", "tools/call", name="upstream_orders")
+        assert "DI order" not in denial.text and (
+            denial.status_code >= 400 or "error" in denial.json() or denial.json()["result"]["isError"]
+        )
+        native = call("/native", "tools/list").json()["result"]["tools"]
+        assert [entry["name"] for entry in native] == ["native_only"]
+        assert client.get("/native-card").json()["endpoint"] == "/native"
+
+
+def test_same_path_discovery_uses_filtered_upstream_catalog() -> None:
+    """Describe the endpoint owner when an explicit upstream plugin occupies the MCP path."""
+    from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
+
+    @get("/allowed", mcp_tool="allowed")
+    async def allowed() -> str:
+        return "allowed"
+
+    @get("/filtered", mcp_tool="filtered")
+    async def filtered() -> str:
+        return "filtered"
+
+    upstream = VertebraPlugin(
+        VertebraConfig(
+            mcp_config=LitestarMCPConfig(
+                name="Upstream", base_path="/shared", include_operations=["allowed"], tasks=False
+            )
+        )
+    )
+    agent = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(path="/shared")))
+    with TestClient(app=Litestar(route_handlers=[allowed, filtered], plugins=[agent, upstream])) as client:
+        descriptor = client.get("/.well-known/mcp.json").json()
+        assert descriptor["server"] == "Upstream"
+        assert descriptor["endpoint"] == "/shared"
+        assert descriptor["tools"] == ["allowed"]
+
+
+def test_litestar_mounts_configured_native_a2a_json_rpc_rest_and_streaming() -> None:
+    """Exercise the shared Vertebra A2A binding on the Litestar HTTP stack."""
+    import anyio
+    from a2a.types import a2a_pb2 as wire
+    from a2a.utils.signing import create_signature_verifier
+    from google.protobuf.json_format import ParseDict
+
+    from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard
+    from vertebra.agent.a2a.signing import create_a2a_card_signer
+
+    key = b"A Litestar fixture signing key with sufficient length"
+    agent = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            a2a=A2AConfig(
+                path="/agent-rpc",
+                agent_card_path="/agent-discovery",
+                base_url="https://native.example.test",
+                agent_card=AgentCard(name="Native"),
+            ),
+            a2a_bindings=A2ABindingsConfig(
+                http_json_path="/agent-rest", card_signer=create_a2a_card_signer(key, algorithm="HS256", key_id="test")
+            ),
+        )
+    )
+    with TestClient(app=Litestar(plugins=[agent])) as client:
+        card = client.get("/agent-discovery", headers={"Forwarded": "host=spoofed.example.test;proto=https"})
+        assert card.status_code == 200
+        assert [item["protocolBinding"] for item in card.json()["supportedInterfaces"]] == ["JSONRPC", "HTTP+JSON"]
+        signed = ParseDict(card.json(), wire.AgentCard())
+        assert signed.supported_interfaces[0].url == "https://native.example.test/agent-rpc"
+        create_signature_verifier(lambda *_: key, ["HS256"])(signed)
+        assert client.get("/agent-discovery", headers={"If-None-Match": card.headers["ETag"]}).status_code == 304
+        message = {"message": {"role": "ROLE_USER", "messageId": "mounted", "parts": [{"text": "hello"}]}}
+        headers = {"A2A-Version": "1.0"}
+        rpc = client.post(
+            "/agent-rpc", json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": message}, headers=headers
+        )
+        assert rpc.status_code == 200
+        task_id = rpc.json()["result"]["task"]["id"]
+        assert client.get(f"/agent-rest/tasks/{task_id}", headers=headers).json()["id"] == task_id
+        replay = client.post(
+            "/agent-rpc", json={"jsonrpc": "2.0", "id": 2, "method": "SendMessage", "params": message}, headers=headers
+        )
+        assert replay.json()["result"]["task"]["id"] == task_id
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "SendStreamingMessage",
+            "params": {"message": {**message["message"], "messageId": "streaming"}},
+        }
+        stream = client.post("/agent-rpc/", json=payload, headers=headers)
+        assert stream.status_code == 200 and stream.headers["Content-Type"].startswith("text/event-stream")
+        frames = [
+            decode_json(line.removeprefix("data: ")) for line in stream.text.splitlines() if line.startswith("data: ")
+        ]
+        assert frames[-1]["result"]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+        canceled = client.post(f"/agent-rest/tasks/{task_id}:cancel", headers=headers)
+        assert canceled.status_code == 400
+        assert canceled.json()["error"]["details"][0]["reason"] == "TASK_NOT_CANCELABLE"
+        assert client.post("/a2a", json=payload, headers=headers).status_code == 404
+
+        async def wait_for_cancel(*args: Any) -> Any:
+            await anyio.sleep_forever()
+
+        assert agent.a2a_service is not None
+        agent.a2a_service.executor = wait_for_cancel
+        queued = {
+            "message": {**message["message"], "messageId": "cancelable"},
+            "configuration": {"returnImmediately": True},
+        }
+        started = client.post("/agent-rest/message:send", json=queued, headers=headers)
+        active_id = started.json()["task"]["id"]
+        stopped = client.post(f"/agent-rest/tasks/{active_id}:cancel", headers=headers)
+        assert stopped.status_code == 200
+        assert stopped.json()["status"]["state"] == "TASK_STATE_CANCELED"
+
+
+def test_explicit_litestar_a2a_mount_accepts_sdk_handler_and_keeps_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the actual upstream constructor and Litestar SSE without SDK HTTP dispatch."""
+    import sys
+
+    from a2a.types import a2a_pb2 as wire
+    from litestar.exceptions import NotAuthorizedException
+    from litestar_mcp.a2a.config import A2AConfig as LitestarA2AConfig
+
+    from vertebra.agent.a2a import A2AConfig, A2ARequestHandler, A2AService
+    from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
+    from vertebra.extensions.litestar.mcp import LitestarA2AMount
+
+    monkeypatch.setitem(sys.modules, "sse_starlette", None)
+
+    def guard(connection: Any, route_handler: Any) -> None:
+        if connection.headers.get("x-a2a-access") != "granted":
+            raise NotAuthorizedException()
+
+    service = A2AService(A2AConfig(enable_push_notifications=False))
+    mount = LitestarA2AMount(
+        agent_card=wire.AgentCard(
+            name="SDK owner",
+            version="1.0",
+            capabilities=wire.AgentCapabilities(streaming=True),
+            supported_interfaces=[
+                wire.AgentInterface(
+                    url="https://agents.example.test/sdk-a2a", protocol_version="1.0", protocol_binding="JSONRPC"
+                )
+            ],
+        ),
+        request_handler=A2ARequestHandler(service),
+        config=LitestarA2AConfig(path="/sdk-a2a", agent_card_path="/sdk-card", guards=[guard]),
+    )
+    with TestClient(app=Litestar(plugins=[VertebraPlugin(VertebraConfig(a2a_config=mount))])) as client:
+        card = client.get("/sdk-card")
+        assert card.status_code == 200 and card.json()["name"] == "SDK owner"
+        params = {"message": {"role": "ROLE_USER", "messageId": "upstream-stream", "parts": [{"text": "hello"}]}}
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "SendStreamingMessage", "params": params}
+        assert client.post("/sdk-a2a", json=payload, headers={"A2A-Version": "1.0"}).status_code == 401
+        streamed = client.post("/sdk-a2a", json=payload, headers={"A2A-Version": "1.0", "X-A2A-Access": "granted"})
+        assert streamed.status_code == 200 and streamed.headers["Content-Type"].startswith("text/event-stream")
+        assert "TASK_STATE_COMPLETED" in streamed.text
+
+
+@pytest.mark.anyio
+async def test_object_store_skills_bound_aggregate_and_publish_live_catalog() -> None:
+    """Serve bounded indexed data and reflect replacements/removals through actual MCP."""
+    from dataclasses import replace
+
+    from litestar.testing import AsyncTestClient
+
+    from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, modern_request_meta
+
+    class RangeStore:
+        def __init__(self) -> None:
+            self.blobs: dict[str, bytes] = {"skills/guide/SKILL.md": b"guide"}
+
+        async def head(self, key: str) -> SimpleNamespace:
+            return SimpleNamespace(size=len(self.blobs[key]))
+
+        async def get_range(self, key: str, offset: int, length: int) -> bytes:
+            return self.blobs[key][offset : offset + length]
+
+    def manifest(
+        name: str, content: bytes, *, tags: tuple[str, ...] = ("public",), additional: tuple = ()
+    ) -> litestar_mcp.Skill:
+        main = replace(litestar_mcp.SkillFile.from_content(name, "SKILL.md", content), content=None)
+        return litestar_mcp.Skill(
+            name=name,
+            description="Object storage guide",
+            uri=f"skill://{name}/SKILL.md",
+            frontmatter={"name": name, "description": "Object storage guide"},
+            files=(main, *additional),
+            tags=tags,
+        )
+
+    store = RangeStore()
+    source = ObjectStoreSkillSource(store, max_files_per_skill=2, max_bytes_per_skill=10)
+    source.register_skill(manifest("guide", b"guide"))
+    source.register_skill(manifest("hidden", b"hidden", tags=("internal",)))
+    extra = litestar_mcp.SkillFile.from_content("excess", "example.md", b"123456")
+    with pytest.raises(litestar_mcp.SkillIntegrityError, match="aggregate byte limit"):
+        source.register_skill(manifest("excess", b"123456", additional=(extra,)))
+    one = litestar_mcp.SkillFile.from_content("excess", "1.md", b"a")
+    two = litestar_mcp.SkillFile.from_content("excess", "2.md", b"b")
+    with pytest.raises(litestar_mcp.SkillIntegrityError, match="file count limit"):
+        source.register_skill(manifest("excess", b"a", additional=(one, two)))
+
+    plugin = create_mcp_plugin(
+        LitestarMCPConfig(tasks=False, skills=LitestarMCPSkillsConfig(sources=[source]), include_tags=["public"])
+    )
+
+    async with AsyncTestClient(app=Litestar(plugins=[plugin])) as client:
+
+        async def invoke(method: str, *, uri: str | None = None) -> dict[str, Any]:
+            headers = {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Accept": MCP_HTTP_ACCEPT}
+            params: dict[str, Any] = {"_meta": modern_request_meta(capabilities={})}
+            if uri is not None:
+                params["uri"] = uri
+                headers["Mcp-Name"] = uri
+            response = await client.post(
+                "/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            )
+            return response.json()
+
+        assert (await client.get("/.well-known/mcp.json")).json()["skills"] == ["guide"]
+        uri = "skill://guide/SKILL.md"
+        assert (await invoke("resources/read", uri=uri))["result"]["contents"][0]["text"] == "guide"
+        store.blobs["skills/guide/SKILL.md"] = b"longer bytes"
+        assert "error" in await invoke("resources/read", uri=uri)
+        await source.update_skill(manifest("replacement", b"replacement"[:9]))
+        assert await source.remove_skill("guide")
+        assert (await client.get("/.well-known/mcp.json")).json()["skills"] == ["replacement"]
+        skills = (await invoke("skills/list"))["result"]["skills"]
+        assert [skill["frontmatter"]["name"] for skill in skills] == ["replacement"]
+        assert "error" in await invoke("resources/read", uri=uri)
+
+
+def test_agent_protocol_mount_refuses_nested_litestar_route_claim() -> None:
+    """Resolve router prefixes before claiming framework HTTP endpoints."""
+    from litestar import Router, post
+
+    @post("/tooling")
+    async def existing_http_post() -> dict[str, bool]:
+        return {"existing": True}
+
+    router = Router(path="/internal", route_handlers=[existing_http_post])
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(path="/internal/tooling")))
+    with pytest.raises(ValueError, match="/internal/tooling"):
+        Litestar(route_handlers=[router], plugins=[plugin])

@@ -261,8 +261,10 @@ def test_htmx_ssr_openapi_and_asyncapi() -> None:
     assert aa_doc["channels"]["orders"]["address"] == "/ws/orders"
 
 
-def test_wasm_module_config_and_litestar_mcp_a2a_delegation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify WASMSandboxPolicy bounds, WASMModuleConfig validation, and LitestarPlugin MCP/A2A delegation."""
+def test_wasm_module_config_and_litestar_mcp_optional_dependency(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify WASM validation and the missing optional Litestar MCP dependency."""
     with pytest.raises(ValueError, match="max_memory_bytes must be > 0"):
         WASMSandboxPolicy(max_memory_bytes=0)
     with pytest.raises(ValueError, match="max_fuel must be > 0"):
@@ -296,16 +298,6 @@ def test_wasm_module_config_and_litestar_mcp_a2a_delegation(monkeypatch: pytest.
         plugin.on_app_init(fake_app_config)
     assert mcp_exc.value.package == "litestar-mcp"
     assert mcp_exc.value.install_package == "vertebra-core[mcp]"
-
-    fake_mcp_mod = SimpleNamespace(
-        LitestarMCP=lambda cfg_obj: ("LitestarMCP", cfg_obj),
-        LitestarA2A=lambda cfg_obj: ("LitestarA2A", cfg_obj),
-    )
-    monkeypatch.setattr("vertebra.extensions.litestar.plugin.import_optional", lambda _mod: fake_mcp_mod)
-    plugin_ok = VertebraPlugin(VertebraConfig(mcp_config={"name": "demo"}, a2a_config={"agent": "orders"}))
-    plugin_ok.on_app_init(fake_app_config)
-    assert fake_app_config.state["litestar_mcp_plugin"] == ("LitestarMCP", {"name": "demo"})
-    assert fake_app_config.state["litestar_a2a_plugin"] == ("LitestarA2A", {"agent": "orders"})
 
 
 def test_guard_requires_and_security_middleware() -> None:
