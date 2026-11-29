@@ -3,6 +3,10 @@ SHELL := /bin/bash
 # Variables
 # =============================================================================
 
+ifeq ($(filter oneshell,$(.FEATURES)),)
+$(warning GNU Make $(MAKE_VERSION) ignores .ONESHELL, so multi-line recipes such as rs-test, py-test, lint, and check fail. Use GNU Make 4.0 or newer; on macOS run `brew install make` and use `gmake`)
+endif
+
 .DEFAULT_GOAL:=help
 .ONESHELL:
 .EXPORT_ALL_VARIABLES:
