@@ -8,7 +8,7 @@ all agentic operations via AgentContext.
 import asyncio
 import contextvars
 from collections.abc import Callable, Coroutine, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Final, Literal, Self
 
 import anyio
 import msgspec
@@ -99,21 +99,29 @@ class CallerIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class CancellationToken:
-    """Cooperative cancellation token backed by an anyio Event."""
+    """Cooperative cancellation token backed by an anyio Event.
+
+    The event is created by the first ``wait_cancelled`` call, so a request that never
+    waits on cancellation does not pay for one.
+    """
 
     def __init__(self) -> None:
-        self._event = anyio.Event()
+        self._event: anyio.Event | None = None
+        self._cancelled = False
         self._reason: str = ""
 
     def cancel(self, reason: str = "") -> None:
         """Signal cancellation to all listeners."""
         self._reason = reason
-        self._event.set()
+        self._cancelled = True
+        event = self._event
+        if event is not None:
+            event.set()
 
     @property
     def is_cancelled(self) -> bool:
         """Return True if cancellation has been signalled."""
-        return self._event.is_set()
+        return self._cancelled
 
     @property
     def reason(self) -> str:
@@ -122,13 +130,24 @@ class CancellationToken:
 
     def raise_if_cancelled(self) -> None:
         """Raise an anyio cancellation exception if cancellation was requested."""
-        if self._event.is_set():
+        if self._cancelled:
             cancelled_exc = anyio.get_cancelled_exc_class()
             raise cancelled_exc()
 
     async def wait_cancelled(self) -> None:
-        """Wait asynchronously until cancellation is signalled."""
-        await self._event.wait()
+        """Wait asynchronously until cancellation is signalled.
+
+        The event is published before the flag is read again, so a ``cancel`` that lands
+        between the two either sees the event and sets it or is seen here.
+        """
+        if self._cancelled:
+            return
+        event = self._event
+        if event is None:
+            event = self._event = anyio.Event()
+            if self._cancelled:
+                return
+        await event.wait()
 
 
 type ProgressCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
@@ -167,6 +186,10 @@ class ProgressReporter:
         await self.callback(payload)
 
 
+_ANONYMOUS_IDENTITY: Final = CallerIdentity()
+_BEARER_IDENTITY: Final = CallerIdentity(auth_scheme="jwt")
+
+
 class AgentContext:
     """Execution context carrying caller identity, cancellation token, and progress reporter."""
 
@@ -181,7 +204,7 @@ class AgentContext:
         trace_context: Any = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        self.identity = identity if identity is not None else CallerIdentity()
+        self.identity = identity if identity is not None else _ANONYMOUS_IDENTITY
         self.session_id = session_id
         self.turn_id = turn_id
         self.cancellation_token = cancellation_token if cancellation_token is not None else CancellationToken()
@@ -225,6 +248,13 @@ class AgentContext:
             if type(headers) is LoweredHeaders
             else {str(key).lower(): str(value) for key, value in headers.items()}
         )
+        if identity_source is None and user is None and auth is None:
+            bearer = lowered.get("authorization", "").lower().startswith("bearer ")
+            return cls(
+                identity=_BEARER_IDENTITY if bearer else _ANONYMOUS_IDENTITY,
+                session_id=session_id,
+                metadata=metadata,
+            )
         identity = CallerIdentity()
         if identity_source is not None:
             identity = identity_source.resolve(IdentityRequest(headers=lowered, peer=peer)) or identity

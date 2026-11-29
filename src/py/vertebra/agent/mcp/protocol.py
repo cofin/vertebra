@@ -30,6 +30,7 @@ MCP_HTTP_ACCEPT = "application/json, text/event-stream"
 _BASE64_PREFIX = "=?base64?"
 _BASE64_SUFFIX = "?="
 _HEADER_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_PLAIN_HEADER_VALUE = re.compile(r"[\t -~]*")
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 _HEADER_TYPES = {"string": str, "integer": int, "boolean": bool}
 
@@ -53,7 +54,7 @@ def stateless_request_meta(
 
 
 def _is_plain_header_value(value: str) -> bool:
-    return value == value.strip(" \t") and all(char == "\t" or " " <= char <= "~" for char in value)
+    return value == value.strip(" \t") and _PLAIN_HEADER_VALUE.fullmatch(value) is not None
 
 
 def encode_mcp_header_value(value: str) -> str:

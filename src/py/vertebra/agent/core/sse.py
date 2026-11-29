@@ -500,12 +500,29 @@ class SseStreamBroker:
         Returns:
             True when the session has a follower or a live queue subscriber.
         """
-        frame = _mark(frame, terminal, pause)
-        with self._lock:
-            followers, subscribers = self._append_locked(session_id, frame)
-        if not followers and not subscribers:
-            return False
-        return self._fan_out(session_id, frame, followers, subscribers)
+        if terminal or pause or type(frame) is _MarkedFrame:
+            frame = _mark(frame, terminal, pause)
+            with self._lock:
+                followers, subscribers = self._append_locked(session_id, frame)
+        else:
+            lock = self._lock
+            lock.acquire()
+            try:
+                buffer = self._buffers.get(session_id)
+                if buffer is None:
+                    buffer = self._buffers[session_id] = SseReplayBuffer(capacity=self.replay_capacity)
+                buffer._buffer.append(frame)
+                buffer.last_seq += 1
+                ended = self._ended
+                if ended:
+                    ended.discard(session_id)
+                followers = self._followers.get(session_id)
+                subscribers = self._subscribers.get(session_id)
+            finally:
+                lock.release()
+        if followers or subscribers:
+            return self._fan_out(session_id, frame, followers, subscribers)
+        return False
 
     def open_topic(self, stream_id: str, *, owner_id: str | None = None) -> str:
         """Create the stream's replay buffer so frames published before the first attach are retained.

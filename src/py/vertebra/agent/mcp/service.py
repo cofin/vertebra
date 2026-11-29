@@ -12,6 +12,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import functools
 import inspect
 import logging
 import mimetypes
@@ -19,7 +20,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Any, NoReturn, cast
+from typing import Any, Final, NoReturn, cast
 
 import anyio
 import msgspec
@@ -114,6 +115,42 @@ from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 logger = logging.getLogger(__name__)
+
+_MCP_ROUTING_HEADERS: Final = frozenset({"mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id"})
+
+
+def _has_mcp_param_header(headers: Mapping[str, str]) -> bool:
+    """Return whether any lower-case header name starts with ``mcp-param-``."""
+    return any(key.startswith("mcp-param-") for key in headers)
+
+
+@functools.lru_cache(maxsize=64)
+def _parse_accept_header(accept_header: str | None) -> tuple[str, ...]:
+    """Return the media types an ``Accept`` header admits, in order, without ``q=0`` entries.
+
+    Clients repeat a handful of distinct values, so results are cached per header string.
+    """
+    if not accept_header:
+        return ()
+    accepted: list[str] = []
+    for raw_part in accept_header.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        segments = [seg.strip().lower() for seg in part.split(";")]
+        media_type = segments[0]
+        if not media_type:
+            continue
+        excluded = False
+        for param in segments[1:]:
+            if param.startswith("q="):
+                with contextlib.suppress(ValueError):
+                    if float(param[2:]) <= 0.0:
+                        excluded = True
+        if not excluded:
+            accepted.append(media_type)
+    return tuple(accepted)
+
 
 __all__ = [
     "CACHEABLE_METHODS",
@@ -419,8 +456,10 @@ class MCPCore:
         Returns:
             The HTTP response.
         """
-        context = request.context if isinstance(request.context, AgentContext) else AgentContext()
-        if isinstance(request.context, AgentContext) and not adopt_context:
+        context = request.context
+        if not isinstance(context, AgentContext):
+            context = AgentContext()
+        elif not adopt_context:
             context = AgentContext(
                 identity=context.identity,
                 turn_id=context.turn_id,
@@ -781,7 +820,7 @@ class MCPCore:
     @staticmethod
     def _client_capabilities(context: AgentContext) -> Mapping[str, Any]:
         value = context.metadata.get("mcp_client_capabilities")
-        return value if isinstance(value, Mapping) else {}
+        return value if type(value) is dict or isinstance(value, Mapping) else {}
 
     async def _dispatch_request(
         self,
@@ -852,10 +891,14 @@ class MCPCore:
                 context.metadata["mcp_response_etag"] = page_etag(cached, self._caller_owner(context))
                 return {"jsonrpc": "2.0", "id": req.id, "result": msgspec.Raw(cached.body)}
         router = self._extension_router if binding is not None else self.router
-        if binding is not None and not isinstance(req.params, Mapping):
+        req_params = req.params
+        params_mapping = type(req_params) is dict or isinstance(req_params, Mapping)
+        if binding is not None and not params_mapping:
             req = msgspec.structs.replace(req, params={})
-        req_meta = req.params.get("_meta") if isinstance(req.params, Mapping) else None
-        req_progress_token = req_meta.get("progressToken") if isinstance(req_meta, Mapping) else None
+        req_meta = req_params.get("_meta") if params_mapping else None
+        req_progress_token = (
+            req_meta.get("progressToken") if type(req_meta) is dict or isinstance(req_meta, Mapping) else None
+        )
         if (
             not stateless
             and isinstance(req_progress_token, (str, int))
@@ -1131,34 +1174,41 @@ class MCPCore:
         except (ValueError, msgspec.DecodeError):
             return self._jsonrpc_http_error(status=400, code=PARSE_ERROR, message="Parse error: invalid JSON")
 
-        if isinstance(decoded_body, list):
+        body_type = type(decoded_body)
+        if body_type is list:
             frame_kind, frame_method, frame_id = 2, None, None
-        elif isinstance(decoded_body, dict):
+        elif body_type is dict:
             frame_id = decoded_body.get("id")
             frame_method = decoded_body.get("method")
             if (
                 decoded_body.get("jsonrpc") != "2.0"
-                or not isinstance(frame_method, str)
+                or type(frame_method) is not str
                 or not frame_method
-                or ("id" in decoded_body and (isinstance(frame_id, bool) or not isinstance(frame_id, (str, int))))
+                or (
+                    "id" in decoded_body
+                    and type(frame_id) is not str
+                    and type(frame_id) is not int
+                    and (isinstance(frame_id, bool) or not isinstance(frame_id, (str, int)))
+                )
             ):
                 return self._jsonrpc_http_error(status=400, code=INVALID_REQUEST, message="Invalid request envelope")
             frame_kind = 1 if frame_id is not None else 0
         else:
             return self._jsonrpc_http_error(status=400, code=INVALID_REQUEST, message="Invalid request envelope")
 
-        raw_params = decoded_body.get("params") if isinstance(decoded_body, dict) else None
+        raw_params = decoded_body.get("params") if frame_kind != 2 else None
         params = raw_params if isinstance(raw_params, dict) else {}
         raw_meta = params.get("_meta")
-        meta_version_raw = raw_meta.get(PROTOCOL_VERSION_META) if isinstance(raw_meta, Mapping) else None
+        request_meta: Mapping[str, Any] | None = (
+            raw_meta if type(raw_meta) is dict or isinstance(raw_meta, Mapping) else None
+        )
+        meta_version_raw = request_meta.get(PROTOCOL_VERSION_META) if request_meta is not None else None
         meta_version = meta_version_raw if isinstance(meta_version_raw, str) else None
         header_version = lower_headers.get("mcp-protocol-version")
         session_id = lower_headers.get("mcp-session-id")
 
-        if any(
-            header in {"mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id"}
-            or header.startswith("mcp-param-")
-            for header in duplicated_headers
+        if duplicated_headers and any(
+            header in _MCP_ROUTING_HEADERS or header.startswith("mcp-param-") for header in duplicated_headers
         ):
             return self._header_error("Duplicate MCP routing headers", frame_id)
         preliminary = self._negotiate_protocol(
@@ -1173,8 +1223,9 @@ class MCPCore:
 
         mcp_method_header = lower_headers.get("mcp-method")
         mcp_name_header = lower_headers.get("mcp-name")
-        has_mcp_param_header = any(key.startswith("mcp-param-") for key in lower_headers)
-        if frame_kind == 2 and (mcp_method_header is not None or mcp_name_header is not None or has_mcp_param_header):
+        if frame_kind == 2 and (
+            mcp_method_header is not None or mcp_name_header is not None or _has_mcp_param_header(lower_headers)
+        ):
             return self._jsonrpc_http_error(
                 status=400,
                 code=HEADER_MISMATCH,
@@ -1194,16 +1245,20 @@ class MCPCore:
             if header_version is not None and header_version != session.protocol_version:
                 return self._header_error("Protocol version does not match the session", frame_id)
 
-        negotiated = self._negotiate_protocol(
-            header_version=header_version,
-            meta_version=meta_version,
-            session_id=session_id,
-            frame_method=frame_method,
-            session_version=session.protocol_version if session is not None else None,
-            req_id=frame_id,
-        )
-        if isinstance(negotiated, MCPHttpResponse):
-            return negotiated
+        if session is None:
+            negotiated = preliminary
+        else:
+            renegotiated = self._negotiate_protocol(
+                header_version=header_version,
+                meta_version=meta_version,
+                session_id=session_id,
+                frame_method=frame_method,
+                session_version=session.protocol_version,
+                req_id=frame_id,
+            )
+            if isinstance(renegotiated, MCPHttpResponse):
+                return renegotiated
+            negotiated = renegotiated
 
         if frame_kind == 2:
             if negotiated.version != "2025-03-26":
@@ -1212,14 +1267,14 @@ class MCPCore:
                     code=INVALID_REQUEST,
                     message=f"JSON-RPC batch arrays are not supported in MCP {negotiated.version}",
                 )
-            if isinstance(decoded_body, list) and not decoded_body:
+            if not decoded_body:
                 return self._jsonrpc_http_error(
                     status=400,
                     code=INVALID_REQUEST,
                     message="Invalid request: empty batch",
                 )
 
-        accept_types = self._parse_accept_header(lower_headers.get("accept"))
+        accept_types = _parse_accept_header(lower_headers.get("accept"))
         if negotiated.stateless:
             if not header_version or not mcp_method_header:
                 return self._header_error("Missing MCP-Protocol-Version or Mcp-Method", frame_id)
@@ -1228,27 +1283,30 @@ class MCPCore:
             )
             if name_field is not None and mcp_name_header is None:
                 return self._header_error("Missing Mcp-Name", frame_id)
-            if meta_version is None or not isinstance(raw_meta, Mapping):
+            if meta_version is None or request_meta is None:
                 return self._jsonrpc_http_error(
                     status=400,
                     code=INVALID_PARAMS,
                     message=f"Missing or invalid {PROTOCOL_VERSION_META}",
                     req_id=frame_id,
                 )
-            caps = raw_meta.get(CLIENT_CAPABILITIES_META)
-            client_info = raw_meta.get(CLIENT_INFO_META)
-            log_level = raw_meta.get(LOG_LEVEL_META)
+            caps = request_meta.get(CLIENT_CAPABILITIES_META)
+            raw_client_info = request_meta.get(CLIENT_INFO_META)
+            log_level = request_meta.get(LOG_LEVEL_META)
+            client_info: Mapping[str, Any] | None = (
+                raw_client_info if type(raw_client_info) is dict or isinstance(raw_client_info, Mapping) else None
+            )
             if (
-                not isinstance(caps, Mapping)
+                not (type(caps) is dict or isinstance(caps, Mapping))
                 or (
-                    CLIENT_INFO_META in raw_meta
+                    CLIENT_INFO_META in request_meta
                     and (
-                        not isinstance(client_info, Mapping)
+                        client_info is None
                         or not all(isinstance(client_info.get(key), str) for key in ("name", "version"))
                     )
                 )
                 or (
-                    LOG_LEVEL_META in raw_meta
+                    LOG_LEVEL_META in request_meta
                     and (not isinstance(log_level, str) or log_level not in MCP_LOG_LEVEL_INDEX)
                 )
             ):
@@ -1256,7 +1314,7 @@ class MCPCore:
                     status=400, code=INVALID_PARAMS, message="Missing or invalid MCP request metadata", req_id=frame_id
                 )
             context.metadata["mcp_client_capabilities"] = dict(caps)
-            if isinstance(client_info, Mapping):
+            if client_info is not None:
                 context.metadata["mcp_client_info"] = dict(client_info)
             if log_level is not None:
                 context.metadata["mcp_log_level"] = log_level
@@ -1284,7 +1342,7 @@ class MCPCore:
             param_error = self._validate_stateless_parameter_headers(lower_headers, frame_method, params)
             if param_error is not None:
                 return self._header_error(param_error, frame_id)
-        elif has_mcp_param_header:
+        elif _has_mcp_param_header(lower_headers):
             param_mismatch = self._validate_mcp_param_headers(
                 lower_headers, frame_method=frame_method, params=params, req_id=frame_id
             )
@@ -1302,9 +1360,9 @@ class MCPCore:
         explicit_version = header_version or meta_version
         if explicit_version is not None:
             context.metadata["mcp_explicit_protocol_version"] = explicit_version
-        if not negotiated.stateless and isinstance(raw_meta, Mapping):
-            client_caps = raw_meta.get(CLIENT_CAPABILITIES_META)
-            if isinstance(client_caps, Mapping):
+        if not negotiated.stateless and request_meta is not None:
+            client_caps = request_meta.get(CLIENT_CAPABILITIES_META)
+            if type(client_caps) is dict or isinstance(client_caps, Mapping):
                 context.metadata["mcp_client_capabilities"] = dict(client_caps)
         if session is not None:
             context.session_id = session.session_id
@@ -1350,7 +1408,7 @@ class MCPCore:
                 frame_id=cast("str | int", frame_id),
             )
 
-        progress_token = raw_meta.get("progressToken") if isinstance(raw_meta, Mapping) else None
+        progress_token = request_meta.get("progressToken") if request_meta is not None else None
         if (
             frame_kind == 1
             and frame_method != "initialize"
@@ -1430,7 +1488,11 @@ class MCPCore:
                 if binding is None or binding.parameter_headers is None:
                     return None
                 declarations = binding.parameter_headers(method, target)
-            expected = mcp_parameter_headers(declarations, arguments if isinstance(arguments, Mapping) else {})
+            if not declarations:
+                return None
+            expected = mcp_parameter_headers(
+                declarations, arguments if type(arguments) is dict or isinstance(arguments, Mapping) else {}
+            )
             for name, _, _ in declarations:
                 provided = headers.get(name.lower())
                 wanted = expected.get(name)
@@ -1445,29 +1507,6 @@ class MCPCore:
         except ValueError:
             return "Invalid MCP parameter header or schema"
         return None
-
-    @staticmethod
-    def _parse_accept_header(accept_header: str | None) -> list[str]:
-        if not accept_header:
-            return []
-        accepted: list[str] = []
-        for raw_part in accept_header.split(","):
-            part = raw_part.strip()
-            if not part:
-                continue
-            segments = [seg.strip().lower() for seg in part.split(";")]
-            media_type = segments[0]
-            if not media_type:
-                continue
-            excluded = False
-            for param in segments[1:]:
-                if param.startswith("q="):
-                    with contextlib.suppress(ValueError):
-                        if float(param[2:]) <= 0.0:
-                            excluded = True
-            if not excluded:
-                accepted.append(media_type)
-        return accepted
 
     async def _handle_get(self, lower_headers: Mapping[str, str], context: AgentContext) -> MCPHttpResponse:
         header_version = lower_headers.get("mcp-protocol-version")
@@ -1492,7 +1531,7 @@ class MCPCore:
                 body=b"Method Not Allowed",
             )
 
-        accept_types = self._parse_accept_header(lower_headers.get("accept"))
+        accept_types = _parse_accept_header(lower_headers.get("accept"))
         if "text/event-stream" not in accept_types:
             if not accept_types or "*/*" in accept_types:
                 return MCPHttpResponse(
@@ -1969,7 +2008,7 @@ class MCPCore:
     ) -> dict[str, Any]:
         resolved = context if isinstance(context, AgentContext) else current_agent_context()
         existing = payload.get("_meta")
-        meta = dict(existing) if isinstance(existing, Mapping) else {}
+        meta = dict(existing) if type(existing) is dict or isinstance(existing, Mapping) else {}
         if resolved is not None and resolved.metadata.get("mcp_stateless_mode"):
             meta.setdefault(SERVER_INFO_META, {"name": self.config.server_name, "version": self.config.server_version})
             payload.setdefault("resultType", "complete")
@@ -2026,7 +2065,7 @@ class MCPCore:
         self.router.register("notifications/initialized", self._handle_initialized_notif)
         self.router.register("server/discover", self._handle_discover)
         self.router.register("tools/list", self._handle_tools_list)
-        self.router.register("tools/call", self._handle_tools_call)
+        self.router.register("tools/call", self._route_tools_call)
         self.router.register("resources/list", self._handle_resources_list)
         self.router.register("resources/read", self._handle_resources_read)
         self.router.register("resources/subscribe", self._handle_resources_subscribe)
@@ -2148,7 +2187,7 @@ class MCPCore:
         if context is None or not context.metadata.get("mcp_stateless_mode"):
             return ()
         capabilities = self._client_capabilities(context)
-        fields = params if isinstance(params, Mapping) else {}
+        fields = params if type(params) is dict or isinstance(params, Mapping) else {}
         return tuple(
             scope
             for binding in self._bindings.bindings
@@ -2349,11 +2388,31 @@ class MCPCore:
             res["nextCursor"] = page.next_cursor
         return self._with_meta("tools/list", res, cacheable=True, context=resolved_ctx)
 
+    async def _route_tools_call(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+        """Run ``tools/call`` for the router, whose caller stamps stateless results once."""
+        return await self._handle_tools_call(params, context=context, defer_stateless_meta=True)
+
     async def _handle_tools_call(
-        self, params: Any = None, context: Any = None, *, exposure: ToolExposure = "mcp"
+        self,
+        params: Any = None,
+        context: Any = None,
+        *,
+        exposure: ToolExposure = "mcp",
+        defer_stateless_meta: bool = False,
     ) -> dict[str, Any]:
-        """Execute a tool invocation with parameter validation and structured outputs."""
-        if not isinstance(params, Mapping) or "name" not in params:
+        """Execute a tool invocation with parameter validation and structured outputs.
+
+        Args:
+            params: ``tools/call`` parameters.
+            context: Caller context; the bound context when omitted.
+            exposure: Surface the tool must be exposed on.
+            defer_stateless_meta: Leave a stateless result unstamped because the caller,
+                ``_dispatch_request``, stamps every stateless result with ``_with_meta``.
+
+        Returns:
+            The ``tools/call`` result.
+        """
+        if not (type(params) is dict or isinstance(params, Mapping)) or "name" not in params:
             msg = "Missing required 'name' in tools/call parameters"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
 
@@ -2371,7 +2430,7 @@ class MCPCore:
             or spec is None
             or exposure not in spec.exposure
             or (exposure == "mcp" and not self._mcp_tool_visible(spec, caller))
-            or any(tool_name not in scope.tools for scope in scopes)
+            or (scopes and any(tool_name not in scope.tools for scope in scopes))
         ):
             msg = f"Unknown tool: {tool_name}"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
@@ -2458,6 +2517,8 @@ class MCPCore:
                 result = self._format_tool_output(raw_result, is_error=False)
                 if caller is not None and active_bindings:
                     result = await self._project_tool_result(active_bindings, tool_name, result, caller)
+                if defer_stateless_meta and stateless:
+                    return result
                 return self._with_meta("tools/call", result)
             except JSONRPCException:
                 raise
@@ -2605,6 +2666,15 @@ class MCPCore:
 
     def _format_tool_output(self, raw_result: Any, is_error: bool = False) -> dict[str, Any]:
         """Format arbitrary Python tool return values into MCP ToolCallOutput dictionaries."""
+        result_type = type(raw_result)
+        if result_type is str:
+            return {"content": [{"type": "text", "text": raw_result}], "isError": is_error}
+        if result_type is dict:
+            return {
+                "content": [{"type": "text", "text": encode_json_bytes(raw_result).decode("utf-8")}],
+                "isError": is_error,
+                "structuredContent": raw_result,
+            }
         content: list[dict[str, Any]] = []
         structured: dict[str, Any] | None = None
 

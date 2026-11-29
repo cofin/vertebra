@@ -33,6 +33,7 @@ from vertebra._vertebra import HttpResponse
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
+    CancellationToken,
     LoweredHeaders,
     bind_agent_context,
     current_agent_context,
@@ -3307,3 +3308,32 @@ def test_shared_mode_requires_a_redis_or_valkey_store(monkeypatch: pytest.Monkey
         None, namespace="mem2", native_mount=True, cache_store=SyncCacheStore("memory://")
     )
     assert isinstance(broker, sse_hub.HubStreamBroker) and broker.shared_store is None
+
+
+@pytest.mark.anyio
+async def test_cancellation_token_wakes_waiters_and_returns_after_cancel() -> None:
+    """A waiter wakes on ``cancel``, and a wait after ``cancel`` returns at once."""
+    token = CancellationToken()
+    assert not token.is_cancelled
+    token.raise_if_cancelled()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(token.wait_cancelled)
+        await anyio.sleep(0)
+        token.cancel("stop")
+    assert token.is_cancelled and token.reason == "stop"
+    early = CancellationToken()
+    early.cancel()
+    with anyio.fail_after(1):
+        await token.wait_cancelled()
+        await early.wait_cancelled()
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        token.raise_if_cancelled()
+
+
+def test_context_from_headers_without_identity_inputs_shares_frozen_identities() -> None:
+    """A context with no resolver, user, or auth gets the anonymous or bearer identity."""
+    anonymous = AgentContext.from_headers(LoweredHeaders(), metadata={"k": 1})
+    bearer = AgentContext.from_headers({"Authorization": "Bearer abc"})
+    assert anonymous.identity == CallerIdentity() and anonymous.metadata == {"k": 1}
+    assert bearer.identity == CallerIdentity(auth_scheme="jwt")
+    assert AgentContext().identity is anonymous.identity
