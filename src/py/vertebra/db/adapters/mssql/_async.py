@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
@@ -98,7 +99,8 @@ class AsyncMSSQLDriver(AsyncDatabaseDriver[MSSQLConfig]):
 
     async def connect(self) -> Self:
         """Ensure the underlying native `AsyncMSSQLClient` is ready with a fresh Entra token if configured."""
-        if self._client is None or getattr(self._client, "closed", False):
+        created = self._client is None or getattr(self._client, "closed", False)
+        if created:
             token = await self.config.resolve_aad_token_async()
             self._client = MSSQLCore.create_async_rust_client(
                 self.config,
@@ -110,7 +112,15 @@ class AsyncMSSQLDriver(AsyncDatabaseDriver[MSSQLConfig]):
         else:
             await self._refresh_aad_token_async()
         if self._broker is not None:
-            await self._attach_checkout_lease_async(self._client)
+            try:
+                await self._attach_checkout_lease_async(self._client)
+            except BaseException:
+                opened = self._client
+                if created and opened is not None:
+                    with contextlib.suppress(Exception):
+                        await opened.close()
+                    self._client = None
+                raise
         self._closed = False
         return self
 

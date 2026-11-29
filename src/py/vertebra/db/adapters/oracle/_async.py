@@ -374,7 +374,12 @@ class AsyncOracleDriver(AsyncDatabaseDriver[OracleConfig]):
         if self._pool is None:
             await self._client.connect()
             if self._lease_at_checkout:
-                await self._attach_checkout_lease_async(self._client)
+                try:
+                    await self._attach_checkout_lease_async(self._client)
+                except BaseException:
+                    with suppress(Exception):
+                        await self._client.close()
+                    raise
         self._closed = False
         return self
 

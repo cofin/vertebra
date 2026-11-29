@@ -303,12 +303,11 @@ class _RecordingBroker:
         self.release_calls: list[tuple[int, int]] = []
         self._next_slot = 0
 
-    def acquire(self, pid: int, timeout_ms: int = 5000) -> _RecordingLease:
+    def acquire(self, pid: int, timeout_ms: int = 5000) -> _RecordingLease | None:
         _ = timeout_ms
         self.acquire_calls.append(pid)
         if self.refuse:
-            msg = "broker refused lease"
-            raise RuntimeError(msg)
+            return None
         self._next_slot += 1
         return _RecordingLease(self._next_slot, 1)
 
@@ -666,7 +665,7 @@ def test_sync_cursor_method_session_and_lazy_begin_contracts() -> None:
 
 @pytest.mark.parametrize("mode", ["no_broker", "transaction", "autocommit", "error", "refused"])
 def test_sync_broker_checkout_lease_counts(mode: str) -> None:
-    """Broker leases are acquired once per checkout, released on error, and skipped when absent or refused."""
+    """Broker leases are acquired once per checkout, released on error, skipped when absent, and refusals raise."""
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
     pool = FakeSyncPostgresPool(cluster, max_size=2)
@@ -704,9 +703,13 @@ def test_sync_broker_checkout_lease_counts(mode: str) -> None:
             assert len(broker.acquire_calls) == 2
             assert len(broker.release_calls) == 2
         else:
-            assert drv.select("SELECT 1 AS a") == [{"a": 1}]
+            with pytest.raises(PoolExhaustedError):
+                drv.select("SELECT 1 AS a")
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 0
+            broker.refuse = False
+            assert drv.select("SELECT 1 AS a") == [{"a": 1}]
+            assert len(broker.release_calls) == 1
     finally:
         drv.close()
 
@@ -951,13 +954,12 @@ class _AsyncRecordingBroker:
         self.release_calls: list[tuple[int, int]] = []
         self._next_slot = 0
 
-    async def acquire(self, pid: int, timeout_ms: int = 5000) -> _RecordingLease:
+    async def acquire(self, pid: int, timeout_ms: int = 5000) -> _RecordingLease | None:
         _ = timeout_ms
         await asyncio.sleep(0)
         self.acquire_calls.append(pid)
         if self.refuse:
-            msg = "async broker refused lease"
-            raise RuntimeError(msg)
+            return None
         self._next_slot += 1
         return _RecordingLease(self._next_slot, 1)
 
@@ -1380,7 +1382,7 @@ async def test_async_cursor_method_session_and_lazy_begin_contracts() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["no_broker", "transaction", "autocommit", "error", "refused", "cancel"])
 async def test_async_broker_checkout_lease_counts(mode: str) -> None:
-    """Async broker leases are acquired once per checkout, released on cancel/error, and skipped when absent or refused."""
+    """Async broker leases are acquired once per checkout, released on cancel/error, skipped when absent; refusals raise."""
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
     pool = FakeAsyncPostgresPool(cluster, max_size=2)
@@ -1432,9 +1434,13 @@ async def test_async_broker_checkout_lease_counts(mode: str) -> None:
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 1
         else:
-            assert await drv.select("SELECT 1 AS a") == [{"a": 1}]
+            with pytest.raises(PoolExhaustedError):
+                await drv.select("SELECT 1 AS a")
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 0
+            broker.refuse = False
+            assert await drv.select("SELECT 1 AS a") == [{"a": 1}]
+            assert len(broker.release_calls) == 1
     finally:
         cluster.query_started_event = None
         cluster.query_release_event = None

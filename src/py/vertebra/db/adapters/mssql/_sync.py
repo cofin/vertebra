@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
@@ -94,15 +95,29 @@ class SyncMSSQLDriver(SyncDatabaseDriver[MSSQLConfig]):
         return SyncMSSQLPipeline(self)
 
     def connect(self) -> Self:
-        """Ensure the underlying native `SyncMSSQLClient` is ready with a fresh Entra token if configured."""
-        if self._client is None or getattr(self._client, "closed", False):
+        """Ensure the underlying native `SyncMSSQLClient` is ready with a fresh Entra token if configured.
+
+        Raises:
+            PoolExhaustedError: If no shared connection lease frees in time; a client opened by this
+                call is closed first.
+        """
+        created = self._client is None or getattr(self._client, "closed", False)
+        if created:
             token = self.config.resolve_aad_token_sync()
             self._client = MSSQLCore.create_sync_rust_client(self.config, dialer=self._dialer, aad_token=token)
             self._client_token = token
         else:
             self._refresh_aad_token_sync()
         if self._broker is not None:
-            self._attach_checkout_lease(self._client)
+            try:
+                self._attach_checkout_lease(self._client)
+            except BaseException:
+                opened = self._client
+                if created and opened is not None:
+                    with contextlib.suppress(Exception):
+                        opened.close()
+                    self._client = None
+                raise
         self._closed = False
         return self
 

@@ -55,7 +55,7 @@ Drivers resolved through a registry, whether `DatabaseRegistry.default()`, `prov
 - **Sizing**: `VERTEBRA_BROKER_POOL_SIZE` and `VERTEBRA_BROKER_MAX_OVERFLOW` set the budget (32 and 16 by default).
 - **Windows**: named shared memory is unavailable, so each process keeps its own broker.
 
-An async driver waiting for a lease awaits the broker's wake signal, so the event loop keeps running the tasks that hold leases.
+When every slot is taken, a checkout waits for one to free, up to the driver's `acquire_timeout` (30 seconds by default). An async driver awaits the broker's wake signal, so the event loop keeps running the tasks that hold leases. If no slot frees in time, the checkout raises `PoolExhaustedError`, a transient `OperationalError`, and opens no connection; retry it, shed load, or raise the budget. A query never runs outside the budget.
 
 ```python
 import asyncio

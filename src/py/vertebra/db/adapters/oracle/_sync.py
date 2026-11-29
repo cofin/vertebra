@@ -372,7 +372,12 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         if self._pool is None:
             self._client.connect()
             if self._lease_at_checkout:
-                self._attach_checkout_lease(self._client)
+                try:
+                    self._attach_checkout_lease(self._client)
+                except BaseException:
+                    with suppress(Exception):
+                        self._client.close()
+                    raise
         self._closed = False
         return self
 

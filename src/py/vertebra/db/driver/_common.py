@@ -10,7 +10,7 @@ import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Self
 
-from vertebra._vertebra import InterfaceError
+from vertebra._vertebra import InterfaceError, PoolExhaustedError
 from vertebra.db.arrow import (
     _hydrate_rows_with_schema,
     write_arrow_shm,
@@ -51,6 +51,9 @@ SPANGRES_DIALECT_TAG: Final[int] = 9
 REDIS_DIALECT_TAG: Final[int] = 10
 VALKEY_DIALECT_TAG: Final[int] = 11
 DATAFUSION_DIALECT_TAG: Final[int] = 12
+
+_DEFAULT_LEASE_TIMEOUT_S: Final[float] = 30.0
+"""Seconds a checkout waits for a shared connection lease when the config sets no ``acquire_timeout``."""
 
 
 class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):
@@ -160,65 +163,92 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             self._broker_lease_plan = plan
         return plan
 
-    def _acquire_broker_lease(self, timeout_ms: int = 5000, bind_key_hash: int = 0) -> Any:
-        """Acquire a connection lease from the shared-memory `LeaseBroker` when configured."""
+    def _acquire_broker_lease(self, timeout_ms: int | None = None, bind_key_hash: int = 0) -> Any:
+        """Acquire a connection lease from the shared-memory broker, waiting up to the acquire timeout.
+
+        Args:
+            timeout_ms: Longest wait for a free slot; defaults to the config's ``acquire_timeout``.
+            bind_key_hash: Pool key that partitions the broker, or ``0``.
+
+        Returns:
+            The lease, or ``None`` when no broker is attached.
+
+        Raises:
+            InterfaceError: If the broker is an async transport.
+            PoolExhaustedError: If no slot frees before the timeout.
+        """
         broker = self._broker
         if broker is None:
             return None
+        wait_ms = self._lease_timeout_ms() if timeout_ms is None else timeout_ms
         plan = self._lease_plan()
         if plan.has_acquire:
             if plan.acquire_is_coroutine:
                 msg = "Async broker transport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
                 raise InterfaceError(msg)
-            try:
-                return broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-            except RuntimeError:
-                return None
+            lease = broker.acquire(os.getpid(), **plan.acquire_kwargs(wait_ms, bind_key_hash))
+            if lease is None:
+                raise self._lease_timeout_error(wait_ms)
+            return lease
         lease_table = getattr(broker, "lease_table", None)
         if lease_table is not None:
-            with contextlib.suppress(RuntimeError):
-                return lease_table.acquire(os.getpid())
+            lease = lease_table.acquire(os.getpid())
+            if lease is None:
+                raise self._lease_timeout_error(wait_ms)
+            return lease
         return None
 
-    async def _acquire_broker_lease_async(self, timeout_ms: int = 5000, bind_key_hash: int = 0) -> Any:
+    async def _acquire_broker_lease_async(self, timeout_ms: int | None = None, bind_key_hash: int = 0) -> Any:
         """Acquire a connection lease without blocking the event loop.
 
         A native ``LeaseBroker`` is polled with ``try_acquire``; when every slot is leased, the task
-        awaits ``wait_for_wake_async`` until any process releases one or ``timeout_ms`` passes, so
-        the loop keeps running the tasks that hold leases. Async transports are awaited directly.
+        awaits ``wait_for_wake_async`` until any process releases one or the timeout passes, so the
+        loop keeps running the tasks that hold leases. Async transports are awaited directly.
+
+        Args:
+            timeout_ms: Longest wait for a free slot; defaults to the config's ``acquire_timeout``.
+            bind_key_hash: Pool key that partitions the broker, or ``0``.
+
+        Returns:
+            The lease, or ``None`` when no broker is attached.
+
+        Raises:
+            PoolExhaustedError: If no slot frees before the timeout.
         """
         broker = self._broker
         if broker is None:
             return None
+        wait_ms = self._lease_timeout_ms() if timeout_ms is None else timeout_ms
         plan = self._lease_plan()
         if plan.acquire_is_coroutine:
-            try:
-                return await broker.acquire(os.getpid(), **plan.acquire_kwargs(timeout_ms, bind_key_hash))
-            except RuntimeError:
-                return None
+            lease = await broker.acquire(os.getpid(), **plan.acquire_kwargs(wait_ms, bind_key_hash))
+            if lease is None:
+                raise self._lease_timeout_error(wait_ms)
+            return lease
         try_acquire = getattr(broker, "try_acquire", None)
         wait_for_wake: Callable[[int, int], Awaitable[int]] | None = getattr(broker, "wait_for_wake_async", None)
         if not (callable(try_acquire) and callable(wait_for_wake)):
-            return self._acquire_broker_lease(timeout_ms, bind_key_hash)
+            return self._acquire_broker_lease(wait_ms, bind_key_hash)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_ms / 1000
+        deadline = loop.time() + wait_ms / 1000
         pid = os.getpid()
         while True:
             seq = broker.wake_seq()
-            try:
-                lease = try_acquire(pid, bind_key_hash=bind_key_hash)
-            except RuntimeError:
-                return None
+            lease = try_acquire(pid, bind_key_hash=bind_key_hash)
             if lease is not None:
                 return lease
             remaining_ms = int((deadline - loop.time()) * 1000)
             if remaining_ms <= 0:
                 broker.record_timeout()
-                return None
+                raise self._lease_timeout_error(wait_ms)
             await wait_for_wake(seq, remaining_ms)
 
-    async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int = 5000) -> bool:
-        """Acquire a checkout lease without blocking the event loop and attach its releaser to ``client``."""
+    async def _attach_checkout_lease_async(self, client: Any, timeout_ms: int | None = None) -> bool:
+        """Acquire a checkout lease without blocking the event loop and attach its releaser to ``client``.
+
+        Raises:
+            PoolExhaustedError: If no slot frees before the timeout.
+        """
         lease = await self._acquire_broker_lease_async(timeout_ms)
         if lease is None:
             return False
@@ -226,15 +256,19 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         return True
 
     async def _acquire_pid_lease_async(self) -> Any:
-        """Acquire a PID-bound lease without blocking the event loop."""
-        if self._broker is None:
-            return None
-        with contextlib.suppress(Exception):
-            return await self._acquire_broker_lease_async(5000, 0)
-        return None
+        """Acquire a PID-bound lease without blocking the event loop.
 
-    def _attach_checkout_lease(self, client: Any, timeout_ms: int = 5000) -> bool:
-        """Acquire a checkout lease and attach its releaser to `client.attach_lease`."""
+        Raises:
+            PoolExhaustedError: If no slot frees before the acquire timeout.
+        """
+        return await self._acquire_broker_lease_async()
+
+    def _attach_checkout_lease(self, client: Any, timeout_ms: int | None = None) -> bool:
+        """Acquire a checkout lease and attach its releaser to ``client.attach_lease``.
+
+        Raises:
+            PoolExhaustedError: If no slot frees before the timeout.
+        """
         lease = self._acquire_broker_lease(timeout_ms)
         if lease is None:
             return False
@@ -242,20 +276,25 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         return True
 
     def _acquire_pid_lease(self) -> Any:
-        """Acquire a PID-bound lease from the shared-memory `LeaseBroker` when configured."""
-        broker = self._broker
-        if broker is None:
-            return None
-        plan = self._lease_plan()
-        if plan.has_acquire:
-            if plan.acquire_is_coroutine:
-                msg = "Async broker transport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
-                raise InterfaceError(msg)
-            kwargs = plan.acquire_kwargs(5000, 0)
-            kwargs.pop("bind_key_hash", None)
-            with contextlib.suppress(Exception):
-                return broker.acquire(os.getpid(), **kwargs)
-        return None
+        """Acquire a PID-bound lease from the shared-memory broker.
+
+        Raises:
+            PoolExhaustedError: If no slot frees before the acquire timeout.
+        """
+        return self._acquire_broker_lease()
+
+    def _lease_timeout_ms(self) -> int:
+        """Return the lease wait from the config's ``acquire_timeout`` seconds, 30 when unset."""
+        return int(float(getattr(self.config, "acquire_timeout", _DEFAULT_LEASE_TIMEOUT_S)) * 1000)
+
+    @staticmethod
+    def _lease_timeout_error(wait_ms: int) -> PoolExhaustedError:
+        """Build the error raised when every shared connection lease stays taken for ``wait_ms``."""
+        return PoolExhaustedError(
+            f"no shared connection lease became free within {wait_ms / 1000:g}s: every process attached to "
+            "the broker is using its full budget. Raise VERTEBRA_BROKER_POOL_SIZE or "
+            "VERTEBRA_BROKER_MAX_OVERFLOW, lower concurrency, or raise the driver's acquire_timeout."
+        )
 
     def _release_pid_lease(self, lease: Any) -> None:
         """Release a previously acquired PID-bound lease back to the `LeaseBroker`."""

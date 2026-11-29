@@ -30,6 +30,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ### Fixed
 
+- A shared-memory broker lease that timed out no longer lets the query run without a lease. The checkout waits up to the driver's `acquire_timeout` (30 seconds by default, previously a fixed 5) and raises `PoolExhaustedError`, closing any connection it opened, so the database never sees more connections than the budget allows.
 - Async drivers no longer block the event loop while waiting for a shared-memory broker lease. A wait used to stall the whole loop, including the tasks holding leases, until the 5-second timeout. The four async adapters now share one lease path.
 - SSE streams from `SseStreamBroker.open_stream` on native routes keep running past their first frame; the keepalive wait no longer needs a current asyncio task.
 - Documentation diagrams display the image for the selected light or dark palette.

@@ -2277,10 +2277,10 @@ class _RecordingLeaseGrant:
 class _RecordingLeaseBroker:
     """Recording broker double asserting checkout-level lease acquire and release counts."""
 
-    def __init__(self, *, fail_acquire: BaseException | None = None) -> None:
+    def __init__(self, *, refuse: bool = False) -> None:
         self.acquire_calls: list[tuple[int, int, int]] = []
         self.release_calls: list[tuple[int, int]] = []
-        self._fail_acquire = fail_acquire
+        self.refuse = refuse
         self._next_slot = 0
 
     def acquire(
@@ -2288,11 +2288,11 @@ class _RecordingLeaseBroker:
         owner_pid: int,
         timeout_ms: int = 5000,
         bind_key_hash: int = 0,
-    ) -> _RecordingLeaseGrant:
-        """Record an acquire attempt and return a grant or raise configured failure."""
+    ) -> _RecordingLeaseGrant | None:
+        """Record an acquire attempt and return ``None`` on refusal, as the native broker does at its timeout."""
         self.acquire_calls.append((owner_pid, timeout_ms, bind_key_hash))
-        if self._fail_acquire is not None:
-            raise self._fail_acquire
+        if self.refuse:
+            return None
         self._next_slot += 1
         return _RecordingLeaseGrant(self._next_slot)
 
@@ -2522,7 +2522,7 @@ def test_sync_oracle_driver_lease_pool_attach_failure_releases_client() -> None:
 
 
 def test_sync_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
-    """Verify single-client lease connect/close, refused acquire, and GC drop release."""
+    """Verify single-client lease connect/close, a refused acquire raising and closing the client, and GC drop release."""
     broker = _RecordingLeaseBroker()
     stub = _StubSyncOracleClient()
     driver = SyncOracleDriver(client=stub, broker=broker)
@@ -2538,17 +2538,15 @@ def test_sync_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
     assert len(broker.acquire_calls) == 1
     assert len(broker.release_calls) == 1
 
-    refusing_broker = _RecordingLeaseBroker(fail_acquire=RuntimeError("broker full"))
+    refusing_broker = _RecordingLeaseBroker(refuse=True)
     refused_stub = _StubSyncOracleClient()
     refused_driver = SyncOracleDriver(client=refused_stub, broker=refusing_broker)
-    refused_driver.connect()
-    refused_stub.queued_results.append(
-        _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1)
-    )
-    assert refused_driver.select("SELECT 1 AS a FROM dual") == [{"a": 1}]
+    with pytest.raises(PoolExhaustedError):
+        refused_driver.connect()
     assert refused_stub.attach_lease_calls == 0
-    refused_driver.close()
+    assert refused_stub.closed
     assert len(refusing_broker.release_calls) == 0
+    refused_driver.close()
 
     gc_broker = _RecordingLeaseBroker()
     gc_driver = SyncOracleDriver(client=_StubSyncOracleClient(), broker=gc_broker)
@@ -2564,8 +2562,8 @@ def test_sync_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
 class _AsyncRecordingLeaseBroker:
     """Async broker double whose `acquire` is a coroutine and `release` is synchronous."""
 
-    def __init__(self, *, fail_acquire: BaseException | None = None) -> None:
-        self._fail_acquire = fail_acquire
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.refuse = refuse
         self._next_slot = 0
         self.acquire_calls: list[tuple[int, int, int]] = []
         self.release_calls: list[tuple[int, int]] = []
@@ -2575,12 +2573,12 @@ class _AsyncRecordingLeaseBroker:
         owner_pid: int,
         timeout_ms: int = 5000,
         bind_key_hash: int = 0,
-    ) -> _RecordingLeaseGrant:
-        """Record an async acquire attempt and return a grant or raise configured failure."""
+    ) -> _RecordingLeaseGrant | None:
+        """Record an async acquire attempt and return ``None`` on refusal or a grant."""
         await asyncio.sleep(0)
         self.acquire_calls.append((owner_pid, timeout_ms, bind_key_hash))
-        if self._fail_acquire is not None:
-            raise self._fail_acquire
+        if self.refuse:
+            return None
         self._next_slot += 1
         return _RecordingLeaseGrant(self._next_slot)
 
@@ -2816,17 +2814,14 @@ def test_async_oracle_driver_lease_unpooled_lifecycle_refusal_and_gc() -> None:
         assert len(broker.acquire_calls) == 1
         assert len(broker.release_calls) == 1
 
-        refusing_broker = _AsyncRecordingLeaseBroker(fail_acquire=RuntimeError("broker full"))
+        refusing_broker = _AsyncRecordingLeaseBroker(refuse=True)
         refused_stub = _StubAsyncOracleClient()
         refused_driver = AsyncOracleDriver(client=refused_stub, broker=refusing_broker)
-        await refused_driver.connect()
-        refused_stub.queued_results.append(
-            _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1)
-        )
-        assert await refused_driver.select("SELECT 1 AS a FROM dual") == [{"a": 1}]
+        with pytest.raises(PoolExhaustedError):
+            await refused_driver.connect()
         assert refused_stub.attach_lease_calls == 0
-        await refused_driver.close()
         assert len(refusing_broker.release_calls) == 0
+        await refused_driver.close()
 
         gc_broker = _AsyncRecordingLeaseBroker()
         gc_driver = AsyncOracleDriver(client=_StubAsyncOracleClient(), broker=gc_broker)

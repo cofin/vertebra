@@ -559,7 +559,7 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
 
         client = self._ensure_client()
         batch_json = SpannerCore.encode_batch_dml_json(statements, dialect=self.dialect)
-        lease = self._acquire_pid_lease()
+        lease = await self._acquire_pid_lease_async()
         try:
             res = await client.execute_batch_dml(
                 batch_json,

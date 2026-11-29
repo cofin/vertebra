@@ -543,6 +543,12 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             msg = "AsyncMySQLDriver is closed"
             raise OperationalError(msg)
 
+    def _discard_unleased_client(self, client: Any) -> None:
+        """Forget a client whose checkout lease was refused so the next ``connect`` opens a fresh one."""
+        if self._client is client:
+            self._client = None
+            self._client_token = None
+
     def _create_native_client(self, token: str | None, *, skip_iam_sync: bool = False) -> Any:
         mod = MySQLCore.require_native_module()
         connect_kwargs = build_mysql_client_kwargs(self.config, token, skip_iam_sync=skip_iam_sync)
@@ -581,7 +587,11 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             token = self.config.resolve_iam_password_sync(force_refresh=force_refresh)
         client = self._create_native_client(token)
         if self._has_broker:
-            self._attach_checkout_lease(client)
+            try:
+                self._attach_checkout_lease(client)
+            except BaseException:
+                self._discard_unleased_client(client)
+                raise
         return client
 
     async def _close_owned_client_async(self) -> None:
@@ -617,7 +627,13 @@ class AsyncMySQLDriver(AsyncDatabaseDriver[MySQLConfig]):
             token = await self.config.resolve_iam_password_async(force_refresh=force_refresh)
         client = self._create_native_client(token, skip_iam_sync=True)
         if self._has_broker:
-            await self._attach_checkout_lease_async(client)
+            try:
+                await self._attach_checkout_lease_async(client)
+            except BaseException:
+                self._discard_unleased_client(client)
+                with contextlib.suppress(Exception):
+                    await client.close()
+                raise
         return client
 
     async def _refresh_client_after_auth_error(self) -> None:

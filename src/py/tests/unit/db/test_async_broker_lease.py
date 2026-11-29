@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from vertebra._vertebra import LeaseBroker
+from vertebra._vertebra import LeaseBroker, PoolExhaustedError
 from vertebra.db.driver._common import CommonDriverMixin
 
 pytestmark = pytest.mark.anyio
@@ -38,7 +38,7 @@ async def test_waiting_acquire_lets_the_lease_holder_release() -> None:
 
 
 async def test_acquire_times_out_without_stalling_other_tasks() -> None:
-    """With every slot held, the acquire returns None at its timeout while other tasks keep running."""
+    """With every slot held, the acquire raises ``PoolExhaustedError`` at its timeout while other tasks keep running."""
     broker = LeaseBroker(pool_size=1, max_overflow=0)
     driver = _Driver(object(), broker=broker)
     assert await driver._acquire_broker_lease_async() is not None
@@ -52,7 +52,8 @@ async def test_acquire_times_out_without_stalling_other_tasks() -> None:
 
     ticker = asyncio.create_task(tick())
     started = time.perf_counter()
-    assert await driver._acquire_broker_lease_async(timeout_ms=200) is None
+    with pytest.raises(PoolExhaustedError, match=r"within 0\.2s"):
+        await driver._acquire_broker_lease_async(timeout_ms=200)
     elapsed = time.perf_counter() - started
     await ticker
     assert ticks == 5
