@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+- by: agent:codex
+  at: '2026-11-29T02:53:38.051053+00:00'
+  commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
@@ -138,6 +141,10 @@ The Python class (`PySourceWatcher`, exported as `SourceWatcher`) takes `(watch_
 - **Vite `@vertebra/client/*` aliases (`framework/vite.py`, `extensions/litestar/vite/plugin.py`)**: [`get_vertebra_client_vite_aliases()`](../../../../../src/py/vertebra/framework/vite.py)[^src-framework-vite-py] maps `@vertebra/client` and every `@vertebra/client/<subpath>` entry from `load_client_subpaths()` to its compiled `dist/` file (or `src/` entry in source checkouts without `dist/`). [`create_vite_plugin(..., include_client_alias=True)`](../../../../../src/py/vertebra/extensions/litestar/vite/plugin.py)[^src-litestar-vite-plugin-py] instantiates the slotted `VertebraVitePlugin(VitePlugin)` subclass (`__slots__ = ("client_aliases",)`), attaching those full alias mappings to `plugin.client_aliases` when `include_client_alias` is `True` (or `{}` when `False`).
 
 Provenance sources: [^src-vertebra-bundler-src-bundler-rs], [^src-vertebra-bundler-src-config-rs], [^src-vertebra-bundler-src-hmr-rs], [^src-vertebra-bundler-src-ssr-rs], [^src-vertebra-bundler-src-errors-rs].
+
+## Scoped frontend delivery
+
+`CrossOriginIsolationPolicy` scopes HTML and worker headers, private assets and shared prefixes. The Vite development proxy accepts a configured loopback upstream and applies the same policy after registered API routes. Native development and release deliver hashed WASM and match compressed variants to their original MIME. [Frontend guide](../../../../../docs/usage/frontend-and-ssr.md)
 
 [^src-vertebra-bundler-src-lib-rs]: `src/rs/vertebra-bundler/src/lib.rs` — Rust implementation module (src/rs/vertebra-bundler/src/lib.rs).
 [^src-vertebra-bundler-src-bundler-rs]: `src/rs/vertebra-bundler/src/bundler.rs` — Rust implementation module (src/rs/vertebra-bundler/src/bundler.rs).

@@ -4,7 +4,7 @@ flow_id: agent-runtime-and-protocols
 title: Integrate and verify Litestar protocol mounts
 description: Integrate and verify Litestar protocol mounts for Vertebra.
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 plan_revision: 1
 plan_commit: 627c6942
@@ -12,14 +12,15 @@ planning_status: complete
 has_chapters: false
 chapter_id: ch07-litestar-integration
 parent_flow: agent-runtime-and-protocols
-depends_on_chapters: [ch06-mcp-extensions]
-current_task: agent-runtime-and-protocols:ch07-litestar-integration:t01
+depends_on_chapters: []
+current_task: null
 generated: {by: flow/0.34.1, at: "2026-11-28T20:53:30.535396+00:00"}
 sources:
   - id: implementation
     resource: src/py/vertebra/extensions/litestar/plugin.py
     title: Existing implementation
 tags: [agent, workflow, protocols]
+last_reviewed_commit: 4a66a64f
 ---
 # Integrate and verify Litestar protocol mounts
 
@@ -37,9 +38,9 @@ Use litestar-mcp 0.20.2 or later. Wire its actual A2A SDK constructor and option
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/3 files documented]
+[3/3 files documented]
 
-Update the agent usage, reference and protocol knowledge documentation as each chapter's published behavior lands.
+The agent protocol guide, dedicated MCP reference and Litestar domain chapter describe endpoint ownership, guarded catalogs and MCP Skills storage.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -47,7 +48,7 @@ Update the agent usage, reference and protocol knowledge documentation as each c
 
 ## 5. Implementation Plan
 
-- [ ] agent-runtime-and-protocols:ch07-litestar-integration:t01 — Integrate and verify Litestar protocol mounts (tasks/t01-litestar-integration.md)
+- [x] [67de91fe] agent-runtime-and-protocols:ch07-litestar-integration:t01 — Integrate and verify Litestar protocol mounts (tasks/t01-litestar-integration.md)
 
 ### Chapter Recovery Checkpoint
 

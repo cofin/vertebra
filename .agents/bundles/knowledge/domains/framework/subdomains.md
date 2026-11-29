@@ -14,6 +14,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 last_reviewed_commit: 5a833832
 verified:
+- by: agent:codex
+  at: '2026-11-29T02:53:38.051053+00:00'
+  commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T02:30:00Z"
     commit: 5a833832
@@ -118,6 +121,21 @@ sources:
 - **Native `vertebra.agent.{mcp,a2a}` & Optional Litestar Integration (`litestar-mcp`)**: `vertebra.framework` does not export `mcp` or `a2a` subdomains; native MCP (`2026-07-28`) and A2A (`1.0`) protocol harnesses live in [`vertebra.agent`](../../../../../src/py/vertebra/agent/__init__.py)[^src-agent-init-py] (`MCPCore`, `ToolRegistry`, `A2AService`, `AgentPlugin`; see [MCP & A2A Protocol Harness](../agent/mcp-and-a2a-protocol-harness.md)). Litestar applications integrate optionally through [`vertebra.extensions.litestar.mcp`](../../../../../src/py/vertebra/extensions/litestar/mcp/__init__.py)[^src-extensions-litestar-mcp-init-py] (`create_mcp_plugin`, `JSONRPCFrameAccelerator`, `ObjectStoreSkillSource`, `WellKnownAgentCardOffload` over `litestar-mcp` `LitestarMCP` / `LitestarA2A`), discovered by [`VertebraPlugin`](../../../../../src/py/vertebra/extensions/litestar/plugin.py)[^src-extensions-litestar-plugin-py] (`mcp_endpoint`, `a2a_endpoint`) and paired with Rust's [`WellKnownDiscoveryCache`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs] (`/.well-known/agent-card.json`, `/.well-known/mcp.json`, `/.well-known/oauth-protected-resource`).
 - **[`queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`channels.py`](../../../../../src/py/vertebra/framework/channels.py)[^src-framework-channels-py], [`stores.py`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], [`email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]**: `QueueService`, `@task`, `TaskLane` (`CPU`/`IO`/`AGENT`), `TaskRetryPolicy`, and `CronSchedule`; `ChannelsBackend`; `KeyValueStore` and `NamespacedStore` (`key_prefix`-scoped `delete_all`, `PX` TTLs); `EmailService`, `EmailMessage`, and `EmailConfig` (`memory`, `smtp`, `resend`, `sendgrid`, `mailgun`, `ses`).
 - **[`vertebra.cache`](../../../../../src/py/vertebra/cache/__init__.py)[^src-cache-init-py]**: Framework-neutral store package exporting `SyncCacheStore`, `AsyncCacheStore`, and `CacheStats` lazily with zero ORM or extension imports. Stores accept `bytes` values, return `None` on miss, isolate `clear()` and `delete_prefix()` by `key_prefix`, and support `memory://`, `shm://`, `valkey(s)://`, `redis(s)://`, `s3://`, `gs://`, `az://`, `r2://`, `oci://`, and `file://` URLs.
+
+## Passkeys and native OAuth
+
+- `PasskeyService` uses the optional `webauthn` verifier for discoverable, user-verified registration and assertions. The relying party and allowed origins are explicit. Android native origins use the unpadded base64url SHA-256 signing-certificate fingerprint. Registration requires a trusted principal. Application storage atomically consumes a challenge bound to ceremony, relying party, tenant, account or login transaction, and the permitted origin. Credential IDs are unique per relying party. Authentication matches the stored user handle and applies the verifier's counter policy through a conditional credential update. Zero-counter authenticators are supported. [^passkeys]
+- `OAuthClient` uses explicit provider registrations, pinned HTTPS issuer discovery, S256 PKCE, and atomic expiring callback state bound to the exact redirect and trusted initiation context. OIDC verifies signature, issuer, audience, expiration, nonce, and applicable authorized party before returning a stable issuer and subject. Google, Apple, and custom OIDC use verified claims. GitHub and Discord read the authenticated provider user endpoint. Apps own account mapping and session issuance. [^oauth]
+- Native login accepts registered claimed HTTPS links, explicit desktop loopback redirects, and reverse-domain app schemes. The app handoff carries an opaque one-use code bound to the native redirect, context, and separate S256 proof. Apple uses a confidential HTTPS `form_post` provider callback and the separate native handoff. [^oauth]
+- App association routes are opt-in and serve deterministic Apple and Android association documents. OpenTelemetry auth counters use bounded ceremony and outcome labels. [^associations] [^passkeys] [^oauth]
+
+[^passkeys]: `src/py/vertebra/framework/auth/passkeys.py` and `src/py/tests/unit/framework/test_passkeys.py`.
+[^oauth]: `src/py/vertebra/framework/auth/oauth.py` and `src/py/tests/unit/framework/test_oauth_pkce.py`.
+[^associations]: `src/py/vertebra/framework/auth/associations.py` and `docs/usage/native-webview-identity.md`.
+
+The browser passkey integration fixture uses a Chromium virtual authenticator for registration and assertion. Provider transport fixtures exercise signed OIDC tokens, exact redirect and nonce binding, concurrent callback replay rejection, and Apple's separate handoff. Browser and native integrations issue application-defined sessions after verification. [^identity-verification]
+
+[^identity-verification]: `src/py/tests/integration/framework/test_passkey_browser.py`, `src/py/tests/unit/framework/test_oauth_pkce.py`, and `docs/usage/native-webview-identity.md`.
 
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).
 [^src-framework-di-py]: `src/py/vertebra/framework/di.py` — Python implementation module (src/py/vertebra/framework/di.py).

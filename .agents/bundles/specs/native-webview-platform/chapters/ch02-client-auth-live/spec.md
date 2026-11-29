@@ -4,7 +4,7 @@ flow_id: native-webview-platform
 title: Bearer auth for the client SDK and LiveState
 description: Bearer auth for the client SDK and LiveState.
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 plan_revision: 1
 plan_commit: f0075cc4
@@ -13,13 +13,14 @@ has_chapters: false
 chapter_id: ch02-client-auth-live
 parent_flow: native-webview-platform
 depends_on_chapters: []
-current_task: native-webview-platform:ch02-client-auth-live:t01
+current_task: null
 generated: {by: flow/0.35.0, at: "2026-11-29T00:07:20.489060+00:00"}
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/168
     title: Vertebra issue 168
 tags: [native-webview, platform]
+last_reviewed_commit: 4a66a64f
 ---
 # Bearer auth for the client SDK and LiveState
 
@@ -63,9 +64,9 @@ Applications can use a remote HTTPS API from a Tauri webview through an applicat
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/3 files documented]
+[3/3 files documented]
 
-Update the native webview usage guide and relevant engineering chapters with verified behavior.
+The realtime guide, LiveState chapter and client SDK patterns describe origin-scoped bearer refresh and one-use socket credentials.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -76,10 +77,10 @@ Update the native webview usage guide and relevant engineering chapters with ver
 
 ## 5. Implementation Plan
 
-- [ ] native-webview-platform:ch02-client-auth-live:t01 — Implement dynamic HTTP bearer auth and refresh (tasks/t01-http-token-lifecycle.md)
-- [ ] native-webview-platform:ch02-client-auth-live:t02 — Implement WebSocket and LiveState auth refresh (tasks/t02-live-transport-tickets.md)
-- [ ] native-webview-platform:ch02-client-auth-live:t03 — Validate LiveState tickets before upgrade and expose exact webview CORS origins (tasks/t03-realtime-upgrade-and-cors.md)
-- [ ] native-webview-platform:ch02-client-auth-live:t04 — Verify native client auth and LiveState (tasks/t04-webview-auth-conformance.md)
+- [x] [0de05874] native-webview-platform:ch02-client-auth-live:t01 — Implement dynamic HTTP bearer auth and refresh (tasks/t01-http-token-lifecycle.md)
+- [x] [a94c6539] native-webview-platform:ch02-client-auth-live:t02 — Implement WebSocket and LiveState auth refresh (tasks/t02-live-transport-tickets.md)
+- [x] [3838028f] native-webview-platform:ch02-client-auth-live:t03 — Validate LiveState tickets before upgrade and expose exact webview CORS origins (tasks/t03-realtime-upgrade-and-cors.md)
+- [x] [4a66a64f] native-webview-platform:ch02-client-auth-live:t04 — Verify native client auth and LiveState (tasks/t04-webview-auth-conformance.md)
 
 ### Chapter Recovery Checkpoint
 

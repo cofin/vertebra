@@ -16,6 +16,9 @@ generated:
   by: flow/0.26.0
   at: '2026-11-04T04:33:00Z'
 verified:
+- by: agent:codex
+  at: '2026-11-29T02:53:38.051053+00:00'
+  commit: 4a66a64f
 - by: agent:flow-executor
   at: '2026-11-17T05:50:00Z'
   commit: 5a833832
@@ -112,7 +115,7 @@ sources:
 - Host-framework extensions (`vertebra.extensions.{litestar,starlette,fastapi,flask,django}`) subclass authentic host base classes lazily (`AppConfig`, `BaseEmailBackend` with `suppress_send=False`, `BaseCache`, `litestar.stores.base.Store`, `litestar.channels.backends.base.ChannelsBackend`) with zero cross-extension imports and zero `ABC.register()` shims.
 - Shared offload plans (`vertebra.server._offload`), routing (`_routing`), `FastPathProvider` (`_fastpath_core`), OpenAPI/Vite/storage/channels/security/ASGI-queue helpers (`vertebra.framework.*`), and `vertebra.cache` keep each host extension isolated to its own adapter.
 - `RouteCompiler`, `OffloadPlan`, `FastPath`, and `FastPathProvider` compile framework routes into `matchit 0.9` tables, Rust CORS/compression/static offloads, and `DirectPlan` C-API dispatch plans; Starlette and FastAPI `VertebraPlugin.init_app` wire lifespan and offload/fastpath ASGI middleware idempotently.
-- `StoreQueueBackend` and `SHMQueueBackend` implement `litestar_queues.backends.base.BaseQueueBackend` over `AsyncQueueStore` and cross-process Rust `ShmQueueRing`; Starlette, FastAPI, Flask, and Django MCP adapters share `MCPCore`, while Litestar delegates `/mcp` to `litestar-mcp>=0.20.0`.
+- `StoreQueueBackend` and `SHMQueueBackend` implement `litestar_queues.backends.base.BaseQueueBackend` over `AsyncQueueStore` and cross-process Rust `ShmQueueRing`; Starlette, FastAPI, Flask, and Django MCP adapters share `MCPCore`, while an explicitly configured upstream Litestar MCP plugin owns its endpoint and filtered catalog.
 - `ObjectStoreLitestarStore` and `ObjectStoreFileSystemAdapter` are lazy public Litestar exports backed by explicitly configured `AsyncObjectStore` [^src-extensions-litestar-store-py].
 <!-- truth: end -->
 
@@ -158,11 +161,15 @@ All `litestar-*` ecosystem integrations live under [`vertebra.extensions.litesta
 | `security` | `JWTAuthenticator`, `JWTAuthenticationMechanism`, `IngressIdentityMechanism`, `RateLimitGuard`, `create_jwt_authentication_mechanism()`, `create_ingress_identity_mechanism()`, `exempt_vertebra_routes()`, `configure_vertebra_exclusions()` | Wraps `litestar_security` (`SecurityPlugin`, `SecurityConfig`) with zero-copy bearer/ingress identity slots, `JWTAuthGuard` / `JWKSVerifier` JWT authentication, and Rust rate-limit guards. |
 | `autowire` | `AutowireBridgeIntegration`, `create_autowire_plugin()`, `ensure_autowire_before_route_compiler()` | Wraps `litestar_autowire` with domain package scanning and route-compiler ordering. |
 | `email` | `SESEmailBackend`, `SESEmailConfig` | Bridges `litestar_email` to Vertebra transactional SES email delivery. |
-| `mcp` | `create_mcp_plugin()`, `create_shm_mcp_task_config()`, `JSONRPCFrameAccelerator`, `ObjectStoreSkillSource`, `WellKnownAgentCardOffload` | Bridges `litestar_mcp>=0.20.0` (`LitestarMCP`, `LitestarA2A`) dual-mode delegation, well-known skill list merging, Rust JSON-RPC frame acceleration, SHM task backends, object-store skills, and cached `.well-known` discovery. |
+| `mcp` | `create_mcp_plugin()`, `create_shm_mcp_task_config()`, `JSONRPCFrameAccelerator`, `ObjectStoreSkillSource`, `WellKnownAgentCardOffload` | Bridges `litestar_mcp>=0.20.2` (`LitestarMCP`, `LitestarA2A`) dual-mode delegation, well-known skill list merging, Rust JSON-RPC frame acceleration, SHM task backends, object-store skills, and cached `.well-known` discovery. |
 | `vite` | `create_vite_plugin()`, `get_vertebra_client_path()`, `get_vertebra_client_vite_aliases()` | Bridges `litestar_vite` (`RuntimeConfig(executor="bun")`) with `vertebra-bundler` (Rolldown/Oxc) asset compilation, bundled `@vertebra/client` alias injection, and Inertia SSR. |
 | [`openapi`](../../../../../src/py/vertebra/extensions/litestar/openapi.py)[^src-extensions-litestar-openapi-py] | `OpenAPIConfig`, `ScalarDocsConfig`, `SwaggerDocsConfig`, `RedocDocsConfig`, `ElementsDocsConfig`, `RapiDocDocsConfig`, `AsyncAPIDocsConfig`, `ScalarSpecSource`, `build_docs_route_handlers()` | Configurable multi-spec API documentation portal (Scalar default, Swagger UI, Redoc, Elements, RapiDoc, and AsyncAPI 3.0) over `vertebra.framework.openapi`. |
 | `htmx` | `create_htmx_plugin()` | Configures `litestar_htmx` (`HTMXPlugin`, `HTMXConfig`) for server-rendered HTML applications. |
 | `asyncapi` | `create_asyncapi_plugin()` | Configures `litestar_asyncapi` (`AsyncAPIPlugin`, `AsyncAPIConfig`) event documentation. |
+
+## MCP and A2A ownership
+
+Use `VertebraConfig.mcp_config` to register or reuse the upstream `LitestarMCP` plugin. Its actual configured path, route guards, dependency injection, and filters govern its endpoint. Vertebra's descriptor reflects that catalog. `ObjectStoreSkillSource` bounds manifest totals, verifies file digests, and invalidates the catalog on updates. Native `AgentPlugin` routes can coexist on distinct paths. The native A2A handler also mounts on Litestar with native Litestar SSE. An explicit `LitestarA2AMount` keeps upstream ownership for an application-provided SDK handler.
 
 [^src-extensions-litestar-init-py]: `src/py/vertebra/extensions/litestar/__init__.py` — Python implementation module (src/py/vertebra/extensions/litestar/__init__.py).
 [^src-extensions-litestar-config-py]: `src/py/vertebra/extensions/litestar/config.py` — Python implementation module (src/py/vertebra/extensions/litestar/config.py).

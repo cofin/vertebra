@@ -4,7 +4,7 @@ flow_id: native-webview-platform
 title: WASM delivery and scoped cross-origin isolation
 description: WASM delivery and scoped cross-origin isolation.
 status: stable
-state: active
+state: completed
 planning_quality: standard
 plan_revision: 1
 plan_commit: f0075cc4
@@ -13,13 +13,14 @@ has_chapters: false
 chapter_id: ch04-wasm-isolation
 parent_flow: native-webview-platform
 depends_on_chapters: []
-current_task: native-webview-platform:ch04-wasm-isolation:t01
+current_task: null
 generated: {by: flow/0.35.0, at: "2026-11-29T00:07:20.489060+00:00"}
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/170
     title: Vertebra issue 170
 tags: [native-webview, platform]
+last_reviewed_commit: 4a66a64f
 ---
 # WASM delivery and scoped cross-origin isolation
 
@@ -59,9 +60,9 @@ A project serving threaded WASM can opt in to cross-origin isolation on the cont
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/3 files documented]
+[3/3 files documented]
 
-Update the native webview usage guide and relevant engineering chapters with verified behavior.
+The frontend guide, WASM domain chapter and test matrix describe isolation headers, streaming Wasm, Chromium worker tests and independent WebGPU capability checks.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -72,10 +73,10 @@ Update the native webview usage guide and relevant engineering chapters with ver
 
 ## 5. Implementation Plan
 
-- [~] native-webview-platform:ch04-wasm-isolation:t01 — Apply scoped COOP, COEP and CORP for threaded WASM (tasks/t01-isolation-policy.md)
-- [ ] native-webview-platform:ch04-wasm-isolation:t02 — Preserve WASM asset delivery through development and static builds (tasks/t02-dev-static-wasm-assets.md)
+- [x] [0333f76a] native-webview-platform:ch04-wasm-isolation:t01 — Apply scoped COOP, COEP and CORP for threaded WASM (tasks/t01-isolation-policy.md)
+- [x] [3e0f9ec3] native-webview-platform:ch04-wasm-isolation:t02 — Preserve WASM asset delivery through development and static builds (tasks/t02-dev-static-wasm-assets.md)
 - [x] [8e36913a] native-webview-platform:ch04-wasm-isolation:t03 — Instantiate WebAssembly through the client streaming API (tasks/t03-streaming-sdk.md)
-- [ ] native-webview-platform:ch04-wasm-isolation:t04 — Verify cross-origin isolation and a threaded worker (tasks/t04-browser-conformance.md)
+- [x] [4a66a64f] native-webview-platform:ch04-wasm-isolation:t04 — Verify cross-origin isolation and a threaded worker (tasks/t04-browser-conformance.md)
 
 ### Chapter Recovery Checkpoint
 

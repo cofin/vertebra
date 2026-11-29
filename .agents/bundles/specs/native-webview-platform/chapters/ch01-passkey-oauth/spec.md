@@ -4,7 +4,7 @@ flow_id: native-webview-platform
 title: Passkeys, OAuth2 and native app associations
 description: Passkeys, OAuth2 and native app associations.
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 plan_revision: 1
 plan_commit: f0075cc4
@@ -13,13 +13,14 @@ has_chapters: false
 chapter_id: ch01-passkey-oauth
 parent_flow: native-webview-platform
 depends_on_chapters: []
-current_task: native-webview-platform:ch01-passkey-oauth:t01
+current_task: null
 generated: {by: flow/0.35.0, at: "2026-11-29T00:07:20.489060+00:00"}
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/167
     title: Vertebra issue 167
 tags: [native-webview, platform]
+last_reviewed_commit: 4a66a64f
 ---
 # Passkeys, OAuth2 and native app associations
 
@@ -65,9 +66,9 @@ A Vertebra application can verify a passkey registration or sign-in, or accept a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/3 files documented]
+[3/3 files documented]
 
-Update the native webview usage guide and relevant engineering chapters with verified behavior.
+The native webview identity guide, framework domain chapter and test matrix describe passkey ceremonies, PKCE, app associations and browser verification.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -78,10 +79,10 @@ Update the native webview usage guide and relevant engineering chapters with ver
 
 ## 5. Implementation Plan
 
-- [ ] native-webview-platform:ch01-passkey-oauth:t01 — Implement WebAuthn ceremonies and credential persistence (tasks/t01-passkey-ceremonies.md)
-- [ ] native-webview-platform:ch01-passkey-oauth:t02 — Implement OAuth2 and OIDC client with PKCE (tasks/t02-oauth-pkce-client.md)
-- [ ] native-webview-platform:ch01-passkey-oauth:t03 — Serve Apple and Android native app associations (tasks/t03-app-associations.md)
-- [ ] native-webview-platform:ch01-passkey-oauth:t04 — Verify and publish native identity workflows (tasks/t04-auth-conformance.md)
+- [x] [525dfac9] native-webview-platform:ch01-passkey-oauth:t01 — Implement WebAuthn ceremonies and credential persistence (tasks/t01-passkey-ceremonies.md)
+- [x] [06cd0dd0] native-webview-platform:ch01-passkey-oauth:t02 — Implement OAuth2 and OIDC client with PKCE (tasks/t02-oauth-pkce-client.md)
+- [x] [ea28c9e8] native-webview-platform:ch01-passkey-oauth:t03 — Serve Apple and Android native app associations (tasks/t03-app-associations.md)
+- [x] [ea87ceab] native-webview-platform:ch01-passkey-oauth:t04 — Verify and publish native identity workflows (tasks/t04-auth-conformance.md)
 
 ### Chapter Recovery Checkpoint
 

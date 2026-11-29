@@ -5,7 +5,7 @@ chapter_id: ch02-client-auth-live
 title: Validate LiveState tickets before upgrade and expose exact webview CORS origins
 description: Validate LiveState tickets before upgrade and expose exact webview CORS origins.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -18,7 +18,10 @@ plan_revision: 1
 plan_commit: f0075cc4
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 3838028f
+last_verified_commit: 3838028f
+last_verified_at: "2026-11-29T01:48:29.293546+00:00"
+verification_evidence: "25 Python native framework and ASGI tests; real ASGI WebSocket exchange; mypy, Pyright"
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/168
@@ -38,6 +41,8 @@ Read the chapter, linked upstream contract and the paths in the worksheet.
 ## Contracts & Edge Cases
 
 Use the chapter's acceptance matrix and preserve existing entrypoints outside the configured feature.
+
+The ticket-only mount may use an ASGI handshake over the native server. Bind its reserved `vertebra.ticket.<base64url>` offer to the HTTP `topic`, expected mount path and configured browser origin, and never select or reflect that offer. The authorization response is `{ticket: string}` plus `Cache-Control: no-store`. Cookie/native Authorization uses an explicit alternate credential resolver.
 
 ## Test Matrix
 

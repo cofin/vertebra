@@ -5,20 +5,23 @@ chapter_id: ch04-wasm-isolation
 title: Apply scoped COOP, COEP and CORP for threaded WASM
 description: Apply scoped COOP, COEP and CORP for threaded WASM.
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
 depends_on: []
 read_set: [src/py/vertebra/framework/_app.py, src/py/vertebra/cli/run.py, src/rs/vertebra-http/src/assets.rs, src/rs/vertebra-http/src/response.rs, src/rs/vertebra-http/src/main.rs]
-files: [src/py/vertebra/framework/_app.py, src/py/vertebra/cli/run.py, src/rs/vertebra-http/src/assets.rs, src/rs/vertebra-http/src/response.rs, src/rs/vertebra-http/src/main.rs]
+files: [src/py/vertebra/__init__.py, src/py/vertebra/framework/__init__.py, src/py/vertebra/cli/plugin_registry.py, src/rs/vertebra-http/src/config.rs, src/rs/vertebra-http/src/server.rs, src/py/vertebra/framework/_app.py, src/py/vertebra/cli/run.py, src/rs/vertebra-http/src/assets.rs, src/rs/vertebra-http/src/response.rs, src/rs/vertebra-http/src/main.rs]
 tests: [src/py/tests/unit/framework/test_cross_origin_isolation.py]
 estimated_loc: 400
 plan_revision: 1
 plan_commit: f0075cc4
-claimed_by: codex:protocol-prep
-claimed_at: "2026-11-29T00:09:56.368316+00:00"
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 0333f76a
+last_verified_commit: 0333f76a
+last_verified_at: "2026-11-29T00:24:14.217253+00:00"
+verification_evidence: 38 scoped Python tests and 19 native Rust tests
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/170

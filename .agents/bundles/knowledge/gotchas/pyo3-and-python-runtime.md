@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+- by: agent:codex
+  at: '2026-11-29T02:53:38.051053+00:00'
+  commit: 4a66a64f
   - by: agent:codex
     at: "2026-11-28T04:11:05Z"
     commit: 1b934b31942f637a62633a0b768ea2e1613b488b
@@ -180,6 +183,10 @@ A default root route with no segments, dependencies, guards, or providers carrie
 - **Unregistered SHM Writers, `ArrowCursor` GIL Detachment & Single Ownership Claim**: Optional extensions have private static maps and must materialize capsule buffers via `write_shm_arrow_region_unregistered` or `ShmArrowStreamWriter::finish_unregistered` ([`arrow_shm.rs`](../../../../src/rs/vertebra-db/src/arrow_shm.rs)[^src-db-arrow-shm]). `ArrowCursor._from_shm_capsule` ([`db.rs`](../../../../src/rs/vertebra-py/src/db.rs)[^src-py-arrow-cursor]) validates the `vertebra.ShmCapsule` name, pointer, and length before atomically claiming `ctx` once (`ValueError` on second claim), leaving unconsumed cleanup in the producer's destructor ([`py_async.rs`](../../../../src/rs/vertebra-db/src/py_async.rs)[^src-db-py-async]). When reading IPC payloads directly by name, `ArrowCursor::read_ipc_from_shm` (and `ArrowCursor::read_bytes` fallback) calls `read_shm_arrow_frame` inside `py.detach(|| ...)` so `shm_open`, `mmap`, and payload copies never hold the GIL.
 - **Unlink vs Unmap & Distinct Completion Drainers**: `release()` and `close()` unlink the Unix SHM name while retained cursor views keep the mapping readable until the producer's `drop_fn` runs ([`shm.rs`](../../../../src/rs/vertebra-core/src/shm.rs)[^src-core-shm-capsule]). All extensions share the canonical completion bridge in [`vertebra-core/src/py_async.rs`](../../../../src/rs/vertebra-core/src/py_async.rs)[^src-core-py-async] (`spawn_rust_task_with_attr`) via `vertebra-db::py_async` / `vertebra-py::async_bridge`, and each separately linked `.so` must pass a unique drainer attribute name (`_vertebra_core_completion_drainer`, `_vertebra_storage_drainer`, `_vertebra_postgres_completion_drainer`, etc.; see [architecture](../architecture/worker/pyo3-ffi-and-batch-dispatch.md#database--storage-extension-boundaries) and [ADR-004](../decisions/adr-004-optional-driver-wheels-and-shm-ownership.md)).
 - **Cancelled Stream Futures & Ordered Delivery Leases**: Cancelling an `asyncio.Future` after a Tokio delivery resolves but before or during drainer execution skips delivery unless the outcome producer re-checks cancellation. Pair `spawn_rust_db_task_with_attr_and_future` (`py_fut.cancelled()`) with RAII `ReplicationInFlightGuard` ([`replication/mod.rs`](../../../../src/rs/vertebra-postgres/src/replication/mod.rs)[^src-vertebra-postgres-src-replication-mod-rs]) and `ReplicationEventDelivery` ([`supervisor.rs`](../../../../src/rs/vertebra-postgres/src/replication/supervisor.rs)[^src-vertebra-postgres-src-replication-supervisor-rs]), and pair `PyAsyncPostgresListener::next` (`spawn_rust_db_task_with_attr_and_cancel`) with `PendingDeliveryGuard` ([`async_client.rs`](../../../../src/rs/vertebra-postgres/src/async_client.rs)[^src-vertebra-postgres-src-async-client-rs]) so cancelled or dropped futures retire cleanly without losing ordered records or advancing generation state.
+
+## Portable sidecar extraction
+
+A target-built executable embeds a digest-verified Python runtime and wheel set. Its private cache verifies the complete extracted tree before starting the packaged Python. Store writable application files in a separate application data directory. An existing export directory can be replaced only when its filesystem inventory matches Vertebra's ownership record. [Native webview packaging](../../../../docs/usage/native-webview.md)
 
 [^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Embedded interpreter init and inittab registration.
 [^src-vertebra-py-src-lib-rs]: `src/rs/vertebra-py/src/lib.rs` — Core PyO3 extension module exports and gil_used = false.

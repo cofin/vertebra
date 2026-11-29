@@ -5,20 +5,23 @@ chapter_id: ch02-client-auth-live
 title: Implement dynamic HTTP bearer auth and refresh
 description: Implement dynamic HTTP bearer auth and refresh.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
 depends_on: []
 read_set: [src/ts/vertebra-client/src/client/client.ts, src/ts/vertebra-client/src/client/types.ts]
-files: [src/ts/vertebra-client/src/client/client.ts, src/ts/vertebra-client/src/client/types.ts]
-tests: [src/ts/vertebra-client/tests/client.test.ts]
+files: [src/ts/vertebra-client/src/index.ts, src/ts/vertebra-client/src/client/client.ts, src/ts/vertebra-client/src/client/types.ts]
+tests: [src/ts/vertebra-client/tests/unit/client.test.ts]
 estimated_loc: 400
 plan_revision: 1
 plan_commit: f0075cc4
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 0de05874
+last_verified_commit: 0de05874
+last_verified_at: "2026-11-29T00:16:02.596745+00:00"
+verification_evidence: "34 client, realtime and LiveState unit tests passed; Biome and tsc"
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/168

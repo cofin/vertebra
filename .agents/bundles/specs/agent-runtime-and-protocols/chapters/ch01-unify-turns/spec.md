@@ -38,9 +38,9 @@ Run buffered and SSE turns through a common turn engine. Preserve ordered tool-o
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[2/3 files documented]
+[3/3 files documented]
 
-Update the agent usage, reference and protocol knowledge documentation as each chapter's published behavior lands.
+The agent guide, API reference, and protocol harness knowledge describe shared turn execution, approval and replay.
 
 ## 4. Requirement-to-Task Traceability Matrix
 

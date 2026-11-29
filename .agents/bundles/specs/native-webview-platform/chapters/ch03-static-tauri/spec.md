@@ -4,7 +4,7 @@ flow_id: native-webview-platform
 title: Static SPA export and Tauri desktop sidecars
 description: Static SPA export and Tauri desktop sidecars.
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 plan_revision: 1
 plan_commit: f0075cc4
@@ -13,13 +13,14 @@ has_chapters: false
 chapter_id: ch03-static-tauri
 parent_flow: native-webview-platform
 depends_on_chapters: []
-current_task: native-webview-platform:ch03-static-tauri:t01
+current_task: null
 generated: {by: flow/0.35.0, at: "2026-11-29T00:07:20.489060+00:00"}
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/169
     title: Vertebra issue 169
 tags: [native-webview, platform]
+last_reviewed_commit: 4a66a64f
 ---
 # Static SPA export and Tauri desktop sidecars
 
@@ -63,9 +64,9 @@ A frontend build produces a directory Tauri can use as `frontendDist` or a stati
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/3 files documented]
+[3/3 files documented]
 
-Update the native webview usage guide and relevant engineering chapters with verified behavior.
+The native webview guide, packaging domain chapter and frontend architecture chapter describe static export and macOS arm64 sidecar staging.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -76,10 +77,10 @@ Update the native webview usage guide and relevant engineering chapters with ver
 
 ## 5. Implementation Plan
 
-- [ ] native-webview-platform:ch03-static-tauri:t01 — Export a static SPA with independent asset and API bases (tasks/t01-spa-export.md)
-- [ ] native-webview-platform:ch03-static-tauri:t02 — Stage an offline runtime for the target Python ABI (tasks/t02-target-runtime-staging.md)
-- [ ] native-webview-platform:ch03-static-tauri:t03 — Emit a native target-triple executable for Tauri (tasks/t03-native-sidecar-launcher.md)
-- [ ] native-webview-platform:ch03-static-tauri:t04 — Verify offline native executable and SPA packaging (tasks/t04-tauri-platform-smoke.md)
+- [x] [164849b9] native-webview-platform:ch03-static-tauri:t01 — Export a static SPA with independent asset and API bases (tasks/t01-spa-export.md)
+- [x] [a35a5ecb] native-webview-platform:ch03-static-tauri:t02 — Stage an offline runtime for the target Python ABI (tasks/t02-target-runtime-staging.md)
+- [x] [dd5e0ab3] native-webview-platform:ch03-static-tauri:t03 — Emit a native target-triple executable for Tauri (tasks/t03-native-sidecar-launcher.md)
+- [x] [20f04e21] native-webview-platform:ch03-static-tauri:t04 — Verify offline native executable and SPA packaging (tasks/t04-tauri-platform-smoke.md)
 
 ### Chapter Recovery Checkpoint
 

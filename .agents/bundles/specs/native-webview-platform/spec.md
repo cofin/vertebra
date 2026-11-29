@@ -4,21 +4,23 @@ flow_id: native-webview-platform
 title: Vertebra native webview platform
 description: Issue-backed native webview features on the active feature branch.
 status: stable
-state: active
+state: completed
 planning_quality: standard
 plan_revision: 1
 plan_commit: f0075cc4
 planning_status: complete
 has_chapters: true
 chapters: [ch01-passkey-oauth, ch02-client-auth-live, ch03-static-tauri, ch04-wasm-isolation]
-current_chapter: ch04-wasm-isolation
-current_task: native-webview-platform:ch04-wasm-isolation:t01
+current_chapter: null
+current_task: null
 generated: {by: flow/0.35.0, at: "2026-11-29T00:07:20.489060+00:00"}
 sources:
   - id: research
     resource: .agents/bundles/research/native-webview-platform_20261128.md
     title: Verified native webview platform plan
 tags: [native-webview, platform]
+last_reviewed_commit: 4a66a64f
+last_reviewed_chapter: ch04-wasm-isolation
 ---
 # Vertebra native webview platform
 
@@ -36,9 +38,9 @@ The same feature branch delivers the four tracked native webview features throug
 
 ## 3. Documentation & OKF Knowledge Plan
 
-[0/3 files documented]
+[3/3 files documented]
 
-Update the native webview usage guide and relevant engineering chapters with verified behavior.
+The native webview and browser guides, framework knowledge and frontend knowledge describe verified platform behavior.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -49,10 +51,10 @@ Update the native webview usage guide and relevant engineering chapters with ver
 
 ## 5. Implementation Plan
 
-- [ ] ch01-passkey-oauth — Passkeys, OAuth2 and native app associations (chapters/ch01-passkey-oauth/spec.md)
-- [ ] ch02-client-auth-live — Bearer auth for the client SDK and LiveState (chapters/ch02-client-auth-live/spec.md)
-- [ ] ch03-static-tauri — Static SPA export and Tauri desktop sidecars (chapters/ch03-static-tauri/spec.md)
-- [~] ch04-wasm-isolation — WASM delivery and scoped cross-origin isolation (chapters/ch04-wasm-isolation/spec.md)
+- [x] [4a66a64f] ch01-passkey-oauth — Passkeys, OAuth2 and native app associations (chapters/ch01-passkey-oauth/spec.md)
+- [x] [4a66a64f] ch02-client-auth-live — Bearer auth for the client SDK and LiveState (chapters/ch02-client-auth-live/spec.md)
+- [x] [4a66a64f] ch03-static-tauri — Static SPA export and Tauri desktop sidecars (chapters/ch03-static-tauri/spec.md)
+- [x] [4a66a64f] ch04-wasm-isolation — WASM delivery and scoped cross-origin isolation (chapters/ch04-wasm-isolation/spec.md)
 
 ### Chapter Recovery Checkpoint
 

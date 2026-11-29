@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+- by: agent:codex
+  at: '2026-11-29T02:53:38.051053+00:00'
+  commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T05:50:00Z"
     commit: 5a833832
@@ -73,6 +76,17 @@ Vertebra's Live Event State protocol synchronizes reactive state objects across 
 The [counter example](../../../../../docs/examples/live_state_and_ssr.py)[^src-live-counter-example] serves an HTML page and a native SSE response. Each subscription owns a counter and a room. The stream sends the initial state, drains each mutation with `broadcast_pending()`, and projects each change into a JSON snapshot. The page closes its `EventSource` when it receives the completion event.
 
 Provenance sources: [^src-tests-live-test-ts].
+
+## Authenticated room sockets
+
+- `LiveStateTicketMount` exposes an authenticated, no-store ticket POST and binary MessagePack room WebSockets on WebSocket-capable ASGI ingress. Exact origins cover opted-in native webview presets, explicit HTTPS browser origins, and explicit loopback dev origins. Issuance binds a ticket digest to the principal, app audience, mount, origin, and topic. The default TTL is 30 seconds, capped by session expiry. A shared store atomically consumes the matching grant. Upgrade reauthorizes the bound room, and expiry or a periodic policy denial cancels the socket's receive and publication tasks before closing it. Cookie and native bearer sockets use the optional credential resolver and the same room security context. [^live-auth]
+- `LiveStateClient.connectTransport` accepts an application-provided MessagePack codec. Browser ticket connections mint a new ticket per attempt and offer it in the reserved `vertebra.ticket.` subprotocol namespace alongside an application protocol. The server selects an application protocol. The native connector uses an actual Authorization header. Shutdown aborts ticket acquisition and stale connection attempts. [^live-client]
+
+
+[^live-auth]: `src/py/vertebra/framework/realtime_auth.py` and `src/py/tests/unit/framework/test_realtime_auth.py`.
+[^live-client]: `src/ts/vertebra-client/src/live/index.ts`, `src/ts/vertebra-client/src/websocket.ts`, and `src/ts/vertebra-client/tests/live.test.ts`.
+
+Apple arm64 WKWebView uses the `tauri://localhost` origin. The native smoke verifies exact CORS preflights, coalesced bearer refresh, distinct one-use tickets and binary room snapshots before and after reconnect. The supported ingress is a WebSocket-capable ASGI server. [Authenticated room integration](../../../../../docs/usage/queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
 
 [^src-vertebra-core-src-protocol-mod-rs]: `src/rs/vertebra-core/src/protocol/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/protocol/mod.rs).
 [^src-framework-live-py]: `src/py/vertebra/framework/live.py` — Python implementation module (src/py/vertebra/framework/live.py).

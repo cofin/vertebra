@@ -5,7 +5,7 @@ chapter_id: ch03-static-tauri
 title: Verify offline native executable and SPA packaging
 description: Verify offline native executable and SPA packaging.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -18,7 +18,10 @@ plan_revision: 1
 plan_commit: f0075cc4
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 20f04e21
+last_verified_commit: 20f04e21
+last_verified_at: "2026-11-29T02:03:35.969802+00:00"
+verification_evidence: "112 tests with Firefox, 1 tool skip; real Tauri WKWebView on Apple arm64 cold launch and offline restart; verified wheel contents"
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/169

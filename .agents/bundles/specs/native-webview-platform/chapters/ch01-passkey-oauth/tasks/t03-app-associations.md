@@ -5,7 +5,7 @@ chapter_id: ch01-passkey-oauth
 title: Serve Apple and Android native app associations
 description: Serve Apple and Android native app associations.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -18,7 +18,10 @@ plan_revision: 1
 plan_commit: f0075cc4
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ea28c9e8
+last_verified_commit: ea28c9e8
+last_verified_at: "2026-11-29T00:21:58.632345+00:00"
+verification_evidence: 2 native route tests plus Ruff and mypy
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/167

@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+- by: agent:codex
+  at: '2026-11-29T02:53:38.051053+00:00'
+  commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
@@ -133,6 +136,10 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 - **Cross-language ids**: `fnv1aStateId` (FNV-1a 64, `bigint`) and `fnv1aFieldId` (FNV-1a 32) must match Python `LiveState.compute_state_id` / `compute_field_id` and Rust `state_id` / `field_id` (see [Live State](../../domains/framework/live-state.md)).
 
 Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts], [^src-src-webmcp-ts], [^src-src-react-index-tsx], [^src-src-svelte-index-ts], [^src-src-vue-index-ts], [^src-src-angular-index-ts], [^src-makefile].
+
+## Fetch and socket credentials
+
+`HttpClient` validates the API origin before sending Authorization and avoids redirects. Rejected bearer credentials key refresh coalescing. GET and HEAD can replay after refresh or transient failures. Mutations opt in to each replay policy separately. `LiveStateClient.connectTransport` obtains a new single-use ticket per browser connection attempt. An injected native connector can send an actual bearer header. WebSocket hydration replaces retired fields from the authoritative snapshot while transport setup sends pending offline updates. [Example](../../../../../docs/usage/queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
 
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
 [^src-tsup-config-ts]: `src/ts/vertebra-client/tsup.config.ts` — TypeScript client module (src/ts/vertebra-client/tsup.config.ts).

@@ -5,20 +5,23 @@ chapter_id: ch03-static-tauri
 title: Export a static SPA with independent asset and API bases
 description: Export a static SPA with independent asset and API bases.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
 depends_on: []
 read_set: [src/py/vertebra/cli/js.py, src/py/vertebra/build/_config.py]
-files: [src/py/vertebra/cli/js.py, src/py/vertebra/build/_config.py, src/py/vertebra/build/spa.py]
+files: [src/py/vertebra/build/_orchestrator.py, src/py/vertebra/cli/js.py, src/py/vertebra/build/_config.py, src/py/vertebra/build/spa.py]
 tests: [src/py/tests/unit/build/test_spa_export.py]
 estimated_loc: 400
 plan_revision: 1
 plan_commit: f0075cc4
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 164849b9
+last_verified_commit: 164849b9
+last_verified_at: "2026-11-29T00:26:43.946629+00:00"
+verification_evidence: 55 scoped build tests and headless Firefox on both asset bases
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/169

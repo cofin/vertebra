@@ -5,7 +5,7 @@ chapter_id: ch03-static-tauri
 title: Stage an offline runtime for the target Python ABI
 description: Stage an offline runtime for the target Python ABI.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -18,7 +18,10 @@ plan_revision: 1
 plan_commit: f0075cc4
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a35a5ecb
+last_verified_commit: a35a5ecb
+last_verified_at: "2026-11-29T00:45:01.354376+00:00"
+verification_evidence: "100 staging and legacy packaging tests; Apple arm64 native runtime and server with PATH empty, Ruff, mypy"
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/169

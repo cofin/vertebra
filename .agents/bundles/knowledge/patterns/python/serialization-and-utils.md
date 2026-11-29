@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: '2026-11-04T04:33:00Z'
 verified:
+- by: agent:codex
+  at: '2026-11-29T02:53:38.051053+00:00'
+  commit: 4a66a64f
 - by: agent:flow-executor
   at: '2026-11-17T08:02:00Z'
   commit: 5a833832
@@ -166,6 +169,10 @@ Cancellation marks the bridge stopped, cancels pending cross-thread I/O, and wai
 - [`deprecation.py`](../../../../../src/py/vertebra/utils/deprecation.py)[^src-utils-deprecation-py] & [`correlation.py`](../../../../../src/py/vertebra/utils/correlation.py)[^src-utils-correlation-py]: PEP 695 `@deprecated` and `warn_deprecation` with external caller stack attribution, and `CorrelationContext` (`context()`, `extract_from_headers()`, `to_headers()`, `get_correlation_adapter()`).
 
 Provenance sources: [^src-vertebra-py-src-text-rs], [^src-utils-serializers-numpy-py], [^src-utils-sync-tools-py].
+
+## API wire field names
+
+Code generation reads the serialized field name from each msgspec descriptor. TypeScript, Zod and Valibot keep aliases such as WebAuthn `clientDataJSON`. Nested validator declarations initialize before the parent declarations that reference them. `test_codegen_zod.py` checks emitted aliases and ordering.
 
 [^src-vertebra-core-src-text-rs]: `src/rs/vertebra-core/src/text.rs` — Rust implementation module (src/rs/vertebra-core/src/text.rs).
 [^src-vertebra-core-src-id-rs]: `src/rs/vertebra-core/src/id.rs` — Rust implementation module (src/rs/vertebra-core/src/id.rs).

@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+- by: agent:codex
+  at: '2026-11-29T02:53:38.051053+00:00'
+  commit: 4a66a64f
   - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
@@ -128,6 +131,12 @@ sources:
 - **Wheel Verification Targets**: [`_wheel_verify.py`](../../../../../tools/scripts/_wheel_verify.py)[^src-wheel-verify-py] and [`verify_postgres_wheel.py`](../../../../../tools/scripts/verify_postgres_wheel.py)[^src-verify-postgres-wheel-py] back `make <name>-wheel-check`, building wheels/sdists and verifying archive isolation in fresh environments [^src-release-yaml][^src-bundler-wheel-manifest][^src-bigquery-wheel-manifest][^src-postgres-wheel-manifest][^src-sqlite-wheel-manifest][^src-redis-wheel-manifest][^src-valkey-wheel-manifest][^src-spanner-wheel-manifest][^src-storage-wheel-manifest].
 
 Provenance sources: [^src-cli-build-py], [^src-tools-pgo-init-py], [^src-makefile].
+
+## Offline Tauri sidecar
+
+`vtb build --standalone --onefile --tauri-sidecar` stages a checksum-verified target interpreter and server and installs platform-compatible wheels from a local hash lock. The native executable embeds the archive and uses Tauri target-triple naming under `src-tauri/binaries` by default. Its private extraction directory is keyed by the payload checksum and published atomically. Reuse verifies archived bytes and modes, the exact path set including implicit parents and the completion marker, and file ownership and link safety. Keep writable app data outside this extraction tree. [Tauri external binaries](https://v2.tauri.app/develop/sidecar/)
+
+`src/py/vertebra/build/packaging/standalone.py`, `src/py/vertebra/build/packaging/onefile.py`, and `src/py/vertebra/build/packaging/_tauri_launcher/src/main.rs` own staging, linking, and verification. `src/py/tests/unit/build/test_sidecar_runtime.py` and `src/py/tests/unit/build/test_tauri_sidecar.py` cover native staging, retries, concurrent extraction, cache tampering, and ad hoc Apple signature verification. The verified Tauri target is `aarch64-apple-darwin`. WKWebView loads the exported frontend, starts the sidecar with an empty child `PATH`, reads a loopback health response backed by a packaged wheel, and stops the process. Cold launch and a loopback-only restart pass. The Apple arm64 wheel contains the launcher Cargo manifest, lockfile, and source.
 
 [^src-build-packaging-init-py]: `src/py/vertebra/build/packaging/__init__.py` — Python implementation module (src/py/vertebra/build/packaging/__init__.py).
 [^src-build-packaging-standalone-py]: `src/py/vertebra/build/packaging/standalone.py` — Python implementation module (src/py/vertebra/build/packaging/standalone.py).

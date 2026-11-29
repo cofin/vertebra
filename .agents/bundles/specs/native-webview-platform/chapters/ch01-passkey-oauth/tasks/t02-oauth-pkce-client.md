@@ -5,7 +5,7 @@ chapter_id: ch01-passkey-oauth
 title: Implement OAuth2 and OIDC client with PKCE
 description: Implement OAuth2 and OIDC client with PKCE.
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -18,7 +18,10 @@ plan_revision: 1
 plan_commit: f0075cc4
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 06cd0dd0
+last_verified_commit: 06cd0dd0
+last_verified_at: "2026-11-29T00:45:01.354376+00:00"
+verification_evidence: "37 focused OAuth, associations and JWKS tests; Ruff and mypy"
 sources:
   - id: upstream-issue
     resource: https://github.com/cofin/vertebra/issues/167
