@@ -48,11 +48,6 @@ fn interned_header_name<'py>(py: Python<'py>, name: &[u8]) -> Option<Bound<'py, 
     Some(interned.clone())
 }
 
-unsafe extern "C" {
-    /// CPython's sized dictionary constructor (`Include/cpython/dictobject.h`), exported on 3.12+.
-    fn _PyDict_NewPresized(minused: ffi::Py_ssize_t) -> *mut ffi::PyObject;
-}
-
 /// Create a `str` from header or path bytes, copying ASCII directly into a compact string.
 ///
 /// Non-ASCII bytes go through UTF-8 decoding with replacement characters.
@@ -112,27 +107,12 @@ pub(crate) fn path_params_dict<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bou
     Ok(dict)
 }
 
-/// Entries a fresh `dict` holds before its first resize.
-const DICT_INITIAL_USABLE: usize = 5;
-
 /// Build a `dict` from compact `[name_len][name][value_len][value]` pairs.
 ///
-/// Above five pairs the dict is sized up front so it never resizes. Common lowercase header
-/// names map to interned keys; other names and every value become new `str` objects. Later
-/// duplicates replace earlier ones.
+/// Common lowercase header names map to interned keys; other names and every value become new
+/// `str` objects. Later duplicates replace earlier ones.
 pub(crate) fn compact_pairs_dict<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyDict>> {
-    let count = iter_raw_headers(raw).take(DICT_INITIAL_USABLE + 1).count();
-    let dict = if count > DICT_INITIAL_USABLE {
-        let count = iter_raw_headers(raw).count();
-        // SAFETY: `py` proves the GIL is held; `_PyDict_NewPresized` returns a new reference to an
-        // empty dict or NULL with an exception set, which `from_owned_ptr_or_err` turns into `PyErr`.
-        unsafe {
-            Bound::from_owned_ptr_or_err(py, _PyDict_NewPresized(count as ffi::Py_ssize_t))?
-                .cast_into_unchecked::<PyDict>()
-        }
-    } else {
-        PyDict::new(py)
-    };
+    let dict = PyDict::new(py);
     for (name, value) in iter_raw_headers(raw) {
         let key = match interned_header_name(py, name) {
             Some(key) => key,

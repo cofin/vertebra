@@ -934,3 +934,34 @@ def test_request_path_params_round_trip_through_the_slab(
     )
     assert request.body == b"payload"
     assert request.query == "view=1"
+
+
+def test_request_headers_dict_handles_many_headers_and_duplicates() -> None:
+    """`Request.headers_dict()` and `Headers.as_dict()` handle >5 headers with last-write-wins duplicates."""
+    request = Request.from_parts(
+        "GET",
+        "/items",
+        b"",
+        headers=[
+            ("Host", "agent.test"),
+            ("Accept", "application/json"),
+            ("User-Agent", "vertebra-test/1"),
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer token"),
+            ("Origin", "https://agent.test"),
+            ("X-Custom-One", "first"),
+            ("X-Custom-Two", "second"),
+            ("X-Custom-One", "override"),
+        ],
+    )
+    expected = {
+        "host": "agent.test",
+        "accept": "application/json",
+        "user-agent": "vertebra-test/1",
+        "content-type": "application/json",
+        "authorization": "Bearer token",
+        "origin": "https://agent.test",
+        "x-custom-one": "override",
+        "x-custom-two": "second",
+    }
+    assert request.headers_dict() == request.headers.as_dict() == expected
