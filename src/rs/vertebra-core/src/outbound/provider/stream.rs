@@ -53,6 +53,30 @@ impl Shared {
     }
 }
 
+/// Deltas and the first-chunk flag the reader decoded but has not yet queued.
+#[derive(Default)]
+struct Pending {
+    deltas: Vec<Delta>,
+    first: bool,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        !self.first && self.deltas.is_empty()
+    }
+
+    /// Move every pending delta and the first-chunk flag into `queue`.
+    fn publish(&mut self, queue: &mut Queue) {
+        queue.first_pending |= std::mem::take(&mut self.first);
+        queue.buffered += self.deltas.iter().map(|d| d.text.len()).sum::<usize>();
+        if queue.deltas.is_empty() {
+            std::mem::swap(&mut queue.deltas, &mut self.deltas);
+        } else {
+            queue.deltas.append(&mut self.deltas);
+        }
+    }
+}
+
 /// Handle to a running provider stream. Dropping it aborts the reader.
 pub struct ProviderStreamHandle {
     shared: Arc<Shared>,
@@ -162,11 +186,17 @@ impl Framer {
     }
 }
 
+/// Read the response into the shared queue until the stream ends.
+///
+/// Deltas decoded from the final chunk stay in `pending` so the caller queues them in
+/// the same critical section as the outcome; a consumer that wakes on them then sees
+/// the outcome in the same batch.
 async fn drive(
     client: Arc<OutboundClient>,
     request: OutboundRequest,
     options: ProviderStreamOptions,
     shared: &Shared,
+    pending: &mut Pending,
 ) -> Result<Summary, ProviderError> {
     let mut state = options.dialect.state(options.variant.as_deref())?;
     let mut response = client.open(request).await?;
@@ -188,8 +218,7 @@ async fn drive(
         return Err(ProviderError::Status(status));
     }
     let mut framer = Framer::new(options.dialect.framing(), options.max_frame_bytes);
-    let mut local: Vec<Delta> = Vec::new();
-    let mut first = true;
+    let mut started = false;
     loop {
         loop {
             if shared.lock().buffered < options.max_buffered_bytes {
@@ -203,31 +232,20 @@ async fn drive(
         if chunk.is_empty() {
             continue;
         }
-        let terminal = framer.feed(&chunk, state.as_mut(), &mut local)?;
-        if first || !local.is_empty() {
-            let mut queue = shared.lock();
-            if first {
-                queue.first_pending = true;
-                first = false;
-            }
-            queue.buffered += local.iter().map(|d| d.text.len()).sum::<usize>();
-            if queue.deltas.is_empty() {
-                std::mem::swap(&mut queue.deltas, &mut local);
-            } else {
-                queue.deltas.append(&mut local);
-            }
-            drop(queue);
-            shared.ready.notify_one();
+        let terminal = framer.feed(&chunk, state.as_mut(), &mut pending.deltas)?;
+        if !started {
+            pending.first = true;
+            started = true;
         }
         if terminal {
             return state.finish();
         }
+        if !pending.is_empty() {
+            pending.publish(&mut shared.lock());
+            shared.ready.notify_one();
+        }
     }
-    framer.finish(state.as_mut(), &mut local)?;
-    if !local.is_empty() {
-        let mut queue = shared.lock();
-        queue.deltas.append(&mut local);
-    }
+    framer.finish(state.as_mut(), &mut pending.deltas)?;
     state.finish()
 }
 
@@ -247,9 +265,11 @@ impl ProviderStreamHandle {
         });
         let reader = Arc::clone(&shared);
         let task = runtime.spawn(async move {
-            let outcome = drive(client, request, options, &reader).await;
+            let mut pending = Pending::default();
+            let outcome = drive(client, request, options, &reader, &mut pending).await;
             let mut queue = reader.lock();
             if queue.outcome.is_none() && !queue.delivered {
+                pending.publish(&mut queue);
                 queue.outcome = Some(outcome);
             }
             drop(queue);

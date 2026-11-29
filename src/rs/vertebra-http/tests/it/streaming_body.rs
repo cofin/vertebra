@@ -321,7 +321,8 @@ fn bridge_stream_sink_routes_registered_correlations() {
     use std::sync::Arc;
     use vertebra_core::bridge::{BatchBridge, StreamDelivery};
     use vertebra_http::dispatcher::BridgeCorrelation;
-    let _ = BatchBridge::init(4096, 4096, 16, 1);
+    let _guard = crate::lock_bridge();
+    let _ = BatchBridge::init(256, 1_048_576, 4, 1);
     let bridge = BatchBridge::get().unwrap();
     let correlation = Arc::new(BridgeCorrelation::default());
     correlation.ensure_sink_registered(bridge);
@@ -765,9 +766,11 @@ async fn backpressured_slow_stream_drains_after_sibling_fast_stream_completes() 
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn dispatcher_new_with_queue_depth_enforces_configured_backpressure() {
     use vertebra_core::bridge::StreamDelivery;
     use vertebra_http::dispatcher::{BridgeCorrelation, DispatchBackend, Dispatcher};
+    let _guard = crate::lock_bridge();
 
     let zero_clamped = BridgeCorrelation::with_capacity_and_queue_depth(128, 0);
     assert_eq!(zero_clamped.stream_registry().capacity(), 1);

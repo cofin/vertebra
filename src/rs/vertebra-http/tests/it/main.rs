@@ -1,9 +1,43 @@
 //! Consolidated integration test binary for `vertebra-http`.
 
-use std::sync::{LazyLock, Mutex as StdMutex};
+use std::sync::{LazyLock, Mutex as StdMutex, MutexGuard, PoisonError};
+
+use vertebra_core::bridge::BatchBridge;
 
 /// Process-wide lock serializing tests that share the global `BatchBridge` singleton.
-pub static BRIDGE_TEST_LOCK: LazyLock<StdMutex<()>> = LazyLock::new(|| StdMutex::new(()));
+///
+/// `Dispatcher::new()` and `BridgeCorrelation::ensure_sink_registered` replace the
+/// bridge's process-wide response and stream sinks, so every test that constructs a
+/// bridge-mode dispatcher must hold this lock through [`lock_bridge`].
+static BRIDGE_TEST_LOCK: LazyLock<StdMutex<()>> = LazyLock::new(|| StdMutex::new(()));
+
+/// Exclusive access to the global `BatchBridge` sinks for the guard's lifetime.
+pub struct BridgeTestGuard {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for BridgeTestGuard {
+    fn drop(&mut self) {
+        if let Some(bridge) = BatchBridge::get() {
+            bridge.clear_batch_response_sink();
+            bridge.clear_response_sink();
+            bridge.clear_stream_sink();
+            bridge.clear_webtransport_sink();
+        }
+    }
+}
+
+/// Acquire [`BRIDGE_TEST_LOCK`], recovering it when a previous holder panicked.
+///
+/// Recovering from poison keeps one failing test from cascading into every later
+/// bridge test; the guard's `Drop` clears the sinks the failed test left installed.
+pub fn lock_bridge() -> BridgeTestGuard {
+    BridgeTestGuard {
+        _guard: BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    }
+}
 
 mod assets_and_observability;
 mod backpressure_streams;

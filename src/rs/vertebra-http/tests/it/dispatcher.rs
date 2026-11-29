@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::BRIDGE_TEST_LOCK as TEST_LOCK;
 use tokio::sync::oneshot;
 use vertebra_core::bridge::BatchBridge;
 use vertebra_core::transport::BatchSnapshot;
@@ -50,7 +49,7 @@ fn make_batch(count: usize) -> (Batch, Vec<oneshot::Receiver<PendingResponse>>) 
 
 #[tokio::test]
 async fn test_dispatch_sends_to_bridge() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -69,7 +68,7 @@ async fn test_dispatch_sends_to_bridge() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_complete_unblocks_hyper() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -104,7 +103,7 @@ async fn test_complete_unblocks_hyper() {
 
 #[tokio::test]
 async fn test_complete_unknown_id_is_noop() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
@@ -489,7 +488,7 @@ async fn test_bridge_256_concurrent_requests_complete_via_direct_response_sink_w
     use vertebra_core::bridge::BridgeResponse;
     use vertebra_http::dispatcher::DispatchBackend;
 
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = crate::lock_bridge();
     ensure_bridge();
     drain_stale();
 
