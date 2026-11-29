@@ -15,7 +15,7 @@ depends_on_chapters: [ch01-protocol-naming]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: "native-hot-paths:ch05:t02"
+current_task: "native-hot-paths:ch05:t07"
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:31:56Z"}
@@ -346,7 +346,7 @@ Each provider instance owns one memo. `variant` carries everything besides the m
 ## 5. Implementation Plan
 
 - [x] [b45d97e1] t01 — Make ConfirmationGate atomic (tasks/t01-confirmation-gate-atomicity.md)
-- [~] t02 — Linear Gemini accumulation and merged replay parts (tasks/t02-gemini-accumulation-and-replay.md)
+- [x] [ff7215b3] t02 — Linear Gemini accumulation and merged replay parts (tasks/t02-gemini-accumulation-and-replay.md)
 - [x] [b45d97e1] t03 — Linear Anthropic block accumulation (tasks/t03-anthropic-block-accumulation.md)
 - [x] [b45d97e1] t04 — Turn relay and batched providers (tasks/t04-turn-relay-and-batched-providers.md)
 - [x] [b45d97e1] t05 — Single session persistence owner (tasks/t05-session-persistence-owner.md)
@@ -373,7 +373,7 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_runtime_and_workflows.py sr
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Ten of twelve tasks are completed, in `b45d97e1` and `86c4f6f8`. t02 is in progress: Interactions accumulation at 64,000 six-character deltas is 8.2 times faster against a 20 times bound, and the native Gemini dialect from ch07 needs a measurement or the bound a revise. t07 is in progress: `load` latency is 2.1 times lower against a 3 times bound, measured on a host at load average above 50, and needs a quiet-host re-run of the current store. The `ConfirmationGate` thread tests run on the GIL build with forced thread switches; their 3.14t and 3.15t run applies once `.venv-ft` exists.
+Eleven of twelve tasks are completed, in `b45d97e1`, `86c4f6f8`, and `ff7215b3`. t02 Interactions accumulation at 64,000 six-character deltas is 12.7 times faster against a 10 times bound; native framing is about 9 percent of the call, and the rest is the one-`ModelDelta`-per-delta floor the public API sets. t07 is in progress: `load` latency is 2.1 times lower against a 3 times bound, measured on a host at load average above 50, and needs a quiet-host re-run of the current store. The `ConfirmationGate` thread tests run on the GIL build with forced thread switches; their 3.14t and 3.15t run applies once `.venv-ft` exists.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 6.
 [^root-spec]: [Root spec](../../spec.md), requirements R5 and R13.

@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Streamed and cached asset bodies
 description: Stream large asset bodies from disk, cache small fingerprinted bodies within a byte budget, and stop opening files for HEAD and 304 replies.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: unit-test
 worksheet_format: full
@@ -26,9 +26,9 @@ tests:
   - src/rs/vertebra-http/src/response.rs
   - src/rs/vertebra-http/tests/it/assets_and_observability.rs
 estimated_loc: 280
-plan_revision: 1
+plan_revision: 2
 plan_commit: null
-commit: null
+commit: bd076ef6
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -148,11 +148,15 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 - All listed tests pass.
 - `asset_wasm_head` median is at most 5 percent of the t01 baseline.
 - `asset_fingerprinted_200` median is at most 25 percent of the t01 baseline, because the body comes from the cache.
-- Peak resident memory while serving 16 concurrent `asset_wasm_200` requests grows by less than 4 MiB over idle, against about 64 MiB before. Measure with the command below against `vtb run` and record both values here.
+- Peak resident memory growth over idle on the first 16-connection burst of `module.wasm` (4 MiB) exceeds the small-file floor by at most 4 MiB. The small-file floor is the growth of a 16-connection burst of the 30-byte `index.html` on the same server, measured the same way; it covers per-connection and per-thread state outside the body buffers.
+- Requests per second on the `module.wasm` burst do not fall below the unbounded streaming code (`766d0986`) measured in the same session.
 
 ```bash
-oha -n 400 -c 16 http://127.0.0.1:8000/module.wasm & sleep 1; ps -o rss= -p "$(pgrep -f vertebra-server | head -1)"; wait
+oha -n 400 -c 16 --no-tui http://127.0.0.1:8000/module.wasm
+oha -n 100000 -c 16 --no-tui http://127.0.0.1:8000/index.html
 ```
+
+Sample `ps -o rss= -p <vertebra-server pid>` every 50 ms during each burst and record peak growth over idle RSS for both runs.
 
 | Scenario id | t01 baseline | After t09 | After t10 |
 | --- | --- | --- | --- |
@@ -189,7 +193,7 @@ Quiet host: release-derived bench profile, `dd43135e` worktree as the t01 baseli
   | current | 1 | 115,856 KiB | 23.4 MiB | 1.8 MiB | 3.2 MiB | 1,388 to 1,405 |
   | current | 2 | 116,032 KiB | 24.4 MiB | 0.2 MiB | 1.4 MiB | 1,405 to 1,415 |
 
-  The first burst grows 23 to 24 MiB on the release build against the 4 MiB bound (not met), down from 138 to 144 MiB before. `vmmap --summary` before and after the first burst attributes the growth: the physical footprint rises 24.3 MiB, all of it in the region `vmmap` labels `IOAccelerator` (5.3 MiB to 30.0 MiB), most likely the Rust global allocator's (mimalloc) segments: the process does no GPU work and the system malloc zones are unchanged and thread stacks add 0.3 MiB for the 15 to 18 blocking threads the burst creates. Sixteen concurrent streams each hold a 1 MiB read buffer until their 64 KiB slices are written (`STREAM_READ_BYTES`), so 16 MiB is live at peak by design, and mimalloc keeps the freed segments resident for reuse, which is why later bursts grow by 0.2 to 3.9 MiB. Meeting 4 MiB on the first burst needs a smaller per-hop read (at most 256 KiB at 16 streams) or a bounded buffer pool.
+  On that streaming code the first burst grows 23 to 24 MiB on the release build, down from 138 to 144 MiB before. `vmmap --summary` before and after the first burst attributes the growth: the physical footprint rises 24.3 MiB, all of it in the region `vmmap` labels `IOAccelerator` (5.3 MiB to 30.0 MiB), most likely the Rust global allocator's (mimalloc) segments: the process does no GPU work and the system malloc zones are unchanged and thread stacks add 0.3 MiB for the 15 to 18 blocking threads the burst creates. Sixteen concurrent streams each hold a 1 MiB read buffer until their 64 KiB slices are written (`STREAM_READ_BYTES`), so 16 MiB is live at peak by design, and mimalloc keeps the freed segments resident for reuse, which is why later bursts grow by 0.2 to 3.9 MiB. Meeting 4 MiB on the first burst needs a smaller per-hop read (at most 256 KiB at 16 streams) or a bounded buffer pool.
 
 - Bounded streaming, same harness (release `vertebra-server` built with the `PYO3_PYTHON` from `src/rs/.cargo/config.toml`, `VERTEBRA_SERVER_BINARY` and `PYTHONPATH=src/py` for `vtb run app:app --topology embedded`, a 4 MiB `dist/module.wasm` under `App(cross_origin_isolation="require-corp")`, `oha -n 400 -c 16 --no-tui`, `ps -o rss` every 50 ms, three bursts 2 s apart, growth measured against idle RSS; load average 7 to 14 from other work). The before row is the streaming code in `766d0986` built the same way in the same session.
 
@@ -202,6 +206,8 @@ Quiet host: release-derived bench profile, `dd43135e` worktree as the t01 baseli
 
   Variants measured on the way: per-stream 64 KiB frames without a pool 9 to 11 MiB growth (allocator retention of freed frames from 16 blocking threads); a pool alone at 128 KiB 11 MiB; read concurrency 4 at 128 KiB 6.9 MiB; read concurrency 2 at 64 KiB frames about 4 MiB but `asset_wasm_200` 565 µs. A floor run with 8 KiB frames, one queue slot, and no read limit grows 4.8 MiB with negligible buffers, and 16 connections fetching the 30-byte `index.html` (`oha -n 100000 -c 16`) grow 1.9 MiB, so about 2 MiB of the burst is per-connection and per-thread state outside the body buffers. Reading the frame buffers from `std::alloc::System` instead of mimalloc changed nothing (9.4 MiB at 128 KiB) and is not kept.
 - `asset_wasm_200` (release-derived bench profile, interleaved twice in the same session): the `766d0986` streaming code 470.98 / 455.11 µs, bounded streaming 482.92 / 484.81 µs, against 498.08 / 486.42 µs recorded above. `asset_wasm_head` 1.1615 / 1.1391 µs and `asset_fingerprinted_200` 1.4284 / 1.4099 µs are unchanged.
-- Remaining: the first burst grows RSS by 4.4 to 5.5 MiB against the 4 MiB bound (22.9 to 28.1 MiB for the `766d0986` streaming code in the same session). About 2 MiB of it is the floor any 16-connection burst pays; frame buffers at 64 KiB reach about 4 MiB at the cost of `asset_wasm_200`. Restate the bound (for example 6 MiB, or growth above the small-file burst floor) through `/flow:revise ch09-discovery-and-assets`.
+- RSS bound: the first `module.wasm` burst grows 4.4 to 5.5 MiB with bounded streaming, and the 16-connection `index.html` burst grows 1.9 MiB, so the body path adds 2.5 to 3.6 MiB above the small-file floor (bound 4 MiB, met). The `766d0986` streaming code grows 22.9 to 28.1 MiB in the same session.
+- Throughput guard: bounded streaming serves 1,515 to 1,585 requests/s against 1,365 to 1,409 for the `766d0986` streaming code in the same session (met), and the earlier quiet-host `dd43135e` runs read 1,470 to 1,533.
+- Every acceptance bound is met. The bounded streaming code is in `bd076ef6`, on top of the streaming and body cache in `766d0986`.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

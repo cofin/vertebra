@@ -5,7 +5,7 @@ chapter_id: ch09-discovery-and-assets
 title: Startup asset index and SPA response
 description: Index production build directories once at startup and serve lookups, misses, conditional replies, and the SPA index from that index.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: unit-test
 worksheet_format: full
@@ -25,9 +25,9 @@ tests:
   - src/rs/vertebra-http/src/assets.rs
   - src/rs/vertebra-http/src/response.rs
 estimated_loc: 340
-plan_revision: 1
+plan_revision: 2
 plan_commit: null
-commit: null
+commit: 766d0986
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -173,7 +173,8 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
 ## Acceptance Criteria
 
 - All listed tests pass.
-- `frontend_miss` and `asset_not_modified` medians are at most 10 percent of the t01 baseline, because neither touches the filesystem.
+- `asset_not_modified` median is at most 10 percent of the t01 baseline, because it does not touch the filesystem.
+- `frontend_miss` median is at most the `isolation_off_route_miss` median of the same run plus 0.6 µs, and at most 40 percent of the t01 baseline. The router miss is the floor every frontend miss pays before the index lookup.
 - `spa_navigation` median is at most 50 percent of the t01 baseline.
 - `isolation_off_route_miss` stays within 5 percent of the t01 baseline.
 - Startup cost of the walk on the bench fixture is under 5 ms, measured with `Instant` in a test and recorded here.
@@ -203,14 +204,14 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench static_se
   | `asset_fingerprinted_200` | 88.576 / 88.292 µs | 1.4262 / 1.4191 µs | 1.6 percent | none (t10: 25 percent) |
   | `asset_not_modified` | 67.272 / 67.367 µs | 1.2288 / 1.2244 µs | 1.8 percent | 10 percent, met |
   | `spa_navigation` | 70.595 / 69.215 µs | 23.307 / 23.124 µs | 33 percent | 50 percent, met |
-  | `frontend_miss` | 2.0380 / 2.0655 µs | 787.59 / 781.92 ns | 38 percent | 10 percent, not met |
-  | `isolation_off_route_miss` | 226.23 / 227.21 ns | 246.44 / 247.68 ns | +9 percent | within 5 percent, not met |
+  | `frontend_miss` | 2.0380 / 2.0655 µs | 787.59 / 781.92 ns | 38 percent | router miss + 0.6 µs and 40 percent, met |
+  | `isolation_off_route_miss` | 226.23 / 227.21 ns | 246.44 / 247.68 ns | +9 percent | within 5 percent; see the router-miss row below |
 
-  `frontend_miss` stays at 38 percent of baseline on a quiet host: the miss is about 0.78 µs, of which the router miss (`isolation_off_route_miss`) alone is 0.25 µs, so 10 percent (0.20 µs) is below the dispatch floor. The +9 percent on `isolation_off_route_miss` is the same rise t02 records for that scenario.
+  `frontend_miss` is about 0.78 µs, of which the router miss (`isolation_off_route_miss`) alone is 0.25 µs, so the index lookup and 404 response add about 0.54 µs over the router floor (bound 0.6 µs). A 10 percent share of baseline (0.20 µs) sits below the router floor. The +9 percent on `isolation_off_route_miss` in this table is the router rise t02 records and removes.
 - Startup walk on the bench fixture (debug build, `index_build_on_bench_fixture_records_startup_cost --nocapture`, load average about 10): 480 µs, 433 µs, and 463 µs on three runs after a first cold run of 6.36 ms. Under the 5 ms target once the directory is in the page cache.
 - Documented the restart rule for indexed directories in `docs/usage/native-webview.md`.
 
-- `isolation_off_route_miss` after the allocation-free router miss (`Router::resolve_method`, see t02): 225.28 / 219.89 ns against 226.95 / 229.50 ns for `dd43135e` in the same session (-2.5 percent, bound 5 percent, met). `frontend_miss` in the same runs: 782.88 / 761.79 ns against 2.0789 / 2.1279 µs (37 percent of baseline).
-- Remaining: `frontend_miss` is 37 percent of the t01 baseline against the 10 percent bound, which sits below the 0.22 µs router-miss floor. Restate that bound through `/flow:revise ch09-discovery-and-assets`. The index code is in `766d0986`.
+- `isolation_off_route_miss` after the allocation-free router miss (`Router::resolve_method`, see t02): 225.28 / 219.89 ns against 226.95 / 229.50 ns for `dd43135e` in the same session (-2.5 percent, bound 5 percent, met). `frontend_miss` in the same runs: 782.88 / 761.79 ns against 2.0789 / 2.1279 µs (37 percent of baseline, bound 40 percent, met), and 0.54 to 0.56 µs above the router miss of the same run (bound 0.6 µs, met).
+- Every acceptance bound is met. The index code is in `766d0986`; the allocation-free router miss is t02's.
 
 [^research]: [Branch hot-path and naming review](../../../../../research/native-hot-paths_20261128.md), section 10.

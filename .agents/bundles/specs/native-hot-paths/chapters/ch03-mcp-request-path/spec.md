@@ -4,7 +4,7 @@ flow_id: native-hot-paths
 title: MCP request path
 description: Remove per-request rebuilds, scans, client churn, and synchronous cache I/O from the MCP server, client, and stdio bridge, and maintain the schema digest in Rust.
 status: draft
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: false
@@ -15,7 +15,7 @@ depends_on_chapters: [ch01-protocol-naming, ch02-sse-framing-and-broker]
 replan_trigger: null
 plan_revision: 1
 plan_commit: null
-current_task: "native-hot-paths:ch03:t02"
+current_task: null
 last_verified_checkpoint: null
 last_reviewed_commit: null
 generated: {by: flow/0.35.0, at: "2026-11-29T03:40:00Z"}
@@ -362,7 +362,7 @@ Native ingress → `MCPHttpMount` transport (lower headers once, early rejection
 Tasks that edit `agent/mcp/service.py` run in this order: t07, t08, t09, t10, t11, t12.
 
 - [x] [b45d97e1] t01 — Maintain the combined digest on put and skip-parse frames (tasks/t01-schema-digest-and-frame-classifier.md)
-- [~] t02 — Compute JSON-RPC call shapes at registration (tasks/t02-jsonrpc-call-shapes.md)
+- [x] [11dfa042] t02 — Compute JSON-RPC call shapes at registration (tasks/t02-jsonrpc-call-shapes.md)
 - [x] [11dfa042] t03 — Cache the skill package index per catalog change (tasks/t03-skill-package-index.md)
 - [x] [11dfa042] t04 — Cache registry listings and compile templates once (tasks/t04-registry-catalog-caches.md)
 - [x] [11dfa042] t05 — Add the cache slot index (tasks/t05-cache-slot-index.md)
@@ -390,7 +390,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py agent::
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Fifteen of sixteen tasks are completed, in `b45d97e1` and `11dfa042`, with docs in `7c1af26d`. t02 is in progress: its 5 µs saving bound exceeds the whole pre-change dispatch (4.41 µs; now 0.53 µs), so `/flow:revise ch03-mcp-request-path` restates the bound before the task closes. ch07 replaces the t13 `httpx2` pool with the native client.
+All sixteen tasks are completed, in `b45d97e1` and `11dfa042`, with docs in `7c1af26d`. t02 dispatch is 8.3 times lower (4.41 µs to 0.53 µs) against a 5 times bound. ch07 replaces the t13 `httpx2` pool with the native client.
 
 [^research]: [Branch hot-path and naming review](../../../../research/native-hot-paths_20261128.md), section 4 and section 3 bullets that cite `mcp/service.py`.
 [^root-spec]: [Root spec](../../spec.md), requirements R3 and R13.

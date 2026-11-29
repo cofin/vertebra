@@ -2,7 +2,7 @@
 
 - [ch01 — Protocol naming](ch01-protocol-naming/spec.md) — [completed] Rename version-relative MCP, A2A, build, and telemetry symbols with no aliases.
 - [ch02 — SSE framing and broker](ch02-sse-framing-and-broker/spec.md) — [completed] Build frames from bytes and make replay lossless.
-- [ch03 — MCP request path](ch03-mcp-request-path/spec.md) — [active] Remove per-request rebuilds, scans, and client churn from MCP.
+- [ch03 — MCP request path](ch03-mcp-request-path/spec.md) — [completed] Remove per-request rebuilds, scans, and client churn from MCP.
 - [ch04 — A2A request path](ch04-a2a-request-path/spec.md) — [completed] Index the task store, drop protobuf round trips, and stop polling.
 - [ch05 — Agent turn streaming](ch05-agent-turn-streaming/spec.md) — [active] Cut per-token plumbing and fix workflow persistence.
 - [ch06 — Native SSE hub](ch06-native-sse-hub/spec.md) — [active] Serve agent streams from the Rust SSE hub.

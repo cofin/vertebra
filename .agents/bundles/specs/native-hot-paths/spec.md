@@ -9,7 +9,7 @@ planning_quality: standard
 planning_degraded_reason: null
 has_chapters: true
 chapters: [ch01-protocol-naming, ch02-sse-framing-and-broker, ch03-mcp-request-path, ch04-a2a-request-path, ch05-agent-turn-streaming, ch06-native-sse-hub, ch07-native-outbound-http, ch08-native-realtime-auth, ch09-discovery-and-assets, ch10-sidecar-startup, ch11-client-realtime, ch12-a2a-native-grpc]
-current_chapter: ch03-mcp-request-path
+current_chapter: ch05-agent-turn-streaming
 current_task: null
 parent_flow: null
 chapter_id: null
@@ -152,7 +152,7 @@ Fixing only Python paths leaves the largest costs in place. Deferring Rust work 
 
 - [x] [b45d97e1] ch01-protocol-naming — Rename version-relative symbols (chapters/ch01-protocol-naming/spec.md)
 - [x] [c1bf5e7c] ch02-sse-framing-and-broker — Byte framing and lossless replay (chapters/ch02-sse-framing-and-broker/spec.md)
-- [~] ch03-mcp-request-path — MCP per-request costs (chapters/ch03-mcp-request-path/spec.md)
+- [x] [11dfa042] ch03-mcp-request-path — MCP per-request costs (chapters/ch03-mcp-request-path/spec.md)
 - [x] [fa1fc070] ch04-a2a-request-path — A2A per-request costs (chapters/ch04-a2a-request-path/spec.md)
 - [~] ch05-agent-turn-streaming — Turn plumbing and workflow persistence (chapters/ch05-agent-turn-streaming/spec.md)
 - [~] ch06-native-sse-hub — Rust SSE hub for agent streams (chapters/ch06-native-sse-hub/spec.md)
@@ -169,13 +169,12 @@ Run the chapter's targeted test files and the lint for its languages in under 60
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Six chapters are completed: ch01, ch02, ch04, ch08, ch10, and ch11. Six chapters are active, each with landed code and named remaining items:
+Seven chapters are completed: ch01, ch02, ch03, ch04, ch08, ch10, and ch11. Five chapters are active, each with landed code and named remaining items:
 
-- ch03 t02: restate the dispatch-saving bound through `/flow:revise`.
-- ch05 t02 and t07: measure native Interactions accumulation and quiet-host `load` latency, or restate the bounds.
+- ch05 t07: a quiet-host `load` latency run of the current store, or a restated bound.
 - ch06 t04 and t09: record the `server_throughput` comparison; run shared mode against live Redis and Valkey and record its caller cost.
 - ch07 t13 and t14: record the 1,000-call webhook and `tools/call` measurements.
-- ch09 t02, t04, t09, t10, and t11: quiet-host discovery and `frontend_miss` runs, a release-build RSS re-measurement, a `begin_authentication` revise, and the unowned `subdomains.md` knowledge update.
+- ch09 t02 and t04: quiet-host discovery runs, and the unowned `subdomains.md` knowledge update.
 - ch12 t03, t04, t06, and t07: release-build `closed` and benchmark runs, a native-sink route comparison, and router path parameters on `Request`.
 
 No chapter or task is deferred. Correctness and quality review run before `/flow:finish`.

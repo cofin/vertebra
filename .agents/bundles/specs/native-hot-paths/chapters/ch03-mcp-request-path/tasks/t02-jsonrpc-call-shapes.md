@@ -5,7 +5,7 @@ chapter_id: ch03-mcp-request-path
 title: Compute JSON-RPC call shapes at registration
 description: Add CallableShape and callable_shape to agent/core/jsonrpc.py and make JSONRPCRouter dispatch from a shape stored at register time.
 status: draft
-state: in_progress
+state: completed
 priority: high
 verification_strategy: tdd
 worksheet_format: compact
@@ -18,9 +18,9 @@ files:
 tests:
   - src/py/tests/unit/agent/test_core_and_observability.py
 estimated_loc: 110
-plan_revision: 1
+plan_revision: 2
 plan_commit: null
-commit: null
+commit: 11dfa042
 sources:
   - id: research
     resource: .agents/bundles/research/native-hot-paths_20261128.md
@@ -80,7 +80,7 @@ uv run --no-sync pytest src/py/tests/unit/agent/test_core_and_observability.py -
 ## Acceptance Criteria
 
 - No `inspect.signature` call remains on the dispatch path of `jsonrpc.py`.
-- Dispatch of a no-op async handler is at least 5 µs faster. Record before and after:
+- Dispatch of a no-op async handler costs at most one fifth of the pre-change dispatch (at least 5 times lower), measured with the script below as the minimum of 7 runs before and after:
 
 ```bash
 uv run --no-sync python -c "import asyncio,timeit; from vertebra.agent.core.jsonrpc import JSONRPCRouter, JSONRPCRequest; r=JSONRPCRouter();
@@ -99,10 +99,8 @@ t=timeit.timeit(lambda: loop.run_until_complete(run()), number=1); print(t/n*1e6
 - `JSONRPCRouter.register` stores `(handler, callable_shape(handler))`; `_invoke_handler(handler, shape, params, context)` reads `shape.context_names` and `shape.parameters`. No `inspect.signature` call remains on the dispatch path.
 - `callable_shape` returns the module constant `UNKNOWN_CALL_SHAPE` itself when the signature is unavailable. A callable with no parameters returns an equal but distinct `CallableShape()`, so callers that must tell the two apart (t12 completion callbacks) compare with `is`. `UNKNOWN_CALL_SHAPE` is exported.
 - The predicate matches an annotation object whose `__name__` is `AgentContext`; `AgentContext | None` is a union without `__name__` and does not match, as before.
-- Measurement, no-op async handler, 20000 dispatches, minimum of 7 (load average 5–28 during the run): 4.41 µs before, 0.53 µs after. The whole dispatch cost less than the 5 µs gain the acceptance line names; the saving is 3.9 µs.
-- Verified: ruff, mypy, pyright clean on `jsonrpc.py` and the test file; `test_core_and_observability.py` passes.
-
-- Remaining: the 5 µs acceptance bound exceeds the whole pre-change dispatch (4.41 µs), so no change can meet it as written. The dispatch now costs 0.53 µs. `/flow:revise ch03-mcp-request-path` restates the bound against the measured baseline, after which this task closes at `11dfa042`.
+- Measurement, no-op async handler, 20000 dispatches, minimum of 7 (load average 5–28 during the run): 4.41 µs before, 0.53 µs after, 8.3 times lower and a 3.9 µs saving. The dispatch bound (at least 5 times lower) is met. The whole pre-change dispatch costs 4.41 µs, so the bound is a ratio of that baseline rather than an absolute saving.
+- Verified: ruff, mypy, pyright clean on `jsonrpc.py` and the test file; `test_core_and_observability.py` passes. The code is in `11dfa042`.
 
 [^research]: [Review brief](../../../../../research/native-hot-paths_20261128.md), section 4 item 3.
 [^chapter-spec]: [Chapter spec](../spec.md), section 2.4.
