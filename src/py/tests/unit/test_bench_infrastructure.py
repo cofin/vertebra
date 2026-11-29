@@ -502,6 +502,9 @@ def test_release_workflow_guards_sdist_pypi_and_git_pins(
     sdist_runs = "\n".join(str(step.get("run", "")) for step in jobs["build_sdist"]["steps"])
     assert "valkey" in sdist_runs
     assert jobs["upload_pypi"]["if"] == "github.event_name == 'release'"
+    wheel_packages = {entry["name"] for entry in jobs["build_wheels"]["strategy"]["matrix"]["package"]}
+    upload_packages = set(jobs["upload_pypi"]["strategy"]["matrix"]["package"])
+    assert upload_packages == wheel_packages
 
     (tmp_path / "pyproject.toml").write_text(
         f"[project]\nname = 'synthetic'\nversion = '0.1.0'\n\n[tool.uv.sources]\ndep = {source_entry}\n",
