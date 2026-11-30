@@ -1,7 +1,9 @@
 """Tests for vertebra.server._asgi — scope, queues, runner, and wire helpers."""
 
 import asyncio
+import logging
 import threading
+import traceback
 from collections.abc import Awaitable
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -1283,3 +1285,98 @@ def test_compiled_route_base_defaults_and_custom_exception_handlers() -> None:
     assert has_custom_exception_handlers({}, ("starlette.",)) is False
     assert has_custom_exception_handlers({Exception: builtin_fn}, ("starlette.",)) is False
     assert has_custom_exception_handlers({Exception: _custom_exception_handler}, ("starlette.",)) is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "path", "request_id", "suspend", "exc_type", "exc_message"),
+    [
+        ("GET", "/fail", 9101, False, RuntimeError, "asgi boom"),
+        ("POST", "/slow", 9102, True, ValueError, "async boom"),
+    ],
+    ids=["inline", "suspended"],
+)
+async def test_drive_asgi_batch_exception_logs_exc_info_and_request_context(
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+    path: str,
+    request_id: int,
+    suspend: bool,
+    exc_type: type[Exception],
+    exc_message: str,
+) -> None:
+    """Verify unhandled ASGI exceptions log a full exc_info tuple with method, path, and request_id."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+
+    async def failing_asgi_handler(scope: Any, receive: Any, send: Any) -> None:
+        if suspend:
+            await asyncio.sleep(0)
+        raise exc_type(exc_message)
+
+    before = asyncio.all_tasks()
+    with caplog.at_level(logging.ERROR, logger="vertebra.server"):
+        inline = drive_asgi_batch(
+            failing_asgi_handler,
+            [Request.from_parts(method, path, b"", request_id=request_id)],
+            loop_obj=loop,
+        )
+        spawned = asyncio.all_tasks() - before
+        await asyncio.gather(*spawned)
+
+    assert inline == (0 if suspend else 1)
+    records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
+    assert len(records) == 1
+    record = records[0]
+    assert record.exc_info is not None
+    assert record.exc_info[0] is exc_type
+    assert isinstance(record.exc_info[1], exc_type)
+    assert record.exc_info[2] is not None
+    rendered = "".join(traceback.format_exception(*record.exc_info))
+    assert "failing_asgi_handler" in rendered
+    assert exc_message in rendered
+    message = record.getMessage()
+    assert f"{method} {path}" in message
+    assert f"request_id={request_id}" in message
+    assert exc_message in message
+    extra = record.__dict__
+    assert extra["protocol"] == "ASGI"
+    assert extra["method"] == method
+    assert extra["path"] == path
+    assert extra["request_id"] == request_id
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("suspend", [False, True], ids=["inline", "suspended"])
+async def test_drive_native_batch_exception_logs_exc_info_and_request_id(
+    caplog: pytest.LogCaptureFixture, suspend: bool
+) -> None:
+    """Verify unhandled native coroutine exceptions log a full exc_info tuple with request_id."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+
+    async def failing_native_handler() -> int:
+        if suspend:
+            await asyncio.sleep(0)
+        return 1 // int("0")
+
+    before = asyncio.all_tasks()
+    with caplog.at_level(logging.ERROR, logger="vertebra.server"):
+        inline = drive_native_batch([(99, failing_native_handler(), 200)], loop_obj=loop)
+        spawned = asyncio.all_tasks() - before
+        await asyncio.gather(*spawned)
+
+    assert inline == (0 if suspend else 1)
+    records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
+    assert len(records) == 1
+    record = records[0]
+    assert record.exc_info is not None
+    assert record.exc_info[0] is ZeroDivisionError
+    assert record.exc_info[2] is not None
+    assert "failing_native_handler" in "".join(traceback.format_exception(*record.exc_info))
+    assert "request_id=99" in record.getMessage()
+    extra = record.__dict__
+    assert extra["protocol"] == "Native"
+    assert extra["request_id"] == 99
+    assert "method" not in extra
+    assert "path" not in extra

@@ -45,7 +45,10 @@ vtb run [OPTIONS] [APP]
 | `--topology` | `choice(auto | embedded | shm)` | - | Runtime topology (auto, embedded, or shm) |
 | `--jit`, `--no-jit` | `flag` | `False` | Enable or disable CPython experimental JIT (PYTHON_JIT) |
 | `--config` | `path` | - | Path to application config |
-| `--log-level` | `text` | `"info"` | Log level |
+| `--log-level` | `text` | - | Log level (default: info) |
+| `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
+| `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
+| `--access-log-format` | `text` | - | HTTP access log format |
 | `--drain-timeout` | `integer` | `5000` | Drain timeout in milliseconds |
 | `--shutdown-timeout` | `integer` | `30000` | Shutdown timeout in milliseconds |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
@@ -83,7 +86,10 @@ vtb dev [OPTIONS] [APP]
 | --- | --- | --- | --- |
 | `--host` | `text` | `"127.0.0.1"` | Bind host |
 | `--port` | `integer` | `8000` | Bind port |
-| `--log-level` | `text` | `"info"` | Log level |
+| `--log-level` | `text` | - | Log level (default: info) |
+| `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
+| `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
+| `--access-log-format` | `text` | - | HTTP access log format |
 | `--no-reload` | `flag` | `False` | Disable file watching and auto-reload |
 | `--asgi` | `flag` | `False` | Use standard ASGI instead of native C ABI offload |
 | `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |

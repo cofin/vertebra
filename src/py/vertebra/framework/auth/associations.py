@@ -6,11 +6,11 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vertebra._vertebra import Request
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra._vertebra import Request
     from vertebra.framework import Vertebra
 
 __all__ = (
@@ -141,8 +141,8 @@ def mount_app_associations(app: "Vertebra", associations: AppAssociations) -> No
         app.publish_discovery_document(document)
 
 
-def _document_handler(document: DiscoveryDocument) -> Callable[["Request"], tuple[int, dict[str, str], bytes]]:
-    def serve(request: "Request") -> tuple[int, dict[str, str], bytes]:
+def _document_handler(document: DiscoveryDocument) -> Callable[[Request], tuple[int, dict[str, str], bytes]]:
+    def serve(request: Request) -> tuple[int, dict[str, str], bytes]:
         return document.response(request.method, request.headers.get("if-none-match") or "")
 
     return serve

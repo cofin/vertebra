@@ -69,10 +69,209 @@ Guards run before the handler in this order.
 | Handler | `@get(..., guards=[...])` |
 
 A guard returning `False` or raising `PermissionDeniedError` stops dispatch
-and returns HTTP 403. Native role and scope guards evaluate the authenticated
-`Principal` supplied by the request or by a dependency. The guarded inventory
-example registers a request-scoped principal provider that verifies a bearer
-credential. [Inventory app](../examples/index.md#controllers-routers-guards)
+and returns HTTP 403. `PermissionDeniedError` from `vertebra.framework.security`
+subclasses `PermissionDeniedException`, so an exception handler registered for
+`PermissionDeniedException` or for status `403` also formats a rejection that a
+guard raises.
+
+Vertebra compiles each guard's argument bindings once at startup, so dispatch
+does no signature inspection per request. A callable guard receives `request`
+and `route` as its first two unmarked parameters. It can also declare explicit
+parameter markers such as `FromHeader[str]` and dependencies from `app`-scoped
+or `request`-scoped providers. A guard and its handler share one
+`request`-scoped instance. A guard that asks for a provider in any other scope
+fails at startup with `DIScopeError`.
+
+Native role and scope guards evaluate the authenticated `Principal` supplied by
+the request or by a dependency. The guarded inventory example registers a
+request-scoped principal provider that verifies a bearer credential.
+[Inventory app](../examples/index.md#controllers-routers-guards)
+
+## Exception Handling & RFC 9457 Problem Details
+
+Raise `HTTPException` or one of its subclasses to end a request with a specific
+status. Each subclass fixes the status code, for example `NotFoundException`
+(404), `PermissionDeniedException` (403), `ValidationException` (400), and
+`ServiceUnavailableException` (503). All of them accept `detail`, `headers`, and
+`extra`. Without a custom handler the response is JSON such as
+`{"status_code":404,"detail":"Item 7 does not exist"}`. `WebSocketException`
+carries a close `code` and `reason` instead of an HTTP status.
+
+### Register exception handlers
+
+An exception handler takes `(request, exc)` and returns a response, `bytes`,
+`str`, or a JSON-serializable value. A plain value keeps the status code of the
+exception. Register handlers by status code or by exception class on the
+application, a router, a controller, or a single route.
+
+```python
+from typing import Any
+
+from vertebra import HTTPException, NotFoundException, Router, Vertebra, get
+
+ITEMS = {1: "VTB-100"}
+
+
+@get("/items/{item_id:int}")
+async def read_item(item_id: int) -> dict[str, int | str]:
+    if item_id not in ITEMS:
+        raise NotFoundException(detail=f"Item {item_id} does not exist")
+    return {"id": item_id, "sku": ITEMS[item_id]}
+
+
+def not_found(request: Any, exc: NotFoundException) -> dict[str, str]:
+    return {"error": exc.detail}
+
+
+def http_error(request: Any, exc: HTTPException) -> dict[str, str | int]:
+    return {"error": exc.detail, "status": exc.status_code}
+
+
+api = Router(
+    prefix="/api",
+    route_handlers=[read_item],
+    exception_handlers={404: not_found},
+)
+app = Vertebra(
+    route_handlers=[api],
+    exception_handlers={HTTPException: http_error},
+)
+```
+
+`GET /api/items/7` returns HTTP 404 with `{"error":"Item 7 does not exist"}`.
+Vertebra merges the handler maps from the application down to the route, and an
+inner layer replaces an outer entry that has the same key. Lookup on the merged
+map checks the status code of an `HTTPException` first, then walks the exception
+class hierarchy from the most specific class to `Exception`. A handler that
+returns `None` falls back to the default response.
+
+### Return RFC 9457 Problem Details
+
+`ProblemDetailsPlugin` renders `ProblemDetailsException` as
+`application/problem+json`. `ProblemDetailsConfig` extends that to every
+`HTTPException` and to your own domain exceptions. The plugin never replaces a
+handler you registered yourself.
+
+```python
+from vertebra import (
+    ProblemDetailsConfig,
+    ProblemDetailsException,
+    ProblemDetailsPlugin,
+    Vertebra,
+    get,
+)
+
+
+class OutOfStockError(Exception):
+    def __init__(self, sku: str) -> None:
+        super().__init__(f"{sku} is out of stock")
+        self.sku = sku
+
+
+def out_of_stock(exc: OutOfStockError) -> ProblemDetailsException:
+    return ProblemDetailsException(
+        detail=str(exc),
+        status_code=409,
+        type_="https://example.com/problems/out-of-stock",
+        title="Out of stock",
+        extra={"sku": exc.sku},
+    )
+
+
+@get("/reserve/{sku}")
+async def reserve(sku: str) -> dict[str, str]:
+    raise OutOfStockError(sku)
+
+
+app = Vertebra(
+    route_handlers=[reserve],
+    plugins=[
+        ProblemDetailsPlugin(
+            ProblemDetailsConfig(
+                enable_for_all_http_exceptions=True,
+                exception_to_problem_detail_map={OutOfStockError: out_of_stock},
+            )
+        )
+    ],
+)
+```
+
+`GET /reserve/VTB-100` returns HTTP 409 with this body.
+
+```json
+{
+  "sku": "VTB-100",
+  "type": "https://example.com/problems/out-of-stock",
+  "title": "Out of stock",
+  "status": 409,
+  "detail": "VTB-100 is out of stock"
+}
+```
+
+### Observe failures and adjust responses
+
+`after_exception` hooks take `(exc, request)` and run after Vertebra builds the
+error response. `before_send` hooks take `(response, request)` and run on
+success and error responses. A `before_send` hook returns `None` to keep the
+response or returns a replacement. Streaming responses skip `before_send`.
+Set `debug=True` during development to return the traceback of an unhandled
+exception as JSON, or as plain text when the client sends `Accept: text/plain`.
+`HTTPException` responses stay the same in debug mode.
+
+```python
+import logging
+from typing import Any
+
+from vertebra import Vertebra, get
+
+log = logging.getLogger("orders")
+
+
+def record_failure(exc: Exception, request: Any) -> None:
+    log.warning("%s %s raised %s", request.method, request.path, type(exc).__name__)
+
+
+def record_status(response: Any, request: Any) -> None:
+    log.info("%s %s -> %d", request.method, request.path, response.status)
+
+
+@get("/orders/{order_id:int}")
+async def read_order(order_id: int) -> dict[str, int]:
+    return {"id": order_id, "total": 100 // (order_id - 1)}
+
+
+app = Vertebra(
+    route_handlers=[read_order],
+    after_exception=[record_failure],
+    before_send=[record_status],
+    debug=True,
+)
+```
+
+`GET /orders/1` raises `ZeroDivisionError`. The response is HTTP 500 with the
+traceback, `record_failure` runs once, and `record_status` logs the 500.
+
+### Automatic traceback logging
+
+Vertebra logs each failed request at most once on the
+`vertebra.server.exceptions` logger. You do not need to log inside exception
+handlers.
+
+| Failure | Response | Log output |
+| --- | --- | --- |
+| `HTTPException` below 500, with or without a handler | The exception status | None |
+| Domain exception that a handler maps below 500 | The mapped status | None |
+| `WebSocketException` | Close code and reason | None |
+| Exception that a handler maps to 500 or above | The mapped status | One summary line, no traceback |
+| `HTTPException` at 500 or above with no handler | The exception status | Traceback |
+| Any other exception with no handler | HTTP 500 | Traceback |
+| Exception raised inside an exception handler | HTTP 500 | Traceback |
+
+To log the traceback for a mapped domain exception, add its class to
+`ProblemDetailsConfig(log_traceback_for=frozenset({...}))`, or wrap your own
+handler with `log_traceback_opt_in` from `vertebra.framework`. Summary and
+traceback lines include the method, path, request ID, and the trace ID when one
+is active.
 
 ## Construct a route directly
 

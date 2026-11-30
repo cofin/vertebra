@@ -183,7 +183,7 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | `SecurityPlugin` | `vertebra.framework.security` | Attaches authentication, guards, CSRF, and rate-limiting policies. |
 | `QueuePlugin` | `vertebra.framework.queues` | Configures `QueueService`, task registration, and worker CLI integration. |
 | `EmailPlugin` | `vertebra.framework.email` | Registers `EmailService` dependency and lifecycle hooks. |
-| `DatabasePlugin` | `vertebra.db` | Manages `DatabaseRegistry` connections and clean shutdown hooks. |
+| `DatabasePlugin` | `vertebra.framework.database` | Manages `DatabaseRegistry` connections and clean shutdown hooks. |
 | `AgentPlugin` | `vertebra.agent.plugin` | Mounts MCP, A2A, and SSE agent chat routes and publishes discovery manifests. |
 | `CodegenPlugin` | `vertebra.build.codegen` | Integrates TypeScript, Zod, Valibot, and schema codegen with app routes. |
 | `BrokerPlugin` | `vertebra.extensions.broker` | Configures the shared-memory database connection broker across workers. |

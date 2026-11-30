@@ -9,7 +9,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -1214,7 +1214,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
             cleanup_log.append(f"audit_close:{request.path}")
 
     def provide_principal(request: Request) -> Principal:
-        role = (request.headers or {}).get("x-role", "guest")
+        role = cast("dict[str, str]", request.headers or {}).get("x-role", "guest")
         return Principal(subject="u-1", roles=frozenset({role}))
 
     class OrderController(Controller):
@@ -1425,7 +1425,7 @@ def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() ->
     def provide_principal_gen(request: Request) -> Iterator[Principal]:
         teardown_events.append("enter")
         try:
-            role = (request.headers or {}).get("x-role", "guest")
+            role = cast("dict[str, str]", request.headers or {}).get("x-role", "guest")
             yield Principal(subject="u-gen", roles=frozenset({role}))
         finally:
             teardown_events.append("exit")

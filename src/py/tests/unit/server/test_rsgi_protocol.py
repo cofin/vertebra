@@ -1,6 +1,8 @@
 """Unit tests for the Rust-backed RSGI v1.6 protocol, scope, headers, and adapter."""
 
 import asyncio
+import logging
+import traceback
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -618,3 +620,55 @@ async def test_rsgi_http_protocol_progressive_flush_error_and_disconnect(send_ki
             assert frames == []
     finally:
         _set_stream_sink(None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "path", "request_id", "suspend"),
+    [
+        ("GET", "/rsgi-fail", 9201, False),
+        ("POST", "/rsgi-slow-fail", 9202, True),
+    ],
+    ids=["inline", "suspended"],
+)
+async def test_drive_rsgi_batch_exception_logs_exc_info_and_request_context(
+    caplog: pytest.LogCaptureFixture, method: str, path: str, request_id: int, suspend: bool
+) -> None:
+    """Verify unhandled RSGI exceptions log a full exc_info tuple with method, path, and request_id."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+
+    class FailingRsgiApp:
+        async def __rsgi__(self, scope: RsgiScope, protocol: RsgiHttpProtocol) -> None:
+            if suspend:
+                await asyncio.sleep(0)
+            raise RuntimeError("rsgi boom")
+
+    before = asyncio.all_tasks()
+    with caplog.at_level(logging.ERROR, logger="vertebra.server"):
+        inline = drive_rsgi_batch(
+            FailingRsgiApp(),
+            [Request.from_parts(method, path, b"", request_id=request_id)],
+            loop_obj=loop,
+        )
+        spawned = asyncio.all_tasks() - before
+        await asyncio.gather(*spawned)
+
+    assert inline == (0 if suspend else 1)
+    records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
+    assert len(records) == 1
+    record = records[0]
+    assert record.exc_info is not None
+    assert record.exc_info[0] is RuntimeError
+    assert record.exc_info[2] is not None
+    rendered = "".join(traceback.format_exception(*record.exc_info))
+    assert "__rsgi__" in rendered
+    assert "rsgi boom" in rendered
+    message = record.getMessage()
+    assert f"{method} {path}" in message
+    assert f"request_id={request_id}" in message
+    extra = record.__dict__
+    assert extra["protocol"] == "RSGI"
+    assert extra["method"] == method
+    assert extra["path"] == path
+    assert extra["request_id"] == request_id

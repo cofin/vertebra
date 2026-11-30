@@ -68,9 +68,6 @@ if TYPE_CHECKING:
         SyncQueueStore,
         ThreadOffloadAsyncDatabaseDriver,
     )
-    from vertebra.db.plugin import (
-        DatabasePlugin,
-    )
     from vertebra.db.registry import (
         DatabaseRegistry,
         provide_driver,
@@ -107,7 +104,6 @@ __all__ = (
     "ConnectionFailure",
     "DataError",
     "DatabaseError",
-    "DatabasePlugin",
     "DatabaseRegistry",
     "EmbeddingPushdown",
     "IntegrityError",
@@ -147,7 +143,6 @@ __lazy_modules__ = [
     "vertebra.db.dbapi",
     "vertebra.db.dialer",
     "vertebra.db.driver",
-    "vertebra.db.plugin",
     "vertebra.db.registry",
     "vertebra.db.rls",
 ]
@@ -179,7 +174,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ConnectionFailure": ("vertebra.db.driver", "ConnectionFailure"),
     "DataError": ("vertebra.db.driver", "DataError"),
     "DatabaseError": ("vertebra.db.driver", "DatabaseError"),
-    "DatabasePlugin": ("vertebra.db.plugin", "DatabasePlugin"),
     "DatabaseRegistry": ("vertebra.db.registry", "DatabaseRegistry"),
     "EmbeddingPushdown": ("vertebra.db.driver", "EmbeddingPushdown"),
     "IntegrityError": ("vertebra.db.driver", "IntegrityError"),

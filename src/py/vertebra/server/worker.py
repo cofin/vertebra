@@ -37,6 +37,8 @@ from vertebra._vertebra import (
     try_get_batch,
 )
 from vertebra.extensions.litestar.plugin import enter_litestar_server_lifespan
+from vertebra.framework._app import Vertebra
+from vertebra.framework._exceptions import NotFoundException
 from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiLifespan, AsgiRunner
 from vertebra.server._dispatch import (
@@ -48,16 +50,21 @@ from vertebra.server._dispatch import (
     HandlerSpec,
     _AsyncErrorStub,
     _await_async_item,
+    _guard_native_coro,
+    _has_custom_not_found,
     _is_potential_special_return,
     _resolve_asgi_batch_timeout,
+    _resolve_exception_context,
     _schedule_coros,
     _submit_coerced,
-    build_error_response,
+    _submit_exception,
+    _submit_with_before_send,
     compile_handler_table,
     dispatch_batch,
     partition_batch,
     shutdown_worker_executor,
 )
+from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._gil_audit import GilAuditReport
 from vertebra.server._loops import (
@@ -346,7 +353,6 @@ def _instantiate_mount_runners(
                 try:
                     init_fn(primary_loop)
                 except Exception as exc:
-                    logger.exception("RSGI __rsgi_init__ failed for mount %r", prefix)
                     raise WorkerStartupError(prefix, "rsgi_init") from exc
             adapter = RsgiAdapter(app, mount_prefix=prefix)
             result.append((prefix, adapter, "rsgi"))
@@ -367,6 +373,25 @@ def _build_mount_adapters(
     return _instantiate_mount_runners(mounts, loop)
 
 
+def _build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | None) -> ExceptionDispatchContext:
+    """Build the worker exception context from a Vertebra app, or an error_handler-only context for other targets.
+
+    Foreign framework apps (Litestar, FastAPI, Flask) expose same-named ``exception_handlers``, ``after_exception``,
+    ``before_send``, and ``debug`` attributes with incompatible call signatures, so only ``Vertebra`` instances
+    contribute handlers and hooks.
+    """
+    if not isinstance(app_obj, Vertebra):
+        return ExceptionDispatchContext(error_handler=error_handler)
+    return ExceptionDispatchContext(
+        exception_handlers=app_obj.exception_handlers,
+        after_exception=tuple(app_obj.after_exception),
+        before_send=tuple(app_obj.before_send),
+        debug=bool(app_obj.debug),
+        error_handler=error_handler,
+        type_encoders=app_obj.type_encoders or None,
+    )
+
+
 class Worker:
     """Single-responsibility worker orchestrating SHM validation, loop pools, and batch dispatch."""
 
@@ -376,6 +401,7 @@ class Worker:
         "_before_extensions",
         "_cgroup_quota",
         "_error_handler",
+        "_exception_context",
         "_gil_report",
         "_handlers",
         "_lame_duck",
@@ -431,6 +457,7 @@ class Worker:
         self._mounts: list[tuple[str, Any, str]] = list(mounts) if mounts else []
         self._batch_timeout_ms = batch_timeout_ms
         self._error_handler = error_handler
+        self._exception_context: ExceptionDispatchContext = _build_exception_context(app_obj, error_handler)
         self._worker_count = worker_count
         self._before_extensions = before_extensions
         self._shm_policy = shm_policy if shm_policy is not None else SHMAllocationPolicy()
@@ -529,7 +556,6 @@ class Worker:
             try:
                 resolved_obj = resolve_mount_target(app_obj, prefix=prefix)
             except Exception as exc:
-                logger.exception("Failed to resolve mount %r target %r", prefix, app_obj)
                 raise WorkerStartupError(prefix, "import") from exc
             if was_lazy:
                 integrations = ensure_module("vertebra.cli.plugin_registry")
@@ -588,7 +614,6 @@ class Worker:
                         state = lifespan_stack.enter_context(AsgiLifespan(app_obj, loop=loop_pool.primary_loop))
                         lifespan_states[_prefix] = state
                     except Exception as exc:
-                        logger.exception("ASGI lifespan startup failed for mount %r", _prefix)
                         raise WorkerStartupError(_prefix, "lifespan") from exc
 
             mount_runners = _instantiate_mount_runners(
@@ -964,8 +989,12 @@ class Worker:
                 raw_items: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
                 append_raw = raw_items.append
                 get_spec = compiled_handlers.get
-                use_drive_native = (
-                    not all_sync_native and self._error_handler is None and getattr(loop_pool, "size", 1) == 1
+                base_ctx = self._exception_context
+                can_use_drive_native = (
+                    not all_sync_native
+                    and self._error_handler is None
+                    and not base_ctx.has_custom_pipeline
+                    and getattr(loop_pool, "size", 1) == 1
                 )
                 async_native_items: list[tuple[int, Any, int]] | None = None
                 async_coros: list[Coroutine[Any, Any, None]] | None = None
@@ -976,40 +1005,67 @@ class Worker:
                     req_id = req.request_id
                     spec = get_spec(req.handler_id)
                     if spec is None:
-                        append_raw((req_id, 404, b"not found"))
+                        if _has_custom_not_found(base_ctx):
+                            if raw_items:
+                                submit_batch_raw(raw_items)
+                                raw_items.clear()
+                            _submit_exception(NotFoundException(), req, base_ctx, Response, submit_response, loop_pool)
+                        else:
+                            append_raw((req_id, 404, b"not found"))
                         continue
+                    route_ctx = spec.exception_context
+                    effective_ctx = (
+                        base_ctx if route_ctx is None else _resolve_exception_context(base_ctx, None, route_ctx)
+                    )
                     if not all_sync_native and spec.is_async:
                         try:
                             coro = spec.invoker(req)
                         except Exception as exc:
-                            err_resp = build_error_response(exc, req, self._error_handler, Response)
-                            submit_response(err_resp)
+                            if raw_items:
+                                submit_batch_raw(raw_items)
+                                raw_items.clear()
+                            _submit_exception(exc, req, effective_ctx, Response, submit_response, loop_pool)
                             continue
-                        if use_drive_native:
+                        has_custom_pipeline = effective_ctx.has_custom_pipeline
+                        if can_use_drive_native and not has_custom_pipeline:
                             if async_native_items is None:
                                 async_native_items = []
-                            async_native_items.append((req_id, coro, spec.status_code))
+                            stub = _AsyncErrorStub(req_id, getattr(req, "method", "-"), getattr(req, "path", "-"))
+                            async_native_items.append(
+                                (req_id, _guard_native_coro(coro, stub, effective_ctx), spec.status_code)
+                            )
                         else:
                             if async_coros is None:
                                 async_coros = []
-                            err_target = req if self._error_handler is not None else _AsyncErrorStub(req_id)
+                            err_target = (
+                                req
+                                if has_custom_pipeline
+                                else _AsyncErrorStub(req_id, getattr(req, "method", "-"), getattr(req, "path", "-"))
+                            )
                             async_coros.append(
                                 _await_async_item(
                                     coro,
                                     req_id,
                                     err_target,
-                                    self._error_handler,
+                                    None,
                                     Response,
                                     submit_response,
                                     submit_response_raw,
                                     status_code=spec.status_code,
+                                    exception_context=effective_ctx,
                                 )
                             )
                         continue
                     try:
                         raw = spec.invoker(req)
                         status = spec.status_code
-                        if isinstance(raw, _RAW_BUFFER_TYPES):
+                        if effective_ctx.before_send and (
+                            isinstance(raw, Response) or not _is_potential_special_return(raw)
+                        ):
+                            _submit_with_before_send(
+                                raw, req, req_id, status, effective_ctx, Response, submit_response, loop_pool
+                            )
+                        elif isinstance(raw, _RAW_BUFFER_TYPES):
                             append_raw((req_id, status, raw))
                         elif isinstance(raw, str):
                             append_raw((req_id, status, raw.encode("utf-8")))
@@ -1033,8 +1089,10 @@ class Worker:
                         else:
                             append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
                     except Exception as exc:
-                        err_resp = build_error_response(exc, req, self._error_handler, Response)
-                        submit_response(err_resp)
+                        if raw_items:
+                            submit_batch_raw(raw_items)
+                            raw_items.clear()
+                        _submit_exception(exc, req, effective_ctx, Response, submit_response, loop_pool)
                 if raw_items:
                     submit_batch_raw(raw_items)
                 if async_native_items:
@@ -1086,6 +1144,7 @@ class Worker:
                 submit_raw=submit_response_raw,
                 error_handler=self._error_handler,
                 executor=executor,
+                exception_context=self._exception_context,
             )
         finally:
             self._lame_duck.release_request(batch_len)

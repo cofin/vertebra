@@ -11,10 +11,11 @@ from typing import Any
 import pytest
 
 import vertebra.db as db_pkg
-import vertebra.db.plugin as plugin_mod
-from vertebra.db import BaseDatabaseConfig, DatabasePlugin, DatabaseRegistry
+import vertebra.framework.database as plugin_mod
+from vertebra.db import BaseDatabaseConfig, DatabaseRegistry
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.framework import Vertebra
+from vertebra.framework.database import DatabasePlugin
 from vertebra.framework.di import DIContext, Provider
 
 
@@ -338,11 +339,10 @@ async def test_database_plugin_preserves_existing_registry_and_dependency_overri
     await app.shutdown()
 
 
-def test_database_plugin_lazy_export_and_no_provide_import() -> None:
-    """Verify DatabasePlugin is lazily exported from vertebra.db and uses DI v3 Provider without Provide."""
-    assert "DatabasePlugin" in db_pkg.__all__
-    assert "vertebra.db.plugin" in db_pkg.__lazy_modules__
-    assert db_pkg.DatabasePlugin is plugin_mod.DatabasePlugin
+def test_database_plugin_lives_in_framework_layer_and_uses_provider() -> None:
+    """Verify DatabasePlugin stays out of the engine-agnostic vertebra.db exports and registers DI v3 providers."""
+    assert "DatabasePlugin" not in db_pkg.__all__
+    assert not hasattr(db_pkg, "DatabasePlugin")
     assert "Provide" not in vars(plugin_mod)
     assert "Provider" in vars(plugin_mod)
     source = inspect.getsource(plugin_mod)

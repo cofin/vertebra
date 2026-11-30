@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 
 use vertebra_core::transport::BatchSnapshot;
 
-use crate::asgi::log_app_exception;
+use crate::asgi::{AppExceptionContext, log_app_exception};
 use crate::transport::ResponseSubmitter;
 use crate::wsgi::environ::WsgiServerConfig;
 use crate::wsgi::runner::execute_single_wsgi_item;
@@ -404,7 +404,15 @@ impl WsgiExecutor {
                             flushed.headers_raw.as_slice(),
                             flushed.body.as_slice(py),
                         ) {
-                            log_app_exception(py, "WSGI", &err);
+                            log_app_exception(
+                                py,
+                                "WSGI",
+                                &err,
+                                AppExceptionContext {
+                                    request_id: Some(flushed.request_id),
+                                    ..Default::default()
+                                },
+                            );
                         }
                         drop(flushed);
                         drop(app);

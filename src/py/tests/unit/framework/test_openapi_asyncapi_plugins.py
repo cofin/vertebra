@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Any
 
 import msgspec
 import pytest
@@ -24,7 +24,7 @@ from vertebra.framework.asyncapi import (
     AsyncChannelDef,
 )
 from vertebra.framework.channels import ChannelBus
-from vertebra.framework.di import Inject
+from vertebra.framework.di import NamedDependency, TypeDependency
 from vertebra.framework.openapi import (
     OpenAPIConfig,
     OpenAPIPlugin,
@@ -174,48 +174,42 @@ def test_openapi_plugin_respects_occupied_schema_and_docs_routes() -> None:
 
 
 @pytest.mark.parametrize(
-    ("mode",),
-    [
-        ("str_app_dep",),
-        ("type_app_dep",),
-        ("explicit_inject",),
-        ("route_dep",),
-        ("late_init_plugin_dep",),
-    ],
+    "mode",
+    ["named_app_dep", "named_route_dep", "named_late_init_plugin_dep", "type_app_dep"],
 )
 def test_openapi_plugin_excludes_di_struct_from_request_body(mode: str) -> None:
     """DI-injected msgspec.Struct parameters are excluded from OpenAPI requestBody across all binding modes."""
     dependencies: dict[Any, Any] = {}
     plugins: list[Any] = []
-    route_deps: dict[str, Any] = {}
+    route_deps: dict[str | type[Any], Any] = {}
 
-    if mode == "str_app_dep":
+    if mode == "named_app_dep":
         dependencies = {"ctx": lambda: RequestContext()}
     elif mode == "type_app_dep":
         dependencies = {RequestContext: lambda: RequestContext()}
-    elif mode == "route_dep":
+    elif mode == "named_route_dep":
         route_deps = {"ctx": lambda: RequestContext()}
-    elif mode == "late_init_plugin_dep":
+    elif mode == "named_late_init_plugin_dep":
         plugins = [OpenAPIPlugin(OpenAPIConfig()), LateDependencyInitPlugin()]
 
-    if mode == "explicit_inject":
+    if mode == "type_app_dep":
 
         @post("/only-di")
-        def only_di(ctx: Annotated[RequestContext, Inject()]) -> ItemResponse:
+        def only_di(ctx: TypeDependency[RequestContext]) -> ItemResponse:
             return ItemResponse(id=1, name=ctx.tenant_id)
 
         @post("/di-and-body")
-        def di_and_body(ctx: Annotated[RequestContext, Inject()], payload: ItemPayload) -> ItemResponse:
+        def di_and_body(ctx: TypeDependency[RequestContext], payload: ItemPayload) -> ItemResponse:
             return ItemResponse(id=1, name=f"{ctx.tenant_id}:{payload.name}")
 
     else:
 
         @post("/only-di", dependencies=route_deps)
-        def only_di(ctx: RequestContext) -> ItemResponse:
+        def only_di(ctx: NamedDependency[RequestContext]) -> ItemResponse:
             return ItemResponse(id=1, name=ctx.tenant_id)
 
         @post("/di-and-body", dependencies=route_deps)
-        def di_and_body(ctx: RequestContext, payload: ItemPayload) -> ItemResponse:
+        def di_and_body(ctx: NamedDependency[RequestContext], payload: ItemPayload) -> ItemResponse:
             return ItemResponse(id=1, name=f"{ctx.tenant_id}:{payload.name}")
 
     app = Vertebra(

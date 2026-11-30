@@ -180,6 +180,64 @@ fn compiled_access_logger_formats_and_background_channel() {
 }
 
 #[test]
+fn compiled_access_logger_tty_format_streams_concise_lines() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let entry = AccessLogEntry {
+        remote_addr: "127.0.0.1",
+        method: "GET",
+        path: "/items",
+        protocol: "HTTP/1.1",
+        status: 200,
+        response_bytes: 128,
+        duration_micros: 1_400,
+        referer: "-",
+        user_agent: "vertebra-test/1.0",
+    };
+
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let plain = AccessLogger::with_writer(
+        AccessLogFormat::Tty { color: false },
+        SharedWriter(Arc::clone(&sink)),
+    );
+    assert_eq!(plain.format_entry(&entry), "INFO  GET /items 200 1.4ms");
+    plain.log(&entry);
+    assert!(plain.flush(Duration::from_secs(5)));
+    let output = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        output.lines().collect::<Vec<_>>(),
+        ["INFO  GET /items 200 1.4ms"]
+    );
+
+    let colored = AccessLogger::with_writer(AccessLogFormat::Tty { color: true }, io::sink());
+    for (status, expected) in [
+        (200, "\x1b[32m200\x1b[0m"),
+        (302, "\x1b[36m302\x1b[0m"),
+        (404, "\x1b[33m404\x1b[0m"),
+        (500, "\x1b[31m500\x1b[0m"),
+    ] {
+        let line = colored.format_entry(&AccessLogEntry {
+            status,
+            ..entry.clone()
+        });
+        assert!(line.contains(expected), "status {status}: {line:?}");
+    }
+}
+
+#[test]
 fn response_compression_negotiation_and_threshold() {
     let cfg = CompressionConfig {
         minimum_size: 16,

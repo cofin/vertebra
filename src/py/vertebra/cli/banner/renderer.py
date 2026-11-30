@@ -3,7 +3,11 @@
 import importlib.metadata
 import shutil
 import sys
+from collections.abc import Sized
 from pathlib import Path
+from typing import Any
+
+import msgspec
 
 from vertebra import __version__
 from vertebra.build import BuildConfig
@@ -22,7 +26,70 @@ from vertebra.cli.theme import (
 from vertebra.utils.humanize import pluralize
 from vertebra.utils.module_loader import import_optional
 
-__all__ = ("render_banner", "render_shutdown")
+__all__ = ("StartupSummary", "inspect_app_summary", "render_banner", "render_shutdown", "render_startup_summary")
+
+_QUIET_LOG_LEVELS = frozenset({"warning", "warn", "error", "critical"})
+
+
+class StartupSummary(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Resolved runtime metadata shown when a Vertebra server starts."""
+
+    app_path: str
+    url: str
+    mode: str = "serve"
+    topology: str = "embedded"
+    workers: int = 1
+    threads: int = 1
+    interface: str = "native"
+    loop: str = "auto"
+    route_count: int | None = None
+    plugins: tuple[str, ...] = ()
+
+
+def inspect_app_summary(app: Any) -> tuple[int | None, tuple[str, ...]]:
+    """Return the route count and plugin class names of an already-resolved application."""
+    if app is None:
+        return None, ()
+
+    route_count: int | None = None
+    routes = getattr(app, "routes", None)
+    if routes is None:
+        routes = getattr(app, "_handlers", None)
+    if isinstance(routes, Sized):
+        route_count = len(routes)
+
+    plugin_names: tuple[str, ...] = ()
+    plugins = getattr(app, "plugins", None)
+    if plugins is not None:
+        try:
+            plugin_names = tuple(type(plugin).__name__ for plugin in plugins)
+        except TypeError:
+            plugin_names = ()
+    return route_count, plugin_names
+
+
+def render_startup_summary(summary: StartupSummary, *, vc: Console | None = None) -> None:
+    """Render a compact startup summary; plain text without a logo when the target is not a TTY."""
+    target = vc or console
+    worker_label = pluralize("worker", summary.workers, include_count=True)
+    thread_label = pluralize("thread", summary.threads, include_count=True)
+    runtime = f"{summary.topology} · {worker_label} · {thread_label} · {summary.interface} · loop {summary.loop}"
+    details: list[str] = []
+    if summary.route_count is not None:
+        details.append(pluralize("route", summary.route_count, include_count=True))
+    if summary.plugins:
+        details.append(f"plugins: {', '.join(summary.plugins)}")
+
+    if not target.is_tty:
+        fields = [f"vertebra {summary.mode}", summary.app_path, summary.url, runtime, *details]
+        target.raw(" | ".join(fields), markup=False, soft_wrap=True)
+        return
+
+    target.info(f"{summary.mode} → {summary.url}")
+    target.step(f"app {summary.app_path}")
+    target.step(runtime)
+    if details:
+        target.step(" · ".join(details))
 
 
 def render_banner(
@@ -32,10 +99,16 @@ def render_banner(
     port: int = 8000,
     workers: int = 1,
     vc: Console | None = None,
+    summary: StartupSummary | None = None,
+    log_level: str = "info",
 ) -> None:
-    """Render the startup banner to the terminal."""
+    """Render the startup banner, staying silent for warning-or-higher log levels."""
+    if log_level.strip().lower() in _QUIET_LOG_LEVELS:
+        return
     target = vc or console
     if not target.is_tty:
+        if summary is not None:
+            render_startup_summary(summary, vc=target)
         return
 
     version = _get_version()
@@ -61,8 +134,11 @@ def render_banner(
 
     target.blank()
 
-    worker_label = pluralize("worker", workers, include_count=True)
-    target.info(f"{mode} → {host}:{port} ({worker_label})")
+    if summary is not None:
+        render_startup_summary(summary, vc=target)
+    else:
+        worker_label = pluralize("worker", workers, include_count=True)
+        target.info(f"{mode} → {host}:{port} ({worker_label})")
 
     rust_status = f"[{SUCCESS}]{SYM_SUCCESS}[/{SUCCESS}]" if has_rust else f"[{SECONDARY}]—[/{SECONDARY}]"
     frontend_status = f"[{SUCCESS}]{SYM_SUCCESS}[/{SUCCESS}]" if has_frontend else f"[{SECONDARY}]—[/{SECONDARY}]"

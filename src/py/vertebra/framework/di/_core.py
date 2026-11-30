@@ -718,7 +718,7 @@ def _bindings_from_struct(struct_cls: type[msgspec.Struct]) -> tuple[DependencyB
 def _bindings_from_local_struct(struct_cls: type[msgspec.Struct]) -> tuple[DependencyBinding, ...]:
     """Fallback struct inspection when forward references require caller frame locals."""
     field_names = struct_cls.__struct_fields__
-    struct_defaults = struct_cls.__struct_defaults__
+    struct_defaults: tuple[Any, ...] = getattr(struct_cls, "__struct_defaults__", ())
     default_offset = len(field_names) - len(struct_defaults)
     hints = _safe_get_type_hints(struct_cls)
 

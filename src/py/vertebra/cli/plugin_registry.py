@@ -377,8 +377,13 @@ def enter_app_server_lifespan(
     *,
     app_path: str | None = None,
     native: bool = True,
+    on_app_resolved: Callable[[Any], None] | None = None,
 ) -> Iterator[str | None]:
-    """Enter registered ``server_lifespan`` context managers and yield ``VERTEBRA_OFFLOAD_CONFIG`` JSON."""
+    """Enter registered ``server_lifespan`` context managers and yield ``VERTEBRA_OFFLOAD_CONFIG`` JSON.
+
+    ``on_app_resolved`` receives the resolved application once its framework lifespans are entered,
+    immediately before the offload JSON is yielded.
+    """
     resolved_app: Any = None
     resolved_path: str | None = app_path
     if isinstance(app_or_path, str):
@@ -405,6 +410,8 @@ def enter_app_server_lifespan(
         if isinstance(offload_json, str) and offload_json:
             os.environ["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
         try:
+            if on_app_resolved is not None:
+                on_app_resolved(resolved_app)
             yield offload_json if isinstance(offload_json, str) and offload_json else None
         finally:
             if prev_offload is None:

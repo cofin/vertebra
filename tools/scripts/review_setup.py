@@ -1816,6 +1816,7 @@ class ReviewSetupValidator:
             "src/py/vertebra/build/packaging/_onefile_extract.py",
         }
         allowed_vertebra_classes = {
+            "Vertebra",
             "VertebraAppConfig",
             "VertebraConfig",
             "VertebraEnv",

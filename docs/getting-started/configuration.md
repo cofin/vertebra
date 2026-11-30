@@ -23,7 +23,10 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 | `VERTEBRA_TOPOLOGY` | `"auto"` | Worker mode: `auto`, `embedded`, or `shm`. |
 | `VERTEBRA_WORKERS` | `"0"` (`embedded`) / `"1"` (`shm`) | Worker count (`0` runs in-process). |
 | `VERTEBRA_THREADS` | CPU quota | Rust HTTP worker threads (respects container CPU limits). |
-| `VERTEBRA_LOG_LEVEL` | `"info"` | Log level (`debug`, `info`, `warning`, `error`). |
+| `VERTEBRA_LOG_LEVEL` | `"info"` | Log level (`trace`, `debug`, `info`, `warning`, `error`, `critical`). |
+| `VERTEBRA_LOG_FORMAT` | `"auto"` | Log output format: `auto`, `plain`, `json`, or `rich`. |
+| `VERTEBRA_ACCESS_LOG` | TTY only | Set to `"1"` to turn HTTP access logs on or `"0"` to turn them off. |
+| `VERTEBRA_ACCESS_LOG_FORMAT` | `"auto"` | Access log format: `auto`, `tty`, `json`, `common`, `combined`, or a custom pattern. |
 | `PYTHON_JIT` | - | Set to `"1"` or `"0"` when `--jit` or `--no-jit` is passed to `vtb run`. |
 | `VERTEBRA_STRICT_FREE_THREADING` | `"0"` | Set to `"1"` to fail startup if an imported C extension re-enables the GIL. |
 | `VERTEBRA_TLS_CERT` | - | Path to the PEM TLS certificate chain. |
@@ -32,6 +35,29 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 | `VERTEBRA_HTTP3_ALT_SVC_MAX_AGE` | `"86400"` | `Alt-Svc` max-age in seconds when HTTP/3 is enabled. |
 | `VERTEBRA_HTTP3_MAX_STREAMS` | `"256"` | Max concurrent bidirectional QUIC streams per connection. |
 | `VERTEBRA_HTTP3_KEEP_ALIVE_MS` | `"15000"` | QUIC keep-alive interval in milliseconds (`0` disables it). |
+
+## Logging
+
+`VERTEBRA_LOG_LEVEL` and `VERTEBRA_LOG_FORMAT` set the level and format for the Python workers and for the Rust server's `tracing` output. Setting `RUST_LOG` replaces the Rust filter and leaves the Python level unchanged. The Rust server writes JSON lines when the format is `json` and compact text for every other format.
+
+Access logs go to `stderr`:
+
+- **Default**: Access logs are on when `stderr` is a terminal and off when it is not.
+- **Opt out**: Pass `--no-access-log` or set `VERTEBRA_ACCESS_LOG=0`.
+- **Opt in**: Pass `--access-log` or set `VERTEBRA_ACCESS_LOG=1` to log when `stderr` is a pipe or a file.
+- **Format**: With `auto`, a JSON log format gets JSON lines, a terminal gets colorized lines, and anything else gets the `combined` format. Setting `NO_COLOR` removes the colors.
+
+Set project defaults in `pyproject.toml`:
+
+```toml
+[tool.vertebra.logging]
+level = "info"
+format = "json"
+access_log_enabled = true
+access_log_format = "combined"
+```
+
+Each setting resolves in this order: the CLI flag, the `[tool.vertebra.logging]` key, the inherited environment variable, then the default.
 
 ## Backpressure & Circuit Breaker
 

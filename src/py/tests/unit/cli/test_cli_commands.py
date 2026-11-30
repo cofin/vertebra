@@ -7,6 +7,8 @@ import os
 import runpy
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,7 @@ from vertebra.cli import cli
 from vertebra.cli import run as cli_run_mod
 from vertebra.cli._launch import ServerLaunchEnv
 from vertebra.cli.banner.renderer import render_banner
-from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
+from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.init import init as init_command
 from vertebra.cli.plugin_registry import (
     CLIPlugin,
@@ -505,26 +507,223 @@ def test_supervisor_import_in_fresh_interpreter_and_worker_module_help() -> None
     assert "RuntimeWarning" not in help_proc.stderr
 
 
-def test_supervisor_worker_main_exits_78_on_worker_startup_error(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Verify supervisor._worker.main exits with code 78 and logs traceback on WorkerStartupError."""
+class _RecordCollector(logging.Handler):
+    """Collect emitted log records for assertions without touching root logger handlers."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@contextmanager
+def _isolated_worker_logging() -> Iterator[list[logging.LogRecord]]:
+    """Empty the root logger inside the test call phase and collect ``vertebra.worker.0`` records.
+
+    Pytest attaches its capture handlers to the root logger for the call phase, after
+    fixture setup, so the root logger is emptied here instead of in a fixture.
+    """
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    saved_level = root.level
+    root.handlers.clear()
+    root.setLevel(logging.WARNING)
+    worker_logger = logging.getLogger("vertebra.worker.0")
+    collector = _RecordCollector()
+    worker_logger.addHandler(collector)
+    try:
+        yield collector.records
+    finally:
+        worker_logger.removeHandler(collector)
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)
+
+
+@pytest.fixture
+def worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set the environment ``supervisor._worker.main`` reads and restore it after the test."""
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "0")
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE")
     monkeypatch.setenv("VERTEBRA_APP", "dummy:app")
-    monkeypatch.setattr(supervisor_worker, "import_app", lambda _path: object())
-    monkeypatch.setattr(supervisor_worker, "resolve_worker_targets", lambda *_args, **_kwargs: ({}, []))
-    monkeypatch.setattr(
-        supervisor_worker,
-        "run_worker",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(WorkerStartupError("/api", "lifespan")),
-    )
+    monkeypatch.setenv("VERTEBRA_WORKER_ID", "0")
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "inprocess")
+    monkeypatch.setenv("VERTEBRA_LOG_LEVEL", "info")
+    monkeypatch.setenv("VERTEBRA_LOG_FORMAT", "plain")
+    monkeypatch.delenv("VERTEBRA_DEV", raising=False)
     monkeypatch.setattr(sys, "argv", ["vertebra-worker"])
 
-    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as exc_info:
+
+@pytest.mark.parametrize("user_handler", [False, True], ids=["default_logging", "user_root_handler"])
+def test_supervisor_worker_main_bootstraps_logging_and_preserves_user_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_env: None,
+    user_handler: bool,
+) -> None:
+    """Verify supervisor._worker.main configures logging after app import and keeps user root handlers."""
+    root = logging.getLogger()
+    custom_handler = logging.StreamHandler(io.StringIO())
+    custom_handler.setLevel(logging.ERROR)
+    handlers_seen_by_import: list[list[logging.Handler]] = []
+
+    def fake_import_app(_path: str) -> object:
+        handlers_seen_by_import.append(list(root.handlers))
+        if user_handler:
+            root.addHandler(custom_handler)
+            root.setLevel(logging.ERROR)
+        return object()
+
+    monkeypatch.setattr(supervisor_worker, "import_app", fake_import_app)
+    monkeypatch.setattr(supervisor_worker, "resolve_worker_targets", lambda *_args, **_kwargs: ({}, []))
+    monkeypatch.setattr(supervisor_worker, "run_worker", lambda *_args, **_kwargs: None)
+
+    with _isolated_worker_logging() as records:
+        supervisor_worker.main()
+        root_handlers = list(root.handlers)
+        root_level = root.level
+
+    assert handlers_seen_by_import == [[]]
+    starting = [record for record in records if record.getMessage().startswith("starting, app=")]
+    if user_handler:
+        assert root_handlers == [custom_handler]
+        assert custom_handler.level == logging.ERROR
+        assert root_level == logging.ERROR
+        assert starting == []
+    else:
+        assert len(root_handlers) == 1
+        assert root_level == logging.INFO
+        assert len(starting) == 1
+        assert starting[0].levelno == logging.INFO
+        assert starting[0].getMessage() == "starting, app='dummy:app', mode=inprocess"
+
+
+@pytest.mark.parametrize("failing_seam", ["import_app", "resolve_worker_targets"])
+def test_supervisor_worker_main_exits_78_with_single_traceback_on_import_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_env: None,
+    failing_seam: str,
+) -> None:
+    """Verify supervisor._worker.main logs one root-cause traceback and exits 78 when app import fails."""
+    failure = ModuleNotFoundError("no_such_mod")
+    run_calls: list[object] = []
+
+    def raise_failure(*_args: object, **_kwargs: object) -> object:
+        raise failure
+
+    monkeypatch.setattr(supervisor_worker, "import_app", lambda _path: object())
+    monkeypatch.setattr(supervisor_worker, "resolve_worker_targets", lambda *_args, **_kwargs: ({}, []))
+    monkeypatch.setattr(supervisor_worker, failing_seam, raise_failure)
+    monkeypatch.setattr(supervisor_worker, "run_worker", lambda *_args, **_kwargs: run_calls.append(object()))
+
+    root_handler_count = 0
+    with _isolated_worker_logging() as records, pytest.raises(SystemExit) as exc_info:
+        try:
+            supervisor_worker.main()
+        finally:
+            root_handler_count = len(logging.getLogger().handlers)
+
+    assert exc_info.value.code == supervisor_worker.EXIT_STARTUP_FAILURE == EXIT_STARTUP_FAILURE == 78
+    assert run_calls == []
+    assert root_handler_count == 1
+    error_records = [record for record in records if record.levelno >= logging.ERROR]
+    assert len(error_records) == 1
+    message = error_records[0].getMessage()
+    assert "Worker startup failed during import of 'dummy:app'" in message
+    assert "no_such_mod" in message
+    assert error_records[0].exc_info is not None
+    assert error_records[0].exc_info[0] is ModuleNotFoundError
+    assert error_records[0].exc_info[1] is failure
+
+
+@pytest.mark.parametrize("chained", [True, False], ids=["with_cause", "without_cause"])
+def test_supervisor_worker_main_exits_78_on_worker_startup_error(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_env: None,
+    chained: bool,
+) -> None:
+    """Verify supervisor._worker.main exits 78 and logs the WorkerStartupError root cause exactly once."""
+    startup_error = WorkerStartupError("/api", "lifespan")
+    root_cause = RuntimeError("db down")
+
+    def raise_startup_error(*_args: object, **_kwargs: object) -> None:
+        if chained:
+            raise startup_error from root_cause
+        raise startup_error
+
+    monkeypatch.setattr(supervisor_worker, "import_app", lambda _path: object())
+    monkeypatch.setattr(supervisor_worker, "resolve_worker_targets", lambda *_args, **_kwargs: ({}, []))
+    monkeypatch.setattr(supervisor_worker, "run_worker", raise_startup_error)
+
+    with _isolated_worker_logging() as records, pytest.raises(SystemExit) as exc_info:
         supervisor_worker.main()
 
     assert exc_info.value.code == supervisor_worker.EXIT_STARTUP_FAILURE == 78
-    assert any("Worker startup failed" in record.getMessage() for record in caplog.records)
+    error_records = [record for record in records if record.levelno >= logging.ERROR]
+    assert len(error_records) == 1
+    message = error_records[0].getMessage()
+    assert "Worker startup failed (lifespan for '/api')" in message
+    assert error_records[0].exc_info is not None
+    if chained:
+        assert "db down" in message
+        assert error_records[0].exc_info[0] is RuntimeError
+        assert error_records[0].exc_info[1] is root_cause
+    else:
+        assert error_records[0].exc_info[0] is WorkerStartupError
+        assert error_records[0].exc_info[1] is startup_error
+
+
+class _FailingRsgiInitApp:
+    """RSGI application whose ``__rsgi_init__`` hook fails during worker startup."""
+
+    def __rsgi_init__(self, _loop: Any) -> None:
+        msg = "rsgi init boom"
+        raise RuntimeError(msg)
+
+    async def __rsgi__(self, _scope: Any, _proto: Any) -> None:
+        return None
+
+
+async def _failing_lifespan_asgi(scope: dict[str, Any], receive: Any, _send: Any) -> None:
+    """ASGI application whose lifespan startup raises."""
+    if scope["type"] == "lifespan":
+        await receive()
+        msg = "boom"
+        raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize(
+    ("mount", "expected_phase"),
+    [
+        (("/api", _failing_lifespan_asgi, "asgi"), "lifespan"),
+        (("/rsgi", _FailingRsgiInitApp(), "rsgi"), "rsgi_init"),
+        (("/broken", "nonexistent_vertebra_mount_pkg_xyz:app", "asgi"), "import"),
+    ],
+    ids=["lifespan", "rsgi_init", "import"],
+)
+def test_supervisor_worker_startup_error_chains_cause_without_pre_raise_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mount: tuple[str, Any, str],
+    expected_phase: str,
+) -> None:
+    """Verify Worker.run chains the root cause on WorkerStartupError and emits zero error records itself."""
+    monkeypatch.setenv("VERTEBRA_LIFESPAN_TIMEOUT", "0.05")
+    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [])
+
+    worker = Worker({}, mounts=[mount], max_batches=1)
+    with caplog.at_level(logging.DEBUG, logger="vertebra.server.worker"), pytest.raises(WorkerStartupError) as exc_info:
+        worker.run()
+
+    assert exc_info.value.prefix == mount[0]
+    assert exc_info.value.phase == expected_phase
+    assert exc_info.value.__cause__ is not None
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "vertebra.server.worker" and record.levelno >= logging.ERROR
+    ] == []
 
 
 @pytest.mark.parametrize(

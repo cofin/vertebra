@@ -3,6 +3,7 @@
 import logging
 import time
 import tomllib
+import traceback
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -53,10 +54,16 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     overflow_policy: LogOverflowPolicy = "drop_oldest"
     access_log_enabled: bool = True
     access_log_format: str = '%h - - "%m %U %H" %s %b "%R" "%A" %D'
+    log_format: str = "auto"
 
     @classmethod
     def from_pyproject(cls, pyproject_path: str | Path = "pyproject.toml") -> "LoggingConfig":
-        """Load [tool.vertebra.logging] settings from pyproject.toml."""
+        """Load [tool.vertebra.logging] settings from pyproject.toml.
+
+        ``log_format`` comes from the ``format`` key when present. Otherwise an
+        explicit ``json_format`` selects ``"json"`` or ``"plain"``, and a
+        section with neither key keeps ``"auto"``.
+        """
         path = Path(pyproject_path)
         if not path.is_file():
             return cls()
@@ -70,6 +77,12 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             if raw_policy in ("drop_oldest", "drop_newest", "block")
             else "drop_oldest"
         )
+        if "format" in section:
+            log_format = str(section["format"])
+        elif "json_format" in section:
+            log_format = "json" if bool(section["json_format"]) else "plain"
+        else:
+            log_format = "auto"
         return cls(
             level=str(section.get("level", "INFO")).upper(),
             json_format=bool(section.get("json_format", True)),
@@ -77,6 +90,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             overflow_policy=policy,
             access_log_enabled=bool(section.get("access_log_enabled", True)),
             access_log_format=str(section.get("access_log_format", '%h - - "%m %U %H" %s %b "%R" "%A" %D')),
+            log_format=log_format,
         )
 
     @staticmethod
@@ -256,4 +270,14 @@ class LogHandler(logging.Handler):
             payload["trace_id"] = trace_id
         if span_id is not None:
             payload["span_id"] = span_id
+        if record.exc_info and record.exc_info[1] is not None:
+            payload["exception"] = (
+                self.formatter.formatException(record.exc_info)
+                if self.formatter is not None
+                else "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
+            )
+        if record.stack_info:
+            payload["stack_info"] = (
+                self.formatter.formatStack(record.stack_info) if self.formatter is not None else str(record.stack_info)
+            )
         self.sink.write_bytes(encode_json_bytes(payload))

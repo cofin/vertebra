@@ -424,9 +424,6 @@ def test_compile_handler_spec_specializes_simple_extractors() -> None:
     def multi_handler(req: Request, body: FromBody[bytes], x_id: FromHeader[int]) -> tuple[str, str, bytes, int]:
         return req.method, req.path, body, x_id
 
-    def unannotated_handler(body) -> Any:
-        return body
-
     def any_handler(req: Any) -> Any:
         return req
 
@@ -450,7 +447,7 @@ def test_compile_handler_spec_specializes_simple_extractors() -> None:
     assert multi_spec.arg_resolver(req) == (req, b"abc", 7)
 
     with pytest.raises(DIRegistrationError):
-        compile_handler_spec(unannotated_handler)
+        compile_handler_spec(lambda body: body)
     with pytest.raises(DIRegistrationError):
         compile_handler_spec(any_handler)
 

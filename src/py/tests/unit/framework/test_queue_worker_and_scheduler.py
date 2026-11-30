@@ -49,6 +49,7 @@ from vertebra.framework.queues import (
     queue_lifespan,
     task,
 )
+from vertebra.framework.queues.base import DeadLetterEntry
 from vertebra.framework.queues.scheduler import CronScheduler
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 from vertebra.server.platform import LameDuckController
@@ -455,12 +456,12 @@ class _TrackingMemoryQueueBackend(MemoryQueueBackend):
         self,
         envelope: TaskEnvelope,
         *,
-        error: Exception | str | None = None,
+        error: Exception | str,
         delay_seconds: float | None = None,
         send_to_dlq: bool = False,
-    ) -> None:
+    ) -> DeadLetterEntry | None:
         self._events.append(f"nack:{envelope.task_id}")
-        await super().nack(envelope, error=error, delay_seconds=delay_seconds, send_to_dlq=send_to_dlq)
+        return await super().nack(envelope, error=error, delay_seconds=delay_seconds, send_to_dlq=send_to_dlq)
 
 
 class _AppScopedClient:
@@ -533,54 +534,50 @@ async def test_queue_service_task_failure_lifo_generator_teardown_before_nack(
     events: list[str] = []
     caught_errors: list[str] = []
 
-    if use_async_generator:
+    async def provide_outer_async() -> AsyncIterator[str]:
+        events.append("outer-enter")
+        try:
+            yield "outer"
+        except RuntimeError as exc:
+            caught_errors.append(f"outer:{exc}")
+            raise
+        finally:
+            events.append("outer-exit")
 
-        async def provide_outer() -> AsyncIterator[str]:
-            events.append("outer-enter")
-            try:
-                yield "outer"
-            except RuntimeError as exc:
-                caught_errors.append(f"outer:{exc}")
-                raise
-            finally:
-                events.append("outer-exit")
+    async def provide_inner_async(outer: NamedDependency[str]) -> AsyncIterator[str]:
+        events.append("inner-enter")
+        try:
+            yield f"{outer}+inner"
+        except RuntimeError as exc:
+            caught_errors.append(f"inner:{exc}")
+            raise
+        finally:
+            events.append("inner-exit")
 
-        async def provide_inner(outer: NamedDependency[str]) -> AsyncIterator[str]:
-            events.append("inner-enter")
-            try:
-                yield f"{outer}+inner"
-            except RuntimeError as exc:
-                caught_errors.append(f"inner:{exc}")
-                raise
-            finally:
-                events.append("inner-exit")
+    def provide_outer() -> Iterator[str]:
+        events.append("outer-enter")
+        try:
+            yield "outer"
+        except RuntimeError as exc:
+            caught_errors.append(f"outer:{exc}")
+            raise
+        finally:
+            events.append("outer-exit")
 
-    else:
-
-        def provide_outer() -> Iterator[str]:
-            events.append("outer-enter")
-            try:
-                yield "outer"
-            except RuntimeError as exc:
-                caught_errors.append(f"outer:{exc}")
-                raise
-            finally:
-                events.append("outer-exit")
-
-        def provide_inner(outer: NamedDependency[str]) -> Iterator[str]:
-            events.append("inner-enter")
-            try:
-                yield f"{outer}+inner"
-            except RuntimeError as exc:
-                caught_errors.append(f"inner:{exc}")
-                raise
-            finally:
-                events.append("inner-exit")
+    def provide_inner(outer: NamedDependency[str]) -> Iterator[str]:
+        events.append("inner-enter")
+        try:
+            yield f"{outer}+inner"
+        except RuntimeError as exc:
+            caught_errors.append(f"inner:{exc}")
+            raise
+        finally:
+            events.append("inner-exit")
 
     registry = DIRegistry(
         {
-            "outer": Provider(provide_outer, scope="request"),
-            "inner": Provider(provide_inner, scope="handler"),
+            "outer": Provider(provide_outer_async if use_async_generator else provide_outer, scope="request"),
+            "inner": Provider(provide_inner_async if use_async_generator else provide_inner, scope="handler"),
         }
     )
     backend = _TrackingMemoryQueueBackend(events)
