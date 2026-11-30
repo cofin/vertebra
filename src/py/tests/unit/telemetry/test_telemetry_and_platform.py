@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import threading
 import time
@@ -1414,7 +1415,8 @@ def _require_binary_for_this_interpreter(binary_path: str) -> None:
         linked = subprocess.run([*tool, binary_path], capture_output=True, text=True, check=False, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return
-    expected = f"{sys.version_info.major}.{sys.version_info.minor}"
+    abi_suffix = "t" if sysconfig.get_config_var("Py_GIL_DISABLED") else ""
+    expected = f"{sys.version_info.major}.{sys.version_info.minor}{abi_suffix}"
     versions = {
         part.removeprefix("libpython").removesuffix(".dylib").split(".so")[0]
         for line in linked.splitlines()
@@ -1425,6 +1427,12 @@ def _require_binary_for_this_interpreter(binary_path: str) -> None:
         line.split("/Versions/")[1].split("/")[0]
         for line in linked.splitlines()
         if "Python.framework/Versions/" in line
+    }
+    versions |= {
+        ver if ver.endswith("t") else f"{ver}t"
+        for line in linked.splitlines()
+        if "PythonT.framework/Versions/" in line
+        for ver in (line.split("/Versions/")[1].split("/")[0],)
     }
     if versions and expected not in versions:
         pytest.fail(

@@ -440,10 +440,15 @@ impl OutboundClient {
             }
         }
         let body = joined.map(BytesMut::freeze).or(first).unwrap_or_default();
+        let status = response.status;
+        let http_version = response.http_version;
+        let headers = std::mem::take(&mut response.headers);
+        drop(response);
+        tokio::task::yield_now().await;
         Ok(BufferedResponse {
-            status: response.status,
-            http_version: response.http_version,
-            headers: std::mem::take(&mut response.headers),
+            status,
+            http_version,
+            headers,
             body,
         })
     }
@@ -600,24 +605,34 @@ impl BodyChunks {
                     }
                     reader.drained.notified().await;
                 }
-                let outcome = response.chunk().await;
-                let mut state = reader.state.lock().unwrap_or_else(|e| e.into_inner());
-                match outcome {
+                match response.chunk().await {
                     Ok(Some(chunk)) => {
                         if chunk.is_empty() {
                             continue;
                         }
+                        let mut state = reader.state.lock().unwrap_or_else(|e| e.into_inner());
                         state.buffered += chunk.len();
                         state.chunks.push_back(chunk);
+                        drop(state);
+                        reader.ready.notify_one();
                     }
-                    Ok(None) => state.done = Some(Ok(())),
-                    Err(err) => state.done = Some(Err(err)),
-                }
-                let finished = state.done.is_some();
-                drop(state);
-                reader.ready.notify_one();
-                if finished {
-                    return;
+                    Ok(None) => {
+                        drop(response);
+                        tokio::task::yield_now().await;
+                        let mut state = reader.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.done = Some(Ok(()));
+                        drop(state);
+                        reader.ready.notify_one();
+                        return;
+                    }
+                    Err(err) => {
+                        drop(response);
+                        let mut state = reader.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.done = Some(Err(err));
+                        drop(state);
+                        reader.ready.notify_one();
+                        return;
+                    }
                 }
             }
         });
@@ -727,6 +742,38 @@ mod tests {
                 .request(OutboundRequest::get(server.url("/")))
                 .await
                 .expect("response");
+        }
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn body_chunks_reuses_one_connection_after_eof() {
+        let server = serve(vec![
+            Step::Respond(ok(b"one")),
+            Step::Respond(ok(b"two")),
+            Step::Respond(ok(b"three")),
+        ])
+        .await;
+        let client = OutboundClient::new(config()).expect("client");
+        let handle = tokio::runtime::Handle::current();
+        for expected in [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
+            let response = client
+                .open(OutboundRequest::get(server.url("/")))
+                .await
+                .expect("open");
+            let pump = BodyChunks::start(response, 64 * 1024, &handle);
+            let mut body = Vec::new();
+            loop {
+                let chunks = pump.wait().await.expect("chunks");
+                if chunks.is_empty() {
+                    break;
+                }
+                for chunk in chunks {
+                    body.extend_from_slice(&chunk);
+                }
+            }
+            pump.close();
+            assert_eq!(body.as_slice(), expected);
         }
         assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
     }

@@ -2,6 +2,7 @@
 
 import io
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
@@ -426,12 +427,22 @@ def test_wsgi_spawn_batch_drives_multiple_requests_and_root_path() -> None:
     """Verify WsgiAdapter.spawn_batch drives single-chunk, multi-chunk, and write() apps with root_path."""
     init_transport()
     seen: list[tuple[str, str, bytes]] = []
+    seen_lock = threading.Lock()
+    all_seen = threading.Event()
+    expected = [
+        ("/legacy", "/single", b"abc"),
+        ("/legacy", "/write", b"def"),
+        ("/legacy", "/multi", b""),
+    ]
 
     def batch_wsgi_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
         script_name = environ["SCRIPT_NAME"]
         path_info = environ["PATH_INFO"]
         body = environ["wsgi.input"].read()
-        seen.append((script_name, path_info, body))
+        with seen_lock:
+            seen.append((script_name, path_info, body))
+            if len(seen) == len(expected):
+                all_seen.set()
         if path_info == "/write":
             writer = start_response("201 Created", [("X-Mode", "write")])
             writer(b"via-")
@@ -449,13 +460,10 @@ def test_wsgi_spawn_batch_drives_multiple_requests_and_root_path() -> None:
         Request.from_parts("GET", "/legacy/multi"),
     ]
     adapter = WsgiAdapter(batch_wsgi_app, mount_prefix="/legacy")
-    adapter.spawn_batch(requests)
+    assert adapter.spawn_batch(requests) == len(expected)
+    assert all_seen.wait(timeout=5.0)
 
-    assert seen == [
-        ("/legacy", "/single", b"abc"),
-        ("/legacy", "/write", b"def"),
-        ("/legacy", "/multi", b""),
-    ]
+    assert sorted(seen) == sorted(expected)
 
 
 def test_wsgi_environ_request_and_scan_in_place_headers() -> None:

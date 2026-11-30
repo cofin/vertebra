@@ -3,7 +3,7 @@
 import asyncio
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 import pytest
@@ -174,23 +174,23 @@ async def _deny_permission(_context: SecurityContext, _topic: str) -> LiveStateR
 
 
 @pytest.mark.parametrize(
-    ("body", "path", "resolve", "socket_authenticate", "expected"),
+    ("body_factory", "path", "resolve", "socket_authenticate", "expected"),
     [
-        (_open_body(1, session=b"\xc1"), "/live/doc", _fixed(LiveStateRoom("doc", Document())), None, 401),
+        (lambda: _open_body(1, session=b"\xc1"), "/live/doc", _fixed(LiveStateRoom("doc", Document())), None, 401),
         (
-            _open_body(1, session=encode_msgpack_bytes(_session(-1))),
+            lambda: _open_body(1, session=encode_msgpack_bytes(_session(-1))),
             "/live/doc",
             _fixed(LiveStateRoom("doc", Document())),
             None,
             401,
         ),
-        (_open_body(1), "/live/doc", _fixed(LiveStateRoom("doc", Document())), None, 401),
-        (_open_body(1), "/live/doc", _fixed(LiveStateRoom("doc", Document())), _authenticate, 401),
-        (_open_body(1, session=encode_msgpack_bytes(_session())), "/live/doc", _fixed(None), None, 403),
-        (_open_body(1, session=encode_msgpack_bytes(_session())), "/live/doc", _deny_permission, None, 403),
-        (_open_body(1, session=encode_msgpack_bytes(_session())), "/other/doc", _fixed(None), None, 404),
-        (_open_body(1)[:12], "/live/doc", _fixed(None), None, 400),
-        (_op(9, 1), "/live/doc", _fixed(None), None, 400),
+        (lambda: _open_body(1), "/live/doc", _fixed(LiveStateRoom("doc", Document())), None, 401),
+        (lambda: _open_body(1), "/live/doc", _fixed(LiveStateRoom("doc", Document())), _authenticate, 401),
+        (lambda: _open_body(1, session=encode_msgpack_bytes(_session())), "/live/doc", _fixed(None), None, 403),
+        (lambda: _open_body(1, session=encode_msgpack_bytes(_session())), "/live/doc", _deny_permission, None, 403),
+        (lambda: _open_body(1, session=encode_msgpack_bytes(_session())), "/other/doc", _fixed(None), None, 404),
+        (lambda: _open_body(1)[:12], "/live/doc", _fixed(None), None, 400),
+        (lambda: _op(9, 1), "/live/doc", _fixed(None), None, 400),
     ],
     ids=[
         "bad-blob",
@@ -205,11 +205,11 @@ async def _deny_permission(_context: SecurityContext, _topic: str) -> LiveStateR
     ],
 )
 async def test_open_denials_map_to_401_and_403(
-    body: bytes, path: str, resolve: Any, socket_authenticate: Any, expected: int
+    body_factory: Callable[[], bytes], path: str, resolve: Any, socket_authenticate: Any, expected: int
 ) -> None:
     """Missing sessions answer 401, denied rooms 403, unknown paths 404, and malformed bodies 400."""
     connections = RealtimeConnections([("/live", _mount(resolve, socket_authenticate=socket_authenticate))])
-    assert await connections.handle(_request(body, path=path)) == (expected, b"")
+    assert await connections.handle(_request(body_factory(), path=path)) == (expected, b"")
     assert len(connections) == 0
 
 
