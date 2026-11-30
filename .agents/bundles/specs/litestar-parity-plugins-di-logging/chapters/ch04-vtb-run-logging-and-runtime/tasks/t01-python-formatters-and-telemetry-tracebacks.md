@@ -6,7 +6,7 @@ title: "Fix Python StructuredFormatter, JsonFormatter, configure_logging, and te
 description: "Format exc_info and stack_info as plain Python tracebacks in StructuredFormatter and telemetry.LogHandler, disable boxed Rich tracebacks by default, add preserve_user_handlers and configure_logging_from_env, and support log_format on LoggingConfig."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -36,7 +36,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
-commit: null
+commit: 448f508d
 sources:
   - id: vtb-cli-logging
     resource: src/py/vertebra/cli/_logging.py::configure_logging
@@ -120,3 +120,12 @@ Out of scope: CLI command flags (`run.py`, `dev.py`), `ServerLaunchEnv` (`_launc
 
 [^vtb-cli-logging]: `src/py/vertebra/cli/_logging.py::configure_logging`
 [^vtb-telemetry-logger]: `src/py/vertebra/telemetry/logger.py::LogHandler`
+
+## Notes & Discoveries
+
+- Red run: the new tests failed at collection with `ImportError: cannot import name 'configure_logging_from_env'`.
+- Green run: `-k "formatter or logging or log_handler or structlog"` gives 38 passed. The full two-file run gives 92 passed, 3 failed.
+- The 3 failures are `test_live_embedded_server_zpages_*`. The spawned `vertebra-server` binary (built 2026-11-23) is older than the `_vertebra` extension (2026-11-30) and lacks `discovery_publish`. They fail before any logging code runs.
+- `uv run` could not lock its read-only cache, so pytest, Ruff, and Mypy ran from `.venv/bin`. `make lint` was not run.
+- `VERTEBRA_DEV` accepts `1` or `true` here, after trimming and lowercasing; `framework/_app.py` also accepts `yes` and `on`.
+- Caveats are recorded in `.agents/bundles/knowledge/domains/telemetry/limitations.md`.

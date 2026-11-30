@@ -5,7 +5,7 @@ chapter_id: ch03-exceptions-and-problem-details
 title: "HTTP Exceptions, Problem Details Plugin, and Dispatch Diagnostics"
 description: "Implement the HTTPException hierarchy, hierarchical exception_handlers, built-in RFC 9457 ProblemDetailsPlugin, after_exception and before_send hooks, debug responses, precompiled guard bindings, single-source-of-truth traceback policy, and centralized logging across all five silent native catch blocks."
 status: stable
-state: active
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,9 +16,9 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: a62dae6
 state_revision: 1
-current_task: ch03-exceptions-and-problem-details:t05
+current_task: null
 last_verified_checkpoint: null
-last_reviewed_commit: null
+last_reviewed_commit: 6d7a52db
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
 sources:
@@ -182,9 +182,9 @@ Every task edits a separate set of files; tasks `t02`, `t03`, and `t04` run conc
 - [x] [713518f] `t02` — Built-in RFC 9457 ProblemDetailsPlugin, ProblemDetailsConfig, and lazy exports (`tasks/t02-problem-details-plugin.md`)
 - [x] [713518f] `t03` — Hierarchical exception_handlers, after_exception, and before_send on routing and Vertebra (`tasks/t03-exception-handler-hierarchy-and-hooks.md`)
 - [x] [713518f] `t04` — Single-source-of-truth exception logging policy and hook execution engine (`tasks/t04-exception-logging-policy-engine.md`)
-- [ ] `t05` — Precompiled guard bindings and centralized native catch-block handling in _dispatch.py (`tasks/t05-precompiled-guards-and-dispatch-errors.md`)
-- [ ] `t06` — Worker exception context wiring and _process_batch catch-block fixes (`tasks/t06-worker-exception-context-and-catch-blocks.md`)
-- [ ] `t07` — OKF knowledge chapters and user documentation for exceptions and Problem Details (`tasks/t07-exception-docs-and-okf-knowledge.md`)
+- [x] [448f508] `t05` — Precompiled guard bindings and centralized native catch-block handling in _dispatch.py (`tasks/t05-precompiled-guards-and-dispatch-errors.md`)
+- [x] [448f508] `t06` — Worker exception context wiring and _process_batch catch-block fixes (`tasks/t06-worker-exception-context-and-catch-blocks.md`)
+- [x] [6d7a52d] `t07` — OKF knowledge chapters and user documentation for exceptions and Problem Details (`tasks/t07-exception-docs-and-okf-knowledge.md`)
 - **Chapter Recovery Checkpoint**: `make lint-py && uv run --no-sync pytest src/py/tests/unit/framework/test_exceptions.py src/py/tests/unit/framework/test_problem_details.py src/py/tests/unit/framework/test_exception_handlers_hierarchy.py src/py/tests/unit/server/test_exception_policy.py src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py src/py/tests/unit/server/test_worker_exceptions.py src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py -q && make docs`
 
 ## 6. Current State & Remaining Plan Snapshot

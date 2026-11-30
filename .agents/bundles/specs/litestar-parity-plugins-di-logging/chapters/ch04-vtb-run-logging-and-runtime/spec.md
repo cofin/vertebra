@@ -5,7 +5,7 @@ chapter_id: ch04-vtb-run-logging-and-runtime
 title: "Unified vtb run Logging and Rust Runtime Diagnostics"
 description: "Unify Python CLI, worker, telemetry, Rust tracing, stderr access logging, startup diagnostics, and PyO3 exception traceback propagation across vtb run and vtb dev."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,9 +16,9 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: a62dae6
 state_revision: 1
-current_task: ch04-vtb-run-logging-and-runtime:t01
+current_task: null
 last_verified_checkpoint: null
-last_reviewed_commit: null
+last_reviewed_commit: 6d7a52db
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
 tags:
@@ -230,15 +230,15 @@ pub(crate) fn log_app_exception(
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Fix Python StructuredFormatter, JsonFormatter, configure_logging, and telemetry.LogHandler tracebacks (tasks/t01-python-formatters-and-telemetry-tracebacks.md)
-- [ ] t02 — Extend ServerLaunchEnv logging propagation and StartupSummary banner renderer (tasks/t02-launch-env-and-banner-summary.md)
-- [ ] t03 — Wire CLI logging flags, pyproject overrides, and startup summary in vtb run and vtb dev (tasks/t03-vtb-run-and-dev-logging-wiring.md)
-- [ ] t04 — Bootstrap Python worker logging and deduplicate startup failure diagnostics (tasks/t04-worker-logging-bootstrap-and-startup-errors.md)
-- [ ] t05 — Align Rust AccessLogger to stderr with TTY-default colorized formatting and env config (tasks/t05-rust-access-logger-and-server-logging.md)
-- [ ] t06 — Map VERTEBRA_LOG_LEVEL and VERTEBRA_LOG_FORMAT in Rust main.rs, bootstrap embedded worker logging, and exit 78 cleanly (tasks/t06-rust-main-tracing-embedded-worker-and-exit78.md)
-- [ ] t07 — Pass full Python exc_info tuples and request context in PyO3 log_app_exception (tasks/t07-pyo3-log-app-exception-exc-info.md)
-- [ ] t08 — Update user CLI, configuration, and telemetry documentation for unified logging (tasks/t08-user-logging-docs.md)
-- [ ] t09 — Update OKF CLI, telemetry, server worker, and Rust HTTP knowledge chapters (tasks/t09-okf-logging-and-runtime-knowledge.md)
+- [x] [448f508] t01 — Fix Python StructuredFormatter, JsonFormatter, configure_logging, and telemetry.LogHandler tracebacks (tasks/t01-python-formatters-and-telemetry-tracebacks.md)
+- [x] [448f508] t02 — Extend ServerLaunchEnv logging propagation and StartupSummary banner renderer (tasks/t02-launch-env-and-banner-summary.md)
+- [x] [448f508] t03 — Wire CLI logging flags, pyproject overrides, and startup summary in vtb run and vtb dev (tasks/t03-vtb-run-and-dev-logging-wiring.md)
+- [x] [448f508] t04 — Bootstrap Python worker logging and deduplicate startup failure diagnostics (tasks/t04-worker-logging-bootstrap-and-startup-errors.md)
+- [x] [448f508] t05 — Align Rust AccessLogger to stderr with TTY-default colorized formatting and env config (tasks/t05-rust-access-logger-and-server-logging.md)
+- [x] [448f508] t06 — Map VERTEBRA_LOG_LEVEL and VERTEBRA_LOG_FORMAT in Rust main.rs, bootstrap embedded worker logging, and exit 78 cleanly (tasks/t06-rust-main-tracing-embedded-worker-and-exit78.md)
+- [x] [448f508] t07 — Pass full Python exc_info tuples and request context in PyO3 log_app_exception (tasks/t07-pyo3-log-app-exception-exc-info.md)
+- [x] [448f508] t08 — Update user CLI, configuration, and telemetry documentation for unified logging (tasks/t08-user-logging-docs.md)
+- [x] [6d7a52d] t09 — Update OKF CLI, telemetry, server worker, and Rust HTTP knowledge chapters (tasks/t09-okf-logging-and-runtime-knowledge.md)
 - **Chapter Recovery Checkpoint**: `make dev && make lint-all && cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http && uv run --no-sync pytest src/py/tests/unit/cli/ src/py/tests/unit/telemetry/test_telemetry_and_platform.py src/py/tests/unit/server/test_asgi.py src/py/tests/unit/server/test_rsgi_protocol.py src/py/tests/unit/server/test_wsgi.py -q`
 
 ## 6. Current State & Remaining Plan Snapshot

@@ -6,7 +6,7 @@ title: "Wire CLI logging flags, pyproject overrides, and startup summary in vtb 
 description: "Add --log-format, --access-log/--no-access-log, and --access-log-format options to vtb run and vtb dev, merge [tool.vertebra.logging] overrides, pass StartupSummary to render_banner, and format parent lifespan startup failures once."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -41,7 +41,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
-commit: null
+commit: 448f508d
 sources:
   - id: vtb-cli-run
     resource: src/py/vertebra/cli/run.py::run
@@ -127,3 +127,17 @@ Out of scope: Worker subprocess logging (`t04`) and Rust server option parsing (
 
 [^vtb-cli-run]: `src/py/vertebra/cli/run.py::run`
 [^vtb-cli-dev]: `src/py/vertebra/cli/dev.py::dev`
+
+
+## Notes & Discoveries
+
+- Red run: 34 of the new tests failed before the production edits (missing options, missing `VERTEBRA_ACCESS_LOG` wiring, exit code `1` instead of `78`).
+- Green run: `test_cli.py` and `test_cli_dev.py` give 73 passed. Ruff check, Ruff format check, Mypy, and Pyright pass on the four owned files and both test files.
+- `uv run` could not lock its read-only cache, so pytest, Ruff, Mypy, and Pyright ran from `.venv/bin`. `make lint` was not run, because it auto-fixes files across the repository that other workers are editing.
+- A wider run over `src/py/tests/unit/cli` gives 378 passed, 5 failed. The 5 failures are the pooled-transport tests in `test_mcp_cli.py` that `t02` also reported. Their cause was not investigated. `test_runtime_tuning.py` and `test_lazy_mounts.py` pass.
+- Deviation: the startup failure handler covers only exceptions raised while entering the lifespan. The worksheet wraps the whole `with` block, which would also relabel supervisor, frontend, and teardown errors as startup failures. A `lifespan_entered` flag re-raises those unchanged, and a test covers it.
+- Deviation: the real-app failure test raises from a plugin `server_lifespan`. `Vertebra.lifespan()` does not run `on_startup` hooks in the parent, so the `on_startup` variant in the test matrix cannot reach exit `78` from `run.py` or `dev.py`.
+- Deviation: the app is inspected for the summary at every log level. The quiet-level set is private to `banner/renderer.py`, and the inspection is two attribute reads.
+- `resolve_logging_options` and `build_startup_summary` live in `run.py` and are imported by `dev.py`, so both commands share one precedence rule and one summary builder.
+- The banner in `vtb run` and `vtb dev` now renders after the lifespan is entered instead of before it.
+- Caveats are recorded in `.agents/bundles/knowledge/domains/telemetry/limitations.md`.

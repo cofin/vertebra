@@ -6,7 +6,7 @@ title: "Bootstrap Python worker logging and deduplicate startup failure diagnost
 description: "Configure Python logging in supervisor/_worker.py without clobbering user root handlers and emit a single plain root-cause traceback on import or lifespan startup failure."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -36,7 +36,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
-commit: null
+commit: 448f508d
 sources:
   - id: vtb-sup-worker
     resource: src/py/vertebra/supervisor/_worker.py::main
@@ -111,3 +111,14 @@ Out of scope: Embedded Rust worker bootstrap and Rust exit-code-78 wrapper handl
 
 [^vtb-sup-worker]: `src/py/vertebra/supervisor/_worker.py::main`
 [^vtb-server-worker]: `src/py/vertebra/server/worker.py::Worker`
+
+## Notes & Discoveries
+
+- Red run: all 9 new `supervisor_worker` cases failed before the production edits.
+- Green run: the worksheet's final pytest command gives 70 passed. Ruff check, Ruff format check, Mypy, and Pyright pass on both owned files and the test file.
+- `uv run` could not lock its read-only cache, so pytest, Ruff, Mypy, and Pyright ran from `.venv/bin`. `make lint` was not run, because it auto-fixes files across the repository that other workers are editing.
+- The worksheet's line numbers for `server/worker.py` (349, 532, 591) had drifted; the three `logger.exception` calls were at 356, 560, and 619 and were matched by text.
+- Pytest attaches its capture handlers to the root logger for the call phase, after fixture setup. The tests therefore empty the root logger inside the test body with `_isolated_worker_logging()`; a fixture cannot do it.
+- The `Worker.run` no-duplicate-log test also covers the lazy mount `import` phase, which the test matrix does not list. The RSGI case goes through `Worker.run` instead of calling `_instantiate_mount_runners` directly.
+- `raw_native` and `interface` are read before the import so `import_app` and `resolve_worker_targets` share one `try` block.
+- Caveats are recorded in `knowledge/domains/server/limitations.md` under "Python worker logging bootstrap".

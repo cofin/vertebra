@@ -6,7 +6,7 @@ title: "Map VERTEBRA_LOG_LEVEL and VERTEBRA_LOG_FORMAT in Rust main.rs, bootstra
 description: "Configure tracing_subscriber on stderr from RUST_LOG or VERTEBRA_LOG_LEVEL and VERTEBRA_LOG_FORMAT, initialize Python logging in embedded workers without clobbering user handlers, and exit cleanly with code 78 on startup failures."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -38,7 +38,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
-commit: null
+commit: 448f508d
 sources:
   - id: vtb-http-main
     resource: src/rs/vertebra-http/src/main.rs::main
@@ -90,7 +90,7 @@ Out of scope: `App` to `Vertebra` rename in `main.rs` (completed in `ch01`; pres
     - Check if `e` is `WorkerStartupError` (`e.get_type(py).name() == "WorkerStartupError"`) and read `__cause__`, `phase`, and `prefix`.
     - When `__cause__` is not Python `None`: unwrap `cause: Bound<'_, PyAny>` and pass `exc_info=(cause.get_type(), cause, cause.getattr("__traceback__")?)`. Otherwise fall back to `(e.get_type(py), e.value(py), tb_obj)`.
     - Log once through `logging.getLogger(f"vertebra.worker.{idx}")`, removing both `error!("Python worker thread {idx} failed: {e}")` and duplicate `e.print(py)` when Python logging succeeds (falling back to `e.print(py)` only if Python logger invocation fails).
-  - Introduce a typed startup-failure error variant in `main.rs` and change `fn main() -> std::process::ExitCode` so `main()` lets `rt` (`tokio::runtime::Runtime`) drop cleanly and returns `std::process::ExitCode::from(vertebra_http::workers::EXIT_STARTUP_FAILURE as u8)` without printing Rust's `Error: "SHM worker exited..."` wrapper line.
+  - Introduce a typed startup-failure error variant in `main.rs` and change `fn main() -> std::process::ExitCode` so `main()` lets `rt` (`Runtime` from `tokio`) drop cleanly and returns `std::process::ExitCode::from(vertebra_http::workers::EXIT_STARTUP_FAILURE as u8)` without printing Rust's `Error: "SHM worker exited..."` wrapper line.
 - Add inline `#[cfg(test)]` unit tests in `src/rs/vertebra-http/src/main.rs` for `build_rust_log_filter` and `resolve_rust_log_json`, plus integration coverage in `src/py/tests/integration/server/test_vertebra_server.py` verifying:
   - `VERTEBRA_LOG_LEVEL=info` produces Rust startup logs on `stderr` when `RUST_LOG` is unset.
   - `VERTEBRA_LOG_FORMAT=json` emits valid JSON lines from Rust tracing on `stderr`.
@@ -120,3 +120,11 @@ Out of scope: `App` to `Vertebra` rename in `main.rs` (completed in `ch01`; pres
 - [ ] Startup failures exit with code `78` after emitting a single plain root-cause traceback.
 
 [^vtb-http-main]: `src/rs/vertebra-http/src/main.rs::main`
+
+## Notes & Discoveries
+
+- The filter string adds `vertebra_server={lvl}` ahead of the worksheet directives. `main.rs` compiles as crate `vertebra_server`, so its `info!` records need their own directive.
+- `StartupFailure` is the typed error; `main` returns `ExitCode` and prints `Error: {err:?}` only for other errors. A static `EMBEDDED_STARTUP_FAILED` flag separates `WorkerStartupError` from other embedded worker failures.
+- Integration tests ran with `VERTEBRA_SERVER_BINARY=src/rs/target/debug/vertebra-server` because a stale packaged binary in `src/py/vertebra/bin/` shadows the build. Clippy ran without the `gcp` feature, which `vertebra-http` does not define.
+- The red run before edits was skipped for the integration tests; the first green run was against the rebuilt binary. `make lint` was not run in full (other workers are editing the tree); `rustfmt`, clippy, `ruff`, and `mypy` ran on the two owned files. `uv run` fails in the sandbox (read-only uv cache), so tools ran from `.venv/bin`.
+- Caveats are in `knowledge/domains/server/limitations.md`.

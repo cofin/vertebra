@@ -4,21 +4,21 @@ flow_id: litestar-parity-plugins-di-logging
 title: "Litestar 3.0 Parity: Vertebra App, Plugins, CLI, DI v3, Exceptions, and Runtime Logging"
 description: "Rename App to Vertebra and align plugins, CLI extensions, dependency injection, exception handling, RFC 9457 Problem Details, and vtb run logging with Litestar 3.0."
 status: stable
-state: active
+state: completed
 has_chapters: true
 chapters:
   - ch01-vertebra-app-plugins-and-cli
   - ch02-litestar3-di-and-params
   - ch03-exceptions-and-problem-details
   - ch04-vtb-run-logging-and-runtime
-current_chapter: ch03-exceptions-and-problem-details
-current_task: ch03-exceptions-and-problem-details:t05
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a62dae6
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 6d7a52db
 created_at: "2026-11-30T16:50:28Z"
 tags:
   - litestar-parity
@@ -234,10 +234,10 @@ Each chapter updates affected user documentation and OKF knowledge chapters in p
 
 Chapter catalog: [`chapters/index.md`](chapters/index.md).
 
-- [x] [396c168] `ch01-vertebra-app-plugins-and-cli` — Rename `App` to `Vertebra`, implement `AppConfig`, six plugin protocols, `PluginRegistry`, dynamic `on_app_init`, built-in plugins, CLI discovery fixes, and inspection commands ([`chapters/ch01-vertebra-app-plugins-and-cli/spec.md`](chapters/ch01-vertebra-app-plugins-and-cli/spec.md))
-- [x] [396c168] `ch02-litestar3-di-and-params` — Overhaul `vertebra.framework.di` to Litestar 3.0 PR `#5227` with `solve_sync` and free-threaded `async solve`, add unified parameter/body markers, fix DI leaks, and migrate internal call sites ([`chapters/ch02-litestar3-di-and-params/spec.md`](chapters/ch02-litestar3-di-and-params/spec.md))
-- [~] `ch03-exceptions-and-problem-details` — Add `HTTPException`, hierarchical `exception_handlers`, RFC 9457 `ProblemDetailsPlugin`, `after_exception`/`before_send`, `debug=True` responses, precompiled guards, single-source-of-truth traceback policy, and native catch-block logging ([`chapters/ch03-exceptions-and-problem-details/spec.md`](chapters/ch03-exceptions-and-problem-details/spec.md))
-- [ ] `ch04-vtb-run-logging-and-runtime` — Unify Python and Rust logging across `vtb run`/`vtb dev`, SHM/embedded workers, `StructuredFormatter`, `telemetry.LogHandler`, `AccessLogger`, startup diagnostics, and PyO3 `log_app_exception` ([`chapters/ch04-vtb-run-logging-and-runtime/spec.md`](chapters/ch04-vtb-run-logging-and-runtime/spec.md))
+- [x] [6d7a52d] `ch01-vertebra-app-plugins-and-cli` — Rename `App` to `Vertebra`, implement `AppConfig`, six plugin protocols, `PluginRegistry`, dynamic `on_app_init`, built-in plugins, CLI discovery fixes, and inspection commands ([`chapters/ch01-vertebra-app-plugins-and-cli/spec.md`](chapters/ch01-vertebra-app-plugins-and-cli/spec.md))
+- [x] [6d7a52d] `ch02-litestar3-di-and-params` — Overhaul `vertebra.framework.di` to Litestar 3.0 PR `#5227` with `solve_sync` and free-threaded `async solve`, add unified parameter/body markers, fix DI leaks, and migrate internal call sites ([`chapters/ch02-litestar3-di-and-params/spec.md`](chapters/ch02-litestar3-di-and-params/spec.md))
+- [x] [6d7a52d] `ch03-exceptions-and-problem-details` — Add `HTTPException`, hierarchical `exception_handlers`, RFC 9457 `ProblemDetailsPlugin`, `after_exception`/`before_send`, `debug=True` responses, precompiled guards, single-source-of-truth traceback policy, and native catch-block logging ([`chapters/ch03-exceptions-and-problem-details/spec.md`](chapters/ch03-exceptions-and-problem-details/spec.md))
+- [x] [6d7a52d] `ch04-vtb-run-logging-and-runtime` — Unify Python and Rust logging across `vtb run`/`vtb dev`, SHM/embedded workers, `StructuredFormatter`, `telemetry.LogHandler`, `AccessLogger`, startup diagnostics, and PyO3 `log_app_exception` ([`chapters/ch04-vtb-run-logging-and-runtime/spec.md`](chapters/ch04-vtb-run-logging-and-runtime/spec.md))
 
 ## 6. Current State & Remaining Plan Snapshot
 

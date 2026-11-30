@@ -1,5 +1,7 @@
 # Bundle Activity Log
 
+- 2026-11-30 `sync`: Closed 0 task(s), recorded 12 commit(s), freed 0 claim(s), updated 3 file(s).
+
 - 2026-11-30 `chapter-complete` (`litestar-parity-plugins-di-logging`, `ch02-litestar3-di-and-params`) — Completed `14 / 14` tasks at `713518f2` / `396c1685`: replaced `di.py` with `vertebra.framework.di` (`Provider`, `@provide`, `ProviderPlan`, `DIRegistry`, `DIContext` with `solve_sync_fast` and free-threaded `async solve`, LIFO generator teardown), unified `RequestParams` and markers in `vertebra.framework.params`, eliminated singleton and guard generator leaks, and migrated all internal modules, built-in plugins, extensions, benchmark apps, tests, docs, and OKF chapters.
 - 2026-11-30 `chapter-complete` (`litestar-parity-plugins-di-logging`, `ch01-vertebra-app-plugins-and-cli`) — Completed `16 / 16` tasks at `713518f2` / `396c1685`: renamed `App` to `Vertebra` across Python, Rust, tests, tools, and docs with zero legacy alias, added mutable `AppConfig`, six plugin protocols, `PluginRegistry`, dynamic `on_app_init`, nine built-in plugins plus `AgentPlugin`/`CodegenPlugin`/`BrokerPlugin` migrations, `VertebraGroup.group_class` and single-pass `vertebra.cli` discovery, and `vtb info`/`routes`/`schema`.
 - 2026-11-30 `sync`: Closed 0 task(s), recorded 2 commit(s), freed 0 claim(s), updated 3 file(s).

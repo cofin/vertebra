@@ -6,7 +6,7 @@ title: "Precompiled guard bindings and centralized native catch-block handling i
 description: "Precompile guard dependency and parameter bindings inside request DI scope, upgrade _AsyncErrorStub with method and path, apply before_send hooks on normal responses, and route all silent catch blocks in _dispatch.py through _exception_policy."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -52,6 +52,7 @@ tags:
   - guards
   - exceptions
   - hot-path
+commit: 448f508d
 ---
 
 # Precompiled guard bindings and centralized native catch-block handling in _dispatch.py
@@ -201,3 +202,14 @@ Eliminate per-request guard signature inspection in `src/py/vertebra/server/_dis
 ## Notes & Discoveries
 
 - Upgrading `_AsyncErrorStub` with `method: str` and `path: str` keeps `BatchSnapshot` completely unpinned across `await` while restoring request context in async error logs.
+- `_GuardPlan.security_ctx_di_key` and `principal_di_key` are compiled and feed the route's DI key set, but `Guard` instances still resolve their `SecurityContext` through `_resolve_security_context_sync` / `_resolve_security_context_async`. Those helpers do dictionary lookups only, with zero signature inspection.
+- Callable guards bind the first two parameters to `request` and `route` whenever they carry no DI marker, framework seed type, or explicit parameter marker, including annotated ones such as `request: Any`. This keeps existing one-argument guards working. A guard typed `SecurityContext` or `Principal` now receives that object instead of the request.
+- A guard that asks for `Principal` with no default and no `| None` rejects an unauthenticated request with 403 instead of raising a 500.
+- Guards with explicit parameter markers run after request parameter validation on the sync fast path, so a request that fails both returns 400. Guards without parameter markers keep running first.
+- `before_send` skips handler results that `_is_potential_special_return` flags (tuples, streams, Arrow cursors, storage responses, foreign response objects) in `async_mode=True`; those keep their existing submission path.
+- `_resolve_exception_context` memoizes merged contexts on object identity (512 entries, cleared when full) so routes with hooks do not rebuild a context per request.
+- `_exception_policy._coerce_with_callback` calls `inspect.signature(coerce_response)` on every error response. The success path has zero signature inspection; the error path still has one call, owned by `t04`.
+- The default `drive_native_batch` path now wraps each coroutine in `_guard_native_coro` and reads `request.method` and `request.path` per request. No benchmark was run for this change.
+- Unmatched 404s reach app-level handlers and hooks only when the caller passes `exception_context` to `dispatch_batch`; `Worker` does that in `t06`.
+- `handle_exception_sync` is the default for WSGI mount errors, so async exception handlers on that path run through `asyncio.run` on the calling thread.
+- Verification ran with `.venv/bin/python -m pytest` and the `.venv/bin` linters because `uv run` could not write its cache in the sandbox. `make lint` was not run as a whole.

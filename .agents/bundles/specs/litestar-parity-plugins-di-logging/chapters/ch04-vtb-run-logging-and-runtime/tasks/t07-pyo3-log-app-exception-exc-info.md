@@ -6,7 +6,7 @@ title: "Pass full Python exc_info tuples and request context in PyO3 log_app_exc
 description: "Update vertebra-py log_app_exception to pass full exc_info=(type, value, tb) tuples and request method, path, and request_id across ASGI, RSGI, WSGI, and native runners."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -43,7 +43,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
-commit: null
+commit: 448f508d
 sources:
   - id: vtb-py-asgi
     resource: src/rs/vertebra-py/src/asgi.rs::log_app_exception
@@ -102,7 +102,7 @@ Out of scope: Python-side exception handlers or `HTTPException` routing (owned b
     - Call `logger.call_method(pyo3::intern!(py, "error"), args, Some(&kwargs))`.
   - Add zero-allocation error-path context helpers:
     - On `AsgiProtocol`: `pub(crate) fn error_context(&self) -> (Option<&'static str>, Option<&str>, u64)` reading `batch.node(index).method_name()`, `batch.path(index)`, and `self.request_id` when `AsgiBodySource::Snapshot { batch, index }` (else `(None, None, self.request_id)`).
-    - On `ProtocolFinalizer`: `fn log_error(&self, py: Python<'_>, protocol_label: &str, err: &PyErr)` dispatching `Asgi(proto)` / `Rsgi(proto)` / `Native { request_id, .. }` / `StreamDone` to `log_app_exception` before calling `self.finalizer.take()` in `SteppedCoroutine::step_ptr` (line 2374) and `SteppedCoroutine::throw` (line 2462).
+    - On `ProtocolFinalizer`: `fn log_error(&self, py: Python<'_>, protocol_label: &str, err: &PyErr)` dispatching `Asgi(proto)` / `Rsgi(proto)` / `Native { request_id, .. }` / `StreamDone` to `log_app_exception` before calling `self.finalizer.take()` in `SteppedCoroutine::step_ptr()` (line 2374) and `SteppedCoroutine::throw()` (line 2462).
     - In `drive_asgi_targets_inline` (lines 2797, 2814): pass `AppExceptionContext { method: Some(snap.node(idx).method_name()), path: Some(snap.path(idx)), request_id: Some(snap.node(idx).correlation_id) }`.
     - In `drive_native_items_inline` (lines 2963, 2991, 2999, 3006): pass `AppExceptionContext { method: None, path: None, request_id: Some(request_id) }`.
 - `src/rs/vertebra-py/src/rsgi/http.rs`:
@@ -135,3 +135,10 @@ Out of scope: Python-side exception handlers or `HTTPException` routing (owned b
 - [ ] Log messages and `extra` attributes carry `method`, `path`, and `request_id` whenever available, with zero extra allocation on non-error requests.
 
 [^vtb-py-asgi]: `src/rs/vertebra-py/src/asgi.rs::log_app_exception`
+
+## Notes & Discoveries
+
+- Clippy ran as `cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-py --all-targets -- -D warnings`; `-p _vertebra` matches no package.
+- `uv run` cannot lock `~/.cache/uv` in the worker sandbox. The extension was rebuilt with `UV_CACHE_DIR` set to a scratch directory, and pytest, ruff, and mypy ran from `.venv/bin`.
+- `make lint` was not run; ruff, mypy, rustfmt, and package-scoped clippy ran on the touched files only.
+- Tests added beyond the matrix: RSGI suspended, native suspended, and a second WSGI path. Caveats are in `knowledge/domains/server/limitations.md`.

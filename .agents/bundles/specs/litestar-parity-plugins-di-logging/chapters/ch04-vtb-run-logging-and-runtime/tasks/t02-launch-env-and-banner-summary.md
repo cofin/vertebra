@@ -6,7 +6,7 @@ title: "Extend ServerLaunchEnv logging propagation and StartupSummary banner ren
 description: "Propagate VERTEBRA_LOG_FORMAT, VERTEBRA_ACCESS_LOG, and VERTEBRA_ACCESS_LOG_FORMAT via ServerLaunchEnv, load [tool.vertebra.logging] overrides, and render compact startup summaries in TTY and non-TTY modes."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -36,7 +36,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
-commit: null
+commit: 448f508d
 sources:
   - id: vtb-cli-launch
     resource: src/py/vertebra/cli/_launch.py::ServerLaunchEnv
@@ -131,3 +131,15 @@ Out of scope: Click option declarations in `run.py` and `dev.py` (handled by `t0
 
 [^vtb-cli-launch]: `src/py/vertebra/cli/_launch.py::ServerLaunchEnv`
 [^vtb-cli-banner]: `src/py/vertebra/cli/banner/renderer.py::render_banner`
+
+
+## Notes & Discoveries
+
+- Red run: the new tests failed at collection with `ImportError: cannot import name 'load_logging_pyproject_config'`.
+- Green run: `test_cli_banner.py` gives 65 passed. Ruff check, Ruff format check, Mypy, and Pyright pass on the three owned files and the test file.
+- `uv run` could not lock its read-only cache, so pytest, Ruff, Mypy, and Pyright ran from `.venv/bin`. `make lint` was not run, because it auto-fixes files across the repository that other workers are editing.
+- A wider run over `src/py/tests/unit/cli`, `test_runtime_tuning.py`, and `test_lazy_mounts.py` gives 414 passed, 5 failed. The 5 failures are pooled-transport tests in `test_mcp_cli.py`, which does not reference `_launch`, `banner`, or `ServerLaunchEnv`. Their cause was not investigated.
+- The "without importing `vertebra._vertebra`" clause is met by construction (`_launch.py` imports only `read_pyproject_section`). No test asserts it, because the test process has already imported the extension.
+- `ServerLaunchEnv.log_level` now defaults to `None`, so a launch without it inherits `VERTEBRA_LOG_LEVEL`. The Litestar plugin, `run.py`, and `dev.py` all pass `log_level` explicitly.
+- The new `ServerLaunchEnv` fields `log_format`, `access_log`, and `access_log_format` are appended after `base_app_path`.
+- Caveats are recorded in `.agents/bundles/knowledge/domains/telemetry/limitations.md`.

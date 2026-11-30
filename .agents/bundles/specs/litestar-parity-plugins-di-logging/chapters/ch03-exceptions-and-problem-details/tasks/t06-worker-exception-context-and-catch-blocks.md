@@ -6,7 +6,7 @@ title: "Worker exception context wiring and _process_batch catch-block fixes"
 description: "Construct Worker's ExceptionDispatchContext from Vertebra app config, bypass drive_native_batch when custom handlers, hooks, or debug=True are active, route both silent catch blocks in Worker._process_batch through _exception_policy, and verify end-to-end ProblemDetailsPlugin and 500 logging."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -48,6 +48,7 @@ tags:
   - exceptions
   - problem-details
   - hot-path
+commit: 448f508d
 ---
 
 # Worker exception context wiring and _process_batch catch-block fixes
@@ -136,3 +137,10 @@ Wire `ExceptionDispatchContext` into `Worker.__init__` and `Worker._process_batc
 ## Notes & Discoveries
 
 - Handling unmatched `handler_id` through `ProblemDetailsPlugin` when `404`/`NotFoundException` is mapped avoids a jarring mismatch where handler-raised 404s return `application/problem+json` while unknown routes return plain `b"not found"`.
+- `Worker.__init__` builds the context through `_build_exception_context`, which reads hooks only from `Vertebra` instances. `supervisor/_worker.py` passes Litestar, FastAPI, and Flask apps as `app_obj`, and their `exception_handlers`, `after_exception`, `before_send`, and `debug` attributes have different call signatures.
+- The context reads the public `Vertebra.type_encoders` property instead of `_type_encoders`.
+- The per-request context comes from the memoized `_resolve_exception_context(base_ctx, None, spec.exception_context)`, which returns the same value as `merge_route` without building a struct per request.
+- The catch blocks, the unmatched-404 path, and the `before_send` path reuse `_submit_exception`, `_submit_with_before_send`, and `_has_custom_not_found` from `_dispatch.py`. `build_error_response` is no longer imported by `worker.py`.
+- Both former catch blocks already logged through the policy after `t05`, because `build_error_response` delegates to `handle_exception_sync`. The new tests that fail on the pre-change worker are the app-level handler, hook, `debug`, Problem Details, unmatched-404, and guarded `drive_native_batch` cases.
+- `test_worker_native_only_mixed_sync_async_bypasses_partition_batch` now emits one "never awaited" `RuntimeWarning`, because its `drive_native_batch` double closes the guard wrapper before it starts. That test file is outside this task.
+- `make lint` exits 2 at the mypy step on 11 errors in four test files this task does not own (`test_openapi_asyncapi_plugins.py`, `test_queue_worker_and_scheduler.py`, `test_runner.py`, `test_hotpath_dispatch_and_freethreaded.py`). Pyright, `check_extras`, `check_package_metadata`, Clippy, and stubtest did not run inside `make lint`. Ruff and mypy report nothing for `worker.py` and `test_worker_exceptions.py`, and a direct Pyright run on `worker.py` is clean.

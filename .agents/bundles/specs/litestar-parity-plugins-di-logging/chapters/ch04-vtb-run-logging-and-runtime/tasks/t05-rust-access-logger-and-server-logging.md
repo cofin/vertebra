@@ -6,7 +6,7 @@ title: "Align Rust AccessLogger to stderr with TTY-default colorized formatting 
 description: "Enable tracing-subscriber json feature, route AccessLogger::new to stderr, add AccessLogFormat::Tty with optional ANSI status colors, and enable TTY-default access logging in ServerConfig::from_env with VERTEBRA_ACCESS_LOG=0 opt-out."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -36,7 +36,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: "2026-11-30T17:02:00Z"
 updated_at: "2026-11-30T17:02:00Z"
-commit: null
+commit: 448f508d
 sources:
   - id: vtb-http-access-log
     resource: src/rs/vertebra-http/src/access_log.rs::AccessLogger
@@ -55,7 +55,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Route `AccessLogger::new` to `stderr`, add a concise colorized TTY access format (`INFO  GET /items 200 1.4ms`), enable `tracing-subscriber`'s `"json"` feature for `vertebra-http`, and enable access logging by default on TTY in `ServerConfig::from_env` with `VERTEBRA_ACCESS_LOG=0` opt-out.[^vtb-http-access-log][^vtb-http-config]
+Route `AccessLogger::new()` to `stderr`, add a concise colorized TTY access format (`INFO  GET /items 200 1.4ms`), enable `tracing-subscriber`'s `"json"` feature for `vertebra-http`, and enable access logging by default on TTY in `ServerConfig::from_env()` with `VERTEBRA_ACCESS_LOG=0` opt-out.[^vtb-http-access-log][^vtb-http-config]
 
 Out of scope: `src/rs/vertebra-http/src/main.rs` tracing subscriber setup (handled by `t06`).
 
@@ -88,7 +88,7 @@ Out of scope: `src/rs/vertebra-http/src/main.rs` tracing subscriber setup (handl
     - Read `VERTEBRA_ACCESS_LOG`, `VERTEBRA_ACCESS_LOG_FORMAT`, `VERTEBRA_LOG_FORMAT`.
     - When `VERTEBRA_ACCESS_LOG` is `"0"`, `"false"`, `"off"`, or `"no"` (case-insensitive): set `self.access_log = None`.
     - When `VERTEBRA_ACCESS_LOG` is unset or empty:
-      - If `stderr_is_tty`: enable access log using format resolved from `VERTEBRA_ACCESS_LOG_FORMAT` / `VERTEBRA_LOG_FORMAT` (defaulting to `AccessLogFormat::Tty { color: !no_color }`, or `AccessLogFormat::Json` when `VERTEBRA_LOG_FORMAT == "json"` and `VERTEBRA_ACCESS_LOG_FORMAT` is unset/`"auto"`).
+      - If `stderr_is_tty`: enable access log using format resolved from `VERTEBRA_ACCESS_LOG_FORMAT` / `VERTEBRA_LOG_FORMAT` (defaulting to `AccessLogFormat::Tty { color: !no_color }`, or `Json` (`AccessLogFormat`) when `VERTEBRA_LOG_FORMAT == "json"` and `VERTEBRA_ACCESS_LOG_FORMAT` is unset/`"auto"`).
       - If `!stderr_is_tty`: leave `self.access_log = None`.
     - When `VERTEBRA_ACCESS_LOG` is `"1"`, `"true"`, `"on"`, or `"yes"`:
       - Resolve format from `VERTEBRA_ACCESS_LOG_FORMAT`: `"tty"`/`"pretty"` -> `Tty { color: stderr_is_tty && !no_color }`, `"json"` -> `Json`, `"common"` -> `Common`, `"combined"` -> `Combined`, other non-empty non-`"auto"` -> `Custom(val)`, unset/`"auto"` -> `Json` if `VERTEBRA_LOG_FORMAT == "json"` else `Tty { color: !no_color }` if `stderr_is_tty` else `Combined`.
@@ -115,9 +115,17 @@ Out of scope: `src/rs/vertebra-http/src/main.rs` tracing subscriber setup (handl
 ## Acceptance Criteria
 
 - [ ] Maps to R5 (`REQ-11`).
-- [ ] `AccessLogger::new` writes to `stderr` and supports `AccessLogFormat::Tty { color }`.
-- [ ] `ServerConfig::from_env` defaults to TTY access logs when `stderr` is a terminal and honors `VERTEBRA_ACCESS_LOG=0`, `NO_COLOR`, `VERTEBRA_ACCESS_LOG_FORMAT`, and `VERTEBRA_LOG_FORMAT=json`.
+- [ ] `AccessLogger::new()` writes to `stderr` and supports `AccessLogFormat::Tty { color }`.
+- [ ] `ServerConfig::from_env()` defaults to TTY access logs when `stderr` is a terminal and honors `VERTEBRA_ACCESS_LOG=0`, `NO_COLOR`, `VERTEBRA_ACCESS_LOG_FORMAT`, and `VERTEBRA_LOG_FORMAT=json`.
 - [ ] `tracing-subscriber` `"json"` feature compiles cleanly in `vertebra-http`.
+
+## Notes & Discoveries
+
+- The worksheet `Final` commands fail as written: `vertebra-http` has no `gcp` feature. Ran both with `--features tls,http3,compression` instead; tests pass (12 lib, 4 integration) and Clippy exits `0`.
+- `src/rs/Cargo.lock` gains `tracing-serde` from the `json` feature. The file is not in `files:` but must ship with `Cargo.toml`.
+- `make lint` was not run because it rewrites the whole workspace while other workers are editing. Ran `rustfmt --check` on the four touched files and package-scoped Clippy.
+- The token enum keeps its existing name `CompiledLogToken` instead of `LogToken`.
+- `VERTEBRA_ACCESS_LOG=1` on a terminal now yields `Tty`, not `Combined`. See `knowledge/domains/server/limitations.md`.
 
 [^vtb-http-access-log]: `src/rs/vertebra-http/src/access_log.rs::AccessLogger`
 [^vtb-http-config]: `src/rs/vertebra-http/src/config.rs::ServerConfig`
