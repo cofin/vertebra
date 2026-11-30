@@ -1319,6 +1319,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         self._origin_seq = 0
         self._pending: dict[str, dict[int, SseFrame]] = {}
         self._hints: dict[str, tuple[str, str, int]] = {}
+        self._known_head: dict[str, tuple[str, int]] = {}
         self._torn: dict[str, int] = {}
         self._warned: set[str] = set()
         self._queued = 0
@@ -1409,6 +1410,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         start_writer: threading.Thread | None = None
         with self._lock:
             self._hints.pop(session_id, None)
+            self._known_head.pop(session_id, None)
             self._warned.discard(session_id)
             if self._write_behind:
                 start_writer = self._enqueue_locked(_WriteOp(session_id, None, 0))
@@ -1618,13 +1620,24 @@ class CacheSseStreamBroker(SseStreamBroker):
         """
         store = self._store
         ttl = self.ttl_seconds
+        with self._lock:
+            known = self._known_head.get(session_id)
+        if known is not None and known[0] == epoch and known[1] > after:
+            after = known[1]
         seq = after + 1
-        for _ in range(_SLOT_PROBES):
+        collided = False
+        probe_limit = max(_SLOT_PROBES, self.replay_capacity)
+        for _ in range(probe_limit):
             key = self._slot_key(session_id, epoch, seq)
             if store.add(key, value, ttl=ttl):
                 break
             if store.has(key):
-                seq += 1
+                collided = True
+                latest = self._read_head(session_id)
+                if latest is not None and latest[0] == epoch and latest[1] >= seq:
+                    seq = latest[1] + 1
+                else:
+                    seq += 1
                 continue
             if value == _TOMBSTONE:
                 break
@@ -1635,11 +1648,21 @@ class CacheSseStreamBroker(SseStreamBroker):
                 logger.warning("SSE replay store refused a frame for session %r; resume across it is a gap", session_id)
             value = _TOMBSTONE
         else:
-            logger.error("SSE replay log for session %r found no free slot after %d probes", session_id, _SLOT_PROBES)
+            logger.error("SSE replay log for session %r found no free slot after %d probes", session_id, probe_limit)
             return None
         if event_id and value != _TOMBSTONE:
             store.set(self._index_key(session_id, epoch, event_id), b"%d" % seq, ttl=ttl)
-        store.set(self._head_key(session_id), f"{epoch}:{seq}".encode("ascii"), ttl=ttl)
+        should_write_head = True
+        if collided:
+            current = self._read_head(session_id)
+            if current is not None and current[0] == epoch and current[1] >= seq:
+                should_write_head = False
+        if should_write_head:
+            store.set(self._head_key(session_id), f"{epoch}:{seq}".encode("ascii"), ttl=ttl)
+        with self._lock:
+            prev = self._known_head.get(session_id)
+            if prev is None or prev[0] != epoch or seq > prev[1]:
+                self._known_head[session_id] = (epoch, seq)
         if seq > self.replay_capacity:
             evicted = self._slot_key(session_id, epoch, seq - self.replay_capacity)
             if ttl is None:
@@ -1677,13 +1700,10 @@ class CacheSseStreamBroker(SseStreamBroker):
         return None
 
     def _find_top(self, session_id: str, epoch: str, head_seq: int) -> tuple[int, dict[int, bytes]]:
-        """Probe forward from the head, which out-of-order writers can leave behind the newest slot.
-
-        Writers give up after ``_SLOT_PROBES`` taken slots, so the probe stops there too.
-        """
+        """Probe forward from the head, which out-of-order writers can leave behind the newest slot."""
         top = head_seq
         seen: dict[int, bytes] = {}
-        for _ in range(_SLOT_PROBES):
+        for _ in range(max(_SLOT_PROBES, self.replay_capacity)):
             raw = self._store.get(self._slot_key(session_id, epoch, top + 1))
             if raw is None:
                 break

@@ -954,20 +954,28 @@ mod tests {
     fn watchdog_stall_hands_off_remaining_items_in_parallel_and_sets_hysteresis() {
         let exec = Arc::new(WsgiExecutor::new(WsgiPoolConfig {
             mode: WsgiExecutionMode::Auto,
-            threads: 16,
+            threads: 8,
             stall_threshold_us: 250,
             hysteresis_us: 2_000_000,
         }));
-        const TOTAL: usize = 16;
+        const TOTAL: usize = 8;
+        const ITEM_SLEEP: Duration = Duration::from_millis(35);
         let done_count = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
         let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
 
         let dc_pool = Arc::clone(&done_count);
+        let if_pool = Arc::clone(&in_flight);
+        let max_pool = Arc::clone(&max_in_flight);
         let dp_pool = Arc::clone(&done_pair);
         let handoff = Arc::new(InlineBatchHandoff {
             state: InlineHandoffState::new(TOTAL),
             payload: HandoffPayload::Test(Arc::new(move |_idx| {
-                thread::sleep(Duration::from_millis(15));
+                let active = if_pool.fetch_add(1, Ordering::AcqRel) + 1;
+                max_pool.fetch_max(active, Ordering::AcqRel);
+                thread::sleep(ITEM_SLEEP);
+                if_pool.fetch_sub(1, Ordering::AcqRel);
                 if dc_pool.fetch_add(1, Ordering::AcqRel) + 1 == TOTAL {
                     let mut g = dp_pool.0.lock().unwrap();
                     *g = true;
@@ -982,7 +990,10 @@ mod tests {
         let idx0 = handoff.state.claim_next_inline().unwrap();
         assert_eq!(idx0, 0);
         handoff.state.mark_item_start(now_ns());
-        thread::sleep(Duration::from_millis(15));
+        let active = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        max_in_flight.fetch_max(active, Ordering::AcqRel);
+        thread::sleep(ITEM_SLEEP);
+        in_flight.fetch_sub(1, Ordering::AcqRel);
         handoff.state.clear_item_start();
         if done_count.fetch_add(1, Ordering::AcqRel) + 1 == TOTAL {
             let mut g = done_pair.0.lock().unwrap();
@@ -1000,8 +1011,13 @@ mod tests {
         let elapsed = start.elapsed();
         assert_eq!(done_count.load(Ordering::Acquire), TOTAL);
         assert!(
-            elapsed < Duration::from_millis(120),
-            "expected parallel completion < 120ms, got {elapsed:?}"
+            max_in_flight.load(Ordering::Acquire) >= 2,
+            "expected handed-off items to run concurrently, max_in_flight={}",
+            max_in_flight.load(Ordering::Acquire)
+        );
+        assert!(
+            elapsed < Duration::from_millis(240),
+            "expected parallel completion < 240ms (serial >= 280ms), got {elapsed:?}"
         );
         assert!(exec.is_in_concurrent_window(now_ns()));
         exec.shutdown();

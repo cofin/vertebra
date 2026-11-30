@@ -173,6 +173,7 @@ def test_agent_card_signature_bytes_are_stable() -> None:
     signature = AgentCardSigner.sign(card, secret).signatures[0]
     assert signature.protected == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpPU0UifQ"
     assert signature.signature == "KojK80QH1-adE2u5VLEROtF5wb4LGEnYj-VRtKzx6fA"
+    assert AgentCard(name="default-version").to_dict()["version"] == "1.0"
 
 
 @pytest.mark.anyio
