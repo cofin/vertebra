@@ -34,6 +34,7 @@ from vertebra.framework.queues.oracle import (
     OracleQueueBackend,
     OracleQueueExecutor,
 )
+from vertebra.framework.queues.plugin import QueuePlugin
 from vertebra.framework.queues.postgres import (
     PostgreSQLQueueBackend,
     PostgreSQLQueueExecutor,
@@ -77,6 +78,7 @@ __all__ = (
     "QueueBackend",
     "QueueBackendSettings",
     "QueueConfig",
+    "QueuePlugin",
     "QueueService",
     "RedisQueueBackend",
     "SHMQueueBackend",

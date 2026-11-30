@@ -75,7 +75,9 @@ from vertebra.agent.runtime import ConfirmationGate
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
-from vertebra.framework._app import App
+from vertebra.framework import Vertebra, get
+from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
+from vertebra.framework.di import DIContext, Provider
 from vertebra.server._dispatch import compile_handler_spec
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -835,7 +837,7 @@ async def test_guarded_skill_controller_and_agent_plugin_preserve_webmcp_and_gua
 
 @pytest.mark.anyio
 async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_known() -> None:
-    """Native App + AgentPlugin enforces MCPCore 2026-07-28 HTTP semantics and shares canonical /.well-known/mcp.json across all mounts."""
+    """Native Vertebra + AgentPlugin enforces MCPCore 2026-07-28 HTTP semantics and shares canonical /.well-known/mcp.json across all mounts."""
     plugin = AgentPlugin(
         AgentPluginConfig(
             mcp=MCPConfig(server_name="native-mcp", server_version="2.1.0"),
@@ -849,7 +851,7 @@ async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_
 
     plugin.mcp_registry.register_tool(echo_val)
 
-    app = App()
+    app = Vertebra()
     plugin.mount_native(app)
     route_map = {(r.method.upper(), r.path): r.handler for r in app.routes}
 
@@ -979,7 +981,7 @@ async def test_webmcp_manifest_projects_strictly_from_toolspec_exposure() -> Non
     )
     plugin.mcp_registry.register_tool(server_only_tool)
     plugin.mcp_registry.register_tool(browser_delete_item)
-    app = App()
+    app = Vertebra()
     plugin.mount_native(app)
     route_map = {(r.method.upper(), r.path): r.handler for r in app.routes}
     assert ("GET", "/.well-known/webmcp.json") in route_map
@@ -1334,7 +1336,7 @@ async def test_native_plugin_context_and_delete_route(trusted: bool) -> None:
         return str(context.identity.email)
 
     plugin.mcp_registry.register_tool(whoami)
-    app = App()
+    app = Vertebra()
     plugin.mount_native(app)
     routes = {(route.method.upper(), route.path): route.handler for route in app.routes}
     assert ("DELETE", "/mcp") in routes
@@ -1760,3 +1762,99 @@ def test_service_module_has_no_dead_classifier_hook() -> None:
     import vertebra.agent.mcp.service as service_mod
 
     assert not hasattr(service_mod, "_native_classify_jsonrpc_frame")
+
+
+@pytest.mark.parametrize("mode", ["plugins_arg", "imperative_register"])
+def test_agent_plugin_native_vertebra_init_and_receive_route_discovery(mode: str) -> None:
+    """AgentPlugin integrates with Vertebra AppConfig, ReceiveRoutePlugin, and on_app_ready."""
+
+    @get("/ping")
+    @mcp_tool(name="ping_tool", description="Ping service")
+    def ping_handler() -> str:
+        return "pong"
+
+    @get("/doc")
+    @resource(uri="docs://intro", name="intro", description="Intro doc")
+    def doc_handler() -> str:
+        return "hello"
+
+    @get("/prompt")
+    @prompt(name="greet_prompt", description="Greet user")
+    def prompt_handler() -> list[PromptMessage]:
+        return [PromptMessage(role="user", content=TextContent(text="hi"))]
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="native-plugin-mcp")))
+    assert isinstance(plugin, InitPlugin)
+    assert isinstance(plugin, ReceiveRoutePlugin)
+
+    if mode == "plugins_arg":
+        app = Vertebra(route_handlers=[ping_handler, doc_handler, prompt_handler], plugins=[plugin])
+    else:
+        app = Vertebra(route_handlers=[ping_handler, doc_handler, prompt_handler])
+        app.register(plugin)
+
+    assert app.plugins.get(AgentPlugin) is plugin
+    assert plugin.mcp_registry.get_tool("ping_tool") is not None
+    assert [entry.uri for entry in plugin.mcp_registry.list_resources()] == ["docs://intro"]
+    assert [entry.name for entry in plugin.mcp_registry.list_prompts()] == ["greet_prompt"]
+
+    assert app.state["mcp_registry"] is plugin.mcp_registry
+    assert app.state["mcp_service"] is plugin.mcp_service
+    assert app.state["skill_catalog"] is plugin.skill_catalog
+    assert app.state["a2a_service"] is plugin.a2a_service
+    assert app.state["agent_runtime"] is plugin.runtime
+    assert app.state["agent_observability"] is plugin.observability
+    assert app.state["agent_chat_controller"] is plugin.chat_controller
+
+    assert "mcp_registry" in app.dependencies
+    assert "agent_runtime" in app.dependencies
+    assert "mcp_registry" in app.di_registry.providers
+    assert "agent_runtime" in app.di_registry.providers
+    assert isinstance(app.di_registry.providers["mcp_registry"], Provider)
+    assert app.di_registry.providers["mcp_registry"].scope == "app"
+    assert isinstance(app.di_registry.providers["agent_runtime"], Provider)
+    assert app.di_registry.providers["agent_runtime"].scope == "app"
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("mcp_registry") is plugin.mcp_registry
+    assert app.app_di_context.solve_sync("agent_runtime") is plugin.runtime
+
+    indexed = {(info.method, info.path) for info in app.handler_index.values()}
+    assert ("POST", "/mcp") in indexed
+    assert ("POST", "/agent/chat") in indexed
+    assert ("POST", "/agent/turns") in indexed
+    assert ("POST", "/agent/turns/async") in indexed
+    assert ("GET", "/agent/turns/{turn_id}/stream") in indexed
+    assert ("POST", "/agent/confirmations/{token}") in indexed
+    assert ("GET", "/agent/sessions/{session_id}") in indexed
+    assert ("DELETE", "/agent/sessions/{session_id}") in indexed
+
+    published = {document.path: document for document in app.discovery_documents}
+    assert "/.well-known/mcp.json" in published
+    manifest = decode_json(published["/.well-known/mcp.json"].body)
+    assert manifest["tools"] == ["ping_tool"]
+    assert plugin.mcp_http_handler is not None
+    assert plugin.mcp_http_handler._app is app
+
+
+def test_agent_plugin_preserves_existing_dependencies_and_direct_vertebra_init() -> None:
+    """AppConfig dependency registration uses setdefault and on_app_init(Vertebra) mounts directly."""
+    custom_registry = ToolRegistry()
+
+    def custom_provider() -> ToolRegistry:
+        return custom_registry
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="override-mcp")))
+    app = Vertebra(dependencies={"mcp_registry": custom_provider}, plugins=[plugin])
+    assert app.dependencies["mcp_registry"].dependency is custom_provider
+    assert app.di_registry.providers["mcp_registry"].dependency is custom_provider
+    with DIContext(app.di_registry, "handler", parent=app.app_di_context) as ctx:
+        assert ctx.solve_sync("mcp_registry") is custom_registry
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("agent_runtime") is plugin.runtime
+
+    direct_app = Vertebra()
+    direct_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="direct-mcp")))
+    assert direct_plugin.on_app_init(direct_app) is direct_app
+    indexed = {(info.method, info.path) for info in direct_app.handler_index.values()}
+    assert ("POST", "/mcp") in indexed
+    assert ("POST", "/agent/chat") in indexed

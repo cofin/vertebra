@@ -1,0 +1,562 @@
+"""Unit tests for DI v3 integration across Route, Router, Controller, and ProcedureRouter."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Callable, Generator
+from typing import Any, cast
+
+import msgspec
+import pytest
+
+from vertebra._vertebra import Request
+from vertebra.framework._router import (
+    Controller,
+    Route,
+    Router,
+    delete,
+    get,
+    patch,
+    post,
+    put,
+)
+from vertebra.framework.di import (
+    Dependency,
+    DIContext,
+    DIRegistry,
+    MissingProviderError,
+    NamedDependency,
+    Provider,
+    TypeDependency,
+    inspect_callable_bindings,
+    provide,
+)
+from vertebra.framework.procedures import (
+    Procedure,
+    ProcedureRouter,
+    mutation,
+    query,
+    subscription,
+)
+
+
+class Repo:
+    """Sample repository service for DI v3 tests."""
+
+    def __init__(self, label: str) -> None:
+        """Store repository label."""
+        self.label = label
+
+
+class AuditService:
+    """Sample secondary service for sequence provider tests."""
+
+    def __init__(self, tag: str) -> None:
+        """Store audit service tag."""
+        self.tag = tag
+
+
+class Session:
+    """Sample session resource managed by a generator provider."""
+
+    def __init__(self, name: str) -> None:
+        """Store session identifier."""
+        self.name = name
+        self.closed = False
+
+
+class CreateItemInput(msgspec.Struct, frozen=True):
+    """Sample RPC input payload struct."""
+
+    title: str
+    count: int = 1
+
+
+class CreateItemOutput(msgspec.Struct, frozen=True):
+    """Sample RPC output payload struct."""
+
+    summary: str
+
+
+class FakeRequest:
+    """Minimal request double carrying headers without a body."""
+
+    def __init__(self, label: str = "req-1") -> None:
+        """Initialize request double with label and empty JSON headers."""
+        self.label = label
+        self.headers: dict[str, str] = {"content-type": "application/json"}
+        self.body: bytes = b""
+        self.body_view: memoryview | None = None
+
+
+@provide(key="repo", scope="request")
+def _provide_repo() -> Repo:
+    return Repo("router-default")
+
+
+@provide(scope="request")
+def _provide_audit() -> AuditService:
+    return AuditService("audit-default")
+
+
+@pytest.mark.parametrize(
+    ("dep_input", "expected_keys"),
+    [
+        ([_provide_repo, _provide_audit], {"repo", AuditService}),
+        ({"repo": _provide_repo, AuditService: _provide_audit}, {"repo", AuditService}),
+        ({"repo": lambda: Repo("callable")}, {"repo"}),
+        (None, set()),
+    ],
+)
+def test_router_normalizes_dependency_inputs(
+    dep_input: Any,
+    expected_keys: set[Any],
+) -> None:
+    """Router accepts sequences of Providers, mappings of Providers/callables, or None."""
+    router = Router("/api", dependencies=dep_input)
+    assert set(router.dependencies.keys()) == expected_keys
+    assert all(isinstance(prov, Provider) for prov in router.dependencies.values())
+
+
+@pytest.mark.parametrize("decorator", [get, post, put, delete, patch])
+def test_route_decorators_accept_provider_sequences(
+    decorator: Callable[..., Callable[[Callable[..., Any]], Callable[..., Any]]],
+) -> None:
+    """All HTTP route decorators normalize sequence Provider declarations onto Route."""
+
+    def handler() -> str:
+        return "ok"
+
+    decorated = decorator("/items", dependencies=[_provide_repo, _provide_audit])(handler)
+
+    routes: list[Route] = getattr(decorated, "__vertebra_routes__", [])
+    assert len(routes) == 1
+    assert set(routes[0].dependencies.keys()) == {"repo", AuditService}
+    assert all(isinstance(prov, Provider) for prov in routes[0].dependencies.values())
+
+
+def test_route_post_init_normalizes_raw_dependencies() -> None:
+    """Direct Route construction normalizes sequence or callable mapping dependencies."""
+
+    def handler() -> str:
+        return "ok"
+
+    seq_route = Route(
+        method="get",
+        path="/items/",
+        handler=handler,
+        dependencies=cast("Any", [_provide_repo]),
+    )
+    assert seq_route.method == "GET"
+    assert seq_route.path == "/items"
+    assert isinstance(seq_route.dependencies["repo"], Provider)
+
+    map_route = Route(
+        method="POST",
+        path="/items",
+        handler=handler,
+        dependencies=cast("Any", {"repo": lambda: Repo("inline")}),
+    )
+    assert isinstance(map_route.dependencies["repo"], Provider)
+    assert map_route.dependencies["repo"].resolved_key == "repo"
+
+
+def test_layered_dependency_override_precedence() -> None:
+    """Inner dependencies (Route > Controller > inner Router > outer Router) override outer ones."""
+    outer_repo = provide(lambda: Repo("outer-router"), key="repo", scope="request")
+    inner_repo = provide(lambda: Repo("inner-router"), key="repo", scope="request")
+    ctrl_repo = provide(lambda: Repo("controller"), key="repo", scope="request")
+    route_repo = provide(lambda: Repo("route"), key="repo", scope="request")
+    ctrl_audit = provide(lambda: AuditService("controller-audit"), key=AuditService, scope="request")
+
+    class ItemController(Controller):
+        path = "/items"
+        dependencies = [ctrl_repo, ctrl_audit]
+
+        @get("/from-controller")
+        def from_controller(self, repo: NamedDependency[Repo]) -> str:
+            return repo.label
+
+        @get("/from-route", dependencies=[route_repo])
+        def from_route(self, repo: NamedDependency[Repo]) -> str:
+            return repo.label
+
+    @get("/from-inner-router")
+    def from_inner(repo: NamedDependency[Repo]) -> str:
+        return repo.label
+
+    inner_router = Router("/v1", dependencies=[inner_repo], route_handlers=[ItemController, from_inner])
+    outer_router = Router("/api", dependencies=[outer_repo], route_handlers=[inner_router])
+
+    routes_by_path = {route.path: route for route in outer_router.routes}
+
+    assert routes_by_path["/api/v1/from-inner-router"].dependencies["repo"] is inner_repo
+    assert routes_by_path["/api/v1/items/from-controller"].dependencies["repo"] is ctrl_repo
+    assert routes_by_path["/api/v1/items/from-controller"].dependencies[AuditService] is ctrl_audit
+    assert routes_by_path["/api/v1/items/from-route"].dependencies["repo"] is route_repo
+
+
+@pytest.mark.parametrize("is_async_method", [False, True])
+def test_constructor_injected_controller_registers_provider_and_dependency_marker(
+    is_async_method: bool,
+) -> None:
+    """Constructor-injected Controller registers a request-scoped Provider and Dependency marker."""
+
+    class RepoController(Controller):
+        path = "/repos"
+        dependencies = [_provide_repo]
+
+        def __init__(self, repo: NamedDependency[Repo]) -> None:
+            self.repo = repo
+
+        if is_async_method:
+
+            @get("/info")
+            async def info(self) -> str:
+                return self.repo.label
+
+        else:
+
+            @get("/info")
+            def info(self) -> str:
+                return self.repo.label
+
+    routes = RepoController.get_routes()
+    assert len(routes) == 1
+    route = routes[0]
+    ctrl_key = f"__controller_{RepoController.__qualname__}__"
+
+    assert ctrl_key in route.dependencies
+    ctrl_provider = route.dependencies[ctrl_key]
+    assert isinstance(ctrl_provider, Provider)
+    assert ctrl_provider.dependency is RepoController
+    assert ctrl_provider.resolved_key == ctrl_key
+    assert ctrl_provider.resolved_kind == "named"
+    assert ctrl_provider.scope == "request"
+
+    bindings = inspect_callable_bindings(route.handler)
+    assert len(bindings) == 1
+    self_binding = bindings[0]
+    assert self_binding.name == "_controller_self"
+    assert self_binding.annotation is RepoController
+    assert self_binding.marker == Dependency(ctrl_key)
+    assert self_binding.dependency_key == ctrl_key
+    assert self_binding.dependency_kind == "named"
+
+
+def test_default_only_controller_binds_singleton_instance() -> None:
+    """Controller whose constructor has only non-DI defaults binds a singleton instance."""
+    init_count = 0
+
+    class StaticController(Controller):
+        path = "/static"
+
+        def __init__(self, label: str = "fixed") -> None:
+            nonlocal init_count
+            init_count += 1
+            self.label = label
+
+        @get("/label")
+        def get_label(self) -> str:
+            return self.label
+
+    routes = StaticController.get_routes()
+    assert len(routes) == 1
+    assert init_count == 1
+    assert routes[0].dependencies == {}
+    assert routes[0].handler() == "fixed"
+
+
+def test_controller_procedures_resolve_constructor_injection_end_to_end() -> None:
+    """Constructor-injected Controller procedures resolve through ProcedureRouter.call."""
+    created_repos: list[Repo] = []
+
+    @provide(key="repo", scope="request")
+    def make_repo() -> Repo:
+        repo = Repo(f"req-{len(created_repos) + 1}")
+        created_repos.append(repo)
+        return repo
+
+    class ItemProcedureController(Controller):
+        dependencies = [make_repo]
+
+        def __init__(self, repo: NamedDependency[Repo]) -> None:
+            self.repo = repo
+
+        @query(name="items.describe")
+        async def describe(self, item: CreateItemInput, req: Request) -> CreateItemOutput:
+            return CreateItemOutput(summary=f"{self.repo.label}:{item.title}:{getattr(req, 'label', '')}")
+
+    router = ProcedureRouter()
+    router.register(ItemProcedureController)
+
+    proc = router.procedures["items.describe"]
+    assert proc.input_type is CreateItemInput
+    assert proc.output_type is CreateItemOutput
+
+    async def _run() -> None:
+        first = await router.call("items.describe", {"title": "alpha"}, request=FakeRequest("r1"))
+        second = await router.call("items.describe", {"title": "beta"}, request=FakeRequest("r2"))
+        assert first == CreateItemOutput(summary="req-1:alpha:r1")
+        assert second == CreateItemOutput(summary="req-2:beta:r2")
+
+    asyncio.run(_run())
+    assert len(created_repos) == 2
+
+
+def test_procedure_router_call_generators_request_seed_and_app_scope() -> None:
+    """ProcedureRouter.call runs request/handler generator teardown and caches router-owned app scope."""
+    events: list[str] = []
+    app_builds = 0
+
+    @provide(key="app_repo", scope="app")
+    def make_app_repo() -> Generator[Repo, None, None]:
+        nonlocal app_builds
+        app_builds += 1
+        events.append(f"app-enter-{app_builds}")
+        try:
+            yield Repo(f"app-{app_builds}")
+        finally:
+            events.append(f"app-exit-{app_builds}")
+
+    @provide(key="session", scope="request")
+    def make_session() -> Generator[Session, None, None]:
+        sess = Session("req-session")
+        events.append("req-enter")
+        try:
+            yield sess
+        finally:
+            sess.closed = True
+            events.append("req-exit")
+
+    @provide(key="audit", scope="handler")
+    async def make_audit() -> AsyncGenerator[AuditService, None]:
+        events.append("handler-enter")
+        try:
+            yield AuditService("handler-audit")
+        finally:
+            events.append("handler-exit")
+
+    router = ProcedureRouter(dependencies=[make_app_repo, make_session, make_audit])
+
+    @router.mutation()
+    async def create_item(
+        payload: CreateItemInput,
+        app_repo: NamedDependency[Repo],
+        session: NamedDependency[Session],
+        audit: NamedDependency[AuditService],
+        req: Request,
+    ) -> str:
+        events.append(f"call-{payload.title}")
+        assert not session.closed
+        return f"{app_repo.label}|{session.name}|{audit.tag}|{payload.title}|{getattr(req, 'label', '')}"
+
+    assert router.procedures["create_item"].input_type is CreateItemInput
+
+    async def _run() -> None:
+        res1 = await router.call("create_item", {"title": "one"}, request=FakeRequest("r1"))
+        res2 = await router.call("create_item", {"title": "two"}, request=FakeRequest("r2"))
+
+        assert res1 == "app-1|req-session|handler-audit|one|r1"
+        assert res2 == "app-1|req-session|handler-audit|two|r2"
+        assert app_builds == 1
+        assert events == [
+            "app-enter-1",
+            "req-enter",
+            "handler-enter",
+            "call-one",
+            "handler-exit",
+            "req-exit",
+            "req-enter",
+            "handler-enter",
+            "call-two",
+            "handler-exit",
+            "req-exit",
+        ]
+
+        await router.aclose()
+        assert events[-1] == "app-exit-1"
+        await router.aclose()
+
+    asyncio.run(_run())
+
+
+def test_procedure_router_reuses_external_app_di_context() -> None:
+    """ProcedureRouter reuses an external app_di_context without copying singletons or closing it."""
+    builds = 0
+    closed = False
+
+    @provide(scope="app")
+    def make_repo() -> Generator[Repo, None, None]:
+        nonlocal builds, closed
+        builds += 1
+        try:
+            yield Repo(f"shared-{builds}")
+        finally:
+            closed = True
+
+    app_registry = DIRegistry([make_repo]).freeze()
+
+    async def _run() -> None:
+        async with DIContext(app_registry, "app") as app_ctx:
+            expected_repo = await app_ctx.solve(Repo)
+            router = ProcedureRouter(di_registry=app_registry, app_di_context=app_ctx)
+
+            @router.query()
+            async def read_repo(repo: TypeDependency[Repo]) -> Repo:
+                return repo
+
+            got_first = await router.call("read_repo")
+            got_second = await router.call("read_repo")
+
+            assert got_first is expected_repo
+            assert got_second is expected_repo
+            assert builds == 1
+            assert not closed
+
+    asyncio.run(_run())
+    assert closed
+
+
+@pytest.mark.parametrize(
+    ("proc_name", "expected_value"),
+    [
+        ("implicit_repo", "d"),
+        ("reserved_request", "x"),
+        ("reserved_req", "y"),
+        ("unannotated_request", "z"),
+    ],
+)
+def test_procedure_router_disables_implicit_name_di_and_reserved_request_kwargs(
+    proc_name: str,
+    expected_value: str,
+) -> None:
+    """Procedures never silently inject DI by parameter name or reserved request/req kwargs."""
+    router = ProcedureRouter(
+        dependencies=[
+            provide(lambda: Repo("should-not-inject"), key="repo", scope="request"),
+        ],
+    )
+
+    @router.query(name="implicit_repo")
+    def implicit_repo(repo: str = "d") -> str:
+        return repo
+
+    @router.query(name="reserved_request")
+    def reserved_request(request: str = "x") -> str:
+        return request
+
+    @router.query(name="reserved_req")
+    def reserved_req(req: str = "y") -> str:
+        return req
+
+    @router.query(name="unannotated_request")
+    def unannotated_request(request: Any = "z") -> Any:
+        return request
+
+    result = asyncio.run(router.call(proc_name, request=FakeRequest("req-ignored")))
+    assert result == expected_value
+
+
+def test_procedure_decorators_and_missing_provider_behavior() -> None:
+    """Standalone procedure decorators accept Provider sequences and raise on missing required deps."""
+
+    @query(dependencies=[_provide_repo])
+    def read_with_default(
+        repo: NamedDependency[Repo],
+        optional_audit: TypeDependency[AuditService] | None = None,
+    ) -> tuple[str, AuditService | None]:
+        return repo.label, optional_audit
+
+    @mutation()
+    def missing_dep(repo: NamedDependency[Repo]) -> str:
+        return repo.label
+
+    @subscription(dependencies=[_provide_audit])
+    async def stream_items(audit: TypeDependency[AuditService]) -> AsyncGenerator[str, None]:
+        yield audit.tag
+
+    router = ProcedureRouter()
+    router.register(read_with_default)
+    router.register(missing_dep)
+    router.register(stream_items)
+
+    async def _run() -> None:
+        label, opt = await router.call("read_with_default")
+        assert label == "router-default"
+        assert opt is None
+
+        with pytest.raises(MissingProviderError):
+            await router.call("missing_dep")
+
+        stream = await router.call("stream_items")
+        items = [chunk async for chunk in stream]
+        assert items == ["audit-default"]
+
+    asyncio.run(_run())
+
+    proc = Procedure(
+        name="direct",
+        kind="query",
+        fn=lambda: "ok",
+        dependencies=cast("Any", [_provide_repo]),
+    )
+    assert isinstance(proc.dependencies["repo"], Provider)
+
+
+def test_procedure_router_teardown_on_exception_and_optional_request_seed() -> None:
+    """Generator dependencies unwind in LIFO order on failure and optional Request seed defaults cleanly."""
+    events: list[str] = []
+
+    @provide(key="session", scope="request")
+    def make_session() -> Generator[Session, None, None]:
+        events.append("enter-session")
+        try:
+            yield Session("s1")
+        finally:
+            events.append("exit-session")
+
+    router = ProcedureRouter(dependencies=[make_session])
+
+    @router.mutation()
+    async def failing_op(session: NamedDependency[Session]) -> None:
+        events.append(f"body-{session.name}")
+        msg = "simulated-failure"
+        raise RuntimeError(msg)
+
+    @router.query()
+    async def optional_req(req: Request | None = None) -> str:
+        return "none" if req is None else getattr(req, "label", "present")
+
+    async def _run() -> None:
+        with pytest.raises(RuntimeError, match="simulated-failure"):
+            await router.call("failing_op")
+
+        assert events == ["enter-session", "body-s1", "exit-session"]
+        assert await router.call("optional_req") == "none"
+        assert await router.call("optional_req", request=FakeRequest("req-opt")) == "req-opt"
+
+    asyncio.run(_run())
+
+
+def test_procedure_router_per_call_di_registry_and_app_context_overrides() -> None:
+    """ProcedureRouter.call honors per-call di_registry and app_di_context overrides without leaking state."""
+    override_repo = provide(lambda: Repo("override-app"), key="repo", scope="app")
+    override_registry = DIRegistry([override_repo]).freeze()
+
+    router = ProcedureRouter()
+
+    @router.query()
+    async def read_repo(repo: NamedDependency[Repo]) -> str:
+        return repo.label
+
+    async def _run() -> None:
+        async with DIContext(override_registry, "app") as override_ctx:
+            result = await router.call(
+                "read_repo",
+                di_registry=override_registry,
+                app_di_context=override_ctx,
+            )
+            assert result == "override-app"
+
+    asyncio.run(_run())

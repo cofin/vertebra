@@ -1,6 +1,6 @@
 # Agent Runtime, Providers & Tools
 
-`AgentPlugin` mounts MCP, A2A, and SSE chat routes onto `App`. `AgentRuntime` coordinates multi-turn LLM generation, approval checks, and tool invocation. `AgentChatController` loads and saves the session history for each turn, so `AgentRuntime` takes no session store. See the [Agent Protocols Usage Guide](../../usage/agent-protocols.md) for walkthroughs.
+`AgentPlugin` mounts MCP, A2A, and SSE chat routes onto `Vertebra`. `AgentRuntime` coordinates multi-turn LLM generation, approval checks, and tool invocation. `AgentChatController` loads and saves the session history for each turn, so `AgentRuntime` takes no session store. See the [Agent Protocols Usage Guide](../../usage/agent-protocols.md) for walkthroughs.
 
 ## Agent Plugin & Harness Runtime
 

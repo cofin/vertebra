@@ -4,7 +4,7 @@ Exposes both gRPC benchmark surfaces backed by the shared ``DataBackend``:
 - ``grpc_asgi_app``: ``GrpcServiceRegistry`` ASGI dispatcher emitting full
   HTTP/2 trailers (``trailers: True``, ``grpc-status: 0``), mounted at ``/``
   with ``protocol="asgi"``.
-- ``grpc_native_app``: Native unary ``Procedure`` registrations on ``App``
+- ``grpc_native_app``: Native unary ``Procedure`` registrations on ``Vertebra``
   mounted at ``/vertebra.rpc.ProcedureService/<name>`` for ``VERTEBRA_H2C=1``
   benchmarking.
 """
@@ -23,7 +23,7 @@ from tools.benchmarks.apps._data_backend import (
     get_default_backend,
 )
 from vertebra.extensions.grpc import GrpcServiceRegistry, grpc_method
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.framework.procedures import Procedure
 
 __all__ = (
@@ -179,20 +179,20 @@ def create_grpc_registry(backend: DataBackend | None = None) -> GrpcServiceRegis
     return registry
 
 
-def create_grpc_asgi_app(backend: DataBackend | None = None) -> App:
-    """Create a Vertebra ``App`` mounting the gRPC ASGI dispatcher at ``/``.
+def create_grpc_asgi_app(backend: DataBackend | None = None) -> Vertebra:
+    """Create a ``Vertebra`` app mounting the gRPC ASGI dispatcher at ``/``.
 
     Args:
         backend: Optional ``DataBackend`` instance. Uses the process-local
             default backend when omitted.
 
     Returns:
-        Configured ``App`` with ``GrpcServiceRegistry.handle_asgi`` mounted via
+        Configured ``Vertebra`` app with ``GrpcServiceRegistry.handle_asgi`` mounted via
         ``protocol="asgi"`` and the free-threading startup check attached.
     """
     resolved_backend = get_default_backend() if backend is None else backend
     registry = create_grpc_registry(resolved_backend)
-    app = App()
+    app = Vertebra()
 
     @app.on_startup
     def _verify_free_threaded_startup() -> None:
@@ -203,20 +203,20 @@ def create_grpc_asgi_app(backend: DataBackend | None = None) -> App:
     return app
 
 
-def create_grpc_native_app(backend: DataBackend | None = None) -> App:
-    """Create a Vertebra ``App`` exposing native unary ``Procedure`` gRPC routes.
+def create_grpc_native_app(backend: DataBackend | None = None) -> Vertebra:
+    """Create a ``Vertebra`` app exposing native unary ``Procedure`` gRPC routes.
 
     Args:
         backend: Optional ``DataBackend`` instance. Uses the process-local
             default backend when omitted.
 
     Returns:
-        Configured ``App`` with ``/vertebra.rpc.ProcedureService/<name>`` POST
+        Configured ``Vertebra`` app with ``/vertebra.rpc.ProcedureService/<name>`` POST
         routes for ``VERTEBRA_H2C=1`` benchmarking and the free-threading
         startup check attached.
     """
     resolved_backend = get_default_backend() if backend is None else backend
-    app = App()
+    app = Vertebra()
 
     @app.on_startup
     def _verify_free_threaded_startup() -> None:
@@ -322,5 +322,5 @@ def create_grpc_native_app(backend: DataBackend | None = None) -> App:
 
 
 grpc_registry: GrpcServiceRegistry = create_grpc_registry()
-grpc_asgi_app: App = create_grpc_asgi_app()
-grpc_native_app: App = create_grpc_native_app()
+grpc_asgi_app: Vertebra = create_grpc_asgi_app()
+grpc_native_app: Vertebra = create_grpc_native_app()

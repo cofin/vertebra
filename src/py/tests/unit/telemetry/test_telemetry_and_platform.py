@@ -1362,9 +1362,9 @@ def test_zpages_thread_safe_concurrent_mutations_and_varz_reads() -> None:
 
 _LIVE_ZPAGES_APP_MODULE = textwrap.dedent(
     """\
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
 
-    app = App()
+    app = Vertebra()
 
 
     @app.get("/taskz")

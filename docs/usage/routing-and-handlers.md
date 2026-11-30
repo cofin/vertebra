@@ -9,7 +9,7 @@ handlers on a controller or nest routers to apply a common URL prefix. Save
 the controller and its dependencies in a domain module such as `inventory.py`.
 
 ```python
-from vertebra import Controller, Provide, get
+from vertebra import Controller, NamedDependency, Provider, get
 
 
 class InventoryService:
@@ -19,11 +19,11 @@ class InventoryService:
 
 class ItemController(Controller):
     path = "/items"
-    dependencies = {"inventory": Provide(InventoryService, scope="singleton")}
+    dependencies = {"inventory": Provider(InventoryService, scope="app")}
 
     @get("/{item_id:int}")
     async def read_item(
-        self, item_id: int, inventory: InventoryService
+        self, item_id: int, inventory: NamedDependency[InventoryService]
     ) -> dict[str, int | str]:
         return inventory.fetch(item_id)
 ```
@@ -34,7 +34,7 @@ so each app gets fresh routing groups.
 ```python
 from inventory import ItemController
 
-from vertebra import App, Router, get
+from vertebra import Router, Vertebra, get
 
 
 @get("/health")
@@ -42,10 +42,10 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def create_app() -> App:
+def create_app() -> Vertebra:
     version = Router(prefix="/v1", route_handlers=[ItemController])
     api = Router(prefix="/api", route_handlers=[version])
-    return App(route_handlers=[health, api])
+    return Vertebra(route_handlers=[health, api])
 
 
 app = create_app()
@@ -63,7 +63,7 @@ Guards run before the handler in this order.
 
 | Layer | Configuration |
 | --- | --- |
-| Application | `App(guards=[...])` |
+| Application | `Vertebra(guards=[...])` |
 | Routers, outer to inner | `Router(guards=[...])` |
 | Controller | `Controller.guards` |
 | Handler | `@get(..., guards=[...])` |
@@ -79,7 +79,7 @@ credential. [Inventory app](../examples/index.md#controllers-routers-guards)
 Use `Route` for a programmatically defined method, path, and handler.
 
 ```python
-from vertebra import App, Route
+from vertebra import Route, Vertebra
 
 
 async def ping() -> dict[str, str]:
@@ -87,47 +87,65 @@ async def ping() -> dict[str, str]:
 
 
 ping_route = Route(method="GET", path="/ping", handler=ping)
-app = App(route_handlers=[ping_route])
+app = Vertebra(route_handlers=[ping_route])
 ```
 
 ## Path, Query, Header & Cookie Parameters
 
-Extract path parameters from placeholders like `{name}` or typed variants (int, float, uuid, path). Use `FromQuery`, `FromHeader`, `FromCookie`, or `Parameter` to bind query strings, headers, and cookies with defaults and wire-name aliases:
+Extract path parameters from placeholders like `{name}` or typed variants (`int`, `float`, `uuid`, `path`), or annotate parameters explicitly with markers imported directly from `vertebra` (`from vertebra import Body, FromCookie, FromHeader, FromPath, FromQuery, JSONBody, MsgPackBody, Parameter`):
 
 ```python
 from typing import Annotated
 
-from vertebra import App, get
-from vertebra.build.codegen import FromCookie, FromHeader, FromQuery, Parameter
+from vertebra import (
+    FromCookie,
+    FromHeader,
+    FromPath,
+    FromQuery,
+    Parameter,
+    Vertebra,
+    get,
+)
 
-@get("/search")
+
+@get("/catalog/{tenant_id}/search")
 async def search_items(
+    tenant_id: FromPath[str],
     q: FromQuery[str],
-    limit: Annotated[int, Parameter(query="limit", default=20)] = 20,
+    limit: Annotated[int, Parameter(query="limit", ge=1, le=100, default=20)] = 20,
     request_id: Annotated[
         str, Parameter(header="X-Request-Id", default="none")
     ] = "none",
+    user_agent: FromHeader[str | None] = None,
     session_id: FromCookie[str | None] = None,
 ) -> dict[str, str | int | None]:
     return {
+        "tenant_id": tenant_id,
         "q": q,
         "limit": limit,
         "request_id": request_id,
+        "user_agent": user_agent,
         "session_id": session_id,
     }
 
 
-app = App(route_handlers=[search_items])
+app = Vertebra(route_handlers=[search_items])
 ```
+
+At startup, Vertebra compiles all path, query, header, and cookie declarations for a route and its transitive DI providers into a single `msgspec.Struct` and validates incoming requests in one shot. Numeric and string constraints on `Parameter(...)` (`ge`, `gt`, `le`, `lt`, `multiple_of`, `min_length`, `max_length`, `pattern`) are enforced directly by `msgspec.Meta` during that single validation pass.
+
+Header parameter wire names are normalized to lowercase and matched case-insensitively (`X-Request-Id`, `x-request-id`, and `FromHeader[str]` all resolve to the same lowercase header key). If a route handler and one of its dependencies declare incompatible types, defaults, or constraints for the same `(location, wire_name)` parameter key, Vertebra rejects the route at startup with `ParamConflictError`.
 
 ## Request & Response Models
 
-Use `msgspec.Struct` models for fast JSON and MessagePack request validation and response serialization:
+Use `msgspec.Struct` models with `JSONBody[T]`, `MsgPackBody[T]`, or `Annotated[T, Body(media_type=...)]` for fast JSON and MessagePack request validation and response serialization:
 
 ```python
+from typing import Annotated
+
 import msgspec
 
-from vertebra import App, post
+from vertebra import Body, JSONBody, MsgPackBody, Vertebra, post
 
 
 class CreateOrderInput(msgspec.Struct):
@@ -142,11 +160,25 @@ class OrderSummary(msgspec.Struct):
 
 
 @post("/orders", status_code=201)
-async def create_order(body: CreateOrderInput) -> OrderSummary:
+async def create_order(body: JSONBody[CreateOrderInput]) -> OrderSummary:
     return OrderSummary(order_id=101, sku=body.sku, quantity=body.quantity)
 
 
-app = App(route_handlers=[create_order])
+@post("/orders/msgpack", status_code=201)
+async def create_order_msgpack(body: MsgPackBody[CreateOrderInput]) -> OrderSummary:
+    return OrderSummary(order_id=102, sku=body.sku, quantity=body.quantity)
+
+
+@post("/orders/custom", status_code=201)
+async def create_order_custom(
+    body: Annotated[CreateOrderInput, Body(media_type="application/json")],
+) -> OrderSummary:
+    return OrderSummary(order_id=103, sku=body.sku, quantity=body.quantity)
+
+
+app = Vertebra(
+    route_handlers=[create_order, create_order_msgpack, create_order_custom],
+)
 ```
 
 ## RPC Procedures
@@ -154,7 +186,7 @@ app = App(route_handlers=[create_order])
 Declare query, mutation, and subscription endpoints on a `Controller` or `ProcedureRouter` to expose typed RPC APIs with automatic TypeScript client generation:
 
 ```python
-from vertebra import App, ProcedureRouter
+from vertebra import ProcedureRouter, Vertebra
 
 procedures = ProcedureRouter(prefix="/_rpc")
 
@@ -169,7 +201,7 @@ def archive_order(order_id: int) -> dict[str, int | bool]:
     return {"order_id": order_id, "archived": True}
 
 
-app = App(route_handlers=[procedures])
+app = Vertebra(route_handlers=[procedures])
 ```
 
 In tests or internal services, call registered procedures directly with `await app.call_procedure("archive_order", {"order_id": 42})`.
@@ -177,11 +209,11 @@ In tests or internal services, call registered procedures directly with `await a
 ## Application setup
 
 Configure OpenAPI after registering routes. Use `app.on_startup` and
-`app.on_shutdown` to manage process-local resources. Use `App.mount` to add
+`app.on_shutdown` to manage process-local resources. Use `Vertebra.mount` to add
 an ASGI, RSGI, or WSGI app under a URL prefix.
 
 ```python
-from vertebra import App, get
+from vertebra import Vertebra, get
 from vertebra.framework.openapi import OpenAPIConfig, ScalarDocsConfig
 
 
@@ -190,7 +222,7 @@ async def list_orders() -> list[dict[str, int]]:
     return [{"id": 101}]
 
 
-app = App(route_handlers=[list_orders])
+app = Vertebra(route_handlers=[list_orders])
 app.enable_docs(
     OpenAPIConfig(
         title="Orders Service",

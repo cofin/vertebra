@@ -3,11 +3,9 @@
 __all__ = ("SearchHit", "SearchRequest", "SearchResponse", "VectorSearchController", "app")
 
 # --8<-- [start:example]
-from typing import Annotated
-
 import msgspec
 
-from vertebra import App, Controller, Inject, Provide, post
+from vertebra import Controller, JSONBody, NamedDependency, Provider, Vertebra, post
 from vertebra.embeddings import Embedder, StaticEmbedder
 
 
@@ -43,13 +41,13 @@ class VectorSearchController(Controller):
     """Controller exposing semantic search over shared-memory vectors."""
 
     path = "/search"
-    dependencies = {"embedder": Provide(build_embedder, scope="singleton")}
+    dependencies = {"embedder": Provider(build_embedder, scope="app")}
 
     @post("/")
     async def search(
         self,
-        body: SearchRequest,
-        embedder: Annotated[Embedder, Inject()],
+        body: JSONBody[SearchRequest],
+        embedder: NamedDependency[Embedder],
     ) -> SearchResponse:
         """Embed query and documents into SHM and return top-k matches."""
         query_view = await embedder.embed_query(body.query)
@@ -73,6 +71,6 @@ class VectorSearchController(Controller):
         return SearchResponse(dimensions=short_docs.dimensions, hits=hits)
 
 
-app = App(route_handlers=[VectorSearchController])
+app = Vertebra(route_handlers=[VectorSearchController])
 
 # --8<-- [end:example]

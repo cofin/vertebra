@@ -1,9 +1,9 @@
-"""Vertebra App benchmark application.
+"""Vertebra benchmark application.
 
 Provides three exports:
-    native_app - App with native handlers (batch dispatch)
-    asgi_app   - App mounting the pure ASGI app under "/"
-    wsgi_app   - App mounting the pure WSGI app under "/"
+    native_app - Vertebra with native handlers (batch dispatch)
+    asgi_app   - Vertebra mounting the pure ASGI app under "/"
+    wsgi_app   - Vertebra mounting the pure WSGI app under "/"
 """
 
 from __future__ import annotations
@@ -22,9 +22,10 @@ from tools.benchmarks.apps.asgi import (
     app as raw_asgi_app,
 )
 from tools.benchmarks.apps.wsgi import app as raw_wsgi_app
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
+from vertebra.framework.params import FromBody
 
-native_app = App()
+native_app = Vertebra()
 
 
 @native_app.get("/hello")
@@ -63,7 +64,7 @@ def health() -> bytes:
 
 
 @native_app.post("/echo")
-def echo(body: bytes) -> bytes:
+def echo(body: FromBody[bytes]) -> bytes:
     return body
 
 
@@ -73,8 +74,8 @@ async def io10() -> bytes:
     return b"ok"
 
 
-asgi_app = App()
+asgi_app = Vertebra()
 asgi_app.mount("/", raw_asgi_app, protocol="asgi")
 
-wsgi_app = App()
+wsgi_app = Vertebra()
 wsgi_app.mount("/", raw_wsgi_app, protocol="wsgi")

@@ -58,7 +58,7 @@ impl EmbeddedPythonWorkers {
     }
 }
 
-/// Extract routes from a Python App and build the Rust RouteTable.
+/// Extract routes from a Python Vertebra app and build the Rust RouteTable.
 #[cfg(feature = "python")]
 fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResult<RouteTable> {
     let mut table = RouteTable::new();
@@ -66,7 +66,7 @@ fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResul
     let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
         info!("wrapping raw callable app in ASGI adapter");
         let app_mod = py.import("vertebra.framework._app")?;
-        let wrapped = app_mod.getattr("App")?.call0()?;
+        let wrapped = app_mod.getattr("Vertebra")?.call0()?;
         wrapped.getattr("mount")?.call1(("/", app))?;
         wrapped
     } else {
@@ -316,7 +316,7 @@ fn spawn_python_workers(
 
         let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
             let app_mod = py.import("vertebra.framework._app")?;
-            let wrapped = app_mod.getattr("App")?.call0()?;
+            let wrapped = app_mod.getattr("Vertebra")?.call0()?;
             wrapped.getattr("mount")?.call1(("/", &app))?;
             wrapped
         } else {

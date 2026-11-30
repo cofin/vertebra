@@ -14,6 +14,7 @@ from vertebra.framework.email.base import (
     WebhookEvent,
 )
 from vertebra.framework.email.memory import MemoryEmailTransport
+from vertebra.framework.email.plugin import EmailPlugin
 from vertebra.framework.email.providers import (
     HttpResponseData,
     HttpTransportClient,
@@ -32,6 +33,7 @@ __all__ = (
     "EmailConfig",
     "EmailDeliveryError",
     "EmailMessage",
+    "EmailPlugin",
     "EmailReceipt",
     "EmailService",
     "EmailTransport",

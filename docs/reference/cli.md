@@ -234,6 +234,46 @@ vtb js exec <CMD>...
 
 ## Agent MCP & Background Workers
 
+#### `vtb info`
+
+Display application metadata, route and mount counts, and registered plugins.
+
+```bash
+vtb info [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--json` | `flag` | `False` | Emit application information as JSON. |
+
+#### `vtb routes`
+
+List application routes sorted by path and method.
+
+```bash
+vtb routes [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--method` | `text` | - | Filter routes by HTTP/WebSocket method (case-insensitive). |
+| `--tag` | `text` | - | Filter routes by tag (case-insensitive). |
+| `--json` | `flag` | `False` | Emit route entries as JSON. |
+
+#### `vtb schema`
+
+Export the application OpenAPI or AsyncAPI specification.
+
+```bash
+vtb schema [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--type` | `choice(openapi | asyncapi)` | `"openapi"` | Specification type to emit. |
+| `--format` | `choice(json | yaml)` | `"json"` | Serialization format for the emitted specification. |
+| `--output` | `file` | - | Write the rendered specification to a UTF-8 file instead of stdout. |
+
 #### `vtb ai models list`
 
 Display the built-in embedding model catalog and local cache / SHM status.

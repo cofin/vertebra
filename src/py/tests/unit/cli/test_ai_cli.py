@@ -23,7 +23,7 @@ from vertebra.cli.ai import (
     models,
     run_mcp_stdio_bridge,
 )
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.utils.serializers import decode_json
 
 
@@ -297,7 +297,7 @@ def test_vtb_ai_mcp_serve_and_bridge_commands(
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="test-mcp")))
     plugin.mcp_service = app_core
     serve_mod = ModuleType("vertebra_test_ai_serve_app")
-    serve_mod.__dict__["app"] = App(plugins=[plugin])
+    serve_mod.__dict__["app"] = Vertebra(plugins=[plugin])
     monkeypatch.setitem(sys.modules, serve_mod.__name__, serve_mod)
 
     serve_called: list[MCPCore] = []

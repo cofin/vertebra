@@ -111,8 +111,8 @@ receives the replay-window signal (`event: resync`).
 
 ### Discovery documents on the ingress
 
-On a native `App`, static discovery documents are published with
-`App.publish_discovery_document` and answered by the Rust ingress without
+On a native `Vertebra` app, static discovery documents are published with
+`Vertebra.publish_discovery_document` and answered by the Rust ingress without
 entering Python. The ingress serves each document with its ETag, `304` for a
 matching `If-None-Match`, `HEAD`, and the document's own CORS preflight. The
 published documents are app associations, MCP protected-resource and
@@ -121,7 +121,7 @@ Card, `/.well-known/mcp.json`, the WebMCP manifest, and an A2A Agent Card whose
 origin is fixed by `A2AConfig.base_url` or explicit interfaces. A card whose
 URLs follow request headers stays on the Python route.
 
-The ingress reads `App.discovery_documents` once at startup. A tool or skill
+The ingress reads `Vertebra.discovery_documents` once at startup. A tool or skill
 registered after mount republishes both manifests. In embedded workers the new
 document replaces the ingress copy. In shared-memory workers a changed document
 withdraws the ingress copy, and each worker's Python route serves its own

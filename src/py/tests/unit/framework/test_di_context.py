@@ -1,0 +1,983 @@
+"""Unit tests for DI v3 DIContext runtime resolution, concurrency, and LIFO teardown."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import threading
+import time
+from collections.abc import AsyncGenerator, Generator
+from typing import Annotated, Any
+
+import pytest
+
+import vertebra.framework.di as di_pkg
+from vertebra.framework.di import (
+    DEFAULT_SCOPES,
+    CaptiveDependencyError,
+    CircularDependencyError,
+    Dependency,
+    DependencyBinding,
+    DependencyKey,
+    DependencyKind,
+    DIContext,
+    DIDivergenceError,
+    DIError,
+    DIRegistrationError,
+    DIRegistry,
+    DIScopeError,
+    MissingProviderError,
+    NamedDependency,
+    Provider,
+    ProviderPlan,
+    Scope,
+    TypeDependency,
+    coerce_dependencies,
+    extract_dependency_marker,
+    inspect_callable_bindings,
+    provide,
+)
+from vertebra.framework.params import FromHeader, FromQuery, ParamKey
+
+_TENANT_CTX: contextvars.ContextVar[str] = contextvars.ContextVar("di_test_tenant_ctx", default="unset")
+
+
+class AppConfig:
+    """Sample app-scoped configuration dependency."""
+
+    def __init__(self, label: str = "prod") -> None:
+        """Store configuration label."""
+        self.label = label
+
+
+class RequestSession:
+    """Sample request-scoped session depending on AppConfig."""
+
+    def __init__(self, config: TypeDependency[AppConfig], seq: int) -> None:
+        """Store parent config and session sequence."""
+        self.config = config
+        self.seq = seq
+
+
+class HandlerUnit:
+    """Sample handler-scoped unit of work depending on RequestSession."""
+
+    def __init__(self, session: TypeDependency[RequestSession], seq: int) -> None:
+        """Store parent session and handler sequence."""
+        self.session = session
+        self.seq = seq
+
+
+class SamplePrincipal:
+    """Sample optional request-scoped seed type."""
+
+    def __init__(self, token: str) -> None:
+        """Store principal token."""
+        self.token = token
+
+
+class AppSeed:
+    """Sample app-scoped seed type."""
+
+    def __init__(self, env: str) -> None:
+        """Store environment name."""
+        self.env = env
+
+
+def test_di_package_exports_v3_surface_without_legacy_symbols() -> None:
+    """Verify vertebra.framework.di.__all__ exposes the full v3 surface and omits legacy symbols."""
+    expected_exports = {
+        "CaptiveDependencyError",
+        "CircularDependencyError",
+        "DEFAULT_SCOPES",
+        "DIContext",
+        "DIDivergenceError",
+        "DIError",
+        "DIRegistrationError",
+        "DIRegistry",
+        "DIScopeError",
+        "Dependency",
+        "DependencyBinding",
+        "DependencyKey",
+        "DependencyKind",
+        "MissingProviderError",
+        "NamedDependency",
+        "Provider",
+        "ProviderPlan",
+        "Scope",
+        "TypeDependency",
+        "coerce_dependencies",
+        "extract_dependency_marker",
+        "inspect_callable_bindings",
+        "provide",
+    }
+    assert set(di_pkg.__all__) == expected_exports
+    for legacy_name in ("Container", "DependencyGraph", "Inject", "Provide", "RequestScope"):
+        assert not hasattr(di_pkg, legacy_name)
+    assert not hasattr(DIContext, "inject")
+    assert all(
+        symbol is not None
+        for symbol in (
+            DEFAULT_SCOPES,
+            CaptiveDependencyError,
+            CircularDependencyError,
+            Dependency,
+            DependencyBinding,
+            DependencyKey,
+            DependencyKind,
+            DIContext,
+            DIDivergenceError,
+            DIError,
+            DIRegistrationError,
+            DIRegistry,
+            DIScopeError,
+            MissingProviderError,
+            NamedDependency,
+            Provider,
+            ProviderPlan,
+            Scope,
+            TypeDependency,
+            coerce_dependencies,
+            extract_dependency_marker,
+            inspect_callable_bindings,
+            provide,
+        )
+    )
+
+
+def test_three_scope_hierarchy_sync_lifecycle_and_properties() -> None:
+    """Verify app -> request -> handler contexts cache per scope and close at matching exits."""
+    events: list[str] = []
+    counts = {"app": 0, "request": 0, "handler": 0}
+
+    def make_app() -> Generator[AppConfig, None, None]:
+        counts["app"] += 1
+        cfg = AppConfig(f"app-{counts['app']}")
+        events.append(f"enter:{cfg.label}")
+        try:
+            yield cfg
+        finally:
+            events.append(f"exit:{cfg.label}")
+
+    def make_request(cfg: TypeDependency[AppConfig]) -> Generator[RequestSession, None, None]:
+        counts["request"] += 1
+        session = RequestSession(cfg, counts["request"])
+        events.append(f"enter:req-{session.seq}")
+        try:
+            yield session
+        finally:
+            events.append(f"exit:req-{session.seq}")
+
+    def make_handler(session: TypeDependency[RequestSession]) -> Generator[HandlerUnit, None, None]:
+        counts["handler"] += 1
+        unit = HandlerUnit(session, counts["handler"])
+        events.append(f"enter:hdl-{unit.seq}")
+        try:
+            yield unit
+        finally:
+            events.append(f"exit:hdl-{unit.seq}")
+
+    registry = DIRegistry(
+        [
+            provide(make_app, scope="app"),
+            provide(make_request, scope="request"),
+            provide(make_handler, scope="handler"),
+        ]
+    ).freeze()
+
+    app_seed = AppSeed("staging")
+    with DIContext(registry, "app", seeds={AppSeed: app_seed}) as app_ctx:
+        assert app_ctx.scope == "app"
+        assert app_ctx.scope_index == 0
+        assert app_ctx.registry is registry
+        assert app_ctx.parent is None
+        assert app_ctx.seeds[AppSeed] is app_seed
+
+        seen_configs: list[AppConfig] = []
+        seen_sessions: list[RequestSession] = []
+        seen_units: list[HandlerUnit] = []
+
+        for _ in range(2):
+            with DIContext(registry, "request", parent=app_ctx) as req_ctx:
+                assert req_ctx.scope == "request"
+                assert req_ctx.scope_index == 1
+                assert req_ctx.parent is app_ctx
+
+                with DIContext(registry, "handler", parent=req_ctx) as hdl_ctx:
+                    assert hdl_ctx.scope == "handler"
+                    assert hdl_ctx.scope_index == 2
+                    assert hdl_ctx.parent is req_ctx
+
+                    unit_a = hdl_ctx.solve_sync(HandlerUnit)
+                    unit_b = hdl_ctx.solve_sync(HandlerUnit)
+                    assert unit_a is unit_b
+                    seen_units.append(unit_a)
+                    seen_sessions.append(unit_a.session)
+                    seen_configs.append(unit_a.session.config)
+
+                assert req_ctx.solve_sync(RequestSession) is seen_sessions[-1]
+
+        assert seen_configs[0] is seen_configs[1]
+        assert seen_sessions[0] is not seen_sessions[1]
+        assert seen_units[0] is not seen_units[1]
+        assert counts == {"app": 1, "request": 2, "handler": 2}
+        assert "exit:app-1" not in events
+
+    assert events == [
+        "enter:app-1",
+        "enter:req-1",
+        "enter:hdl-1",
+        "exit:hdl-1",
+        "exit:req-1",
+        "enter:req-2",
+        "enter:hdl-2",
+        "exit:hdl-2",
+        "exit:req-2",
+        "exit:app-1",
+    ]
+
+
+@pytest.mark.anyio
+async def test_three_scope_hierarchy_async_and_solve_many() -> None:
+    """Verify async resolution and solve_many across app, request, and handler scopes."""
+    events: list[str] = []
+
+    async def make_app() -> AsyncGenerator[AppConfig, None]:
+        events.append("enter:app")
+        try:
+            yield AppConfig("async-app")
+        finally:
+            events.append("exit:app")
+
+    async def make_request(cfg: TypeDependency[AppConfig]) -> AsyncGenerator[RequestSession, None]:
+        events.append("enter:req")
+        try:
+            yield RequestSession(cfg, 1)
+        finally:
+            events.append("exit:req")
+
+    async def make_handler(session: TypeDependency[RequestSession]) -> HandlerUnit:
+        events.append("make:hdl")
+        return HandlerUnit(session, 1)
+
+    registry = DIRegistry(
+        [
+            provide(make_app, scope="app"),
+            provide(make_request, scope="request"),
+            provide(make_handler, scope="handler"),
+        ]
+    ).freeze()
+
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx) as hdl_ctx,
+    ):
+        cfg, session, unit = await hdl_ctx.solve_many((AppConfig, RequestSession, HandlerUnit))
+        assert unit.session is session
+        assert session.config is cfg
+
+    assert events == ["enter:app", "enter:req", "make:hdl", "exit:req", "exit:app"]
+
+
+@pytest.mark.anyio
+async def test_strict_scope_enforcement_prevents_request_leak_into_app() -> None:
+    """Resolving a request generator inside an app-only context raises DIScopeError without leaking."""
+    entered = False
+    exited = False
+
+    def make_request() -> Generator[str, None, None]:
+        nonlocal entered, exited
+        entered = True
+        try:
+            yield "req-value"
+        finally:
+            exited = True
+
+    registry = DIRegistry([provide(make_request, key="req_gen", scope="request")]).freeze()
+
+    with DIContext(registry, "app") as app_ctx:
+        with pytest.raises(DIScopeError):
+            app_ctx.solve_sync("req_gen")
+        with pytest.raises(DIScopeError):
+            await app_ctx.solve("req_gen")
+
+    assert entered is False
+    assert exited is False
+
+
+def test_context_init_validation_and_prevalidated_scope_index() -> None:
+    """Verify scope validation errors on init, pre-validated scope_index fast path, and closed-context errors."""
+    unfrozen = DIRegistry()
+    with pytest.raises(DIRegistrationError):
+        DIContext(unfrozen, "app")
+
+    registry = DIRegistry()
+    registry.register_seed(SamplePrincipal, scope="request")
+    registry.register(provide(lambda: "ok", key="req_val", scope="request"))
+    registry.freeze()
+
+    with pytest.raises(DIScopeError):
+        DIContext(registry, "unknown_scope")
+
+    with pytest.raises(DIScopeError):
+        DIContext(registry, "app", seeds={SamplePrincipal: SamplePrincipal("test-token-placeholder")})
+
+    app_ctx = DIContext(registry, "app")
+    req_ctx = DIContext(registry, "request", parent=app_ctx)
+    with pytest.raises(DIScopeError):
+        DIContext(registry, "request", parent=req_ctx)
+
+    skipped_hdl_ctx = DIContext(registry, "handler", parent=app_ctx)
+    with pytest.raises(DIScopeError):
+        skipped_hdl_ctx.solve_sync("req_val")
+
+    prevalidated_index = registry.validate_scope("request", parent_scope="app")
+    fast_req_ctx = DIContext(registry, "request", parent=app_ctx, scope_index=prevalidated_index)
+    assert fast_req_ctx.scope_index == 1
+    assert fast_req_ctx.solve_sync("req_val") == "ok"
+
+    req_ctx.close()
+    req_ctx.close()
+    with pytest.raises(DIScopeError):
+        req_ctx.solve_sync("req_val")
+    with pytest.raises(DIScopeError):
+        DIContext(registry, "handler", parent=req_ctx)
+    app_ctx.close()
+
+
+@pytest.mark.parametrize(
+    ("supply_seed", "seed_value"),
+    [
+        (True, SamplePrincipal("test-token-placeholder")),
+        (True, None),
+        (False, None),
+    ],
+)
+def test_seed_resolution_and_has_seed(supply_seed: bool, seed_value: Any) -> None:
+    """Verify has_seed and seed lookup for present, None-valued, and absent runtime seeds."""
+
+    def read_principal(principal: SamplePrincipal) -> SamplePrincipal | None:
+        return principal
+
+    registry = DIRegistry()
+    registry.register_seed(SamplePrincipal, scope="request")
+    registry.register(provide(read_principal, key="read_principal", scope="handler"))
+    registry.freeze()
+
+    seeds: dict[DependencyKey, Any] | None = {SamplePrincipal: seed_value} if supply_seed else None
+    with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx, seeds=seeds) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx) as hdl_ctx,
+    ):
+        assert app_ctx.has_seed(SamplePrincipal) is False
+        assert req_ctx.has_seed(SamplePrincipal) is supply_seed
+        assert hdl_ctx.has_seed(SamplePrincipal) is supply_seed
+
+        if supply_seed:
+            assert hdl_ctx.solve_sync("read_principal") is seed_value
+        else:
+            with pytest.raises(DIScopeError):
+                hdl_ctx.solve_sync("read_principal")
+
+
+@pytest.mark.parametrize(
+    ("request_params", "handler_params", "expected", "expect_error"),
+    [
+        ({("header", "x-tenant"): "acme"}, None, ("acme", 10), False),
+        ({("header", "x-tenant"): "acme", ("query", "limit"): 25}, None, ("acme", 25), False),
+        ({("header", "x-tenant"): "parent-co"}, {("header", "x-tenant"): "child-co"}, ("child-co", 10), False),
+        ({("header", "x-tenant"): "acme", ("query", "limit"): None}, None, ("acme", None), False),
+        ({}, None, None, True),
+    ],
+)
+@pytest.mark.anyio
+async def test_provider_request_param_forwarding_from_parent_and_defaults(
+    request_params: dict[ParamKey, Any],
+    handler_params: dict[ParamKey, Any] | None,
+    expected: tuple[str, int | None] | None,
+    expect_error: bool,
+) -> None:
+    """Verify request-parameter lookup walks ancestor contexts, applies defaults, and raises on missing required."""
+
+    def read_tenant_and_limit(
+        x_tenant: FromHeader[str],
+        limit: FromQuery[int | None] = 10,
+    ) -> tuple[str, int | None]:
+        return (x_tenant, limit)
+
+    registry = DIRegistry([provide(read_tenant_and_limit, key="tenant_info", scope="handler")]).freeze()
+
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx, request_params=request_params) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx, request_params=handler_params) as hdl_ctx,
+    ):
+        if expect_error:
+            with pytest.raises(DIScopeError):
+                hdl_ctx.solve_sync("tenant_info")
+            with pytest.raises(DIScopeError):
+                await hdl_ctx.solve("tenant_info")
+        else:
+            assert hdl_ctx.solve_sync("tenant_info") == expected
+            assert await hdl_ctx.solve("tenant_info") == expected
+
+
+def test_solve_sync_fast_pure_sync_chain_and_error_guards() -> None:
+    """Verify zero-allocation solve_sync_fast delegates outer scopes, caches diamond deps, and rejects unsafe graphs."""
+    app_calls = 0
+    leaf_calls = 0
+    uncached_calls = 0
+
+    def make_app() -> AppConfig:
+        nonlocal app_calls
+        app_calls += 1
+        return AppConfig(f"fast-{app_calls}")
+
+    def make_leaf(cfg: TypeDependency[AppConfig], x_tenant: FromHeader[str]) -> str:
+        nonlocal leaf_calls
+        leaf_calls += 1
+        return f"{cfg.label}:{x_tenant}:{leaf_calls}"
+
+    def make_branch_a(leaf: Annotated[str, Dependency(key="leaf")]) -> str:
+        return f"A({leaf})"
+
+    def make_branch_b(leaf: Annotated[str, Dependency(key="leaf")]) -> str:
+        return f"B({leaf})"
+
+    def make_combined(
+        a: Annotated[str, Dependency(key="branch_a")],
+        b: Annotated[str, Dependency(key="branch_b")],
+        principal: SamplePrincipal,
+    ) -> str:
+        return f"{a}+{b}+{principal.token}"
+
+    def make_uncached() -> int:
+        nonlocal uncached_calls
+        uncached_calls += 1
+        return uncached_calls
+
+    def make_gen() -> Generator[str, None, None]:
+        yield "gen"
+
+    async def make_async() -> str:
+        return "async"
+
+    registry = DIRegistry()
+    registry.register_seed(SamplePrincipal, scope="request")
+    registry.register_many(
+        [
+            provide(make_app, scope="app"),
+            provide(make_leaf, key="leaf", scope="request"),
+            provide(make_branch_a, key="branch_a", scope="request"),
+            provide(make_branch_b, key="branch_b", scope="request"),
+            provide(make_combined, key="combined", scope="request"),
+            provide(make_uncached, key="uncached", scope="request", use_cache=False),
+            provide(make_gen, key="gen_dep", scope="request"),
+            provide(make_async, key="async_dep", scope="request"),
+        ]
+    )
+    registry.freeze()
+
+    assert registry.is_pure_sync_no_gen(("combined",)) is True
+    assert registry.is_pure_sync_no_gen(("gen_dep",)) is False
+    assert registry.is_pure_sync_no_gen(("async_dep",)) is False
+
+    with DIContext(registry, "app") as app_ctx:
+        principal = SamplePrincipal("test-token-placeholder")
+        cache: dict[DependencyKey, Any] = {}
+        first = DIContext.solve_sync_fast(
+            registry,
+            1,
+            "combined",
+            parent=app_ctx,
+            seeds={SamplePrincipal: principal},
+            request_params={("header", "x-tenant"): "acme"},
+            local_cache=cache,
+        )
+        assert first == "A(fast-1:acme:1)+B(fast-1:acme:1)+test-token-placeholder"
+        assert app_calls == 1
+        assert leaf_calls == 1
+
+        second = DIContext.solve_sync_fast(
+            registry,
+            1,
+            "combined",
+            parent=app_ctx,
+            seeds={SamplePrincipal: principal},
+            request_params={("header", "x-tenant"): "acme"},
+        )
+        assert second == "A(fast-1:acme:2)+B(fast-1:acme:2)+test-token-placeholder"
+        assert app_calls == 1
+        assert leaf_calls == 2
+
+        u1 = DIContext.solve_sync_fast(registry, 1, "uncached", parent=app_ctx, local_cache=cache)
+        u2 = DIContext.solve_sync_fast(registry, 1, "uncached", parent=app_ctx, local_cache=cache)
+        assert (u1, u2) == (1, 2)
+
+        with pytest.raises(DIScopeError):
+            DIContext.solve_sync_fast(registry, 0, "leaf")
+        with pytest.raises(DIScopeError):
+            DIContext.solve_sync_fast(registry, 1, AppConfig, parent=None)
+        with pytest.raises(DIScopeError):
+            DIContext.solve_sync_fast(
+                registry,
+                1,
+                "combined",
+                parent=app_ctx,
+                request_params={("header", "x-tenant"): "acme"},
+            )
+        with pytest.raises(DIScopeError):
+            DIContext.solve_sync_fast(registry, 1, "leaf", parent=app_ctx)
+        with pytest.raises(DIScopeError):
+            DIContext.solve_sync_fast(registry, 1, "gen_dep", parent=app_ctx)
+        with pytest.raises(DIScopeError):
+            DIContext.solve_sync_fast(registry, 1, "async_dep", parent=app_ctx)
+
+
+def test_rebind_registry_preserves_cache_and_teardowns_and_rejects_divergence() -> None:
+    """Verify rebind_registry preserves solved app instances and teardowns while rejecting unfrozen or divergent graphs."""
+    events: list[str] = []
+    a_calls = 0
+
+    def make_a() -> Generator[AppConfig, None, None]:
+        nonlocal a_calls
+        a_calls += 1
+        cfg = AppConfig(f"A-{a_calls}")
+        events.append("enter:A")
+        try:
+            yield cfg
+        finally:
+            events.append("exit:A")
+
+    def make_b(a: TypeDependency[AppConfig]) -> str:
+        return f"B({a.label})"
+
+    base_registry = DIRegistry([provide(make_a, scope="app")]).freeze()
+    extended_registry = base_registry.merge([provide(make_b, key="provider_b", scope="app")]).freeze()
+    unfrozen_registry = base_registry.merge([provide(make_b, key="provider_b", scope="app")])
+    divergent_registry = DIRegistry([provide(lambda: AppConfig("other"), key=AppConfig, scope="app")]).freeze()
+
+    with DIContext(base_registry, "app") as app_ctx:
+        first_a = app_ctx.solve_sync(AppConfig)
+        assert first_a.label == "A-1"
+
+        with pytest.raises(DIRegistrationError):
+            app_ctx.rebind_registry(unfrozen_registry)
+        with pytest.raises(DIDivergenceError):
+            app_ctx.rebind_registry(divergent_registry)
+        assert app_ctx.registry is base_registry
+
+        app_ctx.rebind_registry(extended_registry)
+        assert app_ctx.registry is extended_registry
+
+        second_a = app_ctx.solve_sync(AppConfig)
+        assert second_a is first_a
+        assert a_calls == 1
+        assert app_ctx.solve_sync("provider_b") == "B(A-1)"
+
+    assert events == ["enter:A", "exit:A"]
+    with pytest.raises(DIScopeError):
+        app_ctx.rebind_registry(extended_registry)
+
+
+@pytest.mark.anyio
+async def test_solve_sync_rejects_async_subgraph_and_sync_close_rejects_async_gen() -> None:
+    """Verify solve_sync rejects direct or transitive async subgraphs and sync close rejects async generators."""
+
+    async def make_async_leaf() -> str:
+        return "async-leaf"
+
+    def make_sync_wrapper(leaf: Annotated[str, Dependency(key="async_leaf")]) -> str:
+        return f"wrapped:{leaf}"
+
+    async def make_async_gen() -> AsyncGenerator[str, None]:
+        yield "agen-val"
+
+    sync_closed = False
+
+    def make_sync_gen() -> Generator[str, None, None]:
+        nonlocal sync_closed
+        try:
+            yield "sgen-val"
+        finally:
+            sync_closed = True
+
+    registry = DIRegistry(
+        [
+            provide(make_async_leaf, key="async_leaf", scope="request"),
+            provide(make_sync_wrapper, key="sync_wrapper", scope="request"),
+            provide(make_async_gen, key="agen", scope="request"),
+            provide(make_sync_gen, key="sgen", scope="request"),
+        ]
+    ).freeze()
+
+    ctx = DIContext(registry, "request")
+    with pytest.raises(DIScopeError):
+        ctx.solve_sync("async_leaf")
+    with pytest.raises(DIScopeError):
+        ctx.solve_sync("sync_wrapper")
+    with pytest.raises(DIScopeError):
+        ctx.solve_sync("agen")
+
+    assert await ctx.solve("sgen") == "sgen-val"
+    assert await ctx.solve("agen") == "agen-val"
+    with pytest.raises(DIScopeError):
+        ctx.close()
+    assert sync_closed is True
+
+
+@pytest.mark.anyio
+async def test_lifo_exception_propagation_across_sync_and_async_generators() -> None:
+    """Verify LIFO exception throwing across mixed sync and async generators preserves exact unwind order."""
+    events: list[str] = []
+
+    def gen_a() -> Generator[str, None, None]:
+        try:
+            yield "A"
+        except ValueError:
+            events.append("A_err")
+            raise
+
+    async def gen_b() -> AsyncGenerator[str, None]:
+        try:
+            yield "B"
+        except ValueError:
+            events.append("B_err")
+            raise
+
+    registry = DIRegistry(
+        [
+            provide(gen_a, key="gen_a", scope="request"),
+            provide(gen_b, key="gen_b", scope="request"),
+        ]
+    ).freeze()
+
+    with pytest.raises(ValueError, match="boom"):
+        async with DIContext(registry, "request") as ctx:
+            assert await ctx.solve("gen_a") == "A"
+            assert await ctx.solve("gen_b") == "B"
+            raise ValueError("boom")
+
+    assert events == ["B_err", "A_err"]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.anyio
+async def test_lifo_teardown_exception_suppression_clears_active_exc(use_async: bool) -> None:
+    """Verify a generator that catches and suppresses an exception clears active_exc for earlier generators."""
+    events: list[str] = []
+
+    def gen_a() -> Generator[str, None, None]:
+        try:
+            yield "A"
+        except BaseException:
+            events.append("A_err")
+            raise
+        else:
+            events.append("A_clean")
+
+    def sync_suppressor() -> Generator[str, None, None]:
+        try:
+            yield "B"
+        except ValueError:
+            events.append("B_suppressed")
+
+    async def async_suppressor() -> AsyncGenerator[str, None]:
+        try:
+            yield "B"
+        except ValueError:
+            events.append("B_suppressed")
+
+    registry = DIRegistry(
+        [
+            provide(gen_a, key="gen_a", scope="request"),
+            provide(async_suppressor if use_async else sync_suppressor, key="gen_b", scope="request"),
+        ]
+    ).freeze()
+
+    if use_async:
+        async with DIContext(registry, "request") as ctx:
+            assert await ctx.solve("gen_a") == "A"
+            assert await ctx.solve("gen_b") == "B"
+            raise ValueError("swallow-me")
+    else:
+        with DIContext(registry, "request") as ctx:
+            assert ctx.solve_sync("gen_a") == "A"
+            assert ctx.solve_sync("gen_b") == "B"
+            raise ValueError("swallow-me")
+
+    assert events == ["B_suppressed", "A_clean"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "sync_to_thread"])
+@pytest.mark.anyio
+async def test_double_yield_generator_raises_di_error(mode: str) -> None:
+    """Verify any generator yielding a second time during teardown is closed and raises DIError."""
+
+    def bad_sync() -> Generator[int, None, None]:
+        yield 1
+        yield 2
+
+    async def bad_async() -> AsyncGenerator[int, None]:
+        yield 1
+        yield 2
+
+    if mode == "async":
+        provider = provide(bad_async, key="bad", scope="request")
+    elif mode == "sync_to_thread":
+        provider = provide(bad_sync, key="bad", scope="request", sync_to_thread=True)
+    else:
+        provider = provide(bad_sync, key="bad", scope="request")
+
+    registry = DIRegistry([provider]).freeze()
+
+    if mode == "sync":
+        with pytest.raises(DIError, match="yielded more than once"), DIContext(registry, "request") as ctx:
+            assert ctx.solve_sync("bad") == 1
+    else:
+        with pytest.raises(DIError, match="yielded more than once"):
+            async with DIContext(registry, "request") as ctx:
+                assert await ctx.solve("bad") == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.anyio
+async def test_empty_generator_without_yield_raises_di_error(is_async: bool) -> None:
+    """Verify a generator provider returning without yielding raises DIError."""
+
+    def empty_sync() -> Generator[int, None, None]:
+        if False:
+            yield 1
+
+    async def empty_async() -> AsyncGenerator[int, None]:
+        if False:
+            yield 1
+
+    registry = DIRegistry([provide(empty_async if is_async else empty_sync, key="empty", scope="request")]).freeze()
+
+    async with DIContext(registry, "request") as ctx:
+        if is_async:
+            with pytest.raises(DIError, match="did not yield"):
+                await ctx.solve("empty")
+        else:
+            with pytest.raises(DIError, match="did not yield"):
+                ctx.solve_sync("empty")
+
+
+@pytest.mark.anyio
+async def test_sync_to_thread_runs_off_main_thread_and_preserves_contextvar_token() -> None:
+    """Verify sync_to_thread runs callables and generators off the main thread with shared ContextVar context."""
+    main_tid = threading.get_ident()
+    outer_token = _TENANT_CTX.set("outer-tenant")
+    teardown_seen: list[tuple[int, str, str]] = []
+
+    def threaded_callable() -> tuple[int, str]:
+        return (threading.get_ident(), _TENANT_CTX.get())
+
+    def threaded_generator() -> Generator[tuple[int, str], None, None]:
+        enter_tid = threading.get_ident()
+        inner_token = _TENANT_CTX.set("inner-tenant")
+        try:
+            yield (enter_tid, _TENANT_CTX.get())
+        finally:
+            before_reset = _TENANT_CTX.get()
+            _TENANT_CTX.reset(inner_token)
+            after_reset = _TENANT_CTX.get()
+            teardown_seen.append((threading.get_ident(), before_reset, after_reset))
+
+    registry = DIRegistry(
+        [
+            provide(threaded_callable, key="threaded_fn", scope="request", sync_to_thread=True),
+            provide(threaded_generator, key="threaded_gen", scope="request", sync_to_thread=True),
+        ]
+    ).freeze()
+
+    try:
+        async with DIContext(registry, "request") as ctx:
+            fn_tid, fn_tenant = await ctx.solve("threaded_fn")
+            assert fn_tid != main_tid
+            assert fn_tenant == "outer-tenant"
+
+            gen_tid, gen_tenant = await ctx.solve("threaded_gen")
+            assert gen_tid != main_tid
+            assert gen_tenant == "inner-tenant"
+            assert _TENANT_CTX.get() == "outer-tenant"
+
+        assert len(teardown_seen) == 1
+        exit_tid, before_reset, after_reset = teardown_seen[0]
+        assert exit_tid != main_tid
+        assert before_reset == "inner-tenant"
+        assert after_reset == "outer-tenant"
+        assert _TENANT_CTX.get() == "outer-tenant"
+    finally:
+        _TENANT_CTX.reset(outer_token)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async_separate_loops"])
+def test_concurrent_app_scope_init_runs_once_across_eight_threads(mode: str) -> None:
+    """Verify 8 threads behind a Barrier solving one app provider initialize it strictly once."""
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+    init_calls = 0
+    init_lock = threading.Lock()
+    results: list[Any] = [None] * thread_count
+    errors: list[BaseException] = []
+
+    def make_sync_app() -> object:
+        nonlocal init_calls
+        time.sleep(0.02)
+        with init_lock:
+            init_calls += 1
+        return object()
+
+    async def make_async_app() -> object:
+        nonlocal init_calls
+        await asyncio.sleep(0.02)
+        with init_lock:
+            init_calls += 1
+        return object()
+
+    provider = (
+        provide(make_async_app, key="shared_app", scope="app")
+        if mode == "async_separate_loops"
+        else provide(make_sync_app, key="shared_app", scope="app")
+    )
+    registry = DIRegistry([provider]).freeze()
+    app_ctx = DIContext(registry, "app")
+
+    def worker(slot: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            if mode == "async_separate_loops":
+                results[slot] = asyncio.run(app_ctx.solve("shared_app"))
+            else:
+                results[slot] = app_ctx.solve_sync("shared_app")
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(idx,)) for idx in range(thread_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+
+    app_ctx.close()
+    assert errors == []
+    assert init_calls == 1
+    first = results[0]
+    assert first is not None
+    assert all(item is first for item in results)
+
+
+@pytest.mark.anyio
+async def test_concurrent_init_failure_recovers_without_wedging_waiters() -> None:
+    """Verify a failed first provider init resets cell state to UNSET so subsequent callers recover."""
+    attempts = 0
+
+    async def flaky_app() -> str:
+        nonlocal attempts
+        attempts += 1
+        await asyncio.sleep(0.01)
+        if attempts == 1:
+            raise RuntimeError("transient-startup-error")
+        return f"recovered-{attempts}"
+
+    registry = DIRegistry([provide(flaky_app, key="flaky", scope="app")]).freeze()
+
+    async with DIContext(registry, "app") as app_ctx:
+        with pytest.raises(RuntimeError, match="transient-startup-error"):
+            await app_ctx.solve("flaky")
+        assert await app_ctx.solve("flaky") == "recovered-2"
+        assert await app_ctx.solve("flaky") == "recovered-2"
+        assert attempts == 2
+
+
+@pytest.mark.anyio
+async def test_use_cache_false_returns_distinct_instances_and_tears_down_in_lifo() -> None:
+    """Verify use_cache=False instantiates fresh per solve and attaches teardowns to owning scope in LIFO order."""
+    events: list[str] = []
+    counter = 0
+
+    def make_ephemeral() -> Generator[str, None, None]:
+        nonlocal counter
+        counter += 1
+        label = f"inst-{counter}"
+        events.append(f"enter:{label}")
+        try:
+            yield label
+        finally:
+            events.append(f"exit:{label}")
+
+    registry = DIRegistry([provide(make_ephemeral, key="ephemeral", scope="request", use_cache=False)]).freeze()
+
+    async with DIContext(registry, "app") as app_ctx, DIContext(registry, "request", parent=app_ctx) as req_ctx:
+        async with DIContext(registry, "handler", parent=req_ctx) as hdl_ctx:
+            first = await hdl_ctx.solve("ephemeral")
+            second = await hdl_ctx.solve("ephemeral")
+            assert first == "inst-1"
+            assert second == "inst-2"
+            assert first != second
+        assert events == ["enter:inst-1", "enter:inst-2"]
+
+    assert events == ["enter:inst-1", "enter:inst-2", "exit:inst-2", "exit:inst-1"]
+
+
+@pytest.mark.anyio
+async def test_teardown_replacement_exception_and_direct_aclose_with_exc() -> None:
+    """Verify replacement exceptions propagate to earlier generators and direct aclose(exc) delivers exc in LIFO."""
+    events: list[str] = []
+
+    def gen_a() -> Generator[str, None, None]:
+        try:
+            yield "A"
+        except RuntimeError:
+            events.append("A_runtime")
+            raise
+        except ValueError:
+            events.append("A_value")
+            raise
+
+    async def gen_b_replace() -> AsyncGenerator[str, None]:
+        try:
+            yield "B"
+        except ValueError as err:
+            events.append("B_replace")
+            raise RuntimeError("cleanup-failed") from err
+
+    async def gen_b_passthrough() -> AsyncGenerator[str, None]:
+        try:
+            yield "B"
+        except ValueError:
+            events.append("B_value")
+            raise
+
+    replace_registry = DIRegistry(
+        [
+            provide(gen_a, key="gen_a", scope="request"),
+            provide(gen_b_replace, key="gen_b", scope="request"),
+        ]
+    ).freeze()
+
+    with pytest.raises(RuntimeError, match="cleanup-failed"):
+        async with DIContext(replace_registry, "request") as ctx:
+            await ctx.solve_many(("gen_a", "gen_b"))
+            raise ValueError("initial")
+
+    assert events == ["B_replace", "A_runtime"]
+
+    events.clear()
+    passthrough_registry = DIRegistry(
+        [
+            provide(gen_a, key="gen_a", scope="request"),
+            provide(gen_b_passthrough, key="gen_b", scope="request"),
+        ]
+    ).freeze()
+
+    direct_ctx = DIContext(passthrough_registry, "request")
+    await direct_ctx.solve_many(("gen_a", "gen_b"))
+    await direct_ctx.aclose(ValueError("direct"))
+    await direct_ctx.aclose(ValueError("ignored-second-close"))
+    assert events == ["B_value", "A_value"]

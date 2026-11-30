@@ -7,15 +7,19 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._router import Controller, Router
+from vertebra.framework.di import Provider
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from vertebra.framework._config import AppConfig
     from vertebra.framework.di import Scope
 
 __all__ = (
     "AutowireConfig",
     "AutowireLoader",
+    "AutowirePlugin",
 )
 
 
@@ -70,16 +74,18 @@ class AutowireLoader:
         self,
         app: Any,
         *,
-        service_scope: Scope = "singleton",
+        service_scope: Scope = "app",
     ) -> tuple[tuple[type[Any], ...], tuple[type[Any], ...]]:
         """Scan configured domain packages and register all services and controllers on app."""
         if not self._controllers and not self._services and self.config.domain_packages:
             self.scan()
-        container = getattr(app, "container", None)
-        if container is not None:
-            for svc_cls in self._services:
-                container.graph.register_type(svc_cls, scope=service_scope)
-            container.graph.compile()
+        if self._services:
+            extend_dependencies = getattr(app, "extend_dependencies", None)
+            if callable(extend_dependencies):
+                providers = [
+                    Provider(svc_cls, key=svc_cls, kind="type", scope=service_scope) for svc_cls in self._services
+                ]
+                extend_dependencies(providers)
         for ctrl_cls in self._controllers:
             if issubclass(ctrl_cls, Controller | Router):
                 app.register(ctrl_cls)
@@ -98,3 +104,54 @@ class AutowireLoader:
                 self._controllers.append(obj)
             elif obj.__name__.endswith(self.config.service_suffixes):
                 self._services.append(obj)
+
+
+class AutowirePlugin(InitPlugin):
+    """Init plugin scanning configured domain packages for controllers and services."""
+
+    __slots__ = ("_config", "_loader", "_scanned", "_service_scope", "_state_key")
+
+    def __init__(
+        self,
+        config: AutowireConfig | None = None,
+        *,
+        service_scope: Scope = "app",
+        state_key: str = "autowire_loader",
+    ) -> None:
+        """Initialize the autowire plugin with scanning configuration and service scope."""
+        self._config = config or AutowireConfig()
+        self._loader = AutowireLoader(self._config)
+        self._service_scope: Scope = service_scope
+        self._state_key = state_key
+        self._scanned = False
+
+    @property
+    def config(self) -> AutowireConfig:
+        """Return the autowire scanning configuration."""
+        return self._config
+
+    @property
+    def loader(self) -> AutowireLoader:
+        """Return the underlying startup autowire loader."""
+        return self._loader
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Scan configured domain packages and register discovered services and handlers."""
+        if (
+            self._config.domain_packages
+            and not self._scanned
+            and not self._loader.controllers
+            and not self._loader.services
+        ):
+            self._loader.scan()
+            self._scanned = True
+        for svc_cls in self._loader.services:
+            app_config.dependencies.setdefault(
+                svc_cls,
+                Provider(svc_cls, key=svc_cls, kind="type", scope=self._service_scope),
+            )
+        app_config.state[self._state_key] = self._loader
+        for ctrl_cls in self._loader.controllers:
+            if issubclass(ctrl_cls, Controller | Router) and ctrl_cls not in app_config.route_handlers:
+                app_config.route_handlers.append(ctrl_cls)
+        return app_config

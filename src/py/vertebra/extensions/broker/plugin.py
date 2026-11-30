@@ -10,6 +10,9 @@ from vertebra.extensions.broker.transport import (
     BrokerConfig,
     SyncSHMBrokerTransport,
 )
+from vertebra.framework._config import AppConfig
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.telemetry.otel import DbPoolMetricSample
 
 if TYPE_CHECKING:
@@ -17,7 +20,7 @@ if TYPE_CHECKING:
     from vertebra.telemetry.otel import DbPoolRecorder
 
 
-class BrokerPlugin:
+class BrokerPlugin(InitPlugin):
     """Plugin managing shared database connection broker and statement cache."""
 
     def __init__(
@@ -76,19 +79,26 @@ class BrokerPlugin:
             self.otel_recorder.record_sample(sample)
         return sample
 
-    def on_app_init(self, app: Any) -> None:
-        """Hook called during application initialization."""
+    def on_app_init(self, app_config: Any) -> Any:
+        """Configure Vertebra AppConfig or host application with broker state and DI providers."""
         BrokerEngineDiscovery.register_installed()
         self._partition_id = self._transport.register_partition(
             self.name,
             pool_size=self.config.pool_size,
             max_overflow=self.config.max_overflow,
         )
-        target_state = getattr(app, "state", None)
+        target_state = getattr(app_config, "state", None)
         if isinstance(target_state, dict):
+            self.install_state(target_state)
             target_state["db_broker"] = self._transport
             target_state["db_broker_plugin"] = self
+            if self.zpages is None and "zpages" in target_state:
+                zpages = target_state["zpages"]
+                if zpages is not None and callable(getattr(zpages, "register_broker", None)):
+                    self._register_zpages(zpages)
         elif target_state is not None:
+            setattr(target_state, self.config.state_key, self._transport)
+            setattr(target_state, self.config.metrics_state_key, self._transport.metrics())
             target_state.db_broker = self._transport
             target_state.db_broker_plugin = self
             if self.zpages is None and hasattr(target_state, "zpages"):
@@ -96,18 +106,36 @@ class BrokerPlugin:
                 if zpages is not None:
                     self._register_zpages(zpages)
 
-        dependencies = getattr(app, "dependencies", None)
+        dependencies = getattr(app_config, "dependencies", None)
         if isinstance(dependencies, dict):
             transport = self._transport
-
-            def provide_broker() -> Any:
-                return transport
 
             def provide_broker_metrics() -> Any:
                 return transport.metrics()
 
-            dependencies.setdefault(self.config.state_key, provide_broker)
-            dependencies.setdefault(self.config.metrics_state_key, provide_broker_metrics)
+            if isinstance(app_config, AppConfig):
+                dependencies.setdefault(
+                    self.config.state_key,
+                    Provider.value(transport, key=self.config.state_key, scope="app"),
+                )
+                dependencies.setdefault(
+                    self.config.metrics_state_key,
+                    Provider(
+                        provide_broker_metrics,
+                        key=self.config.metrics_state_key,
+                        scope="handler",
+                        use_cache=False,
+                    ),
+                )
+            else:
+
+                def provide_broker() -> Any:
+                    return transport
+
+                dependencies.setdefault(self.config.state_key, provide_broker)
+                dependencies.setdefault(self.config.metrics_state_key, provide_broker_metrics)
+
+        return app_config
 
     def _resolve_pool_metrics(self, m: Any) -> Any:
         pool_m = m.pools.get(self.name)

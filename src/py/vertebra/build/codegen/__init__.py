@@ -1,89 +1,93 @@
 """Unified multi-target schema, TypeScript, and RPC codegen package for Vertebra."""
 
-from vertebra.build._config import (
-    CODEGEN_SCHEMA_TARGETS,
-    DEFAULT_CODEGEN_TARGETS,
-    normalize_codegen_targets,
-)
-from vertebra.build.codegen._emitter import SchemaEmitter
-from vertebra.build.codegen._extractor import TypeExtractor
-from vertebra.build.codegen._ir import (
-    AnnotatedType,
-    ArrayType,
-    GenericType,
-    LiteralType,
-    NamedTypeRef,
-    ObjectType,
-    PrimitiveType,
-    RawType,
-    StreamType,
-    TupleType,
-    TypeNode,
-    UnionType,
-    UnknownType,
-)
-from vertebra.build.codegen._json_schema import (
-    ParameterResolution,
-    json_schema_to_type_node,
-    resolve_parameter_node,
-)
-from vertebra.build.codegen._manifest import ManifestGenerator
-from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
-from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript, render_routes_ts
-from vertebra.build.codegen._watch import (
-    CodegenWatcher,
-    HmrEventRouter,
-    HmrNotifier,
-    classify_file,
-)
-from vertebra.build.codegen.markers import (
-    Body,
-    BodyMarker,
-    Dependency,
-    FromBody,
-    FromCookie,
-    FromHeader,
-    FromPath,
-    FromQuery,
-    JSONBody,
-    LocationMarker,
-    MsgPackBody,
-    MultipartBody,
-    NamedDependency,
-    NamedDependencyMarker,
-    Parameter,
-    ParameterLocation,
-    ParameterMarker,
-    Provide,
-    SkipValidation,
-    SkipValidationMarker,
-    URLEncodedBody,
-)
-from vertebra.build.codegen.openapi import OpenAPIGenerator
-from vertebra.build.codegen.plugin import (
-    CODEGEN_STATE_KEY,
-    CodegenConfig,
-    CodegenPlugin,
-)
-from vertebra.build.codegen.procedures import (
-    ProcedureClientGenerator,
-    ProcedureInfo,
-    ProcedureParam,
-    ProcedureRegistry,
-    get_procedure_registry,
-    procedure,
-)
-from vertebra.build.codegen.protobuf import (
-    ProtobufGenerator,
-    ProtobufParser,
-    ProtoFieldSpec,
-    ProtoMessageSpec,
-    ProtoMethodSpec,
-    ProtoServiceSpec,
-    ProtoSpec,
-)
-from vertebra.build.codegen.valibot import ValibotGenerator
-from vertebra.build.codegen.zod import ZodGenerator
+from typing import TYPE_CHECKING
+
+from vertebra.utils.module_loader import lazy_exports
+
+if TYPE_CHECKING:
+    from vertebra.build._config import (
+        CODEGEN_SCHEMA_TARGETS,
+        DEFAULT_CODEGEN_TARGETS,
+        normalize_codegen_targets,
+    )
+    from vertebra.build.codegen._emitter import SchemaEmitter
+    from vertebra.build.codegen._extractor import TypeExtractor
+    from vertebra.build.codegen._ir import (
+        AnnotatedType,
+        ArrayType,
+        GenericType,
+        LiteralType,
+        NamedTypeRef,
+        ObjectType,
+        PrimitiveType,
+        RawType,
+        StreamType,
+        TupleType,
+        TypeNode,
+        UnionType,
+        UnknownType,
+    )
+    from vertebra.build.codegen._json_schema import (
+        ParameterResolution,
+        json_schema_to_type_node,
+        resolve_parameter_node,
+    )
+    from vertebra.build.codegen._manifest import ManifestGenerator
+    from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
+    from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript, render_routes_ts
+    from vertebra.build.codegen._watch import (
+        CodegenWatcher,
+        HmrEventRouter,
+        HmrNotifier,
+        classify_file,
+    )
+    from vertebra.build.codegen.markers import (
+        Body,
+        BodyMarker,
+        Dependency,
+        FromBody,
+        FromCookie,
+        FromHeader,
+        FromPath,
+        FromQuery,
+        JSONBody,
+        LocationMarker,
+        MsgPackBody,
+        MultipartBody,
+        NamedDependency,
+        Parameter,
+        ParameterLocation,
+        ParameterMarker,
+        SkipValidation,
+        SkipValidationMarker,
+        TypeDependency,
+        URLEncodedBody,
+    )
+    from vertebra.build.codegen.openapi import OpenAPIGenerator
+    from vertebra.build.codegen.plugin import (
+        CODEGEN_STATE_KEY,
+        CodegenConfig,
+        CodegenPlugin,
+    )
+    from vertebra.build.codegen.procedures import (
+        ProcedureClientGenerator,
+        ProcedureInfo,
+        ProcedureParam,
+        ProcedureRegistry,
+        get_procedure_registry,
+        procedure,
+    )
+    from vertebra.build.codegen.protobuf import (
+        ProtobufGenerator,
+        ProtobufParser,
+        ProtoFieldSpec,
+        ProtoMessageSpec,
+        ProtoMethodSpec,
+        ProtoServiceSpec,
+        ProtoSpec,
+    )
+    from vertebra.build.codegen.valibot import ValibotGenerator
+    from vertebra.build.codegen.zod import ZodGenerator
 
 __all__ = (
     "CODEGEN_SCHEMA_TARGETS",
@@ -112,7 +116,6 @@ __all__ = (
     "MsgPackBody",
     "MultipartBody",
     "NamedDependency",
-    "NamedDependencyMarker",
     "NamedTypeRef",
     "ObjectType",
     "OpenAPIGenerator",
@@ -132,7 +135,6 @@ __all__ = (
     "ProtoSpec",
     "ProtobufGenerator",
     "ProtobufParser",
-    "Provide",
     "RawType",
     "RouteCollector",
     "RouteMetadata",
@@ -141,6 +143,7 @@ __all__ = (
     "SkipValidationMarker",
     "StreamType",
     "TupleType",
+    "TypeDependency",
     "TypeExtractor",
     "TypeNode",
     "TypeScriptGenerator",
@@ -158,3 +161,78 @@ __all__ = (
     "render_routes_ts",
     "resolve_parameter_node",
 )
+
+_EXPORTS: dict[str, str] = {
+    "CODEGEN_SCHEMA_TARGETS": "vertebra.build._config",
+    "CODEGEN_STATE_KEY": "vertebra.build.codegen.plugin",
+    "DEFAULT_CODEGEN_TARGETS": "vertebra.build._config",
+    "AnnotatedType": "vertebra.build.codegen._ir",
+    "ArrayType": "vertebra.build.codegen._ir",
+    "Body": "vertebra.build.codegen.markers",
+    "BodyMarker": "vertebra.build.codegen.markers",
+    "CodegenConfig": "vertebra.build.codegen.plugin",
+    "CodegenPlugin": "vertebra.build.codegen.plugin",
+    "CodegenWatcher": "vertebra.build.codegen._watch",
+    "Dependency": "vertebra.build.codegen.markers",
+    "FromBody": "vertebra.build.codegen.markers",
+    "FromCookie": "vertebra.build.codegen.markers",
+    "FromHeader": "vertebra.build.codegen.markers",
+    "FromPath": "vertebra.build.codegen.markers",
+    "FromQuery": "vertebra.build.codegen.markers",
+    "GenericType": "vertebra.build.codegen._ir",
+    "HmrEventRouter": "vertebra.build.codegen._watch",
+    "HmrNotifier": "vertebra.build.codegen._watch",
+    "JSONBody": "vertebra.build.codegen.markers",
+    "LiteralType": "vertebra.build.codegen._ir",
+    "LocationMarker": "vertebra.build.codegen.markers",
+    "ManifestGenerator": "vertebra.build.codegen._manifest",
+    "MsgPackBody": "vertebra.build.codegen.markers",
+    "MultipartBody": "vertebra.build.codegen.markers",
+    "NamedDependency": "vertebra.build.codegen.markers",
+    "NamedTypeRef": "vertebra.build.codegen._ir",
+    "ObjectType": "vertebra.build.codegen._ir",
+    "OpenAPIGenerator": "vertebra.build.codegen.openapi",
+    "Parameter": "vertebra.build.codegen.markers",
+    "ParameterLocation": "vertebra.build.codegen.markers",
+    "ParameterMarker": "vertebra.build.codegen.markers",
+    "ParameterResolution": "vertebra.build.codegen._json_schema",
+    "PrimitiveType": "vertebra.build.codegen._ir",
+    "ProcedureClientGenerator": "vertebra.build.codegen.procedures",
+    "ProcedureInfo": "vertebra.build.codegen.procedures",
+    "ProcedureParam": "vertebra.build.codegen.procedures",
+    "ProcedureRegistry": "vertebra.build.codegen.procedures",
+    "ProtoFieldSpec": "vertebra.build.codegen.protobuf",
+    "ProtoMessageSpec": "vertebra.build.codegen.protobuf",
+    "ProtoMethodSpec": "vertebra.build.codegen.protobuf",
+    "ProtoServiceSpec": "vertebra.build.codegen.protobuf",
+    "ProtoSpec": "vertebra.build.codegen.protobuf",
+    "ProtobufGenerator": "vertebra.build.codegen.protobuf",
+    "ProtobufParser": "vertebra.build.codegen.protobuf",
+    "RawType": "vertebra.build.codegen._ir",
+    "RouteCollector": "vertebra.build.codegen._metadata",
+    "RouteMetadata": "vertebra.build.codegen._metadata",
+    "SchemaEmitter": "vertebra.build.codegen._emitter",
+    "SkipValidation": "vertebra.build.codegen.markers",
+    "SkipValidationMarker": "vertebra.build.codegen.markers",
+    "StreamType": "vertebra.build.codegen._ir",
+    "TupleType": "vertebra.build.codegen._ir",
+    "TypeDependency": "vertebra.build.codegen.markers",
+    "TypeExtractor": "vertebra.build.codegen._extractor",
+    "TypeNode": "vertebra.build.codegen._ir",
+    "TypeScriptGenerator": "vertebra.build.codegen._typescript",
+    "URLEncodedBody": "vertebra.build.codegen.markers",
+    "UnionType": "vertebra.build.codegen._ir",
+    "UnknownType": "vertebra.build.codegen._ir",
+    "ValibotGenerator": "vertebra.build.codegen.valibot",
+    "ZodGenerator": "vertebra.build.codegen.zod",
+    "classify_file": "vertebra.build.codegen._watch",
+    "format_typescript": "vertebra.build.codegen._typescript",
+    "get_procedure_registry": "vertebra.build.codegen.procedures",
+    "json_schema_to_type_node": "vertebra.build.codegen._json_schema",
+    "normalize_codegen_targets": "vertebra.build._config",
+    "procedure": "vertebra.build.codegen.procedures",
+    "render_routes_ts": "vertebra.build.codegen._typescript",
+    "resolve_parameter_node": "vertebra.build.codegen._json_schema",
+}
+
+__getattr__, __dir__ = lazy_exports(__name__, _EXPORTS)

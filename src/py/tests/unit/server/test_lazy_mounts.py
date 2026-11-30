@@ -13,7 +13,7 @@ from click.testing import CliRunner
 from vertebra.cli import run as cli_run_mod
 from vertebra.cli._launch import ServerLaunchEnv
 from vertebra.cli.plugin_registry import ensure_vertebra_integration, enter_app_server_lifespan
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.server._dispatch import partition_batch
 from vertebra.server._mounts import (
     MOUNT_ENTRYPOINT_APP_PATH,
@@ -41,7 +41,7 @@ def test_app_mount_string_is_lazy_by_default_and_eager_when_requested(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify App.mount() defers importing string targets by default and resolves when lazy=False."""
+    """Verify Vertebra.mount() defers importing string targets by default and resolves when lazy=False."""
     monkeypatch.syspath_prepend(str(tmp_path))
     mod_name = _write_temp_mount_module(
         tmp_path,
@@ -61,7 +61,7 @@ def test_app_mount_string_is_lazy_by_default_and_eager_when_requested(
     )
     sys.modules.pop(mod_name, None)
 
-    app = App()
+    app = Vertebra()
     app.mount("/api", f"{mod_name}:asgi_app", protocol="asgi")
     app.mount("/legacy", f"{mod_name}:create_wsgi()", protocol="wsgi")
 
@@ -75,7 +75,7 @@ def test_app_mount_string_is_lazy_by_default_and_eager_when_requested(
     with enter_app_server_lifespan(app, native=True):
         assert mod_name not in sys.modules
 
-    eager_app = App()
+    eager_app = Vertebra()
     eager_app.mount("/legacy", f"{mod_name}:create_wsgi()", protocol="wsgi", lazy=False)
     assert mod_name in sys.modules
     assert callable(eager_app.mounts[0][1])
@@ -84,8 +84,8 @@ def test_app_mount_string_is_lazy_by_default_and_eager_when_requested(
 
 
 def test_app_mount_rejects_malformed_string_target_eagerly() -> None:
-    """Verify App.mount() rejects malformed import strings immediately even when lazy=True."""
-    app = App()
+    """Verify Vertebra.mount() rejects malformed import strings immediately even when lazy=True."""
+    app = Vertebra()
     with pytest.raises(ValueError, match="module:attr"):
         app.mount("/api", "not_a_valid_target", protocol="asgi")
 
@@ -117,7 +117,7 @@ def test_instantiate_mount_runners_resolves_mixed_lazy_asgi_wsgi_rsgi(
     )
     sys.modules.pop(mod_name, None)
 
-    app = App()
+    app = Vertebra()
     app.mount("/api", f"{mod_name}:asgi_app", protocol="asgi")
     app.mount("/legacy", f"{mod_name}:wsgi_app", protocol="wsgi")
     app.mount("/stream", f"{mod_name}:rsgi_app", protocol="rsgi")
@@ -210,14 +210,14 @@ def test_build_mounted_app_from_env_and_module_entrypoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify vertebra.server._mounts:app constructs a lazy composite App from VERTEBRA_MOUNTS."""
+    """Verify vertebra.server._mounts:app constructs a lazy composite Vertebra from VERTEBRA_MOUNTS."""
     monkeypatch.syspath_prepend(str(tmp_path))
     base_mod = _write_temp_mount_module(
         tmp_path,
         "base_native_app_mod",
         (
-            "from vertebra.framework._app import App\n"
-            "app = App()\n"
+            "from vertebra.framework._app import Vertebra\n"
+            "app = Vertebra()\n"
             "@app.get('/health')\n"
             "def health() -> bytes:\n"
             "    return b'ok'\n"
@@ -245,7 +245,7 @@ def test_build_mounted_app_from_env_and_module_entrypoint(
     monkeypatch.setenv("VERTEBRA_BASE_APP", env["VERTEBRA_BASE_APP"])
 
     composite = import_app(MOUNT_ENTRYPOINT_APP_PATH)
-    assert isinstance(composite, App)
+    assert isinstance(composite, Vertebra)
     assert len(composite.routes) == 1
     assert composite.mounts == (
         ("/api", "unloaded_api_mod:app", "asgi"),
@@ -255,7 +255,7 @@ def test_build_mounted_app_from_env_and_module_entrypoint(
     assert "unloaded_wsgi_mod" not in sys.modules
 
     standalone = build_mounted_app_from_env({"VERTEBRA_MOUNTS": env["VERTEBRA_MOUNTS"]})
-    assert isinstance(standalone, App)
+    assert isinstance(standalone, Vertebra)
     assert standalone.mounts == (
         ("/api", "unloaded_api_mod:app", "asgi"),
         ("/legacy", "unloaded_wsgi_mod:app", "wsgi"),

@@ -33,7 +33,7 @@ from tools.benchmarks.apps.data_wsgi import (
     wsgi_app,
 )
 
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.utils.serializers import decode_json
 
 
@@ -446,12 +446,12 @@ def test_wsgi_data_routes_and_object_storage() -> None:
     ],
 )
 def test_vertebra_gateway_wrappers_mount_protocols(
-    app_instance: App,
+    app_instance: Vertebra,
     expected_protocol: str,
     raw_callable: Any,
 ) -> None:
-    """Verify module-level Vertebra App wrappers mount the expected protocol at root."""
-    assert isinstance(app_instance, App)
+    """Verify module-level Vertebra wrappers mount the expected protocol at root."""
+    assert isinstance(app_instance, Vertebra)
     assert callable(raw_callable)
     assert len(app_instance.mounts) == 1
     prefix, mounted_app, protocol = app_instance.mounts[0]
@@ -477,7 +477,7 @@ def test_vertebra_gateway_factories_accept_custom_backend(
     try:
         backend.put_object_sync("custom-key", b"injected-payload")
         app_instance = factory(backend)
-        assert isinstance(app_instance, App)
+        assert isinstance(app_instance, Vertebra)
         assert len(app_instance.mounts) == 1
         mounted_callable = app_instance.mounts[0][1]
         assert app_instance.mounts[0][2] == expected_protocol

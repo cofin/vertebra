@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
-from typing import TYPE_CHECKING, Any, Literal, cast
+import threading
+import types
+import typing
+from typing import TYPE_CHECKING, Any, Literal, Union, cast, get_args, get_origin
 
 import msgspec
 
+from vertebra._vertebra import Request
 from vertebra.framework.di import (
-    Container,
-    ParamBinding,
+    DependencyBinding,
+    DependencyKey,
+    DIContext,
+    DIRegistrationError,
+    DIRegistry,
+    MissingProviderError,
+    Provider,
+    coerce_dependencies,
     inspect_callable_bindings,
 )
 from vertebra.utils.module_loader import ensure_module
@@ -26,6 +36,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 __all__ = (
+    "DependencyInput",
     "Procedure",
     "ProcedureKind",
     "ProcedureRouter",
@@ -35,6 +46,7 @@ __all__ = (
 )
 
 type ProcedureKind = Literal["query", "mutation", "subscription"]
+type DependencyInput = Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None
 
 
 class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -45,8 +57,15 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     fn: Callable[..., Any]
     input_type: type[Any] | None = None
     output_type: type[Any] | None = None
-    dependencies: dict[str, Any] = msgspec.field(default_factory=dict)
+    dependencies: dict[DependencyKey, Provider] = msgspec.field(default_factory=dict)
     guards: tuple[Callable[..., Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        """Normalize declared dependencies into a key-to-Provider dictionary."""
+        if self.dependencies:
+            msgspec.structs.force_setattr(self, "dependencies", coerce_dependencies(self.dependencies))
+        elif not isinstance(self.dependencies, dict):
+            msgspec.structs.force_setattr(self, "dependencies", {})
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Invoke the underlying procedure function directly."""
@@ -56,11 +75,11 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         self,
         *,
         fn: Callable[..., Any] | None = None,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
     ) -> Procedure:
         """Return a copy of this Procedure with merged parent dependencies, guards, or bound callable."""
-        merged_deps = dict(dependencies) if dependencies else {}
+        merged_deps = coerce_dependencies(dependencies)
         merged_deps.update(self.dependencies)
         merged_guards = (*tuple(guards or ()), *self.guards)
         return Procedure(
@@ -81,10 +100,11 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         name: str | None = None,
         input_type: type[Any] | None = None,
         output_type: type[Any] | None = None,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
     ) -> Callable[[Callable[..., Any]], Procedure]:
         """Construct a decorator returning a typed Procedure."""
+        coerced_deps = coerce_dependencies(dependencies)
 
         def _dec(fn: Callable[..., Any]) -> Procedure:
             inferred_in, inferred_out = _infer_procedure_types(fn, input_type, output_type)
@@ -94,7 +114,7 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 fn=fn,
                 input_type=inferred_in,
                 output_type=inferred_out,
-                dependencies=dict(dependencies) if dependencies else {},
+                dependencies=dict(coerced_deps),
                 guards=tuple(guards) if guards else (),
             )
 
@@ -104,22 +124,37 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 class ProcedureRouter:
     """Registry and dispatcher for typed RPC procedures with hierarchical DI and guards."""
 
-    __slots__ = ("_container", "_dependencies", "_guards", "_prefix", "_procedures")
+    __slots__ = (
+        "_app_di_context",
+        "_dependencies",
+        "_di_registry",
+        "_guards",
+        "_lock",
+        "_owned_app_context",
+        "_prefix",
+        "_procedures",
+        "_registry_cache",
+    )
 
     def __init__(
         self,
         *,
         prefix: str = "/_rpc",
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        container: Container | None = None,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
     ) -> None:
-        """Initialize router with URL prefix, optional dependencies, and guards."""
+        """Initialize router with URL prefix, optional dependencies, guards, and DI runtime."""
         self._prefix = prefix.rstrip("/") or "/_rpc"
-        self._dependencies: dict[str, Any] = dict(dependencies) if dependencies else {}
+        self._dependencies: dict[DependencyKey, Provider] = coerce_dependencies(dependencies)
         self._guards: tuple[Callable[..., Any], ...] = tuple(guards) if guards else ()
-        self._container = container
+        self._di_registry: DIRegistry | None = di_registry
+        self._app_di_context: DIContext | None = app_di_context
+        self._owned_app_context: DIContext | None = None
+        self._lock: threading.Lock = threading.Lock()
         self._procedures: dict[str, Procedure] = {}
+        self._registry_cache: dict[str, tuple[Procedure, DIRegistry | None, DIRegistry]] = {}
 
     @property
     def prefix(self) -> str:
@@ -127,7 +162,7 @@ class ProcedureRouter:
         return self._prefix
 
     @property
-    def dependencies(self) -> dict[str, Any]:
+    def dependencies(self) -> dict[DependencyKey, Provider]:
         """Return router-level dependency providers."""
         return dict(self._dependencies)
 
@@ -140,6 +175,24 @@ class ProcedureRouter:
     def procedures(self) -> dict[str, Procedure]:
         """Return registered procedures keyed by name."""
         return dict(self._procedures)
+
+    @property
+    def di_registry(self) -> DIRegistry | None:
+        """Return the optional base DIRegistry attached to this router."""
+        return self._di_registry
+
+    @property
+    def app_di_context(self) -> DIContext | None:
+        """Return the optional external app-scoped DIContext attached to this router."""
+        return self._app_di_context
+
+    async def aclose(self) -> None:
+        """Close any router-owned app-scoped DIContext and unwind its teardowns."""
+        with self._lock:
+            owned = self._owned_app_context
+            self._owned_app_context = None
+        if owned is not None:
+            await owned.aclose()
 
     def register(self, target: Any) -> Any:
         """Register a Procedure, ProcedureRouter, or Controller with procedure methods."""
@@ -161,6 +214,8 @@ class ProcedureRouter:
         """Bind router-level dependencies and guards to a Procedure and store it."""
         bound = proc.with_context(dependencies=self._dependencies, guards=self._guards)
         self._procedures[bound.name] = bound
+        with self._lock:
+            self._registry_cache.pop(bound.name, None)
         return bound
 
     def query(
@@ -169,7 +224,7 @@ class ProcedureRouter:
         name: str | None = None,
         input_type: type[Any] | None = None,
         output_type: type[Any] | None = None,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
     ) -> Callable[[Callable[..., Any]], Procedure]:
         """Decorator defining and registering a query procedure on this router."""
@@ -193,7 +248,7 @@ class ProcedureRouter:
         name: str | None = None,
         input_type: type[Any] | None = None,
         output_type: type[Any] | None = None,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
     ) -> Callable[[Callable[..., Any]], Procedure]:
         """Decorator defining and registering a mutation procedure on this router."""
@@ -217,7 +272,7 @@ class ProcedureRouter:
         name: str | None = None,
         input_type: type[Any] | None = None,
         output_type: type[Any] | None = None,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
     ) -> Callable[[Callable[..., Any]], Procedure]:
         """Decorator defining and registering a subscription procedure on this router."""
@@ -235,15 +290,50 @@ class ProcedureRouter:
 
         return _decorator
 
+    def _compile_procedure_registry(
+        self,
+        proc: Procedure,
+        base_registry: DIRegistry | None,
+    ) -> DIRegistry:
+        """Build or retrieve a cached frozen per-procedure DIRegistry merged with Request seed."""
+        cacheable = base_registry is None or base_registry.is_frozen
+        if cacheable:
+            cached = self._registry_cache.get(proc.name)
+            if cached is not None and cached[0] is proc and cached[1] is base_registry:
+                return cached[2]
+
+        merged = base_registry.merge() if base_registry is not None else DIRegistry()
+        if Request not in merged.providers and "request" in merged.scopes:
+            merged.register_seed(Request, scope="request")
+        if proc.dependencies:
+            merged.register_many(proc.dependencies)
+        merged.freeze()
+
+        if cacheable:
+            with self._lock:
+                self._registry_cache[proc.name] = (proc, base_registry, merged)
+        return merged
+
+    def _ensure_owned_app_context(self, registry: DIRegistry) -> DIContext:
+        """Lazily initialize and return the router-owned app-scoped DIContext."""
+        existing = self._owned_app_context
+        if existing is not None:
+            return existing
+        with self._lock:
+            if self._owned_app_context is None:
+                self._owned_app_context = DIContext(registry, "app")
+            return self._owned_app_context
+
     async def call(
         self,
         name: str,
         payload: Any = None,
         *,
         request: Any = None,
-        container: Container | None = None,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
     ) -> Any:
-        """Invoke a registered procedure by name with guard enforcement and dependency injection."""
+        """Invoke a registered procedure by name with guard enforcement and DI v3 resolution."""
         if name not in self._procedures:
             msg = f"Unknown RPC procedure: {name!r}"
             raise KeyError(msg)
@@ -255,40 +345,84 @@ class ProcedureRouter:
                 await guard_res
 
         coerced_payload = _coerce_procedure_payload(payload, proc.input_type, request=request)
-        base_container = container or self._container
-        active_container = (
-            base_container.create_child(proc.dependencies)
-            if base_container is not None
-            else (Container(proc.dependencies) if proc.dependencies else None)
+        provided_app_ctx = app_di_context if app_di_context is not None else self._app_di_context
+        base_registry = (
+            di_registry
+            if di_registry is not None
+            else (
+                self._di_registry
+                if self._di_registry is not None
+                else (provided_app_ctx.registry if provided_app_ctx is not None else None)
+            )
         )
+        proc_registry = self._compile_procedure_registry(proc, base_registry)
+        bindings = proc_registry.resolve_callable_bindings(proc.fn)
 
-        bindings = inspect_callable_bindings(proc.fn)
         if not bindings:
             res = proc.fn() if coerced_payload is None else proc.fn(coerced_payload)
             if inspect.isawaitable(res):
                 res = await res
             return res
 
-        if active_container is None:
-            res = proc.fn() if coerced_payload is None else proc.fn(coerced_payload)
-            if inspect.isawaitable(res):
-                res = await res
-            return res
+        active_app_ctx: DIContext | None
+        if provided_app_ctx is not None:
+            proc_registry.check_divergence(provided_app_ctx.registry, shared_scopes=(provided_app_ctx.scope,))
+            active_app_ctx = provided_app_ctx
+        elif "app" in proc_registry.scopes and any(
+            provider.scope == "app" for provider in proc_registry.providers.values()
+        ):
+            active_app_ctx = self._ensure_owned_app_context(proc_registry)
+        else:
+            active_app_ctx = None
 
-        async with active_container.scope(request=request) as req_scope:
+        req_seeds: dict[DependencyKey, Any] | None = {Request: request} if request is not None else None
+        async with (
+            DIContext(proc_registry, "request", parent=active_app_ctx, seeds=req_seeds) as req_ctx,
+            DIContext(proc_registry, "handler", parent=req_ctx) as handler_ctx,
+        ):
             kwargs: dict[str, Any] = {}
             payload_bound = False
             for binding in bindings:
-                dep_key = active_container.graph.resolve_param_key(binding, auto_register_explicit=True)
-                if dep_key is not None and dep_key in active_container.graph.providers:
-                    kwargs[binding.name] = await req_scope.resolve(dep_key)
-                elif not payload_bound and coerced_payload is not None:
+                if binding.is_variadic:
+                    continue
+                if binding.marker is not None:
+                    dep_key = binding.dependency_key
+                    if dep_key is None:
+                        if binding.has_default:
+                            kwargs[binding.name] = binding.default
+                            continue
+                        msg = (
+                            f"Procedure {proc.name!r} parameter {binding.name!r} "
+                            "declares a TypeDependency marker without a concrete type annotation"
+                        )
+                        raise DIRegistrationError(msg)
+                    if dep_key in proc_registry.providers:
+                        kwargs[binding.name] = await handler_ctx.solve(dep_key)
+                    elif binding.has_default:
+                        kwargs[binding.name] = binding.default
+                    else:
+                        raise MissingProviderError(
+                            dep_key,
+                            consumer=f"procedure {proc.name!r} parameter {binding.name!r}",
+                        )
+                    continue
+
+                seed_key = _match_seed_key(binding.annotation, proc_registry.providers)
+                if seed_key is not None:
+                    if handler_ctx.has_seed(seed_key):
+                        kwargs[binding.name] = await handler_ctx.solve(seed_key)
+                    elif binding.has_default:
+                        kwargs[binding.name] = binding.default
+                    else:
+                        kwargs[binding.name] = await handler_ctx.solve(seed_key)
+                    continue
+
+                if not payload_bound and coerced_payload is not None:
                     kwargs[binding.name] = coerced_payload
                     payload_bound = True
-                elif request is not None and binding.name in ("request", "req"):
-                    kwargs[binding.name] = request
                 elif binding.has_default:
                     kwargs[binding.name] = binding.default
+
             res = proc.fn(**kwargs)
             if inspect.isawaitable(res):
                 res = await res
@@ -303,9 +437,10 @@ class ProcedureRouter:
         runtime_types: Mapping[str, type[msgspec.Struct]] | None = None,
         prefix: str | None = None,
         service_name: str | None = None,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
-        container: Container | None = None,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
     ) -> ProcedureRouter:
         """Create a ProcedureRouter populated from a .proto v3 schema and optional handler mapping."""
         protobuf_mod = ensure_module("vertebra.build.codegen.protobuf")
@@ -323,7 +458,8 @@ class ProcedureRouter:
             prefix=resolved_prefix,
             dependencies=dependencies,
             guards=guards,
-            container=container,
+            di_registry=di_registry,
+            app_di_context=app_di_context,
         )
 
         services_to_bind = (
@@ -373,7 +509,7 @@ def query(
     name: str | None = None,
     input_type: type[Any] | None = None,
     output_type: type[Any] | None = None,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
 ) -> Callable[[Callable[..., Any]], Procedure]:
     """Decorator registering a read-only query RPC procedure."""
@@ -392,7 +528,7 @@ def mutation(
     name: str | None = None,
     input_type: type[Any] | None = None,
     output_type: type[Any] | None = None,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
 ) -> Callable[[Callable[..., Any]], Procedure]:
     """Decorator registering a state-mutating mutation RPC procedure."""
@@ -411,7 +547,7 @@ def subscription(
     name: str | None = None,
     input_type: type[Any] | None = None,
     output_type: type[Any] | None = None,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
 ) -> Callable[[Callable[..., Any]], Procedure]:
     """Decorator registering a streaming subscription RPC procedure."""
@@ -425,6 +561,29 @@ def subscription(
     )
 
 
+def _unwrap_optional_type(annotation: Any) -> Any:
+    """Return the non-None member of a single-member Optional union, or the original annotation."""
+    origin = get_origin(annotation)
+    if origin is Union or origin is types.UnionType:
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(non_none) == 1:
+            return non_none[0]
+    return annotation
+
+
+def _match_seed_key(
+    annotation: Any,
+    providers: Mapping[DependencyKey, Provider],
+) -> DependencyKey | None:
+    """Match a bare type or Optional type annotation against registered seed providers."""
+    candidate = _unwrap_optional_type(annotation)
+    if isinstance(candidate, type):
+        provider = providers.get(candidate)
+        if provider is not None and provider.is_seed:
+            return candidate
+    return None
+
+
 def _infer_procedure_types(
     fn: Callable[..., Any],
     explicit_input: type[Any] | None,
@@ -434,28 +593,30 @@ def _infer_procedure_types(
     inferred_in = explicit_input
     inferred_out = explicit_output
     if inferred_in is None:
-        bindings: tuple[ParamBinding, ...] = inspect_callable_bindings(fn)
+        bindings: tuple[DependencyBinding, ...] = inspect_callable_bindings(fn)
         for binding in bindings:
-            if (
-                not binding.is_explicit_inject
-                and inspect.isclass(binding.annotation)
-                and (
-                    issubclass(binding.annotation, msgspec.Struct)
-                    or dataclasses.is_dataclass(binding.annotation)
-                    or hasattr(binding.annotation, "__pydantic_validator__")
-                    or hasattr(binding.annotation, "__attrs_attrs__")
-                    or hasattr(binding.annotation, "FromString")
-                )
+            if binding.marker is not None or _unwrap_optional_type(binding.annotation) is Request:
+                continue
+            if inspect.isclass(binding.annotation) and (
+                issubclass(binding.annotation, msgspec.Struct)
+                or dataclasses.is_dataclass(binding.annotation)
+                or hasattr(binding.annotation, "__pydantic_validator__")
+                or hasattr(binding.annotation, "__attrs_attrs__")
+                or hasattr(binding.annotation, "FromString")
             ):
                 inferred_in = binding.annotation
                 break
     if inferred_out is None:
+        ret_ann: Any = inspect.Parameter.empty
         try:
-            sig = inspect.signature(fn)
-            if inspect.isclass(sig.return_annotation):
-                inferred_out = sig.return_annotation
-        except (TypeError, ValueError):
-            pass
+            ret_ann = typing.get_type_hints(fn, include_extras=True).get("return", inspect.Parameter.empty)
+        except Exception:
+            try:
+                ret_ann = inspect.signature(fn).return_annotation
+            except (TypeError, ValueError):
+                ret_ann = inspect.Parameter.empty
+        if inspect.isclass(ret_ann):
+            inferred_out = ret_ann
     return inferred_in, inferred_out
 
 

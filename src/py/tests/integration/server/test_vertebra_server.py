@@ -175,9 +175,9 @@ _HUB_FIXTURE_MODULE = """
 from vertebra._vertebra import TopicSubscription, sse_drain_detached, sse_open_topic, sse_publish
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_hub import scoped_topic
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 
-app = App()
+app = Vertebra()
 
 
 @app.get("/health")
@@ -405,7 +405,7 @@ from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 
 
 async def execute(message: Message, context_id: str | None, task_id: str) -> tuple[TaskStatus, tuple[Artifact, ...]]:
@@ -428,7 +428,7 @@ plugin = AgentPlugin(
     )
 )
 plugin.a2a_service.executor = execute
-app = App()
+app = Vertebra()
 
 
 @app.get("/health")

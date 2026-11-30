@@ -1,10 +1,13 @@
 """Unit tests for vertebra.build.codegen (Valibot, Zod, OpenAPI 3.1.0, Protobuf v3, @procedure, Litestar v2/v3 markers)."""
 
 from pathlib import Path
-from typing import Annotated
+from types import SimpleNamespace
+from typing import Annotated, Any
 
 import msgspec
+import pytest
 
+from vertebra import InitPlugin, Vertebra, get
 from vertebra.build.codegen import (
     Body,
     CodegenConfig,
@@ -346,3 +349,47 @@ def test_codegen_config_load_and_unified_plugin_emit_all(tmp_path: Path) -> None
     assert missing_cfg.output_dir == tmp_path / "missing" / ".vertebra/generated"
     assert missing_cfg.enable_zod is True
     assert missing_cfg.enable_valibot is False
+
+
+class _HostState:
+    """Minimal Litestar-style State container supporting update()."""
+
+    __slots__ = ("_store",)
+
+    def __init__(self) -> None:
+        self._store: dict[str, Any] = {}
+
+    def update(self, mapping: dict[str, Any]) -> None:
+        self._store.update(mapping)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._store[key]
+
+
+def test_codegen_plugin_registers_with_vertebra_app_config() -> None:
+    """Verify CodegenPlugin subclasses InitPlugin and installs state onto Vertebra AppConfig."""
+
+    @get("/hello")
+    def hello() -> dict[str, str]:
+        return {"message": "hello"}
+
+    plugin = CodegenPlugin()
+    assert isinstance(plugin, InitPlugin)
+
+    app = Vertebra(route_handlers=[hello], plugins=[plugin])
+    assert app.state["codegen"] is plugin.config
+    assert isinstance(app.state["codegen"], CodegenConfig)
+    assert app.plugins.get(CodegenPlugin) is plugin
+
+
+@pytest.mark.parametrize("state_kind", ["dict", "host_state"])
+def test_codegen_plugin_on_app_init_host_framework_compatibility(state_kind: str) -> None:
+    """Verify CodegenPlugin.on_app_init installs codegen config on dict and Litestar-like State objects."""
+    plugin = CodegenPlugin()
+    state: Any = {} if state_kind == "dict" else _HostState()
+    host_app_config = SimpleNamespace(state=state)
+
+    returned = plugin.on_app_init(host_app_config)
+
+    assert returned is host_app_config
+    assert host_app_config.state["codegen"] is plugin.config

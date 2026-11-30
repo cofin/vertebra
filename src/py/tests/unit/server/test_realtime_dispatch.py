@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from vertebra.framework import realtime_auth
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
@@ -326,9 +326,9 @@ def test_collect_realtime_mounts_recurses_into_nested_app() -> None:
     """Nested app prefixes join, import strings are skipped, and longer prefixes come first."""
     top = _mount(_fixed(None))
     nested = _mount(_fixed(None))
-    inner = App()
+    inner = Vertebra()
     inner.mount("/live", nested)
-    app = App()
+    app = Vertebra()
     app.mount("/rt", top)
     app.mount("/api/", inner)
     app.mount("/lazy", "tests.missing:app")
@@ -339,7 +339,7 @@ def test_served_realtime_mounts_skip_root_prefix() -> None:
     """A mount at ``/`` is never attached to the ingress, even when ``/`` is listed as served."""
     root = _mount(_fixed(None))
     live = _mount(_fixed(None))
-    app = App()
+    app = Vertebra()
     app.mount("/", root)
     app.mount("/live", live)
     assert served_realtime_mounts(app.mounts, frozenset({"/", "/live"})) == [("/live", live)]

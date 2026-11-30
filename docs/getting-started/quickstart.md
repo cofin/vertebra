@@ -9,7 +9,7 @@ Save this example as `app.py`.
 ```python
 import msgspec
 
-from vertebra import App, get, post
+from vertebra import Vertebra, get, post
 
 
 class CreateItemRequest(msgspec.Struct):
@@ -33,11 +33,11 @@ async def create_item(body: CreateItemRequest) -> ItemResponse:
     return ItemResponse(id=1, name=body.name, quantity=body.quantity)
 
 
-app = App(route_handlers=[health, create_item])
+app = Vertebra(route_handlers=[health, create_item])
 app.enable_docs()
 ```
 
-`get` and `post` declare handlers. The `App` call registers them and supplies the
+`get` and `post` declare handlers. The `Vertebra` call registers them and supplies the
 routing configuration. The `msgspec.Struct` types describe the JSON request and response.
 
 ## Run the server

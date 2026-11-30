@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 from tests.unit.shm_test_support import unique_shm_name
+from vertebra import InitPlugin, Vertebra
 from vertebra._vertebra import (
     BrokerEngineRegistry,
     DatabaseError,
@@ -55,6 +56,7 @@ from vertebra.extensions.broker.dbrpc import (
     encode_dbrpc_request,
     encode_dbrpc_response,
 )
+from vertebra.framework.di import DIContext, Provider
 from vertebra.server.platform import ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolRecorder
 from vertebra.utils.serializers import decode_json
@@ -176,6 +178,103 @@ def test_broker_plugin_zpages_integration() -> None:
     code, payload = zpages.handle_zpage("/debug/zpages/broker")
     data = decode_json(payload)
     assert data["brokers"]["default"]["active_leases"] == 0
+    plugin.transport.close()
+
+
+@pytest.mark.parametrize(
+    ("state_key", "metrics_key"),
+    [
+        ("db_broker", "db_broker_metrics"),
+        ("primary_broker", "primary_metrics"),
+    ],
+)
+def test_broker_plugin_vertebra_app_config_persists_di_and_state(state_key: str, metrics_key: str) -> None:
+    """Verify BrokerPlugin subclasses InitPlugin and persists state and DI providers onto Vertebra."""
+    cfg = BrokerConfig(state_key=state_key, metrics_state_key=metrics_key)
+    plugin = BrokerPlugin(config=cfg)
+    assert isinstance(plugin, InitPlugin)
+
+    try:
+        app = Vertebra(plugins=[plugin])
+
+        assert app.plugins.get(BrokerPlugin) is plugin
+        assert app.state[state_key] is plugin.transport
+        assert app.state["db_broker"] is plugin.transport
+        assert app.state["db_broker_plugin"] is plugin
+        assert isinstance(app.state[metrics_key], BrokerMetrics)
+
+        assert state_key in app.dependencies
+        assert metrics_key in app.dependencies
+        assert state_key in app.di_registry.providers
+        assert metrics_key in app.di_registry.providers
+        assert isinstance(app.di_registry.providers[state_key], Provider)
+        assert app.di_registry.providers[state_key].scope == "app"
+        assert isinstance(app.di_registry.providers[metrics_key], Provider)
+        assert app.di_registry.providers[metrics_key].scope == "handler"
+        assert app.di_registry.providers[metrics_key].use_cache is False
+        assert app.app_di_context is not None
+        assert app.app_di_context.solve_sync(state_key) is plugin.transport
+        with DIContext(app.di_registry, "handler", parent=app.app_di_context) as ctx:
+            assert isinstance(ctx.solve_sync(metrics_key), BrokerMetrics)
+    finally:
+        plugin.transport.close()
+
+
+def test_broker_plugin_preserves_existing_user_dependencies() -> None:
+    """Verify BrokerPlugin uses setdefault so user-defined DI providers under broker keys are preserved."""
+
+    def custom_broker() -> str:
+        return "custom-broker-instance"
+
+    def custom_metrics() -> str:
+        return "custom-metrics-snapshot"
+
+    plugin = BrokerPlugin()
+    try:
+        app = Vertebra(
+            dependencies={
+                "db_broker": custom_broker,
+                "db_broker_metrics": custom_metrics,
+            },
+            plugins=[plugin],
+        )
+
+        assert app.dependencies["db_broker"].dependency is custom_broker
+        assert app.dependencies["db_broker_metrics"].dependency is custom_metrics
+        assert app.di_registry.providers["db_broker"].dependency is custom_broker
+        assert app.di_registry.providers["db_broker_metrics"].dependency is custom_metrics
+        with DIContext(app.di_registry, "handler", parent=app.app_di_context) as ctx:
+            assert ctx.solve_sync("db_broker") == "custom-broker-instance"
+            assert ctx.solve_sync("db_broker_metrics") == "custom-metrics-snapshot"
+    finally:
+        plugin.transport.close()
+
+
+def test_broker_plugin_host_framework_attribute_state_and_zpages() -> None:
+    """Verify BrokerPlugin.on_app_init supports attribute-based host state, zpages discovery, and returns host config."""
+    zpages = ZPagesRegistry()
+    cfg = BrokerConfig(state_key="custom_broker", metrics_state_key="custom_metrics")
+    plugin = BrokerPlugin(config=cfg)
+    mock_host_app = SimpleNamespace(state=SimpleNamespace(zpages=zpages), dependencies={})
+
+    try:
+        returned = plugin.on_app_init(mock_host_app)
+
+        assert returned is mock_host_app
+        assert mock_host_app.state.db_broker is plugin.transport
+        assert mock_host_app.state.db_broker_plugin is plugin
+        assert mock_host_app.state.custom_broker is plugin.transport
+        assert isinstance(mock_host_app.state.custom_metrics, BrokerMetrics)
+        assert mock_host_app.dependencies["custom_broker"]() is plugin.transport
+        assert isinstance(mock_host_app.dependencies["custom_metrics"](), BrokerMetrics)
+
+        code, payload = zpages.handle_zpage("/debug/zpages/broker")
+        assert code == 200
+        data = decode_json(payload)
+        assert data["status"] == "ok"
+        assert "default" in data["brokers"]
+    finally:
+        plugin.transport.close()
 
 
 @pytest.mark.parametrize(

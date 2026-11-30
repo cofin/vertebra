@@ -22,14 +22,14 @@ _WASM = b"\x00asm\x01\x00\x00\x00"
 
 
 def test_dev_dispatch_receives_the_ready_scoped_vite_frontend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pass a known, ready loopback upstream and the App policy to the actual dev launcher."""
+    """Pass a known, ready loopback upstream and the Vertebra policy to the actual dev launcher."""
     dev = importlib.import_module("vertebra.cli.dev")
     (tmp_path / "pyproject.toml").write_text(
         '[tool.vertebra]\nentry = "src/app.ts"\nbundler = "vite"\ndev-port = 5191\n',
     )
     (tmp_path / "wasm_app.py").write_text(
-        "from vertebra import App, CrossOriginIsolationPolicy\n"
-        "app = App(cross_origin_isolation=CrossOriginIsolationPolicy(mode='require-corp', frontend_prefix='/site'))\n"
+        "from vertebra import CrossOriginIsolationPolicy, Vertebra\n"
+        "app = Vertebra(cross_origin_isolation=CrossOriginIsolationPolicy(mode='require-corp', frontend_prefix='/site'))\n"
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))

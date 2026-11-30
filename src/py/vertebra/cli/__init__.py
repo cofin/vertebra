@@ -47,6 +47,7 @@ def _build_cli() -> Any:
     build_mod = ensure_module("vertebra.cli.build")
     dev_mod = ensure_module("vertebra.cli.dev")
     init_mod = ensure_module("vertebra.cli.init")
+    inspect_mod = ensure_module("vertebra.cli.inspect_cmd")
     js_mod = ensure_module("vertebra.cli.js")
     run_mod = ensure_module("vertebra.cli.run")
     workers_mod = ensure_module("vertebra.cli.workers")
@@ -83,10 +84,12 @@ def _build_cli() -> Any:
     root_cli.add_command(dev_mod.dev)
     root_cli.add_command(js_mod.js)
     root_cli.add_command(init_mod.init)
+    root_cli.add_command(inspect_mod.info)
+    root_cli.add_command(inspect_mod.routes)
+    root_cli.add_command(inspect_mod.schema)
     root_cli.add_command(ai_mod.ai)
     root_cli.add_command(workers_mod.workers)
     root_cli.add_command(build_mod.build, name="build")
-    plugin_registry.discover_entry_point_commands(root_cli)
     return root_cli
 
 

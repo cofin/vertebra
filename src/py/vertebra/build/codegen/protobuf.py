@@ -419,7 +419,7 @@ class ProtobufGenerator(SchemaEmitter):
         return "\n\n".join(blocks).strip() + "\n"
 
     def generate_from_app(self, app: Any) -> str:
-        """Extract all routes and procedures from an App or ProcedureRouter and render a .proto v3 schema."""
+        """Extract all routes and procedures from a Vertebra app or ProcedureRouter and render a .proto v3 schema."""
         raw_routes = RouteCollector().collect(app)
         proc_routes = _extract_procedure_routes(app)
         proc_names = {r.handler_name for r in proc_routes}
@@ -589,7 +589,7 @@ class ProtobufGenerator(SchemaEmitter):
 
 
 def _extract_procedure_routes(app: Any) -> list[RouteMetadata]:
-    """Extract RouteMetadata from ProcedureRouter instances attached to an App or passed directly."""
+    """Extract RouteMetadata from ProcedureRouter instances attached to a Vertebra app or passed directly."""
     routers: list[Any] = []
     if hasattr(app, "procedures") and hasattr(app, "prefix"):
         routers.append(app)

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from django.tasks.backends.base import BaseTaskBackend as _BaseTaskBackend
     from django.tasks.base import TaskError
 
-    from vertebra.framework.di import Container
+    from vertebra.framework.di import DIContext, DIRegistry
     from vertebra.framework.queues.base import TaskLane
 else:
     _BaseTaskBackend = _tasks_backend_mod.BaseTaskBackend if _tasks_backend_mod is not None else object
@@ -90,12 +90,17 @@ class TaskBackend(_BaseTaskBackend):
             ensure_module("django.tasks.backends.base", package="django")
         params_dict = dict(params or {})
         super().__init__(alias=alias, params=params_dict)
-        self._container: Container | None = self.options.get("container")
+        self._di_registry: DIRegistry | None = self.options.get("di_registry")
+        self._app_di_context: DIContext | None = self.options.get("app_di_context")
         if "queue_service" in self.options:
             self._queue_service: QueueService = self.options["queue_service"]
         else:
             backend_url = self.options.get("BACKEND_URL", "memory://")
-            self._queue_service = QueueService(QueueConfig(backend_url=backend_url), container=self._container)
+            self._queue_service = QueueService(
+                QueueConfig(backend_url=backend_url),
+                di_registry=self._di_registry,
+                app_di_context=self._app_di_context,
+            )
         self._registered_callables: dict[str, Callable[..., Any]] = {}
         with _RESULTS_LOCK:
             if alias not in _SHARED_RESULTS:
@@ -108,9 +113,14 @@ class TaskBackend(_BaseTaskBackend):
         return self._queue_service
 
     @property
-    def container(self) -> Container | None:
-        """Return the bound DI Container if configured."""
-        return self._container
+    def di_registry(self) -> DIRegistry | None:
+        """Return the bound DI registry if configured."""
+        return self._di_registry
+
+    @property
+    def app_di_context(self) -> DIContext | None:
+        """Return the bound application DI context if configured."""
+        return self._app_di_context
 
     def task(self, name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Decorator to register a callable for testing or manual dispatch."""
@@ -309,29 +319,56 @@ class TaskBackend(_BaseTaskBackend):
                 if worker_id not in record.worker_ids:
                     record.worker_ids.append(worker_id)
 
-    def run_next(self, *, worker_id: str = "worker", container: Container | None = None) -> Any:
+    def run_next(
+        self,
+        *,
+        worker_id: str = "worker",
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
+    ) -> Any:
         """Synchronously execute the next queued task and record its result."""
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.arun_next(worker_id=worker_id, container=container))
+            return asyncio.run(
+                self.arun_next(
+                    worker_id=worker_id,
+                    di_registry=di_registry,
+                    app_di_context=app_di_context,
+                )
+            )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(
                 asyncio.run,
-                self.arun_next(worker_id=worker_id, container=container),
+                self.arun_next(
+                    worker_id=worker_id,
+                    di_registry=di_registry,
+                    app_di_context=app_di_context,
+                ),
             ).result()
 
-    async def arun_next(self, *, worker_id: str = "worker", container: Container | None = None) -> Any:
+    async def arun_next(
+        self,
+        *,
+        worker_id: str = "worker",
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
+    ) -> Any:
         """Asynchronously execute the next queued task and record its result."""
         envelopes = await self._queue_service.backend.dequeue(["cpu", "io", "agent"], batch_size=1)
         if not envelopes:
             return None
         env = envelopes[0]
         self.update_task_running(env.task_id, worker_id=worker_id)
-        eff_container = container if container is not None else self._container
+        eff_registry = di_registry if di_registry is not None else self._di_registry
+        eff_app_ctx = app_di_context if app_di_context is not None else self._app_di_context
         try:
-            res = await self._queue_service.process_envelope(env, container=eff_container)
+            res = await self._queue_service.process_envelope(
+                env,
+                di_registry=eff_registry,
+                app_di_context=eff_app_ctx,
+            )
             self.update_task_success(env.task_id, result=res, worker_id=worker_id)
             return res
         except Exception as exc:

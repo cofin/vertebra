@@ -1,7 +1,7 @@
 """Vertebra Native data, cache, and object-storage benchmark application.
 
 Exposes standardized TechEmpower and object-storage endpoints over Vertebra's
-native ``App`` router backed by the shared ``DataBackend``.
+native ``Vertebra`` router backed by the shared ``DataBackend``.
 """
 
 from __future__ import annotations
@@ -14,7 +14,8 @@ from tools.benchmarks.apps._data_backend import (
     get_default_backend,
 )
 from vertebra._vertebra import Response
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
+from vertebra.framework.params import FromBody, FromPath
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = ("create_native_data_app", "native_data_app")
@@ -24,19 +25,19 @@ _TEXT_HEADERS: list[tuple[str, str]] = [("content-type", "text/plain")]
 _BINARY_HEADERS: list[tuple[str, str]] = [("content-type", "application/octet-stream")]
 
 
-def create_native_data_app(backend: DataBackend | None = None) -> App:
-    """Create a Vertebra native ``App`` wired to a pluggable ``DataBackend``.
+def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
+    """Create a native ``Vertebra`` app wired to a pluggable ``DataBackend``.
 
     Args:
         backend: Optional ``DataBackend`` instance. Uses the process-local
             default backend when omitted.
 
     Returns:
-        Configured ``App`` with TechEmpower data, cache, object-storage, and
+        Configured ``Vertebra`` app with TechEmpower data, cache, object-storage, and
         health endpoints plus a free-threading startup check.
     """
     resolved_backend = get_default_backend() if backend is None else backend
-    app = App()
+    app = Vertebra()
 
     @app.on_startup
     def _verify_free_threaded_startup() -> None:
@@ -84,7 +85,7 @@ def create_native_data_app(backend: DataBackend | None = None) -> App:
         return Response(200, payload, _BINARY_HEADERS)
 
     @app.put("/object/{key}")
-    async def put_object_endpoint(key: str, body: bytes = b"") -> Response:
+    async def put_object_endpoint(key: FromPath[str], body: FromBody[bytes] = b"") -> Response:
         """Store an object payload by key and return its persisted byte length."""
         size = await resolved_backend.put_object(key, body)
         return Response(200, encode_json_bytes({"key": key, "size": size}), _JSON_HEADERS)
@@ -97,4 +98,4 @@ def create_native_data_app(backend: DataBackend | None = None) -> App:
     return app
 
 
-native_data_app: App = create_native_data_app()
+native_data_app: Vertebra = create_native_data_app()

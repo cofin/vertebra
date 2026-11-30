@@ -11,13 +11,14 @@ import os
 import sys
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, cast
 
 import click
 import msgspec
 
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
+from vertebra.framework._plugins import CLIPlugin, CLIPluginProtocol
 from vertebra.server._realtime import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.utils.module_loader import import_app
 from vertebra.utils.serializers import decode_json, encode_json
@@ -56,31 +57,6 @@ _AUTODISCOVER_ATTRS: tuple[str, ...] = (
     "create_app",
     "make_app",
 )
-
-
-@runtime_checkable
-class CLIPluginProtocol(Protocol):
-    """Protocol implemented by plugins that contribute subcommands or overrides to the CLI."""
-
-    def on_cli_init(self, cli: click.Group) -> None:
-        """Register plugin subcommands or options on the root Click group."""
-        ...
-
-
-class CLIPlugin(CLIPluginProtocol):
-    """Base class for plugins that extend the Vertebra CLI and server lifespan."""
-
-    __slots__ = ()
-
-    def on_cli_init(self, cli: click.Group) -> None:
-        """Register or override commands on the root Click group."""
-        _ = cli
-
-    @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Iterator[None]:
-        """Wrap the supervised server lifecycle around ``app``."""
-        _ = app
-        yield
 
 
 class VertebraEnv(msgspec.Struct, frozen=True, gc=False):
@@ -163,7 +139,7 @@ class VertebraGroup(click.Group):
     """Click group that injects ``app``, ``env``, and ``ctx`` into plugin command callbacks."""
 
     _is_vertebra_cli: bool = True
-    group_class = type
+    group_class: type[click.Group] | type[type] | None = None
 
     def __init__(
         self,
@@ -174,6 +150,7 @@ class VertebraGroup(click.Group):
         """Initialize the VertebraGroup and wrap any initial commands for argument injection."""
         super().__init__(name=name, commands=commands, **attrs)
         self._registered_plugin_ids: set[int] = set()
+        self._loaded_entry_point_groups: set[str] = set()
         for cmd in self.commands.values():
             self._wrap_command_tree(cmd)
 
@@ -192,6 +169,9 @@ class VertebraGroup(click.Group):
             cmd.callback = _inject_cli_args(cmd.callback, command_params=cmd.params)
 
 
+VertebraGroup.group_class = VertebraGroup
+
+
 class VertebraExtensionGroup(VertebraGroup):
     """Root ``vtb`` Click group that lazily loads ``VertebraEnv`` and activates ``CLIPluginProtocol`` plugins."""
 
@@ -204,6 +184,9 @@ class VertebraExtensionGroup(VertebraGroup):
         """Initialize the root extension group."""
         super().__init__(name=name, commands=commands, **attrs)
         self._prepared: bool = False
+        self._entry_points_loaded: bool = False
+        self._app_load_error: Exception | None = None
+        self._app_load_target: str | None = None
 
     def make_context(
         self,
@@ -225,7 +208,13 @@ class VertebraExtensionGroup(VertebraGroup):
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
         """Prepare plugins and look up ``cmd_name``."""
         self._prepare(ctx)
-        return super().get_command(ctx, cmd_name)
+        cmd = super().get_command(ctx, cmd_name)
+        if cmd is None and self._app_load_error is not None:
+            raise CLIError(
+                f"Failed to load application {self._app_load_target!r}: {self._app_load_error}",
+                exit_code=EXIT_CONFIG_ERROR,
+            ) from self._app_load_error
+        return cmd
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """Prepare plugins and format CLI help output."""
@@ -233,21 +222,36 @@ class VertebraExtensionGroup(VertebraGroup):
         super().format_help(ctx, formatter)
 
     def _prepare(self, ctx: click.Context) -> None:
-        if self._prepared and isinstance(ctx.obj, VertebraEnv):
+        if not self._entry_points_loaded:
+            self._entry_points_loaded = True
+            discover_entry_point_commands(self)
+
+        env: VertebraEnv | None = ctx.obj if isinstance(ctx.obj, VertebraEnv) else None
+        if env is not None:
+            self._prepared = True
+            self._app_load_error = None
+            self._app_load_target = None
+            register_app_cli_plugins(self, env.app)
+            return
+
+        if ctx.meta.get("_vertebra_prepared"):
             return
         self._prepared = True
-        discover_entry_point_commands(self)
+        ctx.meta["_vertebra_prepared"] = True
+        self._app_load_error = None
+        self._app_load_target = None
 
         app_path = cast("str | None", ctx.params.get("app_path"))
         app_dir = cast("Path | None", ctx.params.get("app_dir"))
-        env: VertebraEnv | None = ctx.obj if isinstance(ctx.obj, VertebraEnv) else None
-
-        if env is None:
-            candidate_path = VertebraEnv.resolve_app_path(app_path, app_dir)
-            if candidate_path is not None:
-                with contextlib.suppress(Exception):
-                    env = VertebraEnv.from_env(candidate_path, app_dir)
-                    ctx.obj = env
+        candidate_path = VertebraEnv.resolve_app_path(app_path, app_dir)
+        if candidate_path is not None:
+            try:
+                env = VertebraEnv.from_env(candidate_path, app_dir)
+                ctx.obj = env
+            except Exception as exc:
+                self._app_load_error = exc
+                self._app_load_target = candidate_path
+                logger.debug("Deferred application load error for %r: %s", candidate_path, exc, exc_info=True)
 
         if env is not None:
             register_app_cli_plugins(self, env.app)
@@ -260,13 +264,26 @@ def discover_entry_point_commands(
 ) -> list[str]:
     """Load and attach Click commands or hooks exposed via Python package entry points."""
     registered: list[str] = []
+    loaded_groups: set[str] | None
+    if isinstance(cli_group, VertebraGroup):
+        loaded_groups = cli_group._loaded_entry_point_groups
+    elif hasattr(cli_group, "__dict__"):
+        loaded_groups = cli_group.__dict__.setdefault("_loaded_entry_point_groups", set())
+    else:
+        loaded_groups = None
+
+    if loaded_groups is not None:
+        if group in loaded_groups:
+            return registered
+        loaded_groups.add(group)
+
     try:
         eps = importlib.metadata.entry_points(group=group)
     except Exception:
         return registered
 
     for ep in eps:
-        with contextlib.suppress(Exception):
+        try:
             loaded = ep.load()
             if isinstance(loaded, click.Command):
                 cmd_name = loaded.name or ep.name
@@ -283,6 +300,9 @@ def discover_entry_point_commands(
                     if cmd_name not in cli_group.commands:
                         cli_group.add_command(result, name=cmd_name)
                 registered.append(ep.name)
+        except Exception as exc:
+            logger.warning("Failed to load CLI entry-point plugin %r from group %r: %s", ep.name, group, exc)
+            logger.debug("Entry-point plugin %r load traceback", ep.name, exc_info=True)
     return registered
 
 
@@ -317,7 +337,7 @@ def ensure_vertebra_integration(app: Any, *, native: bool = True) -> Any:
     if app is None:
         return None
 
-    if isinstance(app, App):
+    if isinstance(app, Vertebra):
         for _prefix, mounted_app, _protocol in app.mounts:
             if isinstance(mounted_app, str):
                 continue
@@ -378,7 +398,7 @@ def enter_app_server_lifespan(
     with contextlib.ExitStack() as stack:
         _enter_framework_lifespans(stack, resolved_app, app_path=resolved_path)
         offload_json = _extract_offload_config_json(resolved_app) or os.environ.get("VERTEBRA_OFFLOAD_CONFIG")
-        if isinstance(resolved_app, App):
+        if isinstance(resolved_app, Vertebra):
             offload_json = _attach_frontend_policy(resolved_app, offload_json)
             offload_json = _attach_realtime_mounts(resolved_app, offload_json)
         prev_offload = os.environ.get("VERTEBRA_OFFLOAD_CONFIG")
@@ -492,7 +512,16 @@ def _require_context_env(ctx: click.Context) -> VertebraEnv:
     root_ctx = ctx.find_root()
     app_path = cast("str | None", root_ctx.params.get("app_path"))
     app_dir = cast("Path | None", root_ctx.params.get("app_dir"))
-    env = VertebraEnv.from_env(app_path, app_dir)
+    resolved = VertebraEnv.resolve_app_path(app_path, app_dir)
+    try:
+        env = VertebraEnv.from_env(app_path, app_dir)
+    except CLIError:
+        raise
+    except Exception as exc:
+        raise CLIError(
+            f"Failed to load application {app_path or resolved!r}: {exc}",
+            exit_code=EXIT_CONFIG_ERROR,
+        ) from exc
     root_ctx.obj = env
     ctx.obj = env
     return env
@@ -580,7 +609,7 @@ def _enter_framework_lifespans(
     *,
     app_path: str | None = None,
 ) -> None:
-    if isinstance(app, App):
+    if isinstance(app, Vertebra):
         stack.enter_context(app.lifespan())
         for _prefix, mounted_app, _protocol in app.mounts:
             if isinstance(mounted_app, str):
@@ -614,7 +643,7 @@ def _enter_framework_lifespans(
                 stack.enter_context(cast("contextlib.AbstractContextManager[Any]", cm))
 
 
-def _attach_frontend_policy(app: App, raw: str | None) -> str | None:
+def _attach_frontend_policy(app: Vertebra, raw: str | None) -> str | None:
     policy = app.cross_origin_isolation
     key = "cross_origin_isolation"
     if policy.mode == "off" and (raw is None or key not in raw):
@@ -630,7 +659,7 @@ def _attach_frontend_policy(app: App, raw: str | None) -> str | None:
     return encode_json(config)
 
 
-def _attach_realtime_mounts(app: App, raw: str | None) -> str | None:
+def _attach_realtime_mounts(app: Vertebra, raw: str | None) -> str | None:
     """Add one ``realtime_mounts`` entry per mounted ``LiveStateTicketMount`` to the offload JSON.
 
     A mount at the root prefix ``/`` gets no entry and keeps serving its tickets and sockets over ASGI.
@@ -661,7 +690,7 @@ def _attach_realtime_mounts(app: App, raw: str | None) -> str | None:
 
 
 def _extract_offload_config_json(app: Any) -> str | None:
-    if isinstance(app, App):
+    if isinstance(app, Vertebra):
         for _prefix, mounted_app, _protocol in app.mounts:
             if isinstance(mounted_app, str):
                 continue
@@ -713,7 +742,7 @@ def _set_state_attr(state: Any, key: str, value: Any) -> None:
 
 
 def _instantiate_if_factory(target: Any) -> tuple[Any, bool]:
-    if isinstance(target, App) or not inspect.isfunction(target):
+    if isinstance(target, Vertebra) or not inspect.isfunction(target):
         return target, False
     try:
         sig = inspect.signature(target)

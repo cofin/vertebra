@@ -46,7 +46,7 @@ Create a native `app.py`:
 
 ```python
 import msgspec
-from vertebra import App, get, post
+from vertebra import Vertebra, get, post
 
 
 class Item(msgspec.Struct):
@@ -64,7 +64,7 @@ async def create_item(body: Item) -> Item:
     return body
 
 
-app = App(route_handlers=[health, create_item])
+app = Vertebra(route_handlers=[health, create_item])
 ```
 
 Run the development server with live reload, or run across multiple workers in production:
@@ -77,7 +77,7 @@ vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
 ## Features
 
 ### Web Framework & HTTP Server
-- **Run existing apps & upgrade gradually**: Serve existing Litestar, Starlette, FastAPI, Flask, or Django apps via ASGI, WSGI, or RSGI with `vtb run`, attach framework plugins for compiled routing and Rust middleware offload, or mount native and existing apps together with `--mount` and `App.mount`.
+- **Run existing apps & upgrade gradually**: Serve existing Litestar, Starlette, FastAPI, Flask, or Django apps via ASGI, WSGI, or RSGI with `vtb run`, attach framework plugins for compiled routing and Rust middleware offload, or mount native and existing apps together with `--mount` and `Vertebra.mount`.
 - **Cooperative multiprocessing & scaling**: Runs in-process by default, scales across cooperative worker processes over shared memory on standard Python — sharing bounded database connection pools through the shared-memory broker, compiled statement caches, pub/sub rings, and local embedding batches across workers — and scales across threads on free-threaded Python (`3.14t`/`3.15t`).
 - **Typed Python APIs**: Define routes, controllers, RPC procedures, dependency injection, and `msgspec.Struct` request/response models.
 - **Protocols**: HTTP/1.1, HTTP/2, HTTP/3, TLS, compression, static files, WebSockets, Server-Sent Events, and gRPC.

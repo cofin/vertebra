@@ -225,7 +225,7 @@ class _CredentialView(Mapping[str, str]):
 class LiveStateTicketMount:
     """Ticket route and authorized LiveState room sockets.
 
-    Mounted on a Vertebra `App`, the ingress serves the room WebSockets and holds the ticket
+    Mounted on a `Vertebra` app, the ingress serves the room WebSockets and holds the ticket
     grants; Python authenticates, resolves rooms, rechecks, and handles client frames. On any
     other ASGI server the mount serves the WebSocket itself and keeps grants in `store`.
     """

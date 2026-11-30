@@ -16,7 +16,7 @@ import click
 import msgspec
 
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.server.lanes import WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
 from vertebra.server.worker import Worker
@@ -122,7 +122,7 @@ def execute_worker_cli(
 
         async def _serve_workers() -> int:
             async with contextlib.AsyncExitStack() as async_stack:
-                if not isinstance(app, App):
+                if not isinstance(app, Vertebra):
                     lifespan_fn = getattr(app, "lifespan", None)
                     if callable(lifespan_fn):
                         cm = lifespan_fn()

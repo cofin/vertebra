@@ -129,7 +129,7 @@ impl DevAssetProxy {
             && !self.warned_isolation_conflict.swap(true, Ordering::Relaxed)
         {
             eprintln!(
-                "[vertebra] warning: replaced conflicting development frontend isolation headers with the App policy"
+                "[vertebra] warning: replaced conflicting development frontend isolation headers with the Vertebra policy"
             );
         }
 

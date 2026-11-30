@@ -12,7 +12,7 @@ from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, LaneConfig, WorkerRun
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
-    from vertebra.framework.di import Container
+    from vertebra.framework.di import DIContext, DIRegistry
 
 __all__ = (
     "attach_queue_service",
@@ -26,10 +26,15 @@ def attach_queue_service(
     queue_service: QueueService | None = None,
     *,
     config: QueueConfig | QueueBackendSettings | None = None,
-    container: Container | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
 ) -> QueueService:
     """Attach or initialize a ``QueueService`` on an ASGI application ``.state``."""
-    service = queue_service or QueueService(config=config, container=container)
+    service = queue_service or QueueService(
+        config=config,
+        di_registry=di_registry,
+        app_di_context=app_di_context,
+    )
     state = getattr(app, "state", None)
     if state is not None:
         if isinstance(state, dict):
@@ -52,7 +57,8 @@ async def queue_lifespan(
     *,
     lanes: Sequence[LaneConfig] | None = None,
     run_worker: bool = False,
-    container: Container | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
 ) -> AsyncIterator[QueueService]:
     """Manage ``QueueService`` and optional background ``WorkerRunner`` lifespan."""
     service = get_queue_service(app)
@@ -60,7 +66,12 @@ async def queue_lifespan(
     runner: WorkerRunner | None = None
     if run_worker:
         eff_lanes = lanes or [LaneConfig(queue_name="default", concurrency=10, lane_kind="io")]
-        runner = WorkerRunner(eff_lanes, queue_service=service, container=container or service.container)
+        runner = WorkerRunner(
+            eff_lanes,
+            queue_service=service,
+            di_registry=di_registry if di_registry is not None else service.di_registry,
+            app_di_context=app_di_context if app_di_context is not None else service.app_di_context,
+        )
         worker_task = asyncio.create_task(runner.run())
     try:
         yield service

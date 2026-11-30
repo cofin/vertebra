@@ -97,7 +97,7 @@ drops idle public topics.
 
 ### Authenticated LiveState for a native webview
 
-Mount `LiveStateTicketMount` on a Vertebra `App` and serve it with
+Mount `LiveStateTicketMount` on a `Vertebra` app and serve it with
 `vtb run`. Mounted at `/live`, it serves `POST /live/ticket` and the room
 sockets at `wss://api.example.com/live/<topic>`. Its authentication
 callback takes the request headers and returns a `RealtimeSession`
@@ -106,7 +106,7 @@ resolver receives the same `SecurityContext` for ticket and cookie
 sessions and authorizes the specific tenant and topic.
 
 ```python
-from vertebra import App
+from vertebra import Vertebra
 from vertebra.framework.live import LiveStateRoom
 from vertebra.framework.realtime_auth import (
     LiveStateTicketMount,
@@ -124,7 +124,7 @@ live = LiveStateTicketMount(
 )
 inventory = LiveStateRoom("inventory", Inventory(), publish_fn=live.publish)
 
-app = App()
+app = Vertebra()
 app.mount("/live", live)
 ```
 

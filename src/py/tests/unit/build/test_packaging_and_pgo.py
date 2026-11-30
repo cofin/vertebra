@@ -820,7 +820,7 @@ def test_run_default_pgo_workload_executes_extensions_routes_and_fast_fail(tmp_p
 @pytest.mark.parametrize(
     ("ep_spec", "expected_type"),
     [
-        ("app:app", "App"),
+        ("app:app", "Vertebra"),
         ("app:asgi_app", "function"),
         ("app:wsgi_app", "function"),
     ],
@@ -830,15 +830,15 @@ def test_standalone_and_onefile_launch_bundled_server_for_app_asgi_and_wsgi(
     ep_spec: str,
     expected_type: str,
 ) -> None:
-    """Verify packaged standalone and onefile bundles launch bin/vertebra-server for App, ASGI, and WSGI targets."""
+    """Verify packaged standalone and onefile bundles launch bin/vertebra-server for Vertebra, ASGI, and WSGI targets."""
     project_dir = tmp_path / "web_project"
     project_dir.mkdir(parents=True)
     (project_dir / "pyproject.toml").write_text('[project]\nname = "web-project"\nversion = "0.1.0"\n')
     (project_dir / "app.py").write_text(
         '"""Sample Vertebra, ASGI, and WSGI entrypoints."""\n'
         "from typing import Any\n"
-        "from vertebra import App\n\n"
-        "app = App()\n\n"
+        "from vertebra import Vertebra\n\n"
+        "app = Vertebra()\n\n"
         '@app.get("/health")\n'
         "def health() -> str:\n"
         '    return "healthy"\n\n'
@@ -919,7 +919,7 @@ def test_standalone_missing_server_binary_reports_error(tmp_path: Path) -> None:
     project_dir.mkdir(parents=True)
     (project_dir / "pyproject.toml").write_text('[project]\nname = "web-project"\nversion = "0.1.0"\n')
     (project_dir / "app.py").write_text(
-        '"""Sample Vertebra app."""\nfrom vertebra import App\napp = App()\n',
+        '"""Sample Vertebra app."""\nfrom vertebra import Vertebra\napp = Vertebra()\n',
         encoding="utf-8",
     )
     repo_py = str(Path(__file__).resolve().parents[3])

@@ -73,7 +73,7 @@ from vertebra.agent.runtime import ConfirmationGate
 from vertebra.cache import AsyncCacheStore
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.server._dispatch import compile_handler_spec
 from vertebra.typing import VertebraError
 from vertebra.utils.module_loader import MissingDependencyError
@@ -1142,7 +1142,7 @@ def test_django_mcp_mount_keeps_streams_off_the_ingress_hub(monkeypatch: pytest.
 
 @pytest.mark.anyio
 async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> None:
-    """ASGI, Starlette, WSGI, Flask, Django, native App, and Litestar stream chunks and close streams."""
+    """ASGI, Starlette, WSGI, Flask, Django, native Vertebra, and Litestar stream chunks and close streams."""
     if not django_settings.configured:
         django_settings.configure()
 
@@ -1357,7 +1357,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     assert django_stream_closed[0] is True
 
     native_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="native-sse")))
-    native_app = App()
+    native_app = Vertebra()
     native_plugin.mount_native(native_app)
     native_routes = {(r.method.upper(), r.path): r.handler for r in native_app.routes}
     assert {("POST", "/mcp"), ("GET", "/mcp"), ("DELETE", "/mcp"), ("OPTIONS", "/mcp")}.issubset(native_routes)

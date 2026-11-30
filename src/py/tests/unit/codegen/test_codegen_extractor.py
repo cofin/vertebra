@@ -9,11 +9,11 @@ from typing import Annotated, Any
 
 import msgspec
 
+from vertebra import Vertebra, get
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import AnnotatedType, ArrayType, LiteralType, ObjectType, PrimitiveType, UnionType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.framework._app import App
 
 
 class Color(enum.Enum):
@@ -121,7 +121,7 @@ def test_extract_dataclass_runtime_model() -> None:
 
 
 def test_collect_routes_from_app() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/users/{user_id}")
     def get_user(user_id: int) -> SimpleUser:
@@ -138,8 +138,27 @@ def test_collect_routes_from_app() -> None:
     assert isinstance(route.return_type, ObjectType)
 
 
+def test_collect_routes_from_vertebra_route_handlers() -> None:
+    """Verify RouteCollector extracts identical metadata from Vertebra(route_handlers=[...])."""
+
+    @get("/users/{user_id}")
+    def get_user(user_id: int) -> SimpleUser:
+        return SimpleUser(id=user_id, name="Ada")
+
+    app = Vertebra(route_handlers=[get_user])
+    metadata = RouteCollector().collect(app)
+
+    assert len(metadata) == 1
+    route = metadata[0]
+    assert route.operation_id == "get.users.by_user_id"
+    assert route.params["user_id"] == PrimitiveType("number", format="integer")
+    assert route.path == "/users/{user_id}"
+    assert route.method == "GET"
+    assert isinstance(route.return_type, ObjectType)
+
+
 def test_collect_routes_uses_unknown_for_unannotated_values() -> None:
-    app = App()
+    app = Vertebra()
 
     def submit(payload: Any, count: int) -> str:
         return f"{payload}:{count}"

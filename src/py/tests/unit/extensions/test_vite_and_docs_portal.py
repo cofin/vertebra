@@ -30,7 +30,7 @@ from vertebra.extensions.litestar.vite import (
     _StaticAfterRequestHook,
     _StaticBeforeRequestHook,
 )
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 from vertebra.framework.inertia import AsyncInertiaMiddleware, InertiaConfig, SyncInertiaMiddleware, inertia
 from vertebra.framework.openapi import (
     AsyncAPIDocsConfig,
@@ -268,7 +268,7 @@ def test_configurable_docs_portal_and_route_annotated_webmcp() -> None:
         async def review_prompt(self) -> list[object]:
             return []
 
-    app = App()
+    app = Vertebra()
     app.enable_docs(cfg)
 
     @app.get("/health")

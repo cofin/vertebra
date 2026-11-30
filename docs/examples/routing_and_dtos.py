@@ -6,7 +6,7 @@ from hmac import compare_digest
 
 import msgspec
 
-from vertebra import App, Controller, Provide, Router, get, post
+from vertebra import Controller, JSONBody, NamedDependency, Provider, Router, Vertebra, get, post
 from vertebra._vertebra import Request
 from vertebra.framework.security import Principal, requires_role, requires_scope
 
@@ -42,15 +42,17 @@ class ItemController(Controller):
     """Group inventory routes under a common path and provider."""
 
     path = "/items"
-    dependencies = {"inventory": Provide(InventoryService, scope="singleton")}
+    dependencies = {"inventory": Provider(InventoryService, scope="app")}
 
     @get("/{item_id:int}")
-    async def get_item(self, item_id: int, inventory: InventoryService) -> ItemResponse:
+    async def get_item(self, item_id: int, inventory: NamedDependency[InventoryService]) -> ItemResponse:
         """Return an item by ID."""
         return inventory.fetch(item_id)
 
     @post("/", status_code=201, guards=[requires_scope("inventory:write")])
-    async def create_item(self, body: CreateItemRequest, inventory: InventoryService) -> ItemResponse:
+    async def create_item(
+        self, body: JSONBody[CreateItemRequest], inventory: NamedDependency[InventoryService]
+    ) -> ItemResponse:
         """Register an inventory item."""
         return inventory.register(body)
 
@@ -61,7 +63,7 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def create_app(token: str | None = None) -> App:
+def create_app(token: str | None = None) -> Vertebra:
     """Assemble a fresh app using the local inventory credential."""
     secret = token if token is not None else os.environ.get("VERTEBRA_INVENTORY_TOKEN", "")
 
@@ -79,9 +81,9 @@ def create_app(token: str | None = None) -> App:
 
     version = Router(prefix="/v1", route_handlers=[ItemController])
     api = Router(prefix="/api", route_handlers=[version], guards=[requires_role("inventory")])
-    return App(
+    return Vertebra(
         route_handlers=[health, api],
-        dependencies={"principal": Provide(provide_principal, scope="request")},
+        dependencies={"principal": Provider(provide_principal, scope="request")},
     )
 
 

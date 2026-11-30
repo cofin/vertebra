@@ -1,9 +1,9 @@
-"""Verify opt-in native app association documents through registered App routes."""
+"""Verify opt-in native app association documents through registered Vertebra routes."""
 
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 from vertebra.framework.auth import (
     AndroidAppAssociation,
     AppAssociations,
@@ -34,7 +34,9 @@ def _associations() -> AppAssociations:
     )
 
 
-def _invoke(app: App, path: str, headers: list[tuple[str, str]] | None = None) -> tuple[int, dict[str, str], bytes]:
+def _invoke(
+    app: Vertebra, path: str, headers: list[tuple[str, str]] | None = None
+) -> tuple[int, dict[str, str], bytes]:
     entry = next(info for info in app.handler_index.values() if info.path == path)
     request = Request.from_parts("GET", entry.path, b"", handler_id=entry.handler_id, headers=headers)
     status, response_headers, body = compile_handler_spec(app._handlers[entry.handler_id]).invoker(request)
@@ -43,7 +45,7 @@ def _invoke(app: App, path: str, headers: list[tuple[str, str]] | None = None) -
 
 def test_native_app_associations_publish_exact_paths_and_documents() -> None:
     """Return well-known documents with JSON media type, ETag, cache policy, and no redirect."""
-    app = App()
+    app = Vertebra()
     assert not {APPLE_PATH, ANDROID_PATH}.intersection(info.path for info in app.handler_index.values())
     mount_app_associations(app, _associations())
     documents = {}
@@ -75,7 +77,7 @@ def test_native_app_associations_publish_exact_paths_and_documents() -> None:
 @pytest.mark.parametrize("path", [APPLE_PATH, ANDROID_PATH])
 def test_association_routes_answer_conditional_requests(path: str) -> None:
     """A request carrying the served ETag returns 304 with the same ETag and an empty body."""
-    app = App()
+    app = Vertebra()
     mount_app_associations(app, _associations())
     _, headers, _ = _invoke(app, path)
     status, revalidated, body = _invoke(app, path, [("if-none-match", f"W/{headers['ETag']}")])
@@ -84,8 +86,8 @@ def test_association_routes_answer_conditional_requests(path: str) -> None:
 
 
 def test_association_documents_are_published_on_the_app() -> None:
-    """Both documents appear in `App.discovery_documents` with the route bodies and ETags."""
-    app = App()
+    """Both documents appear in `Vertebra.discovery_documents` with the route bodies and ETags."""
+    app = Vertebra()
     mount_app_associations(app, _associations())
     published = {document.path: document for document in app.discovery_documents}
     assert set(published) == {APPLE_PATH, ANDROID_PATH}
@@ -102,7 +104,7 @@ def test_native_apps_validate_config_and_keep_existing_route_on_conflict() -> No
     with pytest.raises(ValueError, match="SHA-256"):
         AndroidAppAssociation(package_name="com.example.mobile", sha256_cert_fingerprints=("bad",))
 
-    app = App()
+    app = Vertebra()
 
     @app.get(APPLE_PATH)
     async def existing() -> str:

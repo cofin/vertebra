@@ -15,6 +15,7 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_requ
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp import service as mcp_service_module
+from vertebra.agent.mcp.controllers import mcp_tool
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import MCPBindingsConfig
@@ -22,7 +23,7 @@ from vertebra.agent.mcp.server_card import MCPServerCard
 from vertebra.agent.mcp.skills import MCPSkillsConfig, Skill
 from vertebra.agent.mcp.webmcp import WebMCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.framework import App
+from vertebra.framework import Vertebra, get
 from vertebra.framework.security import requires_scope
 from vertebra.server._dispatch import compile_handler_spec
 from vertebra.server._routing import RouterTable
@@ -32,9 +33,10 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 class NativeRoutes:
     """Dispatch the registered native handler with a real native Request."""
 
-    def __init__(self, plugin: AgentPlugin) -> None:
-        app = App()
-        plugin.mount_native(app)
+    def __init__(self, plugin: AgentPlugin, *, app: Vertebra | None = None) -> None:
+        if app is None:
+            app = Vertebra()
+            plugin.mount_native(app)
         self.app = app
         self.table = RouterTable()
         for entry in app.handler_index.values():
@@ -625,3 +627,24 @@ async def test_log_reaches_every_live_session_on_the_hub(hub: Any) -> None:
     assert await core.log("warning", "cross-worker") == 2
     published = sorted(f["topic"] for f in hub.frames() if f["op"] == "event")
     assert published == sorted([f"mcp:{session_a}", f"mcp:{session_b}"])
+
+
+@pytest.mark.anyio
+async def test_vertebra_plugin_mount_discovers_mcp_tool_before_on_app_ready() -> None:
+    """Passing AgentPlugin in Vertebra(plugins=...) discovers @mcp_tool routes before publishing manifests."""
+
+    @get("/health")
+    @mcp_tool(name="check_health", description="Check service health")
+    def check_health() -> str:
+        return "healthy"
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="plugin-native-mcp")))
+    app = Vertebra(route_handlers=[check_health], plugins=[plugin])
+    routes = NativeRoutes(plugin, app=app)
+
+    assert "check_health" in decode_json(_published(routes)["/.well-known/mcp.json"].body)["tools"]
+
+    headers, body = stateless("tools/call", {"name": "check_health", "arguments": {}}, **{"Mcp-Name": "check_health"})
+    status, _, raw = await routes.request("POST", "/mcp", headers, body)
+    assert status == 200
+    assert decode_json(raw)["result"]["content"][0]["text"] == "healthy"

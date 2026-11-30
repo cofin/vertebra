@@ -112,4 +112,4 @@ Stateless list methods (`server/discover`, `tools/list`, `resources/list`, `reso
 
 ## Discovery Documents
 
-On a native `App`, `MCPHttpHandler.mount` publishes the Server Card, `/.well-known/ai-catalog.json`, authorization metadata, `/.well-known/mcp.json`, and the WebMCP manifest through `App.publish_discovery_document`, and the Rust ingress serves them with ETag, `304`, and `HEAD`. `well_known_document()` and `webmcp_document()` return the memoized manifests; a registry or skill change clears them and republishes. See [Discovery documents on the ingress](../usage/agent-protocols.md#discovery-documents-on-the-ingress).
+On a native `Vertebra` app, `MCPHttpHandler.mount` publishes the Server Card, `/.well-known/ai-catalog.json`, authorization metadata, `/.well-known/mcp.json`, and the WebMCP manifest through `Vertebra.publish_discovery_document`, and the Rust ingress serves them with ETag, `304`, and `HEAD`. `well_known_document()` and `webmcp_document()` return the memoized manifests; a registry or skill change clears them and republishes. See [Discovery documents on the ingress](../usage/agent-protocols.md#discovery-documents-on-the-ingress).

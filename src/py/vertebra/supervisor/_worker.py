@@ -25,7 +25,7 @@ from typing import Any
 
 from vertebra._vertebra import Response
 from vertebra.cli.plugin_registry import ensure_vertebra_integration
-from vertebra.framework._app import App, _make_handler_id
+from vertebra.framework._app import Vertebra, _make_handler_id
 from vertebra.server._dispatch import _coerce_response
 from vertebra.server._gil_audit import GilAuditReport
 from vertebra.server._protocol import InterfaceMode, detect_interface
@@ -43,7 +43,7 @@ def resolve_worker_targets(
     native: bool = True,
     interface: str = "auto",
 ) -> tuple[dict[int, Callable[..., Any]], list[tuple[str, Any, str]]]:
-    """Resolve native handler mapping and sub-application mounts without double-mounting App instances."""
+    """Resolve native handler mapping and sub-application mounts without double-mounting Vertebra instances."""
     normalized_interface: InterfaceMode
     if interface == "asgi":
         normalized_interface = "asgi"
@@ -54,7 +54,7 @@ def resolve_worker_targets(
     else:
         normalized_interface = "auto"
     ensure_vertebra_integration(app, native=native)
-    if isinstance(app, App):
+    if isinstance(app, Vertebra):
         app.ensure_dev_welcome_route()
         if native:
             return dict(app._handlers), list(app.mounts)
@@ -62,7 +62,7 @@ def resolve_worker_targets(
             return {}, list(app.mounts)
         asgi_target = app if callable(app) else _build_app_asgi_adapter(app)
         protocol = "asgi" if normalized_interface == "auto" else normalized_interface
-        wrapped = App()
+        wrapped = Vertebra()
         wrapped.mount("/", asgi_target, protocol=protocol)
         return {}, list(wrapped.mounts)
 
@@ -71,7 +71,7 @@ def resolve_worker_targets(
         if not native and normalized_interface == "auto"
         else detect_interface(app, configured=normalized_interface)
     )
-    wrapped = App()
+    wrapped = Vertebra()
     wrapped.mount("/", app, protocol=resolved_protocol)
     return {}, list(wrapped.mounts)
 
@@ -111,8 +111,8 @@ def main() -> None:
         sys.exit(EXIT_STARTUP_FAILURE)
 
 
-def _build_app_asgi_adapter(app: App) -> Callable[..., Any]:
-    """Wrap a native App container in an ASGI 3.0 callable when VERTEBRA_NATIVE=0."""
+def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
+    """Wrap a native Vertebra container in an ASGI 3.0 callable when VERTEBRA_NATIVE=0."""
     route_map: dict[tuple[str, str], Callable[..., Any]] = {
         (route.method.upper(), route.path): route.handler for route in app.routes
     }

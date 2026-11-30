@@ -7,16 +7,18 @@ import collections
 import inspect
 import random
 import sys
+import threading
 import time
+import types
 import urllib.parse
 import uuid
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, overload, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Union, cast, get_args, get_origin, overload, runtime_checkable
 
 import msgspec
 
 from vertebra.db.driver.capabilities import QueueEntry
-from vertebra.framework.di import inspect_callable_bindings
+from vertebra.framework.di import DIContext, DIRegistrationError, DIRegistry, MissingProviderError
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.module_loader import import_string
@@ -25,7 +27,7 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from vertebra.framework.di import Container
+    from vertebra.framework.di import DependencyKey
     from vertebra.framework.queues.scheduler import CronScheduler
 
 __all__ = (
@@ -550,23 +552,48 @@ class MemoryQueueBackend:
         self._leases.clear()
 
 
+def _unwrap_optional_annotation(annotation: Any) -> Any:
+    """Return the non-None member of a single-member Optional union, or the original annotation."""
+    origin = get_origin(annotation)
+    if origin is Union or origin is types.UnionType:
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(non_none) == 1:
+            return non_none[0]
+    return annotation
+
+
 class QueueService:
     """Multi-lane background task queue service supporting pluggable distributed backends."""
 
-    __slots__ = ("_backend", "_config", "_container", "_scheduler", "_tasks")
+    __slots__ = (
+        "_app_di_context",
+        "_backend",
+        "_config",
+        "_di_lock",
+        "_di_registry",
+        "_owned_app_di_contexts",
+        "_scheduler",
+        "_task_registry_cache",
+        "_tasks",
+    )
 
     def __init__(
         self,
         config: QueueConfig | QueueBackendSettings | None = None,
         *,
         backend: QueueBackend | None = None,
-        container: Container | None = None,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
         scheduler: CronScheduler | None = None,
     ) -> None:
         self._config: QueueConfig | QueueBackendSettings = config or QueueBackendSettings()
         self._tasks: dict[str, TaskDef] = {}
         self._backend: QueueBackend = backend or self._build_backend(self._config)
-        self._container = container
+        self._di_registry: DIRegistry | None = di_registry
+        self._app_di_context: DIContext | None = app_di_context
+        self._di_lock: threading.Lock = threading.Lock()
+        self._task_registry_cache: dict[DIRegistry, tuple[int, bool, DIRegistry]] = {}
+        self._owned_app_di_contexts: dict[DIRegistry, DIContext] = {}
         self._scheduler = scheduler
 
     @property
@@ -585,9 +612,14 @@ class QueueService:
         return dict(self._tasks)
 
     @property
-    def container(self) -> Container | None:
-        """Return the bound Container if configured."""
-        return self._container
+    def di_registry(self) -> DIRegistry | None:
+        """Return the bound DIRegistry if configured."""
+        return self._di_registry
+
+    @property
+    def app_di_context(self) -> DIContext | None:
+        """Return the bound app-scoped DIContext if configured."""
+        return self._app_di_context
 
     @property
     def scheduler(self) -> CronScheduler | None:
@@ -697,44 +729,168 @@ class QueueService:
         """Enqueue a task to be executed after delay_seconds elapses."""
         return await self.enqueue(task_name, *args, delay_seconds=delay_seconds, **kwargs)
 
+    def _get_task_registry(self, registry: DIRegistry) -> DIRegistry:
+        """Return a cached frozen registry containing request-scope TaskEnvelope and task_id seeds."""
+        if registry.is_frozen and TaskEnvelope in registry.providers and "task_id" in registry.providers:
+            return registry
+
+        provider_count = len(registry.providers)
+        is_frozen = registry.is_frozen
+        with self._di_lock:
+            cached = self._task_registry_cache.get(registry)
+            if cached is not None and cached[0] == provider_count and cached[1] == is_frozen:
+                return cached[2]
+
+            derived = registry.merge()
+            if "request" in derived.scopes:
+                if TaskEnvelope not in derived.providers:
+                    derived.register_seed(TaskEnvelope, scope="request")
+                if "task_id" not in derived.providers:
+                    derived.register_seed("task_id", scope="request")
+            derived.freeze()
+            self._task_registry_cache[registry] = (provider_count, is_frozen, derived)
+            return derived
+
+    def _get_or_create_owned_app_context(self, task_registry: DIRegistry) -> DIContext:
+        """Lazily create and cache a service-owned app-scoped DIContext for task_registry."""
+        with self._di_lock:
+            existing = self._owned_app_di_contexts.get(task_registry)
+            if existing is not None:
+                return existing
+            created = DIContext(task_registry, "app")
+            self._owned_app_di_contexts[task_registry] = created
+            return created
+
+    async def _resolve_task_kwargs(
+        self,
+        fn: Callable[..., Any],
+        envelope: TaskEnvelope,
+        task_registry: DIRegistry,
+        active_ctx: DIContext,
+    ) -> dict[str, Any]:
+        """Resolve explicit Dependency markers and typed TaskEnvelope seeds not supplied by the caller."""
+        bindings = task_registry.resolve_callable_bindings(fn)
+        resolved_kwargs = dict(envelope.kwargs)
+        num_pos = len(envelope.args)
+        saw_variadic = False
+        for idx, binding in enumerate(bindings):
+            if binding.is_variadic:
+                saw_variadic = True
+                continue
+            if not saw_variadic and idx < num_pos:
+                continue
+            if binding.name in resolved_kwargs:
+                continue
+
+            dep_key: DependencyKey | None = None
+            if binding.marker is not None:
+                dep_key = binding.dependency_key
+                if dep_key is None:
+                    if binding.has_default:
+                        continue
+                    msg = (
+                        f"Task {envelope.task_name!r} parameter {binding.name!r} "
+                        "declares a TypeDependency marker without a concrete type annotation"
+                    )
+                    raise DIRegistrationError(msg)
+                if dep_key not in task_registry.providers:
+                    if binding.has_default:
+                        continue
+                    raise MissingProviderError(
+                        dep_key,
+                        consumer=f"task {envelope.task_name!r} parameter {binding.name!r}",
+                    )
+            else:
+                candidate = _unwrap_optional_annotation(binding.annotation)
+                if candidate is TaskEnvelope and TaskEnvelope in task_registry.providers:
+                    dep_key = TaskEnvelope
+
+            if dep_key is not None:
+                resolved_kwargs[binding.name] = await active_ctx.solve(dep_key)
+        return resolved_kwargs
+
     async def process_envelope(
         self,
         envelope: TaskEnvelope,
         *,
-        container: Container | None = None,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
     ) -> Any:
         """Execute callable bound to envelope, settling with ack or nack upon completion."""
         tdef = self._tasks[envelope.task_name]
-        eff_container = container if container is not None else self._container
+        eff_app_ctx = app_di_context if app_di_context is not None else self._app_di_context
+        eff_registry = di_registry if di_registry is not None else self._di_registry
+        if eff_registry is None and eff_app_ctx is not None:
+            eff_registry = eff_app_ctx.registry
+
+        result: Any = None
         try:
-            if eff_container is not None:
-                async with eff_container.scope(
-                    extra_context={"envelope": envelope, "task_id": envelope.task_id}
-                ) as scope:
-                    bindings = inspect_callable_bindings(tdef.fn)
-                    resolved_kwargs = dict(envelope.kwargs)
-                    num_pos = len(envelope.args)
-                    for idx, binding in enumerate(bindings):
-                        if idx < num_pos:
-                            continue
-                        if binding.name in resolved_kwargs:
-                            continue
-                        dep_key = eff_container.graph.resolve_param_key(binding)
-                        if dep_key is None:
-                            if binding.name in eff_container.singletons:
-                                dep_key = binding.name
-                            elif binding.annotation is not None and inspect.isclass(binding.annotation):
-                                for s_key, s_val in eff_container.singletons.items():
-                                    if isinstance(s_val, binding.annotation):
-                                        dep_key = s_key
-                                        break
-                        if dep_key is not None and (
-                            dep_key in eff_container.graph.providers or dep_key in eff_container.singletons
-                        ):
-                            resolved_kwargs[binding.name] = await scope.resolve(dep_key)
-                    result = tdef.fn(*envelope.args, **resolved_kwargs)
-                    if inspect.isawaitable(result):
-                        result = await result
+            if eff_registry is not None:
+                task_registry = self._get_task_registry(eff_registry)
+                parent_app_ctx = eff_app_ctx
+                if (
+                    parent_app_ctx is None
+                    and "app" in task_registry.scopes
+                    and any(provider.scope == "app" for provider in task_registry.providers.values())
+                ):
+                    parent_app_ctx = self._get_or_create_owned_app_context(task_registry)
+
+                request_seeds: dict[DependencyKey, Any] = {}
+                env_provider = task_registry.providers.get(TaskEnvelope)
+                if env_provider is not None and env_provider.is_seed and env_provider.scope == "request":
+                    request_seeds[TaskEnvelope] = envelope
+                task_id_provider = task_registry.providers.get("task_id")
+                if task_id_provider is not None and task_id_provider.is_seed and task_id_provider.scope == "request":
+                    request_seeds["task_id"] = envelope.task_id
+
+                if "request" in task_registry.scopes and "handler" in task_registry.scopes:
+                    async with (
+                        DIContext(
+                            task_registry,
+                            "request",
+                            parent=parent_app_ctx,
+                            seeds=request_seeds,
+                        ) as request_ctx,
+                        DIContext(task_registry, "handler", parent=request_ctx) as handler_ctx,
+                    ):
+                        resolved_kwargs = await self._resolve_task_kwargs(tdef.fn, envelope, task_registry, handler_ctx)
+                        result = tdef.fn(*envelope.args, **resolved_kwargs)
+                        if inspect.isawaitable(result):
+                            result = await result
+                elif "request" in task_registry.scopes:
+                    async with DIContext(
+                        task_registry,
+                        "request",
+                        parent=parent_app_ctx,
+                        seeds=request_seeds,
+                    ) as request_ctx:
+                        resolved_kwargs = await self._resolve_task_kwargs(tdef.fn, envelope, task_registry, request_ctx)
+                        result = tdef.fn(*envelope.args, **resolved_kwargs)
+                        if inspect.isawaitable(result):
+                            result = await result
+                else:
+                    innermost_scope = task_registry.scopes[-1]
+                    if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
+                        resolved_kwargs = await self._resolve_task_kwargs(
+                            tdef.fn,
+                            envelope,
+                            task_registry,
+                            parent_app_ctx,
+                        )
+                        result = tdef.fn(*envelope.args, **resolved_kwargs)
+                        if inspect.isawaitable(result):
+                            result = await result
+                    else:
+                        async with DIContext(task_registry, innermost_scope, parent=parent_app_ctx) as active_ctx:
+                            resolved_kwargs = await self._resolve_task_kwargs(
+                                tdef.fn,
+                                envelope,
+                                task_registry,
+                                active_ctx,
+                            )
+                            result = tdef.fn(*envelope.args, **resolved_kwargs)
+                            if inspect.isawaitable(result):
+                                result = await result
             else:
                 result = tdef.fn(*envelope.args, **envelope.kwargs)
                 if inspect.isawaitable(result):
@@ -819,8 +975,22 @@ class QueueService:
         return await self.drain_once(batch_size=count)
 
     async def close(self) -> None:
-        """Close underlying backend resources."""
-        await self._backend.close()
+        """Close service-owned DI contexts and underlying backend resources."""
+        with self._di_lock:
+            owned_contexts = list(self._owned_app_di_contexts.values())
+            self._owned_app_di_contexts.clear()
+        first_exc: BaseException | None = None
+        try:
+            for ctx in reversed(owned_contexts):
+                try:
+                    await ctx.aclose()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        finally:
+            await self._backend.close()
+        if first_exc is not None:
+            raise first_exc
 
     @staticmethod
     def _build_backend(config: QueueConfig | QueueBackendSettings) -> QueueBackend:

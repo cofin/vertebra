@@ -1,7 +1,7 @@
 """Self-contained development welcome page renderer and runtime snapshot models.
 
 Renders an offline-ready HTML5 landing page for unclaimed ``GET /`` requests in
-``vtb dev`` and ``App(debug=True)`` modes featuring a fluid Zensical-inspired
+``vtb dev`` and ``Vertebra(debug=True)`` modes featuring a fluid Zensical-inspired
 slate/indigo backdrop, the Vertebra Isometric Axial Vertebrae SVG mark, a
 quickstart route snippet, active endpoint pills, and documentation links.
 """
@@ -26,7 +26,7 @@ from vertebra.utils.config_tools import get_env, is_env_set
 from vertebra.utils.humanize import pluralize
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
 
 __all__ = (
     "WelcomePageRenderer",
@@ -80,7 +80,7 @@ class WelcomeSnapshot(msgspec.Struct, frozen=True, gc=False):
     """Whether browser Hot Module Replacement is enabled."""
 
     openapi_enabled: bool
-    """Whether OpenAPI documentation routes are enabled on the App."""
+    """Whether OpenAPI documentation routes are enabled on the Vertebra app."""
 
     docs_url: str | None = None
     """Primary interactive documentation URL path when enabled."""
@@ -104,7 +104,7 @@ class WelcomePageRenderer:
     __slots__ = ()
 
     @classmethod
-    def collect_snapshot(cls, app: App) -> WelcomeSnapshot:
+    def collect_snapshot(cls, app: Vertebra) -> WelcomeSnapshot:
         """Collect runtime topology, interpreter state, and registered routes from ``app``."""
         gil_enabled_fn = getattr(sys, "_is_gil_enabled", None)
         is_free_threaded = bool(FREE_THREADED or (callable(gil_enabled_fn) and not gil_enabled_fn()))
@@ -169,7 +169,7 @@ class WelcomePageRenderer:
         )
 
     @classmethod
-    def render_html(cls, app: App) -> str:
+    def render_html(cls, app: Vertebra) -> str:
         """Render the complete offline-ready HTML5 welcome page for ``app``."""
         snap = cls.collect_snapshot(app)
         esc = cls._escape
@@ -197,7 +197,7 @@ class WelcomePageRenderer:
         return _TEMPLATE_TOKEN_RE.sub(lambda match: tokens[match.group(1)], _load_compiled_welcome_template())
 
     @classmethod
-    def make_handler(cls, app: App) -> Callable[[], Response]:
+    def make_handler(cls, app: Vertebra) -> Callable[[], Response]:
         """Create the zero-argument ``GET /`` handler returning an HTML ``Response`` for ``app``."""
 
         def handle_welcome() -> Response:

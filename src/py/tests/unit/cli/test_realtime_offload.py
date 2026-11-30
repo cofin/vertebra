@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from vertebra import App
+from vertebra import Vertebra
 from vertebra.cli.plugin_registry import enter_app_server_lifespan
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.realtime_auth import (
@@ -58,7 +58,7 @@ def _mount(**options: Any) -> LiveStateTicketMount:
 def test_lifespan_adds_realtime_mounts(monkeypatch: pytest.MonkeyPatch) -> None:
     """The offload JSON carries one entry with exactly the fields the Rust parser reads."""
     monkeypatch.delenv("VERTEBRA_OFFLOAD_CONFIG", raising=False)
-    app = App()
+    app = Vertebra()
     app.mount(
         "/live",
         _mount(
@@ -90,7 +90,7 @@ def test_lifespan_preserves_existing_offload_keys(monkeypatch: pytest.MonkeyPatc
     """Existing offload keys survive next to the realtime mounts."""
     inherited = {"cors": {"allow_origins": ["https://app.test"]}}
     monkeypatch.setenv("VERTEBRA_OFFLOAD_CONFIG", encode_json(inherited))
-    app = App(cross_origin_isolation="require-corp")
+    app = Vertebra(cross_origin_isolation="require-corp")
     app.mount("/live", _mount())
     with enter_app_server_lifespan(app) as offload:
         assert offload is not None
@@ -104,16 +104,16 @@ def test_app_without_realtime_mount_leaves_offload_untouched(monkeypatch: pytest
     """An app with no realtime mount passes the inherited JSON through byte for byte."""
     raw = '{"cors":{"allow_origins":[]},  "static_mounts":[]}'
     monkeypatch.setenv("VERTEBRA_OFFLOAD_CONFIG", raw)
-    with enter_app_server_lifespan(App()) as offload:
+    with enter_app_server_lifespan(Vertebra()) as offload:
         assert offload == raw
 
 
 def test_nested_app_mount_prefix_is_joined(monkeypatch: pytest.MonkeyPatch) -> None:
     """A mount inside a nested app is offloaded under the joined prefix."""
     monkeypatch.delenv("VERTEBRA_OFFLOAD_CONFIG", raising=False)
-    inner = App()
+    inner = Vertebra()
     inner.mount("/live", _mount())
-    app = App()
+    app = Vertebra()
     app.mount("/api", inner)
     with enter_app_server_lifespan(app) as offload:
         assert offload is not None
@@ -123,9 +123,9 @@ def test_nested_app_mount_prefix_is_joined(monkeypatch: pytest.MonkeyPatch) -> N
 def test_duplicate_prefix_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two mounts that resolve to the same prefix are a configuration error."""
     monkeypatch.delenv("VERTEBRA_OFFLOAD_CONFIG", raising=False)
-    inner = App()
+    inner = Vertebra()
     inner.mount("/live", _mount())
-    app = App()
+    app = Vertebra()
     app.mount("/api/live", _mount())
     app.mount("/api", inner)
     with pytest.raises(ValueError, match="/api/live"), enter_app_server_lifespan(app):
@@ -153,7 +153,7 @@ async def test_root_mount_stays_on_asgi(monkeypatch: pytest.MonkeyPatch, caplog:
         authenticate=_authenticate,
         resolve_room=resolve,
     )
-    app = App()
+    app = Vertebra()
     app.mount("/", root_mount)
     app.mount("/live", _mount())
     with caplog.at_level("INFO", logger="vertebra"), enter_app_server_lifespan(app) as offload:

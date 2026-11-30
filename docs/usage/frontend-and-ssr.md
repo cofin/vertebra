@@ -35,9 +35,9 @@ to frontend documents, the embedder header to worker scripts, and
 `off`. [HTML cross-origin policies](https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-opener-policies)
 
 ```python
-from vertebra import App, CrossOriginIsolationPolicy
+from vertebra import CrossOriginIsolationPolicy, Vertebra
 
-app = App(
+app = Vertebra(
     cross_origin_isolation=CrossOriginIsolationPolicy(
         mode="require-corp",
         frontend_prefix="/lab",
@@ -69,7 +69,7 @@ Run `vtb dev main:app` and open `http://127.0.0.1:8000/lab/`. With the native de
 builder, changing a referenced WASM file rebuilds the hashed assets and
 signals a full reload through `/__vertebra/hmr`. With `bundler = "vite"`,
 Vertebra starts a loopback Vite server and proxies the scoped frontend. The
-App policy replaces conflicting upstream isolation headers and logs the
+`Vertebra` policy replaces conflicting upstream isolation headers and logs the
 conflict. Vite provides its dev client and its loopback HMR connection.
 [Vite development server options](https://vite.dev/config/server-options.html)
 
@@ -170,7 +170,7 @@ non-isolated.
 When Tauri serves a bundled `frontendDist`, merge these headers into the
 application's `tauri.conf.json`. They apply to responses from Tauri's bundled
 asset protocol. If a webview navigates to a frontend served by Vertebra, use
-the App policy at that HTTP serving boundary.
+the `Vertebra` policy at that HTTP serving boundary.
 [Tauri response headers](https://v2.tauri.app/reference/config/#headers-1) · [Tauri configuration schema](https://schema.tauri.app/config/2)
 
 ```json
@@ -269,7 +269,7 @@ its assets available to the HTML shell. Map `Dashboard/Index` to your React,
 Vue, or Svelte component in that entry.
 
 ```python
-from vertebra import App, get
+from vertebra import Vertebra, get
 from vertebra._vertebra import Request
 from vertebra.framework.inertia import (
     AsyncInertiaMiddleware,
@@ -302,7 +302,7 @@ async def dashboard(request: Request) -> tuple[int, dict[str, str], bytes]:
     return response.status, response.headers, response.body
 
 
-app = App(route_handlers=[dashboard])
+app = Vertebra(route_handlers=[dashboard])
 ```
 
 Send `X-Inertia: true` to receive the page as JSON. In a browser, configure

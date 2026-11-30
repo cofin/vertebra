@@ -7,7 +7,15 @@ Test Vertebra applications in `pytest` without opening network sockets. Use in-p
 Verify route registration, path parameter extraction, and dependency overrides directly in memory:
 
 ```python
-from vertebra import App, Controller, Provide, extract_path_params, get, handler_id
+from vertebra import (
+    Controller,
+    NamedDependency,
+    Provider,
+    Vertebra,
+    extract_path_params,
+    get,
+    handler_id,
+)
 
 
 class OrderRepo:
@@ -17,15 +25,17 @@ class OrderRepo:
 
 class OrderController(Controller):
     path = "/orders"
-    dependencies = {"repo": Provide(OrderRepo, scope="singleton")}
+    dependencies = {"repo": Provider(OrderRepo, scope="app")}
 
     @get("/{order_id:int}")
-    def get_order(self, order_id: int, repo: OrderRepo) -> dict[str, int | str]:
+    def get_order(
+        self, order_id: int, repo: NamedDependency[OrderRepo]
+    ) -> dict[str, int | str]:
         return {"order_id": order_id, "status": repo.fetch_status(order_id)}
 
 
 def test_controller_and_params() -> None:
-    app = App(route_handlers=[OrderController])
+    app = Vertebra(route_handlers=[OrderController])
 
     params = extract_path_params("/orders/{order_id:int}", "/orders/7")
     assert params == {"order_id": 7}
@@ -66,6 +76,6 @@ async def test_memory_queue_and_storage() -> None:
 
 ## In-Memory Backends for Fast Tests
 
-- **Dependency overrides**: Pass test doubles via `App(dependencies=...)` or `container.create_child({...})`.
+- **Dependency overrides**: Pass test doubles via `Vertebra(dependencies=...)` or `DIRegistry.merge({...})`.
 - **Object storage**: Call `SyncObjectStore.from_memory()` or `AsyncObjectStore.from_memory()` for zero-disk storage tests.
 - **SQLite**: Use `SyncSQLiteDriver(SQLiteConfig(path=":memory:"))` for isolated SQL schema and query tests.

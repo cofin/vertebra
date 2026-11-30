@@ -6,7 +6,7 @@ import ast
 import asyncio
 import multiprocessing
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Generator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,7 +23,7 @@ from litestar_queues.models import HeartbeatTouch, TaskRequest, TaskReservation
 from vertebra._vertebra import ShmQueueRing
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation
 from vertebra.extensions.litestar.queues import (
-    ContainerTaskDependencyProvider,
+    DITaskDependencyProvider,
     SHMExecutionBackend,
     SHMQueueBackend,
     SHMQueueBackendConfig,
@@ -33,7 +33,14 @@ from vertebra.extensions.litestar.queues import (
     create_sqlspec_queue_config,
     create_store_queue_config,
 )
-from vertebra.framework.di import Container
+from vertebra.framework.di import (
+    DIContext,
+    DIRegistry,
+    MissingProviderError,
+    NamedDependency,
+    Provider,
+    TypeDependency,
+)
 from vertebra.framework.queues.backends import SHMQueueBackend as FrameworkSHMQueueBackend
 from vertebra.framework.queues.base import QueueConfig as FrameworkQueueConfig
 from vertebra.framework.queues.base import TaskEnvelope
@@ -616,30 +623,182 @@ def test_store_queue_backend_no_vendor_imports() -> None:
             assert not imp.startswith(prefix), f"Forbidden vendor import {imp} found in backend.py"
 
 
+class _QueueTestConfigService:
+    """Minimal config service fixture for DITaskDependencyProvider tests."""
+
+    def __init__(self, app_name: str = "VertebraApp") -> None:
+        self.app_name = app_name
+
+
 @pytest.mark.anyio
-async def test_container_task_dependency_provider() -> None:
-    """Verify ContainerTaskDependencyProvider resolves dependencies within Container.scope()."""
+@pytest.mark.parametrize("use_external_app_context", [False, True])
+async def test_di_task_dependency_provider_resolution(use_external_app_context: bool) -> None:
+    """Verify DITaskDependencyProvider resolves marked dependencies and request-scope seeds."""
+    cfg = _QueueTestConfigService("VertebraApp")
+    registry = DIRegistry(
+        [
+            Provider.value(cfg, key="config"),
+            Provider.value(cfg),
+        ]
+    )
 
-    class ConfigService:
-        def __init__(self) -> None:
-            self.app_name = "VertebraApp"
+    def sample_task(
+        payload: str,
+        config: NamedDependency[_QueueTestConfigService],
+        typed_cfg: TypeDependency[_QueueTestConfigService],
+        task: NamedDependency[Any],
+        record: NamedDependency[Any],
+        context: NamedDependency[Any],
+        task_id: NamedDependency[str],
+    ) -> str:
+        return f"{payload}:{config.app_name}:{typed_cfg.app_name}:{task_id}:{task}:{record}:{context}"
 
-    container = Container(singletons={"config": ConfigService()})
+    task_mock = MagicMock()
+    task_mock.fn = sample_task
+    record_mock = MagicMock()
+    record_mock.id = uuid4()
+    exec_context = {"trace": "test-token-placeholder"}
 
-    provider = ContainerTaskDependencyProvider(container)
+    if use_external_app_context:
+        registry.freeze()
+        async with DIContext(registry, "app") as app_ctx:
+            provider = DITaskDependencyProvider(registry, app_di_context=app_ctx)
+            async with provider(task_mock, record_mock, context=exec_context) as resolved_deps:
+                assert "payload" not in resolved_deps
+                assert resolved_deps["config"] is cfg
+                assert resolved_deps["typed_cfg"] is cfg
+                assert resolved_deps["task"] is task_mock
+                assert resolved_deps["record"] is record_mock
+                assert resolved_deps["context"] is exec_context
+                assert resolved_deps["task_id"] == str(record_mock.id)
+            await provider.close()
+            assert await app_ctx.solve("config") is cfg
+    else:
+        async with (
+            DITaskDependencyProvider(registry) as provider,
+            provider(task_mock, record_mock, context=exec_context) as resolved_deps,
+        ):
+            assert "payload" not in resolved_deps
+            assert resolved_deps["config"] is cfg
+            assert resolved_deps["typed_cfg"] is cfg
+            assert resolved_deps["task"] is task_mock
+            assert resolved_deps["record"] is record_mock
+            assert resolved_deps["context"] is exec_context
+            assert resolved_deps["task_id"] == str(record_mock.id)
 
-    def sample_task(config: ConfigService) -> str:
-        return config.app_name
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raise_in_body", [False, True])
+async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body: bool) -> None:
+    """Verify request- and handler-scoped generators unwind in LIFO order and owned app context closes on teardown."""
+    events: list[str] = []
+
+    async def app_resource() -> AsyncGenerator[str, None]:
+        events.append("enter:app")
+        try:
+            yield "app-conn"
+        finally:
+            events.append("exit:app")
+
+    def request_first() -> Generator[str, None, None]:
+        events.append("enter:req1")
+        try:
+            yield "req-1"
+        finally:
+            events.append("exit:req1")
+
+    async def request_second(first: NamedDependency[str]) -> AsyncGenerator[str, None]:
+        events.append(f"enter:req2:{first}")
+        try:
+            yield f"{first}+req-2"
+        finally:
+            events.append("exit:req2")
+
+    async def handler_resource(second: NamedDependency[str]) -> AsyncGenerator[str, None]:
+        events.append(f"enter:handler:{second}")
+        try:
+            yield f"{second}+handler"
+        finally:
+            events.append("exit:handler")
+
+    registry = DIRegistry(
+        [
+            Provider(app_resource, key="app_res", scope="app"),
+            Provider(request_first, key="first", scope="request"),
+            Provider(request_second, key="second", scope="request"),
+            Provider(handler_resource, key="handler_res", scope="handler"),
+        ]
+    )
+
+    def sample_task(
+        app_res: NamedDependency[str],
+        handler_res: NamedDependency[str],
+    ) -> str:
+        return f"{app_res}:{handler_res}"
 
     task_mock = MagicMock()
     task_mock.fn = sample_task
     record_mock = MagicMock()
     record_mock.id = uuid4()
 
-    async with provider(task_mock, record_mock, context=None) as resolved_deps:
-        assert "config" in resolved_deps
-        assert isinstance(resolved_deps["config"], ConfigService)
-        assert resolved_deps["config"].app_name == "VertebraApp"
+    provider = DITaskDependencyProvider(registry)
+    if raise_in_body:
+        with pytest.raises(RuntimeError, match="boom"):
+            async with provider(task_mock, record_mock, context=None) as resolved_deps:
+                assert resolved_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
+                raise RuntimeError("boom")
+    else:
+        async with provider(task_mock, record_mock, context=None) as resolved_deps:
+            assert resolved_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
+
+    assert events == [
+        "enter:app",
+        "enter:req1",
+        "enter:req2:req-1",
+        "enter:handler:req-1+req-2",
+        "exit:handler",
+        "exit:req2",
+        "exit:req1",
+    ]
+
+    async with provider(task_mock, record_mock, context=None) as second_deps:
+        assert second_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
+
+    assert events.count("enter:app") == 1
+    assert "exit:app" not in events
+
+    await provider.close()
+    assert events[-1] == "exit:app"
+    await provider.close()
+
+
+@pytest.mark.anyio
+async def test_di_task_dependency_provider_missing_and_default_dependency() -> None:
+    """Verify MissingProviderError for required markers and graceful skip when a default exists."""
+    registry = DIRegistry()
+    provider = DITaskDependencyProvider(registry)
+
+    def missing_task(required: NamedDependency[str]) -> str:
+        return required
+
+    def defaulted_task(optional: NamedDependency[str] = "fallback") -> str:
+        return optional
+
+    record_mock = MagicMock()
+    record_mock.id = uuid4()
+
+    missing_mock = MagicMock()
+    missing_mock.fn = missing_task
+    with pytest.raises(MissingProviderError):
+        async with provider(missing_mock, record_mock, context=None):
+            pass
+
+    default_mock = MagicMock()
+    default_mock.fn = defaulted_task
+    async with provider(default_mock, record_mock, context=None) as resolved:
+        assert resolved == {}
+
+    await provider.close()
 
 
 def test_missing_dependency_error_on_missing_queues(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from vertebra.framework import App, WelcomePageRenderer
+from vertebra.framework import Vertebra, WelcomePageRenderer
 from vertebra.framework.dev import DevMiddleware, TypeBridge, _ws_clients, broadcast_hmr_event
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -147,7 +147,7 @@ async def test_dev_middleware_serves_wheel_bundled_client_and_hmr_subpath(
 @pytest.mark.anyio()
 async def test_dev_middleware_injects_hmr_script_into_welcome_page(type_bridge: TypeBridge) -> None:
     """DevMiddleware injects the /__vertebra/hmr script into the WelcomePageRenderer HTML response."""
-    app = App(debug=True)
+    app = Vertebra(debug=True)
     welcome_resp = WelcomePageRenderer.make_handler(app)()
 
     async def asgi_welcome_app(scope: dict[str, Any], receive: Any, send: Any) -> None:

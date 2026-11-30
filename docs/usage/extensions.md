@@ -229,10 +229,10 @@ from collections.abc import AsyncIterator
 
 from google.protobuf.wrappers_pb2 import StringValue
 
+from vertebra import Vertebra
 from vertebra._vertebra import Request
 from vertebra.extensions.grpc import GrpcError, GrpcStatus
 from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
-from vertebra.framework import App
 
 
 async def echo(message: StringValue, request: Request) -> bytes:
@@ -246,7 +246,7 @@ async def count(message: StringValue, request: Request) -> AsyncIterator[bytes]:
         yield StringValue(value=f"{message.value}-{index}").SerializeToString()
 
 
-app = App()
+app = Vertebra()
 app.add_route(grpc_unary_route("/echo.Echo/Say", StringValue, echo))
 app.add_route(grpc_stream_route("/echo.Echo/Count", StringValue, count))
 ```

@@ -6,7 +6,7 @@ Tests cover:
 - Workflow DAG execution waves, cycle detection, conditional skips, and LiveState HLC deltas.
 - All 5 AgentSessionStore persistence backends (Memory, Cache, SQLSpec, Alchemy, ObjectStore).
 - AgentChatController SSE streaming, synchronous turns, queued replay, and owner isolation.
-- Dual-host mounting of AgentPlugin on native vertebra App and Litestar.
+- Dual-host mounting of AgentPlugin on native Vertebra and Litestar.
 """
 
 import asyncio
@@ -69,7 +69,7 @@ from vertebra.agent.mcp.controllers import SkillController
 from vertebra.agent.runtime import ConfirmationCapacityError, ModelProvider, RetryPolicy
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.db.driver import DatabaseError
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.framework.live import LiveStateRoom
 from vertebra.framework.stores import KeyValueStore
 from vertebra.telemetry.genai import GenAiUsage
@@ -2107,7 +2107,7 @@ async def test_run_turn_runs_in_the_callers_task() -> None:
 
 @pytest.mark.anyio
 async def test_agent_plugin_dual_host_mounting() -> None:
-    """Verify AgentPlugin mounting on native App and Litestar route discovery."""
+    """Verify AgentPlugin mounting on native Vertebra and Litestar route discovery."""
     plugin = AgentPlugin(
         AgentPluginConfig(
             mcp=MCPConfig(server_name="test_plugin_mcp"),
@@ -2116,7 +2116,7 @@ async def test_agent_plugin_dual_host_mounting() -> None:
         )
     )
 
-    native_app = App()
+    native_app = Vertebra()
     plugin.mount_native(native_app)
 
     routes = [r.path for r in native_app.routes]

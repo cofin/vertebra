@@ -157,10 +157,10 @@ class _NativeGrpc:
 
 @pytest.fixture
 async def native_grpc() -> Any:
-    """Mount the native A2A gRPC routes on a real ``App`` over a real ``A2AService``."""
+    """Mount the native A2A gRPC routes on a real ``Vertebra`` over a real ``A2AService``."""
     from vertebra._vertebra import _set_stream_sink, init_transport
     from vertebra.agent.a2a.grpc_routes import mount_a2a_grpc
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
 
     alice = CallerIdentity(user_id="alice", tenant_id="stock", auth_scheme="connection")
     bob = CallerIdentity(user_id="bob", tenant_id="stock", auth_scheme="connection")
@@ -180,7 +180,7 @@ async def native_grpc() -> Any:
     frames = _Frames()
     _set_stream_sink(frames)
     async with aclosing(A2AService(A2AConfig(allow_insecure_webhooks=True), executor=execute)) as service:
-        app = App()
+        app = Vertebra()
         mount_a2a_grpc(
             app, A2ARequestHandler(service), identity_source=CallableIdentitySource(resolver=resolve), require_auth=True
         )

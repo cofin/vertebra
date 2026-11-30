@@ -3,7 +3,7 @@
 # --8<-- [start:example]
 import msgspec
 
-from vertebra import App, get
+from vertebra import Vertebra, get
 
 
 class HealthStatus(msgspec.Struct):
@@ -25,7 +25,7 @@ async def get_user(user_id: int) -> dict[str, int | str]:
     return {"id": user_id, "name": f"User {user_id}"}
 
 
-app = App(route_handlers=[health, get_user])
+app = Vertebra(route_handlers=[health, get_user])
 app.enable_docs()
 # --8<-- [end:example]
 

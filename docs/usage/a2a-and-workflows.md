@@ -9,6 +9,7 @@ Install `vertebra-core[a2a]` to serve A2A 1.0.1. Requests use `A2A-Version: 1.0`
 Configure the public origin used for discovery and mount the two HTTP bindings on the same task service.
 
 ```python
+from vertebra import Vertebra
 from vertebra.agent.a2a import (
     A2ABindingsConfig,
     A2AConfig,
@@ -18,7 +19,6 @@ from vertebra.agent.a2a import (
     AgentCard,
     AgentSkill,
 )
-from vertebra.framework import App
 
 skill = AgentSkill(
     id="order-lookup",
@@ -37,7 +37,7 @@ service = A2AService(
 handler = A2AHttpHandler(
     service, bindings=A2ABindingsConfig(http_json_path="/a2a/http")
 )
-app = App()
+app = Vertebra()
 handler.mount(app)
 ```
 
@@ -53,10 +53,10 @@ Two bindings serve `lf.a2a.v1.A2AService`. They differ in where they listen.
 - `register_a2a_grpc` registers the same request handler on a `grpc.aio.Server` that the host runs on its own port.
 
 ```python
+from vertebra import Vertebra
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard
 from vertebra.agent.core.identity import CallableIdentitySource
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.framework import App
 
 plugin = AgentPlugin(
     AgentPluginConfig(
@@ -66,7 +66,7 @@ plugin = AgentPlugin(
         identity_source=CallableIdentitySource(resolver=lambda request: None),
     )
 )
-app = App()
+app = Vertebra()
 plugin.mount_native(app)
 ```
 

@@ -46,7 +46,7 @@ _SERVER_APP = textwrap.dedent(
     import time
     from collections.abc import Mapping
 
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
     from vertebra.framework.live import LiveState, LiveStateRoom
     from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
     from vertebra.framework.security import Principal, SecurityContext
@@ -77,7 +77,7 @@ _SERVER_APP = textwrap.dedent(
         max_pending=8192,
     )
     room = LiveStateRoom("doc", Document(), publish_fn=live.publish)
-    app = App()
+    app = Vertebra()
     app.mount("/live", live)
 
 

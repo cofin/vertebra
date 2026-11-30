@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Annotated
 
 import pytest
 from litestar_queues import QueueConfig as LitestarQueueConfig
@@ -26,7 +28,14 @@ from vertebra.extensions.django.management.commands.vertebra_worker import (
 )
 from vertebra.extensions.django.tasks import TaskBackend as DjangoTaskBackend
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend
-from vertebra.framework.di import Container, Provide
+from vertebra.framework.di import (
+    Dependency,
+    DIContext,
+    DIRegistry,
+    NamedDependency,
+    Provider,
+    TypeDependency,
+)
 from vertebra.framework.queues import (
     CronSchedule,
     MemoryQueueBackend,
@@ -36,6 +45,8 @@ from vertebra.framework.queues import (
     QueueService,
     TaskEnvelope,
     TaskRetryPolicy,
+    attach_queue_service,
+    queue_lifespan,
     task,
 )
 from vertebra.framework.queues.scheduler import CronScheduler
@@ -429,45 +440,77 @@ async def test_multi_lane_worker_runner_lame_duck_drain_and_otel_spans() -> None
     await backend.close()
 
 
+class _TrackingMemoryQueueBackend(MemoryQueueBackend):
+    """MemoryQueueBackend recording ack and nack lifecycle events for teardown ordering assertions."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self._events = events
+
+    async def ack(self, envelope: TaskEnvelope) -> None:
+        self._events.append(f"ack:{envelope.task_id}")
+        await super().ack(envelope)
+
+    async def nack(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str | None = None,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> None:
+        self._events.append(f"nack:{envelope.task_id}")
+        await super().nack(envelope, error=error, delay_seconds=delay_seconds, send_to_dlq=send_to_dlq)
+
+
+class _AppScopedClient:
+    """Test double verifying app-scoped singleton identity across background tasks."""
+
+    def __init__(self, instance_id: int) -> None:
+        self.instance_id = instance_id
+
+
 @pytest.mark.anyio
 async def test_worker_runner_scoped_di_and_cron_scheduler_register() -> None:
-    """Verify WorkerRunner per-task Container.scope() DI, generator teardown, and CronScheduler.register."""
-    cleaned_up: list[str] = []
+    """Verify WorkerRunner per-task DI v3 resolution, generator teardown before ack, and CronScheduler.register."""
+    events: list[str] = []
 
     async def get_db_session() -> AsyncIterator[dict[str, str]]:
+        events.append("session-enter")
         session = {"id": "session-1"}
         try:
             yield session
         finally:
-            cleaned_up.append("session-closed")
+            events.append("session-closed")
 
-    container = Container()
-    container.graph.register("db_session", Provide(dependency=get_db_session, scope="request"))
-    container.graph.compile()
+    registry = DIRegistry({"db_session": Provider(get_db_session, scope="request")})
 
-    backend = MemoryQueueBackend()
+    backend = _TrackingMemoryQueueBackend(events)
     qsvc = QueueService(backend=backend)
 
     invoked_with: list[dict[str, str]] = []
 
-    async def task_with_di(db_session: dict[str, str]) -> str:
+    async def task_with_di(db_session: NamedDependency[dict[str, str]]) -> str:
+        events.append("task-body")
         invoked_with.append(db_session)
         return "done"
 
     qsvc.register(task(lane="io")(task_with_di))
-    await qsvc.enqueue("task_with_di")
+    enqueued = await qsvc.enqueue("task_with_di")
 
     runner = WorkerRunner(
         [LaneConfig(queue_name="io", concurrency=2, lane_kind="io")],
         queue_service=qsvc,
-        container=container,
+        di_registry=registry,
     )
+    assert runner.di_registry is registry
+    assert runner.app_di_context is None
 
     processed = await runner.process_once()
     assert processed == 1
     assert len(invoked_with) == 1
     assert invoked_with[0] == {"id": "session-1"}
-    assert cleaned_up == ["session-closed"]
+    assert events == ["session-enter", "task-body", "session-closed", f"ack:{enqueued.task_id}"]
 
     sched = CronScheduler(qsvc, node_id="sched-test", lease_ttl_seconds=10.0)
     sched.register("daily_sync", "0 0 * * *", "task_with_di")
@@ -478,7 +521,193 @@ async def test_worker_runner_scoped_di_and_cron_scheduler_register() -> None:
     t_other = datetime(2026, 5, 1, 0, 1, 0, tzinfo=UTC)
     assert await sched.tick(now=t_other) == 0
 
-    await backend.close()
+    await qsvc.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async_generator", [False, True])
+async def test_queue_service_task_failure_lifo_generator_teardown_before_nack(
+    use_async_generator: bool,
+) -> None:
+    """Verify failing tasks throw into generators in LIFO order before backend nack."""
+    events: list[str] = []
+    caught_errors: list[str] = []
+
+    if use_async_generator:
+
+        async def provide_outer() -> AsyncIterator[str]:
+            events.append("outer-enter")
+            try:
+                yield "outer"
+            except RuntimeError as exc:
+                caught_errors.append(f"outer:{exc}")
+                raise
+            finally:
+                events.append("outer-exit")
+
+        async def provide_inner(outer: NamedDependency[str]) -> AsyncIterator[str]:
+            events.append("inner-enter")
+            try:
+                yield f"{outer}+inner"
+            except RuntimeError as exc:
+                caught_errors.append(f"inner:{exc}")
+                raise
+            finally:
+                events.append("inner-exit")
+
+    else:
+
+        def provide_outer() -> Iterator[str]:
+            events.append("outer-enter")
+            try:
+                yield "outer"
+            except RuntimeError as exc:
+                caught_errors.append(f"outer:{exc}")
+                raise
+            finally:
+                events.append("outer-exit")
+
+        def provide_inner(outer: NamedDependency[str]) -> Iterator[str]:
+            events.append("inner-enter")
+            try:
+                yield f"{outer}+inner"
+            except RuntimeError as exc:
+                caught_errors.append(f"inner:{exc}")
+                raise
+            finally:
+                events.append("inner-exit")
+
+    registry = DIRegistry(
+        {
+            "outer": Provider(provide_outer, scope="request"),
+            "inner": Provider(provide_inner, scope="handler"),
+        }
+    )
+    backend = _TrackingMemoryQueueBackend(events)
+    qsvc = QueueService(backend=backend, di_registry=registry)
+
+    async def failing_task(inner: NamedDependency[str]) -> None:
+        events.append(f"body:{inner}")
+        msg = "task-failed"
+        raise RuntimeError(msg)
+
+    qsvc.register(task(lane="io", retry_policy=TaskRetryPolicy(max_retries=1))(failing_task))
+    enqueued = await qsvc.enqueue("failing_task")
+    claimed = (await backend.dequeue(["io"], batch_size=1))[0]
+
+    with pytest.raises(RuntimeError, match="task-failed"):
+        await qsvc.process_envelope(claimed)
+
+    assert caught_errors == ["inner:task-failed", "outer:task-failed"]
+    assert events == [
+        "outer-enter",
+        "inner-enter",
+        "body:outer+inner",
+        "inner-exit",
+        "outer-exit",
+        f"nack:{enqueued.task_id}",
+    ]
+    assert len(await backend.list_dlq()) == 1
+    await qsvc.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("supply_app_context", [False, True])
+async def test_worker_runner_shared_app_scope_initializes_once_across_tasks(
+    supply_app_context: bool,
+) -> None:
+    """Verify WorkerRunner shares one app-scoped DIContext across multiple tasks and tears down cleanly."""
+    init_count = 0
+    closed_count = 0
+
+    async def provide_client() -> AsyncIterator[_AppScopedClient]:
+        nonlocal init_count, closed_count
+        init_count += 1
+        client = _AppScopedClient(init_count)
+        try:
+            yield client
+        finally:
+            closed_count += 1
+
+    registry = DIRegistry([Provider(provide_client, key=_AppScopedClient, scope="app")]).freeze()
+    app_ctx = DIContext(registry, "app") if supply_app_context else None
+
+    backend = MemoryQueueBackend()
+    qsvc = QueueService(backend=backend)
+    seen_ids: list[tuple[int, int]] = []
+
+    async def use_shared_client(seq: int, client: TypeDependency[_AppScopedClient]) -> int:
+        seen_ids.append((seq, client.instance_id))
+        return client.instance_id
+
+    qsvc.register(task(lane="io")(use_shared_client))
+    await qsvc.enqueue("use_shared_client", 1)
+    await qsvc.enqueue("use_shared_client", 2)
+    await qsvc.enqueue("use_shared_client", 3)
+
+    runner = WorkerRunner(
+        [LaneConfig(queue_name="io", concurrency=2, lane_kind="io")],
+        queue_service=qsvc,
+        di_registry=registry,
+        app_di_context=app_ctx,
+    )
+    assert runner.di_registry is registry
+    assert runner.app_di_context is app_ctx
+
+    processed_first = await runner.process_once()
+    processed_second = await runner.process_once()
+    assert processed_first == 2
+    assert processed_second == 1
+    assert init_count == 1
+    assert closed_count == 0
+    assert sorted(seen_ids) == [(1, 1), (2, 1), (3, 1)]
+
+    await qsvc.close()
+    if app_ctx is not None:
+        assert closed_count == 0
+        await app_ctx.aclose()
+    assert closed_count == 1
+
+
+@pytest.mark.anyio
+async def test_queue_service_task_envelope_and_task_id_seeds_and_asgi_lifespan() -> None:
+    """Verify TaskEnvelope/task_id request seeds, explicit kwargs precedence, and ASGI helpers forward DI v3."""
+    registry = DIRegistry([Provider.value("job", key="prefix", scope="app")])
+    app = SimpleNamespace(state={})
+    qsvc = attach_queue_service(app, config=QueueConfig(backend_url="memory://"), di_registry=registry)
+    assert qsvc.di_registry is registry
+    assert qsvc.app_di_context is None
+
+    recorded: list[tuple[str, str, str, str]] = []
+    done = asyncio.Event()
+
+    async def seeded_task(
+        label: str,
+        envelope: TaskEnvelope,
+        task_id: NamedDependency[str],
+        explicit_tid: Annotated[str, Dependency(key="task_id")],
+        prefix: NamedDependency[str],
+    ) -> str:
+        recorded.append((label, envelope.task_id, task_id, f"{prefix}:{explicit_tid}"))
+        if len(recorded) == 2:
+            done.set()
+        return f"{prefix}:{label}"
+
+    qsvc.register(task(lane="io")(seeded_task))
+    env1 = await qsvc.enqueue("seeded_task", "first")
+    env2 = await qsvc.enqueue("seeded_task", "second", prefix="override")
+
+    async with queue_lifespan(
+        app,
+        lanes=[LaneConfig(queue_name="io", concurrency=2, lane_kind="io")],
+        run_worker=True,
+    ) as active_service:
+        assert active_service is qsvc
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+
+    by_label = {row[0]: row for row in recorded}
+    assert by_label["first"] == ("first", env1.task_id, env1.task_id, f"job:{env1.task_id}")
+    assert by_label["second"] == ("second", env2.task_id, env2.task_id, f"override:{env2.task_id}")
 
 
 @pytest.mark.anyio
@@ -566,7 +795,7 @@ async def test_django_task_backend_list_arg_queues_filter_and_bad_import_dlq() -
         concurrency=1,
         once=True,
         burst=False,
-        container=Container(),
+        di_registry=DIRegistry(),
     )
     dlq_entries = await backend.queue_service.backend.list_dlq()
     assert len(dlq_entries) == 1
@@ -594,7 +823,7 @@ async def test_django_task_backend_list_arg_queues_filter_and_bad_import_dlq() -
         concurrency=1,
         once=False,
         burst=True,
-        container=Container(),
+        di_registry=DIRegistry(),
     )
     assert executed_lanes == ["cpu"]
     remaining_agent = await backend.queue_service.backend.dequeue(["agent"], batch_size=5)

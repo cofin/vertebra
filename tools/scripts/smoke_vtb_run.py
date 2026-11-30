@@ -34,10 +34,10 @@ _SAMPLE_APP_SOURCE = '''"""Self-contained smoke test app executed outside the Ve
 import asyncio
 from typing import Any
 
-from vertebra import App
+from vertebra import Vertebra
 from vertebra.framework.queues import QueueService
 
-app = App()
+app = Vertebra()
 app.state["vertebra_queue_service"] = QueueService()
 
 

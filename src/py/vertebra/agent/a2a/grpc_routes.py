@@ -31,7 +31,7 @@ from vertebra.framework._router import Route
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra.framework import App
+    from vertebra.framework import Vertebra
 
 __all__ = ("CallMetadata", "call_context", "call_metadata", "mount_a2a_grpc", "resolve_caller")
 
@@ -292,7 +292,7 @@ def _routes(
 
 
 def mount_a2a_grpc(
-    app: "App",
+    app: "Vertebra",
     handler: A2ARequestHandler,
     *,
     identity_source: IdentitySource | None = None,

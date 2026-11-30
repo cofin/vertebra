@@ -17,7 +17,7 @@ from typing import Any
 
 import msgspec
 
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RoomSocket
 from vertebra.utils.serializers import decode_json
 
@@ -76,11 +76,11 @@ def collect_realtime_mounts(
 ) -> list[tuple[str, LiveStateTicketMount]]:
     """Return every mounted ``LiveStateTicketMount`` with its full prefix, longest prefix first.
 
-    Import-string mounts are skipped; nested ``App`` mounts are searched with their prefixes
+    Import-string mounts are skipped; nested ``Vertebra`` mounts are searched with their prefixes
     joined.
 
     Args:
-        mounts: ``(prefix, target, protocol)`` tuples as ``App.mounts`` holds them.
+        mounts: ``(prefix, target, protocol)`` tuples as ``Vertebra.mounts`` holds them.
         parent: Prefix of the application that holds ``mounts``.
     """
     found: list[tuple[str, LiveStateTicketMount]] = []
@@ -90,7 +90,7 @@ def collect_realtime_mounts(
         joined = _join_prefix(parent, prefix)
         if isinstance(target, LiveStateTicketMount):
             found.append((joined, target))
-        elif isinstance(target, App):
+        elif isinstance(target, Vertebra):
             found.extend(collect_realtime_mounts(target.mounts, parent=joined))
     return sorted(found, key=lambda pair: len(pair[0]), reverse=True)
 
@@ -112,7 +112,7 @@ def served_realtime_mounts(
     """Return the LiveState mounts under ``mounts`` that the ingress serves at one of ``served``.
 
     Args:
-        mounts: ``(prefix, target, protocol)`` tuples as ``App.mounts`` holds them.
+        mounts: ``(prefix, target, protocol)`` tuples as ``Vertebra.mounts`` holds them.
         served: Prefixes from ``ingress_realtime_prefixes``.
     """
     return [pair for pair in ingress_eligible_mounts(collect_realtime_mounts(mounts)) if pair[0] in served]

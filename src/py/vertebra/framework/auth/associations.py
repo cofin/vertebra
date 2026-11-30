@@ -11,7 +11,7 @@ from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
-    from vertebra.framework import App
+    from vertebra.framework import Vertebra
 
 __all__ = (
     "AndroidAppAssociation",
@@ -118,8 +118,8 @@ class AppAssociations(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return result
 
 
-def mount_app_associations(app: "App", associations: AppAssociations) -> None:
-    """Publish the configured well-known JSON documents on a Vertebra App.
+def mount_app_associations(app: "Vertebra", associations: AppAssociations) -> None:
+    """Publish the configured well-known JSON documents on a Vertebra application.
 
     Each document is registered as a sync route and published on the app, so the ingress serves
     it with its ETag when it runs.

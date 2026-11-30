@@ -118,7 +118,7 @@ from vertebra.extensions.litestar.router import ExtractedRoute as LitestarExtrac
 from vertebra.extensions.litestar.router import RouterTable as LitestarRouterTable
 from vertebra.extensions.starlette import VertebraPlugin as StarletteVertebraPlugin
 from vertebra.extensions.starlette.fastpath import serialize_buffered_response
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.framework.vite import clear_vite_bridges
 from vertebra.server._fastpath import attach_framework_fastpath
@@ -394,7 +394,7 @@ async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
 
 @pytest.mark.anyio
 async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> None:
-    """Verify App.mount() and _instantiate_mount_runners auto-attach stacked FastPaths across Litestar, FastAPI, Starlette, Flask, and Django."""
+    """Verify Vertebra.mount() and _instantiate_mount_runners auto-attach stacked FastPaths across Litestar, FastAPI, Starlette, Flask, and Django."""
 
     async def ls_handler(item_id: int) -> dict[str, Any]:
         return {"fw": "litestar", "id": item_id}
@@ -505,7 +505,7 @@ async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> Non
 
     dj_plugin = DjangoVertebraPlugin(urlpatterns=[_DjangoPattern()])
 
-    root_app = App()
+    root_app = Vertebra()
     root_app.mount("/litestar", litestar_app)
     root_app.mount("/fastapi", fastapi_app)
     root_app.mount("/starlette", starlette_app)
