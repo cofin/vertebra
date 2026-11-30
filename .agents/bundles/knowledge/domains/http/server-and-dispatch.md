@@ -88,6 +88,12 @@ sources:
   - id: src-vertebra-http-src-zpages-rs
     resource: src/rs/vertebra-http/src/zpages.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/zpages.rs)"
+  - id: src-vertebra-http-src-access-log-rs
+    resource: src/rs/vertebra-http/src/access_log.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/access_log.rs)"
+  - id: src-vertebra-http-src-main-rs
+    resource: src/rs/vertebra-http/src/main.rs
+    title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
 ---
 
 # Rust HTTP Ingress, Batching & Dispatch Domain
@@ -107,6 +113,8 @@ sources:
 | [`ServerConfig`](../../../../../src/rs/vertebra-http/src/config.rs)[^src-vertebra-http-src-config-rs] / `Topology` (`Embedded`, `Shm`) / `WorkerConfig` / `TlsConfig` / `StaticMountConfig` / `OpenApiCacheConfig` / `ZPagesConfig` | `vertebra_http::config` | Environment-driven configuration (`ServerConfig::from_env`, `apply_offload_json`, `enable_http3`, `validate_http3`, `compute_batcher_shard_count`). |
 | [`ServerState`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] / `StaticAssetMount` / `CompiledOpenApiCache` / `bind_listener` / `run_with_listener` / `run_with_listener_state` / `run_with_collector` / `run_with_collector_state` | `vertebra_http::server` | `SO_REUSEADDR` / `SO_REUSEPORT` listener binding (`listen(2048)`), `TCP_NODELAY`, zero-peek tuned `http1::Builder` (or opt-in `VERTEBRA_H2C=1` `AutoBuilder`), optional TLS + UDP HTTP/3 (`http3_port`), cached offloads/z-pages, and graceful drain. |
 | [`handle`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] / `handle_buffered` / `ResponseBody` / `HttpResponse` / `FrameReceiver` / `full_body` / `stream_body` | `vertebra_http::response` (`vertebra_http::body`) | Shared TCP/QUIC ingress pipeline (`HMR` -> health -> profile -> z-pages -> discovery -> SSE/WS -> CORS preflight -> OpenAPI -> static mounts -> admission -> route lookup -> `collect_bounded_body` / `decode_buffered_body` -> batcher -> offloads -> `Alt-Svc` -> circuit breaker -> access log). |
+| [`AccessLogger`](../../../../../src/rs/vertebra-http/src/access_log.rs)[^src-vertebra-http-src-access-log-rs] / `AccessLogFormat` (`Common`, `Combined`, `Json`, `Tty { color }`, `Custom`) / `AccessLogEntry` | `vertebra_http::access_log` | Access log writer that defaults to `stderr` (`AccessLogger::new`; `with_writer` accepts another sink). `ServerConfig::from_env()` enables it by default only when `stderr` is a terminal; `VERTEBRA_ACCESS_LOG=0` (`false`, `off`, `no`) opts out, `1` (`true`, `on`, `yes`) opts in, and any other value is a format name or custom pattern. The format resolves from `VERTEBRA_ACCESS_LOG_FORMAT` (`tty`, `json`, `common`, `combined`, or a custom pattern), then `Json` when `VERTEBRA_LOG_FORMAT=json`, then `Tty` on a terminal (colored unless `NO_COLOR` is set), then `Combined`. |
+| [`vertebra-server`](../../../../../src/rs/vertebra-http/src/main.rs)[^src-vertebra-http-src-main-rs] (`init_tracing`, `build_rust_log_filter`, `StartupFailure`) | `vertebra-http/src/main.rs` | Installs the `tracing_subscriber` on `stderr`. A non-blank `RUST_LOG` is used verbatim; when it is unset, `VERTEBRA_LOG_LEVEL` sets the level for the Vertebra crates while `hyper`, `h2`, `quinn`, and `rustls` stay at `warn`, and `VERTEBRA_LOG_FORMAT=json` selects JSON output instead of compact lines. Embedded Python workers call `configure_logging_from_env(preserve_user_handlers=True)` after the application import. An application import failure, an embedded worker `WorkerStartupError`, or an SHM worker startup failure logs its root cause once and returns `StartupFailure`, which `main` maps to `ExitCode` `78` (`EXIT_STARTUP_FAILURE`) without a second error dump. |
 | [`ZPagesEndpoint`](../../../../../src/rs/vertebra-http/src/zpages.rs)[^src-vertebra-http-src-zpages-rs] / `ZPagesConfig` / `ZPagesRequest` / `WorkerZPageOutcome` / `merge_shm_zpages_responses` | `vertebra_http::zpages` | Opt-in `/taskz`, `/debug/zpages/tasks`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/debug/zpages/broker` preflight auth (Bearer token or loopback) and SHM worker fan-out merging. |
 | [`CorsOffloadConfig`](../../../../../src/rs/vertebra-http/src/cors.rs)[^src-vertebra-http-src-cors-rs] / `CompiledCorsOffload` / `append_vary_token` | `vertebra_http::cors` | Zero-GIL CORS preflight and response header injection with multi-token `Vary` preservation. |
 | [`CompressionOffloadConfig`](../../../../../src/rs/vertebra-http/src/compression.rs)[^src-vertebra-http-src-compression-rs] / `CompressionBackend` | `vertebra_http::compression` | Zero-GIL `Zstd`/`Brotli`/`Gzip` response compression skipping incompressible `Content-Type`s and preserving `Vary`. |
@@ -168,5 +176,7 @@ Provenance sources: [^src-vertebra-http-src-dispatcher-bridge-rs].
 [^src-vertebra-http-src-workers-factory-rs]: `src/rs/vertebra-http/src/workers/factory.rs` — Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs).
 [^src-vertebra-http-src-assets-rs]: `src/rs/vertebra-http/src/assets.rs` — Rust implementation module (src/rs/vertebra-http/src/assets.rs).
 [^src-vertebra-http-src-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs` — Rust implementation module (src/rs/vertebra-http/src/zpages.rs).
+[^src-vertebra-http-src-access-log-rs]: `src/rs/vertebra-http/src/access_log.rs` — Rust implementation module (src/rs/vertebra-http/src/access_log.rs).
+[^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Rust implementation module (src/rs/vertebra-http/src/main.rs).
 
 [^src-vertebra-http-src-dispatcher-streams-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs` — Bounded native response delivery and worker lifecycle cleanup.

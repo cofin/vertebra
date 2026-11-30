@@ -84,9 +84,9 @@ sources:
   - id: src-framework-email-plugin-py
     resource: src/py/vertebra/framework/email/plugin.py
     title: "Python implementation module (src/py/vertebra/framework/email/plugin.py)"
-  - id: src-db-plugin-py
-    resource: src/py/vertebra/db/plugin.py
-    title: "Python implementation module (src/py/vertebra/db/plugin.py)"
+  - id: src-framework-database-py
+    resource: src/py/vertebra/framework/database.py
+    title: "Python implementation module (src/py/vertebra/framework/database.py)"
   - id: src-framework-procedures-py
     resource: src/py/vertebra/framework/procedures.py
     title: "Python implementation module (src/py/vertebra/framework/procedures.py)"
@@ -174,7 +174,7 @@ sources:
 | `ChannelsPlugin` | [`framework/channels.py`](../../../../../src/py/vertebra/framework/channels.py) | `InitPlugin` | Constructs `ChannelsBackend`, stores it in `app_config.state`, registers the `channels` DI provider, and wires `aclose`/`close` on shutdown. |
 | `SecurityPlugin` | [`framework/security.py`](../../../../../src/py/vertebra/framework/security.py) | `InitPlugin` | Registers `SecurityConfig`, `security_plugin`, app-level guards, CSRF middleware, rate limiting, and optional `SecurityContext` DI provider. |
 | `EmailPlugin` | [`framework/email/plugin.py`](../../../../../src/py/vertebra/framework/email/plugin.py)[^src-framework-email-plugin-py] | `InitPlugin` | Constructs `EmailService` (picking up `QueueService` from `app_config.state` when present), stores `email_service`, registers its DI provider, and appends `service.close` to `on_shutdown`. |
-| `DatabasePlugin` | [`db/plugin.py`](../../../../../src/py/vertebra/db/plugin.py)[^src-db-plugin-py] | `InitPlugin` | Manages `DatabaseRegistry` aliases, registers plain-callable registry and async/sync driver DI providers, and attaches lock-safe `DatabaseRegistry.aclose` shutdown cleanup. |
+| `DatabasePlugin` | [`framework/database.py`](../../../../../src/py/vertebra/framework/database.py)[^src-framework-database-py] | `InitPlugin` | Manages `DatabaseRegistry` aliases, registers plain-callable registry and async/sync driver DI providers, and attaches lock-safe `DatabaseRegistry.aclose` shutdown cleanup. |
 | `AgentPlugin` | [`agent/plugin.py`](../../../../../src/py/vertebra/agent/plugin.py)[^src-agent-plugin-py] | `InitPlugin`, `ReceiveRoutePlugin` | Configures `AppConfig` state/DI for `MCPCore`, `A2AService`, and `AgentRuntime`, registers chat routes, discovers decorated MCP route handlers via `receive_route`, and mounts native protocols through `on_app_ready`. |
 | `CodegenPlugin` | [`build/codegen/plugin.py`](../../../../../src/py/vertebra/build/codegen/plugin.py)[^src-build-codegen-plugin-py] | `InitPlugin` | Installs `CodegenConfig` under `state["codegen"]` across Vertebra and Litestar `AppConfig` instances and runs `emit_all` for TypeScript, Zod, Valibot, OpenAPI, Protobuf, and procedure outputs. |
 | `BrokerPlugin` | [`extensions/broker/plugin.py`](../../../../../src/py/vertebra/extensions/broker/plugin.py)[^src-extensions-broker-plugin-py] | `InitPlugin` | Wires `SyncSHMBrokerTransport` / `AsyncSHMBrokerTransport` and metrics state into Vertebra or Litestar `AppConfig`, optional `ZPagesRegistry`, and `DbPoolRecorder` telemetry. |
@@ -240,7 +240,7 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 [^src-cache-init-py]: `src/py/vertebra/cache/__init__.py` — Framework-neutral cache store package (`SyncCacheStore`, `AsyncCacheStore`, `CacheStats`).
 [^src-framework-email-init-py]: `src/py/vertebra/framework/email/__init__.py` — Python implementation module (src/py/vertebra/framework/email/__init__.py).
 [^src-framework-email-plugin-py]: `src/py/vertebra/framework/email/plugin.py` — Python implementation module (src/py/vertebra/framework/email/plugin.py).
-[^src-db-plugin-py]: `src/py/vertebra/db/plugin.py` — Python implementation module (src/py/vertebra/db/plugin.py).
+[^src-framework-database-py]: `src/py/vertebra/framework/database.py` — Python implementation module (src/py/vertebra/framework/database.py).
 [^src-framework-procedures-py]: `src/py/vertebra/framework/procedures.py` — Python implementation module (src/py/vertebra/framework/procedures.py).
 [^src-agent-init-py]: `src/py/vertebra/agent/__init__.py` — Python implementation module (src/py/vertebra/agent/__init__.py).
 [^src-agent-plugin-py]: `src/py/vertebra/agent/plugin.py` — Python implementation module (src/py/vertebra/agent/plugin.py).

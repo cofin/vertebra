@@ -87,16 +87,16 @@ Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Pytho
 | [`W3cTraceContext`](../../../../../src/rs/vertebra-core/src/telemetry.rs)[^src-vertebra-core-src-telemetry-rs] | `telemetry.rs` | Byte-level `parse_traceparent` (rejects version `ff` and all-zero trace or span ids), `format_traceparent` (lowercase hex), `is_sampled`; bound in `vertebra._vertebra` (`parse_traceparent`, `format_traceparent`). |
 | `SpanRecord` | `telemetry.rs` | `#[repr(C)]` fixed-layout span (ids, start, duration, status, kind, flags). |
 | `sanitize_sql_statement` | `telemetry.rs` | Collapses `IN (...)` to `IN (?)` with paren-depth tracking (`vertebra._vertebra.sanitize_sql`). |
-| `format_utc_clf_timestamp` | `vertebra-http/src/access_log.rs` | Common Log Format UTC timestamp helper in `vertebra-http`. |
+| `AccessLogger` / `AccessLogFormat` / `format_utc_clf_timestamp` | `vertebra-http/src/access_log.rs` | `AccessLogger::new` writes access records to `stderr`. `AccessLogFormat` covers `Common`, `Combined`, `Json`, `Custom`, and `Tty { color }`, a concise terminal line with optional ANSI styling. `format_utc_clf_timestamp` is the Common Log Format UTC timestamp helper. Environment resolution is in [Rust HTTP Ingress](../http/server-and-dispatch.md). |
 
 ## 2. Python Logging (`logger.py`)
 
 | Symbol | Responsibility |
 |---|---|
 | `LogOverflowPolicy` | `Literal["drop_oldest", "drop_newest", "block"]`. |
-| [`LoggingConfig`](../../../../../src/py/vertebra/telemetry/logger.py)[^src-telemetry-logger-py] | Frozen struct: `level`, `json_format`, `queue_capacity=8192`, `overflow_policy`, `access_log_enabled`, `access_log_format`. `from_pyproject(path)` reads `[tool.vertebra.logging]` and replaces unknown policies with `drop_oldest`. `extract_litestar_formatter` (static) rebuilds a callable formatter from a Litestar `LoggingConfig`: it uses `formatter`, then the `standard` entry of `formatters`, then a default format. |
+| [`LoggingConfig`](../../../../../src/py/vertebra/telemetry/logger.py)[^src-telemetry-logger-py] | Frozen struct: `level`, `json_format`, `queue_capacity=8192`, `overflow_policy`, `access_log_enabled`, `access_log_format`, `log_format="auto"`. `from_pyproject(path)` reads `[tool.vertebra.logging]` and replaces unknown policies with `drop_oldest`. `log_format` comes from the `format` key; without it an explicit `json_format` selects `json` or `plain`, and otherwise the value stays `auto`. `extract_litestar_formatter` (static) rebuilds a callable formatter from a Litestar `LoggingConfig`: it uses `formatter`, then the `standard` entry of `formatters`, then a default format. |
 | `LogSink` | Non-blocking byte sink backed by [`vertebra._vertebra.LogSink`](../../../../../src/rs/vertebra-py/src/telemetry.rs)[^src-vertebra-py-src-telemetry-rs] (`AsyncLogCore`, off-GIL `emit`, Condvar-synchronized `flush` / `drain`, `enqueued_count`, `dropped_count`). `build_structlog_processor` returns a final structlog processor that adds `level`, `timestamp`, `trace_id`, `span_id` and encodes with `encode_json_bytes`. `build_structlog_sink` accepts `bytes`, `str`, or `dict`. |
-| `LogHandler` | `logging.Handler` that encodes `{timestamp, level, logger, message, trace_id?, span_id?}` with `encode_json_bytes` into a `LogSink`. Trace ids come from record attributes, then `TraceContext.current()`. |
+| `LogHandler` | `logging.Handler` that encodes `{timestamp, level, logger, message, trace_id?, span_id?, exception?, stack_info?}` with `encode_json_bytes` into a `LogSink`. `exception` carries the formatted traceback when the record has `exc_info`, and `stack_info` carries the formatted stack when the record has one. Trace ids come from record attributes, then `TraceContext.current()`. |
 
 ## 3. Python Trace Context, Spans, Pool & GenAI Metrics (`otel.py`, `genai.py`)
 
