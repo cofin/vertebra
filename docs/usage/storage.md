@@ -304,21 +304,28 @@ from vertebra.storage import AsyncObjectStore, MemoryConfig
 async def upload_report(
     name: str,
     default_store: TypeDependency[AsyncObjectStore],
-    uploads_store: NamedDependency[AsyncObjectStore],
+    uploads_storage: NamedDependency[AsyncObjectStore],
     registry: TypeDependency[AsyncStorageRegistry],
 ) -> dict[str, int]:
     _ = (default_store, registry)
-    result = await uploads_store.put(f"reports/{name}", b"ok")
+    result = await uploads_storage.put(f"reports/{name}", b"ok")
     return {"size": result.size}
 
 
 app = Vertebra(
     route_handlers=[upload_report],
     plugins=[
-        StoragePlugin({"uploads": MemoryConfig(namespace="uploads")}),
+        StoragePlugin(
+            {
+                "default": MemoryConfig(namespace="app"),
+                "uploads": MemoryConfig(namespace="uploads"),
+            }
+        ),
     ],
 )
 ```
+
+The default alias resolves by type (`AsyncObjectStore`, `SyncObjectStore`) and by the names `storage` and `sync_storage`. Every other alias resolves by name as `<alias>_storage` and `<alias>_sync_storage`. The default alias is the one named `default`, or the name passed as `default_name=`. When no alias has that name, the first registered alias is the default.
 
 `ObjectStoreLitestarStore` implements Litestar's Store interface with persisted TTLs, child namespaces, and scoped deletion.
 

@@ -12,7 +12,6 @@ if TYPE_CHECKING:
         AppAssociations,
         AppAssociationsPlugin,
         AppleAppAssociation,
-        mount_app_associations,
     )
     from vertebra.framework.auth.oauth import (
         MemoryOAuthTransactionStore,
@@ -82,7 +81,6 @@ __all__ = (
     "PasskeyRegistrationStart",
     "PasskeyService",
     "PasskeyStore",
-    "mount_app_associations",
 )
 
 __lazy_modules__ = [
@@ -96,7 +94,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AppAssociations": ("vertebra.framework.auth.associations", "AppAssociations"),
     "AppAssociationsPlugin": ("vertebra.framework.auth.associations", "AppAssociationsPlugin"),
     "AppleAppAssociation": ("vertebra.framework.auth.associations", "AppleAppAssociation"),
-    "mount_app_associations": ("vertebra.framework.auth.associations", "mount_app_associations"),
     "MemoryOAuthTransactionStore": ("vertebra.framework.auth.oauth", "MemoryOAuthTransactionStore"),
     "OAuthAuthorization": ("vertebra.framework.auth.oauth", "OAuthAuthorization"),
     "OAuthCallback": ("vertebra.framework.auth.oauth", "OAuthCallback"),

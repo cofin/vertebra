@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import inspect
 import re
 import secrets
 import threading
@@ -552,9 +551,13 @@ class PasskeyService:
 
 
 class PasskeyPlugin(InitPlugin):
-    """Init plugin registering PasskeyService in application state and dependency injection."""
+    """Init plugin registering PasskeyService in application state and dependency injection.
 
-    __slots__ = ("_dependency_key", "_owns_store", "_service", "_state_key")
+    The plugin never closes the store. A caller that passes a store with a close method closes it
+    after the applications that share it have shut down.
+    """
+
+    __slots__ = ("_dependency_key", "_service", "_state_key")
 
     def __init__(
         self,
@@ -571,11 +574,9 @@ class PasskeyPlugin(InitPlugin):
                 msg = "PasskeyPlugin accepts either a PasskeyService instance or (PasskeyConfig, store), not both"
                 raise ValueError(msg)
             self._service = service_or_config
-            self._owns_store = False
         else:
             resolved_store = store if store is not None else PasskeyMemoryStore()
             self._service = PasskeyService(service_or_config, resolved_store, clock=clock)
-            self._owns_store = store is None
         self._dependency_key = dependency_key
         self._state_key = state_key
 
@@ -595,7 +596,7 @@ class PasskeyPlugin(InitPlugin):
         return self._service.store
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register PasskeyService and PasskeyConfig in application state, DI, and shutdown hooks."""
+        """Register PasskeyService and PasskeyConfig in application state and DI."""
         app_config.state[self._state_key] = self._service
         app_config.state[f"{self._state_key}_config"] = self._service.config
         app_config.dependencies.setdefault(
@@ -610,25 +611,7 @@ class PasskeyPlugin(InitPlugin):
             self._dependency_key,
             Provider.value(self._service, key=self._dependency_key, scope="app"),
         )
-        close_fn = getattr(self._service.store, "aclose", None) or getattr(self._service.store, "close", None)
-        if callable(close_fn):
-            app_config.on_shutdown.append(self._close_store)
         return app_config
-
-    async def _close_store(self) -> None:
-        """Close the passkey store during application shutdown when a close hook is available."""
-        store = self._service.store
-        aclose_fn = getattr(store, "aclose", None)
-        if callable(aclose_fn):
-            result = aclose_fn()
-            if inspect.isawaitable(result):
-                await result
-            return
-        close_fn = getattr(store, "close", None)
-        if callable(close_fn):
-            result = close_fn()
-            if inspect.isawaitable(result):
-                await result
 
 
 def _binding_digest(binding: str) -> bytes:

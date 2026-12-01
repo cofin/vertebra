@@ -97,9 +97,29 @@ app = Litestar(
 
 `vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.74.1+, statement pipelining, shared-memory connection proxying, and ADK, Events, and Litestar stores.
 
-```bash
-uv add sqlspec google-adk
-```
+=== "uv"
+
+    ```bash
+    uv add sqlspec google-adk
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install sqlspec google-adk
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add sqlspec google-adk
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add sqlspec google-adk
+    ```
 
 - **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres, each paired with sync and async data dictionaries for schema introspection.
 - **ADK, Events, and Litestar stores**: Every engine config wires session, memory, artifact, event-queue, and Litestar stores. Binary ADK artifacts are stored in object storage via `ArtifactReference` instead of database columns.
@@ -126,9 +146,29 @@ sqlspec_plugin = create_sqlspec_plugin(sqlite_cfg, pg_cfg)
 
 For DuckDB or GCP SQLAlchemy dialects, add the upstream dialect packages:
 
-```bash
-uv add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
-```
+=== "uv"
+
+    ```bash
+    uv add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add duckdb-engine sqlalchemy-bigquery sqlalchemy-spanner
+    ```
 
 - **URL schemes and pooling**: Registers sync and async `+vertebra` and `+vtb` dialect schemes across PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, and Spangres over [`vertebra.db.dbapi`](../reference/db.md).
   - Relational file and TCP URLs default to queue pooling; in-memory SQLite uses static pooling; BigQuery, Spanner, and Spangres default to null pooling.
@@ -245,6 +285,8 @@ app = Vertebra(
     plugins=[GrpcPlugin(handlers=[lookup])],
 )
 ```
+
+`max_message_bytes`, `jwks`, and `auth_required` configure the registry that `GrpcPlugin` builds. When you pass your own `GrpcServiceRegistry`, set those options on the registry; the plugin refuses them alongside it.
 
 ### Native gRPC routes
 

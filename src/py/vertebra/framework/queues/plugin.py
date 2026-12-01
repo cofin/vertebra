@@ -9,19 +9,25 @@ from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
 from vertebra.framework.queues.base import QueueConfig, QueueService, TaskDef
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
+from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
     from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackendSettings
 
 __all__ = ("QueuePlugin",)
 
 
 class QueuePlugin(InitPlugin):
-    """Init plugin wiring a QueueService into application state, DI, task registration, and shutdown hooks."""
+    """Init plugin wiring a QueueService into application state, DI, task registration, and shutdown hooks.
 
-    __slots__ = ("_dependency_key", "_service", "_state_key")
+    One plugin instance serves one application: the service runs tasks with that application's
+    dependencies and is closed when it shuts down.
+    """
+
+    __slots__ = ("_bound_registry", "_dependency_key", "_service", "_state_key")
 
     def __init__(
         self,
@@ -50,6 +56,7 @@ class QueuePlugin(InitPlugin):
                     raise TypeError(msg)
         self._state_key = state_key
         self._dependency_key = dependency_key
+        self._bound_registry: DIRegistry | None = None
 
     @property
     def service(self) -> QueueService:
@@ -74,6 +81,16 @@ class QueuePlugin(InitPlugin):
         return app_config
 
     def _bind_app_di(self, app: Vertebra) -> None:
-        """Attach the application's frozen DIRegistry and app DIContext onto QueueService if unset."""
+        """Attach the application's frozen DIRegistry and app DIContext onto QueueService if unset.
+
+        A service the caller bound to its own registry is left as it is.
+
+        Raises:
+            ImproperConfigurationError: If this plugin already bound its service to another application.
+        """
         if self._service.di_registry is None:
             self._service.bind_di(app.di_registry, app.app_di_context)
+            self._bound_registry = app.di_registry
+        elif self._bound_registry is not None and self._bound_registry is not app.di_registry:
+            msg = "QueuePlugin instance is already bound to another application; create one plugin per application"
+            raise ImproperConfigurationError(msg)

@@ -61,9 +61,24 @@ class JWTAuthBackend:
         scheme: str = "Bearer",
         leeway_secs: int = 60,
         jwks_verifier: JWKSVerifier | None = None,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
     ) -> None:
+        """Initialize the backend with an HMAC secret or a JWKS verifier.
+
+        ``issuer`` and ``audience`` are the values secret-verified tokens must
+        carry. A JWKS verifier checks the ones in its own ``JWKSConfig``, so
+        combining them with ``jwks_verifier`` is rejected.
+        """
+        if jwks_verifier is not None and (issuer is not None or audience is not None):
+            msg = "issuer and audience apply to secret verification; set them on JWKSConfig for jwks_verifier"
+            raise ValueError(msg)
         self._jwks_verifier = jwks_verifier
-        self._guard = JWTAuthGuard(secret, leeway_secs=leeway_secs, scheme=scheme) if jwks_verifier is None else None
+        self._guard = (
+            JWTAuthGuard(secret, leeway_secs=leeway_secs, issuer=issuer, audience=audience, scheme=scheme)
+            if jwks_verifier is None
+            else None
+        )
         self._header_name = header_name.lower()
 
     async def authenticate(self, conn: Any) -> tuple[tuple[str, ...], AuthenticatedPrincipal] | None:

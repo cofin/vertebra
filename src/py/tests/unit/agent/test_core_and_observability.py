@@ -2604,6 +2604,72 @@ def test_iap_identity_source_unreachable_jwk_url_fails_closed(monkeypatch: pytes
     assert source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: token})) is None
 
 
+class _JwkSetResponse:
+    """urlopen response double serving one JWK set document."""
+
+    status = 200
+
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def __enter__(self) -> "_JwkSetResponse":
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._payload
+
+
+@pytest.mark.parametrize(
+    ("min_refresh_interval_seconds", "expected_fetches"),
+    [
+        pytest.param(3600.0, 1, id="refetch-held-back-inside-interval"),
+        pytest.param(0.0, 3, id="refetch-on-every-miss-without-interval"),
+    ],
+)
+def test_iap_identity_source_limits_key_set_refetches_for_unknown_key_ids(
+    min_refresh_interval_seconds: float,
+    expected_fetches: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown key id refetches the key set at most once per interval, and cached keys keep verifying."""
+    audience = "/projects/123456789/global/backendServices/987654321"
+    known_key = ec.generate_private_key(ec.SECP256R1())
+    rotated_key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(known_key.public_key()))
+    public_jwk["kid"] = "iap-known-kid"
+    fetched_urls: list[str] = []
+
+    def serve_jwk_set(request: Any, **_kwargs: Any) -> _JwkSetResponse:
+        fetched_urls.append(request.full_url)
+        return _JwkSetResponse(encode_json_bytes({"keys": [public_jwk]}))
+
+    monkeypatch.setattr("urllib.request.urlopen", serve_jwk_set)
+    key_url = "https://keys.example.test/iap-jwk"
+    source = IapIdentitySource(audience, key_url=key_url, min_refresh_interval_seconds=min_refresh_interval_seconds)
+    now = int(time.time())
+    claims = {"iss": IAP_ISSUER, "aud": audience, "sub": "user-1", "iat": now, "exp": now + 60}
+    unknown = jwt.encode(claims, rotated_key, algorithm="ES256", headers={"kid": "iap-rotated-kid"})
+    known = jwt.encode(claims, known_key, algorithm="ES256", headers={"kid": "iap-known-kid"})
+
+    unknown_request = IdentityRequest(headers={IAP_ASSERTION_HEADER: unknown})
+    assert [source.resolve(unknown_request) for _ in range(3)] == [None, None, None]
+    assert fetched_urls == [key_url] * expected_fetches
+
+    resolved = source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: known}))
+    assert resolved is not None
+    assert resolved.user_id == "user-1"
+    assert fetched_urls == [key_url] * expected_fetches
+
+
+def test_iap_identity_source_rejects_negative_refresh_interval() -> None:
+    """IapIdentitySource refuses a negative minimum refresh interval."""
+    with pytest.raises(ValueError, match="min_refresh_interval_seconds must be non-negative"):
+        IapIdentitySource("/projects/123456789/global/backendServices/987654321", min_refresh_interval_seconds=-1.0)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("token_case", "expect_valid"),

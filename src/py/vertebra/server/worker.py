@@ -55,6 +55,7 @@ from vertebra.server._dispatch import (
     _is_potential_special_return,
     _resolve_asgi_batch_timeout,
     _resolve_exception_context,
+    _runs_before_send,
     _schedule_coros,
     _submit_coerced,
     _submit_exception,
@@ -1082,9 +1083,7 @@ class Worker:
                     try:
                         raw = spec.invoker(req)
                         status = spec.status_code
-                        if effective_ctx.before_send and (
-                            isinstance(raw, Response) or not _is_potential_special_return(raw)
-                        ):
+                        if effective_ctx.before_send and _runs_before_send(raw, Response):
                             _submit_with_before_send(
                                 raw, req, req_id, status, effective_ctx, Response, submit_response, loop_pool
                             )

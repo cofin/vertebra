@@ -9,7 +9,6 @@ from vertebra.framework.auth import (
     AppAssociations,
     AppAssociationsPlugin,
     AppleAppAssociation,
-    mount_app_associations,
 )
 from vertebra.framework.di import TypeDependency
 from vertebra.server._dispatch import compile_handler_spec
@@ -49,7 +48,7 @@ def test_native_app_associations_publish_exact_paths_and_documents() -> None:
     """Return well-known documents with JSON media type, ETag, cache policy, and no redirect."""
     app = Vertebra()
     assert not {APPLE_PATH, ANDROID_PATH}.intersection(info.path for info in app.handler_index.values())
-    mount_app_associations(app, _associations())
+    app.register(AppAssociationsPlugin(_associations()))
     documents = {}
     for path in (APPLE_PATH, ANDROID_PATH):
         status, headers, body = _invoke(app, path)
@@ -80,7 +79,7 @@ def test_native_app_associations_publish_exact_paths_and_documents() -> None:
 def test_association_routes_answer_conditional_requests(path: str) -> None:
     """A request carrying the served ETag returns 304 with the same ETag and an empty body."""
     app = Vertebra()
-    mount_app_associations(app, _associations())
+    app.register(AppAssociationsPlugin(_associations()))
     _, headers, _ = _invoke(app, path)
     status, revalidated, body = _invoke(app, path, [("if-none-match", f"W/{headers['ETag']}")])
     assert (status, body) == (304, b"")
@@ -90,7 +89,7 @@ def test_association_routes_answer_conditional_requests(path: str) -> None:
 def test_association_documents_are_published_on_the_app() -> None:
     """Both documents appear in `Vertebra.discovery_documents` with the route bodies and ETags."""
     app = Vertebra()
-    mount_app_associations(app, _associations())
+    app.register(AppAssociationsPlugin(_associations()))
     published = {document.path: document for document in app.discovery_documents}
     assert set(published) == {APPLE_PATH, ANDROID_PATH}
     for path, document in published.items():
@@ -113,15 +112,16 @@ def test_native_apps_validate_config_and_keep_existing_route_on_conflict() -> No
         return "Existing app association"
 
     with pytest.raises(ValueError, match="already registered"):
-        mount_app_associations(
-            app,
-            AppAssociations(apple=(AppleAppAssociation(team_id="AB12CDE345", bundle_id="com.example.mobile"),)),
+        app.register(
+            AppAssociationsPlugin(
+                AppAssociations(apple=(AppleAppAssociation(team_id="AB12CDE345", bundle_id="com.example.mobile"),))
+            )
         )
     assert len(app.handler_index) == 1
     assert app.discovery_documents == ()
 
 
-def test_app_associations_plugin_publishes_routes_di_and_rejects_conflicts() -> None:
+def test_app_associations_plugin_publishes_routes_and_di() -> None:
     """AppAssociationsPlugin wires AppAssociations into state, DI, discovery documents, and well-known GET routes."""
     associations = _associations()
     plugin = AppAssociationsPlugin(associations)
@@ -150,12 +150,3 @@ def test_app_associations_plugin_publishes_routes_di_and_rejects_conflicts() -> 
     summary_req = Request.from_parts("GET", "/assoc-summary", b"", handler_id=summary_entry.handler_id)
     summary_payload = compile_handler_spec(app._handlers[summary_entry.handler_id]).invoker(summary_req)
     assert summary_payload == {"apple": 1, "android": 1}
-
-    @pytest.mark.anyio
-    async def existing() -> str:
-        return "conflict"
-
-    conflict_app = Vertebra()
-    conflict_app.get(APPLE_PATH)(existing)
-    with pytest.raises(ValueError, match="already registered"):
-        conflict_app.register(AppAssociationsPlugin(associations))

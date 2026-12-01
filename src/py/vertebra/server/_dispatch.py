@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import dataclasses
+import functools
 import inspect
 import logging
 import os
-import sys
 import threading
 import types
 from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType
-from typing import Any, Final, Literal, Union, cast, get_args, get_origin
+from typing import Annotated, Any, Final, Literal, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 
@@ -99,6 +100,7 @@ __all__ = (
     "_is_potential_special_return",
     "_resolve_asgi_batch_timeout",
     "_resolve_handler_args",
+    "_runs_before_send",
     "_schedule_coros",
     "_submit_coerced",
     "_try_submit_native_special_return",
@@ -119,6 +121,8 @@ _EXECUTOR_LOCK = threading.Lock()
 _WORKER_EXECUTOR: ThreadPoolExecutor | None = None
 _JSON_CONTENT_TYPE_COMPACT = b"\x0ccontent-type\x10\x00application/json"
 _RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
+_PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, memoryview, str, Response)
+_DIRECT_SUBMIT_TYPES: Final = (ArrowCursor, RustArrowCursor, StreamingStorageResponse)
 _MOUNT_HANDLER_MASK = 0xFFFF_0000_0000_0000
 _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
@@ -224,7 +228,7 @@ def compile_handler_spec(
         app_state = bound_app_ctx.seeds.get(State)
         inertia_plugin = app_state.get("inertia_plugin") if isinstance(app_state, Mapping) else None
         if inertia_plugin is not None:
-            return _wrap_inertia_handler_spec(spec, inertia_plugin)
+            return _wrap_inertia_handler_spec(spec, inertia_plugin, handler)
     return spec
 
 
@@ -1259,7 +1263,7 @@ async def _await_async_item(
     ctx = _resolve_exception_context(exception_context, error_handler, None)
     try:
         raw = await coro
-        if ctx.before_send and (isinstance(raw, vr_cls) or not _is_potential_special_return(raw)):
+        if ctx.before_send and _runs_before_send(raw, vr_cls):
             response = _materialize_response(raw, request_id, vr_cls, status_code)
             active_submit(await _run_before_send_async(response, err_target, ctx, vr_cls))
             return
@@ -1654,7 +1658,7 @@ def dispatch_batch(
                 )
                 try:
                     raw = spec.invoker(request)
-                    if effective_ctx.before_send and (isinstance(raw, vr_cls) or not _is_potential_special_return(raw)):
+                    if effective_ctx.before_send and _runs_before_send(raw, vr_cls):
                         _submit_with_before_send(
                             raw, request, req_id, status, effective_ctx, vr_cls, active_submit, active_scheduler
                         )
@@ -1694,7 +1698,7 @@ def dispatch_batch(
                 )
                 try:
                     raw = spec.invoker(request)
-                    if effective_ctx.before_send and (isinstance(raw, vr_cls) or not _is_potential_special_return(raw)):
+                    if effective_ctx.before_send and _runs_before_send(raw, vr_cls):
                         _submit_with_before_send(
                             raw,
                             request,
@@ -1736,7 +1740,7 @@ def dispatch_batch(
                 req_id = getattr(req, "request_id", 0)
                 try:
                     raw = s.invoker(req)
-                    if ctx.before_send and (isinstance(raw, vr_cls) or not _is_potential_special_return(raw)):
+                    if ctx.before_send and _runs_before_send(raw, vr_cls):
                         _submit_with_before_send(
                             raw, req, req_id, s.status_code, ctx, vr_cls, active_submit, active_scheduler
                         )
@@ -2752,25 +2756,39 @@ def _resolve_asgi_batch_timeout() -> float | None:
     return None if timeout == 0 else timeout
 
 
-def _wrap_inertia_handler_spec(spec: HandlerSpec, inertia_plugin: Any) -> HandlerSpec:
-    """Wrap a compiled HandlerSpec so InertiaResponse returns negotiate through InertiaPlugin middleware."""
-    inertia_mod = sys.modules.get("vertebra.framework.inertia")
-    inertia_resp_cls = getattr(inertia_mod, "InertiaResponse", None) if inertia_mod is not None else None
-    if not isinstance(inertia_resp_cls, type):
+def _wrap_inertia_handler_spec(spec: HandlerSpec, inertia_plugin: Any, handler: Callable[..., Any]) -> HandlerSpec:
+    """Wrap a compiled HandlerSpec so InertiaResponse returns negotiate through InertiaPlugin middleware.
+
+    A handler whose return annotation rules out the plugin response type keeps its original spec. Under an
+    asynchronous SSR client a synchronous handler keeps its thread placement: a ``sync_to_thread`` handler
+    runs on the worker executor, any other handler runs inline, and only the SSR render is awaited on the loop.
+    """
+    response_cls: type = inertia_plugin.response_type
+    registered_route: Route | None = getattr(handler, "__vertebra_bound_route__", None)
+    if not _may_return_type(registered_route.handler if registered_route is not None else handler, response_cls):
         return spec
 
     base_invoker = spec.invoker
     async_mw = inertia_plugin.async_middleware
     sync_mw = inertia_plugin.sync_middleware
 
-    if spec.is_async or getattr(inertia_plugin, "has_async_ssr", False):
+    if spec.is_async or inertia_plugin.has_async_ssr:
         base_is_async = spec.is_async
+        base_in_thread = spec.sync_to_thread
 
         async def _invoke_inertia_async(request: Any) -> Any:
-            raw = await base_invoker(request) if base_is_async else base_invoker(request)
+            if base_is_async:
+                raw = await base_invoker(request)
+            elif base_in_thread:
+                raw = await asyncio.get_running_loop().run_in_executor(
+                    get_worker_executor(),
+                    functools.partial(contextvars.copy_context().run, base_invoker, request),
+                )
+            else:
+                raw = base_invoker(request)
             if inspect.isawaitable(raw):
                 raw = await raw
-            if isinstance(raw, inertia_resp_cls):
+            if isinstance(raw, response_cls):
                 return await async_mw.process(request, raw)
             return raw
 
@@ -2783,40 +2801,66 @@ def _wrap_inertia_handler_spec(spec: HandlerSpec, inertia_plugin: Any) -> Handle
 
     def _invoke_inertia_sync(request: Any) -> Any:
         raw = base_invoker(request)
-        if isinstance(raw, inertia_resp_cls):
+        if isinstance(raw, response_cls):
             return sync_mw.process(request, raw)
         return raw
 
     return msgspec.structs.replace(spec, invoker=_invoke_inertia_sync)
 
 
-def _is_special_struct_response(raw: Any) -> bool:
-    """Return True when raw is an HTMXResponse or InertiaHttpResponse struct."""
-    htmx_mod = sys.modules.get("vertebra.framework.htmx")
-    if htmx_mod is not None:
-        htmx_cls = getattr(htmx_mod, "HTMXResponse", None)
-        if isinstance(htmx_cls, type) and isinstance(raw, htmx_cls):
-            return True
-    inertia_mod = sys.modules.get("vertebra.framework.inertia")
-    if inertia_mod is not None:
-        inertia_http_cls = getattr(inertia_mod, "InertiaHttpResponse", None)
-        if isinstance(inertia_http_cls, type) and isinstance(raw, inertia_http_cls):
-            return True
-    return False
+def _may_return_type(handler: Callable[..., Any], target_cls: type) -> bool:
+    """Return False only when the handler return annotation rules out an instance of ``target_cls``.
+
+    A missing, ``Any``, or unresolvable annotation counts as able to return it.
+    """
+    try:
+        annotation = get_type_hints(handler, include_extras=True).get("return", Any)
+        return _annotation_admits_type(annotation, target_cls)
+    except Exception:
+        return True
+
+
+def _annotation_admits_type(annotation: Any, target_cls: type) -> bool:
+    """Return True when a resolved annotation, union member, or ``Annotated`` base can hold ``target_cls``."""
+    if annotation is Any:
+        return True
+    origin = get_origin(annotation)
+    if origin is None:
+        if isinstance(annotation, type):
+            return issubclass(annotation, target_cls) or issubclass(target_cls, annotation)
+        return True
+    if origin is Annotated:
+        return _annotation_admits_type(get_args(annotation)[0], target_cls)
+    if origin is Union or origin is types.UnionType:
+        return any(_annotation_admits_type(member, target_cls) for member in get_args(annotation))
+    if isinstance(origin, type):
+        return issubclass(target_cls, origin)
+    return True
 
 
 def _is_potential_special_return(raw: Any) -> bool:
-    """Return True when a handler result may be a streaming, Arrow, storage, frontend, or tuple response."""
-    if raw is None or isinstance(
-        raw,
-        dict | list | bool | int | float | bytes | bytearray | memoryview | str | Response,
-    ):
+    """Return True when a handler result may be a streaming, Arrow, storage, buffered struct, or tuple response."""
+    if raw is None or isinstance(raw, _PLAIN_RETURN_TYPES):
         return False
-    if isinstance(raw, ArrowCursor | RustArrowCursor | StreamingStorageResponse) or _is_special_struct_response(raw):
+    if isinstance(raw, _DIRECT_SUBMIT_TYPES):
         return True
-    if isinstance(raw, msgspec.Struct) or dataclasses.is_dataclass(raw):
+    if isinstance(raw, msgspec.Struct):
+        return getattr(type(raw), "to_fastpath_tuple", None) is not None
+    if dataclasses.is_dataclass(raw):
         return False
     return isinstance(raw, tuple | AsyncIterable) or hasattr(raw, "status_code") or hasattr(raw, "status")
+
+
+def _runs_before_send(raw: Any, vr_cls: Any) -> bool:
+    """Return True when before_send hooks apply to a successful handler result.
+
+    Hooks run on every fully buffered result: a native response, a JSON or byte payload, and a buffered
+    response struct such as an HTMX fragment or Inertia page. Streaming, Arrow, storage, and tuple results
+    keep their direct submission path.
+    """
+    if isinstance(raw, vr_cls) or not _is_potential_special_return(raw):
+        return True
+    return isinstance(raw, msgspec.Struct) and not isinstance(raw, StreamingStorageResponse)
 
 
 def _is_async_storage_response(raw: Any) -> bool:
@@ -3216,9 +3260,12 @@ def _try_submit_native_special_return(
     request_id: int,
     default_status: int = 200,
 ) -> bool | Coroutine[Any, Any, None]:
-    """Handle streaming, Arrow, storage, frontend, or tuple native handler returns from drive_native_batch."""
-    if isinstance(raw, ArrowCursor | RustArrowCursor | StreamingStorageResponse) or _is_special_struct_response(raw):
+    """Handle streaming, Arrow, storage, buffered struct, or tuple native handler returns from drive_native_batch."""
+    if isinstance(raw, _DIRECT_SUBMIT_TYPES):
         return _dispatch_special_return(raw, request_id, Response, submit_response, status_code=default_status)
-    if isinstance(raw, msgspec.Struct) or dataclasses.is_dataclass(raw):
+    if isinstance(raw, msgspec.Struct):
+        if getattr(type(raw), "to_fastpath_tuple", None) is None:
+            return False
+    elif dataclasses.is_dataclass(raw):
         return False
     return _dispatch_special_return(raw, request_id, Response, submit_response, status_code=default_status)

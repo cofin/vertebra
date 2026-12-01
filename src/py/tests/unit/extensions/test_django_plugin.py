@@ -1748,3 +1748,41 @@ def test_django_worker_command_inherits_base_command() -> None:
     assert issubclass(VertebraWorkerCommand, BaseCommand)
     cmd = VertebraWorkerCommand()
     assert isinstance(cmd, BaseCommand)
+
+
+@pytest.mark.parametrize(
+    ("bridge_kwargs", "claims", "expected_status"),
+    [
+        pytest.param(
+            {"issuer": "https://auth.example.test", "audience": "orders-api"},
+            {"iss": "https://auth.example.test", "aud": "orders-api"},
+            200,
+            id="expected-issuer-and-audience",
+        ),
+        pytest.param({"audience": "orders-api"}, {"aud": "billing-api"}, 401, id="another-audience"),
+        pytest.param(
+            {"issuer": "https://auth.example.test"},
+            {"iss": "https://evil.example.test"},
+            401,
+            id="another-issuer",
+        ),
+        pytest.param({}, {"aud": "billing-api"}, 401, id="audience-carried-but-none-expected"),
+    ],
+)
+def test_django_security_bridge_checks_jwt_issuer_and_audience(
+    bridge_kwargs: dict[str, Any], claims: dict[str, Any], expected_status: int
+) -> None:
+    """SecurityBridge passes issuer and audience to JWTAuthGuard and answers 401 for another issuer or audience."""
+    secret = "test-token-placeholder-32-bytes-minimum"
+    token = jwt.encode({"sub": "django-user", "exp": int(time.time()) + 300, **claims}, secret, algorithm="HS256")
+    bridge = SecurityBridge(jwt_secret=secret, **bridge_kwargs)
+    middleware = bridge.create_middleware(lambda _request: SimpleNamespace(status_code=200))
+    request = SimpleNamespace(META={"REMOTE_ADDR": "10.0.0.1", "HTTP_AUTHORIZATION": f"Bearer {token}"})
+    assert middleware(request).status_code == expected_status
+
+
+@pytest.mark.parametrize("bridge_kwargs", [{"issuer": "https://auth.example.test"}, {"audience": "orders-api"}])
+def test_django_security_bridge_rejects_issuer_or_audience_without_jwt_secret(bridge_kwargs: dict[str, Any]) -> None:
+    """SecurityBridge refuses issuer or audience when no jwt_secret builds the guard that would check them."""
+    with pytest.raises(ValueError, match="require jwt_secret"):
+        SecurityBridge(**bridge_kwargs)

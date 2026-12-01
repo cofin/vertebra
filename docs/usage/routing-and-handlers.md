@@ -213,7 +213,8 @@ app = Vertebra(
 `after_exception` hooks take `(exc, request)` and run after Vertebra builds the
 error response. `before_send` hooks take `(response, request)` and run on
 success and error responses. A `before_send` hook returns `None` to keep the
-response or returns a replacement. Streaming responses skip `before_send`.
+response or returns a replacement. `HTMXResponse` and Inertia responses pass
+through `before_send`. Streaming responses skip it.
 Set `debug=True` during development to return the traceback of an unhandled
 exception as JSON, or as plain text when the client sends `Accept: text/plain`.
 `HTTPException` responses stay the same in debug mode.

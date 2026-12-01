@@ -16,8 +16,8 @@ Expose typed Python functions, prompt templates, resources, and `SKILL.md` bundl
 Decorate typed Python tools with `@tool()`, wrap prompts and resources in
 `PromptEntry` and `ResourceEntry`, and pass them directly to
 `AgentPlugin(..., tools=[...])` on `Vertebra(plugins=[...])`. Tool JSON Schemas
-compile once at registration time, and `AgentPlugin` injects `MCPCore`,
-`A2AService`, and `AgentRuntime` into DI.
+compile once at registration time. `AgentPlugin` injects `AgentRuntime`, plus
+`MCPCore` when `mcp` is configured and `A2AService` when `a2a` is configured.
 
 ```python
 from vertebra import Vertebra

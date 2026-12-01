@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import threading
 import time
 from collections.abc import AsyncGenerator, Generator
@@ -27,6 +28,7 @@ from vertebra.framework.di import (
     provide,
 )
 from vertebra.framework.params import FromHeader, FromQuery, ParamKey
+from vertebra.typing import Empty
 
 _TENANT_CTX: contextvars.ContextVar[str] = contextvars.ContextVar("di_test_tenant_ctx", default="unset")
 
@@ -1016,3 +1018,65 @@ async def test_optional_and_defaulted_seed_resolution_across_sync_async_and_fast
         fast_carrier = DIContext.solve_sync_fast(registry, 2, OptionalSeedCarrier, parent=req_ctx)
         assert fast_carrier.principal is (provided if supply_seed else None)
         assert fast_carrier.tags == []
+
+
+class FactorySeedCarrier(msgspec.Struct):
+    """Struct whose seed-typed field declares a default_factory."""
+
+    principal: SamplePrincipal = msgspec.field(default_factory=lambda: SamplePrincipal("factory-token"))
+
+
+@pytest.mark.parametrize(
+    ("supply_seed", "expected_token"),
+    [
+        pytest.param(False, "factory-token", id="absent-seed-runs-factory"),
+        pytest.param(True, "live-token", id="seed-wins"),
+    ],
+)
+@pytest.mark.anyio
+async def test_default_factory_seed_field_runs_factory_only_when_seed_absent(
+    supply_seed: bool, expected_token: str
+) -> None:
+    """A seed-typed field with default_factory is left out of the call when unseeded, so its factory runs."""
+    registry = DIRegistry(di_plugins=(MsgspecDIPlugin(),))
+    registry.register_seed(SamplePrincipal, scope="request")
+    registry.register(provide(FactorySeedCarrier, key=FactorySeedCarrier, scope="handler"))
+    registry.freeze()
+    seeds: dict[DependencyKey, Any] | None = {SamplePrincipal: SamplePrincipal("live-token")} if supply_seed else None
+
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx, seeds=seeds) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx) as sync_ctx,
+        DIContext(registry, "handler", parent=req_ctx) as async_ctx,
+    ):
+        assert sync_ctx.solve_sync(FactorySeedCarrier).principal.token == expected_token
+        assert (await async_ctx.solve(FactorySeedCarrier)).principal.token == expected_token
+        fast_carrier = DIContext.solve_sync_fast(registry, 2, FactorySeedCarrier, parent=req_ctx)
+        assert fast_carrier.principal.token == expected_token
+
+
+class _FactoryMarkedInit:
+    """Class whose plugin-synthesized signature marks `tags` as factory-defaulted without a factory."""
+
+    def __init__(self, tags: list[str]) -> None:
+        self.tags = tags
+
+
+class _FactoryMarkingPlugin:
+    """DI plugin reporting an `Empty` default for a class that has no default factories."""
+
+    def has_typed_init(self, type_: Any) -> bool:
+        return type_ is _FactoryMarkedInit
+
+    def get_typed_init(self, type_: Any) -> tuple[inspect.Signature, dict[str, Any]]:
+        parameter = inspect.Parameter("tags", inspect.Parameter.KEYWORD_ONLY, default=Empty, annotation=list[str])
+        return inspect.Signature([parameter]), {"tags": list[str]}
+
+
+def test_plugin_signature_with_factory_default_and_no_factory_is_rejected() -> None:
+    """A plugin signature that marks a parameter factory-defaulted must come with a factory to run."""
+    registry = DIRegistry(di_plugins=(_FactoryMarkingPlugin(),))
+    registry.register(provide(_FactoryMarkedInit, key=_FactoryMarkedInit, scope="app"))
+    with pytest.raises(DIRegistrationError, match="factory-defaulted without a default factory"):
+        registry.freeze()

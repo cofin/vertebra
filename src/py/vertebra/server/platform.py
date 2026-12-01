@@ -16,11 +16,12 @@ import threading
 import time
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, cast
 
 import msgspec
 
-from vertebra.framework._plugins import InitPlugin
+from vertebra.framework._plugins import InitPlugin, RouteLabels
+from vertebra.framework._router import Route
 from vertebra.framework.di import Provider
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
@@ -243,6 +244,8 @@ class SHMAllocationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 class ZPagesRegistry:
     """Provides diagnostic payloads for /statusz, /healthz, /varz, /rpcz, /brokerz, and /taskz."""
 
+    _loaded_adapter_plugins: ClassVar[dict[str, tuple[Any, ...]]] = {}
+
     def __init__(
         self,
         service_name: str = "vertebra",
@@ -311,21 +314,26 @@ class ZPagesRegistry:
         with self._lock:
             self._loop_recorders[name] = recorder
 
-    @staticmethod
+    @classmethod
     def discover_adapters(
+        cls,
         group: str = "vertebra.platform_adapters",
     ) -> list[PlatformAdapter]:
-        """Load installed PlatformAdapter plugins registered under group."""
-        adapters: list[PlatformAdapter] = []
-        for ep in entry_points(group=group):
-            loaded = ep.load()
-            instance = (
-                cast("collections.abc.Callable[[], PlatformAdapter]", loaded)()
-                if callable(loaded)
-                else cast("PlatformAdapter", loaded)
-            )
-            adapters.append(instance)
-        return adapters
+        """Build PlatformAdapter instances from the plugins installed under group.
+
+        Installed distributions are scanned and entry points loaded once per process for each
+        group; every call builds new adapter instances from the loaded objects.
+        """
+        loaded_plugins = cls._loaded_adapter_plugins.get(group)
+        if loaded_plugins is None:
+            loaded_plugins = tuple(ep.load() for ep in entry_points(group=group))
+            cls._loaded_adapter_plugins[group] = loaded_plugins
+        return [
+            cast("collections.abc.Callable[[], PlatformAdapter]", loaded)()
+            if callable(loaded)
+            else cast("PlatformAdapter", loaded)
+            for loaded in loaded_plugins
+        ]
 
     def set_var(self, name: str, value: Any) -> None:
         """Export a runtime variable in /varz."""
@@ -751,7 +759,7 @@ class ZPagesConfig(msgspec.Struct, frozen=True, kw_only=True):
 class ZPagesPlugin(InitPlugin):
     """Init plugin wiring ZPagesRegistry and LameDuckController into application state, DI, and Worker."""
 
-    __slots__ = ("_config", "_lame_duck", "_state_key", "_zpages")
+    __slots__ = ("_config", "_lame_duck", "_route_labels", "_state_key", "_zpages")
 
     def __init__(
         self,
@@ -774,6 +782,7 @@ class ZPagesPlugin(InitPlugin):
             )
             self._zpages = ZPagesRegistry(service_name=self._config.service_name, lame_duck=self._lame_duck)
         self._state_key = state_key
+        self._route_labels = RouteLabels()
         for key, value in self._config.vars.items():
             self._zpages.set_var(key, value)
 
@@ -805,10 +814,8 @@ class ZPagesPlugin(InitPlugin):
                 adapter.configure_server(self._zpages, quota)
 
         broker_plugin = app_config.state.get("db_broker_plugin")
-        if broker_plugin is not None and getattr(broker_plugin, "zpages", None) is None:
-            register_fn = getattr(broker_plugin, "_register_zpages", None)
-            if callable(register_fn):
-                register_fn(self._zpages)
+        if broker_plugin is not None and broker_plugin.zpages is None:
+            broker_plugin.register_zpages(self._zpages)
 
         app_config.dependencies.setdefault(
             ZPagesConfig,
@@ -832,6 +839,7 @@ class ZPagesPlugin(InitPlugin):
         )
 
         if self._config.track_rpcs:
+            app_config.on_app_ready.append(self._route_labels.bind)
             app_config.before_send.append(self._make_rpc_tracker())
 
         if self._config.mount_routes:
@@ -840,21 +848,21 @@ class ZPagesPlugin(InitPlugin):
         return app_config
 
     def _make_rpc_tracker(self) -> collections.abc.Callable[[Any, Any], None]:
-        """Build a before_send hook recording per-route request and 5xx error counts in /rpcz."""
-        zpages = self._zpages
+        """Build a before_send hook counting requests and 5xx responses per route label in /rpcz.
+
+        Requests that matched no indexed route share the ``"unmatched"`` key, so the number of
+        /rpcz keys never exceeds the number of routes plus one.
+        """
+        record_rpc = self._zpages.record_rpc
+        label_for = self._route_labels.label_for
 
         def record_response(response: Any, request: Any) -> None:
-            method = str(getattr(request, "method", "GET") or "GET")
-            path = str(getattr(request, "path", "/") or "/")
-            status = int(getattr(response, "status", 200) or 200)
-            zpages.record_rpc(f"{method} {path}", ok=(status < 500))
+            record_rpc(label_for(request) or "unmatched", ok=response.status < 500)
 
         return record_response
 
     def _append_zpage_routes(self, app_config: AppConfig) -> None:
         """Mount diagnostic GET routes directly on the application when mount_routes is enabled."""
-        router_mod = ensure_module("vertebra.framework._router")
-        route_cls = router_mod.Route
         occupied = {
             getattr(item, "path", None)
             for item in app_config.route_handlers
@@ -875,7 +883,7 @@ class ZPagesPlugin(InitPlugin):
                 return serve_zpage
 
             app_config.route_handlers.append(
-                route_cls(method="GET", path=zpath, handler=_make_sync_handler(zpath), tags=("zpages",))
+                Route(method="GET", path=zpath, handler=_make_sync_handler(zpath), tags=("zpages",))
             )
 
         if "/taskz" not in occupied:
@@ -884,6 +892,4 @@ class ZPagesPlugin(InitPlugin):
                 payload = await zpages.get_tasks_payload_async()
                 return 200, dict(headers), encode_json_bytes(payload)
 
-            app_config.route_handlers.append(
-                route_cls(method="GET", path="/taskz", handler=serve_taskz, tags=("zpages",))
-            )
+            app_config.route_handlers.append(Route(method="GET", path="/taskz", handler=serve_taskz, tags=("zpages",)))

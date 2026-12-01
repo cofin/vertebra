@@ -11,12 +11,13 @@ import sys
 from pathlib import Path
 from typing import Any, cast
 
+import msgspec
 import pytest
 from advanced_alchemy.types.file_object import FileObject
 
 import vertebra
 import vertebra.framework as vertebra_framework
-from vertebra._vertebra import AsgiScope, Request, init_transport
+from vertebra._vertebra import AsgiScope, Request, Response, init_transport
 from vertebra.build import BuildOrchestrator
 from vertebra.build.codegen import (
     CodegenConfig,
@@ -37,7 +38,10 @@ from vertebra.extensions.litestar import (
     offload_middlewares,
 )
 from vertebra.framework.di import DIRegistrationError
+from vertebra.framework.htmx import HTMXResponse
+from vertebra.framework.inertia import InertiaHttpResponse
 from vertebra.framework.params import FromBody, FromHeader
+from vertebra.server import _dispatch
 from vertebra.server._asgi._queues import AsgiSend
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._dispatch import compile_handler_spec, compile_handler_table
@@ -747,3 +751,63 @@ def test_marker_does_not_enter_stream_iteration() -> None:
         assert all(frame["op"] == "attach" for frame in _sse_captured())
     finally:
         _sse_capture(False)
+
+
+class _OrderStatus(msgspec.Struct, frozen=True, gc=False):
+    """Plain JSON payload carrying a status field, like the buffered response structs."""
+
+    order_id: int
+    status: str = "shipped"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_status", "expected_content_type", "expected_body"),
+    [
+        pytest.param(
+            HTMXResponse(html="<p>saved</p>", status_code=201),
+            201,
+            "text/html; charset=utf-8",
+            b"<p>saved</p>",
+            id="htmx-fragment",
+        ),
+        pytest.param(
+            InertiaHttpResponse(
+                status=200,
+                headers={"Content-Type": "application/json", "X-Inertia": "true"},
+                body=b'{"component":"Pages/Home"}',
+            ),
+            200,
+            "application/json",
+            b'{"component":"Pages/Home"}',
+            id="inertia-page",
+        ),
+    ],
+)
+def test_native_batch_submits_buffered_frontend_response_structs(
+    raw: Any,
+    expected_status: int,
+    expected_content_type: str,
+    expected_body: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native handler returning an HTMX fragment or Inertia page completes with its own status, headers, and body."""
+    submitted: list[Response] = []
+    monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
+
+    assert _dispatch._try_submit_native_special_return(raw, 7) is True
+
+    assert [(resp.request_id, resp.status, bytes(resp.body)) for resp in submitted] == [
+        (7, expected_status, expected_body)
+    ]
+    headers = {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in submitted[0].headers}
+    assert headers["content-type"] == expected_content_type
+
+
+def test_native_batch_leaves_plain_struct_for_json_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plain msgspec.Struct return is not submitted as a special response, so the caller encodes it as JSON."""
+    submitted: list[Response] = []
+    monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
+
+    assert _dispatch._try_submit_native_special_return(_OrderStatus(order_id=3), 7) is False
+    assert _dispatch._is_potential_special_return(_OrderStatus(order_id=3)) is False
+    assert submitted == []

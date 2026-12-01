@@ -6,10 +6,11 @@ import graphlib
 import inspect
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vertebra.framework import params as params_module
 from vertebra.framework.di._core import (
     DEFAULT_SCOPES,
     CaptiveDependencyError,
@@ -26,7 +27,9 @@ from vertebra.framework.di._core import (
     inspect_callable_bindings,
     unwrap_optional_type,
 )
-from vertebra.framework.params import ParamDeclaration, extract_param_declaration
+
+if TYPE_CHECKING:
+    from vertebra.framework.params import ParamDeclaration
 
 __all__ = (
     "DIRegistry",
@@ -270,7 +273,7 @@ class DIRegistry:
                     graph_deps.append(seed_key)
                     continue
 
-                param_decl = extract_param_declaration(
+                param_decl = params_module.extract_param_declaration(
                     binding.name,
                     binding.raw_annotation,
                     has_default=binding.has_default,

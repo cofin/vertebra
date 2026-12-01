@@ -13,6 +13,7 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import HTTPException, NotFoundException
 from vertebra.framework._router import get
+from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
 from vertebra.server._dispatch import HandlerSpec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
@@ -555,3 +556,27 @@ def test_legacy_error_handler_receives_real_request_on_sync_crash(monkeypatch: p
     response = harness.response_for(91)
     assert response.status == 418
     assert bytes(response.body) == b"handled"
+
+
+@pytest.mark.parametrize("all_sync_native", [True, False], ids=["all-sync-batch", "mixed-batch"])
+def test_before_send_hook_sees_htmx_fragment_in_worker_batch(
+    monkeypatch: pytest.MonkeyPatch, all_sync_native: bool
+) -> None:
+    """A buffered HTMX fragment returned from a worker batch passes through before_send like a JSON reply."""
+    seen: list[tuple[str, int]] = []
+
+    def record(response: Any, request: Any) -> None:
+        seen.append((request.path, response.status))
+
+    @get("/fragment")
+    def fragment() -> HTMXResponse:
+        return HTMXResponse(html="<p>saved</p>", status_code=201)
+
+    app = Vertebra(route_handlers=[fragment], before_send=[record])
+    harness = _process(monkeypatch, Worker(app), [_request(app, "/fragment", 61)], all_sync_native=all_sync_native)
+
+    response = harness.response_for(61)
+    assert response.status == 201
+    assert bytes(response.body) == b"<p>saved</p>"
+    assert _header_map(response)["content-type"] == "text/html; charset=utf-8"
+    assert seen == [("/fragment", 201)]

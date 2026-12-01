@@ -76,7 +76,7 @@ async def enqueue_welcome(
     queue: TypeDependency[QueueService],
 ) -> dict[str, str]:
     envelope = await queue.enqueue("emails.welcome", user_id=user_id)
-    return {"task_id": envelope.id}
+    return {"task_id": envelope.task_id}
 
 
 app = Vertebra(
@@ -90,7 +90,7 @@ app = Vertebra(
 )
 ```
 
-Run workers standalone with `vtb workers run app:app`, or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
+One `QueuePlugin` instance serves one application; create a plugin for each app. Run workers standalone with `vtb workers run app:app`, or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
 
 ## LiveState & Pub/Sub Channels
 
@@ -167,13 +167,13 @@ origins = WebViewOriginPolicy(
     tauri=True, browser_origins=("https://app.example.com",)
 )
 live: LiveStateTicketMount
-inventory: LiveStateRoom[Inventory]
+inventory: LiveStateRoom
 
 
 async def resolve_authorized_room(
-    topic: str,
     context: SecurityContext,
-) -> LiveStateRoom[Inventory] | None:
+    topic: str,
+) -> LiveStateRoom | None:
     if topic != "inventory" or context.principal is None:
         return None
     return inventory
@@ -204,8 +204,8 @@ The Vertebra ingress and Python split the work:
   private topic. The public `/__vertebra/ws/` and `/__vertebra/sse/`
   endpoints cannot read it.
 
-Pass the mount to `app.mount` as an object; an import-string mount is not
-served by the ingress. The ingress routes sockets by a non-root path prefix,
+`LiveStatePlugin` mounts the `LiveStateTicketMount` object; an import-string
+mount is not served by the ingress. The ingress routes sockets by a non-root path prefix,
 so a mount at `/` serves its tickets and sockets over ASGI. The `Shm` topology and the single-process `Embedded`
 topology serve these sockets. `Embedded` with several worker processes
 refuses to start while a `LiveStateTicketMount` is mounted; use
@@ -387,3 +387,8 @@ app = Vertebra(
     ],
 )
 ```
+
+The plugin installs its logging handler when the application starts and removes
+it at shutdown. Each HTTP span is named by method and route template, such as
+`POST /summarize`, and keeps the requested path in `http.target`. A request
+that matches no route gets a span named by its method.

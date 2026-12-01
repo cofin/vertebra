@@ -653,7 +653,11 @@ def _resolve_binding_dependency(
     base_type: Any,
     marker: Dependency | None,
 ) -> tuple[DependencyKey | None, DependencyKind | None]:
-    """Resolve dependency key and kind from an explicit ``Dependency`` marker."""
+    """Resolve dependency key and kind from an explicit ``Dependency`` marker.
+
+    A parameterized generic class such as ``Client[Session]`` resolves under its origin class, the key its
+    provider is registered with.
+    """
     if marker is None:
         return None, None
     if marker.key is not None:
@@ -661,14 +665,14 @@ def _resolve_binding_dependency(
         return marker.key, kind
     if marker.kind == "type":
         candidate = unwrap_optional_type(base_type)
+        if not isinstance(candidate, type):
+            origin = get_origin(candidate)
+            if isinstance(origin, type):
+                candidate = origin
         if isinstance(candidate, type):
             return candidate, "type"
         return None, "type"
     return name, "named"
-
-
-def _return_empty() -> Any:
-    return Empty
 
 
 def _struct_factory_map(struct_cls: type[msgspec.Struct]) -> dict[str, Callable[[], Any]]:
@@ -713,9 +717,10 @@ def _bindings_from_signature(
         has_default = param.default is not inspect.Parameter.empty
         if from_di_plugin and param.default is Empty:
             default_value = None
-            default_factory: Callable[[], Any] | None = (
-                factory_map.get(name, _return_empty) if factory_map is not None else _return_empty
-            )
+            default_factory: Callable[[], Any] | None = factory_map.get(name) if factory_map is not None else None
+            if default_factory is None:
+                msg = f"DI plugin signature marks parameter {name!r} as factory-defaulted without a default factory"
+                raise DIRegistrationError(msg)
         else:
             default_value = param.default if has_default else None
             default_factory = None

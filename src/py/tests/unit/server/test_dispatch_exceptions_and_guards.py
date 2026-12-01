@@ -15,6 +15,8 @@ from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import Route, get
 from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIScopeError, Provider
+from vertebra.framework.htmx import HTMXResponse
+from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
 from vertebra.framework.params import FromHeader, ParamConflictError, Parameter
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
@@ -728,3 +730,98 @@ def test_sync_guard_returning_awaitable_fails_closed_without_running_handler(
     assert len(records) == 1
     assert records[0].exc_info is not None
     assert records[0].exc_info[0] is TypeError
+
+
+def _fragment_sync() -> HTMXResponse:
+    return HTMXResponse(html="<p>saved</p>", status_code=201, reswap="outerHTML")
+
+
+async def _fragment_async() -> HTMXResponse:
+    return _fragment_sync()
+
+
+def _page_sync() -> InertiaResponse:
+    return inertia("Pages/Dashboard", {"count": 3})
+
+
+async def _page_async() -> InertiaResponse:
+    return _page_sync()
+
+
+def _dispatch_plan(plan: BatchDispatchPlan, mode: str, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Dispatch a plan buffered, through a caller submit callback, or through the native batch submit."""
+    if mode == "custom-submit":
+        return _dispatch_async(plan)
+    if mode == "native-batch-submit":
+        submitted: list[Any] = []
+        monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
+        dispatch_batch(plan, {}, [], Response, None, async_mode=True)
+        return submitted
+    loop = asyncio.new_event_loop()
+    try:
+        return dispatch_batch(plan, {}, [], Response, loop) or []
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize(
+    ("route", "expected_status", "expected_body_fragment"),
+    [
+        pytest.param("/fragment", 201, b"<p>saved</p>", id="htmx-fragment"),
+        pytest.param("/page", 200, b"Pages/Dashboard", id="inertia-page"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("build_plan", "mode", "route_suffix"),
+    [
+        pytest.param(lambda entries: BatchDispatchPlan(sync_native=entries), "buffered", "", id="sync-buffered"),
+        pytest.param(
+            lambda entries: BatchDispatchPlan(sync_native=entries), "custom-submit", "", id="sync-custom-submit"
+        ),
+        pytest.param(
+            lambda entries: BatchDispatchPlan(sync_native=entries),
+            "native-batch-submit",
+            "",
+            id="sync-native-batch-submit",
+        ),
+        pytest.param(lambda entries: BatchDispatchPlan(sync_thread=entries), "custom-submit", "", id="sync-thread"),
+        pytest.param(
+            lambda entries: BatchDispatchPlan(async_native=entries), "buffered", "-async", id="async-buffered"
+        ),
+        pytest.param(
+            lambda entries: BatchDispatchPlan(async_native=entries), "custom-submit", "-async", id="async-scheduled"
+        ),
+    ],
+)
+def test_before_send_runs_for_buffered_frontend_responses_on_every_dispatch_path(
+    build_plan: Callable[[list[tuple[int, Any, HandlerSpec]]], BatchDispatchPlan],
+    mode: str,
+    route_suffix: str,
+    route: str,
+    expected_status: int,
+    expected_body_fragment: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A before_send hook receives an HTMX fragment or Inertia page response and its added header is sent."""
+    app = Vertebra(
+        plugins=[InertiaPlugin(InertiaConfig(version="v1"))],
+        route_handlers=[
+            get("/fragment")(_fragment_sync),
+            get("/fragment-async")(_fragment_async),
+            get("/page")(_page_sync),
+            get("/page-async")(_page_async),
+        ],
+        before_send=[_add_hook_header],
+    )
+    path = f"{route}{route_suffix}"
+    plan = build_plan([(0, _Req(request_id=9, path=path), _spec_for(app, path))])
+
+    responses = _dispatch_plan(plan, mode, monkeypatch)
+
+    assert len(responses) == 1
+    assert responses[0].status == expected_status
+    assert responses[0].request_id == 9
+    headers = _header_map(responses[0])
+    assert headers["content-type"] == "text/html; charset=utf-8"
+    assert headers["x-hook"] == "1"
+    assert expected_body_fragment in bytes(responses[0].body)

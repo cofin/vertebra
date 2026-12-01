@@ -1040,3 +1040,34 @@ async def test_fastapi_feature_adapters_neutral_roundtrips(tmp_path: Path) -> No
     finally:
         await channels.on_shutdown()
     assert SHMQueueBackend is not None
+
+
+@pytest.mark.parametrize(
+    ("backend_kwargs", "claims", "expected_subject"),
+    [
+        pytest.param(
+            {"issuer": "https://auth.example.test", "audience": "orders-api"},
+            {"iss": "https://auth.example.test", "aud": "orders-api"},
+            "user-1",
+            id="expected-issuer-and-audience",
+        ),
+        pytest.param({"audience": "orders-api"}, {"aud": "billing-api"}, None, id="another-audience"),
+        pytest.param(
+            {"issuer": "https://auth.example.test"},
+            {"iss": "https://evil.example.test"},
+            None,
+            id="another-issuer",
+        ),
+        pytest.param({}, {"aud": "billing-api"}, None, id="audience-carried-but-none-expected"),
+    ],
+)
+@pytest.mark.anyio
+async def test_fastapi_jwt_auth_backend_checks_issuer_and_audience(
+    backend_kwargs: dict[str, Any], claims: dict[str, Any], expected_subject: str | None
+) -> None:
+    """JWTAuthBackend passes issuer and audience to JWTAuthGuard and refuses tokens for another issuer or audience."""
+    secret = b"test-token-placeholder-secret-32"
+    token = _build_hs256_jwt({"sub": "user-1", "exp": 4_102_444_800, **claims}, secret)
+    backend = JWTAuthBackend(secret, **backend_kwargs)
+    result = await backend.authenticate(SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
+    assert (result[1].sub if result is not None else None) == expected_subject

@@ -13,7 +13,7 @@ import inspect
 import logging
 from collections.abc import AsyncIterable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import msgspec
 
@@ -23,6 +23,7 @@ from vertebra.framework.di import Provider
 from vertebra.framework.ssr import (
     AsyncSSRClient,
     SSRConfig,
+    SSRPlugin,
     SSRResult,
     SyncSSRClient,
     render_page_shell,
@@ -30,6 +31,7 @@ from vertebra.framework.ssr import (
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
+    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
 
 __all__ = (
@@ -138,6 +140,14 @@ class InertiaHttpResponse(msgspec.Struct, frozen=True, gc=False):
     body: bytes = b""
     early_hints: EarlyHintsSpec | None = None
 
+    def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview]:
+        """Serialize into the `(status, headers, body)` tuple native dispatch submits as a buffered response."""
+        return (
+            self.status,
+            [(name.encode("latin-1"), value.encode("latin-1")) for name, value in self.headers.items()],
+            self.body,
+        )
+
 
 def inertia(
     component: str,
@@ -228,6 +238,15 @@ class _BaseInertiaMiddleware:
         self._config = config or InertiaConfig()
         self._ssr = ssr_client
         self._version: str | None = self._config.version
+
+    @property
+    def ssr_client(self) -> SyncSSRClient | AsyncSSRClient | None:
+        """Return the SSR client that renders first-visit HTML, when one is bound."""
+        return self._ssr
+
+    def bind_ssr_client(self, ssr_client: SyncSSRClient | AsyncSSRClient | None) -> None:
+        """Replace the SSR client that renders first-visit HTML; ``None`` falls back to client-side rendering."""
+        self._ssr = ssr_client
 
     def get_version(self) -> str:
         """Return the current asset version string."""
@@ -627,6 +646,9 @@ class InertiaPlugin(InitPlugin):
         "_sync_ssr_client",
     )
 
+    response_type: ClassVar[type[InertiaResponse]] = InertiaResponse
+    """Handler return type that route dispatch negotiates through the plugin middleware."""
+
     def __init__(
         self,
         config: InertiaConfig | None = None,
@@ -673,25 +695,11 @@ class InertiaPlugin(InitPlugin):
 
     @property
     def has_async_ssr(self) -> bool:
-        """Return True when an asynchronous SSR client is attached."""
-        return self._async_ssr_client is not None and inspect.iscoroutinefunction(
-            getattr(self._async_ssr_client, "render", None)
-        )
+        """Return True when the SSR client bound to the asynchronous middleware renders with a coroutine."""
+        return inspect.iscoroutinefunction(getattr(self._async_middleware.ssr_client, "render", None))
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register Inertia middleware in state, DI, and shutdown hooks."""
-        if self._async_ssr_client is None and self._sync_ssr_client is None:
-            existing_ssr = app_config.state.get("ssr_client")
-            if existing_ssr is not None:
-                render_fn = getattr(existing_ssr, "render", None)
-                if inspect.iscoroutinefunction(render_fn):
-                    self._async_ssr_client = existing_ssr
-                else:
-                    self._sync_ssr_client = existing_ssr
-                    self._async_ssr_client = existing_ssr
-                self._async_middleware = AsyncInertiaMiddleware(self._config, ssr_client=self._async_ssr_client)
-                self._sync_middleware = SyncInertiaMiddleware(self._config, ssr_client=self._sync_ssr_client)
-
+        """Register Inertia middleware in state, DI, SSR client adoption, and shutdown hooks."""
         app_config.state["inertia_plugin"] = self
         app_config.state["inertia_config"] = self._config
         app_config.state["inertia_middleware"] = self._async_middleware
@@ -718,9 +726,24 @@ class InertiaPlugin(InitPlugin):
             Provider.value(self._sync_middleware, key="sync_inertia_middleware", scope="app"),
         )
 
+        app_config.on_app_ready.append(self._adopt_ssr_client)
         if self._owns_ssr_clients:
             app_config.on_shutdown.append(self._stop_ssr)
         return app_config
+
+    def _adopt_ssr_client(self, app: Vertebra) -> None:
+        """Bind the application's SSRPlugin client to both middlewares when the plugin has no client of its own.
+
+        Runs after every plugin has initialised, so the registration order of InertiaPlugin and SSRPlugin does
+        not matter. An application without an SSRPlugin client clears a client adopted from an earlier one.
+        """
+        if self._async_ssr_client is not None or self._sync_ssr_client is not None:
+            return
+        ssr_plugin = app.state.get("ssr_plugin")
+        client = ssr_plugin.client if isinstance(ssr_plugin, SSRPlugin) else None
+        renders_async = inspect.iscoroutinefunction(getattr(client, "render", None))
+        self._async_middleware.bind_ssr_client(client)
+        self._sync_middleware.bind_ssr_client(None if renders_async else client)
 
     def _stop_ssr(self) -> None:
         """Stop plugin-owned SSR clients during application shutdown."""

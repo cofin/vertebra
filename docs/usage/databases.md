@@ -115,7 +115,7 @@ BigQuery, Spanner, and Spangres manage transactions at statement or RPC boundari
 
 ## Native `DatabasePlugin` & SQLSpec Integration
 
-On a `Vertebra` application, register `DatabasePlugin` to configure named driver aliases in `DatabaseRegistry`, inject `TypeDependency[DatabaseRegistry]` or `"db_driver"` into route handlers, and close all pooled drivers on `Vertebra.shutdown()`:
+On a `Vertebra` application, register `DatabasePlugin` to configure named driver aliases in `DatabaseRegistry`, inject `TypeDependency[DatabaseRegistry]`, the async `"db_driver"`, or the sync `"db_sync_driver"` into route handlers, and close all pooled drivers on `Vertebra.shutdown()`:
 
 ```python
 from typing import Any
@@ -127,13 +127,13 @@ from vertebra.framework.database import DatabasePlugin
 
 
 @get("/items/{item_id:int}")
-def get_item(
+async def get_item(
     item_id: int,
     registry: TypeDependency[DatabaseRegistry],
     db_driver: NamedDependency[Any],
 ) -> dict[str, Any]:
     _ = registry
-    row = db_driver.select_one(
+    row = await db_driver.select_one(
         "SELECT id, name FROM items WHERE id = ?",
         (item_id,),
     )
@@ -143,13 +143,12 @@ def get_item(
 app = Vertebra(
     route_handlers=[get_item],
     plugins=[
-        DatabasePlugin(
-            {"default": SQLiteConfig(path=":memory:")},
-            sync=True,
-        ),
+        DatabasePlugin({"default": SQLiteConfig(path=":memory:")}),
     ],
 )
 ```
+
+A sync handler declares `db_sync_driver: NamedDependency[Any]` and calls `db_sync_driver.select_one(...)` without `await`.
 
 For Litestar applications, pass an adapter config to `create_sqlspec_plugin` to wire connection pooling, statement caching, and dependency injection:
 

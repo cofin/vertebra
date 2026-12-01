@@ -1049,7 +1049,7 @@ async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
 async def test_broker_plugin_and_zpages_plugin_order_independent_composition(broker_first: bool) -> None:
     """BrokerPlugin and ZPagesPlugin register TypeDependency providers and wire /brokerz in either plugin order."""
     broker_plugin = BrokerPlugin(BrokerConfig(pool_size=2, max_overflow=1))
-    zpages_plugin = ZPagesPlugin(ZPagesConfig(service_name="broker-svc"))
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(service_name="broker-svc", discover_platform_adapters=False))
     plugins = [broker_plugin, zpages_plugin] if broker_first else [zpages_plugin, broker_plugin]
     app = Vertebra(plugins=plugins)
 
@@ -1058,7 +1058,7 @@ async def test_broker_plugin_and_zpages_plugin_order_independent_composition(bro
     assert app.app_di_context.solve_sync(SyncSHMBrokerTransport) is broker_plugin.transport
     assert app.app_di_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
 
-    lease = broker_plugin.transport.acquire(worker_id=91001, partition=broker_plugin._partition_id)
+    lease = broker_plugin.transport.acquire(worker_id=91001, partition=broker_plugin.partition_id)
     try:
         brokerz_status, brokerz_raw = zpages_plugin.registry.handle_zpage("/brokerz")
         assert brokerz_status == 200

@@ -283,53 +283,45 @@ class StoragePlugin(InitPlugin):
             Provider.value(self._sync_registry, key="sync_storage_registry", scope="app"),
         )
 
-        if len(self._async_registry) > 0:
-            default_alias = self._async_registry.default_name
-            if default_alias in self._async_registry:
-                default_async = self._async_registry.get(default_alias)
-                app_config.dependencies.setdefault(
-                    AsyncObjectStore,
-                    Provider.value(default_async, key=AsyncObjectStore, scope="app"),
-                )
-                app_config.dependencies.setdefault(
-                    "storage",
-                    Provider.value(default_async, key="storage", scope="app"),
-                )
-            if default_alias in self._sync_registry:
-                default_sync = self._sync_registry.get(default_alias)
-                app_config.dependencies.setdefault(
-                    SyncObjectStore,
-                    Provider.value(default_sync, key=SyncObjectStore, scope="app"),
-                )
-                app_config.dependencies.setdefault(
-                    "sync_storage",
-                    Provider.value(default_sync, key="sync_storage", scope="app"),
-                )
-
+        default_alias = self._async_registry.default_name
+        if default_alias in self._async_registry:
+            app_config.dependencies.setdefault(
+                AsyncObjectStore,
+                Provider(
+                    self._async_store_provider(self._async_registry, default_alias), key=AsyncObjectStore, scope="app"
+                ),
+            )
+        if default_alias in self._sync_registry:
+            app_config.dependencies.setdefault(
+                SyncObjectStore,
+                Provider(
+                    self._sync_store_provider(self._sync_registry, default_alias), key=SyncObjectStore, scope="app"
+                ),
+            )
         for alias in self._async_registry.names():
-            async_key = "storage" if alias == "default" else f"{alias}_store"
+            async_key = "storage" if alias == default_alias else f"{alias}_storage"
             app_config.dependencies.setdefault(
                 async_key,
-                Provider(_make_async_store_provider(self._async_registry, alias), key=async_key, scope="app"),
+                Provider(self._async_store_provider(self._async_registry, alias), key=async_key, scope="app"),
             )
         for alias in self._sync_registry.names():
-            sync_key = "sync_storage" if alias == "default" else f"{alias}_sync_store"
+            sync_key = "sync_storage" if alias == default_alias else f"{alias}_sync_storage"
             app_config.dependencies.setdefault(
                 sync_key,
-                Provider(_make_sync_store_provider(self._sync_registry, alias), key=sync_key, scope="app"),
+                Provider(self._sync_store_provider(self._sync_registry, alias), key=sync_key, scope="app"),
             )
         return app_config
 
+    @staticmethod
+    def _async_store_provider(registry: AsyncStorageRegistry, alias: str) -> Callable[[], AsyncObjectStore]:
+        def provide_async_store() -> AsyncObjectStore:
+            return registry.get(alias)
 
-def _make_async_store_provider(registry: AsyncStorageRegistry, alias: str) -> Callable[[], AsyncObjectStore]:
-    def provide_async_store() -> AsyncObjectStore:
-        return registry.get(alias)
+        return provide_async_store
 
-    return provide_async_store
+    @staticmethod
+    def _sync_store_provider(registry: SyncStorageRegistry, alias: str) -> Callable[[], SyncObjectStore]:
+        def provide_sync_store() -> SyncObjectStore:
+            return registry.get(alias)
 
-
-def _make_sync_store_provider(registry: SyncStorageRegistry, alias: str) -> Callable[[], SyncObjectStore]:
-    def provide_sync_store() -> SyncObjectStore:
-        return registry.get(alias)
-
-    return provide_sync_store
+        return provide_sync_store

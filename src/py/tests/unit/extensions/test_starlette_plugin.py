@@ -88,6 +88,7 @@ from vertebra.extensions.starlette.queues import (
     queue_lifespan as starlette_queue_lifespan,
 )
 from vertebra.framework.queues import MemoryQueueBackend, task
+from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.server._channels import ChannelBus
 from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._fastpath_core import CompiledRouteBase, get_attached_fastpath
@@ -831,3 +832,44 @@ async def test_starlette_jwt_auth_backend_and_vite_extension_delegation() -> Non
     assert "http://localhost:5173/@vite/client" in vite_hmr_client()
     assert "http://localhost:5173/src/app.ts" in vite_asset("src/app.ts")
     clear_vite_bridges()
+
+
+@pytest.mark.parametrize(
+    ("backend_kwargs", "claims", "expected_subject"),
+    [
+        pytest.param(
+            {"issuer": "https://auth.example.test", "audience": "orders-api"},
+            {"iss": "https://auth.example.test", "aud": "orders-api"},
+            "user-42",
+            id="expected-issuer-and-audience",
+        ),
+        pytest.param({"audience": "orders-api"}, {"aud": "billing-api"}, None, id="another-audience"),
+        pytest.param(
+            {"issuer": "https://auth.example.test"},
+            {"iss": "https://evil.example.test"},
+            None,
+            id="another-issuer",
+        ),
+        pytest.param({}, {"aud": "billing-api"}, None, id="audience-carried-but-none-expected"),
+    ],
+)
+@pytest.mark.anyio
+async def test_starlette_jwt_auth_backend_checks_issuer_and_audience(
+    backend_kwargs: dict[str, Any], claims: dict[str, Any], expected_subject: str | None
+) -> None:
+    """JWTAuthBackend passes issuer and audience to JWTAuthGuard and refuses tokens for another issuer or audience."""
+    secret = "test-token-placeholder-secret-32b"
+    token = jwt.encode({"sub": "user-42", "exp": int(time.time()) + 300, **claims}, secret, algorithm="HS256")
+    backend = JWTAuthBackend(secret, **backend_kwargs)
+    result = await backend.authenticate(SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
+    assert (result[1].sub if result is not None else None) == expected_subject
+
+
+@pytest.mark.parametrize("backend_kwargs", [{"issuer": "https://auth.example.test"}, {"audience": "orders-api"}])
+def test_starlette_jwt_auth_backend_rejects_issuer_or_audience_with_jwks_verifier(
+    backend_kwargs: dict[str, Any],
+) -> None:
+    """JWTAuthBackend refuses issuer or audience beside a JWKS verifier, which checks its own JWKSConfig values."""
+    verifier = JWKSVerifier(JWKSConfig(jwks_url="https://idp.example.test/.well-known/jwks.json"))
+    with pytest.raises(ValueError, match="set them on JWKSConfig"):
+        JWTAuthBackend(jwks_verifier=verifier, **backend_kwargs)

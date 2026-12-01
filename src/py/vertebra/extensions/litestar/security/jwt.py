@@ -65,14 +65,28 @@ class JWTAuthenticator:
         slot: str = "bearer",
         participates_by_default: bool = True,
         jwks_verifier: JWKSVerifier | None = None,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
     ) -> None:
-        """Initialize the JWT authenticator with secret or JWKS verifier and leeway."""
+        """Initialize the JWT authenticator with secret or JWKS verifier and leeway.
+
+        ``issuer`` and ``audience`` are the values secret-verified tokens must
+        carry. A JWKS verifier checks the ones in its own ``JWKSConfig``, so
+        combining them with ``jwks_verifier`` is rejected.
+        """
         ensure_module("litestar_security", package="litestar-security")
         if jwks_verifier is None and secret is None:
             msg = "Either secret or jwks_verifier must be provided"
             raise ValueError(msg)
+        if jwks_verifier is not None and (issuer is not None or audience is not None):
+            msg = "issuer and audience apply to secret verification; set them on JWKSConfig for jwks_verifier"
+            raise ValueError(msg)
         self._jwks_verifier = jwks_verifier
-        self._guard = JWTAuthGuard(secret, leeway_secs=leeway_secs) if secret is not None else None
+        self._guard = (
+            JWTAuthGuard(secret, leeway_secs=leeway_secs, issuer=issuer, audience=audience)
+            if secret is not None
+            else None
+        )
         self.name = name
         self.slot = slot
         self.participates_by_default = participates_by_default
@@ -156,6 +170,8 @@ class _JWTAuthenticationMechanismImpl:
         slot: str = "bearer",
         session_capable: bool = False,
         jwks_verifier: JWKSVerifier | None = None,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
     ) -> None:
         """Initialize the JWT authentication mechanism."""
         sec_mod = ensure_module("litestar_security", package="litestar-security")
@@ -165,6 +181,8 @@ class _JWTAuthenticationMechanismImpl:
             leeway_secs=leeway_secs,
             slot=slot,
             jwks_verifier=jwks_verifier,
+            issuer=issuer,
+            audience=audience,
         )
         resolver = JWTIdentityResolver(principal_factory)
         resolved_scheme = (
@@ -229,6 +247,8 @@ def create_jwt_authentication_mechanism(
     slot: str = "bearer",
     session_capable: bool = False,
     jwks_verifier: JWKSVerifier | None = None,
+    issuer: str | None = None,
+    audience: str | tuple[str, ...] | None = None,
 ) -> AuthenticationMechanism[Any, Any, Any]:
     """Create an AuthenticationMechanism backed by neutral JWTAuthGuard or JWKSVerifier."""
     mechanism_cls = _get_mechanism_cls()
@@ -241,4 +261,6 @@ def create_jwt_authentication_mechanism(
         slot=slot,
         session_capable=session_capable,
         jwks_verifier=jwks_verifier,
+        issuer=issuer,
+        audience=audience,
     )

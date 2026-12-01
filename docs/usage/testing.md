@@ -47,11 +47,11 @@ def test_controller_and_params() -> None:
 
 ## Testing Async Queues & Storage
 
-Use `pytest` and `anyio` to test async handlers, `QueuePlugin`, and `StoragePlugin` with in-memory backends:
+Use `pytest` and `anyio` to test `QueuePlugin` and `StoragePlugin` with in-memory backends:
 
 ```python
 import pytest
-from vertebra import TypeDependency, Vertebra, post
+from vertebra import Vertebra
 from vertebra.framework.queues import (
     QueueBackendSettings,
     QueuePlugin,
@@ -78,16 +78,6 @@ async def test_memory_queue_and_storage() -> None:
             ),
         ],
     )
-
-    @post("/items/{item_id:int}")
-    async def upload_item(
-        item_id: int,
-        store: TypeDependency[AsyncObjectStore],
-        queue: TypeDependency[QueueService],
-    ) -> str:
-        await store.put(f"items/{item_id}.json", b'{"ok": true}')
-        env = await queue.enqueue("jobs.process", item_id=item_id)
-        return env.task_name
 
     assert app.app_di_context is not None
     store = app.app_di_context.solve_sync(AsyncObjectStore)

@@ -311,9 +311,9 @@ the page loads, see [Live State & Pub/Sub Channels](queues-and-realtime.md#lives
 ## QuickJS Server-Side Rendering
 
 Attach `SSRPlugin` on `Vertebra(plugins=[...])` to manage the embedded QuickJS
-worker pool (or an external HTTP rendering sidecar via `SSRConfig(mode="sidecar", ...)`),
-close the pool on `Vertebra.shutdown()`, and share SSR clients automatically with
-`InertiaPlugin`:
+worker pool (or a Node.js or Bun subprocess that Vertebra starts on
+`sidecar_port` with `SSRConfig(mode="sidecar", ...)`), close it on
+`Vertebra.shutdown()`, and share the SSR client with `InertiaPlugin`:
 
 ```python
 from vertebra import TypeDependency, Vertebra, get
@@ -338,10 +338,16 @@ app = Vertebra(
     route_handlers=[preview],
     plugins=[
         SSRPlugin(SSRConfig(bundle_path="static/ssr/ssr.js", pool_size=4)),
-        InertiaPlugin(InertiaConfig(version="1.0")),
+        InertiaPlugin(InertiaConfig(version="1.0", ssr=SSRConfig())),
     ],
 )
 ```
+
+`SSRPlugin` and `InertiaPlugin` share the client in either plugin order.
+`InertiaPlugin` renders first visits through it when `InertiaConfig.ssr` is set;
+`ssr=SSRConfig()` without a bundle path turns that on and leaves the client to
+`SSRPlugin`. If the embedded pool cannot load the bundle, `SSRPlugin` starts the
+subprocess renderer instead.
 
 ## HTMX & Vite Helpers
 
@@ -368,7 +374,7 @@ def add_item(hx: TypeDependency[HTMXRequest]) -> HTMXResponse:
 
 @get("/assets-head")
 def assets_head(vite: TypeDependency[ViteBridge]) -> dict[str, str]:
-    return {"tags": vite.asset("src/main.tsx")}
+    return {"tags": vite.asset_tags("src/main.tsx")}
 
 
 app = Vertebra(

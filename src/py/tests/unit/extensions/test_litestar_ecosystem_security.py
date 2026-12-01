@@ -32,6 +32,7 @@ from vertebra.extensions.litestar.security import (
     create_jwt_authentication_mechanism,
     exempt_vertebra_routes,
 )
+from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
@@ -279,3 +280,61 @@ def test_security_submodules_import_with_host_packages_blocked(module_name: str)
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("authenticator_kwargs", "claims", "expected_outcome"),
+    [
+        pytest.param(
+            {"issuer": "https://auth.example.test", "audience": "orders-api"},
+            {"iss": "https://auth.example.test", "aud": "orders-api"},
+            "Authenticated",
+            id="expected-issuer-and-audience",
+        ),
+        pytest.param({"audience": "orders-api"}, {"aud": "billing-api"}, "InvalidCredentials", id="another-audience"),
+        pytest.param(
+            {"issuer": "https://auth.example.test"},
+            {"iss": "https://evil.example.test"},
+            "InvalidCredentials",
+            id="another-issuer",
+        ),
+        pytest.param({}, {"aud": "billing-api"}, "InvalidCredentials", id="audience-carried-but-none-expected"),
+    ],
+)
+@pytest.mark.anyio
+async def test_jwt_authenticator_checks_issuer_and_audience(
+    authenticator_kwargs: dict[str, Any], claims: dict[str, Any], expected_outcome: str
+) -> None:
+    """JWTAuthenticator passes issuer and audience to JWTAuthGuard and refuses tokens for another issuer or audience."""
+    authenticator = JWTAuthenticator(TEST_SECRET, **authenticator_kwargs)
+    token = _create_jwt_token({"sub": "user-42", "exp": int(time.time()) + 3600, **claims})
+    outcome = await authenticator.authenticate(token, MagicMock())
+    assert type(outcome).__name__ == expected_outcome
+
+
+@pytest.mark.parametrize(
+    ("audience", "expected_outcome"),
+    [
+        pytest.param("orders-api", "Authenticated", id="expected"),
+        pytest.param("billing-api", "InvalidCredentials", id="another"),
+    ],
+)
+@pytest.mark.anyio
+async def test_create_jwt_authentication_mechanism_passes_issuer_and_audience(
+    audience: str, expected_outcome: str
+) -> None:
+    """The mechanism factory hands issuer and audience to the JWTAuthenticator it builds."""
+    mech = create_jwt_authentication_mechanism(TEST_SECRET, issuer="https://auth.example.test", audience="orders-api")
+    token = _create_jwt_token(
+        {"sub": "user-42", "exp": int(time.time()) + 3600, "iss": "https://auth.example.test", "aud": audience}
+    )
+    outcome = await mech.authenticator.authenticate(token, MagicMock())
+    assert type(outcome).__name__ == expected_outcome
+
+
+@pytest.mark.parametrize("authenticator_kwargs", [{"issuer": "https://auth.example.test"}, {"audience": "orders-api"}])
+def test_jwt_authenticator_rejects_issuer_or_audience_with_jwks_verifier(authenticator_kwargs: dict[str, Any]) -> None:
+    """JWTAuthenticator refuses issuer or audience beside a JWKS verifier, which checks its own JWKSConfig values."""
+    verifier = JWKSVerifier(JWKSConfig(jwks_url="https://idp.example.test/.well-known/jwks.json"))
+    with pytest.raises(ValueError, match="set them on JWKSConfig"):
+        JWTAuthenticator(jwks_verifier=verifier, **authenticator_kwargs)

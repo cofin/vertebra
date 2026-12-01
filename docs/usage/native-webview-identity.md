@@ -4,7 +4,9 @@ Use `PasskeyPlugin`, `OAuthPlugin`, and `AppAssociationsPlugin` from
 `vertebra.framework.auth` to register WebAuthn ceremonies, OAuth 2.1 / OIDC
 authorization-code flows, and Apple / Android well-known association manifests
 on `Vertebra(plugins=[...])`. All three plugins publish typed dependencies for
-route handlers and wire store or HTTP client cleanup into `Vertebra.shutdown()`.
+route handlers. `OAuthPlugin` closes its HTTP client on `Vertebra.shutdown()`.
+`PasskeyPlugin` leaves the passkey store open, so close a store that holds
+connections after the applications that share it have shut down.
 Your application owns account linking, recovery, role assignment, and the
 session cookie or token it issues.
 
@@ -44,22 +46,37 @@ signing certificate's 32-byte SHA-256 fingerprint. Apple uses the associated
 relying-party domain.
 
 ```python
-from typing import Any
+import os
+
+import msgspec
 
 from vertebra import FromHeader, JSONBody, TypeDependency, Vertebra, post
 from vertebra.framework.auth import (
     PasskeyAssertion,
+    PasskeyAuthenticationStart,
     PasskeyConfig,
     PasskeyMemoryStore,
     PasskeyPlugin,
     PasskeyRegistrationCredential,
+    PasskeyRegistrationStart,
     PasskeyService,
 )
 from vertebra.framework.security import (
+    JWTAuthGuard,
     Principal,
     SecurityPlugin,
     requires_role,
 )
+
+
+class FinishRegistration(msgspec.Struct, rename="camel"):
+    challenge_id: str
+    credential: PasskeyRegistrationCredential
+
+
+class FinishLogin(msgspec.Struct, rename="camel"):
+    challenge_id: str
+    credential: PasskeyAssertion
 
 
 @post("/auth/passkeys/register/begin", guards=[requires_role("member")])
@@ -67,14 +84,13 @@ async def begin_register(
     principal: TypeDependency[Principal],
     passkeys: TypeDependency[PasskeyService],
     session_id: FromHeader[str],
-) -> dict[str, Any]:
-    ceremony = await passkeys.begin_registration(
+) -> PasskeyRegistrationStart:
+    return await passkeys.begin_registration(
         principal,
         "https://login.example.com",
         binding=session_id,
         user_name=principal.subject,
     )
-    return {"challengeId": ceremony.challenge_id, "publicKey": ceremony.options}
 
 
 @post("/auth/passkeys/register/finish", guards=[requires_role("member")])
@@ -82,38 +98,37 @@ async def finish_register(
     principal: TypeDependency[Principal],
     passkeys: TypeDependency[PasskeyService],
     session_id: FromHeader[str],
-    credential: JSONBody[PasskeyRegistrationCredential],
+    body: JSONBody[FinishRegistration],
 ) -> dict[str, str]:
     record = await passkeys.finish_registration(
+        body.challenge_id,
+        body.credential,
         principal,
-        credential,
-        ceremony_id=session_id,
         binding=session_id,
     )
-    return {"credentialId": record.credential_id}
+    return {"subject": record.subject, "deviceType": record.device_type}
 
 
 @post("/auth/passkeys/login/begin")
 async def begin_login(
     passkeys: TypeDependency[PasskeyService],
     login_tx: FromHeader[str],
-) -> dict[str, Any]:
-    ceremony = await passkeys.begin_authentication(
+) -> PasskeyAuthenticationStart:
+    return await passkeys.begin_authentication(
         "https://login.example.com",
         binding=login_tx,
     )
-    return {"challengeId": ceremony.challenge_id, "publicKey": ceremony.options}
 
 
 @post("/auth/passkeys/login/finish")
 async def finish_login(
     passkeys: TypeDependency[PasskeyService],
     login_tx: FromHeader[str],
-    assertion: JSONBody[PasskeyAssertion],
+    body: JSONBody[FinishLogin],
 ) -> dict[str, str]:
     verified = await passkeys.finish_authentication(
-        assertion,
-        ceremony_id=login_tx,
+        body.challenge_id,
+        body.credential,
         binding=login_tx,
     )
     return {"subject": verified.subject}
@@ -122,7 +137,9 @@ async def finish_login(
 app = Vertebra(
     route_handlers=[begin_register, finish_register, begin_login, finish_login],
     plugins=[
-        SecurityPlugin(),
+        SecurityPlugin(
+            jwt_auth=JWTAuthGuard(os.environ["APP_JWT_SECRET"]),
+        ),
         PasskeyPlugin(
             PasskeyConfig(
                 rp_id="login.example.com",
@@ -137,16 +154,19 @@ app = Vertebra(
 
 - Require an authenticated principal before calling
   `begin_registration(principal, origin, binding=..., user_name=...)`. Use the
-  authenticated session as the binding. Send the returned `challengeId` and
-  `publicKey` to the browser. Decode the result of
+  authenticated session as the binding. The handler returns the
+  `PasskeyRegistrationStart`, which serializes as `challengeId` and
+  `publicKey`. Decode the result of
   `navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options)})`
-  as `PasskeyRegistrationCredential` and pass it to `finish_registration` with the
-  same trusted principal and binding.
+  as `PasskeyRegistrationCredential`. The browser posts it back together with
+  the `challengeId`, and the handler passes both to `finish_registration` with
+  the same trusted principal and binding.
 - For sign-in, use an application-issued login transaction as the binding for
   `begin_authentication` and `finish_authentication`. The browser calls
   `navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options)})`
-  and posts the credential's `toJSON()` result. Decode it as `PasskeyAssertion`.
-  Issue the session for the verified principal returned by the service.
+  and posts the credential's `toJSON()` result with the `challengeId`. Decode
+  the credential as `PasskeyAssertion`. Issue the session for the verified
+  principal returned by the service.
 - Publish generic failures on the application routes. Set browser session
   cookies with `Secure`, `HttpOnly`, and a `SameSite` setting appropriate to the
   application. Use the same tenant context throughout each ceremony.
@@ -209,7 +229,7 @@ async def issue_application_session(
 
 @get("/oauth/google/start")
 async def start_google_oauth(
-    oauth: TypeDependency[OAuthClient[dict[str, str]]],
+    oauth: TypeDependency[OAuthClient],
     login_tx: FromHeader[str],
 ) -> dict[str, str]:
     started = await oauth.begin(
@@ -223,7 +243,7 @@ async def start_google_oauth(
 @get("/oauth/google/callback")
 async def finish_google_oauth(
     request: Request,
-    oauth: TypeDependency[OAuthClient[dict[str, str]]],
+    oauth: TypeDependency[OAuthClient],
     login_tx: FromHeader[str],
 ) -> dict[str, str | None]:
     callback_url = (

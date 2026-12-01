@@ -247,6 +247,23 @@ impl Response {
         PyList::new(py, &tuples)
     }
 
+    /// Append a header unless one with the same name is already present.
+    ///
+    /// Names compare without regard to ASCII case. Returns `true` when the header was appended.
+    pub fn set_header_if_absent(&mut self, name: &str, value: &str) -> bool {
+        let name_bytes = name.as_bytes();
+        if self
+            .headers
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(name_bytes))
+        {
+            return false;
+        }
+        self.headers
+            .push((name_bytes.to_vec(), value.as_bytes().to_vec()));
+        true
+    }
+
     /// Format this response as HTTP/1.1 wire bytes directly into a `PyBytes` buffer.
     pub fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let status_str = self.status.to_string();

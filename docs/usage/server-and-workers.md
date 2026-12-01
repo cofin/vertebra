@@ -93,6 +93,8 @@ app = Vertebra(
 )
 ```
 
+`/rpcz` keys each entry by method and route template, such as `GET /users/{uid:int}`, so every URL of a route counts under one key. Requests that match no route share the `unmatched` key.
+
 Calling `lame_duck.enter_lame_duck()` on `SIGTERM` makes `/healthz` return 503 immediately so load balancers stop sending new traffic while in-flight requests drain. Pass `ZPagesConfig(mount_routes=True)` when embedding diagnostic routes directly onto the application router for in-process testing or ASGI mounts.
 
 ### Enabling HTTP Z-Pages on vtb run

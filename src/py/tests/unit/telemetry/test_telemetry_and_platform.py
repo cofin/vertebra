@@ -20,18 +20,27 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
 import msgspec
 import pytest
 
 import vertebra
+import vertebra.server.platform as platform_module
 import vertebra.telemetry as telemetry_pkg
+import vertebra.telemetry.otel as otel_module
 from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.framework import Vertebra
-from vertebra.framework.di import TypeDependency
-from vertebra.server._dispatch import _materialize_response, _run_before_send_sync, compile_handler_spec
+from vertebra.framework._app import _make_handler_id
+from vertebra.framework.di import Dependency, TypeDependency
+from vertebra.server._dispatch import (
+    _invoke_sync_handler,
+    _materialize_response,
+    _run_before_send_sync,
+    compile_handler_spec,
+)
+from vertebra.server._exception_policy import apply_before_send_sync
 from vertebra.server._loops import EventLoopPool, LoopBackend
 from vertebra.server.platform import (
     CgroupQuota,
@@ -1710,6 +1719,7 @@ async def test_zpages_plugin_and_telemetry_plugin_end_to_end_wiring() -> None:
             service_name="billing-api",
             vars={"region": "us-central1"},
             mount_routes=True,
+            discover_platform_adapters=False,
         )
     )
     telemetry_plugin = TelemetryPlugin(
@@ -1745,6 +1755,7 @@ async def test_zpages_plugin_and_telemetry_plugin_end_to_end_wiring() -> None:
         "GET",
         "/orders",
         b"",
+        handler_id=orders_id,
         headers=[("traceparent", inbound_traceparent)],
     )
     orders_raw = orders_spec.invoker(orders_req)
@@ -1791,3 +1802,545 @@ async def test_zpages_plugin_and_telemetry_plugin_end_to_end_wiring() -> None:
     assert worker.zpages is zpages_plugin.registry
     assert worker.lame_duck is zpages_plugin.lame_duck
     await app.shutdown()
+
+
+_INBOUND_TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+_INBOUND_SPAN_ID = "00f067aa0ba902b7"
+_INBOUND_TRACEPARENT = f"00-{_INBOUND_TRACE_ID}-{_INBOUND_SPAN_ID}-01"
+_SKIPPED_TRACEPARENT = f"00-{'a' * 32}-{'1' * 16}-01"
+_LATER_TRACEPARENT = f"00-{'b' * 32}-{'2' * 16}-01"
+_USER_ROUTE = "/users/{uid:int}"
+
+
+class _OrderBody(msgspec.Struct):
+    """Request body with one integer field, used to make validation reject a request."""
+
+    quantity: int
+
+
+class _ManualClock:
+    """Nanosecond clock double that moves only when a test advances it."""
+
+    def __init__(self, now_ns: int = 1_000_000_000) -> None:
+        self.now_ns = now_ns
+
+    def __call__(self) -> int:
+        return self.now_ns
+
+    def advance(self, delta_ns: int) -> None:
+        self.now_ns += delta_ns
+
+
+class _RecordingAdapter:
+    """Platform adapter double remembering every registry it configured."""
+
+    name = "recording"
+    configured: list[tuple[_RecordingAdapter, ZPagesRegistry]] = []
+
+    def configure_server(self, zpages: ZPagesRegistry, quota: CgroupQuota) -> None:
+        assert quota.effective_workers >= 1
+        type(self).configured.append((self, zpages))
+
+
+class _RecordingAdapterEntryPoint:
+    """Entry-point double counting how often its adapter class is loaded."""
+
+    def __init__(self) -> None:
+        self.loads = 0
+
+    def load(self) -> type[_RecordingAdapter]:
+        self.loads += 1
+        return _RecordingAdapter
+
+
+def _route_request(
+    method: str,
+    path: str,
+    template: str | None = None,
+    *,
+    body: bytes = b"",
+    request_id: int = 1,
+    headers: list[tuple[str, str]] | None = None,
+    path_params: dict[str, str] | None = None,
+) -> NativeRequest:
+    """Build the request the router hands to the handler registered for ``template``."""
+    return NativeRequest.from_parts(
+        method,
+        path,
+        body,
+        request_id=request_id,
+        handler_id=_make_handler_id(method, template or path),
+        headers=headers,
+        path_params=path_params,
+    )
+
+
+def _unrouted_request(
+    path: str,
+    *,
+    request_id: int = 1,
+    headers: list[tuple[str, str]] | None = None,
+) -> NativeRequest:
+    """Build a request that matched no route, as the router reports it with handler id zero."""
+    return NativeRequest.from_parts("GET", path, b"", request_id=request_id, handler_id=0, headers=headers)
+
+
+def _materialize(app: Vertebra, request: NativeRequest) -> NativeResponse:
+    """Run guards and the handler ``request`` matched and return its response before any before_send hook."""
+    spec = compile_handler_spec(app._handlers[request.handler_id])
+    response: NativeResponse = _materialize_response(
+        spec.invoker(request), request.request_id, NativeResponse, spec.status_code
+    )
+    return response
+
+
+def _run_hooks(app: Vertebra, request: NativeRequest, response: NativeResponse) -> NativeResponse:
+    """Run the application before_send hooks for ``request`` and return the response to send."""
+    sent: NativeResponse = apply_before_send_sync(response, request, app.before_send, vr_cls=NativeResponse)
+    return sent
+
+
+def _serve(app: Vertebra, request: NativeRequest) -> NativeResponse:
+    """Dispatch ``request`` through guards, its handler, the exception policy, and the before_send hooks."""
+    spec = compile_handler_spec(app._handlers[request.handler_id])
+    sent: NativeResponse = _invoke_sync_handler(spec, request, vr_cls=NativeResponse)
+    return sent
+
+
+def _leave_span_open(app: Vertebra) -> int:
+    """Dispatch a GET /export request whose response never reaches before_send and return its address."""
+    skipped = _route_request("GET", "/export", request_id=7, headers=[("traceparent", _SKIPPED_TRACEPARENT)])
+    assert _materialize(app, skipped).status == 200
+    return id(skipped)
+
+
+def _request_at(address: int, build: Callable[[], NativeRequest]) -> NativeRequest:
+    """Return a request from ``build`` that occupies ``address``.
+
+    The native Request type recycles freed objects, so a request built right after another one
+    was dropped takes over its address; the search fails loudly if that stops holding.
+    """
+    candidates = [build() for _ in range(64)]
+    return next(candidate for candidate in candidates if id(candidate) == address)
+
+
+def _header_values(response: NativeResponse, name: str) -> list[str]:
+    """Return every value ``response`` carries for the header ``name``, compared case-insensitively."""
+    return [value.decode("latin-1") for key, value in response.headers if key.decode("latin-1").lower() == name]
+
+
+def _rpcz(plugin: ZPagesPlugin) -> dict[str, dict[str, int]]:
+    """Return the decoded /rpcz document of ``plugin``."""
+    status, body = plugin.registry.handle_zpage("/rpcz")
+    assert status == 200
+    document: dict[str, dict[str, int]] = decode_json(body)
+    return document
+
+
+@pytest.mark.parametrize(
+    ("handler_status", "expected_errors"),
+    [pytest.param(200, 0, id="success"), pytest.param(503, 1, id="server-error")],
+)
+def test_route_without_trace_dependency_gets_child_span_traceparent_and_rpcz_counts(
+    handler_status: int, expected_errors: int
+) -> None:
+    """A route that never injects TraceContext gets a child span covering its handler, a traceparent header, and /rpcz counts."""
+    clock = _ManualClock()
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(service_name="billing-api", discover_platform_adapters=False))
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(service_name="billing-api", span_capacity=8), clock_ns=clock)
+    app = Vertebra(plugins=[zpages_plugin, telemetry_plugin])
+
+    @app.get("/plain")
+    def plain() -> tuple[int, dict[str, str], bytes]:
+        clock.advance(250_000_000)
+        return handler_status, {"content-type": "text/plain"}, b"body"
+
+    started_ns = clock.now_ns
+    response = _serve(app, _route_request("GET", "/plain", headers=[("traceparent", _INBOUND_TRACEPARENT)]))
+
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    assert [
+        (span.name, span.trace_id, span.parent_span_id, span.status_code, span.start_ns, span.duration_ns)
+        for span in spans
+    ] == [("GET /plain", _INBOUND_TRACE_ID, _INBOUND_SPAN_ID, handler_status, started_ns, 250_000_000)]
+    assert spans[0].span_id != _INBOUND_SPAN_ID
+    assert response.status == handler_status
+    assert _header_values(response, "traceparent") == [f"00-{_INBOUND_TRACE_ID}-{spans[0].span_id}-01"]
+    assert _rpcz(zpages_plugin) == {"GET /plain": {"count": 1, "errors": expected_errors}}
+
+
+@pytest.mark.parametrize(
+    ("request_hooks", "expected_spans"),
+    [pytest.param(True, 1, id="span-hooks-on"), pytest.param(False, 0, id="span-hooks-off")],
+)
+def test_named_trace_context_dependency_is_the_typed_trace_context(request_hooks: bool, expected_spans: int) -> None:
+    """A handler taking TraceContext and the named trace_context key receives one object, the one its span records."""
+    telemetry_plugin = TelemetryPlugin(
+        TelemetryConfig(span_capacity=8, record_http_spans=request_hooks, propagate_trace_headers=request_hooks)
+    )
+    app = Vertebra(plugins=[telemetry_plugin])
+
+    @app.get("/both")
+    def both(
+        typed: TypeDependency[TraceContext],
+        named: Annotated[TraceContext, Dependency("trace_context")],
+    ) -> dict[str, Any]:
+        return {
+            "same": typed is named,
+            "current": TraceContext.current() is typed,
+            "trace_id": named.trace_id,
+            "span_id": named.span_id,
+        }
+
+    response = _serve(app, _route_request("GET", "/both", headers=[("traceparent", _INBOUND_TRACEPARENT)]))
+
+    payload = decode_json(bytes(response.body))
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    assert {key: payload[key] for key in ("same", "current", "trace_id")} == {
+        "same": True,
+        "current": True,
+        "trace_id": _INBOUND_TRACE_ID,
+    }
+    assert [(span.span_id, span.parent_span_id) for span in spans] == [
+        (payload["span_id"], _INBOUND_SPAN_ID)
+    ] * expected_spans
+    assert (
+        _header_values(response, "traceparent") == [f"00-{_INBOUND_TRACE_ID}-{payload['span_id']}-01"] * expected_spans
+    )
+    assert TraceContext.current() is None
+
+
+def test_unmatched_request_ignores_span_left_open_at_a_reused_request_address() -> None:
+    """A request whose response skipped before_send does not lend its trace to a later unmatched request at its address."""
+    clock = _ManualClock()
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8), clock_ns=clock)
+    app = Vertebra(plugins=[telemetry_plugin])
+
+    @app.get("/export")
+    def export() -> bytes:
+        return b"chunk"
+
+    reused_address = _leave_span_open(app)
+    clock.advance(5_000)
+    later = _request_at(
+        reused_address,
+        lambda: _unrouted_request("/missing", request_id=7, headers=[("traceparent", _LATER_TRACEPARENT)]),
+    )
+
+    sent = _run_hooks(app, later, NativeResponse(404, b"not found"))
+
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    assert [(span.name, span.trace_id, span.parent_span_id, span.status_code, span.duration_ns) for span in spans] == [
+        ("GET", "b" * 32, "2" * 16, 404, 0)
+    ]
+    assert _header_values(sent, "traceparent") == [f"00-{'b' * 32}-{spans[0].span_id}-01"]
+
+
+def test_request_rejected_before_guards_ignores_span_left_open_at_a_reused_request_address() -> None:
+    """A matched request that fails validation before its guards run does not close a span another request left at its address."""
+    clock = _ManualClock()
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8), clock_ns=clock)
+    app = Vertebra(plugins=[telemetry_plugin])
+
+    @app.get("/export")
+    def export() -> bytes:
+        return b"chunk"
+
+    @app.post("/orders")
+    def create_order(data: _OrderBody, trace: TypeDependency[TraceContext]) -> dict[str, Any]:
+        return {"quantity": data.quantity, "trace_id": trace.trace_id}
+
+    reused_address = _leave_span_open(app)
+    clock.advance(5_000)
+    later = _request_at(
+        reused_address,
+        lambda: _route_request(
+            "POST",
+            "/orders",
+            body=b'{"quantity": "many"}',
+            request_id=8,
+            headers=[("traceparent", _LATER_TRACEPARENT)],
+        ),
+    )
+
+    sent = _serve(app, later)
+
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    assert sent.status == 400
+    assert [(span.name, span.trace_id, span.parent_span_id, span.status_code, span.duration_ns) for span in spans] == [
+        ("POST /orders", "b" * 32, "2" * 16, 400, 0)
+    ]
+    assert _header_values(sent, "traceparent") == [f"00-{'b' * 32}-{spans[0].span_id}-01"]
+
+
+@pytest.mark.parametrize(
+    ("capacity", "opened", "expected_tracked"),
+    [
+        pytest.param(3, 3, [True, True, True], id="at-capacity"),
+        pytest.param(2, 5, [False, False, False, True, True], id="oldest-dropped"),
+        pytest.param(1, 2, [False, True], id="single-slot"),
+    ],
+)
+def test_open_spans_beyond_capacity_drop_oldest_first(capacity: int, opened: int, expected_tracked: list[bool]) -> None:
+    """Spans opened while every earlier response is still pending are kept only up to open_span_capacity."""
+    clock = _ManualClock()
+    telemetry_plugin = TelemetryPlugin(
+        TelemetryConfig(span_capacity=16, open_span_capacity=capacity),
+        clock_ns=clock,
+    )
+    app = Vertebra(plugins=[telemetry_plugin])
+
+    @app.get("/export")
+    def export() -> bytes:
+        return b"chunk"
+
+    requests = [_route_request("GET", "/export") for _ in range(opened)]
+    pending = [_materialize(app, request) for request in requests]
+    clock.advance(7_000)
+    sent = [_run_hooks(app, request, response) for request, response in zip(requests, pending, strict=True)]
+
+    assert [response.status for response in sent] == [200] * opened
+    durations = [span.duration_ns for span in telemetry_plugin.span_exporter.drain_spans()]
+    assert durations == [7_000 if tracked else 0 for tracked in expected_tracked]
+
+
+@pytest.mark.parametrize(
+    ("handler_headers", "keeps_handler_value"),
+    [
+        pytest.param({"content-type": "text/html"}, False, id="header-added"),
+        pytest.param({"TraceParent": _INBOUND_TRACEPARENT}, True, id="existing-header-kept"),
+    ],
+)
+def test_traceparent_propagation_keeps_response_object_and_existing_header(
+    handler_headers: dict[str, str], keeps_handler_value: bool
+) -> None:
+    """Propagation adds traceparent to the response object it was given and never replaces one the handler set."""
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8))
+    app = Vertebra(plugins=[telemetry_plugin])
+
+    @app.get("/page")
+    def page() -> tuple[int, dict[str, str], bytes]:
+        return 200, handler_headers, b"<p>page</p>"
+
+    request = _route_request("GET", "/page")
+    materialized = _materialize(app, request)
+    sent = _run_hooks(app, request, materialized)
+
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    generated = f"00-{spans[0].trace_id}-{spans[0].span_id}-01"
+    assert sent is materialized
+    assert bytes(sent.body) == b"<p>page</p>"
+    assert _header_values(sent, "traceparent") == [_INBOUND_TRACEPARENT if keeps_handler_value else generated]
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_names"),
+    [
+        pytest.param([("content-type", "text/plain")], ["content-type", "traceparent"], id="text-pairs"),
+        pytest.param([(b"content-type", b"text/plain")], [b"content-type", b"traceparent"], id="byte-pairs"),
+        pytest.param([("Traceparent", _INBOUND_TRACEPARENT)], ["Traceparent"], id="existing-header-kept"),
+    ],
+)
+def test_traceparent_propagation_appends_to_mutable_header_list_of_non_native_response(
+    headers: list[tuple[Any, Any]], expected_names: list[Any]
+) -> None:
+    """A response that is not the native type gets traceparent appended to its own header list, once."""
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8))
+    app = Vertebra(plugins=[telemetry_plugin])
+    response = SimpleNamespace(status=200, headers=headers)
+    (hook,) = app.before_send
+
+    assert hook(response, _unrouted_request("/missing")) is None
+
+    assert response.headers is headers
+    assert [name for name, _value in headers] == expected_names
+
+
+def test_parameterised_route_yields_one_rpcz_key_and_one_span_name_for_many_urls() -> None:
+    """Distinct URLs of one parameterised route share one /rpcz key and one span name; the URL stays in http.target."""
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(discover_platform_adapters=False))
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=64))
+    app = Vertebra(plugins=[zpages_plugin, telemetry_plugin])
+
+    @app.get(_USER_ROUTE)
+    def read_user(uid: int) -> dict[str, int]:
+        return {"uid": uid}
+
+    user_ids = [str(uid) for uid in range(40)]
+    responses = [
+        _serve(app, _route_request("GET", f"/users/{uid}", _USER_ROUTE, path_params={"uid": uid})) for uid in user_ids
+    ]
+
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    assert [decode_json(bytes(response.body)) for response in responses] == [{"uid": int(uid)} for uid in user_ids]
+    assert {span.name for span in spans} == {f"GET {_USER_ROUTE}"}
+    assert {span.attributes["http.route"] for span in spans} == {_USER_ROUTE}
+    assert [span.attributes["http.target"] for span in spans] == [f"/users/{uid}" for uid in user_ids]
+    assert _rpcz(zpages_plugin) == {f"GET {_USER_ROUTE}": {"count": 40, "errors": 0}}
+
+
+def test_unmatched_requests_share_one_rpcz_key_and_method_span_name() -> None:
+    """Requests that matched no route are counted under one /rpcz key and named by HTTP method alone."""
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(discover_platform_adapters=False))
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=64))
+    app = Vertebra(plugins=[zpages_plugin, telemetry_plugin])
+    paths = [f"/probe/{index}" for index in range(40)]
+
+    sent = [_run_hooks(app, _unrouted_request(path), NativeResponse(404, b"not found")) for path in paths]
+
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    assert [response.status for response in sent] == [404] * 40
+    assert {span.name for span in spans} == {"GET"}
+    assert [span.attributes["http.target"] for span in spans] == paths
+    assert [span for span in spans if "http.route" in span.attributes] == []
+    assert _rpcz(zpages_plugin) == {"unmatched": {"count": 40, "errors": 0}}
+
+
+def test_handler_id_counted_unmatched_is_labelled_once_its_route_is_registered() -> None:
+    """A handler id seen before its route exists counts as unmatched, then takes the route label after registration."""
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(discover_platform_adapters=False))
+    app = Vertebra(plugins=[zpages_plugin])
+    early = [_run_hooks(app, _route_request("GET", "/late"), NativeResponse(200, b"early")) for _ in range(2)]
+
+    @app.get("/late")
+    def late() -> dict[str, str]:
+        return {"status": "registered"}
+
+    served = _serve(app, _route_request("GET", "/late"))
+
+    assert [response.status for response in [*early, served]] == [200, 200, 200]
+    assert _rpcz(zpages_plugin) == {
+        "unmatched": {"count": 2, "errors": 0},
+        "GET /late": {"count": 1, "errors": 0},
+    }
+
+
+def test_route_labels_cover_every_application_sharing_one_plugin() -> None:
+    """Routes added to either of two applications built with one ZPagesPlugin keep their own /rpcz labels."""
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(discover_platform_adapters=False))
+    first_app = Vertebra(plugins=[zpages_plugin])
+    second_app = Vertebra(plugins=[zpages_plugin])
+
+    @first_app.get("/first")
+    def first() -> dict[str, str]:
+        return {"app": "first"}
+
+    @second_app.get("/second")
+    def second() -> dict[str, str]:
+        return {"app": "second"}
+
+    served = [_serve(first_app, _route_request("GET", "/first")), _serve(second_app, _route_request("GET", "/second"))]
+
+    assert [decode_json(bytes(response.body)) for response in served] == [{"app": "first"}, {"app": "second"}]
+    assert _rpcz(zpages_plugin) == {
+        "GET /first": {"count": 1, "errors": 0},
+        "GET /second": {"count": 1, "errors": 0},
+    }
+
+
+def test_plugins_registered_on_a_built_application_cover_its_existing_routes() -> None:
+    """Telemetry and Z-Pages plugins registered after a route exists still time, trace, and label that route."""
+    clock = _ManualClock()
+    app = Vertebra()
+
+    @app.get("/early")
+    def early() -> dict[str, str]:
+        clock.advance(500)
+        return {"status": "ok"}
+
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(discover_platform_adapters=False))
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8), clock_ns=clock)
+    app.register(zpages_plugin)
+    app.register(telemetry_plugin)
+
+    response = _serve(app, _route_request("GET", "/early"))
+
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    assert [(span.name, span.duration_ns) for span in spans] == [("GET /early", 500)]
+    assert _header_values(response, "traceparent") == [f"00-{spans[0].trace_id}-{spans[0].span_id}-01"]
+    assert _rpcz(zpages_plugin) == {"GET /early": {"count": 1, "errors": 0}}
+
+
+def test_trace_context_generate_splits_one_entropy_read_into_both_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TraceContext.generate reads operating-system entropy once and splits it into the trace id and span id."""
+    reads: list[int] = []
+
+    def read_entropy(size: int) -> bytes:
+        reads.append(size)
+        return bytes(range(size))
+
+    monkeypatch.setattr(otel_module, "os", SimpleNamespace(urandom=read_entropy))
+
+    generated = TraceContext.generate(sampled=False)
+
+    assert reads == [24]
+    assert generated == TraceContext(trace_id=bytes(range(16)).hex(), span_id=bytes(range(16, 24)).hex(), trace_flags=0)
+    assert TraceContext.parse(generated.format()) == generated
+
+
+@pytest.mark.anyio
+async def test_telemetry_logging_handler_follows_started_applications(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One LogHandler is attached while any application sharing the plugin is started, then removed and closed."""
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "level", root.level)
+    closed: list[LogHandler] = []
+    close_handler = LogHandler.close
+
+    def record_close(handler: LogHandler) -> None:
+        closed.append(handler)
+        close_handler(handler)
+
+    monkeypatch.setattr(LogHandler, "close", record_close)
+    preexisting = list(root.handlers)
+
+    def attached() -> list[logging.Handler]:
+        return [handler for handler in root.handlers if handler not in preexisting]
+
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(configure_logging=True))
+    first_app = Vertebra(plugins=[telemetry_plugin])
+    second_app = Vertebra(plugins=[telemetry_plugin])
+    never_started = Vertebra(plugins=[telemetry_plugin])
+    assert attached() == []
+    assert telemetry_plugin.log_handler is None
+
+    await first_app.startup()
+    await second_app.startup()
+    handler = telemetry_plugin.log_handler
+    assert isinstance(handler, LogHandler)
+    assert attached() == [handler]
+
+    await never_started.shutdown()
+    await first_app.shutdown()
+    assert attached() == [handler]
+    assert closed == []
+
+    await second_app.shutdown()
+    assert attached() == []
+    assert closed == [handler]
+    assert telemetry_plugin.log_handler is None
+
+
+def test_platform_adapter_discovery_scans_entry_points_once_across_plugin_inits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two ZPagesPlugin initialisations scan and load adapter entry points once and configure separate adapters."""
+    entry_point = _RecordingAdapterEntryPoint()
+    scanned_groups: list[str] = []
+
+    def scan_entry_points(*, group: str) -> list[_RecordingAdapterEntryPoint]:
+        scanned_groups.append(group)
+        return [entry_point]
+
+    monkeypatch.setattr(platform_module, "entry_points", scan_entry_points)
+    monkeypatch.setattr(ZPagesRegistry, "_loaded_adapter_plugins", {})
+    monkeypatch.setattr(_RecordingAdapter, "configured", [])
+    plugins = [ZPagesPlugin(ZPagesConfig(service_name=name)) for name in ("orders-api", "billing-api")]
+
+    apps = [Vertebra(plugins=[plugin]) for plugin in plugins]
+
+    assert [app.state["zpages"] for app in apps] == [plugin.registry for plugin in plugins]
+    assert scanned_groups == ["vertebra.platform_adapters"]
+    assert entry_point.loads == 1
+    adapters = [adapter for adapter, _registry in _RecordingAdapter.configured]
+    assert [registry for _adapter, registry in _RecordingAdapter.configured] == [plugin.registry for plugin in plugins]
+    assert adapters[0] is not adapters[1]

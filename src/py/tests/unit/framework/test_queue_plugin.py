@@ -16,6 +16,7 @@ from vertebra.framework.queues import (
     task,
 )
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
+from vertebra.typing import ImproperConfigurationError
 
 
 class _RecordingMemoryQueueBackend(MemoryQueueBackend):
@@ -170,3 +171,22 @@ async def test_queue_plugin_declarative_tasks_inject_app_dependencies() -> None:
     assert results == ["hello:alice"]
     assert observed == ["hello:alice"]
     await app.shutdown()
+
+
+def test_queue_plugin_refuses_a_second_application() -> None:
+    """A plugin that bound its service to one application's dependencies cannot be registered on another."""
+    plugin = QueuePlugin()
+    first = Vertebra(plugins=[plugin])
+    assert plugin.service.di_registry is first.di_registry
+    with pytest.raises(ImproperConfigurationError, match="one plugin per application"):
+        Vertebra(plugins=[plugin])
+    assert plugin.service.di_registry is first.di_registry
+
+
+def test_queue_plugin_keeps_a_caller_bound_service() -> None:
+    """A QueueService the caller bound to its own registry keeps that binding."""
+    owner = Vertebra()
+    service = QueueService(config=QueueConfig())
+    service.bind_di(owner.di_registry, owner.app_di_context)
+    Vertebra(plugins=[QueuePlugin(queue_service=service)])
+    assert service.di_registry is owner.di_registry

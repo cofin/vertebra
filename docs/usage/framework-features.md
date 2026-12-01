@@ -64,7 +64,7 @@ a provider with the same key declared on an outer layer.
 
 Configure `SecurityPlugin` on `Vertebra(plugins=[...])` to wire Bearer JWT
 verification (`JWTAuthGuard` or asymmetric `JWKSConfig`), Cloud Run IAP header
-verification (`enable_iap=True` with `iap_audience`), double-submit CSRF
+verification (`enable_iap=True` with `jwt_audience`), double-submit CSRF
 protection (`CsrfConfig`), token-bucket rate limiting (`RateLimitConfig`), and
 request-scoped `Principal` and `SecurityContext` injection. See the
 [guarded inventory example](../examples/index.md#controllers-routers-guards)
@@ -127,16 +127,28 @@ app = Vertebra(
 ```
 
 - **Authentication sources**: Pass `jwt_auth=JWTAuthGuard(...)` for HMAC JWTs,
-  `jwks=JWKSConfig(issuer=..., jwks_uri=..., audience=...)` for OIDC / JWKS key
-  rotation, `SecurityConfig(enable_iap=True, iap_audience=...)` for Google Cloud
+  `jwks=JWKSConfig(jwks_url=..., issuer=..., audience=...)` for OIDC / JWKS key
+  rotation, `SecurityConfig(enable_iap=True, jwt_audience=...)` for Google Cloud
   IAP, or `security_context_provider=...` for application-managed sessions.
+  `JWTAuthGuard` checks `iss` and `aud` against the configured `issuer` and
+  `audience`, and rejects a token that carries an `aud` claim when no audience
+  is configured. Without an authentication source, `SecurityContext` keeps its
+  defaults: `headers` is empty and `client_ip` is `127.0.0.1`.
 - **Guards**: Attach `requires_role`, `requires_scope`, `requires_tenant`, or
   `requires_capability` on routers, controllers, routes, or `SecurityPlugin(..., guards=[...])`.
   Optional `TypeDependency[Principal | None]` resolves to `None` on public routes.
-- **CSRF and rate limits**: State-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`)
-  outside `exclude_paths` reject missing or mismatched CSRF cookie/header pairs with
-  HTTP 403 (`PermissionDeniedError`). Exhausted rate-limit buckets return HTTP 429
-  (`TooManyRequestsException`) with a `Retry-After` header.
+- **CSRF**: Issue tokens with `CsrfMiddleware.generate_token()` and send the
+  same token in the `vtb_csrf` cookie and the `x-csrf-token` header. Tokens are
+  signed with `CsrfConfig.secret`. State-changing methods (`POST`, `PUT`,
+  `PATCH`, `DELETE`) outside `exclude_paths` reject a missing, mismatched, or
+  unsigned cookie/header pair with HTTP 403 (`PermissionDeniedError`).
+- **Rate limits**: Each client draws from its own token bucket, keyed on the
+  `x-forwarded-for` entry that the nearest trusted proxy recorded. Set
+  `RateLimitConfig.trusted_proxy_hops` (default 1, counted from the right) to
+  the number of trusted proxies in front of the application. Requests without
+  a usable header share one bucket, and `max_keys` bounds the number of tracked
+  clients. An exhausted bucket returns HTTP 429 (`TooManyRequestsException`)
+  with a `Retry-After` header giving the seconds until the next token.
 
 ## OpenAPI, Scalar UI & AsyncAPI
 
@@ -231,7 +243,7 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | `ProblemDetailsPlugin` | `vertebra.framework.problem_details` | Emits RFC 9457 `application/problem+json` error responses. |
 | `AutowirePlugin` | `vertebra.framework.autowire` | Discovers controllers, routers, and services across domain packages. |
 | `SecurityPlugin` | `vertebra.framework.security` | Wires JWT, JWKS, Cloud Run IAP, guards, CSRF, and rate-limiting policies. |
-| `PasskeyPlugin` | `vertebra.framework.auth` | Registers `PasskeyService` WebAuthn ceremonies, DI providers, and store shutdown. |
+| `PasskeyPlugin` | `vertebra.framework.auth` | Registers `PasskeyService` WebAuthn ceremonies and DI providers. |
 | `OAuthPlugin` | `vertebra.framework.auth` | Registers `OAuthClient` PKCE / OIDC flows, DI providers, and HTTP client cleanup. |
 | `AppAssociationsPlugin` | `vertebra.framework.auth` | Publishes Apple and Android `/.well-known/*` association documents with ETags. |
 | `DatabasePlugin` | `vertebra.framework.database` | Manages `DatabaseRegistry` aliases, driver DI providers, and shutdown hooks. |

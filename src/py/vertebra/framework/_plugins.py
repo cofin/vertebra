@@ -31,6 +31,8 @@ from vertebra.utils.serializers import schema_components
 if TYPE_CHECKING:
     import click
 
+    from vertebra._vertebra import Request
+    from vertebra.framework._app import HandlerInfo, Vertebra
     from vertebra.framework._config import AppConfig
     from vertebra.framework._router import Route
 
@@ -46,6 +48,7 @@ __all__ = (
     "PluginProtocol",
     "PluginRegistry",
     "ReceiveRoutePlugin",
+    "RouteLabels",
     "SerializationPlugin",
 )
 
@@ -326,6 +329,60 @@ class PluginRegistry:
             if isinstance(entry, plugin):
                 return entry
         return Empty
+
+
+class RouteLabels:
+    """Lookup from a request's matched handler to its ``"<METHOD> <route template>"`` label.
+
+    Labels are read from ``Vertebra.handler_index``, so the number of distinct labels equals the
+    number of registered routes however many concrete URLs are requested. One instance may be
+    bound to several applications; handler ids derive from the method and route template, so
+    their indexes merge without conflict.
+    """
+
+    __slots__ = ("_apps", "_handler_count", "_labels", "_unindexed")
+
+    def __init__(self) -> None:
+        """Create an empty lookup that labels nothing until an application is bound."""
+        self._apps: list[Vertebra] = []
+        self._labels: dict[int, str] = {}
+        self._unindexed: set[int] = set()
+        self._handler_count = 0
+
+    def bind(self, app: Vertebra) -> None:
+        """Index the routes registered on ``app``; suitable as an ``on_app_ready`` callback."""
+        if not any(bound is app for bound in self._apps):
+            self._apps.append(app)
+        self._load([bound.handler_index for bound in self._apps])
+
+    def label_for(self, request: Request) -> str | None:
+        """Return the label of the route ``request`` matched, or ``None`` when it matched no indexed route.
+
+        A route registered after ``bind`` is picked up on its first request. A handler id that is
+        still unknown after that reload is remembered and answered without rebuilding the labels
+        until the number of registered handlers changes.
+        """
+        handler_id = request.handler_id
+        label = self._labels.get(handler_id)
+        if label is not None or not handler_id:
+            return label
+        indexes = [bound.handler_index for bound in self._apps]
+        if handler_id in self._unindexed and sum(map(len, indexes)) == self._handler_count:
+            return None
+        self._load(indexes)
+        label = self._labels.get(handler_id)
+        if label is None:
+            self._unindexed.add(handler_id)
+        return label
+
+    def _load(self, indexes: list[dict[int, HandlerInfo]]) -> None:
+        labels: dict[int, str] = {}
+        for index in indexes:
+            for handler_id, info in index.items():
+                labels[handler_id] = f"{info.method} {info.path}"
+        self._labels = labels
+        self._handler_count = sum(map(len, indexes))
+        self._unindexed.difference_update(labels)
 
 
 class MsgspecDIPlugin(DIPlugin, OpenAPISchemaPlugin, SerializationPlugin):

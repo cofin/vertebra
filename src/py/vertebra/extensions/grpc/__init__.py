@@ -40,6 +40,7 @@ __all__ = (
 )
 
 _LPM_HEADER_STRUCT = struct.Struct(">BI")
+_DEFAULT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 _ASYNC_STREAM_ORIGINS = (
     collections.abc.AsyncIterator,
     collections.abc.AsyncIterable,
@@ -253,7 +254,7 @@ class GrpcServiceRegistry:
     def __init__(
         self,
         *,
-        max_message_bytes: int = 4 * 1024 * 1024,
+        max_message_bytes: int = _DEFAULT_MAX_MESSAGE_BYTES,
         jwks_verifier: JWKSVerifier | None = None,
         auth_required: bool = False,
     ) -> None:
@@ -805,12 +806,23 @@ class GrpcPlugin(InitPlugin):
         handlers: Sequence[Callable[..., Any]] = (),
         routes: Sequence[Any] = (),
         mount_prefix: str | None = None,
-        max_message_bytes: int = 4 * 1024 * 1024,
+        max_message_bytes: int = _DEFAULT_MAX_MESSAGE_BYTES,
         jwks: JWKSConfig | JWKSVerifier | None = None,
         auth_required: bool = False,
         state_key: str = "grpc_registry",
     ) -> None:
-        """Initialize the gRPC plugin with a service registry, decorated handlers, or native routes."""
+        """Initialize the gRPC plugin with a service registry, decorated handlers, or native routes.
+
+        `max_message_bytes`, `jwks`, and `auth_required` configure the registry the plugin builds, so
+        they are refused together with a caller-supplied registry.
+        """
+        if registry is not None and (
+            jwks is not None or auth_required or max_message_bytes != _DEFAULT_MAX_MESSAGE_BYTES
+        ):
+            msg = (
+                "GrpcPlugin accepts either a GrpcServiceRegistry or (max_message_bytes, jwks, auth_required), not both"
+            )
+            raise ValueError(msg)
         if isinstance(jwks, JWKSConfig):
             resolved_verifier: JWKSVerifier | None = JWKSVerifier(jwks)
             self._owns_jwks = True
