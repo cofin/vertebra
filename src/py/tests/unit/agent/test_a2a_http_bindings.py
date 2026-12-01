@@ -12,6 +12,7 @@ from tests.unit.agent._sse import generator_stream
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.a2a.models import Message, Task, TaskStatus, TaskStatusUpdateEvent, TextPart
 from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework import Vertebra
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -179,7 +180,6 @@ async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> 
     """Resolve both principals at registered native routes and reject an unrelated tenant."""
     from vertebra._vertebra import Request
     from vertebra.agent.core.identity import IdentityRequest
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
     from vertebra.server._dispatch import compile_handler_spec
     from vertebra.server._routing import RouterTable
 
@@ -293,7 +293,6 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
 async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_selection(v03_only: bool) -> None:
     """Expose the advertised JSON-RPC endpoint with either conventional URL spelling."""
     from vertebra._vertebra import Request
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
     from vertebra.server._dispatch import compile_handler_spec
 
     guard_paths: list[str] = []
@@ -1014,7 +1013,6 @@ async def test_native_app_shutdown_closes_the_a2a_service() -> None:
     """Deliver queued webhooks, close the owned client, and release replay buffers on app shutdown."""
     from tests.unit._wire import WireResponse, WireServer
     from vertebra.agent.a2a.models import A2ASendOptions, PushNotificationConfig
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     async with WireServer(lambda _: WireResponse(status=204)) as server:
         app = Vertebra()
@@ -1036,7 +1034,6 @@ async def test_native_app_shutdown_closes_the_a2a_service() -> None:
 @pytest.mark.anyio
 async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     """Register the A2A shutdown hook once however often the plugin mounts on one app."""
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig()))
     service = plugin.a2a_service
@@ -1059,7 +1056,6 @@ async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.Monk
 def test_litestar_mount_dispatches_with_normalized_headers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Serve a Litestar A2A request through `dispatch` with lowercase headers."""
     testing = pytest.importorskip("litestar.testing")
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("The Litestar endpoint used the public normalizing entry")
@@ -1101,7 +1097,6 @@ _GRPC_PREFIX = "/lf.a2a.v1.A2AService/"
 
 
 def _grpc_plugin(**bindings: Any) -> Any:
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     return AgentPlugin(
         AgentPluginConfig(
@@ -1304,7 +1299,6 @@ async def test_a2a_native_mount_via_vertebra_plugins_publishes_card_and_register
     grpc_ingress: bool,
 ) -> None:
     """Mounting AgentPlugin via Vertebra(plugins=...) mounts A2A routes, discovery card, and one shutdown hook."""
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     plugin = AgentPlugin(
         AgentPluginConfig(

@@ -5,9 +5,8 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import threading
-import types
 import typing
-from typing import TYPE_CHECKING, Any, Literal, Union, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 
@@ -23,6 +22,8 @@ from vertebra.framework.di import (
     coerce_dependencies,
     inspect_callable_bindings,
 )
+from vertebra.framework.di._core import unwrap_optional_type
+from vertebra.framework.security import PermissionDeniedError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import (
     ZeroCopyCodecRegistry,
@@ -210,6 +211,23 @@ class ProcedureRouter:
         msg = f"ProcedureRouter.register expects a Procedure, ProcedureRouter, or Controller, got {type(target)!r}"
         raise TypeError(msg)
 
+    def rebind_guards(self, guards: Sequence[Callable[..., Any]]) -> None:
+        """Replace router-level guards and rebind every registered Procedure under the new guards.
+
+        Each bound Procedure carries the router guards as a leading prefix ahead of its own guards, so the
+        prefix is swapped while the procedure-own guards keep their order.
+        """
+        rebound_guards = tuple(guards)
+        with self._lock:
+            own_offset = len(self._guards)
+            self._guards = rebound_guards
+            for name, proc in self._procedures.items():
+                self._procedures[name] = msgspec.structs.replace(
+                    proc,
+                    guards=(*rebound_guards, *proc.guards[own_offset:]),
+                )
+            self._registry_cache.clear()
+
     def _register_procedure(self, proc: Procedure) -> Procedure:
         """Bind router-level dependencies and guards to a Procedure and store it."""
         bound = proc.with_context(dependencies=self._dependencies, guards=self._guards)
@@ -342,7 +360,11 @@ class ProcedureRouter:
         for guard in proc.guards:
             guard_res = guard(request) if request is not None else guard()
             if inspect.isawaitable(guard_res):
-                await guard_res
+                guard_res = await guard_res
+            if guard_res is False:
+                guard_name = getattr(guard, "__name__", repr(guard))
+                msg = f"Guard {guard_name} rejected procedure {name!r}"
+                raise PermissionDeniedError(msg)
 
         coerced_payload = _coerce_procedure_payload(payload, proc.input_type, request=request)
         provided_app_ctx = app_di_context if app_di_context is not None else self._app_di_context
@@ -561,22 +583,12 @@ def subscription(
     )
 
 
-def _unwrap_optional_type(annotation: Any) -> Any:
-    """Return the non-None member of a single-member Optional union, or the original annotation."""
-    origin = get_origin(annotation)
-    if origin is Union or origin is types.UnionType:
-        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
-        if len(non_none) == 1:
-            return non_none[0]
-    return annotation
-
-
 def _match_seed_key(
     annotation: Any,
     providers: Mapping[DependencyKey, Provider],
 ) -> DependencyKey | None:
     """Match a bare type or Optional type annotation against registered seed providers."""
-    candidate = _unwrap_optional_type(annotation)
+    candidate = unwrap_optional_type(annotation)
     if isinstance(candidate, type):
         provider = providers.get(candidate)
         if provider is not None and provider.is_seed:
@@ -595,7 +607,7 @@ def _infer_procedure_types(
     if inferred_in is None:
         bindings: tuple[DependencyBinding, ...] = inspect_callable_bindings(fn)
         for binding in bindings:
-            if binding.marker is not None or _unwrap_optional_type(binding.annotation) is Request:
+            if binding.marker is not None or unwrap_optional_type(binding.annotation) is Request:
                 continue
             if inspect.isclass(binding.annotation) and (
                 issubclass(binding.annotation, msgspec.Struct)

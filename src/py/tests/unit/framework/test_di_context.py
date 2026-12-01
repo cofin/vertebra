@@ -13,28 +13,15 @@ import pytest
 
 import vertebra.framework.di as di_pkg
 from vertebra.framework.di import (
-    DEFAULT_SCOPES,
-    CaptiveDependencyError,
-    CircularDependencyError,
     Dependency,
-    DependencyBinding,
     DependencyKey,
-    DependencyKind,
     DIContext,
     DIDivergenceError,
     DIError,
     DIRegistrationError,
     DIRegistry,
     DIScopeError,
-    MissingProviderError,
-    NamedDependency,
-    Provider,
-    ProviderPlan,
-    Scope,
     TypeDependency,
-    coerce_dependencies,
-    extract_dependency_marker,
-    inspect_callable_bindings,
     provide,
 )
 from vertebra.framework.params import FromHeader, FromQuery, ParamKey
@@ -115,34 +102,6 @@ def test_di_package_exports_v3_surface_without_legacy_symbols() -> None:
     for legacy_name in ("Container", "DependencyGraph", "Inject", "Provide", "RequestScope"):
         assert not hasattr(di_pkg, legacy_name)
     assert not hasattr(DIContext, "inject")
-    assert all(
-        symbol is not None
-        for symbol in (
-            DEFAULT_SCOPES,
-            CaptiveDependencyError,
-            CircularDependencyError,
-            Dependency,
-            DependencyBinding,
-            DependencyKey,
-            DependencyKind,
-            DIContext,
-            DIDivergenceError,
-            DIError,
-            DIRegistrationError,
-            DIRegistry,
-            DIScopeError,
-            MissingProviderError,
-            NamedDependency,
-            Provider,
-            ProviderPlan,
-            Scope,
-            TypeDependency,
-            coerce_dependencies,
-            extract_dependency_marker,
-            inspect_callable_bindings,
-            provide,
-        )
-    )
 
 
 def test_three_scope_hierarchy_sync_lifecycle_and_properties() -> None:
@@ -665,8 +624,8 @@ async def test_lifo_exception_propagation_across_sync_and_async_generators() -> 
 
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.anyio
-async def test_lifo_teardown_exception_suppression_clears_active_exc(use_async: bool) -> None:
-    """Verify a generator that catches and suppresses an exception clears active_exc for earlier generators."""
+async def test_lifo_teardown_swallowed_exception_still_propagates_from_scope_exit(use_async: bool) -> None:
+    """Verify a generator that swallows the body exception hides it from earlier generators but not from the caller."""
     events: list[str] = []
 
     def gen_a() -> Generator[str, None, None]:
@@ -697,17 +656,20 @@ async def test_lifo_teardown_exception_suppression_clears_active_exc(use_async: 
         ]
     ).freeze()
 
-    if use_async:
-        async with DIContext(registry, "request") as ctx:
-            assert await ctx.solve("gen_a") == "A"
-            assert await ctx.solve("gen_b") == "B"
-            raise ValueError("swallow-me")
-    else:
-        with DIContext(registry, "request") as ctx:
-            assert ctx.solve_sync("gen_a") == "A"
-            assert ctx.solve_sync("gen_b") == "B"
-            raise ValueError("swallow-me")
+    body_exc = ValueError("swallow-me")
+    with pytest.raises(ValueError, match="swallow-me") as raised:
+        if use_async:
+            async with DIContext(registry, "request") as ctx:
+                assert await ctx.solve("gen_a") == "A"
+                assert await ctx.solve("gen_b") == "B"
+                raise body_exc
+        else:
+            with DIContext(registry, "request") as ctx:
+                assert ctx.solve_sync("gen_a") == "A"
+                assert ctx.solve_sync("gen_b") == "B"
+                raise body_exc
 
+    assert raised.value is body_exc
     assert events == ["B_suppressed", "A_clean"]
 
 

@@ -637,26 +637,66 @@ async def test_handle_exception_sync_closes_coroutine_when_loop_running(
     assert caplog.records[0].exc_info[0] is RuntimeError
 
 
-def test_legacy_error_handler_fallback_and_classification(caplog: pytest.LogCaptureFixture) -> None:
-    """Legacy error_handler supports (exc, request) fallback on TypeError and classifies as matched."""
+def test_legacy_error_handler_receives_request_then_exception_and_classifies_as_matched(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Legacy error_handler is called once as (request, exc) and its response classifies as matched."""
     logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.legacy")
     req = _make_request(path="/legacy", request_id=23)
+    received: list[tuple[Any, Any]] = []
 
-    def _reversed_legacy(exc: Exception, request: Any) -> Response:
-        if not isinstance(exc, Exception):
-            raise TypeError("expected exception first")
+    def _legacy(request: Any, exc: Exception) -> Response:
+        received.append((request, exc))
         return Response(status=503, body=b"legacy-503")
 
-    ctx = ExceptionDispatchContext(error_handler=_reversed_legacy)
+    error = UpstreamTimeoutError("slow")
+    ctx = ExceptionDispatchContext(error_handler=_legacy)
     with caplog.at_level(logging.DEBUG, logger=logger.name):
-        resp = handle_exception_sync(UpstreamTimeoutError("slow"), req, ctx, logger=logger)
+        resp = handle_exception_sync(error, req, ctx, logger=logger)
 
+    assert received == [(req, error)]
     assert resp.status == 503
     assert resp.body == b"legacy-503"
     assert resp.request_id == 23
     assert len(caplog.records) == 1
     assert caplog.records[0].exc_info is None
     assert "UpstreamTimeoutError" in caplog.records[0].getMessage()
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.anyio
+async def test_type_error_inside_legacy_error_handler_is_reported_without_a_second_call(
+    use_async: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A TypeError raised by the legacy error_handler body surfaces as one secondary failure, never a retry."""
+    logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.legacy.type_error.{use_async}")
+    req = _make_request(path="/legacy-bug", request_id=24)
+    received: list[tuple[Any, Any]] = []
+
+    def _buggy_sync(request: Any, exc: Exception) -> Response:
+        received.append((request, exc))
+        raise TypeError("handler bug")
+
+    async def _buggy_async(request: Any, exc: Exception) -> Response:
+        received.append((request, exc))
+        raise TypeError("handler bug")
+
+    error = UpstreamTimeoutError("slow")
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        if use_async:
+            ctx = ExceptionDispatchContext(error_handler=_buggy_async)
+            resp = await handle_exception_async(error, req, ctx, logger=logger)
+        else:
+            ctx = ExceptionDispatchContext(error_handler=_buggy_sync)
+            resp = handle_exception_sync(error, req, ctx, logger=logger)
+
+    assert received == [(req, error)]
+    assert resp.status == 500
+    assert resp.request_id == 24
+    assert len(caplog.records) == 1
+    assert caplog.records[0].exc_info is not None
+    assert caplog.records[0].exc_info[0] is TypeError
 
 
 def test_run_before_send_flag_coercion_and_default_context() -> None:

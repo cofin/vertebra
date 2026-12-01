@@ -218,7 +218,12 @@ SkipValidation = Annotated[_T, SkipValidationMarker()]
 
 
 class ParamDeclaration(msgspec.Struct, frozen=True, gc=False):
-    """Normalized request parameter or body declaration for one consumer parameter."""
+    """Normalized request parameter or body declaration for one consumer parameter.
+
+    ``default`` is a static value. ``default_factory`` is set instead when the consumer is a ``msgspec.Struct``
+    field that builds its default per construction; the declaration then reports ``has_default=True`` with
+    ``default=None`` and an absent parameter resolves to a fresh factory result.
+    """
 
     param_name: str
     location: ParameterLocation
@@ -228,6 +233,7 @@ class ParamDeclaration(msgspec.Struct, frozen=True, gc=False):
     media_type: str | None = None
     has_default: bool = False
     default: Any = None
+    default_factory: Callable[[], Any] | None = None
     skip_validation: bool = False
 
     def __post_init__(self) -> None:
@@ -449,7 +455,7 @@ class RequestParams:
             if key in validated:
                 kwargs[decl.param_name] = validated[key]
             elif decl.has_default:
-                kwargs[decl.param_name] = decl.default
+                kwargs[decl.param_name] = decl.default if decl.default_factory is None else decl.default_factory()
         return kwargs
 
     def _decode_body(self, request: Any) -> Any:
@@ -474,7 +480,7 @@ class RequestParams:
 
         if _is_request_body_empty(request):
             if decl.has_default:
-                return decl.default
+                return decl.default if decl.default_factory is None else decl.default_factory()
             if _allows_none(target_type):
                 return None
 
@@ -535,7 +541,7 @@ def compile_request_params(
         field_type = _build_constrained_field_type(decl.annotation, decl.constraints)
 
         if decl.has_default:
-            struct_fields.append(_make_struct_field(field_name, field_type, decl.default))
+            struct_fields.append(_make_struct_field(field_name, field_type, decl.default, decl.default_factory))
         elif _allows_none(decl.annotation):
             struct_fields.append((field_name, field_type, None))
         else:
@@ -566,6 +572,7 @@ def extract_param_declaration(
     *,
     has_default: bool = False,
     default: Any = None,
+    default_factory: Callable[[], Any] | None = None,
     path_param_names: AbstractSet[str] = frozenset(),
     require_explicit_marker: bool = False,
 ) -> ParamDeclaration | None:
@@ -633,6 +640,9 @@ def extract_param_declaration(
     effective_default = default
     if param_marker is not None:
         if param_marker.default is not UNSET:
+            if default_factory is not None:
+                msg = f"Parameter {name!r} cannot combine a default factory with Parameter default {param_marker.default!r}"
+                raise ParamConflictError(msg)
             if effective_has_default and (
                 effective_default != param_marker.default or type(effective_default) is not type(param_marker.default)
             ):
@@ -659,6 +669,7 @@ def extract_param_declaration(
             media_type=loc_mt or body_mt,
             has_default=effective_has_default,
             default=effective_default,
+            default_factory=default_factory,
             skip_validation=skip_validation,
         )
 
@@ -676,6 +687,7 @@ def extract_param_declaration(
             constraints=param_marker,
             has_default=effective_has_default,
             default=effective_default,
+            default_factory=default_factory,
             skip_validation=skip_validation,
         )
 
@@ -689,6 +701,7 @@ def extract_param_declaration(
             constraints=param_marker,
             has_default=effective_has_default,
             default=effective_default,
+            default_factory=default_factory,
             skip_validation=skip_validation,
         )
 
@@ -702,6 +715,7 @@ def extract_param_declaration(
             constraints=param_marker,
             has_default=effective_has_default,
             default=effective_default,
+            default_factory=default_factory,
             skip_validation=skip_validation,
         )
 
@@ -714,6 +728,7 @@ def extract_param_declaration(
             constraints=param_marker,
             has_default=effective_has_default,
             default=effective_default,
+            default_factory=default_factory,
             skip_validation=skip_validation,
         )
 
@@ -726,6 +741,7 @@ def extract_param_declaration(
             constraints=param_marker,
             has_default=effective_has_default,
             default=effective_default,
+            default_factory=default_factory,
             skip_validation=skip_validation,
         )
 
@@ -739,6 +755,7 @@ def extract_param_declaration(
             media_type=_DEFAULT_BODY_MEDIA_TYPE,
             has_default=effective_has_default,
             default=effective_default,
+            default_factory=default_factory,
             skip_validation=skip_validation,
         )
 
@@ -751,6 +768,7 @@ def extract_param_declaration(
             constraints=None,
             has_default=effective_has_default,
             default=effective_default,
+            default_factory=default_factory,
             skip_validation=skip_validation,
         )
 
@@ -854,13 +872,15 @@ def _merge_compatible_declarations(
         )
         raise ParamConflictError(msg)
 
+    existing_default = existing.default if existing.default_factory is None else existing.default_factory()
+    incoming_default = incoming.default if incoming.default_factory is None else incoming.default_factory()
     if existing.has_default != incoming.has_default or (
         existing.has_default
-        and (existing.default != incoming.default or type(existing.default) is not type(incoming.default))
+        and (existing_default != incoming_default or type(existing_default) is not type(incoming_default))
     ):
         msg = (
             f"Conflicting defaults for {key[0]} parameter {key[1]!r}: "
-            f"{(existing.has_default, existing.default)!r} vs {(incoming.has_default, incoming.default)!r}"
+            f"{(existing.has_default, existing_default)!r} vs {(incoming.has_default, incoming_default)!r}"
         )
         raise ParamConflictError(msg)
 
@@ -912,8 +932,15 @@ def _copy_default_factory(snapshot: Any) -> Callable[[], Any]:
     return _factory
 
 
-def _make_struct_field(field_name: str, field_type: Any, default: Any) -> tuple[Any, ...]:
+def _make_struct_field(
+    field_name: str,
+    field_type: Any,
+    default: Any,
+    default_factory: Callable[[], Any] | None = None,
+) -> tuple[Any, ...]:
     """Build a msgspec.defstruct field tuple, wrapping mutable defaults in a default_factory."""
+    if default_factory is not None:
+        return (field_name, field_type, msgspec.field(default_factory=default_factory))
     if isinstance(default, (list, dict, set, bytearray)):
         return (field_name, field_type, msgspec.field(default_factory=_copy_default_factory(default)))
     return (field_name, field_type, default)
@@ -975,7 +1002,7 @@ def _is_implicit_query_type(annotation: Any) -> bool:
 def _resolve_missing_skip_validation(decl: ParamDeclaration) -> Any:
     """Return default/None for an absent SkipValidation parameter or raise ParamValidationError."""
     if decl.has_default:
-        return decl.default
+        return decl.default if decl.default_factory is None else decl.default_factory()
     if _allows_none(decl.annotation):
         return None
     message = f"Missing required {decl.location} parameter {decl.wire_name!r}"

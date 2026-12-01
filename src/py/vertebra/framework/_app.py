@@ -528,6 +528,7 @@ class Vertebra:
         wrapped = cast("Any", handler_fn)
         wrapped.__vertebra_bound_route__ = effective_route
         wrapped.__vertebra_route_exception_handlers__ = route_exception_handlers
+        wrapped.__vertebra_route_guards__ = route.guards
         wrapped.__vertebra_app_hooks__ = (
             self._after_exception,
             self._before_send,
@@ -665,6 +666,7 @@ class Vertebra:
             self._plugins = prev_plugins
             raise
 
+        prev_guards = self._guards
         prev_exception_handlers = dict(self._exception_handlers)
         prev_after_exception = self._after_exception
         prev_before_send = self._before_send
@@ -690,14 +692,18 @@ class Vertebra:
             else CrossOriginIsolationPolicy(mode=live_config.cross_origin_isolation)
         )
 
+        if self._guards != prev_guards:
+            self._procedure_router.rebind_guards(self._guards)
+
         if (
-            self._exception_handlers != prev_exception_handlers
+            self._guards != prev_guards
+            or self._exception_handlers != prev_exception_handlers
             or self._after_exception != prev_after_exception
             or self._before_send != prev_before_send
             or self._type_encoders != prev_type_encoders
             or self._debug != prev_debug
         ):
-            self._refresh_bound_route_exception_metadata()
+            self._refresh_bound_route_metadata()
 
         newly_added_receive_route = [
             plugin for plugin in self._plugins.receive_route if id(plugin) not in existing_plugin_ids
@@ -716,8 +722,8 @@ class Vertebra:
         for callback in live_config.on_app_ready:
             callback(self)
 
-    def _refresh_bound_route_exception_metadata(self) -> None:
-        """Re-merge app exception handlers under route overrides and refresh hook metadata on bound wrappers."""
+    def _refresh_bound_route_metadata(self) -> None:
+        """Rebind app guards and exception handlers around route-own values and refresh hook metadata on wrappers."""
         app_hooks = (
             self._after_exception,
             self._before_send,
@@ -734,7 +740,13 @@ class Vertebra:
             merged_exc: dict[int | type[Exception], ExceptionHandler] = dict(self._exception_handlers)
             if isinstance(route_exc, Mapping):
                 merged_exc.update(route_exc)
-            updated_route = msgspec.structs.replace(bound_route, exception_handlers=merged_exc)
+            route_guards = getattr(wrapped, "__vertebra_route_guards__", None)
+            merged_guards = (*self._guards, *route_guards) if isinstance(route_guards, tuple) else bound_route.guards
+            updated_route = msgspec.structs.replace(
+                bound_route,
+                guards=merged_guards,
+                exception_handlers=merged_exc,
+            )
             wrapped.__vertebra_bound_route__ = updated_route
             wrapped.__vertebra_app_hooks__ = app_hooks
             updated_routes_by_old_id[id(bound_route)] = updated_route

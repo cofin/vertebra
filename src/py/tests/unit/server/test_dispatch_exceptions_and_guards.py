@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import logging
+import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any
@@ -13,9 +14,10 @@ from vertebra._vertebra import Response
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import Route, get
-from vertebra.framework.di import CaptiveDependencyError, Dependency, DIScopeError, Provider
+from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIScopeError, Provider
 from vertebra.framework.params import FromHeader, ParamConflictError, Parameter
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
 from vertebra.server import _dispatch
 from vertebra.server._dispatch import BatchDispatchPlan, HandlerSpec, compile_handler_spec, dispatch_batch
 from vertebra.server._exception_policy import ExceptionDispatchContext
@@ -596,3 +598,133 @@ def test_debug_and_route_exception_handlers_receive_real_request(monkeypatch: py
     assert by_id[2].status == 500
     assert _header_map(by_id[2])["content-type"].startswith("text/plain")
     assert b"RuntimeError: boom" in by_id[2].body
+
+
+def _provide_alice_context() -> SecurityContext:
+    return SecurityContext(principal=Principal(subject="alice"))
+
+
+def _context_guard(ctx: SecurityContext) -> bool:
+    return ctx.principal is not None and ctx.principal.subject == "alice"
+
+
+def _principal_guard(principal: Principal) -> bool:
+    return principal.subject == "alice"
+
+
+def _provide_tx() -> Iterator[str]:
+    yield "tx"
+
+
+def _ok_sync_with_tx(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
+    return {"tx": tx}
+
+
+@pytest.mark.parametrize(
+    ("handler", "dependencies"),
+    [
+        pytest.param(_ok_sync, None, id="sync-without-di"),
+        pytest.param(_ok_sync_with_tx, {"tx": Provider(_provide_tx, scope="request")}, id="sync-request-generator"),
+        pytest.param(_ok_async, None, id="async-without-di"),
+    ],
+)
+@pytest.mark.parametrize("guard", [_context_guard, _principal_guard], ids=["security-context", "principal"])
+def test_callable_guard_resolves_security_context_provider_on_every_handler_shape(
+    handler: Callable[..., Any],
+    dependencies: dict[DependencyKey, Provider] | None,
+    guard: Callable[..., bool],
+) -> None:
+    app = Vertebra(
+        route_handlers=[get("/secure", guards=(guard,), dependencies=dependencies)(handler)],
+        plugins=[SecurityPlugin(security_context_provider=_provide_alice_context)],
+    )
+    spec = _spec_for(app, "/secure")
+    bucket = "async_native" if spec.is_async else "sync_native"
+    buckets: dict[str, Any] = {bucket: [(0, _Req(request_id=4, path="/secure"), spec)]}
+
+    responses = _dispatch_async(BatchDispatchPlan(**buckets))
+
+    assert len(responses) == 1
+    assert responses[0].status == 200
+
+
+@pytest.mark.parametrize("scope", ["request", "handler"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync-handler", "async-handler"])
+def test_generator_provider_swallowing_handler_error_runs_guard_and_handler_once(
+    scope: str,
+    is_async: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    events: list[str] = []
+
+    def counting_guard(request: Any) -> bool:
+        events.append("guard")
+        return True
+
+    def swallowing_tx() -> Iterator[str]:
+        try:
+            yield "tx"
+        except ValueError:
+            events.append("swallowed")
+
+    def fail_sync(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
+        events.append("handler")
+        msg = "handler failed"
+        raise ValueError(msg)
+
+    async def fail_async(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
+        events.append("handler")
+        msg = "handler failed"
+        raise ValueError(msg)
+
+    app = Vertebra(
+        route_handlers=[get("/swallow", guards=(counting_guard,))(fail_async if is_async else fail_sync)],
+        dependencies={"tx": Provider(swallowing_tx, scope=scope)},
+    )
+    spec = _spec_for(app, "/swallow")
+    bucket = "async_native" if spec.is_async else "sync_native"
+    buckets: dict[str, Any] = {bucket: [(0, _Req(request_id=5, path="/swallow"), spec)]}
+
+    with caplog.at_level(logging.DEBUG):
+        responses = _dispatch_async(BatchDispatchPlan(**buckets))
+
+    assert events == ["guard", "handler", "swallowed"]
+    assert len(responses) == 1
+    assert responses[0].status == 500
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    assert records[0].exc_info[0] is ValueError
+
+
+def test_sync_guard_returning_awaitable_fails_closed_without_running_handler(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[str] = []
+
+    async def deny(request: Any) -> bool:
+        return False
+
+    def plain_wrapper(request: Any) -> Any:
+        return deny(request)
+
+    @get("/wrapped", guards=(plain_wrapper,))
+    def wrapped() -> dict[str, bool]:
+        calls.append("handler")
+        return {"ok": True}
+
+    spec = _spec_for(Vertebra(route_handlers=[wrapped]), "/wrapped")
+    plan = BatchDispatchPlan(sync_native=[(0, _Req(request_id=6, path="/wrapped"), spec)])
+
+    with warnings.catch_warnings(record=True) as caught_warnings, caplog.at_level(logging.DEBUG):
+        warnings.simplefilter("always")
+        responses = _dispatch_async(plan)
+
+    assert calls == []
+    assert len(responses) == 1
+    assert responses[0].status == 500
+    assert not any(issubclass(w.category, RuntimeWarning) for w in caught_warnings)
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    assert records[0].exc_info[0] is TypeError

@@ -2475,6 +2475,12 @@ def _compile_callable_guard_plan(
         inner, allows_none = _unwrap_optional_type(binding.annotation)
         seed_kind = _guard_seed_kind(inner)
         if seed_kind is not None:
+            if route_registry is not None and (seed_kind == "security_context" or seed_kind == "principal"):
+                for security_key in _collect_guard_security_keys(route_registry):
+                    security_plan = route_registry.get_plan(security_key)
+                    is_async = is_async or security_plan.is_subgraph_async or security_plan.requires_thread
+                    if security_key not in di_keys:
+                        di_keys.append(security_key)
             args.append(
                 _GuardArg(
                     kind=seed_kind,
@@ -2585,6 +2591,27 @@ def _resolve_guard_principal(arg: _GuardArg, guard: Callable[..., Any], sec_ctx:
     raise PermissionDeniedError(msg)
 
 
+def _reject_sync_guard_result(guard: Callable[..., Any], res: Any) -> None:
+    """Reject a False result and fail closed on an awaitable returned by a guard compiled as synchronous.
+
+    A plain ``def`` wrapper around an ``async def`` guard is compiled as
+    synchronous, so its coroutine can never be awaited here. The awaitable is
+    closed and the request fails instead of passing unchecked.
+    """
+    guard_name = getattr(guard, "__name__", repr(guard))
+    if res is False:
+        msg = f"Guard {guard_name} rejected request"
+        raise PermissionDeniedError(msg)
+    if inspect.isawaitable(res):
+        if inspect.iscoroutine(res):
+            res.close()
+        msg = (
+            f"Guard {guard_name} returned an awaitable from a synchronous callable; "
+            "declare the guard, or the wrapper around it, with 'async def'"
+        )
+        raise TypeError(msg)
+
+
 def _enforce_guards_sync(
     plans: tuple[_GuardPlan, ...],
     request: Any,
@@ -2624,10 +2651,8 @@ def _enforce_guards_sync(
                 else:
                     call_args.append(_resolve_guard_static_arg(arg, guard, request, validated, seed_ctx))
             res = guard(*call_args)
-        if res is False:
-            guard_name = getattr(guard, "__name__", repr(guard))
-            msg = f"Guard {guard_name} rejected request"
-            raise PermissionDeniedError(msg)
+        if res is not True and res is not None:
+            _reject_sync_guard_result(guard, res)
 
 
 async def _enforce_guards_async(

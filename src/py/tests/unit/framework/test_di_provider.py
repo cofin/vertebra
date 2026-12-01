@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 from typing import Annotated, Any
@@ -15,9 +16,11 @@ from vertebra.framework.di import (
     CircularDependencyError,
     Dependency,
     DependencyBinding,
+    DIContext,
     DIDivergenceError,
     DIError,
     DIRegistrationError,
+    DIRegistry,
     DIScopeError,
     MissingProviderError,
     NamedDependency,
@@ -27,6 +30,7 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
     provide,
 )
+from vertebra.framework.params import FromQuery, SkipValidation, SkipValidationMarker
 from vertebra.typing import VertebraError
 
 
@@ -42,11 +46,13 @@ class CustomState(dict[str, Any]):
     """Sample dict subclass representing non-scalar application state."""
 
 
-class SkipValidationMarker(msgspec.Struct, frozen=True, gc=False):
-    """Local marker matching the canonical SkipValidationMarker name."""
+class SkipValidationLookalike(msgspec.Struct, frozen=True, gc=False):
+    """Unrelated marker that must not be mistaken for the framework SkipValidationMarker."""
 
 
-type SkipValidation[T] = Annotated[T, SkipValidationMarker()]
+SkipValidationLookalike.__name__ = "SkipValidationMarker"
+
+
 type AliasNamedService = Annotated[SampleService, Dependency("aliased_svc")]
 type GenericTypeDep[T] = Annotated[T, Dependency(kind="type")]
 
@@ -57,6 +63,59 @@ class SampleStruct(msgspec.Struct):
     service: TypeDependency[SampleService]
     tag: NamedDependency[str] = "default-tag"
     items: list[int] = msgspec.field(default_factory=list)
+
+
+class FactoryDefaultStruct(msgspec.Struct):
+    """Struct whose field default is built by an explicit ``default_factory``."""
+
+    items: list[int] = msgspec.field(default_factory=list)
+
+
+class MutableLiteralStruct(msgspec.Struct):
+    """Struct whose mutable literal default is copied per instance by msgspec."""
+
+    items: list[int] = []
+
+
+class FactoryQueryStruct(msgspec.Struct):
+    """Struct whose request-parameter field default is built by a ``default_factory``."""
+
+    tags: FromQuery[list[str]] = msgspec.field(default_factory=list)
+
+
+def _build_forward_ref_struct() -> type[msgspec.Struct]:
+    """Build a struct whose annotation names a function-local class, forcing the frame-locals fallback."""
+
+    class LocalItem:
+        """Function-local element type that module-level hint resolution cannot see."""
+
+    class ForwardRefStruct(msgspec.Struct):
+        """Struct with an unresolvable forward reference and a factory default."""
+
+        label: str = "static"
+        items: list[LocalItem] = msgspec.field(default_factory=list)
+
+    return ForwardRefStruct
+
+
+def _init_with_renamed_receiver(instance: Any, service: TypeDependency[SampleService], tag: str = "x") -> None:
+    """Initializer whose bound receiver is not named ``self``."""
+    instance.service = service
+    instance.tag = tag
+
+
+RenamedReceiverService: type[Any] = type(
+    "RenamedReceiverService",
+    (),
+    {"__init__": _init_with_renamed_receiver},
+)
+
+
+class VariadicInitService:
+    """Class whose initializer absorbs the receiver into ``*args``."""
+
+    def __init__(*args: Any) -> None:
+        """Accept any positional arguments."""
 
 
 class CustomPluginModel:
@@ -92,6 +151,10 @@ class StubDIPlugin:
             "token": NamedDependency[str],
         }
         return sig, hints
+
+
+_INVALID_KEY: Any = 42
+_INVALID_KIND: Any = "invalid"
 
 
 def _unannotated_fn() -> object:
@@ -245,6 +308,9 @@ def test_dependency_marker_invalid_raises(kwargs: dict[str, Any]) -> None:
             Dependency(kind="type"),
             False,
         ),
+        (Annotated[SampleService, SkipValidationMarker], SampleService, None, True),
+        (Annotated[SampleService, SkipValidationLookalike()], SampleService, None, False),
+        (Annotated[SampleService, SkipValidationLookalike], SampleService, None, False),
         (SampleService, SampleService, None, False),
         (Annotated[int, "unrelated"], int, None, False),
     ],
@@ -255,7 +321,10 @@ def test_extract_dependency_marker(
     expected_marker: Dependency | None,
     expected_skip: bool,
 ) -> None:
-    """extract_dependency_marker unwraps Annotated, PEP 695 aliases, Dependency, and SkipValidation."""
+    """extract_dependency_marker unwraps Annotated, PEP 695 aliases, Dependency, and SkipValidation.
+
+    Skip-validation is recognized by the framework marker type, so a same-named unrelated class is ignored.
+    """
     base_type, marker, skip_validation = extract_dependency_marker(annotation)
     assert base_type is expected_base
     assert marker == expected_marker
@@ -433,10 +502,129 @@ def test_inspect_callable_bindings_di_plugin_and_fallbacks() -> None:
     assert struct_bindings[1].dependency_key == "tag"
     assert struct_bindings[1].has_default is True
     assert struct_bindings[1].default == "default-tag"
+    assert struct_bindings[1].default_factory is None
     assert struct_bindings[2].has_default is True
-    assert struct_bindings[2].default == []
+    assert struct_bindings[2].default is None
+    assert struct_bindings[2].default_factory is list
 
     assert inspect_callable_bindings(SampleService) == ()
+
+
+def _solve_twice_fast(registry: DIRegistry, key: Any) -> tuple[Any, Any]:
+    """Resolve ``key`` twice through the allocation-free sync fast path."""
+    scope_index = registry.validate_scope("handler")
+    return (
+        DIContext.solve_sync_fast(registry, scope_index, key),
+        DIContext.solve_sync_fast(registry, scope_index, key),
+    )
+
+
+def _solve_twice_in_context(registry: DIRegistry, key: Any) -> tuple[Any, Any]:
+    """Resolve ``key`` twice through an entered ``DIContext``."""
+    with DIContext(registry, "handler") as ctx:
+        return ctx.solve_sync(key), ctx.solve_sync(key)
+
+
+def _solve_twice_async(registry: DIRegistry, key: Any) -> tuple[Any, Any]:
+    """Resolve ``key`` twice through the asynchronous ``DIContext`` path."""
+
+    async def _run() -> tuple[Any, Any]:
+        async with DIContext(registry, "handler") as ctx:
+            return await ctx.solve(key), await ctx.solve(key)
+
+    return asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "solve_twice",
+    [_solve_twice_fast, _solve_twice_in_context, _solve_twice_async],
+    ids=["solve_sync_fast", "build_kwargs_sync", "build_kwargs_async"],
+)
+def test_request_param_default_factory_is_fresh_per_resolution(solve_twice: Any) -> None:
+    """An absent factory-backed request parameter is left to the struct, so each instance gets its own default."""
+    registry = DIRegistry([Provider(FactoryQueryStruct, key="filters", scope="handler", use_cache=False)]).freeze()
+    (declaration,) = registry.get_plan("filters").request_params
+    assert declaration.has_default is True
+    assert declaration.default is None
+    assert declaration.default_factory is list
+
+    first, second = solve_twice(registry, "filters")
+    assert first.tags == []
+    assert first.tags is not second.tags
+    first.tags.append("a")
+    assert second.tags == []
+
+
+def test_request_param_default_factory_yields_to_supplied_value() -> None:
+    """A supplied request parameter still wins over the struct field factory."""
+    registry = DIRegistry([Provider(FactoryQueryStruct, key="filters", scope="handler", use_cache=False)]).freeze()
+    resolved = DIContext.solve_sync_fast(
+        registry,
+        registry.validate_scope("handler"),
+        "filters",
+        request_params={("query", "tags"): ["a", "b"]},
+    )
+    assert resolved.tags == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "struct_cls",
+    [FactoryDefaultStruct, MutableLiteralStruct, _build_forward_ref_struct()],
+    ids=["default_factory", "mutable_literal", "forward_ref_fallback"],
+)
+@pytest.mark.parametrize("solve_twice", [_solve_twice_fast, _solve_twice_in_context], ids=["fast", "context"])
+def test_struct_default_factory_is_fresh_per_resolution(
+    struct_cls: type[msgspec.Struct],
+    solve_twice: Any,
+) -> None:
+    """Two resolved struct instances never share a factory-built default."""
+    items_binding = inspect_callable_bindings(struct_cls)[-1]
+    assert items_binding.name == "items"
+    assert items_binding.has_default is True
+    assert items_binding.default is None
+    assert items_binding.default_factory is list
+    assert isinstance(hash(items_binding), int)
+
+    registry = DIRegistry([Provider(struct_cls, key="cfg", scope="handler", use_cache=False)]).freeze()
+    assert all(name != "items" for name, _ in registry.get_plan("cfg").default_params)
+
+    first, second = solve_twice(registry, "cfg")
+    assert first is not second
+    assert first.items == []
+    assert first.items is not second.items
+    first.items.append(1)
+    assert second.items == []
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (RenamedReceiverService, [("service", False), ("tag", False)]),
+        (VariadicInitService, [("args", True)]),
+    ],
+)
+def test_inspect_callable_bindings_receiver_handling(target: Any, expected: list[tuple[str, bool]]) -> None:
+    """The bound receiver is dropped by position, while a leading ``*args`` stays visible as variadic."""
+    bindings = inspect_callable_bindings(target)
+    assert [(b.name, b.is_variadic) for b in bindings] == expected
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Provider.seed(_INVALID_KEY),
+        lambda: Provider.seed(""),
+        lambda: Provider.value(SampleService(), key=""),
+        lambda: Provider.value(SampleService(), key=_INVALID_KEY),
+        lambda: provide(_sync_service_fn, key="db", kind="type"),
+        lambda: provide(key=SampleService, kind="named")(_sync_service_fn),
+        lambda: provide(_sync_service_fn, kind=_INVALID_KIND),
+    ],
+)
+def test_provider_factories_reject_invalid_key_and_kind(build: Any) -> None:
+    """Provider.seed, Provider.value, and provide reject malformed key/kind through Provider validation."""
+    with pytest.raises(DIRegistrationError):
+        build()
 
 
 def test_inspect_callable_bindings_variadic_capture() -> None:

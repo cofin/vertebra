@@ -38,6 +38,7 @@ from vertebra.framework.procedures import (
     query,
     subscription,
 )
+from vertebra.framework.security import PermissionDeniedError
 
 
 class Repo:
@@ -560,3 +561,28 @@ def test_procedure_router_per_call_di_registry_and_app_context_overrides() -> No
             assert result == "override-app"
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("async_guard", [False, True], ids=["sync-guard", "async-guard"])
+def test_procedure_router_call_denies_when_guard_returns_false(async_guard: bool) -> None:
+    """A procedure guard returning False rejects the call before the procedure body runs."""
+    calls: list[str] = []
+
+    def deny_sync() -> bool:
+        calls.append("guard")
+        return False
+
+    async def deny_async() -> bool:
+        calls.append("guard")
+        return False
+
+    router = ProcedureRouter(guards=[deny_async if async_guard else deny_sync])
+
+    @router.query()
+    async def read_secret() -> str:
+        calls.append("body")
+        return "secret"
+
+    with pytest.raises(PermissionDeniedError, match="read_secret"):
+        asyncio.run(router.call("read_secret"))
+    assert calls == ["guard"]

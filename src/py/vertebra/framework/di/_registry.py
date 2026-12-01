@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import graphlib
 import inspect
-import types
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Union, get_args, get_origin
+from typing import Any
 
 import msgspec
 
@@ -23,7 +22,9 @@ from vertebra.framework.di._core import (
     DIScopeError,
     MissingProviderError,
     Provider,
+    format_dependency_key,
     inspect_callable_bindings,
+    unwrap_optional_type,
 )
 from vertebra.framework.params import ParamDeclaration, extract_param_declaration
 
@@ -35,7 +36,12 @@ __all__ = (
 
 
 class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
-    """Compiled dependency resolution plan for a single registered provider."""
+    """Compiled dependency resolution plan for a single registered provider.
+
+    ``default_params`` lists only static defaults. A parameter whose default comes from a ``msgspec.Struct``
+    field factory is left out, so the provider callable builds that default itself on every call. The same
+    holds for an absent request parameter whose ``ParamDeclaration`` carries a ``default_factory``.
+    """
 
     key: DependencyKey
     provider: Provider
@@ -207,17 +213,18 @@ class DIRegistry:
 
             for binding in bindings:
                 if binding.is_variadic:
-                    msg = f"Provider {_format_key(key)} cannot declare variadic parameter {binding.name!r}"
+                    msg = f"Provider {format_dependency_key(key)} cannot declare variadic parameter {binding.name!r}"
                     raise DIRegistrationError(msg)
 
                 if binding.marker is not None:
                     dep_key = binding.dependency_key
                     if dep_key is None:
                         if binding.has_default:
-                            default_params.append((binding.name, binding.default))
+                            if binding.default_factory is None:
+                                default_params.append((binding.name, binding.default))
                             continue
                         msg = (
-                            f"Provider {_format_key(key)} parameter {binding.name!r} "
+                            f"Provider {format_dependency_key(key)} parameter {binding.name!r} "
                             "declares a TypeDependency marker without a concrete type annotation"
                         )
                         raise DIRegistrationError(msg)
@@ -225,11 +232,12 @@ class DIRegistry:
                     target_provider = self._providers.get(dep_key)
                     if target_provider is None:
                         if binding.has_default:
-                            default_params.append((binding.name, binding.default))
+                            if binding.default_factory is None:
+                                default_params.append((binding.name, binding.default))
                             continue
                         raise MissingProviderError(
                             dep_key,
-                            consumer=f"provider {_format_key(key)} parameter {binding.name!r}",
+                            consumer=f"provider {format_dependency_key(key)} parameter {binding.name!r}",
                         )
 
                     target_scope_index = self._scope_indices[target_provider.scope]
@@ -258,6 +266,7 @@ class DIRegistry:
                     binding.raw_annotation,
                     has_default=binding.has_default,
                     default=binding.default,
+                    default_factory=binding.default_factory,
                     require_explicit_marker=True,
                 )
                 if param_decl is not None:
@@ -272,7 +281,8 @@ class DIRegistry:
                     continue
 
                 if binding.has_default:
-                    default_params.append((binding.name, binding.default))
+                    if binding.default_factory is None:
+                        default_params.append((binding.name, binding.default))
                     continue
 
                 has_unmarked_match = binding.name in self._providers or (
@@ -280,17 +290,17 @@ class DIRegistry:
                 )
                 if has_unmarked_match:
                     msg = (
-                        f"Unmarked parameter {binding.name!r} on provider {_format_key(key)} "
+                        f"Unmarked parameter {binding.name!r} on provider {format_dependency_key(key)} "
                         "cannot use implicit dependency injection; add an explicit Dependency marker"
                     )
                 else:
                     msg = (
                         f"No provider or explicit marker for parameter {binding.name!r} "
-                        f"required by provider {_format_key(key)}"
+                        f"required by provider {format_dependency_key(key)}"
                     )
                 raise MissingProviderError(
                     binding.name,
-                    consumer=f"provider {_format_key(key)}",
+                    consumer=f"provider {format_dependency_key(key)}",
                     message=msg,
                 )
 
@@ -381,7 +391,7 @@ class DIRegistry:
             provider = self._providers.get(seed_key)
             if provider is not None and provider.is_seed and provider.scope != scope:
                 msg = (
-                    f"Seed {_format_key(seed_key)} belongs to scope {provider.scope!r} "
+                    f"Seed {format_dependency_key(seed_key)} belongs to scope {provider.scope!r} "
                     f"and cannot be seeded in scope {scope!r}"
                 )
                 raise DIScopeError(msg)
@@ -486,7 +496,7 @@ class DIRegistry:
     def _validate_provider_scope(self, key: DependencyKey, provider: Provider) -> None:
         """Verify that ``provider.scope`` exists in this registry's scope chain."""
         if provider.scope not in self._scope_indices:
-            msg = f"Unknown scope {provider.scope!r} for provider {_format_key(key)}; valid scopes: {self._scopes!r}"
+            msg = f"Unknown scope {provider.scope!r} for provider {format_dependency_key(key)}; valid scopes: {self._scopes!r}"
             raise DIRegistrationError(msg)
 
 
@@ -506,7 +516,7 @@ def coerce_dependencies(
             elif callable(value):
                 resolved = Provider(dependency=value, key=key)
             else:
-                msg = f"Provider for key {_format_key(key)} must be a Provider or callable, got {value!r}"
+                msg = f"Provider for key {format_dependency_key(key)} must be a Provider or callable, got {value!r}"
                 raise DIRegistrationError(msg)
             result[resolved.resolved_key] = resolved
         return result
@@ -621,28 +631,18 @@ def _coerce_single_registration(
             key=key_or_provider,
             scope=scope if scope is not None else "handler",
         )
-    msg = f"Provider for key {_format_key(key_or_provider)} must be a Provider or callable, got {provider!r}"
+    msg = f"Provider for key {format_dependency_key(key_or_provider)} must be a Provider or callable, got {provider!r}"
     raise DIRegistrationError(msg)
 
 
 def _match_seed_key(annotation: Any, providers: Mapping[DependencyKey, Provider]) -> DependencyKey | None:
     """Match a bare type or Optional type annotation against registered ``is_seed=True`` providers."""
-    candidate = _unwrap_optional_type(annotation)
+    candidate = unwrap_optional_type(annotation)
     if isinstance(candidate, type):
         provider = providers.get(candidate)
         if provider is not None and provider.is_seed:
             return candidate
     return None
-
-
-def _unwrap_optional_type(annotation: Any) -> Any:
-    """Return the non-None member of a single-member Optional union, or the original annotation."""
-    origin = get_origin(annotation)
-    if origin is Union or origin is types.UnionType:
-        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
-        if len(non_none) == 1:
-            return non_none[0]
-    return annotation
 
 
 def _providers_equivalent(left: Provider, right: Provider) -> bool:
@@ -721,10 +721,3 @@ def _assert_subgraph_equivalent(
             stack.append(dep_key)
         for _, seed_key in left_plan.seed_params:
             stack.append(seed_key)
-
-
-def _format_key(key: DependencyKey) -> str:
-    """Format a dependency key for human-readable error messages."""
-    if isinstance(key, type):
-        return f"{key.__module__}.{key.__qualname__}"
-    return repr(key)

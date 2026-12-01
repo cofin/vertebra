@@ -321,7 +321,8 @@ class DIContext:
                     if found is not _MISSING:
                         kwargs[decl.param_name] = found
                     elif decl.has_default:
-                        kwargs[decl.param_name] = decl.default
+                        if decl.default_factory is None:
+                            kwargs[decl.param_name] = decl.default
                     else:
                         msg = (
                             f"Missing request parameter {param_key!r} for provider "
@@ -373,13 +374,6 @@ class DIContext:
         plan = registry.get_plan(key)
         return self._resolve_plan_sync(plan, registry)
 
-    def solve_many_sync(self, keys: Sequence[DependencyKey]) -> tuple[Any, ...]:
-        """Resolve a sequence of dependency keys synchronously in declaration order."""
-        if self._closed:
-            msg = f"Cannot resolve dependencies in closed DIContext for scope {self._scope!r}"
-            raise DIScopeError(msg)
-        return tuple(self.solve_sync(key) for key in keys)
-
     async def solve(self, key: DependencyKey) -> Any:
         """Resolve ``key`` asynchronously within this context or its owning enclosing scope."""
         if self._closed:
@@ -411,17 +405,27 @@ class DIContext:
         """Enter this context as a synchronous context manager."""
         return self
 
-    def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> bool:
-        """Exit this context synchronously, returning True when a generator suppresses ``exc``."""
-        return self._close_sync(exc)
+    def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
+        """Exit this context synchronously and unwind entered generators.
+
+        The body exception always propagates to the caller. A generator that
+        catches ``exc`` hides it from generators entered earlier in this scope
+        only; it never turns a failed body into a completed one.
+        """
+        self._close_sync(exc)
 
     async def __aenter__(self) -> DIContext:
         """Enter this context as an asynchronous context manager."""
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> bool:
-        """Exit this context asynchronously, returning True when a generator suppresses ``exc``."""
-        return await self._close_async(exc)
+    async def __aexit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
+        """Exit this context asynchronously and unwind entered generators.
+
+        The body exception always propagates to the caller. A generator that
+        catches ``exc`` hides it from generators entered earlier in this scope
+        only; it never turns a failed body into a completed one.
+        """
+        await self._close_async(exc)
 
     def _find_scope_owner(self, target_scope_index: int, key: DependencyKey) -> DIContext:
         """Locate the active context owning ``target_scope_index`` or raise ``DIScopeError``."""
@@ -523,7 +527,8 @@ class DIContext:
             if found is not _MISSING:
                 kwargs[decl.param_name] = found
             elif decl.has_default:
-                kwargs[decl.param_name] = decl.default
+                if decl.default_factory is None:
+                    kwargs[decl.param_name] = decl.default
             else:
                 msg = (
                     f"Missing request parameter {decl.param_key!r} for provider "
@@ -548,7 +553,8 @@ class DIContext:
             if found is not _MISSING:
                 kwargs[decl.param_name] = found
             elif decl.has_default:
-                kwargs[decl.param_name] = decl.default
+                if decl.default_factory is None:
+                    kwargs[decl.param_name] = decl.default
             else:
                 msg = (
                     f"Missing request parameter {decl.param_key!r} for provider "
@@ -624,11 +630,11 @@ class DIContext:
 
         return _invoke_callable(dep, kwargs)
 
-    def _close_sync(self, exc: BaseException | None) -> bool:
-        """Unwind entered sync generators in LIFO order and report whether ``exc`` was suppressed."""
+    def _close_sync(self, exc: BaseException | None) -> None:
+        """Unwind entered sync generators in LIFO order, raising any exception a generator substitutes for ``exc``."""
         with self._lock:
             if self._closed:
-                return False
+                return
             self._closed = True
             entries = self._teardown[:]
             self._teardown.clear()
@@ -648,13 +654,12 @@ class DIContext:
 
         if active_exc is not None and active_exc is not exc:
             raise active_exc
-        return exc is not None and active_exc is None
 
-    async def _close_async(self, exc: BaseException | None) -> bool:
-        """Unwind entered sync and async generators in LIFO order and report whether ``exc`` was suppressed."""
+    async def _close_async(self, exc: BaseException | None) -> None:
+        """Unwind entered generators in LIFO order, raising any exception a generator substitutes for ``exc``."""
         with self._lock:
             if self._closed:
-                return False
+                return
             self._closed = True
             entries = self._teardown[:]
             self._teardown.clear()
@@ -678,7 +683,6 @@ class DIContext:
 
         if active_exc is not None and active_exc is not exc:
             raise active_exc
-        return exc is not None and active_exc is None
 
 
 def _format_key(key: DependencyKey) -> str:

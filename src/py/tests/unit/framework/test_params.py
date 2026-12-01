@@ -264,12 +264,12 @@ def test_conflicting_markers_on_single_parameter_raise(annotation: Any) -> None:
         (Parameter(query="code", pattern="^[a-z]+$"), "ABC123", "code"),
     ],
 )
-def test_constraint_violation_and_ch03_error_alignment(
+def test_constraint_violation_raises_param_validation_error(
     marker: ParameterMarker,
     raw_value: str,
     expected_field: str,
 ) -> None:
-    """Verify constraint violations raise ParamValidationError matching msgspec and ch03 contracts."""
+    """Verify constraint violations raise ParamValidationError compatible with msgspec.ValidationError handling."""
     target_type = int if expected_field == "limit" else str
     decl = extract_param_declaration(expected_field, Annotated[target_type, marker])
     assert decl is not None
@@ -331,6 +331,37 @@ def test_optional_and_default_parameters_when_absent(
 
     validated = compiled.extract_and_validate(_make_request(query=""))
     assert validated[decl.param_key] == expected
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [FromQuery[list[str]], SkipValidation[FromQuery[list[str]]], FromBody[list[str]]],
+    ids=["validated_query", "skip_validation_query", "empty_body"],
+)
+def test_default_factory_parameter_is_fresh_per_request_when_absent(annotation: Any) -> None:
+    """A factory-backed declaration builds a new default for every request that omits the parameter."""
+    decl = extract_param_declaration("tags", annotation, has_default=True, default_factory=list)
+    assert decl is not None
+    assert decl.default is None
+    assert decl.default_factory is list
+    compiled = compile_request_params([decl])
+
+    first = compiled.extract_and_validate(_make_request(query=""))[decl.param_key]
+    second = compiled.extract_and_validate(_make_request(query=""))[decl.param_key]
+    assert first == []
+    assert first is not second
+    assert compiled.bind_consumer_kwargs({}, [decl])["tags"] is not compiled.bind_consumer_kwargs({}, [decl])["tags"]
+
+
+def test_default_factory_conflicts_with_parameter_default() -> None:
+    """A field default factory cannot be combined with an explicit ``Parameter(default=...)``."""
+    with pytest.raises(ParamConflictError):
+        extract_param_declaration(
+            "tags",
+            Annotated[list[str], Parameter(query="tags", default=["a"])],
+            has_default=True,
+            default_factory=list,
+        )
 
 
 @pytest.mark.parametrize(

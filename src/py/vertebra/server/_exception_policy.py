@@ -315,7 +315,9 @@ def handle_exception_sync(
             already_logged = True
     elif resolved_ctx.error_handler is not None:
         try:
-            raw_response = _invoke_legacy_error_handler_sync(resolved_ctx.error_handler, request, effective_exc)
+            raw_response = resolved_ctx.error_handler(request, effective_exc)
+            if inspect.isawaitable(raw_response):
+                raw_response = _resolve_sync_awaitable(raw_response, "legacy error_handler")
             if raw_response is not None:
                 effective_matched = resolved_ctx.error_handler
         except Exception as secondary_exc:
@@ -402,7 +404,9 @@ async def handle_exception_async(
             already_logged = True
     elif resolved_ctx.error_handler is not None:
         try:
-            raw_response = await _invoke_legacy_error_handler_async(resolved_ctx.error_handler, request, effective_exc)
+            raw_response = resolved_ctx.error_handler(request, effective_exc)
+            if inspect.isawaitable(raw_response):
+                raw_response = await raw_response
             if raw_response is not None:
                 effective_matched = resolved_ctx.error_handler
         except Exception as secondary_exc:
@@ -475,39 +479,6 @@ def _normalize_validation_error(
             extra=list(raw_errors),
         )
     return ValidationException(detail=str(exc))
-
-
-def _invoke_legacy_error_handler_sync(
-    error_handler: Callable[..., Any],
-    request: Any,
-    exc: Exception,
-) -> Any:
-    """Invoke a legacy error_handler trying (request, exc) and falling back to (exc, request) on TypeError."""
-    try:
-        result = error_handler(request, exc)
-    except TypeError:
-        result = error_handler(exc, request)
-    if inspect.isawaitable(result):
-        return _resolve_sync_awaitable(result, "legacy error_handler")
-    return result
-
-
-async def _invoke_legacy_error_handler_async(
-    error_handler: Callable[..., Any],
-    request: Any,
-    exc: Exception,
-) -> Any:
-    """Invoke a legacy error_handler asynchronously with (exc, request) fallback on TypeError."""
-    try:
-        result = error_handler(request, exc)
-        if inspect.isawaitable(result):
-            return await result
-        return result
-    except TypeError:
-        fallback = error_handler(exc, request)
-        if inspect.isawaitable(fallback):
-            return await fallback
-        return fallback
 
 
 async def _await_any(awaitable: Any) -> Any:

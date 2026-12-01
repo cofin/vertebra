@@ -295,13 +295,13 @@ def test_banner_tty_with_summary(fragment: str) -> None:
     assert "Python" in output
 
 
-def test_banner_non_tty_with_summary_is_compact() -> None:
+@pytest.mark.parametrize("fragment", _SUMMARY_FRAGMENTS)
+def test_banner_non_tty_with_summary_is_compact(fragment: str) -> None:
     """Verify ``render_banner()`` emits a plain summary without the block logo when piped."""
     vc, buf = _make_pipe_console()
     render_banner(vc=vc, summary=_SUMMARY)
     output = buf.getvalue()
-    for fragment in _SUMMARY_FRAGMENTS:
-        assert fragment in output
+    assert fragment in output
     assert not any(char in output for char in LOGO_FULL if not char.isspace())
     assert "\x1b" not in output
     assert "Python" not in output
@@ -313,8 +313,8 @@ def test_startup_summary_omits_unknown_routes_and_plugins(tty: bool) -> None:
     vc, buf = _make_tty_console() if tty else _make_pipe_console()
     render_startup_summary(StartupSummary(app_path="demo:app", url="http://127.0.0.1:8000"), vc=vc)
     output = buf.getvalue()
-    for fragment in ("demo:app", "http://127.0.0.1:8000", "serve", "embedded", "1 worker", "1 thread", "auto"):
-        assert fragment in output
+    expected = ("demo:app", "http://127.0.0.1:8000", "serve", "embedded", "1 worker", "1 thread", "auto")
+    assert [fragment for fragment in expected if fragment not in output] == []
     assert "routes" not in output
     assert "plugins" not in output
 

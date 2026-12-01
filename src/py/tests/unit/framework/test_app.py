@@ -5,6 +5,7 @@ import importlib
 import importlib.resources
 import sys
 import time
+from collections.abc import Callable
 from types import ModuleType
 from typing import Annotated, Any
 
@@ -50,11 +51,13 @@ from vertebra.framework.security import (
     JWKSConfig,
     JWKSVerifier,
     JWTAuthGuard,
+    PermissionDeniedError,
     Principal,
     RateLimitGuard,
     SecurityContext,
 )
 from vertebra.server._discovery import DiscoveryDocument
+from vertebra.server._dispatch import compile_handler_table, dispatch_batch, partition_batch
 from vertebra.utils.serializers import encode_json_bytes
 
 
@@ -1154,6 +1157,68 @@ def test_imperative_plugin_register_expands_children_and_replays_receive_route()
     assert doc in app.discovery_documents
     assert ready_calls == [app]
     assert seen_routes == ["/existing", "/added-by-plugin", "/after"]
+
+
+def _guarded_route_status(app: Vertebra) -> int:
+    """Dispatch GET /guarded through the compiled handler table and return the response status."""
+    compiled = compile_handler_table(app._handlers)
+    request = Request.from_parts("GET", "/guarded", b"", handler_id=_make_handler_id("GET", "/guarded"), request_id=1)
+    replies = dispatch_batch(partition_batch([request], compiled, []), compiled, [], Response)
+    assert replies is not None
+    return int(replies[0].status)
+
+
+def _guarded_procedure_status(app: Vertebra) -> int:
+    """Call the guarded_rpc procedure through the app ProcedureRouter and return the resulting status."""
+    try:
+        asyncio.run(app.call_procedure("guarded_rpc"))
+    except PermissionDeniedError as exc:
+        return exc.status_code
+    return 200
+
+
+@pytest.mark.parametrize(
+    "probe_status",
+    [_guarded_route_status, _guarded_procedure_status],
+    ids=["route", "procedure"],
+)
+def test_imperative_plugin_register_enforces_late_guards_on_bound_routes_and_procedures(
+    probe_status: Callable[[Vertebra], int],
+) -> None:
+    """Verify a guard contributed by app.register(plugin) denies already-bound routes and procedures with 403."""
+
+    def allow_own() -> bool:
+        return True
+
+    def deny_late() -> bool:
+        msg = "denied by late plugin"
+        raise PermissionDeniedError(msg)
+
+    class LateGuardPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            app_config.guards.append(deny_late)
+            return app_config
+
+    @get("/guarded", guards=(allow_own,))
+    def guarded() -> str:
+        return "ok"
+
+    @query(guards=(allow_own,))
+    def guarded_rpc() -> str:
+        return "pong"
+
+    app = Vertebra([guarded, guarded_rpc])
+    assert probe_status(app) == 200
+
+    app.register(LateGuardPlugin())
+
+    assert probe_status(app) == 403
+    assert app.guards == (deny_late,)
+    assert app.procedure_router.guards == (deny_late,)
+    assert app.procedures["guarded_rpc"].guards == (deny_late, allow_own)
+    bound_routes = {route.path: route for route in app.routes}
+    assert bound_routes["/guarded"].guards == (deny_late, allow_own)
+    assert bound_routes["/_rpc/guarded_rpc"].guards == (deny_late,)
 
 
 @pytest.mark.anyio

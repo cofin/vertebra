@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import types
@@ -21,6 +22,7 @@ from typing import Annotated, Any, Final, Literal, TypeVar, Union, get_args, get
 import msgspec
 
 from vertebra.typing import VertebraError
+from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
     "DEFAULT_SCOPES",
@@ -40,8 +42,10 @@ __all__ = (
     "Scope",
     "TypeDependency",
     "extract_dependency_marker",
+    "format_dependency_key",
     "inspect_callable_bindings",
     "provide",
+    "unwrap_optional_type",
 )
 
 type DependencyKey = str | type[Any]
@@ -107,7 +111,7 @@ class CircularDependencyError(DIError):
         """Initialize the cycle error with the ordered cycle path."""
         self.cycle = tuple(cycle)
         if message is None:
-            formatted = " -> ".join(_format_dependency_key(item) for item in self.cycle)
+            formatted = " -> ".join(format_dependency_key(item) for item in self.cycle)
             message = f"Circular dependency detected: {formatted}"
         super().__init__(message)
 
@@ -128,7 +132,7 @@ class MissingProviderError(DIError):
         self.key = key
         self.consumer = consumer
         if message is None:
-            key_label = _format_dependency_key(key)
+            key_label = format_dependency_key(key)
             if consumer:
                 message = f"No provider registered for dependency {key_label} required by {consumer}"
             else:
@@ -159,9 +163,9 @@ class CaptiveDependencyError(DIError):
         self.dependency_scope = dependency_scope
         if message is None:
             message = (
-                f"Captive dependency: provider {_format_dependency_key(provider_key)} "
+                f"Captive dependency: provider {format_dependency_key(provider_key)} "
                 f"in scope {provider_scope!r} cannot depend on "
-                f"{_format_dependency_key(dependency_key)} in narrower scope {dependency_scope!r}"
+                f"{format_dependency_key(dependency_key)} in narrower scope {dependency_scope!r}"
             )
         super().__init__(message)
 
@@ -187,7 +191,7 @@ class DIDivergenceError(DIError):
         self.scope = scope
         if message is None:
             message = (
-                f"Registry divergence for shared scope {scope!r} on provider {_format_dependency_key(provider_key)}"
+                f"Registry divergence for shared scope {scope!r} on provider {format_dependency_key(provider_key)}"
             )
         super().__init__(message)
 
@@ -250,8 +254,14 @@ NamedDependency = Annotated[_T, Dependency(kind="named")]
 TypeDependency = Annotated[_T, Dependency(kind="type")]
 
 
-class DependencyBinding(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
-    """Precomputed parameter descriptor produced by callable inspection."""
+class DependencyBinding(msgspec.Struct, frozen=True, gc=False):
+    """Precomputed parameter descriptor produced by callable inspection.
+
+    ``default`` holds a static default value shared by every call. ``default_factory`` is set instead when the
+    owning ``msgspec.Struct`` field builds its default per construction; such a binding reports
+    ``has_default=True`` with ``default=None``, and consumers leave the argument out so the struct applies its
+    own factory.
+    """
 
     name: str
     annotation: Any = Any
@@ -262,6 +272,7 @@ class DependencyBinding(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     skip_validation: bool = False
     has_default: bool = False
     default: Any = None
+    default_factory: Callable[[], Any] | None = None
     is_variadic: bool = False
 
 
@@ -334,11 +345,10 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
     @classmethod
     def seed(cls, key: DependencyKey, *, scope: str = "request") -> Provider:
         """Construct a seed provider whose value is supplied externally at scope entry."""
-        inferred_kind = Dependency._validate_key_and_kind(key, None, subject="Provider.seed")
         return cls(
             dependency=None,
             key=key,
-            kind=inferred_kind,
+            kind="type" if isinstance(key, type) else "named",
             scope=scope,
             is_seed=True,
         )
@@ -361,15 +371,13 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
         else:
             resolved_key = key
 
-        inferred_kind = Dependency._validate_key_and_kind(resolved_key, None, subject="Provider.value")
-
         def _constant() -> Any:
             return instance
 
         return cls(
             dependency=_constant,
             key=resolved_key,
-            kind=inferred_kind,
+            kind="type" if isinstance(resolved_key, type) else "named",
             scope=scope,
             use_cache=True,
             return_type=instance_type if instance_type not in _BUILTIN_SCALAR_TYPES else None,
@@ -410,7 +418,6 @@ def provide(
     use_cache: bool = True,
 ) -> Provider | Callable[[Callable[..., Any]], Provider]:
     """Wrap a callable or class in a ``Provider`` descriptor."""
-    Dependency._validate_key_and_kind(key, kind, subject="provide")
 
     def _decorator(target: Callable[..., Any]) -> Provider:
         return Provider(
@@ -432,6 +439,23 @@ def extract_dependency_marker(annotation: Any) -> tuple[Any, Dependency | None, 
     return _extract_dependency_marker(annotation, seen_aliases=set())
 
 
+def format_dependency_key(key: DependencyKey) -> str:
+    """Format a dependency key for human-readable error messages."""
+    if isinstance(key, type):
+        return f"{key.__module__}.{key.__qualname__}"
+    return repr(key)
+
+
+def unwrap_optional_type(annotation: Any) -> Any:
+    """Return the non-None member of a single-member Optional union, or the original annotation."""
+    origin = get_origin(annotation)
+    if origin is Union or origin is types.UnionType:
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(non_none) == 1:
+            return non_none[0]
+    return annotation
+
+
 def inspect_callable_bindings(
     fn: Callable[..., Any],
     *,
@@ -443,7 +467,7 @@ def inspect_callable_bindings(
             has_typed_init = getattr(plugin, "has_typed_init", None)
             if callable(has_typed_init) and has_typed_init(fn):
                 sig, hints = plugin.get_typed_init(fn)
-                return _bindings_from_signature(sig, hints, skip_first_self=False)
+                return _bindings_from_signature(sig, hints, skip_receiver=False)
 
         if issubclass(fn, msgspec.Struct) and fn is not msgspec.Struct:
             return _bindings_from_struct(fn)
@@ -456,14 +480,14 @@ def inspect_callable_bindings(
             except (TypeError, ValueError):
                 return ()
             hints = _safe_get_type_hints(fn.__new__)
-            return _bindings_from_signature(sig, hints, skip_first_self=False)
+            return _bindings_from_signature(sig, hints, skip_receiver=False)
 
         try:
             sig = inspect.signature(fn.__init__)
         except (TypeError, ValueError):
             return ()
         hints = _safe_get_type_hints(fn.__init__)
-        return _bindings_from_signature(sig, hints, skip_first_self=True)
+        return _bindings_from_signature(sig, hints, skip_receiver=True)
 
     try:
         sig = inspect.signature(fn)
@@ -472,7 +496,7 @@ def inspect_callable_bindings(
 
     hint_target = _resolve_callable_target(fn)
     hints = _safe_get_type_hints(hint_target)
-    return _bindings_from_signature(sig, hints, skip_first_self=False)
+    return _bindings_from_signature(sig, hints, skip_receiver=False)
 
 
 def _resolve_callable_target(fn: Callable[..., Any]) -> Any:
@@ -483,13 +507,6 @@ def _resolve_callable_target(fn: Callable[..., Any]) -> Any:
     if callable(target):
         return target.__call__
     return target
-
-
-def _format_dependency_key(key: DependencyKey) -> str:
-    """Format a dependency key for human-readable error messages."""
-    if isinstance(key, type):
-        return f"{key.__module__}.{key.__qualname__}"
-    return repr(key)
 
 
 def _inspect_callable_flags(dep: Callable[..., Any]) -> tuple[bool, bool, bool]:
@@ -592,6 +609,7 @@ def _extract_dependency_marker(
         return annotation, None, False
 
     base_type = args[0]
+    skip_marker = _skip_validation_marker_type()
     found_dep: Dependency | None = None
     found_skip = False
     for meta in args[1:]:
@@ -603,9 +621,7 @@ def _extract_dependency_marker(
         elif isinstance(meta, type) and issubclass(meta, Dependency):
             if found_dep is None:
                 found_dep = meta()
-        elif type(meta).__name__ == "SkipValidationMarker" or (
-            isinstance(meta, type) and meta.__name__ == "SkipValidationMarker"
-        ):
+        elif isinstance(meta, skip_marker) or (isinstance(meta, type) and issubclass(meta, skip_marker)):
             found_skip = True
 
     inner_base, inner_dep, inner_skip = _extract_dependency_marker(base_type, seen_aliases=seen_aliases)
@@ -614,14 +630,15 @@ def _extract_dependency_marker(
     return inner_base, merged_dep, skip_validation
 
 
-def _unwrap_optional_type(annotation: Any) -> Any:
-    """Return the non-None member of a single-member Optional union, or the original annotation."""
-    origin = get_origin(annotation)
-    if origin is Union or origin is types.UnionType:
-        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
-        if len(non_none) == 1:
-            return non_none[0]
-    return annotation
+@functools.cache
+def _skip_validation_marker_type() -> type[Any]:
+    """Return the ``SkipValidationMarker`` class owned by ``vertebra.framework.params``.
+
+    ``vertebra.framework.params`` imports ``Dependency`` from this module, so the marker class is looked up on
+    first use and cached instead of being imported at module load.
+    """
+    marker_type: type[Any] = ensure_module("vertebra.framework.params").SkipValidationMarker
+    return marker_type
 
 
 def _resolve_binding_dependency(
@@ -636,7 +653,7 @@ def _resolve_binding_dependency(
         kind: DependencyKind = marker.kind or ("type" if isinstance(marker.key, type) else "named")
         return marker.key, kind
     if marker.kind == "type":
-        candidate = _unwrap_optional_type(base_type)
+        candidate = unwrap_optional_type(base_type)
         if isinstance(candidate, type):
             return candidate, "type"
         return None, "type"
@@ -647,120 +664,119 @@ def _bindings_from_signature(
     sig: inspect.Signature,
     hints: dict[str, Any],
     *,
-    skip_first_self: bool,
+    skip_receiver: bool,
 ) -> tuple[DependencyBinding, ...]:
-    """Convert an ``inspect.Signature`` and resolved type hints into ``DependencyBinding`` entries."""
+    """Convert an ``inspect.Signature`` and resolved type hints into ``DependencyBinding`` entries.
+
+    ``skip_receiver`` drops the leading positional parameter of an unbound ``__init__`` whatever its name;
+    a leading ``*args`` is kept so variadic initializers stay visible to callers.
+    """
     bindings: list[DependencyBinding] = []
     for index, (name, param) in enumerate(sig.parameters.items()):
-        if skip_first_self and index == 0 and name in ("self", "cls"):
+        if (
+            skip_receiver
+            and index == 0
+            and param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ):
             continue
-        is_variadic = param.kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        )
         raw_ann = hints.get(name, param.annotation)
-        if raw_ann is inspect.Parameter.empty:
-            raw_ann = Any
-        base_type, marker, skip_validation = extract_dependency_marker(raw_ann)
-        dep_key, dep_kind = _resolve_binding_dependency(name, base_type, marker)
         has_default = param.default is not inspect.Parameter.empty
         bindings.append(
-            DependencyBinding(
-                name=name,
-                annotation=base_type,
-                raw_annotation=raw_ann,
-                marker=marker,
-                dependency_key=dep_key,
-                dependency_kind=dep_kind,
-                skip_validation=skip_validation,
+            _build_binding(
+                name,
+                Any if raw_ann is inspect.Parameter.empty else raw_ann,
                 has_default=has_default,
                 default=param.default if has_default else None,
-                is_variadic=is_variadic,
+                is_variadic=param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD),
             )
         )
     return tuple(bindings)
 
 
 def _bindings_from_struct(struct_cls: type[msgspec.Struct]) -> tuple[DependencyBinding, ...]:
-    """Extract ``DependencyBinding`` descriptors for a ``msgspec.Struct`` subclass."""
+    """Extract ``DependencyBinding`` descriptors for a ``msgspec.Struct`` subclass.
+
+    A field declared with ``default_factory`` (or a mutable literal that msgspec copies per instance) carries
+    the factory on the binding without calling it, so every construction receives its own default.
+    """
     try:
-        struct_fields = msgspec.structs.fields(struct_cls)
+        struct_fields = [
+            (field.name, field.type, field.default, field.default_factory)
+            for field in msgspec.structs.fields(struct_cls)
+        ]
     except (NameError, TypeError):
-        return _bindings_from_local_struct(struct_cls)
+        struct_fields = _local_struct_fields(struct_cls)
 
-    bindings: list[DependencyBinding] = []
-    for field in struct_fields:
-        base_type, marker, skip_validation = extract_dependency_marker(field.type)
-        dep_key, dep_kind = _resolve_binding_dependency(field.name, base_type, marker)
-        has_default = field.default is not msgspec.NODEFAULT or field.default_factory is not msgspec.NODEFAULT
-        default_val = (
-            field.default
-            if field.default is not msgspec.NODEFAULT
-            else (field.default_factory() if field.default_factory is not msgspec.NODEFAULT else None)
+    return tuple(
+        _build_binding(
+            name,
+            raw_ann,
+            has_default=default is not msgspec.NODEFAULT or factory is not msgspec.NODEFAULT,
+            default=None if default is msgspec.NODEFAULT else default,
+            default_factory=None if factory is msgspec.NODEFAULT else factory,
         )
-        bindings.append(
-            DependencyBinding(
-                name=field.name,
-                annotation=base_type,
-                raw_annotation=field.type,
-                marker=marker,
-                dependency_key=dep_key,
-                dependency_kind=dep_kind,
-                skip_validation=skip_validation,
-                has_default=has_default,
-                default=default_val,
-                is_variadic=False,
-            )
-        )
-    return tuple(bindings)
+        for name, raw_ann, default, factory in struct_fields
+    )
 
 
-def _bindings_from_local_struct(struct_cls: type[msgspec.Struct]) -> tuple[DependencyBinding, ...]:
-    """Fallback struct inspection when forward references require caller frame locals."""
+def _local_struct_fields(struct_cls: type[msgspec.Struct]) -> list[tuple[str, Any, Any, Any]]:
+    """Return ``(name, annotation, default, default_factory)`` rows when forward references need frame locals.
+
+    Missing defaults and factories are reported as ``msgspec.NODEFAULT``, matching ``msgspec.structs.fields``.
+    """
     field_names = struct_cls.__struct_fields__
     struct_defaults: tuple[Any, ...] = getattr(struct_cls, "__struct_defaults__", ())
     default_offset = len(field_names) - len(struct_defaults)
     hints = _safe_get_type_hints(struct_cls)
 
-    bindings: list[DependencyBinding] = []
+    rows: list[tuple[str, Any, Any, Any]] = []
     for index, name in enumerate(field_names):
-        raw_ann = hints.get(name, Any)
-        base_type, marker, skip_validation = extract_dependency_marker(raw_ann)
-        dep_key, dep_kind = _resolve_binding_dependency(name, base_type, marker)
-        has_default = False
-        default_val: Any = None
+        default: Any = msgspec.NODEFAULT
+        factory: Any = msgspec.NODEFAULT
         if index >= default_offset:
             raw_default = struct_defaults[index - default_offset]
-            if raw_default is not msgspec.NODEFAULT:
-                has_default = True
-                factory_fn = getattr(raw_default, "factory", None)
-                default_val = factory_fn() if callable(factory_fn) else raw_default
-        bindings.append(
-            DependencyBinding(
-                name=name,
-                annotation=base_type,
-                raw_annotation=raw_ann,
-                marker=marker,
-                dependency_key=dep_key,
-                dependency_kind=dep_kind,
-                skip_validation=skip_validation,
-                has_default=has_default,
-                default=default_val,
-                is_variadic=False,
-            )
-        )
-    return tuple(bindings)
+            factory_fn = getattr(raw_default, "factory", None)
+            if callable(factory_fn):
+                factory = factory_fn
+            else:
+                default = raw_default
+        rows.append((name, hints.get(name, Any), default, factory))
+    return rows
+
+
+def _build_binding(
+    name: str,
+    raw_annotation: Any,
+    *,
+    has_default: bool,
+    default: Any,
+    default_factory: Callable[[], Any] | None = None,
+    is_variadic: bool = False,
+) -> DependencyBinding:
+    """Build one ``DependencyBinding`` from a parameter or struct field annotation and its default."""
+    base_type, marker, skip_validation = extract_dependency_marker(raw_annotation)
+    dep_key, dep_kind = _resolve_binding_dependency(name, base_type, marker)
+    return DependencyBinding(
+        name=name,
+        annotation=base_type,
+        raw_annotation=raw_annotation,
+        marker=marker,
+        dependency_key=dep_key,
+        dependency_kind=dep_kind,
+        skip_validation=skip_validation,
+        has_default=has_default,
+        default=default,
+        default_factory=default_factory,
+        is_variadic=is_variadic,
+    )
 
 
 def _safe_get_type_hints(target: Any) -> dict[str, Any]:
     """Extract resolved type hints with ``include_extras=True`` and caller-local fallback."""
     unwrapped = inspect.unwrap(target)
     localns = dict(getattr(unwrapped, "__globals__", {}) or {})
-    try:
-        closure = inspect.getclosurevars(unwrapped)
-        localns.update(closure.nonlocals)
-    except Exception:
-        pass
+    with contextlib.suppress(TypeError, ValueError):
+        localns.update(inspect.getclosurevars(unwrapped).nonlocals)
     try:
         return typing.get_type_hints(unwrapped, globalns=localns, localns=localns, include_extras=True)
     except Exception:
