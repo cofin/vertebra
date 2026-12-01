@@ -2,13 +2,10 @@
 
 All notable changes to Vertebra are documented on this page.
 
-## 0.7.0
+## 0.8.0
 
 ### Added
 
-- Full Valibot v1 schema codegen (`ValibotGenerator`) on par with Zod 4: `v.pipe(v.number(), v.integer())`, `v.pipe(v.string(), v.uuid())`, `v.pipe(v.string(), v.isoDate())`, aware and naive ISO `date-time`, `time`, and `duration` validators, `v.picklist([...])` for string enums and string literal unions, `v.record(v.string(), ...)`, `v.optional(...)` for optional struct fields and defaulted handler parameters, strict `v.gtValue`/`v.ltValue` constraints, and flattened `v.pipe(...)` composition.
-- Unified schema target configuration across `vtb js generate-types`, `BuildOrchestrator`, and `CodegenPlugin.emit_all`: select `zod`, `valibot`, `openapi`, and `protobuf` via `[tool.vertebra]` `codegen_targets` (`codegen-targets`, default `["zod"]`), override per run with repeatable `vtb js generate-types --target` (`-t`), or load from Python with `CodegenConfig.load()`.
-- `DevMiddleware` and `TypeBridge` serve generated `schemas.valibot.ts` at `/__vertebra/schemas.valibot.ts` and include it in the asset version hash.
 - `InitPlugin`, `CLIPlugin`, `ReceiveRoutePlugin`, `SerializationPlugin`, `DIPlugin`, and `OpenAPISchemaPlugin` protocols in `vertebra.framework`, with `Vertebra(plugins=[...])`, `app.plugins` (`PluginRegistry`), and a mutable `AppConfig` passed to `on_app_init`. Plugins appended during `on_app_init` are initialized in the same pass.
 - Built-in plugins: `MsgspecDIPlugin`, `OpenAPIPlugin`, `AsyncAPIPlugin`, `AutowirePlugin`, `ChannelsPlugin`, `SecurityPlugin`, `PasskeyPlugin`, `OAuthPlugin`, `AppAssociationsPlugin`, `DatabasePlugin` (`vertebra.framework.database`), `StoragePlugin` (`vertebra.framework.storage`), `StoresPlugin` (`vertebra.framework.stores`), `QueuePlugin`, `EmailPlugin`, `LiveStatePlugin` (`vertebra.framework.realtime_auth`), `InertiaPlugin` (`vertebra.framework.inertia`), `SSRPlugin` (`vertebra.framework.ssr`), `HTMXPlugin` (`vertebra.framework.htmx`), `VitePlugin` (`vertebra.framework.vite`), `ZPagesPlugin` (`vertebra.server.platform`), `TelemetryPlugin` (`vertebra.telemetry`), and `GrpcPlugin` (`vertebra.extensions.grpc`), with `TypeDependency` registration across every plugin.
 - `SecurityPlugin` wires `JWTAuthGuard` (with `issuer` and `audience` claim checks), asymmetric `JWKSConfig` / `JWKSVerifier`, Cloud Run IAP (`SecurityConfig.enable_iap` and `iap_audience`), `CsrfConfig` (`exclude_paths`) double-submit guards, `RateLimitConfig` (`exclude_paths`) token-bucket guards returning `TooManyRequestsException` with `Retry-After`, and `Principal.from_jwt`.
@@ -35,8 +32,6 @@ All notable changes to Vertebra are documented on this page.
 
 ### Fixed
 
-- `ValibotGenerator` preserves regex escape sequences (such as `\d` and `\w`) when emitting `v.regex(...)` literals for `pattern` constraints instead of doubling backslashes.
-- Release PyPI publishing splits `upload_pypi` into a per-package matrix so each of the 13 packages mints its own 15-minute PyPI OIDC Trusted Publisher token instead of expiring partway through a serial upload.
 - App-scoped generator dependencies are closed by `Vertebra.shutdown()`, and guard-resolved generator dependencies are torn down with the request.
 - Errors raised in native dispatch and worker batch handling are logged with the request method and path instead of being dropped.
 - App exception logs from ASGI, RSGI, WSGI, and native handlers include the Python traceback.
@@ -44,6 +39,19 @@ All notable changes to Vertebra are documented on this page.
 - Optional and defaulted seed parameters (`Request | None = None`, `Principal | None = None`, `TypeDependency[Principal | None] = None`) and `msgspec.Struct` `default_factory` fields under `MsgspecDIPlugin` resolve to their defaults when absent from an active DI scope while raising `DIScopeError` for required absent seeds.
 - `JWTGuard` validates token signatures and timestamps without rejecting tokens that carry an `aud` claim before `JWTAuthGuard` checks configured `issuer` and `audience` values.
 - `TelemetryPlugin` preserves request `TraceContext` `span_id` and `parent_span_id` across generator teardown so `before_send` emits the matching W3C `traceparent` response header.
+
+## 0.7.0
+
+### Added
+
+- Full Valibot v1 schema codegen (`ValibotGenerator`) on par with Zod 4: `v.pipe(v.number(), v.integer())`, `v.pipe(v.string(), v.uuid())`, `v.pipe(v.string(), v.isoDate())`, aware and naive ISO `date-time`, `time`, and `duration` validators, `v.picklist([...])` for string enums and string literal unions, `v.record(v.string(), ...)`, `v.optional(...)` for optional struct fields and defaulted handler parameters, strict `v.gtValue`/`v.ltValue` constraints, and flattened `v.pipe(...)` composition.
+- Unified schema target configuration across `vtb js generate-types`, `BuildOrchestrator`, and `CodegenPlugin.emit_all`: select `zod`, `valibot`, `openapi`, and `protobuf` via `[tool.vertebra]` `codegen_targets` (`codegen-targets`, default `["zod"]`), override per run with repeatable `vtb js generate-types --target` (`-t`), or load from Python with `CodegenConfig.load()`.
+- `DevMiddleware` and `TypeBridge` serve generated `schemas.valibot.ts` at `/__vertebra/schemas.valibot.ts` and include it in the asset version hash.
+
+### Fixed
+
+- `ValibotGenerator` preserves regex escape sequences (such as `\d` and `\w`) when emitting `v.regex(...)` literals for `pattern` constraints instead of doubling backslashes.
+- Release PyPI publishing splits `upload_pypi` into a per-package matrix so each of the 13 packages mints its own 15-minute PyPI OIDC Trusted Publisher token instead of expiring partway through a serial upload.
 
 ## 0.6.0
 
