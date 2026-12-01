@@ -526,12 +526,18 @@ def test_wsgi_start_response_send_raw_response_in_batch() -> None:
 def test_wsgi_spawn_batch_exception_logs_exc_info_and_request_context(
     caplog: pytest.LogCaptureFixture, method: str, path: str, request_id: int
 ) -> None:
-    """Verify unhandled WSGI exceptions log a full exc_info tuple with method, path, and request_id."""
+    """Verify unhandled WSGI exceptions log a full exc_info tuple with method, path, and request_id.
+
+    The record is emitted on a pool thread, so the test reads it from the handler that signals completion
+    instead of from a handler further along the propagation chain.
+    """
     init_transport()
     logged = threading.Event()
+    captured: list[logging.LogRecord] = []
 
     class _SignalHandler(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record)
             logged.set()
 
     def failing_wsgi_handler(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
@@ -548,7 +554,7 @@ def test_wsgi_spawn_batch_exception_logs_exc_info_and_request_context(
     finally:
         server_logger.removeHandler(signal_handler)
 
-    records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
+    records = [r for r in captured if r.name == "vertebra.server" and r.levelno == logging.ERROR]
     assert len(records) == 1
     record = records[0]
     assert record.exc_info is not None
