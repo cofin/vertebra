@@ -16,7 +16,7 @@ last_reviewed_commit: 5a833832
 verified:
   - by: agent:docs-okf-specialist
     at: "2026-12-01T21:59:00Z"
-    commit: d1cea4bb
+    commit: ebe14eed
   - by: agent:flow-executor
     at: "2026-11-17T02:30:00Z"
     commit: 5a833832

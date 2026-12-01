@@ -15,7 +15,7 @@ generated:
 verified:
   - by: agent:docs-okf-specialist
     at: "2026-12-01T21:59:00Z"
-    commit: d1cea4bb
+    commit: ebe14eed
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2

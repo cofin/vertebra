@@ -15,7 +15,7 @@ generated:
 verified:
   - by: agent:coordinator
     at: "2026-12-01T22:25:00Z"
-    commit: d1cea4bb
+    commit: ebe14eed
 sources:
   - id: src-framework-security-py
     resource: src/py/vertebra/framework/security.py
