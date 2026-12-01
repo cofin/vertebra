@@ -9,11 +9,35 @@ All notable changes to Vertebra are documented on this page.
 - Full Valibot v1 schema codegen (`ValibotGenerator`) on par with Zod 4: `v.pipe(v.number(), v.integer())`, `v.pipe(v.string(), v.uuid())`, `v.pipe(v.string(), v.isoDate())`, aware and naive ISO `date-time`, `time`, and `duration` validators, `v.picklist([...])` for string enums and string literal unions, `v.record(v.string(), ...)`, `v.optional(...)` for optional struct fields and defaulted handler parameters, strict `v.gtValue`/`v.ltValue` constraints, and flattened `v.pipe(...)` composition.
 - Unified schema target configuration across `vtb js generate-types`, `BuildOrchestrator`, and `CodegenPlugin.emit_all`: select `zod`, `valibot`, `openapi`, and `protobuf` via `[tool.vertebra]` `codegen_targets` (`codegen-targets`, default `["zod"]`), override per run with repeatable `vtb js generate-types --target` (`-t`), or load from Python with `CodegenConfig.load()`.
 - `DevMiddleware` and `TypeBridge` serve generated `schemas.valibot.ts` at `/__vertebra/schemas.valibot.ts` and include it in the asset version hash.
+- `InitPlugin`, `CLIPlugin`, `ReceiveRoutePlugin`, `SerializationPlugin`, `DIPlugin`, and `OpenAPISchemaPlugin` protocols in `vertebra.framework`, with `Vertebra(plugins=[...])`, `app.plugins` (`PluginRegistry`), and a mutable `AppConfig` passed to `on_app_init`. Plugins appended during `on_app_init` are initialized in the same pass.
+- Built-in plugins: `MsgspecDIPlugin`, `OpenAPIPlugin`, `AsyncAPIPlugin`, `AutowirePlugin`, `ChannelsPlugin`, `SecurityPlugin`, `QueuePlugin`, `EmailPlugin`, and `DatabasePlugin` (`vertebra.framework.database`).
+- `vtb info`, `vtb routes`, and `vtb schema`. `CLIPlugin.on_cli_init` and `vertebra.cli` entry points add commands to `vtb`.
+- `vertebra.framework.di` with `Provider`, `@provide`, `Dependency`, `NamedDependency`, `TypeDependency`, `DIRegistry`, and `DIContext` across `app`, `request`, and `handler` scopes. Generator providers tear down in reverse order and receive the handler exception.
+- Request parameter markers in `vertebra.framework.params`: `FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `FromBody`, `JSONBody`, `MsgPackBody`, `Parameter`, `Body`, and `SkipValidation`.
+- `HTTPException` subclasses (`NotFoundException`, `PermissionDeniedException`, `ValidationException`, and others) and `WebSocketException`. `exception_handlers` on the app, routers, and routes resolve by status code and then by exception class hierarchy.
+- `ProblemDetailsPlugin`, `ProblemDetailsConfig`, and `ProblemDetailsException` return RFC 9457 `application/problem+json` responses.
+- `after_exception` and `before_send` hooks, and `Vertebra(debug=True)` error responses with the traceback.
+- `vtb run` and `vtb dev` take `--log-format`, `--access-log/--no-access-log`, and `--access-log-format`, and read `level`, `format`, `access_log_enabled`, and `access_log_format` from `[tool.vertebra.logging]`.
+- `vtb run` prints a startup summary with the app path, URL, mode, topology, workers, routes, and plugins, and exits with code 78 when the app fails to start.
+
+### Changed
+
+- `App` is renamed to `Vertebra` (`from vertebra import Vertebra`). There is no `App` alias.
+- Handlers and providers no longer receive dependencies by parameter name or the reserved names `request`, `req`, `body`, `headers`, `query`, `path`, and `method`. Annotate `Request`, `State`, `SecurityContext`, or `Principal`, or use a dependency or parameter marker. `Provide`, `Inject`, and `Container` are removed in favor of `Provider`, `NamedDependency` / `TypeDependency`, and `DIRegistry`.
+- `State` is a `dict` subclass.
+- The access log writes to `stderr` and is on by default when `stderr` is a terminal, using a concise `INFO  GET /items 200 1.4ms` line. `VERTEBRA_ACCESS_LOG=0` or `--no-access-log` turns it off, and `VERTEBRA_ACCESS_LOG=1` on a terminal selects the terminal format instead of `combined`.
+- An exception mapped to a response by an `HTTPException` subclass or an `exception_handlers` entry is answered without a logged traceback. An unmapped exception logs one plain Python traceback and returns 500.
+- The `error_handler` callback is called as `error_handler(request, exc)`.
+- Worker processes configure logging from `VERTEBRA_LOG_LEVEL` and `VERTEBRA_LOG_FORMAT` and leave root handlers installed by the app in place. Rust tracing follows the same variables when `RUST_LOG` is unset.
 
 ### Fixed
 
 - `ValibotGenerator` preserves regex escape sequences (such as `\d` and `\w`) when emitting `v.regex(...)` literals for `pattern` constraints instead of doubling backslashes.
 - Release PyPI publishing splits `upload_pypi` into a per-package matrix so each of the 13 packages mints its own 15-minute PyPI OIDC Trusted Publisher token instead of expiring partway through a serial upload.
+- App-scoped generator dependencies are closed by `Vertebra.shutdown()`, and guard-resolved generator dependencies are torn down with the request.
+- Errors raised in native dispatch and worker batch handling are logged with the request method and path instead of being dropped.
+- App exception logs from ASGI, RSGI, WSGI, and native handlers include the Python traceback.
+- `CodegenPlugin` commands registered through `on_cli_init` appear in `vtb --help` once, and plugin command groups keep the `vtb` help formatting.
 
 ## 0.6.0
 
