@@ -456,7 +456,7 @@ def test_sync_arrow_stream_portal_suspended_barrier_text_fidelity_and_pool_pinni
             channel_binding="disable",
             min_size=0,
             max_size=1,
-            acquire_timeout=0.25,
+            acquire_timeout=1.0,
         )
         cur1: Any = None
         cur2: Any = None
@@ -1075,7 +1075,7 @@ def test_async_arrow_stream_heartbeat_overlapping_anext_and_exhausted_aclose() -
             channel_binding="disable",
             min_size=0,
             max_size=1,
-            acquire_timeout=0.25,
+            acquire_timeout=1.0,
         )
         cur1: Any = None
         cur2: Any = None

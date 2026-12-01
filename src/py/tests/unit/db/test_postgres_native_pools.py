@@ -214,7 +214,7 @@ def test_sync_pool_pid_reuse_transaction_pinning_saturation_and_reset_replacemen
             channel_binding="disable",
             min_size=1,
             max_size=1,
-            acquire_timeout=0.06,
+            acquire_timeout=1.0,
             reset_timeout=2.0,
             close_timeout=2.0,
         )

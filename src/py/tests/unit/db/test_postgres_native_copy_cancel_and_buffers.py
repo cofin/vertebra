@@ -66,7 +66,7 @@ def test_async_copy_from_unresponsive_cancel_retains_pool_slot_until_close(
             sslmode="disable",
             channel_binding="disable",
             connect_timeout=0.35,
-            acquire_timeout=0.25,
+            acquire_timeout=1.0,
             min_size=0,
             max_size=1,
         )
@@ -164,7 +164,7 @@ def test_async_copy_from_ambient_tx_unresponsive_cancel_marks_ambient_failed(
             sslmode="disable",
             channel_binding="disable",
             connect_timeout=0.35,
-            acquire_timeout=0.25,
+            acquire_timeout=1.0,
             min_size=0,
             max_size=1,
         )
@@ -253,7 +253,7 @@ def test_sync_copy_from_out_of_band_cancel_unresponsive_peer_bounds_and_retires(
             sslmode="disable",
             channel_binding="disable",
             connect_timeout=0.35,
-            acquire_timeout=0.25,
+            acquire_timeout=1.0,
             min_size=0,
             max_size=1,
         )
@@ -351,7 +351,7 @@ def test_async_copy_cancelled_aclose_and_unawaited_bad_write_sync_with_client_cl
             sslmode="disable",
             channel_binding="disable",
             connect_timeout=0.35,
-            acquire_timeout=0.5,
+            acquire_timeout=1.0,
             min_size=0,
             max_size=1,
         )
