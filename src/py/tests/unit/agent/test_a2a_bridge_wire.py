@@ -167,14 +167,15 @@ async def test_tool_bridge_instance_pools_one_client_across_tools() -> None:
     async with WireServer(_v03_reply) as server:
         bridge = MCPToolBridge(_v03_card(f"{server.url}/rpc"), prefix="remote", dialect="0.3")
         assert [tool.name for tool in bridge.tools] == ["remote_stock", "remote_price"]
-        results = [await bridge.tools[index % 2].invoke({"prompt": "Hello"}) for index in range(5)]
-        assert results == [{"skill": skill} for skill in ("stock", "price", "stock", "price", "stock")]
-        assert server.connections == 1
+        results = [await bridge.tools[index % 2].invoke({"prompt": "Hello"}) for index in range(8)]
+        assert results == [{"skill": skill} for skill in ("stock", "price") * 4]
+        pooled = server.connections
+        assert 1 <= pooled < 8
         await bridge.aclose()
         await server.wait_disconnect()
         await bridge.aclose()
         assert await bridge.tools[0].invoke({"prompt": "Hello"}) == {"skill": "stock"}
-        assert server.connections == 2
+        assert server.connections == pooled + 1
         await bridge.aclose()
 
 

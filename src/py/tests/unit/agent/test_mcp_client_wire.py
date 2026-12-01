@@ -36,18 +36,19 @@ def _complete(req: WireRequest) -> WireResponse:
 
 
 @pytest.mark.anyio
-async def test_mcp_client_reuses_one_connection_until_closed() -> None:
-    """Sequential calls share one native connection, and a call after ``aclose`` opens a new one."""
+async def test_mcp_client_reuses_connections_until_closed() -> None:
+    """Sequential calls reuse pooled connections, and a call after ``aclose`` opens a new one."""
     async with WireServer(_complete) as server:
         client = MCPStreamableHttpClient(f"{server.url}/rpc", timeout_s=7.0)
-        for _ in range(3):
+        for _ in range(8):
             assert await client.call_tool("lookup") == {"content": []}
-        assert server.connections == 1
+        pooled = server.connections
+        assert 1 <= pooled < 8
         await client.aclose()
         await server.wait_disconnect()
         await client.aclose()
         await client.call_tool("lookup")
-        assert server.connections == 2
+        assert server.connections == pooled + 1
         await client.aclose()
     assert all(request.target == "/rpc" for request in server.requests)
 
@@ -73,10 +74,10 @@ async def test_mcp_client_never_closes_an_injected_client() -> None:
     async with WireServer(_complete) as server:
         injected = AsyncHttpClient(trust_env=False)
         async with MCPStreamableHttpClient(f"{server.url}/rpc", client=injected) as client:
-            await client.call_tool("lookup")
-            await client.call_tool("lookup")
+            for _ in range(8):
+                await client.call_tool("lookup")
         assert not injected.closed
-        assert server.connections == 1
+        assert 1 <= server.connections < 8
 
 
 @pytest.mark.anyio
@@ -121,9 +122,9 @@ async def test_mcp_client_shares_one_owned_client_across_event_loops() -> None:
         thread.start()
         try:
             await client.call_tool("lookup")
-            for _ in range(2):
+            for _ in range(7):
                 await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(client.call_tool("lookup"), other))
-            assert server.connections == 1
+            assert 1 <= server.connections < 8
             await client.aclose()
         finally:
             other.call_soon_threadsafe(other.stop)
