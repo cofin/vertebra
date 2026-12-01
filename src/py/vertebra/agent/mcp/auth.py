@@ -235,7 +235,8 @@ class MCPAuthPolicy:
     Args:
         resource: HTTPS identifier of the protected MCP resource.
         metadata: Pinned authorization-server metadata.
-        verify_access: Verifier that returns the principal for an access token.
+        verify_access: Verifier that returns the principal for an access token. A `JWKSVerifier`
+            used here needs `JWKSConfig.audience` set to `resource`.
         scopes: Scopes every request must carry.
         client_credentials: Advertise the OAuth client-credentials profile.
         enterprise_managed: Advertise the enterprise-managed authorization profile.

@@ -130,9 +130,11 @@ app = Vertebra(
   `jwks=JWKSConfig(jwks_url=..., issuer=..., audience=...)` for OIDC / JWKS key
   rotation, `SecurityConfig(enable_iap=True, jwt_audience=...)` for Google Cloud
   IAP, or `security_context_provider=...` for application-managed sessions.
-  `JWTAuthGuard` checks `iss` and `aud` against the configured `issuer` and
-  `audience`, and rejects a token that carries an `aud` claim when no audience
-  is configured. Without an authentication source, `SecurityContext` keeps its
+  `JWTAuthGuard` and `JWKSVerifier` check `iss` and `aud` against the expected
+  issuer and audience, and reject a token that carries an `aud` claim when no
+  audience is expected. `SecurityConfig.jwt_issuer` and `jwt_audience` supply
+  the expected values where the guard or verifier has none of its own.
+  Without an authentication source, `SecurityContext` keeps its
   defaults: `headers` is empty and `client_ip` is `127.0.0.1`.
 - **Guards**: Attach `requires_role`, `requires_scope`, `requires_tenant`, or
   `requires_capability` on routers, controllers, routes, or `SecurityPlugin(..., guards=[...])`.

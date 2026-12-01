@@ -268,7 +268,11 @@ class SecurityConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class JWKSConfig(msgspec.Struct, frozen=True, gc=False):
-    """Configuration for asymmetric JWT verification against a remote JWKS endpoint."""
+    """Configuration for asymmetric JWT verification against a remote JWKS endpoint.
+
+    With ``audience`` unset, a token that carries an ``aud`` claim is rejected unless the caller
+    passes the expected audience to the verify call.
+    """
 
     jwks_url: str
     issuer: str | None = None
@@ -649,8 +653,19 @@ class JWKSVerifier:
         """Return the verifier configuration."""
         return self._config
 
-    async def verify_token(self, token: str) -> AuthenticatedPrincipal:
-        """Asynchronously verify a JWT against cached or refreshed JWKS keys."""
+    async def verify_token(
+        self,
+        token: str,
+        *,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+    ) -> AuthenticatedPrincipal:
+        """Asynchronously verify a JWT against cached or refreshed JWKS keys.
+
+        ``issuer`` and ``audience`` set the expected values for this call and
+        default to the verifier's configuration. A token that carries an ``aud``
+        claim is rejected when no audience is expected.
+        """
         alg, kid = self._parse_unverified_header(token)
         now = self._clock()
         signing_key = self._lookup_cached_key(kid, now) if self._is_cache_valid(now) else None
@@ -668,10 +683,21 @@ class JWKSVerifier:
         if signing_key is None:
             msg = f"Unrecognized JWKS key id: {kid!r}"
             raise ValueError(msg)
-        return self._decode_with_key(token, signing_key, alg)
+        return self._decode_with_key(token, signing_key, alg, issuer, audience)
 
-    def verify_token_sync(self, token: str) -> AuthenticatedPrincipal:
-        """Synchronously verify a JWT against cached or refreshed JWKS keys."""
+    def verify_token_sync(
+        self,
+        token: str,
+        *,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+    ) -> AuthenticatedPrincipal:
+        """Synchronously verify a JWT against cached or refreshed JWKS keys.
+
+        ``issuer`` and ``audience`` set the expected values for this call and
+        default to the verifier's configuration. A token that carries an ``aud``
+        claim is rejected when no audience is expected.
+        """
         alg, kid = self._parse_unverified_header(token)
         now = self._clock()
         signing_key = self._lookup_cached_key(kid, now) if self._is_cache_valid(now) else None
@@ -689,10 +715,19 @@ class JWKSVerifier:
         if signing_key is None:
             msg = f"Unrecognized JWKS key id: {kid!r}"
             raise ValueError(msg)
-        return self._decode_with_key(token, signing_key, alg)
+        return self._decode_with_key(token, signing_key, alg, issuer, audience)
 
-    async def verify_header(self, header_value: str | None) -> AuthenticatedPrincipal | None:
-        """Verify an Authorization Bearer header, returning None when absent or non-Bearer."""
+    async def verify_header(
+        self,
+        header_value: str | None,
+        *,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+    ) -> AuthenticatedPrincipal | None:
+        """Verify an Authorization Bearer header, returning None when absent or non-Bearer.
+
+        ``issuer`` and ``audience`` are passed to ``verify_token``.
+        """
         if not header_value or not isinstance(header_value, str):
             return None
         parts = header_value.strip().split(" ", 1)
@@ -702,7 +737,7 @@ class JWKSVerifier:
         if not token:
             msg = "Empty Bearer token in Authorization header"
             raise ValueError(msg)
-        return await self.verify_token(token)
+        return await self.verify_token(token, issuer=issuer, audience=audience)
 
     async def refresh(self, force: bool = False) -> None:
         """Refresh the cached JWKS document when expired or when ``force=True``."""
@@ -815,21 +850,31 @@ class JWKSVerifier:
         self._jwk_set = jwk_set
         self._fetched_at = now
 
-    def _decode_with_key(self, token: str, signing_key: Any, alg: str) -> AuthenticatedPrincipal:
+    def _decode_with_key(
+        self,
+        token: str,
+        signing_key: Any,
+        alg: str,
+        issuer: str | None,
+        audience: str | tuple[str, ...] | None,
+    ) -> AuthenticatedPrincipal:
+        """Decode a token, always checking ``aud`` so an unexpected audience claim is refused."""
+        expected_issuer = issuer if issuer is not None else self._config.issuer
+        expected_audience = audience if audience is not None else self._config.audience
         options: dict[str, Any] = {
             "verify_signature": True,
             "verify_exp": True,
             "verify_nbf": True,
-            "verify_iss": self._config.issuer is not None,
-            "verify_aud": self._config.audience is not None,
+            "verify_iss": expected_issuer is not None,
+            "verify_aud": True,
         }
         try:
             claims = self._jwt_mod.decode(
                 token,
                 signing_key.key,
                 algorithms=[alg],
-                issuer=self._config.issuer,
-                audience=self._config.audience,
+                issuer=expected_issuer,
+                audience=expected_audience,
                 leeway=self._config.leeway_seconds,
                 options=options,
             )
@@ -915,10 +960,10 @@ class SecurityPlugin(InitPlugin):
             self._owns_jwks_verifier = False
 
         verifier_config = self._jwks_verifier.config if self._jwks_verifier is not None else None
-        verifier_checks_issuer = verifier_config is not None and verifier_config.issuer == self._config.jwt_issuer
-        verifier_checks_audience = verifier_config is not None and verifier_config.audience == self._config.jwt_audience
-        self._jwks_issuer = None if verifier_checks_issuer else self._config.jwt_issuer
-        self._jwks_audience = None if verifier_checks_audience else self._config.jwt_audience
+        verifier_has_issuer = verifier_config is not None and verifier_config.issuer is not None
+        verifier_has_audience = verifier_config is not None and verifier_config.audience is not None
+        self._jwks_issuer = None if verifier_has_issuer else self._config.jwt_issuer
+        self._jwks_audience = None if verifier_has_audience else self._config.jwt_audience
 
         if iap_source is not None:
             self._iap_source: Any | None = iap_source
@@ -1171,9 +1216,10 @@ class SecurityPlugin(InitPlugin):
         jwks_rejection: ValueError | None = None
         if verifier is not None and auth_header:
             try:
-                authenticated = await verifier.verify_header(auth_header)
+                authenticated = await verifier.verify_header(
+                    auth_header, issuer=self._jwks_issuer, audience=self._jwks_audience
+                )
                 if authenticated is not None:
-                    self._require_configured_claims(authenticated.claims)
                     return Principal.from_jwt(authenticated)
             except ValueError as exc:
                 jwks_rejection = exc
@@ -1218,15 +1264,6 @@ class SecurityPlugin(InitPlugin):
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
         return Principal.from_jwt(authenticated) if authenticated is not None else None
-
-    def _require_configured_claims(self, claims: dict[str, Any]) -> None:
-        """Reject JWKS-verified claims that miss a SecurityConfig issuer or audience the verifier does not check."""
-        if self._jwks_issuer is not None and claims.get("iss") != self._jwks_issuer:
-            msg = "Invalid JWT issuer"
-            raise ValueError(msg)
-        if self._jwks_audience is not None and not _audience_matches(claims.get("aud"), (self._jwks_audience,)):
-            msg = "Invalid JWT audience"
-            raise ValueError(msg)
 
     @staticmethod
     def _is_excluded_path(path: str, exclude_paths: tuple[str, ...]) -> bool:

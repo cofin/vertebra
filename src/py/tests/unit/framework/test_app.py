@@ -790,6 +790,43 @@ def test_jwks_verifier_rejects_invalid_tokens_and_sync_fetch_errors(case: str) -
         verifier.close()
 
 
+@pytest.mark.parametrize(
+    ("config_audience", "call_audience", "token_audience", "accepted"),
+    [
+        pytest.param(None, None, None, True, id="no-audience-anywhere"),
+        pytest.param(None, None, "api-svc", False, id="unexpected-audience-claim"),
+        pytest.param(None, "api-svc", "api-svc", True, id="per-call-audience-matches"),
+        pytest.param(None, "api-svc", "other-svc", False, id="per-call-audience-differs"),
+        pytest.param("api-svc", None, "api-svc", True, id="configured-audience-matches"),
+        pytest.param("api-svc", None, None, False, id="configured-audience-missing-from-token"),
+        pytest.param("api-svc", "billing-svc", "billing-svc", True, id="per-call-audience-replaces-configured"),
+        pytest.param("api-svc", "billing-svc", "api-svc", False, id="configured-audience-not-used-with-per-call"),
+    ],
+)
+def test_jwks_verifier_checks_audience_against_configured_or_per_call_value(
+    config_audience: str | None, call_audience: str | None, token_audience: str | None, accepted: bool
+) -> None:
+    """A token's aud claim must match the expected audience and is refused when no audience is expected."""
+    rsa_priv, rsa_jwk = _generate_rsa_jwk_pair("kid-main")
+    sync_client = SyncStubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [rsa_jwk]})))
+    verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.com/jwks.json", audience=config_audience),
+        sync_client=sync_client,
+    )
+    claims: dict[str, Any] = {"sub": "u", "exp": int(time.time()) + 60}
+    if token_audience is not None:
+        claims["aud"] = token_audience
+    token = pyjwt.encode(claims, rsa_priv, algorithm="RS256", headers={"kid": "kid-main"})
+    try:
+        if accepted:
+            assert verifier.verify_token_sync(token, audience=call_audience).sub == "u"
+        else:
+            with pytest.raises(ValueError, match="JWT verification failed"):
+                verifier.verify_token_sync(token, audience=call_audience)
+    finally:
+        verifier.close()
+
+
 @pytest.mark.anyio
 async def test_jwks_verifier_fetches_over_native_client() -> None:
     """A verifier without an injected client fetches its key set over the native client."""

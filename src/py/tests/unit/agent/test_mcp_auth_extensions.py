@@ -151,7 +151,7 @@ async def test_mcp_native_bearer_challenge_metadata_and_scope_step_up(caplog: py
         assert url == ISSUER + "/jwks"
         return HttpResponse(200, content=encode_json_bytes({"keys": [jwk]}))
 
-    verifier = JWKSVerifier(JWKSConfig(ISSUER + "/jwks"), async_client=StubRequester(fetch_jwks))
+    verifier = JWKSVerifier(JWKSConfig(ISSUER + "/jwks", audience=RESOURCE), async_client=StubRequester(fetch_jwks))
     app = AgentPlugin(
         AgentPluginConfig(
             mcp=MCPConfig(allowed_origins=("https://web.example",)),
