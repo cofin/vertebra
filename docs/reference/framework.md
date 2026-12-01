@@ -4,13 +4,17 @@ Core primitives in `vertebra.framework` for dependency injection, security guard
 
 ## Dependency Injection
 
-`Provide` and `Container` compile a static dependency graph at route registration time. They support sync, async, and generator-scoped dependencies without per-request reflection.
+`Provider`, `DIRegistry`, and `DIContext` implement Vertebra's DI v3 graph compiler and runtime resolver. They validate scopes (`app`, `request`, `handler`), detect cycles and captive dependencies at startup, and resolve sync, async, and generator providers without per-request reflection.
 
-::: vertebra.framework.di.Provide
+::: vertebra.framework.di.Provider
     options:
       heading_level: 3
 
-::: vertebra.framework.di.Container
+::: vertebra.framework.di.DIRegistry
+    options:
+      heading_level: 3
+
+::: vertebra.framework.di.DIContext
     options:
       heading_level: 3
 

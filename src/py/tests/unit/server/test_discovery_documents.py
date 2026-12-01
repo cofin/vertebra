@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import discovery_publish
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 from vertebra.server._discovery import DiscoveryDocument
 
 _PUBLISH_WITHOUT_SERVER = (
@@ -108,7 +108,7 @@ def test_document_rejects_invalid_paths(path: str) -> None:
 
 
 def test_app_exposes_published_documents_with_ingress_attribute_shapes() -> None:
-    app = App()
+    app = Vertebra()
     app.publish_discovery_document(
         _document(
             path="/mcp/server-card",
@@ -128,7 +128,7 @@ def test_app_exposes_published_documents_with_ingress_attribute_shapes() -> None
 
 
 def test_republishing_replaces_by_path() -> None:
-    app = App()
+    app = Vertebra()
     app.publish_discovery_document(_document(body=b"{}"))
     app.publish_discovery_document(_document(path="/other.json"))
     app.publish_discovery_document(_document(body=b"[]"))

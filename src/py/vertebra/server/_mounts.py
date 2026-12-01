@@ -14,7 +14,7 @@ from vertebra.utils.module_loader import import_app
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
 
 __all__ = (
     "MOUNT_ENTRYPOINT_APP_PATH",
@@ -230,31 +230,31 @@ def load_mounts_pyproject_config(project_dir: Path | None = None) -> tuple[Mount
     return tuple(specs)
 
 
-def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> App:
-    """Construct a composite ``App`` from ``VERTEBRA_MOUNTS`` and optional ``VERTEBRA_BASE_APP``.
+def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vertebra:
+    """Construct a composite ``Vertebra`` app from ``VERTEBRA_MOUNTS`` and optional ``VERTEBRA_BASE_APP``.
 
     Args:
         environ: Optional environment mapping. Defaults to ``os.environ``.
 
     Returns:
-        Configured ``App`` with lazy string mounts attached.
+        Configured ``Vertebra`` app with lazy string mounts attached.
     """
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
 
     env = os.environ if environ is None else environ
     raw_mounts = env.get("VERTEBRA_MOUNTS", "").strip()
     mount_specs = deserialize_mount_specs(raw_mounts) if raw_mounts else ()
     base_app_path = env.get("VERTEBRA_BASE_APP", "").strip()
 
-    root_app: App
+    root_app: Vertebra
     if base_app_path:
         loaded_base = import_app(base_app_path)
-        if isinstance(loaded_base, App):
+        if isinstance(loaded_base, Vertebra):
             root_app = loaded_base
             for spec in mount_specs:
                 root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
             return root_app
-        root_app = App()
+        root_app = Vertebra()
         for spec in mount_specs:
             root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
         has_root = any(spec.prefix == "" for spec in mount_specs)
@@ -263,7 +263,7 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> App:
             root_app.mount("/", loaded_base, protocol=base_proto)
         return root_app
 
-    root_app = App()
+    root_app = Vertebra()
     for spec in mount_specs:
         root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
     return root_app

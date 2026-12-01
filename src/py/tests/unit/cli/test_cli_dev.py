@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import importlib
+import sys
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
 import pytest
 from click.testing import CliRunner
 
 from vertebra.cli import cli
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -48,3 +56,116 @@ def test_cli_help_lists_dev_and_js(runner: CliRunner) -> None:
     assert "js" in result.output
     assert "run" in result.output
     assert "init" in result.output
+
+
+@pytest.fixture
+def dev_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """Stub the ``vtb dev`` launch seams inside an empty project directory."""
+    dev_module = importlib.import_module("vertebra.cli.dev")
+    captured: dict[str, Any] = {}
+
+    def fake_run_supervisor(**kwargs: Any) -> int:
+        captured["env"] = kwargs["env"]
+        captured["tui"] = kwargs.get("tui", False)
+        return 0
+
+    def fake_configure_logging(**kwargs: Any) -> None:
+        captured["logging"] = kwargs
+
+    monkeypatch.setattr(dev_module, "build_server_command", lambda: ["vertebra-server"])
+    monkeypatch.setattr(dev_module, "run_supervisor", fake_run_supervisor)
+    monkeypatch.setattr(dev_module, "configure_logging", fake_configure_logging)
+    monkeypatch.setattr(dev_module, "_start_frontend_dev", lambda *args, **kwargs: (None, None))
+    for key in ("VERTEBRA_LOG_LEVEL", "VERTEBRA_LOG_FORMAT", "VERTEBRA_ACCESS_LOG", "VERTEBRA_ACCESS_LOG_FORMAT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    return captured
+
+
+@pytest.mark.parametrize(
+    ("stderr_is_tty", "inherited", "args", "tui", "access_log", "access_log_format"),
+    [
+        (True, {}, [], True, "1", "tty"),
+        (True, {}, ["--no-access-log"], True, "0", None),
+        (True, {}, ["--log-format", "json"], True, "1", None),
+        (True, {}, ["--access-log-format", "json"], True, "1", "json"),
+        (True, {"VERTEBRA_ACCESS_LOG": "0"}, [], True, "0", None),
+        (True, {"VERTEBRA_ACCESS_LOG_FORMAT": "combined"}, [], True, "1", "combined"),
+        (True, {}, ["--no-tui"], False, None, None),
+        (False, {}, [], False, None, None),
+    ],
+    ids=[
+        "tui-default",
+        "tui-no-access-log",
+        "tui-json-log-format",
+        "tui-explicit-access-log-format",
+        "tui-inherited-access-log-off",
+        "tui-inherited-access-log-format",
+        "no-tui-flag",
+        "stderr-not-a-tty",
+    ],
+)
+def test_dev_tui_access_log_defaults(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_launch: dict[str, Any],
+    stderr_is_tty: bool,
+    inherited: dict[str, str],
+    args: list[str],
+    tui: bool,
+    access_log: str | None,
+    access_log_format: str | None,
+) -> None:
+    """Verify the interactive TUI enables ``tty`` access logs unless a flag or inherited env decides otherwise."""
+    dev_module = importlib.import_module("vertebra.cli.dev")
+    monkeypatch.setattr(
+        dev_module,
+        "sys",
+        SimpleNamespace(stderr=SimpleNamespace(isatty=lambda: stderr_is_tty), exit=sys.exit),
+    )
+    for key, value in inherited.items():
+        monkeypatch.setenv(key, value)
+
+    result = runner.invoke(cli, ["dev", "sample_app:app", "--no-banner", *args])
+
+    assert result.exit_code == 0, result.output
+    env = dev_launch["env"]
+    assert dev_launch["tui"] is tui
+    assert env.get("VERTEBRA_ACCESS_LOG") == access_log
+    assert env.get("VERTEBRA_ACCESS_LOG_FORMAT") == access_log_format
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (
+            ["--verbose"],
+            {
+                "level": "info",
+                "mode": "dev",
+                "log_format": "auto",
+                "rich_tracebacks": True,
+                "tracebacks_show_locals": True,
+            },
+        ),
+        (
+            ["--log-level", "DEBUG", "--log-format", "JSON"],
+            {
+                "level": "debug",
+                "mode": "dev",
+                "log_format": "json",
+                "rich_tracebacks": False,
+                "tracebacks_show_locals": False,
+            },
+        ),
+    ],
+    ids=["verbose", "explicit-level-and-format"],
+)
+def test_dev_configures_parent_logging(
+    runner: CliRunner, dev_launch: dict[str, Any], args: list[str], expected: dict[str, Any]
+) -> None:
+    """Verify ``vtb dev`` forwards the effective level, format, and ``--verbose`` traceback settings."""
+    result = runner.invoke(cli, ["dev", "sample_app:app", "--no-banner", *args])
+
+    assert result.exit_code == 0, result.output
+    assert dev_launch["logging"] == expected

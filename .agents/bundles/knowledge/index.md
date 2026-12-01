@@ -47,6 +47,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Python Server, Worker Loop & Protocol Adapters Domain](domains/server/worker-and-protocols.md)
   - [Multi-Lane Worker Runner](domains/server/worker-lanes.md)
   - [Server Runtime Limitations](domains/server/server-runtime-limitations.md)
+  - [Native Dispatch Guard and Exception Handling Limitations](domains/server/dispatch-and-runtime-logging-limitations.md)
 - **IPC & HTTP (`domains/ipc/`, `domains/http/`)**:
   - [Rust IPC, Shared Memory & Ring Transport Domain](domains/ipc/transport-and-rings.md)
   - [Rust HTTP Ingress, Batching & Dispatch Domain](domains/http/server-and-dispatch.md)
@@ -70,6 +71,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Google Cloud BigQuery & Spanner Native Drivers](domains/data/gcp-bigquery-and-spanner-drivers.md)
   - [Native Pipelines, Change Feeds, Tenant Predicates & DataFusion](domains/data/query-pipeline-cdc-and-tenancy.md)
   - [Logging, Trace Context, SQL Trace Propagation & GenAI Metrics](domains/telemetry/logging-tracing-and-genai.md)
+  - [Logging Formatter and Telemetry Handler Limitations](domains/telemetry/logging-limitations.md)
   - [Framework Extensions: Litestar, Starlette, FastAPI, Flask, and Django](domains/extensions/litestar.md)
   - [SQLSpec, Advanced Alchemy & SQLAlchemy Dialect Extensions](domains/extensions/sqlspec-alchemy-and-dialects.md)
   - [SQLSpec Adapter, Proxy & Store Limitations](domains/extensions/sqlspec-limitations.md)

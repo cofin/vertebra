@@ -17,7 +17,7 @@ from types import ModuleType
 import pytest
 from tools.docs.generate_cli_docs import ensure_native_stub_module
 
-from vertebra import App, handler_id
+from vertebra import Vertebra, handler_id
 from vertebra._vertebra import Request, Response
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.protocol import stateless_request_meta
@@ -333,7 +333,7 @@ def test_standalone_example_executes(example_path: Path, capsys: pytest.CaptureF
         pytest.skip(f"Optional dependency not installed for {rel}: {exc}")
 
     if hasattr(module, "app"):
-        assert isinstance(module.app, App)
+        assert isinstance(module.app, Vertebra)
         assert module.app.routes
         return
 
@@ -347,7 +347,7 @@ def test_standalone_example_executes(example_path: Path, capsys: pytest.CaptureF
 
 
 async def _example_response(
-    app: App,
+    app: Vertebra,
     method: str,
     path: str,
     *,

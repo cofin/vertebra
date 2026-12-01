@@ -5,6 +5,7 @@ import sys
 import sysconfig
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import msgspec
 
@@ -15,6 +16,7 @@ from vertebra.utils.config_tools import read_pyproject_section
 __all__ = (
     "ServerLaunchEnv",
     "is_free_threaded_runtime",
+    "load_logging_pyproject_config",
     "load_workers_pyproject_config",
     "parse_lane_concurrency_map",
 )
@@ -89,6 +91,35 @@ def load_workers_pyproject_config(
     return enabled, queues, lane_map
 
 
+def load_logging_pyproject_config(project_dir: Path | None = None) -> dict[str, Any]:
+    """Read explicitly declared [tool.vertebra.logging] overrides from pyproject.toml when present."""
+    pyproject_path = (project_dir or Path.cwd()) / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return {}
+    section = read_pyproject_section("logging", start_path=pyproject_path)
+    config: dict[str, Any] = {}
+
+    if "level" in section:
+        level = str(section["level"]).strip().lower()
+        if level:
+            config["level"] = level
+
+    log_format = str(section["format"]).strip().lower() if "format" in section else ""
+    if log_format:
+        config["log_format"] = log_format
+    elif "json_format" in section:
+        config["log_format"] = "json" if bool(section["json_format"]) else "plain"
+
+    if "access_log_enabled" in section:
+        config["access_log_enabled"] = bool(section["access_log_enabled"])
+
+    if "access_log_format" in section:
+        access_log_format = str(section["access_log_format"]).strip()
+        if access_log_format:
+            config["access_log_format"] = access_log_format
+    return config
+
+
 class ServerLaunchEnv(msgspec.Struct, frozen=True, gc=False):
     """Server environment configuration for running or developing Vertebra applications."""
 
@@ -96,7 +127,7 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True, gc=False):
     host: str
     port: int
     workers: int | None = None
-    log_level: str = "info"
+    log_level: str | None = None
     dev: bool = False
     native: bool = True
     topology: str | None = None
@@ -110,6 +141,9 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True, gc=False):
     zpages_token: str | None = None
     mounts: tuple[MountSpec, ...] = ()
     base_app_path: str | None = None
+    log_format: str | None = None
+    access_log: bool | None = None
+    access_log_format: str | None = None
 
     def to_environ(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
         """Assemble environment variables dictionary while preserving omitted runtime overrides."""
@@ -135,7 +169,18 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True, gc=False):
 
         env["VERTEBRA_HOST"] = self.host
         env["VERTEBRA_PORT"] = str(self.port)
-        env["VERTEBRA_LOG_LEVEL"] = self.log_level
+        resolved_log_level = (self.log_level or env.get("VERTEBRA_LOG_LEVEL") or "info").strip().lower()
+        env["VERTEBRA_LOG_LEVEL"] = resolved_log_level or "info"
+        resolved_log_format = (self.log_format or env.get("VERTEBRA_LOG_FORMAT") or "auto").strip().lower()
+        env["VERTEBRA_LOG_FORMAT"] = resolved_log_format or "auto"
+        if self.access_log is True:
+            env["VERTEBRA_ACCESS_LOG"] = "1"
+        elif self.access_log is False:
+            env["VERTEBRA_ACCESS_LOG"] = "0"
+        if self.access_log_format is not None:
+            trimmed_access_log_format = self.access_log_format.strip()
+            if trimmed_access_log_format:
+                env["VERTEBRA_ACCESS_LOG_FORMAT"] = trimmed_access_log_format
         env["VERTEBRA_NATIVE"] = "1" if self.native else "0"
         resolved_loop = (self.loop or env.get("VERTEBRA_LOOP") or "auto").strip().lower()
         env["VERTEBRA_LOOP"] = resolved_loop or "auto"

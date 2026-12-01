@@ -3,7 +3,7 @@
 __all__ = ("add_module", "app", "wasm_page")
 
 # --8<-- [start:example]
-from vertebra import App, get
+from vertebra import Vertebra, get
 
 ADD_WASM = bytes.fromhex("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
 
@@ -70,6 +70,6 @@ def wasm_page() -> tuple[int, list[tuple[str, str]], bytes]:
     return 200, [("content-type", "text/html; charset=utf-8")], page
 
 
-app = App(route_handlers=[wasm_page, add_module])
+app = Vertebra(route_handlers=[wasm_page, add_module])
 
 # --8<-- [end:example]

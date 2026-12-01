@@ -1,6 +1,7 @@
 """End-to-end streaming acceptance tests against live embedded and SHM vertebra-server."""
 
 import contextlib
+import json
 import os
 import signal
 import socket
@@ -96,88 +97,221 @@ def _release_gate(handle: LiveServerHandle, stream_id: str) -> None:
         assert b"opened" in resp
 
 
-@pytest.mark.parametrize("topology", ["embedded", "shm"])
-def test_vertebra_server_aborts_startup_when_lifespan_fails(
+_FAILING_LIFESPAN_MODULE = (
+    "async def app(scope, receive, send):\n"
+    "    if scope['type'] == 'lifespan':\n"
+    "        await receive()\n"
+    "        await send({'type': 'lifespan.startup.failed', 'message': 'startup broken'})\n"
+    "        return\n"
+    "    await send({'type': 'http.response.start', 'status': 200, 'headers': []})\n"
+    "    await send({'type': 'http.response.body', 'body': b'ok', 'more_body': False})\n"
+)
+
+_HEALTH_ONLY_MODULE = (
+    "from vertebra.framework import Vertebra\n"
+    "\n"
+    "app = Vertebra()\n"
+    "\n"
+    "\n"
+    "@app.get('/health')\n"
+    "def health() -> bytes:\n"
+    "    return b'ok'\n"
+)
+
+
+def _spawn_vtb_run(
     tmp_path: Path,
     topology: str,
-) -> None:
-    """Both embedded and SHM server topologies abort startup with non-zero exit when lifespan fails."""
+    module_name: str,
+    module_source: str,
+    port: int,
+    extra_env: dict[str, str],
+) -> subprocess.Popen[str]:
+    """Start ``vtb run <module_name>:app`` with ``RUST_LOG`` unset and output captured to files in ``tmp_path``.
+
+    Returns:
+        The running ``vtb run`` process; ``stdout.log`` and ``stderr.log`` in ``tmp_path`` receive its output.
+    """
     repo_root = Path(__file__).resolve().parents[5]
     try:
         binary_path = find_server_binary()
     except SystemExit:
         pytest.skip("vertebra-server binary not built yet")
 
-    app_file = tmp_path / "failing_lifespan_app.py"
-    app_file.write_text(
-        "async def app(scope, receive, send):\n"
-        "    if scope['type'] == 'lifespan':\n"
-        "        await receive()\n"
-        "        await send({'type': 'lifespan.startup.failed', 'message': 'startup broken'})\n"
-        "        return\n"
-        "    await send({'type': 'http.response.start', 'status': 200, 'headers': []})\n"
-        "    await send({'type': 'http.response.body', 'body': b'ok', 'more_body': False})\n",
-        encoding="utf-8",
-    )
-
-    port = _reserve_ephemeral_port()
+    (tmp_path / f"{module_name}.py").write_text(module_source, encoding="utf-8")
     env = dict(os.environ)
+    for name in ("RUST_LOG", "VERTEBRA_LOG_LEVEL", "VERTEBRA_LOG_FORMAT"):
+        env.pop(name, None)
     env["VERTEBRA_SERVER_BINARY"] = str(binary_path)
     EmbeddedPythonRuntime.detect().apply(env)
     env["VERTEBRA_SHM_PROFILE"] = "compact"
     vtb_pkg_root = str(Path(vertebra.__file__).resolve().parents[1])
     py_paths = [str(tmp_path), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "src" / "py")]
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    env.update(extra_env)
 
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "from vertebra.cli import cli; cli()",
-            "run",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--workers",
-            "1",
-            "--topology",
-            topology,
-            "--no-banner",
-            "failing_lifespan_app:app",
-        ],
-        cwd=str(repo_root),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    start_time = time.monotonic()
+    with (
+        (tmp_path / "stdout.log").open("w", encoding="utf-8") as out,
+        (tmp_path / "stderr.log").open("w", encoding="utf-8") as err,
+    ):
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "from vertebra.cli import cli; cli()",
+                "run",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--workers",
+                "1",
+                "--topology",
+                topology,
+                "--no-banner",
+                f"{module_name}:app",
+            ],
+            cwd=str(repo_root),
+            env=env,
+            stdout=out,
+            stderr=err,
+            text=True,
+            start_new_session=True,
+        )
+
+
+def _kill_process_group(proc: subprocess.Popen[str], sig: int) -> None:
+    """Signal the server process group, ignoring a group that already exited."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)
+
+
+def _health_responds(port: int) -> bool:
+    """Report whether ``GET /health`` on localhost ``port`` answers ``200``."""
     try:
-        stdout, stderr = proc.communicate(timeout=10.0)
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5) as sock:
+            sock.sendall(f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            return b" 200 " in sock.recv(64)
+    except OSError:
+        return False
+
+
+def _healthy_server_stderr(tmp_path: Path, topology: str, extra_env: dict[str, str]) -> str:
+    """Run a health-only app until ``/health`` answers, stop it, and return everything written to ``stderr``."""
+    port = _reserve_ephemeral_port()
+    proc = _spawn_vtb_run(tmp_path, topology, "logging_probe_app", _HEALTH_ONLY_MODULE, port, extra_env)
+    try:
+        deadline = time.monotonic() + 15.0
+        healthy = False
+        while not healthy and time.monotonic() < deadline and proc.poll() is None:
+            healthy = _health_responds(port)
+            if not healthy:
+                time.sleep(0.05)
+    finally:
+        _kill_process_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc, signal.SIGKILL)
+            proc.wait(timeout=2.0)
+    stderr = (tmp_path / "stderr.log").read_text(encoding="utf-8")
+    assert healthy, f"vertebra-server ({topology}) never became healthy; stderr={stderr}"
+    return stderr
+
+
+@pytest.mark.parametrize("topology", ["embedded", "shm"])
+def test_vertebra_server_aborts_startup_when_lifespan_fails(
+    tmp_path: Path,
+    topology: str,
+) -> None:
+    """Embedded and SHM topologies exit ``78`` with one root-cause traceback when lifespan startup fails."""
+    port = _reserve_ephemeral_port()
+    proc = _spawn_vtb_run(tmp_path, topology, "failing_lifespan_app", _FAILING_LIFESPAN_MODULE, port, {})
+    try:
+        proc.wait(timeout=10.0)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        _kill_process_group(proc, signal.SIGKILL)
+        proc.wait()
         msg = f"vertebra-server ({topology}) hung or respawned infinitely on failing lifespan"
         raise AssertionError(msg) from None
 
-    elapsed = time.monotonic() - start_time
-    assert proc.returncode != 0, f"Expected non-zero exit for {topology}; stdout={stdout} stderr={stderr}"
-    assert elapsed < 10.0
+    stdout = (tmp_path / "stdout.log").read_text(encoding="utf-8")
+    stderr = (tmp_path / "stderr.log").read_text(encoding="utf-8")
     combined_output = f"{stdout}\n{stderr}"
+    assert proc.returncode == 78, f"Expected exit 78 for {topology}; stdout={stdout} stderr={stderr}"
     assert "No module named '_socket'" not in combined_output
-    assert "startup broken" in combined_output or "WorkerStartupError" in combined_output or "78" in combined_output
+    assert "startup broken" in combined_output
+    assert combined_output.count("Traceback (most recent call last):") == 1, combined_output
+    assert 'Error: "' not in combined_output
+    assert "SHM worker exited with permanent startup failure" not in combined_output
+    assert "embedded Python worker thread terminated unexpectedly" not in combined_output
+    assert "Python worker thread 0 failed" not in combined_output
+
+
+@pytest.mark.parametrize("topology", ["embedded", "shm"])
+def test_vertebra_server_aborts_startup_before_lifespan_when_app_import_fails(
+    tmp_path: Path,
+    topology: str,
+) -> None:
+    """A module that raises on import exits ``78`` with one traceback and no Rust ``Error:`` wrapper line."""
+    port = _reserve_ephemeral_port()
+    source = "raise RuntimeError('import exploded')\n"
+    proc = _spawn_vtb_run(tmp_path, topology, "failing_import_lifespan_app", source, port, {})
+    try:
+        proc.wait(timeout=10.0)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc, signal.SIGKILL)
+        proc.wait()
+        msg = f"vertebra-server ({topology}) hung on failing app import"
+        raise AssertionError(msg) from None
+
+    stdout = (tmp_path / "stdout.log").read_text(encoding="utf-8")
+    stderr = (tmp_path / "stderr.log").read_text(encoding="utf-8")
+    combined_output = f"{stdout}\n{stderr}"
+    assert proc.returncode == 78, f"Expected exit 78 for {topology}; stdout={stdout} stderr={stderr}"
+    assert "import exploded" in combined_output
+    assert combined_output.count("Traceback (most recent call last):") == 1, combined_output
+    assert 'Error: "' not in combined_output
+
+
+@pytest.mark.parametrize("topology", ["embedded", "shm"])
+@pytest.mark.parametrize(
+    ("level", "expect_startup_line"),
+    [("info", True), ("warning", False)],
+)
+def test_vertebra_server_logging_level_controls_rust_startup_line(
+    tmp_path: Path,
+    topology: str,
+    level: str,
+    expect_startup_line: bool,
+) -> None:
+    """``VERTEBRA_LOG_LEVEL`` drives Rust tracing on ``stderr`` when ``RUST_LOG`` is unset."""
+    stderr = _healthy_server_stderr(tmp_path, topology, {"VERTEBRA_LOG_LEVEL": level})
+    assert ("vertebra-server starting" in stderr) is expect_startup_line, stderr
+
+
+@pytest.mark.parametrize("topology", ["embedded", "shm"])
+def test_vertebra_server_logging_json_format_emits_json_rust_lines(
+    tmp_path: Path,
+    topology: str,
+) -> None:
+    """``VERTEBRA_LOG_FORMAT=json`` makes Rust tracing lines on ``stderr`` parse as JSON objects."""
+    stderr = _healthy_server_stderr(tmp_path, topology, {"VERTEBRA_LOG_LEVEL": "info", "VERTEBRA_LOG_FORMAT": "json"})
+    startup_lines = [line for line in stderr.splitlines() if "vertebra-server starting" in line]
+    assert startup_lines, stderr
+    records = [json.loads(line) for line in startup_lines]
+    assert all(isinstance(record, dict) for record in records)
+    assert records[0]["level"] == "INFO"
+    assert records[0]["fields"]["message"] == "vertebra-server starting"
 
 
 _HUB_FIXTURE_MODULE = """
 from vertebra._vertebra import TopicSubscription, sse_drain_detached, sse_open_topic, sse_publish
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_hub import scoped_topic
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 
-app = App()
+app = Vertebra()
 
 
 @app.get("/health")
@@ -405,7 +539,7 @@ from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 
 
 async def execute(message: Message, context_id: str | None, task_id: str) -> tuple[TaskStatus, tuple[Artifact, ...]]:
@@ -428,7 +562,7 @@ plugin = AgentPlugin(
     )
 )
 plugin.a2a_service.executor = execute
-app = App()
+app = Vertebra()
 
 
 @app.get("/health")

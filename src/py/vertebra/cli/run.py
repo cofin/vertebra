@@ -1,6 +1,7 @@
 """Run command."""
 
 import logging
+import os
 import sys
 import tomllib
 from pathlib import Path
@@ -13,12 +14,13 @@ from vertebra.cli import workers as cli_workers_mod
 from vertebra.cli._launch import (
     ServerLaunchEnv,
     is_free_threaded_runtime,
+    load_logging_pyproject_config,
     load_workers_pyproject_config,
     parse_lane_concurrency_map,
 )
 from vertebra.cli._logging import configure_logging
-from vertebra.cli.banner import render_banner
-from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
+from vertebra.cli.banner import StartupSummary, inspect_app_summary, render_banner
+from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
 from vertebra.server._loops import LOOP_BACKEND_CHOICES
 from vertebra.server._mounts import (
@@ -32,7 +34,7 @@ from vertebra.supervisor._supervisor import build_server_command, run_supervisor
 from vertebra.utils.config_tools import get_env
 from vertebra.utils.serializers import decode_json
 
-__all__ = ("load_config", "run")
+__all__ = ("build_startup_summary", "load_config", "resolve_logging_options", "run")
 
 logger = logging.getLogger("vertebra.cli.run")
 
@@ -55,7 +57,15 @@ logger = logging.getLogger("vertebra.cli.run")
     help="Enable or disable CPython experimental JIT (PYTHON_JIT)",
 )
 @click.option("--config", "config_path", type=click.Path(exists=True), help="Path to application config")
-@click.option("--log-level", default="info", help="Log level")
+@click.option("--log-level", default=None, help="Log level (default: info)")
+@click.option(
+    "--log-format",
+    type=click.Choice(["auto", "plain", "json", "rich"], case_sensitive=False),
+    default=None,
+    help="Log output format (auto, plain, json, or rich)",
+)
+@click.option("--access-log/--no-access-log", default=None, help="Enable or disable HTTP access logs")
+@click.option("--access-log-format", default=None, help="HTTP access log format")
 @click.option("--drain-timeout", type=int, default=5000, help="Drain timeout in milliseconds")
 @click.option("--shutdown-timeout", type=int, default=30000, help="Shutdown timeout in milliseconds")
 @click.option("--asgi", is_flag=True, default=False, help="Run in ASGI mode (disable native pipeline)")
@@ -128,7 +138,10 @@ def run(
     topology: str | None,
     jit: bool | None,
     config_path: str | None,
-    log_level: str,
+    log_level: str | None,
+    log_format: str | None,
+    access_log: bool | None,
+    access_log_format: str | None,
     drain_timeout: int,
     shutdown_timeout: int,
     asgi: bool,
@@ -147,7 +160,15 @@ def run(
     no_banner: bool,
 ) -> None:
     """Run the Vertebra server."""
-    configure_logging(level=log_level, mode="prod")
+    effective_log_level, effective_log_format, effective_access_log, effective_access_log_format = (
+        resolve_logging_options(
+            log_level=log_level,
+            log_format=log_format,
+            access_log=access_log,
+            access_log_format=access_log_format,
+        )
+    )
+    configure_logging(level=effective_log_level, mode="prod", log_format=effective_log_format)
 
     try:
         pyproject_mounts = load_mounts_pyproject_config(Path.cwd())
@@ -199,7 +220,7 @@ def run(
             ",".join(str(effective_lanes.get(q, 10)) for q in resolved_queues) if effective_lanes else "10"
         )
         if not no_banner:
-            render_banner(mode="worker", host=host, port=port, workers=1)
+            render_banner(mode="worker", host=host, port=port, workers=1, log_level=effective_log_level)
         worker_exit = cli_workers_mod.execute_worker_cli(
             resolved_app,
             queues=queues_str,
@@ -217,7 +238,10 @@ def run(
         host=host,
         port=port,
         workers=workers,
-        log_level=log_level,
+        log_level=effective_log_level,
+        log_format=effective_log_format,
+        access_log=effective_access_log,
+        access_log_format=effective_access_log_format,
         dev=False,
         native=not asgi,
         topology=topology,
@@ -262,28 +286,119 @@ def run(
             exit_code=EXIT_CONFIG_ERROR,
         ) from e
 
-    if not no_banner:
-        banner_workers = _parse_positive_int(env.get("VERTEBRA_WORKERS"), default=1)
-        render_banner(mode="serve", host=host, port=port, workers=banner_workers)
-
     lifespan_target = base_app_path or resolved_app
-    with enter_app_server_lifespan(lifespan_target, app_path=lifespan_target, native=not asgi) as offload_json:
-        if offload_json:
-            env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
-        try:
-            exit_code = run_supervisor(
-                server_cmd=server_cmd,
-                env=env,
-                drain_timeout_ms=drain_timeout,
-                shutdown_timeout_ms=shutdown_timeout,
-            )
-        except SystemExit as e:
-            raise CLIError(
-                str(e),
-                hint="Ensure shared libpython is available or set VERTEBRA_SERVER_BINARY.",
-                exit_code=EXIT_CONFIG_ERROR,
-            ) from e
+    resolved_holder: list[Any] = []
+    lifespan_entered = False
+    try:
+        with enter_app_server_lifespan(
+            lifespan_target,
+            app_path=lifespan_target,
+            native=not asgi,
+            on_app_resolved=resolved_holder.append,
+        ) as offload_json:
+            lifespan_entered = True
+            if offload_json:
+                env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
+            if not no_banner:
+                summary = build_startup_summary(
+                    mode="serve",
+                    app_path=lifespan_target,
+                    host=host,
+                    port=port,
+                    env=env,
+                    tls=bool(tls_cert and tls_key),
+                    app=resolved_holder[0] if resolved_holder else None,
+                )
+                render_banner(
+                    mode="serve",
+                    host=host,
+                    port=port,
+                    workers=summary.workers,
+                    summary=summary,
+                    log_level=effective_log_level,
+                )
+            try:
+                exit_code = run_supervisor(
+                    server_cmd=server_cmd,
+                    env=env,
+                    drain_timeout_ms=drain_timeout,
+                    shutdown_timeout_ms=shutdown_timeout,
+                )
+            except SystemExit as e:
+                raise CLIError(
+                    str(e),
+                    hint="Ensure shared libpython is available or set VERTEBRA_SERVER_BINARY.",
+                    exit_code=EXIT_CONFIG_ERROR,
+                ) from e
+    except CLIError:
+        raise
+    except Exception as exc:
+        if lifespan_entered:
+            raise
+        logger.error("Application startup failed: %s", exc, exc_info=True)
+        sys.exit(EXIT_STARTUP_FAILURE)
     sys.exit(exit_code)
+
+
+def resolve_logging_options(
+    *,
+    log_level: str | None,
+    log_format: str | None,
+    access_log: bool | None,
+    access_log_format: str | None,
+    project_dir: Path | None = None,
+) -> tuple[str, str, bool | None, str | None]:
+    """Resolve the effective log level, log format, access-log switch, and access-log format.
+
+    Each CLI flag wins over ``[tool.vertebra.logging]``. The level and format then fall back to
+    the inherited ``VERTEBRA_LOG_LEVEL`` and ``VERTEBRA_LOG_FORMAT`` values before ``"info"`` and
+    ``"auto"``. The access-log values stay ``None`` when neither source sets them so an inherited
+    ``VERTEBRA_ACCESS_LOG`` value or the server default applies.
+    """
+    pyproject_logging = load_logging_pyproject_config(project_dir or Path.cwd())
+    raw_level = log_level or pyproject_logging.get("level") or os.environ.get("VERTEBRA_LOG_LEVEL") or ""
+    raw_format = log_format or pyproject_logging.get("log_format") or os.environ.get("VERTEBRA_LOG_FORMAT") or ""
+    effective_access_log = access_log
+    if effective_access_log is None and "access_log_enabled" in pyproject_logging:
+        effective_access_log = bool(pyproject_logging["access_log_enabled"])
+    effective_access_log_format = (access_log_format or "").strip() or pyproject_logging.get("access_log_format")
+    return (
+        str(raw_level).strip().lower() or "info",
+        str(raw_format).strip().lower() or "auto",
+        effective_access_log,
+        effective_access_log_format,
+    )
+
+
+def build_startup_summary(
+    *,
+    mode: str,
+    app_path: str,
+    host: str,
+    port: int,
+    env: dict[str, str],
+    tls: bool = False,
+    app: Any = None,
+) -> StartupSummary:
+    """Build the banner summary from the assembled launch environment and the resolved application."""
+    scheme = "https" if tls else "http"
+    url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    interface = env.get("VERTEBRA_INTERFACE", "auto")
+    if interface == "auto":
+        interface = "native" if env.get("VERTEBRA_NATIVE", "1") == "1" else "asgi"
+    route_count, plugins = inspect_app_summary(app)
+    return StartupSummary(
+        app_path=app_path,
+        url=f"{scheme}://{url_host}:{port}",
+        mode=mode,
+        topology=env.get("VERTEBRA_TOPOLOGY", "embedded"),
+        workers=_parse_positive_int(env.get("VERTEBRA_WORKERS"), default=1),
+        threads=_parse_positive_int(env.get("VERTEBRA_THREADS"), default=1),
+        interface=interface,
+        loop=env.get("VERTEBRA_LOOP", "auto"),
+        route_count=route_count,
+        plugins=plugins,
+    )
 
 
 def load_config(path: Path) -> dict[str, Any]:

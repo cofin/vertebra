@@ -47,7 +47,7 @@ _INGRESS_APP = textwrap.dedent(
     """\
     from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard
     from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
     from tools.benchmarks.a2a_grpc import execute
 
     plugin = AgentPlugin(
@@ -58,7 +58,7 @@ _INGRESS_APP = textwrap.dedent(
         )
     )
     plugin.a2a_service.executor = execute
-    app = App()
+    app = Vertebra()
 
 
     @app.get("/health")

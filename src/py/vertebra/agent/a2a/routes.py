@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2AEventStream, A2ARequestHandler
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
-    from vertebra.framework import App
+    from vertebra.framework import Vertebra
 
 __all__ = ("A2AHttpHandler",)
 
@@ -392,7 +392,7 @@ class A2AHttpHandler:
             interfaces.append(proto.AgentInterface(url=target, protocol_binding="GRPC", protocol_version="1.0"))
         return tuple(interfaces)
 
-    def mount(self, app: "App", *, identity_source: "IdentitySource | None" = None) -> None:
+    def mount(self, app: "Vertebra", *, identity_source: "IdentitySource | None" = None) -> None:
         """Register native discovery, JSON-RPC, HTTP+JSON, explicit 0.3, and ingress gRPC routes."""
         self.service.mark_native_mount()
         if self.request_handler is not None:

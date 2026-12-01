@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import inspect
+import types
+import typing
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 import msgspec
 
+from vertebra._vertebra import Request
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import TypeNode, UnknownType
-from vertebra.framework._app import App
+from vertebra.framework._app import State, Vertebra
 from vertebra.framework._router import Route
-from vertebra.framework.di import Container, inspect_callable_bindings
+from vertebra.framework.di import DIRegistry, inspect_callable_bindings
+from vertebra.framework.security import Principal, SecurityContext
 from vertebra.utils.text import slugify
 
 __all__ = (
@@ -20,6 +25,26 @@ __all__ = (
     "RouteCollector",
     "RouteMetadata",
 )
+
+_FRAMEWORK_SEED_TYPES: tuple[type[Any], ...] = (
+    Request,
+    State,
+    Vertebra,
+    SecurityContext,
+    Principal,
+)
+
+
+def _is_seed_type(annotation: Any, seed_types: tuple[type[Any], ...]) -> bool:
+    """Return True when ``annotation`` matches one of ``seed_types`` or its Optional union."""
+    candidate = annotation
+    origin = typing.get_origin(candidate)
+    if origin is typing.Union or origin is types.UnionType:
+        non_none = [arg for arg in typing.get_args(candidate) if arg is not type(None)]
+        if len(non_none) == 1:
+            candidate = non_none[0]
+    return inspect.isclass(candidate) and issubclass(candidate, seed_types)
+
 
 _INTERNAL_WS_HANDLER_NAMES: frozenset[str] = frozenset(
     {
@@ -97,7 +122,7 @@ class RouteCollector:
     def collect(self, app: Any) -> list[RouteMetadata]:
         """Discover all HTTP and WebSocket routes in the given application object."""
         allocator = ChannelKeyAllocator()
-        if isinstance(app, App):
+        if isinstance(app, Vertebra):
             return self._collect_vertebra(app, allocator)
 
         cls_name = type(app).__name__
@@ -110,10 +135,17 @@ class RouteCollector:
             return self._collect_flask(app, allocator)
         return []
 
-    def _collect_vertebra(self, app: App, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
+    def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
         collected: list[RouteMetadata] = []
         for route in app.routes:
-            collected.append(self._from_route(route, app_container=app.container, allocator=allocator))
+            collected.append(
+                self._from_route(
+                    route,
+                    di_registry=app.di_registry,
+                    di_plugins=app.plugins.di,
+                    allocator=allocator,
+                )
+            )
         ws_routes = getattr(app, "ws_routes", None) or getattr(app, "_ws_routes", None) or ()
         for ws_route in ws_routes:
             handler = getattr(ws_route, "handler", ws_route)
@@ -215,7 +247,8 @@ class RouteCollector:
         self,
         route: Route,
         *,
-        app_container: Container | None = None,
+        di_registry: DIRegistry | None = None,
+        di_plugins: Sequence[Any] = (),
         allocator: ChannelKeyAllocator | None = None,
     ) -> RouteMetadata:
         if route.method.upper() in ("WS", "WEBSOCKET"):
@@ -226,18 +259,15 @@ class RouteCollector:
             )
         handler = route.handler
         params, return_type = self._extractor.extract(handler)
-        route_container = (
-            app_container.create_child(route.dependencies)
-            if app_container is not None
-            else Container(route.dependencies)
-        )
         excluded_names: set[str] = {"request", "req", "_controller_self", "socket", "ws", "websocket"}
-        for binding in inspect_callable_bindings(handler):
-            if binding.is_explicit_inject:
-                excluded_names.add(binding.name)
-                continue
-            dep_key = route_container.graph.resolve_param_key(binding)
-            if dep_key is not None and dep_key in route_container.graph.providers:
+        seed_types: set[type[Any]] = set(_FRAMEWORK_SEED_TYPES)
+        if di_registry is not None:
+            for key, provider in di_registry.providers.items():
+                if provider.is_seed and isinstance(key, type):
+                    seed_types.add(key)
+        seed_type_tuple = tuple(seed_types)
+        for binding in inspect_callable_bindings(handler, di_plugins=di_plugins):
+            if binding.marker is not None or _is_seed_type(binding.annotation, seed_type_tuple):
                 excluded_names.add(binding.name)
 
         filtered_params = {k: v for k, v in params.items() if k not in excluded_names}

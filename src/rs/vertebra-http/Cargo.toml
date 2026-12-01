@@ -63,7 +63,7 @@ bytes      = { workspace = true }
 dashmap    = { workspace = true }
 memchr     = "2.8"
 mimalloc   = { workspace = true, optional = true }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [target.'cfg(unix)'.dependencies]
 pprof = { version = "0.15", features = ["protobuf-codec"], optional = true }

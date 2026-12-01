@@ -57,9 +57,9 @@ def test_lazy_exports_dir_contains_all_symbols(mod: types.ModuleType) -> None:
 
 def test_lazy_exports_cache_and_dir() -> None:
     """Verify attribute access caches lazy exports into module __dict__."""
-    app_cls = vertebra.framework.App
-    assert "App" in vertebra.framework.__dict__
-    assert vertebra.framework.__dict__["App"] is app_cls
+    app_cls = vertebra.framework.Vertebra
+    assert "Vertebra" in vertebra.framework.__dict__
+    assert vertebra.framework.__dict__["Vertebra"] is app_cls
 
     struct_cls = vertebra.typing.Struct
     assert "Struct" in vertebra.typing.__dict__

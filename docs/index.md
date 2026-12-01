@@ -46,10 +46,10 @@ The `@vertebra/client` TypeScript SDK ships inside the Python wheel and is serve
 
 ## First Application
 
-Define handlers in `app.py` and pass them to `App`.
+Define handlers in `app.py` and pass them to `Vertebra`.
 
 ```python
-from vertebra import App, get
+from vertebra import Vertebra, get
 
 
 @get("/health")
@@ -57,7 +57,7 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-app = App(route_handlers=[health])
+app = Vertebra(route_handlers=[health])
 ```
 
 Run the server:

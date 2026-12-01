@@ -19,6 +19,7 @@ from vertebra.build.codegen.procedures import (
 from vertebra.build.codegen.protobuf import ProtobufGenerator
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
+from vertebra.framework._plugins import InitPlugin
 
 __all__ = (
     "CODEGEN_STATE_KEY",
@@ -91,7 +92,7 @@ class CodegenConfig(msgspec.Struct, frozen=True, gc=False):
         )
 
 
-class CodegenPlugin:
+class CodegenPlugin(InitPlugin):
     """Plugin orchestrating TypeScript, routes, manifest, Valibot, Zod, OpenAPI 3.1.0, Protobuf v3, and @procedure output."""
 
     __slots__ = ("config", "registry")
@@ -110,7 +111,7 @@ class CodegenPlugin:
         return self.config
 
     def on_app_init(self, app_config: Any) -> Any:
-        """Litestar InitPluginProtocol hook registering codegen state."""
+        """Configure Vertebra or Litestar AppConfig with codegen state."""
         target_state = getattr(app_config, "state", None)
         if isinstance(target_state, dict):
             self.install_state(target_state)

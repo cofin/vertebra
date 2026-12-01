@@ -15,7 +15,7 @@ import pytest
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.build.codegen.markers import Parameter
 from vertebra.build.codegen.valibot import ValibotGenerator
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.utils.serializers import encode_json
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -86,7 +86,7 @@ class CredentialEnvelope(msgspec.Struct, rename="camel"):
 
 def test_generated_valibot_uses_encoded_fields_and_initializes_children_first() -> None:
     """Verify Valibot emits child schemas before parents and uses encoded camelCase names."""
-    app = App()
+    app = Vertebra()
 
     @app.post("/check")
     def verify(credential: CredentialEnvelope) -> CredentialEnvelope:
@@ -102,7 +102,7 @@ def test_generated_valibot_uses_encoded_fields_and_initializes_children_first() 
 
 def test_generate_valibot_named_schemas_and_empty_struct() -> None:
     """Verify Valibot emits named schemas, v.InferOutput aliases, and clean empty objects."""
-    app = App()
+    app = Vertebra()
 
     @app.get("/users/{user_id}")
     def get_user(user_id: int) -> User:
@@ -124,7 +124,7 @@ def test_generate_valibot_named_schemas_and_empty_struct() -> None:
 
 def test_generate_valibot_for_dataclass_payload() -> None:
     """Verify Valibot emits schemas for dataclass route payloads."""
-    app = App()
+    app = Vertebra()
 
     @app.post("/payload")
     def create_payload(payload: Payload) -> Payload:
@@ -139,7 +139,7 @@ def test_generate_valibot_for_dataclass_payload() -> None:
 
 def test_generate_valibot_v1_formats_picklist_records_constraints_and_optional_params() -> None:
     """Verify Valibot v1 formats, picklist, records, optional params, and flattened pipe constraints."""
-    app = App()
+    app = Vertebra()
 
     @app.get("/tickets/{ticket_id}")
     def get_ticket(
@@ -176,7 +176,7 @@ def test_generate_valibot_v1_formats_picklist_records_constraints_and_optional_p
 )
 def test_generated_valibot_typechecks_and_parses_msgspec_payloads(tmp_path: Path) -> None:
     """Verify generated Valibot schemas pass tsc --strict and parse real msgspec-encoded payloads."""
-    app = App()
+    app = Vertebra()
 
     @app.get("/tickets/{ticket_id}")
     def get_ticket(

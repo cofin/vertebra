@@ -39,7 +39,7 @@ from vertebra.cli.ai import (
     resolve_app_mcp_core,
     run_mcp_stdio_bridge,
 )
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -299,7 +299,7 @@ def test_vtb_mcp_serve_cli_discovers_app_and_rejects_name(monkeypatch: pytest.Mo
     app_core = MCPCore(config=MCPConfig(server_name="discovered-app-mcp"))
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="discovered-app-mcp")))
     plugin.mcp_service = app_core
-    app = App(plugins=[plugin])
+    app = Vertebra(plugins=[plugin])
 
     async def fake_stdio_runner(service: MCPCore) -> int:
         captured["service"] = service
@@ -308,7 +308,7 @@ def test_vtb_mcp_serve_cli_discovers_app_and_rejects_name(monkeypatch: pytest.Mo
     mod_name = "vertebra_test_serve_mod"
     fake_mod = ModuleType(mod_name)
     fake_mod.__dict__["app"] = app
-    fake_mod.__dict__["plain_app"] = App()
+    fake_mod.__dict__["plain_app"] = Vertebra()
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
     monkeypatch.setattr("vertebra.cli.ai.run_stdio_server", fake_stdio_runner)
 
@@ -334,7 +334,7 @@ def test_resolve_app_mcp_core_variants() -> None:
     assert resolve_app_mcp_core(SimpleNamespace(core=core)) is core
     assert resolve_app_mcp_core(starlette_like) is core
     assert resolve_app_mcp_core(flask_like) is core
-    assert resolve_app_mcp_core(App()) is None
+    assert resolve_app_mcp_core(Vertebra()) is None
 
 
 def test_vtb_mcp_serve_litestar_delegation(monkeypatch: pytest.MonkeyPatch) -> None:

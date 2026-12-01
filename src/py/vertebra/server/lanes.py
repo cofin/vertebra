@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from contextlib import AbstractAsyncContextManager
 
-    from vertebra.framework.di import Container
+    from vertebra.framework.di import DIContext, DIRegistry
     from vertebra.framework.queues.base import QueueService, TaskEnvelope, TaskLane
     from vertebra.framework.queues.scheduler import CronScheduler
 
@@ -91,7 +91,8 @@ class WorkerRunner:
     """Admission-controlled multi-lane worker runner with QueueService integration and lame-duck drain."""
 
     __slots__ = (
-        "_container",
+        "_app_di_context",
+        "_di_registry",
         "_envelope_tasks",
         "_heartbeat_interval_seconds",
         "_in_flight",
@@ -116,7 +117,8 @@ class WorkerRunner:
         lame_duck: LameDuckController | None = None,
         span_exporter: SpanExporter | None = None,
         scheduler: CronScheduler | None = None,
-        container: Container | None = None,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
         heartbeat_interval_seconds: float = 10.0,
         reap_interval_seconds: float = 60.0,
     ) -> None:
@@ -132,7 +134,8 @@ class WorkerRunner:
         self._lame_duck = lame_duck or LameDuckController()
         self._span_exporter = span_exporter
         self._scheduler = scheduler
-        self._container = container
+        self._di_registry = di_registry
+        self._app_di_context = app_di_context
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._reap_interval_seconds = max(0.0, reap_interval_seconds)
         self._last_reap_at: float = 0.0
@@ -166,9 +169,14 @@ class WorkerRunner:
         return self._scheduler
 
     @property
-    def container(self) -> Container | None:
-        """Return the bound Container if configured."""
-        return self._container
+    def di_registry(self) -> DIRegistry | None:
+        """Return the bound DIRegistry if configured."""
+        return self._di_registry
+
+    @property
+    def app_di_context(self) -> DIContext | None:
+        """Return the bound app-scoped DIContext if configured."""
+        return self._app_di_context
 
     @property
     def heartbeat_interval_seconds(self) -> float:
@@ -318,7 +326,9 @@ class WorkerRunner:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            pending = tuple(self._in_flight)
+            pending = tuple(t for t in self._in_flight if not t.done())
+            if not pending:
+                break
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=remaining)
             if any(not t.done() for t in pending):
@@ -620,7 +630,11 @@ class WorkerRunner:
             )
 
         try:
-            await self._queue_service.process_envelope(env, container=self._container)
+            await self._queue_service.process_envelope(
+                env,
+                di_registry=self._di_registry,
+                app_di_context=self._app_di_context,
+            )
             cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
             self._metrics[resolved_key] = LaneMetrics(
                 queue_name=cur.queue_name,

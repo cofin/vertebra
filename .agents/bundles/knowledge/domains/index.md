@@ -23,6 +23,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [Python Server, Worker Loop & Protocol Adapters Domain](server/worker-and-protocols.md) — Worker lifecycle, event-loop pools, dispatch planning, ASGI/RSGI/WSGI adapters, cgroup sizing, and ZPages diagnostics.
 - [Multi-Lane Worker Runner](server/worker-lanes.md) — Priority queue lane configuration, job resolution, oneshot execution, and `vtb workers run`.
 - [Server Runtime Limitations](server/server-runtime-limitations.md) — Mid-stream error termination, slow-client SHM backpressure, disconnect visibility, and shared `libpython` checks.
+- [Native Dispatch Guard and Exception Handling Limitations](server/dispatch-and-runtime-logging-limitations.md) — Guard binding, `before_send` coverage, exception policy routing, Rust access log, and startup exit-code caveats.
 
 ## IPC & HTTP (`ipc/`, `http/`)
 
@@ -52,6 +53,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [Google Cloud BigQuery & Spanner Native Drivers](data/gcp-bigquery-and-spanner-drivers.md) — Standalone free-threaded BigQuery and Spanner wheels, Arrow SHM framing, object-store staging, and agent tool providers.
 - [Native Pipelines, Change Feeds, Tenant Predicates & DataFusion](data/query-pipeline-cdc-and-tenancy.md) — Pipelined execution protocols, CDC change feeds, ANSI tenant predicates, and embedded DataFusion queries.
 - [Logging, Trace Context, SQL Trace Propagation & GenAI Metrics](telemetry/logging-tracing-and-genai.md) — Async Rust log core, W3C trace context, span export, SQL trace comments, GenAI metrics, and client telemetry.
+- [Logging Formatter and Telemetry Handler Limitations](telemetry/logging-limitations.md) — CLI formatter, root logger bootstrap, `[tool.vertebra.logging]` resolution, and `LogHandler` traceback caveats.
 - [Framework Extensions: Litestar, Starlette, FastAPI, Flask, and Django](extensions/litestar.md) — Host-framework plugins, route compilers, middleware offloads, fastpaths, channels/stores, and native Django database backends.
 - [SQLSpec, Advanced Alchemy & SQLAlchemy Dialect Extensions](extensions/sqlspec-alchemy-and-dialects.md) — Native SHM SQLSpec adapters, universal broker proxies, cache regions, SQLAlchemy `+vtb` dialects, column types, and Alembic hooks.
 - [SQLSpec Adapter, Proxy & Store Limitations](extensions/sqlspec-limitations.md) — Cached-statement executor rules, nested schema defaults, data dictionary bases, Oracle sessionless gaps, session resets, and ADK/storage caveats.

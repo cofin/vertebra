@@ -15,10 +15,10 @@ use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMI
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
 use crate::asgi::{
-    BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW, FlushedProtocolResponse,
-    LoopExecutionMode, PreparedRawBody, ProtocolFinalizer, classify_loop_mode,
-    collect_batch_targets, encode_py_headers_into, log_app_exception, mark_immortal_if_supported,
-    spawn_stepped_coroutine,
+    AppExceptionContext, BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW,
+    FlushedProtocolResponse, LoopExecutionMode, PreparedRawBody, ProtocolFinalizer,
+    classify_loop_mode, collect_batch_targets, encode_py_headers_into, log_app_exception,
+    mark_immortal_if_supported, spawn_stepped_coroutine,
 };
 use crate::file_io::read_file_range_sync;
 use crate::response::Response;
@@ -280,6 +280,18 @@ pub struct RsgiHttpProtocol {
 }
 
 impl RsgiHttpProtocol {
+    /// Borrow method, path, and request id for error logging without allocating.
+    pub(crate) fn error_context(&self) -> (Option<&'static str>, Option<&str>, u64) {
+        match &self.body_source {
+            RsgiBodySource::Snapshot { batch, index } => (
+                Some(batch.node(*index).method_name()),
+                Some(batch.path(*index)),
+                self.request_id,
+            ),
+            RsgiBodySource::Owned(_) => (None, None, self.request_id),
+        }
+    }
+
     pub fn new(request_body: Bytes, request_id: u64) -> Self {
         Self {
             body_source: RsgiBodySource::Owned(request_body),
@@ -1131,7 +1143,16 @@ fn drive_rsgi_targets_inline(
         let coro = match call_res {
             Ok(c) => c,
             Err(err) => {
-                log_app_exception(py, "RSGI", &err);
+                log_app_exception(
+                    py,
+                    "RSGI",
+                    &err,
+                    AppExceptionContext {
+                        method: Some(snap.node(idx).method_name()),
+                        path: Some(snap.path(idx)),
+                        request_id: Some(snap.node(idx).correlation_id),
+                    },
+                );
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
                     ready_responses.push(err_resp);
                 }
@@ -1168,7 +1189,16 @@ fn drive_rsgi_targets_inline(
             }
             ffi::PySendResult::PYGEN_ERROR => {
                 let err = PyErr::fetch(py);
-                log_app_exception(py, "RSGI", &err);
+                log_app_exception(
+                    py,
+                    "RSGI",
+                    &err,
+                    AppExceptionContext {
+                        method: Some(snap.node(idx).method_name()),
+                        path: Some(snap.path(idx)),
+                        request_id: Some(snap.node(idx).correlation_id),
+                    },
+                );
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
                     ready_responses.push(err_resp);
                 }

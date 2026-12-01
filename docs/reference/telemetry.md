@@ -105,6 +105,10 @@ Model metrics record duration, time to first chunk, and reported token usage. Tr
 
 ## Structured Logging
 
+`LogHandler` writes one JSON object per record with `timestamp`, `level`, `logger`, and `message` fields, plus `trace_id` and `span_id` when a span is active. A record logged with `exc_info` adds an `"exception"` field that holds the formatted traceback. A record logged with `stack_info` adds a `"stack_info"` field that holds the formatted stack.
+
+The `[tool.vertebra.logging]` table in `pyproject.toml` configures `vtb run`, `vtb dev`, and `LoggingConfig.from_pyproject`. See [Logging](../getting-started/configuration.md#logging) for the keys and the override order.
+
 ::: vertebra.telemetry.logger.LoggingConfig
     options:
       heading_level: 4

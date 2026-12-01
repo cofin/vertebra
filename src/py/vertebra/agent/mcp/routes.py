@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.auth import MCPAuthPolicy
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
 
 __all__ = [
     "CACHEABLE_METHODS",
@@ -157,7 +157,7 @@ class MCPHttpHandler:
         self.config: MCPConfig = service.config
         self.bindings = bindings or MCPBindingsConfig()
         self._discovery: dict[str, DiscoveryDocument] = {}
-        self._app: App | None = None
+        self._app: Vertebra | None = None
         self._well_known_document: DiscoveryDocument | None = None
         self._webmcp_document: DiscoveryDocument | None = None
         self._path = "/" + self.config.path.strip("/")
@@ -311,7 +311,7 @@ class MCPHttpHandler:
             metadata=transport_metadata,
         )
 
-    def mount(self, app: App, *, identity_source: IdentitySource | None = None) -> None:
+    def mount(self, app: Vertebra, *, identity_source: IdentitySource | None = None) -> None:
         """Mount Streamable HTTP, optional static metadata, and independent public manifests."""
         self.service.validate()
         self.service.mark_native_mount()

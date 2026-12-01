@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import inspect
 import logging
 import os
 import secrets
@@ -277,6 +278,31 @@ class DatabaseRegistry:
             driver = self._build_sync_driver(config)
             self._sync_drivers[name] = driver
             return driver
+
+    async def aclose(self) -> None:
+        """Snapshot and clear cached alias drivers under the lock, then close them outside the lock."""
+        with self._lock:
+            drivers: list[Any] = [*self._drivers.values(), *self._sync_drivers.values()]
+            self._drivers.clear()
+            self._sync_drivers.clear()
+        closed_ids: set[int] = set()
+        first_error: Exception | None = None
+        for driver in drivers:
+            driver_id = id(driver)
+            if driver_id in closed_ids:
+                continue
+            closed_ids.add(driver_id)
+            close_fn = getattr(driver, "aclose", None) or getattr(driver, "close", None)
+            if callable(close_fn):
+                try:
+                    result = close_fn()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
 
     @overload
     def get_dialer(

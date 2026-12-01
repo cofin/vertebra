@@ -1,0 +1,422 @@
+"""Runtime-checkable plugin protocols, registry, and default msgspec DI plugin.
+
+Defines the six Litestar-parity plugin protocols (init, CLI, receive-route,
+serialization, DI, and OpenAPI schema), the immutable ``PluginRegistry`` bucketed
+container, ``FieldDefinition``, and ``MsgspecDIPlugin``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+from collections.abc import Iterator, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Protocol,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+    overload,
+    runtime_checkable,
+)
+
+import msgspec
+
+from vertebra.typing import Empty
+from vertebra.utils.serializers import schema_components
+
+if TYPE_CHECKING:
+    import click
+
+    from vertebra.framework._config import AppConfig
+    from vertebra.framework._router import Route
+
+__all__ = (
+    "CLIPlugin",
+    "CLIPluginProtocol",
+    "DIPlugin",
+    "FieldDefinition",
+    "InitPlugin",
+    "InitPluginProtocol",
+    "MsgspecDIPlugin",
+    "OpenAPISchemaPlugin",
+    "PluginProtocol",
+    "PluginRegistry",
+    "ReceiveRoutePlugin",
+    "SerializationPlugin",
+)
+
+
+class FieldDefinition(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Normalized description of a typed parameter or model field annotation."""
+
+    annotation: Any
+    name: str = ""
+    default: Any = Empty
+    metadata: tuple[Any, ...] = ()
+    origin: Any = None
+    args: tuple[Any, ...] = ()
+
+    @classmethod
+    def from_annotation(
+        cls,
+        annotation: Any,
+        *,
+        name: str = "",
+        default: Any = Empty,
+    ) -> FieldDefinition:
+        """Build a ``FieldDefinition`` after unwrapping ``typing.Annotated`` layers."""
+        unwrapped = annotation
+        collected_metadata: list[Any] = []
+        while get_origin(unwrapped) is Annotated:
+            annotated_args = get_args(unwrapped)
+            if not annotated_args:
+                break
+            unwrapped = annotated_args[0]
+            collected_metadata.extend(annotated_args[1:])
+        return cls(
+            annotation=unwrapped,
+            name=name,
+            default=default,
+            metadata=tuple(collected_metadata),
+            origin=get_origin(unwrapped),
+            args=get_args(unwrapped),
+        )
+
+
+@runtime_checkable
+class InitPluginProtocol(Protocol):
+    """Protocol for plugins that customize ``AppConfig`` prior to application freeze."""
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Mutate or replace ``app_config`` during application initialization."""
+        ...
+
+
+class InitPlugin(InitPluginProtocol):
+    """Base class for plugins that hook into ``AppConfig`` initialization."""
+
+    __slots__ = ()
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Return ``app_config`` unchanged by default."""
+        return app_config
+
+
+@runtime_checkable
+class CLIPluginProtocol(Protocol):
+    """Protocol implemented by plugins that contribute subcommands or overrides to the CLI."""
+
+    def on_cli_init(self, cli: click.Group) -> None:
+        """Register plugin subcommands or options on the root Click group."""
+        ...
+
+
+class CLIPlugin(CLIPluginProtocol):
+    """Base class for plugins that extend the Vertebra CLI and server lifespan."""
+
+    __slots__ = ()
+
+    def on_cli_init(self, cli: click.Group) -> None:
+        """Register or override commands on the root Click group."""
+        _ = cli
+
+    @contextlib.contextmanager
+    def server_lifespan(self, app: Any) -> Iterator[None]:
+        """Wrap the supervised server lifecycle around ``app``."""
+        _ = app
+        yield
+
+
+@runtime_checkable
+class ReceiveRoutePlugin(Protocol):
+    """Protocol for plugins notified as each route is registered on an application."""
+
+    def receive_route(self, route: Route) -> None:
+        """Observe or record a route attached to the application."""
+        ...
+
+
+@runtime_checkable
+class SerializationPlugin(Protocol):
+    """Protocol for plugins supplying serialization DTOs or codecs for custom types."""
+
+    def supports_type(self, field_definition: Any) -> bool:
+        """Return True when this plugin handles serialization for ``field_definition``."""
+        ...
+
+    def create_dto_for_type(self, field_definition: Any) -> Any:
+        """Return the DTO or codec target for ``field_definition``."""
+        ...
+
+
+@runtime_checkable
+class DIPlugin(Protocol):
+    """Protocol for plugins synthesizing typed initializer signatures for dependency injection."""
+
+    def has_typed_init(self, type_: Any) -> bool:
+        """Return True when this plugin can inspect ``type_`` as an injectable initializer."""
+        ...
+
+    def get_typed_init(self, type_: Any) -> tuple[inspect.Signature, dict[str, Any]]:
+        """Return the synthesized ``inspect.Signature`` and resolved type hints for ``type_``."""
+        ...
+
+
+@runtime_checkable
+class OpenAPISchemaPlugin(Protocol):
+    """Protocol for plugins generating OpenAPI JSON Schema dictionaries for custom fields."""
+
+    def is_plugin_supported_field(self, field_definition: Any) -> bool:
+        """Return True when this plugin generates an OpenAPI schema for ``field_definition``."""
+        ...
+
+    def to_openapi_schema(self, field_definition: Any, schema_creator: Any = None) -> dict[str, Any]:
+        """Build and return an OpenAPI JSON Schema dictionary for ``field_definition``."""
+        ...
+
+
+type PluginProtocol = (
+    InitPluginProtocol | CLIPluginProtocol | ReceiveRoutePlugin | SerializationPlugin | DIPlugin | OpenAPISchemaPlugin
+)
+
+
+class PluginRegistry:
+    """Immutable bucketed registry of application plugins."""
+
+    __slots__ = (
+        "_cli",
+        "_di",
+        "_init",
+        "_openapi",
+        "_plugins",
+        "_receive_route",
+        "_serialization",
+    )
+
+    def __init__(self, plugins: Sequence[Any] = ()) -> None:
+        """Deduplicate plugin instances by object identity and bucket them by protocol."""
+        seen_ids: set[int] = set()
+        unique_plugins: list[Any] = []
+        init_plugins: list[InitPluginProtocol] = []
+        cli_plugins: list[CLIPluginProtocol] = []
+        receive_route_plugins: list[ReceiveRoutePlugin] = []
+        serialization_plugins: list[SerializationPlugin] = []
+        di_plugins: list[DIPlugin] = []
+        openapi_plugins: list[OpenAPISchemaPlugin] = []
+
+        for plugin in plugins:
+            plugin_id = id(plugin)
+            if plugin_id in seen_ids:
+                continue
+            seen_ids.add(plugin_id)
+            unique_plugins.append(plugin)
+            if isinstance(plugin, InitPluginProtocol):
+                init_plugins.append(plugin)
+            if isinstance(plugin, CLIPluginProtocol):
+                cli_plugins.append(plugin)
+            if isinstance(plugin, ReceiveRoutePlugin):
+                receive_route_plugins.append(plugin)
+            if isinstance(plugin, SerializationPlugin):
+                serialization_plugins.append(plugin)
+            if isinstance(plugin, DIPlugin):
+                di_plugins.append(plugin)
+            if isinstance(plugin, OpenAPISchemaPlugin):
+                openapi_plugins.append(plugin)
+
+        self._plugins = tuple(unique_plugins)
+        self._init = tuple(init_plugins)
+        self._cli = tuple(cli_plugins)
+        self._receive_route = tuple(receive_route_plugins)
+        self._serialization = tuple(serialization_plugins)
+        self._di = tuple(di_plugins)
+        self._openapi = tuple(openapi_plugins)
+
+    @property
+    def plugins(self) -> tuple[Any, ...]:
+        """Return all registered plugins in registration order."""
+        return self._plugins
+
+    @property
+    def init(self) -> tuple[InitPluginProtocol, ...]:
+        """Return registered init plugins."""
+        return self._init
+
+    @property
+    def cli(self) -> tuple[CLIPluginProtocol, ...]:
+        """Return registered CLI plugins."""
+        return self._cli
+
+    @property
+    def receive_route(self) -> tuple[ReceiveRoutePlugin, ...]:
+        """Return registered route observer plugins."""
+        return self._receive_route
+
+    @property
+    def serialization(self) -> tuple[SerializationPlugin, ...]:
+        """Return registered serialization plugins."""
+        return self._serialization
+
+    @property
+    def di(self) -> tuple[DIPlugin, ...]:
+        """Return registered dependency-injection plugins."""
+        return self._di
+
+    @property
+    def openapi(self) -> tuple[OpenAPISchemaPlugin, ...]:
+        """Return registered OpenAPI schema plugins."""
+        return self._openapi
+
+    @overload
+    def get[P](self, plugin: type[P]) -> P: ...
+
+    @overload
+    def get(self, plugin: str) -> Any: ...
+
+    def get(self, plugin: type[Any] | str) -> Any:
+        """Look up a registered plugin by exact class, base class, short name, or qualname."""
+        found = self._find(plugin)
+        if found is Empty:
+            msg = f"Plugin {plugin!r} is not registered"
+            raise KeyError(msg)
+        return found
+
+    def __contains__(self, item: Any) -> bool:
+        """Return True when a plugin instance, class, or registered name is present."""
+        if any(entry is item for entry in self._plugins):
+            return True
+        if isinstance(item, (type, str)):
+            return self._find(item) is not Empty
+        return any(entry == item for entry in self._plugins)
+
+    def __iter__(self) -> Iterator[Any]:
+        """Iterate over registered plugins in registration order."""
+        return iter(self._plugins)
+
+    def __len__(self) -> int:
+        """Return the number of registered plugins."""
+        return len(self._plugins)
+
+    def __bool__(self) -> bool:
+        """Return True when at least one plugin is registered."""
+        return bool(self._plugins)
+
+    def __getitem__(self, index: int) -> Any:
+        """Return the registered plugin at ``index``."""
+        return self._plugins[index]
+
+    def _find(self, plugin: type[Any] | str) -> Any:
+        if isinstance(plugin, str):
+            for entry in self._plugins:
+                entry_cls = type(entry)
+                if f"{entry_cls.__module__}.{entry_cls.__qualname__}" == plugin:
+                    return entry
+            for entry in self._plugins:
+                entry_cls = type(entry)
+                if entry_cls.__qualname__ == plugin or entry_cls.__name__ == plugin:
+                    return entry
+            return Empty
+        for entry in self._plugins:
+            if type(entry) is plugin:
+                return entry
+        for entry in self._plugins:
+            if isinstance(entry, plugin):
+                return entry
+        return Empty
+
+
+class MsgspecDIPlugin(DIPlugin, OpenAPISchemaPlugin, SerializationPlugin):
+    """Built-in plugin integrating ``msgspec.Struct`` with DI, OpenAPI, and serialization."""
+
+    __slots__ = ()
+
+    def has_typed_init(self, type_: Any) -> bool:
+        """Return True when ``type_`` is a concrete ``msgspec.Struct`` subclass."""
+        return isinstance(type_, type) and issubclass(type_, msgspec.Struct) and type_ is not msgspec.Struct
+
+    def get_typed_init(self, type_: Any) -> tuple[inspect.Signature, dict[str, Any]]:
+        """Synthesize an ``inspect.Signature`` and resolved type hints for a ``msgspec.Struct``."""
+        if not self.has_typed_init(type_):
+            msg = f"Expected a msgspec.Struct subclass, got {type_!r}"
+            raise TypeError(msg)
+        struct_fields = msgspec.structs.fields(type_)
+        try:
+            resolved_hints = get_type_hints(type_, include_extras=True)
+        except (NameError, TypeError):
+            resolved_hints = {}
+        native_parameters = inspect.signature(type_).parameters
+        parameters: list[inspect.Parameter] = []
+        type_hints: dict[str, Any] = {}
+        for field_info in struct_fields:
+            annotation = resolved_hints.get(field_info.name, field_info.type)
+            type_hints[field_info.name] = annotation
+            if field_info.default is not msgspec.NODEFAULT:
+                default: Any = field_info.default
+            elif field_info.default_factory is not msgspec.NODEFAULT:
+                default = Empty
+            else:
+                default = inspect.Parameter.empty
+            native_param = native_parameters.get(field_info.name)
+            kind = native_param.kind if native_param is not None else inspect.Parameter.POSITIONAL_OR_KEYWORD
+            parameters.append(
+                inspect.Parameter(
+                    name=field_info.name,
+                    kind=kind,
+                    default=default,
+                    annotation=annotation,
+                )
+            )
+        return inspect.Signature(parameters=parameters), type_hints
+
+    def is_plugin_supported_field(self, field_definition: Any) -> bool:
+        """Return True when ``field_definition`` resolves to a ``msgspec.Struct`` subclass."""
+        return self.has_typed_init(self._unwrap_field_type(field_definition))
+
+    def to_openapi_schema(self, field_definition: Any, schema_creator: Any = None) -> dict[str, Any]:
+        """Build an OpenAPI JSON Schema dictionary for a ``msgspec.Struct`` field or type."""
+        struct_type = self._unwrap_field_type(field_definition)
+        if not self.has_typed_init(struct_type):
+            msg = f"Expected a msgspec.Struct subclass, got {struct_type!r}"
+            raise TypeError(msg)
+        ref_template = "#/components/schemas/{name}" if schema_creator is not None else "#/$defs/{name}"
+        schemas, components = schema_components((struct_type,), ref_template=ref_template)
+        root_key: str | None = None
+        if schemas:
+            ref_value = schemas[0].get("$ref")
+            if isinstance(ref_value, str):
+                root_key = ref_value.rsplit("/", 1)[-1]
+        if root_key is None or root_key not in components:
+            root_key = getattr(struct_type, "__name__", None)
+        if root_key is not None and root_key in components:
+            schema = dict(components[root_key])
+            if schema_creator is None:
+                nested = {name: dict(definition) for name, definition in components.items() if name != root_key}
+                if nested:
+                    schema["$defs"] = nested
+            return schema
+        return dict(schemas[0]) if schemas else {"type": "object"}
+
+    def supports_type(self, field_definition: Any) -> bool:
+        """Return True when ``field_definition`` resolves to a ``msgspec.Struct`` subclass."""
+        return self.has_typed_init(self._unwrap_field_type(field_definition))
+
+    def create_dto_for_type(self, field_definition: Any) -> type[msgspec.Struct]:
+        """Return the unwrapped ``msgspec.Struct`` class for ``field_definition``."""
+        struct_type = self._unwrap_field_type(field_definition)
+        if not self.has_typed_init(struct_type):
+            msg = f"Expected a msgspec.Struct subclass, got {struct_type!r}"
+            raise TypeError(msg)
+        return cast("type[msgspec.Struct]", struct_type)
+
+    @staticmethod
+    def _unwrap_field_type(field_definition: Any) -> Any:
+        candidate = field_definition.annotation if isinstance(field_definition, FieldDefinition) else field_definition
+        while get_origin(candidate) is Annotated:
+            annotated_args = get_args(candidate)
+            if not annotated_args:
+                break
+            candidate = annotated_args[0]
+        return candidate

@@ -433,9 +433,9 @@ def test_server_neutral_modules_import_without_host_frameworks() -> None:
 
 
 def _typed_route_app(seen: list[tuple[Any, ...]]) -> Any:
-    from vertebra.framework import App
+    from vertebra.framework import Vertebra
 
-    app = App()
+    app = Vertebra()
 
     @app.get("/orgs/{org_id:int}/items/{item_id:uuid}")
     def item(org_id: int, item_id: UUID) -> bytes:
@@ -494,10 +494,10 @@ def test_router_path_params_bind_like_the_python_split(template: str, path: str,
 def test_router_path_params_raise_the_same_conversion_error() -> None:
     """A value the converter rejects fails the same way whether it came from the router or the path."""
     from vertebra._vertebra import Request
-    from vertebra.framework import App
+    from vertebra.framework import Vertebra
     from vertebra.server._dispatch import compile_handler_spec
 
-    app = App()
+    app = Vertebra()
 
     @app.get("/items/{item_id:int}")
     def item(item_id: int) -> bytes:

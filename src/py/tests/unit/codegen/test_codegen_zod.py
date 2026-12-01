@@ -10,7 +10,7 @@ import msgspec
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.build.codegen._typescript import TypeScriptGenerator
 from vertebra.build.codegen.zod import ZodGenerator
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 
 
 class User(msgspec.Struct):
@@ -50,7 +50,7 @@ class CredentialEnvelope(msgspec.Struct, rename="camel"):
 
 
 def test_generated_validation_uses_encoded_fields_and_initializes_children_first() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.post("/check")
     def verify(credential: CredentialEnvelope) -> CredentialEnvelope:
@@ -67,7 +67,7 @@ def test_generated_validation_uses_encoded_fields_and_initializes_children_first
 
 
 def test_generate_zod_named_schemas() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/users/{user_id}")
     def get_user(user_id: int) -> User:
@@ -83,7 +83,7 @@ def test_generate_zod_named_schemas() -> None:
 
 
 def test_generate_zod_for_dataclass_payload() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.post("/payload")
     def create_payload(payload: Payload) -> Payload:
@@ -99,7 +99,7 @@ def test_generate_zod_for_dataclass_payload() -> None:
 
 def test_generate_zod_4_formats_enums_records_and_optional_params() -> None:
     """Formatted scalars, enums, records, and defaulted parameters use the Zod 4 API."""
-    app = App()
+    app = Vertebra()
 
     @app.get("/tickets/{ticket_id}")
     def get_ticket(ticket_id: int, verbose: bool = False) -> Ticket:

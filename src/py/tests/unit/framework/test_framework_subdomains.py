@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
@@ -15,10 +16,19 @@ import pytest
 from vertebra._vertebra import Response
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
-from vertebra.framework._app import App, _make_handler_id
+from vertebra.framework._app import Vertebra, _make_handler_id
 from vertebra.framework.asyncapi import AsyncAPISpecBuilder, AsyncChannelDef
-from vertebra.framework.channels import ChannelBus
-from vertebra.framework.di import Container, DependencyGraph, Inject, Provide
+from vertebra.framework.autowire import AutowireConfig, AutowireLoader, AutowirePlugin
+from vertebra.framework.channels import ChannelBus, ChannelsBackend, ChannelsPlugin
+from vertebra.framework.di import (
+    CircularDependencyError,
+    Dependency,
+    DIContext,
+    DIRegistry,
+    NamedDependency,
+    Provider,
+    TypeDependency,
+)
 from vertebra.framework.email import EmailConfig, EmailMessage, EmailService
 from vertebra.framework.htmx import HTMXRequest, HTMXResponse
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
@@ -40,7 +50,9 @@ from vertebra.framework.security import (
     Principal,
     RateLimitConfig,
     RateLimiter,
+    SecurityConfig,
     SecurityContext,
+    SecurityPlugin,
     requires_capability,
     requires_role,
     requires_scope,
@@ -64,7 +76,7 @@ class ItemSchema(msgspec.Struct, frozen=True, gc=False):
 
 @pytest.mark.anyio
 async def test_di_container_topological_resolution_and_cycle_detection() -> None:
-    """Verify DependencyGraph topological compilation, singleton/request scopes, and cycle detection."""
+    """Verify DIRegistry topological compilation, app/request scopes, and cycle detection."""
     calls = 0
 
     def provide_config() -> dict[str, str]:
@@ -72,31 +84,40 @@ async def test_di_container_topological_resolution_and_cycle_detection() -> None
         calls += 1
         return {"env": "prod"}
 
-    async def provide_service(config: dict[str, str]) -> str:
+    async def provide_service(config: NamedDependency[dict[str, str]]) -> str:
         return f"svc:{config['env']}"
 
-    graph = DependencyGraph(
+    registry = DIRegistry(
         {
-            "config": Provide(provide_config, scope="singleton"),
-            "service": Provide(provide_service, scope="request"),
+            "config": Provider(provide_config, key="config", scope="app"),
+            "service": Provider(provide_service, key="service", scope="request"),
         }
-    )
-    assert graph.topological_order == ("config", "service")
-    container = Container(graph)
-    assert await container.resolve("service") == "svc:prod"
-    assert await container.resolve("service") == "svc:prod"
+    ).freeze()
+    assert registry.topological_order == ("config", "service")
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx) as req_ctx,
+    ):
+        assert await req_ctx.solve("service") == "svc:prod"
+        assert await req_ctx.solve("service") == "svc:prod"
     assert calls == 1
 
-    cycle_graph = DependencyGraph()
-    cycle_graph.register("a", lambda b: b)
-    cycle_graph.register("b", lambda a: a)
-    with pytest.raises(ValueError, match="Circular dependency"):
-        cycle_graph.compile()
+    def provide_a(b: NamedDependency[Any]) -> Any:
+        return b
+
+    def provide_b(a: NamedDependency[Any]) -> Any:
+        return a
+
+    cycle_registry = DIRegistry()
+    cycle_registry.register(Provider(provide_a, key="a", scope="handler"))
+    cycle_registry.register(Provider(provide_b, key="b", scope="handler"))
+    with pytest.raises(CircularDependencyError, match="Circular dependency"):
+        cycle_registry.freeze()
 
 
 @pytest.mark.anyio
 async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None:
-    """Verify type-indexed DI resolution, Inject markers, sync/async generator teardown, and transient scope."""
+    """Verify type-indexed DI resolution, Dependency markers, sync/async generator teardown, and uncached providers."""
     events: list[str] = []
 
     class DbConfig(msgspec.Struct, frozen=True, gc=False):
@@ -110,14 +131,14 @@ async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None
         def __init__(self, dsn: str) -> None:
             self.dsn = dsn
 
-    def provide_sync_session(cfg: Annotated[DbConfig, Inject("replica_cfg")]) -> Iterator[SyncSession]:
+    def provide_sync_session(cfg: Annotated[DbConfig, Dependency("replica_cfg")]) -> Iterator[SyncSession]:
         events.append("sync_enter")
         try:
             yield SyncSession(cfg.dsn)
         finally:
             events.append("sync_exit")
 
-    async def provide_async_session(cfg: DbConfig) -> AsyncIterator[AsyncSession]:
+    async def provide_async_session(cfg: TypeDependency[DbConfig]) -> AsyncIterator[AsyncSession]:
         events.append("async_enter")
         try:
             yield AsyncSession(cfg.dsn)
@@ -126,52 +147,61 @@ async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None
 
     counter = 0
 
-    def provide_transient_id() -> int:
+    def provide_uncached_id() -> int:
         nonlocal counter
         counter += 1
         return counter
 
-    container = Container(
-        {
-            "cfg": DbConfig(dsn="postgres://primary"),
-            "replica_cfg": DbConfig(dsn="postgres://replica"),
-            "sync_session": provide_sync_session,
-            "async_session": provide_async_session,
-            "transient_id": Provide(provide_transient_id, scope="transient"),
-        }
-    )
+    registry = DIRegistry(
+        [
+            Provider.value(DbConfig(dsn="postgres://primary"), key=DbConfig, scope="app"),
+            Provider.value(DbConfig(dsn="postgres://replica"), key="replica_cfg", scope="app"),
+            Provider(provide_sync_session, key=SyncSession, kind="type", scope="request"),
+            Provider(provide_async_session, key=AsyncSession, kind="type", scope="request"),
+            Provider(provide_uncached_id, key="uncached_id", scope="request", use_cache=False),
+        ]
+    ).freeze()
 
-    with container.scope() as sync_scope:
-        s1 = sync_scope.resolve_sync(SyncSession)
-        s2 = sync_scope.resolve_sync("sync_session")
+    with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx) as sync_scope,
+    ):
+        s1 = sync_scope.solve_sync(SyncSession)
+        s2 = sync_scope.solve_sync(SyncSession)
         assert s1 is s2
         assert s1.dsn == "postgres://replica"
-        t1 = sync_scope.resolve_sync("transient_id")
-        t2 = sync_scope.resolve_sync("transient_id")
+        t1 = sync_scope.solve_sync("uncached_id")
+        t2 = sync_scope.solve_sync("uncached_id")
         assert (t1, t2) == (1, 2)
         assert "sync_exit" not in events
     assert events == ["sync_enter", "sync_exit"]
 
     events.clear()
-    async with container.scope() as async_scope:
-        a1 = await async_scope.resolve(AsyncSession)
-        a2 = await async_scope.resolve("async_session")
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx) as async_scope,
+    ):
+        a1 = await async_scope.solve(AsyncSession)
+        a2 = await async_scope.solve(AsyncSession)
         assert a1 is a2
+        assert a1.dsn == "postgres://primary"
         assert "async_exit" not in events
     assert events == ["async_enter", "async_exit"]
 
     rpc = ProcedureRouter(
-        dependencies={"primary": DbConfig(dsn="postgres://rpc-primary")},
-        container=container,
+        dependencies={
+            "primary": Provider.value(DbConfig(dsn="postgres://rpc-primary"), key="primary", scope="request")
+        },
+        di_registry=registry,
     )
 
     @rpc.query()
-    async def read_dsn(cfg: Annotated[DbConfig, Inject("primary")]) -> str:
+    async def read_dsn(cfg: Annotated[DbConfig, Dependency("primary")]) -> str:
         return cfg.dsn
 
     assert isinstance(read_dsn, Procedure)
     assert await rpc.call("read_dsn") == "postgres://rpc-primary"
-    await container.aclose()
+    await rpc.aclose()
 
 
 def test_security_principal_and_guards() -> None:
@@ -353,8 +383,8 @@ def test_guard_requires_and_security_middleware() -> None:
 
 @pytest.mark.parametrize("docs_path", ["/docs", "/swagger"])
 def test_openapi_spec_builder_from_app_and_enable_docs(docs_path: str) -> None:
-    """Verify OpenAPISpecBuilder.from_app route inspection and App.enable_docs route handlers."""
-    app = App()
+    """Verify OpenAPISpecBuilder.from_app route inspection and Vertebra.enable_docs route handlers."""
+    app = Vertebra()
 
     @app.get("/items")
     def list_items() -> ItemSchema:
@@ -561,3 +591,202 @@ async def test_base_native_kv_store_l1_lru_eviction_and_zero_disable() -> None:
     assert len(disabled._l1_cache) == 0
     assert await disabled.get("ephemeral") is None
     assert len(disabled._l1_cache) == 0
+
+
+@pytest.mark.anyio
+async def test_autowire_plugin_discovers_controllers_and_services(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AutowirePlugin scans domain packages, mounts controllers, and registers snake_case services."""
+    pkg_name = f"aw_domain_{uuid.uuid4().hex[:8]}"
+    pkg_dir = tmp_path / pkg_name
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "items.py").write_text(
+        "\n".join(
+            [
+                "from vertebra.framework._router import Controller, get",
+                "",
+                "class SampleService:",
+                "    def label(self) -> str:",
+                "        return 'sample-ok'",
+                "",
+                "class SampleController(Controller):",
+                "    path = '/sample'",
+                "",
+                "    @get('/items')",
+                "    def list_items(self) -> list[str]:",
+                "        return ['a', 'b']",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        plugin = AutowirePlugin(AutowireConfig(domain_packages=(pkg_name,)))
+        app = Vertebra(plugins=[plugin])
+
+        assert plugin in app.plugins.init
+        assert app.plugins.get(AutowirePlugin) is plugin
+        assert app.state["autowire_loader"] is plugin.loader
+        assert isinstance(app.state["autowire_loader"], AutowireLoader)
+        assert "/sample/items" in [route.path for route in app.routes]
+        assert len(plugin.loader.services) == 1
+        sample_service_cls = plugin.loader.services[0]
+        assert sample_service_cls in app.dependencies
+        assert app.dependencies[sample_service_cls].scope == "app"
+        assert app.app_di_context is not None
+
+        resolved_service = await app.app_di_context.solve(sample_service_cls)
+        assert resolved_service.label() == "sample-ok"
+
+        custom_sentinel = object()
+        preserved_app = Vertebra(
+            dependencies={sample_service_cls: Provider.value(custom_sentinel, key=sample_service_cls, scope="app")},
+            plugins=[AutowirePlugin(AutowireConfig(domain_packages=(pkg_name,)))],
+        )
+        assert preserved_app.app_di_context is not None
+        assert await preserved_app.app_di_context.solve(sample_service_cls) is custom_sentinel
+    finally:
+        for mod_name in [name for name in sys.modules if name == pkg_name or name.startswith(f"{pkg_name}.")]:
+            sys.modules.pop(mod_name, None)
+
+
+@pytest.mark.parametrize("state_key", ["autowire_loader", "custom_loader"])
+def test_autowire_plugin_empty_domain_packages(state_key: str) -> None:
+    """Verify AutowirePlugin with empty domain_packages initializes cleanly with zero discoveries."""
+    plugin = AutowirePlugin(AutowireConfig(domain_packages=()), state_key=state_key)
+    app = Vertebra(plugins=[plugin])
+
+    assert plugin.config.domain_packages == ()
+    assert plugin.loader.controllers == ()
+    assert plugin.loader.services == ()
+    assert app.state[state_key] is plugin.loader
+    assert plugin in app.plugins.init
+    assert app.plugins.get(AutowirePlugin) is plugin
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("state_key", "dependency_key"),
+    [
+        ("channels", "channels"),
+        ("event_bus", "event_bus"),
+    ],
+)
+async def test_channels_plugin_setup_and_shutdown(state_key: str, dependency_key: str) -> None:
+    """Verify ChannelsPlugin wires ChannelsBackend into state, DI, plugin registry, and shutdown hooks."""
+    plugin = ChannelsPlugin(
+        backend="memory",
+        history=10,
+        state_key=state_key,
+        dependency_key=dependency_key,
+    )
+    app = Vertebra(plugins=[plugin])
+
+    assert plugin in app.plugins.init
+    assert app.plugins.get(ChannelsPlugin) is plugin
+    assert isinstance(app.state[state_key], ChannelsBackend)
+    assert app.state[state_key] is plugin.backend
+    assert dependency_key in app.dependencies
+    assert app.dependencies[dependency_key].scope == "app"
+    assert app.app_di_context is not None
+    assert await app.app_di_context.solve(dependency_key) is plugin.backend
+
+    await plugin.backend.on_startup()
+    await plugin.backend.publish(b"hello", ["orders"])
+    assert await plugin.backend.get_history("orders") == [b"hello"]
+
+    await app.shutdown()
+    assert plugin.backend._running is False
+
+
+@pytest.mark.anyio
+async def test_channels_plugin_preserves_existing_dependency() -> None:
+    """Verify ChannelsPlugin preserves an existing user-defined channels dependency via setdefault."""
+    custom_bus = ChannelBus(history=2)
+    plugin = ChannelsPlugin(backend="memory", history=5)
+    app = Vertebra(
+        dependencies={"channels": Provider.value(custom_bus, key="channels", scope="app")},
+        plugins=[plugin],
+    )
+
+    assert app.app_di_context is not None
+    assert await app.app_di_context.solve("channels") is custom_bus
+    assert app.state["channels"] is plugin.backend
+    await app.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("enable_csrf", "enable_rate_limit"),
+    [
+        (True, True),
+        (False, False),
+        (True, False),
+        (False, True),
+    ],
+)
+async def test_security_plugin_guards_csrf_and_rate_limit(
+    enable_csrf: bool,
+    enable_rate_limit: bool,
+) -> None:
+    """Verify SecurityPlugin attaches guards, optional CSRF/rate-limit primitives, and security_context DI."""
+    admin_guard = requires_role("admin")
+    cfg = SecurityConfig(
+        csrf=CsrfConfig(secret="test-token-placeholder") if enable_csrf else None,
+        rate_limit=RateLimitConfig() if enable_rate_limit else None,
+    )
+    plugin = SecurityPlugin(cfg, guards=[admin_guard])
+    app = Vertebra(plugins=[plugin])
+
+    assert plugin in app.plugins.init
+    assert app.plugins.get(SecurityPlugin) is plugin
+    assert plugin.config is cfg
+    assert app.state["security_config"] is cfg
+    assert app.state["security_plugin"] is plugin
+    assert admin_guard in app.guards
+    assert "security_context" in app.dependencies
+    assert app.dependencies["security_context"].scope == "request"
+
+    async with DIContext(app.di_registry, "request", parent=app.app_di_context) as req_ctx:
+        resolved_ctx = await req_ctx.solve("security_context")
+        resolved_ctx_again = await req_ctx.solve("security_context")
+        assert isinstance(resolved_ctx, SecurityContext)
+        assert resolved_ctx is resolved_ctx_again
+        assert resolved_ctx.is_authenticated is False
+
+    if enable_csrf:
+        assert isinstance(plugin.csrf_middleware, CsrfMiddleware)
+        assert app.state["csrf_middleware"] is plugin.csrf_middleware
+    else:
+        assert plugin.csrf_middleware is None
+        assert "csrf_middleware" not in app.state
+
+    if enable_rate_limit:
+        assert isinstance(plugin.rate_limiter, RateLimiter)
+        assert app.state["rate_limiter"] is plugin.rate_limiter
+    else:
+        assert plugin.rate_limiter is None
+        assert "rate_limiter" not in app.state
+
+
+@pytest.mark.anyio
+async def test_security_plugin_custom_and_preserved_context_provider() -> None:
+    """Verify SecurityPlugin supports custom security_context_provider and respects existing app dependencies."""
+    custom_ctx = SecurityContext(principal=Principal(subject="svc-user", roles=frozenset({"admin"})))
+    plugin_with_provider = SecurityPlugin(security_context_provider=lambda: custom_ctx)
+    app = Vertebra(plugins=[plugin_with_provider])
+    async with DIContext(app.di_registry, "request", parent=app.app_di_context) as req_ctx:
+        assert await req_ctx.solve("security_context") is custom_ctx
+
+    override_ctx = SecurityContext(principal=Principal(subject="override-user"))
+    preserved_app = Vertebra(
+        dependencies={"security_context": Provider(lambda: override_ctx, key="security_context", scope="request")},
+        plugins=[SecurityPlugin()],
+    )
+    async with DIContext(preserved_app.di_registry, "request", parent=preserved_app.app_di_context) as req_ctx:
+        assert await req_ctx.solve("security_context") is override_ctx

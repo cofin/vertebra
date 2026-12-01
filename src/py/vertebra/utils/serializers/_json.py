@@ -10,7 +10,7 @@ import enum
 import threading
 from collections import OrderedDict
 from decimal import Decimal
-from typing import Any, ClassVar, Final, Literal, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload
 
 import msgspec
 from msgspec.json import Decoder, Encoder
@@ -26,6 +26,9 @@ from vertebra.utils.type_guards import (
     is_msgspec_struct,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
 __all__ = (
     "JSONSerializer",
     "convert_date_to_iso",
@@ -33,6 +36,7 @@ __all__ = (
     "decode_json",
     "encode_json",
     "encode_json_bytes",
+    "encode_json_bytes_with_encoders",
     "encode_json_into",
     "encode_json_sorted",
     "format_json",
@@ -125,6 +129,28 @@ def get_default_json_serializer() -> JSONSerializer:
 def encode_json_bytes(data: Any) -> bytes:
     """Encode Python data directly into UTF-8 JSON bytes."""
     return get_default_json_serializer().encode_bytes(data)
+
+
+def encode_json_bytes_with_encoders(
+    data: Any,
+    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+) -> bytes:
+    """Encode Python data into UTF-8 JSON bytes using custom type encoders with default fallback."""
+    if not type_encoders:
+        return encode_json_bytes(data)
+
+    def _enc_hook(value: Any) -> Any:
+        value_type = type(value)
+        encoder = type_encoders.get(value_type)
+        if encoder is not None:
+            return encoder(value)
+        for base in value_type.__mro__[1:]:
+            encoder = type_encoders.get(base)
+            if encoder is not None:
+                return encoder(value)
+        return _normalize_supported_value(value)
+
+    return Encoder(enc_hook=_enc_hook).encode(data)
 
 
 def encode_json_sorted(data: Any) -> bytes:

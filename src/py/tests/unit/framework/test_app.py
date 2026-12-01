@@ -1,9 +1,11 @@
-"""Tests for App route registration, Controller, Router, ProcedureRouter, and handler ID stability."""
+"""Tests for Vertebra container, route registration, plugins, AppConfig, and handler ID stability."""
 
 import asyncio
+import importlib
 import importlib.resources
 import sys
 import time
+from collections.abc import Callable
 from types import ModuleType
 from typing import Annotated, Any
 
@@ -15,21 +17,47 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 import vertebra
 import vertebra.framework as vtb_framework
 from tests.unit._wire import StubRequester, SyncStubRequester, WireResponse, WireServer
-from vertebra._vertebra import HttpResponse, Response
+from vertebra import (
+    AppConfig,
+    CLIPlugin,
+    DIPlugin,
+    InitPlugin,
+    OpenAPISchemaPlugin,
+    PluginRegistry,
+    ReceiveRoutePlugin,
+    SerializationPlugin,
+    Vertebra,
+)
+from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.framework._app import App, HandlerInfo, _make_handler_id
+from vertebra.framework import MsgspecDIPlugin
+from vertebra.framework._app import HandlerInfo, State, _make_handler_id
 from vertebra.framework._router import Controller, Route, Router, get, handler_id, post
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
-from vertebra.framework.di import Inject, Provide
-from vertebra.framework.openapi import OpenAPISpecBuilder
+from vertebra.framework.di import (
+    Dependency,
+    DIContext,
+    DIRegistry,
+    NamedDependency,
+    Provider,
+    TypeDependency,
+    provide,
+)
+from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
+from vertebra.framework.params import Body, FromBody, FromHeader, FromQuery, JSONBody
 from vertebra.framework.procedures import Procedure, ProcedureRouter, query
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
     JWKSConfig,
     JWKSVerifier,
     JWTAuthGuard,
+    PermissionDeniedError,
+    Principal,
     RateLimitGuard,
+    SecurityContext,
 )
+from vertebra.server._discovery import DiscoveryDocument
+from vertebra.server._dispatch import compile_handler_table, dispatch_batch, partition_batch
 from vertebra.utils.serializers import encode_json_bytes
 
 
@@ -54,8 +82,8 @@ def test_handler_id_stability_method_normalized_to_upper() -> None:
 
 
 def test_handler_id_stability_path_normalized_via_app_route() -> None:
-    """Path normalization happens in App._route, not _make_handler_id."""
-    app = App()
+    """Path normalization happens in Vertebra._route, not _make_handler_id."""
+    app = Vertebra()
 
     @app.get("ping")
     def handler() -> str:
@@ -77,7 +105,7 @@ def test_handler_id_stability_routing_module_handler_id_matches() -> None:
 
 
 def test_vertebra_app_route_registration_get_decorator_registers_route() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/ping")
     def ping() -> str:
@@ -89,7 +117,7 @@ def test_vertebra_app_route_registration_get_decorator_registers_route() -> None
 
 
 def test_vertebra_app_route_registration_multiple_methods_on_same_path() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/items")
     def list_items() -> list[Any]:
@@ -105,7 +133,7 @@ def test_vertebra_app_route_registration_multiple_methods_on_same_path() -> None
 
 
 def test_vertebra_app_route_registration_handler_index_populated() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/hello")
     def hello() -> str:
@@ -122,7 +150,7 @@ def test_vertebra_app_route_registration_handler_index_populated() -> None:
 
 def test_vertebra_app_route_registration_handler_index_last_registration_wins() -> None:
     """Duplicate method+path: last registration wins in handler_index."""
-    app = App()
+    app = Vertebra()
 
     @app.get("/x")
     def first() -> str:
@@ -138,7 +166,7 @@ def test_vertebra_app_route_registration_handler_index_last_registration_wins() 
 
 
 def test_vertebra_app_route_registration_handlers_dict_populated() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/test")
     def test_handler() -> str:
@@ -151,7 +179,7 @@ def test_vertebra_app_route_registration_handlers_dict_populated() -> None:
 
 
 def test_vertebra_app_route_registration_mount_records_sub_app() -> None:
-    app = App()
+    app = Vertebra()
     sentinel = object()
     app.mount("/static", sentinel)
     assert len(app.mounts) == 1
@@ -162,7 +190,7 @@ def test_vertebra_app_route_registration_mount_records_sub_app() -> None:
 
 
 def test_vertebra_app_route_registration_mount_with_protocol() -> None:
-    app = App()
+    app = Vertebra()
     sentinel = object()
     app.mount("/api", sentinel, protocol="wsgi")
     prefix, mounted, protocol = app.mounts[0]
@@ -175,7 +203,7 @@ def test_vertebra_app_route_registration_handler_info_is_msgspec_struct() -> Non
 
 @pytest.mark.anyio
 async def test_vertebra_app_route_registration_lifecycle_hooks_delegate_to_inner_app() -> None:
-    app = App()
+    app = Vertebra()
     calls: list[str] = []
 
     @app.on_startup
@@ -215,19 +243,19 @@ class _WidgetController(Controller):
     """Controller testing method-level DI, routes, and RPC procedures."""
 
     path = "/widgets"
-    dependencies = {"repo": Provide(_WidgetRepository, scope="singleton")}
+    dependencies = {"repo": Provider(_WidgetRepository, key="repo", scope="request")}
     tags = ("widgets",)
 
     @get("/{widget_id:int}")
-    def get_widget(self, widget_id: int, repo: _WidgetRepository) -> _WidgetDTO:
+    def get_widget(self, widget_id: int, repo: NamedDependency[_WidgetRepository]) -> _WidgetDTO:
         return repo.fetch(widget_id)
 
     @post("/", status_code=201)
-    def create_widget(self, body: _CreateWidgetPayload, repo: _WidgetRepository) -> _WidgetDTO:
+    def create_widget(self, body: _CreateWidgetPayload, repo: NamedDependency[_WidgetRepository]) -> _WidgetDTO:
         return _WidgetDTO(id=99, title=f"{repo.prefix}:{body.title}", count=body.count)
 
     @query()
-    def inspect_widget(self, widget_id: int, repo: _WidgetRepository) -> _WidgetDTO:
+    def inspect_widget(self, widget_id: int, repo: NamedDependency[_WidgetRepository]) -> _WidgetDTO:
         return repo.fetch(widget_id)
 
 
@@ -236,7 +264,7 @@ class _ConstructorInjectedController(Controller):
 
     path = "/ctor-widgets"
 
-    def __init__(self, repo: _WidgetRepository) -> None:
+    def __init__(self, repo: NamedDependency[_WidgetRepository]) -> None:
         self.repo = repo
 
     @get("/{widget_id:int}")
@@ -249,16 +277,24 @@ class _ConstructorInjectedController(Controller):
 
 
 def test_clean_break_domain_exports_and_absence_of_legacy_defs() -> None:
-    """Verify Route, Controller, Procedure, Provide, and Inject are exported and legacy *Def names are absent."""
+    """Verify Route, Controller, Procedure, and DI v3 symbols are exported and legacy names are absent."""
     assert vertebra.Route is Route
     assert vertebra.Controller is Controller
     assert vertebra.Procedure is Procedure
     assert vertebra.ProcedureRouter is ProcedureRouter
-    assert vertebra.Provide is Provide
-    assert vertebra.Inject is Inject
+    assert vertebra.Provider is Provider
+    assert vertebra.provide is provide
+    assert vertebra.Dependency is Dependency
+    assert vertebra.NamedDependency is NamedDependency
+    assert vertebra.TypeDependency is TypeDependency
+    assert vertebra.DIRegistry is DIRegistry
+    assert vertebra.DIContext is DIContext
     assert vtb_framework.Route is Route
     assert vtb_framework.Controller is Controller
     assert vtb_framework.Procedure is Procedure
+    assert not hasattr(vertebra, "Provide")
+    assert not hasattr(vertebra, "Inject")
+    assert not hasattr(vertebra, "Container")
     assert not hasattr(vertebra, "RouteDef")
     assert not hasattr(vtb_framework, "RouteDef")
     assert not hasattr(vtb_framework.procedures, "ProcedureDef")
@@ -273,10 +309,10 @@ async def test_controller_router_procedure_registration_and_openapi_codegen_filt
     api_router = Router(
         prefix="/api/v1",
         route_handlers=[_WidgetController, _ConstructorInjectedController],
-        dependencies={"repo": _WidgetRepository("API")},
+        dependencies={"repo": Provider.value(_WidgetRepository("API"), key="repo", scope="request")},
         tags=("v1",),
     )
-    app = App(route_handlers=[api_router])
+    app = Vertebra(route_handlers=[api_router])
 
     paths = {r.path: r for r in app.routes}
     assert "/api/v1/widgets/{widget_id:int}" in paths
@@ -306,8 +342,89 @@ async def test_controller_router_procedure_registration_and_openapi_codegen_filt
     assert set(ctor_meta.params.keys()) == {"widget_id"}
 
 
+@pytest.mark.parametrize(
+    "body_mode",
+    ["json_body", "from_body", "body_marker", "plain_struct"],
+)
+def test_openapi_and_route_collector_exclude_di_and_framework_seeds(body_mode: str) -> None:
+    """OpenAPI and RouteCollector exclude explicit DI markers and framework seeds while keeping bodies and params."""
+    app = Vertebra(
+        dependencies={"repo": Provider(_WidgetRepository, key="repo", scope="app")},
+    )
+
+    if body_mode == "json_body":
+
+        @app.post("/items/{item_id:int}")
+        def create_item(
+            item_id: int,
+            repo: NamedDependency[_WidgetRepository],
+            req: Request,
+            state: State,
+            live_app: Vertebra,
+            sec_ctx: SecurityContext,
+            principal: Principal | None,
+            payload: JSONBody[_CreateWidgetPayload],
+            limit: FromQuery[int] = 10,
+            x_trace: FromHeader[str] = "test-token-placeholder",
+        ) -> _WidgetDTO:
+            _ = (req, state, live_app, sec_ctx, principal, limit, x_trace)
+            return _WidgetDTO(id=item_id, title=f"{repo.prefix}:{payload.title}", count=payload.count)
+    elif body_mode == "from_body":
+
+        @app.post("/items/{item_id:int}")
+        def create_item(
+            item_id: int,
+            repo: NamedDependency[_WidgetRepository],
+            req: Request,
+            payload: FromBody[_CreateWidgetPayload],
+            limit: FromQuery[int] = 10,
+            x_trace: FromHeader[str] = "test-token-placeholder",
+        ) -> _WidgetDTO:
+            _ = (req, limit, x_trace)
+            return _WidgetDTO(id=item_id, title=f"{repo.prefix}:{payload.title}", count=payload.count)
+    elif body_mode == "body_marker":
+
+        @app.post("/items/{item_id:int}")
+        def create_item(
+            item_id: int,
+            repo: NamedDependency[_WidgetRepository],
+            req: Request,
+            payload: Annotated[_CreateWidgetPayload, Body()],
+            limit: FromQuery[int] = 10,
+            x_trace: FromHeader[str] = "test-token-placeholder",
+        ) -> _WidgetDTO:
+            _ = (req, limit, x_trace)
+            return _WidgetDTO(id=item_id, title=f"{repo.prefix}:{payload.title}", count=payload.count)
+    else:
+
+        @app.post("/items/{item_id:int}")
+        def create_item(
+            item_id: int,
+            repo: NamedDependency[_WidgetRepository],
+            req: Request,
+            payload: _CreateWidgetPayload,
+            limit: FromQuery[int] = 10,
+            x_trace: FromHeader[str] = "test-token-placeholder",
+        ) -> _WidgetDTO:
+            _ = (req, limit, x_trace)
+            return _WidgetDTO(id=item_id, title=f"{repo.prefix}:{payload.title}", count=payload.count)
+
+    oa_doc = OpenAPISpecBuilder.from_app(app).build()
+    post_op = oa_doc["paths"]["/items/{item_id:int}"]["post"]
+    assert post_op["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/_CreateWidgetPayload"
+    }
+    assert "_WidgetRepository" not in oa_doc["components"]["schemas"]
+    assert "SecurityContext" not in oa_doc["components"]["schemas"]
+    assert "Principal" not in oa_doc["components"]["schemas"]
+
+    collected = RouteCollector().collect(app)
+    assert len(collected) == 1
+    assert set(collected[0].params.keys()) == {"item_id", "payload", "limit", "x_trace"}
+
+
 def test_autowire_loader_registers_discovered_services_and_controllers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify AutowireLoader.register_all registers discovered Service and Controller classes on App."""
+    """Verify AutowireLoader.register_all registers discovered Service and Controller classes on Vertebra."""
     fake_mod: Any = ModuleType("fake_domain_pkg")
 
     class OrderService:
@@ -318,7 +435,7 @@ def test_autowire_loader_registers_discovered_services_and_controllers(monkeypat
         path = "/orders"
 
         @get("/")
-        def status(self, svc: Annotated[OrderService, Inject()]) -> str:
+        def status(self, svc: TypeDependency[OrderService]) -> str:
             return svc.label()
 
     OrderService.__module__ = "fake_domain_pkg"
@@ -328,23 +445,24 @@ def test_autowire_loader_registers_discovered_services_and_controllers(monkeypat
     monkeypatch.setitem(sys.modules, "fake_domain_pkg", fake_mod)
 
     loader = AutowireLoader(AutowireConfig(domain_packages=("fake_domain_pkg",)))
-    app = App()
+    app = Vertebra()
     controllers, services = loader.register_all(app)
     assert controllers == (OrderController,)
     assert services == (OrderService,)
     assert any(r.path == "/orders" for r in app.routes)
-    assert app.container.resolve_sync(OrderService).label() == "orders-ready"
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(OrderService).label() == "orders-ready"
 
 
 def test_app_debug_flag_and_ensure_dev_welcome_route_unclaimed_root(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify App(debug=True) and VERTEBRA_DEV=1 register the GET / welcome route without mutating app.routes."""
+    """Verify Vertebra(debug=True) and VERTEBRA_DEV=1 register the GET / welcome route without mutating app.routes."""
     monkeypatch.delenv("VERTEBRA_DEV", raising=False)
-    prod_app = App()
+    prod_app = Vertebra()
     assert prod_app.debug is False
     assert prod_app.ensure_dev_welcome_route() is False
     assert _make_handler_id("GET", "/") not in prod_app.handler_index
 
-    dev_app = App(debug=True)
+    dev_app = Vertebra(debug=True)
 
     @dev_app.get("/health")
     def health() -> dict[str, str]:
@@ -374,7 +492,7 @@ def test_app_debug_flag_and_ensure_dev_welcome_route_unclaimed_root(monkeypatch:
     assert "data-endpoint-tester" in html_text
     assert "data-theme-toggle" in html_text
 
-    env_app = App()
+    env_app = Vertebra()
     monkeypatch.setenv("VERTEBRA_DEV", "1")
     assert env_app.ensure_dev_welcome_route() is True
     assert root_id in env_app.handler_index
@@ -385,7 +503,7 @@ def test_app_ensure_dev_welcome_route_respects_user_root_route_and_mount(monkeyp
     monkeypatch.delenv("VERTEBRA_DEV", raising=False)
     root_id = _make_handler_id("GET", "/")
 
-    app_with_root = App(debug=True)
+    app_with_root = Vertebra(debug=True)
 
     @app_with_root.get("/")
     def custom_index() -> str:
@@ -394,12 +512,12 @@ def test_app_ensure_dev_welcome_route_respects_user_root_route_and_mount(monkeyp
     assert app_with_root.ensure_dev_welcome_route() is False
     assert app_with_root._handlers[root_id]() == "custom-home"
 
-    app_with_mount = App(debug=True)
+    app_with_mount = Vertebra(debug=True)
     app_with_mount.mount("/", lambda *_args: None)
     assert app_with_mount.ensure_dev_welcome_route() is False
     assert root_id not in app_with_mount.handler_index
 
-    app_late_route = App(debug=True)
+    app_late_route = Vertebra(debug=True)
     assert app_late_route.ensure_dev_welcome_route() is True
     assert root_id in app_late_route._handlers
 
@@ -410,7 +528,7 @@ def test_app_ensure_dev_welcome_route_respects_user_root_route_and_mount(monkeyp
     assert app_late_route._handlers[root_id]() == "late-home"
     assert app_late_route.ensure_dev_welcome_route() is False
 
-    app_late_post = App(debug=True)
+    app_late_post = Vertebra(debug=True)
     assert app_late_post.ensure_dev_welcome_route() is True
 
     @app_late_post.post("/")
@@ -426,13 +544,13 @@ def test_app_ensure_dev_welcome_route_respects_user_root_route_and_mount(monkeyp
     assert _make_handler_id("POST", "/") in app_late_post._handlers
     assert _make_handler_id("GET", "/health") in app_late_post._handlers
 
-    app_late_any = App(debug=True)
+    app_late_any = Vertebra(debug=True)
     assert app_late_any.ensure_dev_welcome_route() is True
     app_late_any.add_route(Route(method="ANY", path="/", handler=lambda: "any-root"))
     assert root_id not in app_late_any._handlers
     assert app_late_any.ensure_dev_welcome_route() is False
 
-    app_late_mount = App(debug=True)
+    app_late_mount = Vertebra(debug=True)
     assert app_late_mount.ensure_dev_welcome_route() is True
     app_late_mount.mount("/", lambda *_args: None)
     assert root_id not in app_late_mount._handlers
@@ -452,8 +570,8 @@ def test_welcome_page_assets_shipped_in_package_data() -> None:
 
 @pytest.mark.parametrize("docs_path", ["/docs", "/swagger"], ids=["docs", "swagger"])
 def test_app_enable_docs_serves_html_for_docs_routes(docs_path: str) -> None:
-    """Verify App.enable_docs() registers HTML doc routes for /docs and /swagger."""
-    app = App(debug=True)
+    """Verify Vertebra.enable_docs() registers HTML doc routes for /docs and /swagger."""
+    app = Vertebra(debug=True)
     app.enable_docs()
     docs_id = _make_handler_id("GET", docs_path)
     docs_resp = app._handlers[docs_id]()
@@ -471,7 +589,7 @@ def test_welcome_page_renderer_snapshot_and_html_escaping(monkeypatch: pytest.Mo
     monkeypatch.setenv("VERTEBRA_DEV", "1")
 
     welcome_cls = vtb_framework.WelcomePageRenderer
-    app = App(debug=True)
+    app = Vertebra(debug=True)
 
     @app.get("/items", tags=("<script>alert(1)</script>", "core"))
     def list_items() -> list[str]:
@@ -743,3 +861,405 @@ async def test_jwks_verifier_fetch_failures_and_guards() -> None:
     assert principal.scopes == ("items:read",)
     with pytest.raises(ValueError):
         guard.verify_header("Bearer test-token-placeholder")
+
+
+@pytest.mark.parametrize("module_name", ["vertebra", "vertebra.framework", "vertebra.framework._app"])
+def test_clean_rename_and_zero_app_alias(module_name: str) -> None:
+    """Verify App alias is removed from every public and internal namespace while Vertebra is exported."""
+    mod = importlib.import_module(module_name)
+    assert hasattr(mod, "App") is False
+    assert "App" not in getattr(mod, "__all__", ())
+    assert mod.Vertebra is Vertebra
+
+    with pytest.raises(ImportError):
+        exec(f"from {module_name} import App", {})
+
+
+@pytest.mark.parametrize(
+    ("symbol_name", "expected_obj"),
+    [
+        ("Vertebra", Vertebra),
+        ("AppConfig", AppConfig),
+        ("PluginRegistry", PluginRegistry),
+        ("InitPlugin", InitPlugin),
+        ("CLIPlugin", CLIPlugin),
+        ("ReceiveRoutePlugin", ReceiveRoutePlugin),
+        ("SerializationPlugin", SerializationPlugin),
+        ("DIPlugin", DIPlugin),
+        ("OpenAPISchemaPlugin", OpenAPISchemaPlugin),
+    ],
+)
+def test_top_level_and_framework_lazy_exports(symbol_name: str, expected_obj: Any) -> None:
+    """Verify plugin and config symbols are exported lazily from both vertebra and vertebra.framework."""
+    assert getattr(vertebra, symbol_name) is expected_obj
+    assert getattr(vtb_framework, symbol_name) is expected_obj
+
+
+def test_vertebra_positional_and_keyword_route_handlers() -> None:
+    """Verify positional Vertebra([handler]) and keyword Vertebra(route_handlers=[handler]) both register routes."""
+
+    @get("/hello")
+    def hello() -> str:
+        return "world"
+
+    positional_app = Vertebra([hello])
+    keyword_app = Vertebra(route_handlers=[hello])
+
+    assert [r.path for r in positional_app.routes] == ["/hello"]
+    assert [r.path for r in keyword_app.routes] == ["/hello"]
+
+
+def test_vertebra_default_msgspec_di_plugin_and_frozen_properties() -> None:
+    """Verify default Vertebra registers MsgspecDIPlugin and exposes frozen read properties."""
+
+    def _handle_value_error(exc: Exception) -> str:
+        return str(exc)
+
+    def _after_exc(_exc: Exception) -> None:
+        return None
+
+    def _before_send(msg: Any) -> Any:
+        return msg
+
+    def _encode_int(value: Any) -> str:
+        return str(value)
+
+    app = Vertebra(
+        dependencies={"token": Provider.value("test-token-placeholder", key="token", scope="app")},
+        dependency_scopes=("app", "request"),
+        exception_handlers={ValueError: _handle_value_error},
+        after_exception=[_after_exc],
+        before_send=[_before_send],
+        state={"mode": "unit"},
+        stores={"mem": {"ready": True}},
+        type_encoders={int: _encode_int},
+        tags=["core"],
+    )
+
+    assert isinstance(app.plugins, PluginRegistry)
+    assert isinstance(app.plugins.get(MsgspecDIPlugin), MsgspecDIPlugin)
+    assert app.dependency_scopes == ("app", "request")
+    assert app.exception_handlers == {ValueError: _handle_value_error}
+    assert app.after_exception == (_after_exc,)
+    assert app.before_send == (_before_send,)
+    assert app.state == {"mode": "unit"}
+    assert app.stores == {"mem": {"ready": True}}
+    assert app.type_encoders == {int: _encode_int}
+    assert app.tags == ("core",)
+    assert app.openapi_config is None
+
+    deps_copy = app.dependencies
+    deps_copy["injected"] = Provider.value("mutated", key="injected", scope="app")
+    assert "injected" not in app.dependencies
+
+
+def test_dynamic_child_plugin_expansion_order() -> None:
+    """Verify Root -> A -> B -> C dynamic child plugin expansion runs each plugin once in order."""
+    order: list[str] = []
+
+    class GrandchildC(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            order.append("C")
+            app_config.tags.append("grandchild-c")
+            return app_config
+
+    grandchild_c = GrandchildC()
+
+    class ChildA(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            order.append("A")
+            app_config.plugins.append(grandchild_c)
+            return app_config
+
+    class ChildB(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            order.append("B")
+            return app_config
+
+    child_a = ChildA()
+    child_b = ChildB()
+
+    class RootPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            order.append("Root")
+            app_config.plugins.extend([child_a, child_b])
+            return app_config
+
+    root = RootPlugin()
+    app = Vertebra(plugins=[root])
+
+    assert order == ["Root", "A", "B", "C"]
+    assert root in app.plugins
+    assert child_a in app.plugins
+    assert child_b in app.plugins
+    assert grandchild_c in app.plugins
+    assert "grandchild-c" in app.tags
+
+
+def test_self_appending_plugin_does_not_infinite_loop() -> None:
+    """Verify a plugin appending itself in on_app_init executes exactly once."""
+    calls = 0
+
+    class SelfAppendingPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            nonlocal calls
+            calls += 1
+            app_config.plugins.append(self)
+            return app_config
+
+    plugin = SelfAppendingPlugin()
+    app = Vertebra(plugins=[plugin])
+
+    assert calls == 1
+    assert app.plugins.get(SelfAppendingPlugin) is plugin
+
+
+@pytest.mark.parametrize("failure_stage", ["on_app_init", "on_app_ready", "imperative_register"])
+def test_plugin_errors_propagate_without_suppression(failure_stage: str) -> None:
+    """Verify exceptions raised in on_app_init, on_app_ready, and imperative register propagate directly."""
+
+    class BadInitPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            _ = app_config
+            msg = "bad config"
+            raise TypeError(msg)
+
+    class BadReadyPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            def _fail_ready(_app: Any) -> None:
+                msg = "bad ready"
+                raise RuntimeError(msg)
+
+            app_config.on_app_ready.append(_fail_ready)
+            return app_config
+
+    if failure_stage == "on_app_init":
+        with pytest.raises(TypeError, match="bad config"):
+            Vertebra(plugins=[BadInitPlugin()])
+    elif failure_stage == "on_app_ready":
+        with pytest.raises(RuntimeError, match="bad ready"):
+            Vertebra(plugins=[BadReadyPlugin()])
+    else:
+        app = Vertebra()
+        with pytest.raises(TypeError, match="bad config"):
+            app.register(BadInitPlugin())
+
+
+def test_receive_route_plugin_observes_init_and_late_routes() -> None:
+    """Verify ReceiveRoutePlugin observes initial routes and later decorator routes in order."""
+
+    class RecordingRoutePlugin:
+        def __init__(self) -> None:
+            self.seen: list[tuple[str, str]] = []
+
+        def receive_route(self, route: Route) -> None:
+            self.seen.append((route.method, route.path))
+
+    @get("/first")
+    def first() -> str:
+        return "first"
+
+    observer = RecordingRoutePlugin()
+    app = Vertebra(route_handlers=[first], plugins=[observer])
+
+    @app.post("/second")
+    def second() -> str:
+        return "second"
+
+    assert observer.seen == [("GET", "/first"), ("POST", "/second")]
+
+
+def test_discovery_documents_and_on_app_ready_from_plugin_and_hooks() -> None:
+    """Verify discovery_documents publish and on_app_ready receives the live Vertebra app after route registration."""
+    ready_snapshots: list[tuple[Any, tuple[str, ...]]] = []
+    doc = DiscoveryDocument(
+        path="/.well-known/example",
+        body=b'{"ok":true}',
+        content_type="application/json",
+        etag='"v1"',
+    )
+
+    class DiscoveryAndReadyPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            app_config.discovery_documents.append(doc)
+            app_config.on_app_ready.append(
+                lambda live_app: ready_snapshots.append((live_app, tuple(r.path for r in live_app.routes)))
+            )
+            return app_config
+
+    def _add_hook_tag(cfg: AppConfig) -> AppConfig:
+        cfg.tags.append("from-hook")
+        return cfg
+
+    @get("/ready-check")
+    def ready_check() -> str:
+        return "ok"
+
+    app = Vertebra(
+        route_handlers=[ready_check],
+        plugins=[DiscoveryAndReadyPlugin()],
+        on_app_init=[_add_hook_tag],
+    )
+
+    assert doc in app.discovery_documents
+    assert ready_snapshots == [(app, ("/ready-check",))]
+    assert "from-hook" in app.tags
+
+
+def test_imperative_plugin_register_expands_children_and_replays_receive_route() -> None:
+    """Verify imperative app.register(plugin) merges AppConfig mutations, expands children, and replays routes."""
+    seen_routes: list[str] = []
+    ready_calls: list[Any] = []
+    doc = DiscoveryDocument(
+        path="/.well-known/late",
+        body=b'{"late":true}',
+        content_type="application/json",
+        etag='"late-1"',
+    )
+
+    class LateChildObserver:
+        def receive_route(self, route: Route) -> None:
+            seen_routes.append(route.path)
+
+    child_observer = LateChildObserver()
+
+    @get("/added-by-plugin")
+    def added_by_plugin() -> str:
+        return "added"
+
+    class LateParentPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            app_config.state["late_key"] = "late_val"
+            app_config.dependencies["late_dep"] = Provider(lambda: "resolved-late", key="late_dep", scope="app")
+            app_config.plugins.append(child_observer)
+            app_config.route_handlers.append(added_by_plugin)
+            app_config.discovery_documents.append(doc)
+            app_config.on_app_ready.append(ready_calls.append)
+            return app_config
+
+    @get("/existing")
+    def existing() -> str:
+        return "existing"
+
+    app = Vertebra([existing])
+    parent = LateParentPlugin()
+    app.register(parent)
+
+    @app.get("/after")
+    def after() -> str:
+        return "after"
+
+    assert parent in app.plugins
+    assert child_observer in app.plugins
+    assert app.state["late_key"] == "late_val"
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("late_dep") == "resolved-late"
+    assert doc in app.discovery_documents
+    assert ready_calls == [app]
+    assert seen_routes == ["/existing", "/added-by-plugin", "/after"]
+
+
+def _guarded_route_status(app: Vertebra) -> int:
+    """Dispatch GET /guarded through the compiled handler table and return the response status."""
+    compiled = compile_handler_table(app._handlers)
+    request = Request.from_parts("GET", "/guarded", b"", handler_id=_make_handler_id("GET", "/guarded"), request_id=1)
+    replies = dispatch_batch(partition_batch([request], compiled, []), compiled, [], Response)
+    assert replies is not None
+    return int(replies[0].status)
+
+
+def _guarded_procedure_status(app: Vertebra) -> int:
+    """Call the guarded_rpc procedure through the app ProcedureRouter and return the resulting status."""
+    try:
+        asyncio.run(app.call_procedure("guarded_rpc"))
+    except PermissionDeniedError as exc:
+        return exc.status_code
+    return 200
+
+
+@pytest.mark.parametrize(
+    "probe_status",
+    [_guarded_route_status, _guarded_procedure_status],
+    ids=["route", "procedure"],
+)
+def test_imperative_plugin_register_enforces_late_guards_on_bound_routes_and_procedures(
+    probe_status: Callable[[Vertebra], int],
+) -> None:
+    """Verify a guard contributed by app.register(plugin) denies already-bound routes and procedures with 403."""
+
+    def allow_own() -> bool:
+        return True
+
+    def deny_late() -> bool:
+        msg = "denied by late plugin"
+        raise PermissionDeniedError(msg)
+
+    class LateGuardPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            app_config.guards.append(deny_late)
+            return app_config
+
+    @get("/guarded", guards=(allow_own,))
+    def guarded() -> str:
+        return "ok"
+
+    @query(guards=(allow_own,))
+    def guarded_rpc() -> str:
+        return "pong"
+
+    app = Vertebra([guarded, guarded_rpc])
+    assert probe_status(app) == 200
+
+    app.register(LateGuardPlugin())
+
+    assert probe_status(app) == 403
+    assert app.guards == (deny_late,)
+    assert app.procedure_router.guards == (deny_late,)
+    assert app.procedures["guarded_rpc"].guards == (deny_late, allow_own)
+    bound_routes = {route.path: route for route in app.routes}
+    assert bound_routes["/guarded"].guards == (deny_late, allow_own)
+    assert bound_routes["/_rpc/guarded_rpc"].guards == (deny_late,)
+
+
+@pytest.mark.anyio
+async def test_store_shutdown_cleanup_closes_async_and_sync_stores() -> None:
+    """Verify Vertebra.shutdown() awaits aclose() on async stores and calls close() on sync stores."""
+    events: list[str] = []
+
+    class AsyncStore:
+        async def aclose(self) -> None:
+            events.append("async-closed")
+
+    class SyncStore:
+        def close(self) -> None:
+            events.append("sync-closed")
+
+    app = Vertebra(
+        stores={"cache": AsyncStore(), "sync_cache": SyncStore()},
+        on_shutdown=[lambda: events.append("hook-ran")],
+    )
+
+    await app.shutdown()
+
+    assert events == ["hook-ran", "async-closed", "sync-closed"]
+
+
+def test_vertebra_openapi_config_enables_docs_and_uses_vertebra_qualnames() -> None:
+    """Verify passing openapi_config enables docs and sets Vertebra.* handler qualnames."""
+    cfg = OpenAPIConfig(title="Vertebra Test API", version="1.0.0")
+    app = Vertebra(openapi_config=cfg)
+
+    assert app.openapi_config is cfg
+    schema_id = _make_handler_id("GET", cfg.schema_path)
+    assert schema_id in app.handler_index
+    assert app.handler_index[schema_id].handler_name == "Vertebra.openapi_schema"
+    docs_id = _make_handler_id("GET", cfg.scalar.path)
+    assert app.handler_index[docs_id].handler_name.startswith("Vertebra.docs_")
+
+    @query()
+    def ping_rpc() -> str:
+        return "pong"
+
+    app.register(ping_rpc)
+    rpc_id = _make_handler_id("POST", "/_rpc/ping_rpc")
+    assert app.handler_index[rpc_id].handler_name == "Vertebra.rpc_ping_rpc"

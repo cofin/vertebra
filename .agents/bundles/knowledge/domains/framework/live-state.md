@@ -65,7 +65,7 @@ sources:
 - `LiveState.__init_subclass__` walks `reversed(cls.__mro__)` so subclasses inherit parent `__vertebra_field_map__` and `__vertebra_actions__` definitions.
 - `StateDeltaFrame` encodes compact positional MessagePack payloads keyed by deterministic FNV-1a hashes, and `StateDeltaFrame.decode` validates per-`StateOpcode` arity (`_OPCODE_ARITY`) and integer fields, raising `ValueError` on malformed frames.
 - Applications supply the transport and decoding. `LiveStateRoom.broadcast_pending()` invokes its optional async publisher with encoded frames, and `LiveStateClient.applyServerDelta()` accepts decoded messages with 64-bit fields represented as `bigint`.
-- `LiveStateTicketMount` mounted on a Vertebra `App` serves authorized room WebSockets on the ingress in `Shm` and single-process `Embedded`; Rust owns origin, ticket, expiry, close codes, and fan-out, and Python runs once per connection, recheck, and client frame under `REALTIME_HANDLER_ID`.
+- `LiveStateTicketMount` mounted on a `Vertebra` application serves authorized room WebSockets on the ingress in `Shm` and single-process `Embedded`; Rust owns origin, ticket, expiry, close codes, and fan-out, and Python runs once per connection, recheck, and client frame under `REALTIME_HANDLER_ID`.
 <!-- truth: end -->
 
 Vertebra's Live Event State protocol synchronizes reactive state objects between Python (`vertebra.framework.live`) and TypeScript (`@vertebra/client/live`) using compact MessagePack array frames and 64-bit Hybrid Logical Clock (HLC) Last-Write-Wins (LWW) conflict resolution. `vertebra_core::protocol` holds the IPC control-plane flags, not LiveState types.

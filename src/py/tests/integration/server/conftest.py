@@ -35,7 +35,7 @@ _STREAMING_FIXTURE_MODULE = textwrap.dedent(
     from typing import Any
 
     from vertebra._vertebra import RsgiHttpProtocol, RsgiScope
-    from vertebra.framework._app import App
+    from vertebra.framework._app import Vertebra
     from vertebra.server._asgi._sse import SseEvent, SseResponse
 
 
@@ -105,7 +105,7 @@ _STREAMING_FIXTURE_MODULE = textwrap.dedent(
             await stream.send_bytes(b"data: rsgi-second\\n\\n")
 
 
-    app = App()
+    app = Vertebra()
 
 
     @app.get("/health")

@@ -18,7 +18,7 @@ from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.protobuf import ProtobufGenerator, ProtobufParser
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Route
 from vertebra.framework.procedures import ProcedureRouter
 from vertebra.utils.serializers import decode_grpc_frame, decode_json, encode_grpc_frame_into
@@ -40,7 +40,7 @@ class Payload:
 
 
 def test_generate_typescript_from_routes() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/users/{user_id}")
     def get_user(user_id: int) -> User:
@@ -57,7 +57,7 @@ def test_generate_typescript_from_routes() -> None:
 
 
 def test_generate_typescript_with_dataclass_body() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.post("/payload")
     def create_payload(payload: Payload) -> Payload:
@@ -72,7 +72,7 @@ def test_generate_typescript_with_dataclass_body() -> None:
 
 
 def test_bidirectional_protobuf_routes_and_procedures() -> None:
-    app = App()
+    app = Vertebra()
     rpc = ProcedureRouter(prefix="/_rpc")
 
     @app.get("/users/{user_id}")
@@ -145,7 +145,7 @@ def test_bidirectional_protobuf_routes_and_procedures() -> None:
 
 
 def test_websocket_route_extraction_and_ws_url_codegen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/users/{user_id:int}")
     def get_user(user_id: int) -> User:
@@ -192,7 +192,7 @@ def test_websocket_route_extraction_and_ws_url_codegen(tmp_path: Path, monkeypat
         textwrap.dedent(
             """
             import msgspec
-            from vertebra.framework._app import App
+            from vertebra.framework._app import Vertebra
             from vertebra.framework._router import Route
 
             class User(msgspec.Struct):
@@ -202,7 +202,7 @@ def test_websocket_route_extraction_and_ws_url_codegen(tmp_path: Path, monkeypat
             class ChatInput(msgspec.Struct):
                 text: str
 
-            app = App()
+            app = Vertebra()
 
             @app.get("/users/{user_id:int}")
             def get_user(user_id: int) -> User:

@@ -389,9 +389,9 @@ def run_default_pgo_workload(
         app_path = Path(tmpdir) / "pgo_train_app.py"
         app_path.write_text(
             '"""Temporary PGO training application."""\n'
-            "from vertebra import App\n"
+            "from vertebra import Vertebra\n"
             "from vertebra._vertebra import Request, Response\n\n"
-            "app = App()\n\n"
+            "app = Vertebra()\n\n"
             '@app.get("/")\n'
             "def index(request: Request) -> Response:\n"
             '    return Response(status=200, body=b"ok")\n\n'

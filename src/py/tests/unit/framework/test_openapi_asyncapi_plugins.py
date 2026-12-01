@@ -1,0 +1,404 @@
+"""Unit tests for OpenAPIPlugin, AsyncAPIPlugin, and DI-aware OpenAPISpecBuilder.add_route."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import msgspec
+import pytest
+
+from vertebra import (
+    AppConfig,
+    InitPlugin,
+    ReceiveRoutePlugin,
+    Vertebra,
+)
+from vertebra._vertebra import Response
+from vertebra.framework._app import _make_handler_id
+from vertebra.framework._plugins import FieldDefinition
+from vertebra.framework._router import Route, get, post
+from vertebra.framework.asyncapi import (
+    AsyncAPIConfig,
+    AsyncAPIPlugin,
+    AsyncAPISpecBuilder,
+    AsyncChannelDef,
+)
+from vertebra.framework.channels import ChannelBus
+from vertebra.framework.di import NamedDependency, TypeDependency
+from vertebra.framework.openapi import (
+    OpenAPIConfig,
+    OpenAPIPlugin,
+    OpenAPISpecBuilder,
+)
+
+
+class RequestContext(msgspec.Struct):
+    """Dependency-injected request context struct that must never appear as requestBody."""
+
+    tenant_id: str = "test-tenant"
+    token: str = "test-token-placeholder"
+
+
+class ItemPayload(msgspec.Struct):
+    """HTTP JSON request payload struct."""
+
+    name: str
+    quantity: int = 1
+
+
+class ItemResponse(msgspec.Struct):
+    """HTTP JSON response payload struct."""
+
+    id: int
+    name: str
+
+
+class CustomOpaqueId:
+    """Custom domain type whose OpenAPI schema is supplied by an OpenAPISchemaPlugin."""
+
+
+class CustomSchemaPlugin:
+    """Custom OpenAPISchemaPlugin emitting a string/uuid-like schema for CustomOpaqueId."""
+
+    def is_plugin_supported_field(self, field_definition: Any) -> bool:
+        """Return True when the field annotation is CustomOpaqueId."""
+        target = field_definition.annotation if isinstance(field_definition, FieldDefinition) else field_definition
+        return target is CustomOpaqueId
+
+    def to_openapi_schema(self, field_definition: Any, schema_creator: Any = None) -> dict[str, Any]:
+        """Return the custom OpenAPI JSON Schema for CustomOpaqueId."""
+        _ = (field_definition, schema_creator)
+        return {"type": "string", "format": "custom-opaque-id", "x-custom": True}
+
+
+class LateDependencyInitPlugin(InitPlugin):
+    """Init plugin that registers a DI provider and schema plugin after OpenAPIPlugin initializes."""
+
+    def __init__(self, *, add_schema_plugin: bool = False) -> None:
+        """Configure optional dynamic OpenAPISchemaPlugin injection."""
+        self._add_schema_plugin = add_schema_plugin
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Append a late dependency provider and optional schema plugin."""
+        app_config.dependencies["ctx"] = lambda: RequestContext()
+        if self._add_schema_plugin:
+            app_config.plugins.append(CustomSchemaPlugin())
+        return app_config
+
+
+def test_openapi_plugin_auto_attached_mounts_schema_and_docs_portals() -> None:
+    """Vertebra(openapi_config=...) auto-attaches OpenAPIPlugin once and mounts /openapi.json and /docs."""
+
+    @get("/hello")
+    def hello() -> ItemResponse:
+        """Say hello."""
+        return ItemResponse(id=1, name="world")
+
+    cfg = OpenAPIConfig(title="API", version="2.0.0")
+    app = Vertebra(route_handlers=[hello], openapi_config=cfg)
+
+    plugin = app.plugins.get(OpenAPIPlugin)
+    assert isinstance(plugin, OpenAPIPlugin)
+    assert isinstance(plugin, InitPlugin)
+    assert isinstance(plugin, ReceiveRoutePlugin)
+    assert plugin.config is cfg
+    assert app.state["openapi_plugin"] is plugin
+    assert app.state["openapi_builder"] is plugin.builder
+
+    route_paths = [route.path for route in app.routes]
+    assert route_paths.count("/openapi.json") == 1
+    assert route_paths.count("/docs") == 1
+    assert route_paths.count("/swagger") == 1
+
+    schema_id = _make_handler_id("GET", "/openapi.json")
+    spec = app._handlers[schema_id]()
+    assert spec["info"]["title"] == "API"
+    assert spec["info"]["version"] == "2.0.0"
+    assert "/hello" in spec["paths"]
+    assert "/openapi.json" not in spec["paths"]
+    assert "/docs" not in spec["paths"]
+    assert spec["paths"]["/hello"]["get"]["summary"] == "Say hello."
+    assert "ItemResponse" in spec["components"]["schemas"]
+
+    docs_id = _make_handler_id("GET", "/docs")
+    docs_response = app._handlers[docs_id]()
+    assert isinstance(docs_response, Response)
+    assert docs_response.status == 200
+    assert (b"content-type", b"text/html; charset=utf-8") in docs_response.headers
+    assert b"<!doctype html>" in bytes(docs_response.body).lower()
+
+
+def test_openapi_plugin_no_duplicate_plugin_or_routes_when_both_passed() -> None:
+    """Passing both openapi_config and OpenAPIPlugin attaches a single plugin and single schema route."""
+    cfg = OpenAPIConfig(title="Dedup API")
+    explicit_plugin = OpenAPIPlugin(cfg)
+
+    app = Vertebra(openapi_config=cfg, plugins=[explicit_plugin])
+
+    openapi_plugins = [p for p in app.plugins if isinstance(p, OpenAPIPlugin)]
+    assert openapi_plugins == [explicit_plugin]
+    assert [route.path for route in app.routes].count("/openapi.json") == 1
+    assert [route.path for route in app.routes].count("/docs") == 1
+
+
+def test_openapi_plugin_registered_only_in_plugins_sets_app_openapi_config() -> None:
+    """Registering OpenAPIPlugin solely via plugins=[...] configures app.openapi_config without duplicates."""
+    cfg = OpenAPIConfig(title="Plugin Only API")
+    plugin = OpenAPIPlugin(cfg)
+
+    app = Vertebra(plugins=[plugin])
+
+    assert app.openapi_config is cfg
+    assert app.plugins.get(OpenAPIPlugin) is plugin
+    assert [route.path for route in app.routes].count("/openapi.json") == 1
+
+
+def test_openapi_plugin_respects_occupied_schema_and_docs_routes() -> None:
+    """OpenAPIPlugin does not duplicate schema or docs routes when paths are already occupied."""
+
+    @get("/openapi.json")
+    def custom_schema() -> dict[str, Any]:
+        return {"custom": True}
+
+    @get("/docs")
+    def custom_docs() -> str:
+        return "custom-docs"
+
+    cfg = OpenAPIConfig(title="Occupied Routes API")
+    app = Vertebra(route_handlers=[custom_schema, custom_docs], openapi_config=cfg)
+
+    assert [route.path for route in app.routes].count("/openapi.json") == 1
+    assert [route.path for route in app.routes].count("/docs") == 1
+    assert app._handlers[_make_handler_id("GET", "/openapi.json")]() == {"custom": True}
+    assert app._handlers[_make_handler_id("GET", "/docs")]() == "custom-docs"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["named_app_dep", "named_route_dep", "named_late_init_plugin_dep", "type_app_dep"],
+)
+def test_openapi_plugin_excludes_di_struct_from_request_body(mode: str) -> None:
+    """DI-injected msgspec.Struct parameters are excluded from OpenAPI requestBody across all binding modes."""
+    dependencies: dict[Any, Any] = {}
+    plugins: list[Any] = []
+    route_deps: dict[str | type[Any], Any] = {}
+
+    if mode == "named_app_dep":
+        dependencies = {"ctx": lambda: RequestContext()}
+    elif mode == "type_app_dep":
+        dependencies = {RequestContext: lambda: RequestContext()}
+    elif mode == "named_route_dep":
+        route_deps = {"ctx": lambda: RequestContext()}
+    elif mode == "named_late_init_plugin_dep":
+        plugins = [OpenAPIPlugin(OpenAPIConfig()), LateDependencyInitPlugin()]
+
+    if mode == "type_app_dep":
+
+        @post("/only-di")
+        def only_di(ctx: TypeDependency[RequestContext]) -> ItemResponse:
+            return ItemResponse(id=1, name=ctx.tenant_id)
+
+        @post("/di-and-body")
+        def di_and_body(ctx: TypeDependency[RequestContext], payload: ItemPayload) -> ItemResponse:
+            return ItemResponse(id=1, name=f"{ctx.tenant_id}:{payload.name}")
+
+    else:
+
+        @post("/only-di", dependencies=route_deps)
+        def only_di(ctx: NamedDependency[RequestContext]) -> ItemResponse:
+            return ItemResponse(id=1, name=ctx.tenant_id)
+
+        @post("/di-and-body", dependencies=route_deps)
+        def di_and_body(ctx: NamedDependency[RequestContext], payload: ItemPayload) -> ItemResponse:
+            return ItemResponse(id=1, name=f"{ctx.tenant_id}:{payload.name}")
+
+    app = Vertebra(
+        route_handlers=[only_di, di_and_body],
+        dependencies=dependencies,
+        plugins=plugins,
+        openapi_config=OpenAPIConfig() if not plugins else None,
+    )
+
+    plugin = app.plugins.get(OpenAPIPlugin)
+    plugin_spec = plugin.builder.build()
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+
+    for spec in (plugin_spec, from_app_spec):
+        only_di_op = spec["paths"]["/only-di"]["post"]
+        assert "requestBody" not in only_di_op
+
+        di_and_body_op = spec["paths"]["/di-and-body"]["post"]
+        assert di_and_body_op["requestBody"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/ItemPayload"
+        }
+        assert "RequestContext" not in spec.get("components", {}).get("schemas", {})
+
+
+def test_openapi_plugin_incremental_receive_route_after_init() -> None:
+    """Routes added after Vertebra construction trigger receive_route and appear in /openapi.json."""
+    app = Vertebra(openapi_config=OpenAPIConfig(title="Incremental API"))
+    plugin = app.plugins.get(OpenAPIPlugin)
+
+    assert "/added" not in plugin.builder.build()["paths"]
+
+    @app.get("/added", tags=("late",))
+    def added() -> ItemResponse:
+        """Late route."""
+        return ItemResponse(id=2, name="added")
+
+    spec = plugin.builder.build()
+    assert "/added" in spec["paths"]
+    assert spec["paths"]["/added"]["get"]["tags"] == ["late"]
+    assert spec["paths"]["/added"]["get"]["summary"] == "Late route."
+
+    schema_id = _make_handler_id("GET", "/openapi.json")
+    served_spec = app._handlers[schema_id]()
+    assert "/added" in served_spec["paths"]
+
+
+@pytest.mark.parametrize(
+    "plugin_order",
+    ["custom_before_openapi", "custom_after_openapi", "dynamic_late_schema_plugin"],
+)
+def test_openapi_plugin_delegates_to_custom_schema_plugins(plugin_order: str) -> None:
+    """OpenAPISchemaPlugin instances emit custom OpenAPI schemas for response and request body fields."""
+
+    @get("/opaque")
+    def get_opaque() -> CustomOpaqueId:
+        return CustomOpaqueId()
+
+    @post("/opaque")
+    def post_opaque(payload: CustomOpaqueId) -> ItemResponse:
+        _ = payload
+        return ItemResponse(id=1, name="ok")
+
+    cfg = OpenAPIConfig(title="Custom Schema API")
+    if plugin_order == "custom_before_openapi":
+        plugins: list[Any] = [CustomSchemaPlugin(), OpenAPIPlugin(cfg)]
+    elif plugin_order == "custom_after_openapi":
+        plugins = [OpenAPIPlugin(cfg), CustomSchemaPlugin()]
+    else:
+        plugins = [OpenAPIPlugin(cfg), LateDependencyInitPlugin(add_schema_plugin=True)]
+
+    app = Vertebra(route_handlers=[get_opaque, post_opaque], plugins=plugins)
+    spec = app.plugins.get(OpenAPIPlugin).builder.build()
+
+    expected_custom = {"type": "string", "format": "custom-opaque-id", "x-custom": True}
+    assert (
+        spec["paths"]["/opaque"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == expected_custom
+    )
+    assert spec["paths"]["/opaque"]["post"]["requestBody"]["content"]["application/json"]["schema"] == expected_custom
+    assert spec["paths"]["/opaque"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ItemResponse"
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "tags", "expected_channel", "expected_protocol"),
+    [
+        ("GET", "/events", ("sse",), "events", "sse"),
+        ("GET", "/stream/updates", ("realtime",), "stream_updates", "ws"),
+        ("GET", "/topics/orders", ("channel",), "topics_orders", "ws"),
+        ("GET", "/ws/chat", ("websocket",), "ws_chat", "ws"),
+        ("WS", "/ws/raw", (), "ws_raw", "ws"),
+        ("WEBSOCKET", "/socket/live", (), "socket_live", "ws"),
+    ],
+)
+def test_asyncapi_plugin_discovers_realtime_routes_and_ignores_http_routes(
+    method: str,
+    path: str,
+    tags: tuple[str, ...],
+    expected_channel: str,
+    expected_protocol: str,
+) -> None:
+    """AsyncAPIPlugin mounts /asyncapi.json, records realtime routes, and ignores plain HTTP routes."""
+
+    def realtime_handler() -> str:
+        """Realtime stream endpoint."""
+        return "stream"
+
+    @get("/health")
+    def health() -> str:
+        return "ok"
+
+    explicit_channel = AsyncChannelDef(
+        address="/ws/orders",
+        protocol="ws",
+        description="Explicit order events",
+        message_schema={"type": "object", "properties": {"order_id": {"type": "integer"}}},
+    )
+    plugin = AsyncAPIPlugin(
+        AsyncAPIConfig(title="Realtime API", version="1.2.0"),
+        channels={"orders": explicit_channel},
+    )
+    app = Vertebra(
+        route_handlers=[health, Route(method=method, path=path, handler=realtime_handler, tags=tags)],
+        plugins=[plugin],
+    )
+
+    assert isinstance(plugin, InitPlugin)
+    assert isinstance(plugin, ReceiveRoutePlugin)
+    assert app.plugins.get(AsyncAPIPlugin) is plugin
+    assert app.state["asyncapi_plugin"] is plugin
+    assert app.state["asyncapi_builder"] is plugin.builder
+    assert isinstance(plugin.builder, AsyncAPISpecBuilder)
+
+    schema_id = _make_handler_id("GET", "/asyncapi.json")
+    assert schema_id in app.handler_index
+    doc = app._handlers[schema_id]()
+
+    assert doc["asyncapi"] == "3.0.0"
+    assert doc["info"] == {"title": "Realtime API", "version": "1.2.0"}
+    assert "health" not in doc["channels"]
+    assert "asyncapi.json" not in doc["channels"]
+    assert "orders" in doc["channels"]
+    assert doc["channels"]["orders"]["address"] == "/ws/orders"
+    assert doc["channels"]["orders"]["description"] == "Explicit order events"
+
+    assert expected_channel in doc["channels"]
+    assert doc["channels"][expected_channel]["address"] == path
+    assert doc["channels"][expected_channel]["bindings"]["protocol"] == expected_protocol
+    assert doc["channels"][expected_channel]["description"] == "Realtime stream endpoint."
+
+
+def test_asyncapi_plugin_preserves_explicit_channel_and_imports_channel_bus() -> None:
+    """AsyncAPIPlugin imports ChannelBus channels from argument or app state without overwriting explicit channels."""
+    bus = ChannelBus()
+    bus._subscribed_channels.add("metrics")
+    bus._subscribed_channels.add("events")
+
+    explicit_events = AsyncChannelDef(
+        address="/custom/events",
+        protocol="sse",
+        description="Explicitly configured events channel",
+    )
+    plugin = AsyncAPIPlugin(channels={"events": explicit_events})
+
+    @get("/events", tags=("sse",))
+    def sse_events() -> str:
+        """Auto-discovered route that must not overwrite explicit events channel."""
+        return "data: ok\n\n"
+
+    app = Vertebra(
+        route_handlers=[sse_events],
+        state={"channels": bus},
+        plugins=[plugin],
+    )
+
+    @app.get("/late-sse", tags=("sse",))
+    def late_sse() -> str:
+        """Late SSE endpoint."""
+        return "data: late\n\n"
+
+    doc = plugin.builder.build()
+    assert doc["channels"]["events"]["address"] == "/custom/events"
+    assert doc["channels"]["events"]["description"] == "Explicitly configured events channel"
+    assert doc["channels"]["metrics"]["address"] == "/channels/metrics"
+    assert doc["channels"]["metrics"]["bindings"]["protocol"] == "ws"
+    assert doc["channels"]["late-sse"]["address"] == "/late-sse"
+    assert doc["channels"]["late-sse"]["bindings"]["protocol"] == "sse"
+
+    explicit_bus_plugin = AsyncAPIPlugin(channel_bus=bus, channels={"events": explicit_events})
+    direct_doc = explicit_bus_plugin.builder.build()
+    assert direct_doc["channels"]["events"]["address"] == "/custom/events"
+    assert direct_doc["channels"]["metrics"]["address"] == "/channels/metrics"

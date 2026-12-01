@@ -8,7 +8,7 @@ from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.extensions.litestar.queues.backend import (
-        ContainerTaskDependencyProvider,
+        DITaskDependencyProvider,
         SHMExecutionBackend,
         SHMQueueBackend,
         SHMQueueBackendConfig,
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     )
 
 __all__ = (
-    "ContainerTaskDependencyProvider",
+    "DITaskDependencyProvider",
     "SHMExecutionBackend",
     "SHMQueueBackend",
     "SHMQueueBackendConfig",
@@ -34,9 +34,9 @@ __all__ = (
 )
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
-    "ContainerTaskDependencyProvider": (
+    "DITaskDependencyProvider": (
         "vertebra.extensions.litestar.queues.backend",
-        "ContainerTaskDependencyProvider",
+        "DITaskDependencyProvider",
     ),
     "SHMExecutionBackend": ("vertebra.extensions.litestar.queues.backend", "SHMExecutionBackend"),
     "SHMQueueBackend": ("vertebra.extensions.litestar.queues.backend", "SHMQueueBackend"),

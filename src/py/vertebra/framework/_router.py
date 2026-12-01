@@ -3,12 +3,19 @@
 import functools
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, ClassVar, cast
+from typing import Annotated, Any, ClassVar, cast
 from uuid import UUID
 
 import msgspec
 
-from vertebra.framework.di import Inject, Provide, inspect_callable_bindings
+from vertebra.framework._exceptions import ExceptionHandler
+from vertebra.framework.di import (
+    Dependency,
+    DependencyKey,
+    Provider,
+    coerce_dependencies,
+    inspect_callable_bindings,
+)
 from vertebra.framework.procedures import Procedure
 from vertebra.server._routing import (
     PARAM_CONVERTERS,
@@ -19,6 +26,7 @@ from vertebra.server._routing import (
 
 __all__ = (
     "Controller",
+    "DependencyInput",
     "PARAM_CONVERTERS",
     "ParamSpec",
     "Route",
@@ -34,6 +42,8 @@ __all__ = (
     "post",
     "put",
 )
+
+type DependencyInput = Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None
 
 _SUPPORTED_PARAM_TYPES = {"str", "string", "int", "i64", "u64", "float", "f64", "bool", "uuid", "path"}
 _PARAM_CONVERTERS = PARAM_CONVERTERS
@@ -54,15 +64,16 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     handler: Callable[..., Any]
     segments: tuple[str | ParamSpec, ...] = ()
     sync_to_thread: bool = False
-    dependencies: dict[str, Any] = msgspec.field(default_factory=dict)
+    dependencies: dict[DependencyKey, Provider] = msgspec.field(default_factory=dict)
     guards: tuple[Callable[..., Any], ...] = ()
     tags: tuple[str, ...] = ()
     status_code: int = 200
     preserve_trailing_slash: bool = False
     """Register the supplied trailing slash as part of the exact path."""
+    exception_handlers: dict[int | type[Exception], ExceptionHandler] = msgspec.field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """Normalize method and path and compile path segments if not pre-supplied."""
+        """Normalize method, path, dependencies, exception handlers, and compile path segments if not pre-supplied."""
         norm_method = self.method.upper()
         if norm_method != self.method:
             msgspec.structs.force_setattr(self, "method", norm_method)
@@ -71,6 +82,14 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "path", norm_path)
         if not self.segments and norm_path != "/":
             msgspec.structs.force_setattr(self, "segments", _compile_path_template(norm_path))
+        if self.dependencies:
+            msgspec.structs.force_setattr(self, "dependencies", coerce_dependencies(self.dependencies))
+        elif not isinstance(self.dependencies, dict):
+            msgspec.structs.force_setattr(self, "dependencies", {})
+        if self.exception_handlers:
+            msgspec.structs.force_setattr(self, "exception_handlers", dict(self.exception_handlers))
+        elif not isinstance(self.exception_handlers, dict):
+            msgspec.structs.force_setattr(self, "exception_handlers", {})
 
     def with_prefix(self, prefix: str) -> "Route":
         """Return a copy of this Route with a prepended URL prefix."""
@@ -81,12 +100,13 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         *,
         prefix: str = "",
         handler: Callable[..., Any] | None = None,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
         tags: Sequence[str] = (),
         sync_to_thread: bool | None = None,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     ) -> "Route":
-        """Return a copy of this Route merging parent prefix, dependencies, guards, and tags."""
+        """Return a copy of this Route merging parent prefix, dependencies, guards, tags, and exception handlers."""
         normalized_prefix = _normalize_prefix(prefix)
         normalized_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if normalized_prefix:
@@ -94,11 +114,15 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         else:
             new_path = normalized_path
 
-        merged_deps: dict[str, Any] = dict(dependencies) if dependencies else {}
+        merged_deps: dict[DependencyKey, Provider] = coerce_dependencies(dependencies)
         merged_deps.update(self.dependencies)
         merged_guards = (*tuple(guards or ()), *self.guards)
         merged_tags = tuple(dict.fromkeys((*tags, *self.tags)))
         resolved_sync = self.sync_to_thread or bool(sync_to_thread)
+        merged_exc: dict[int | type[Exception], ExceptionHandler] = (
+            dict(exception_handlers) if exception_handlers else {}
+        )
+        merged_exc.update(self.exception_handlers)
 
         return Route(
             method=self.method,
@@ -111,6 +135,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             tags=merged_tags,
             status_code=self.status_code,
             preserve_trailing_slash=self.preserve_trailing_slash,
+            exception_handlers=merged_exc,
         )
 
 
@@ -118,10 +143,11 @@ class Controller:
     """Declarative class grouping route and procedure methods under shared path, dependencies, and guards."""
 
     path: ClassVar[str] = ""
-    dependencies: ClassVar[Mapping[str, Any]] = {}
+    dependencies: ClassVar[DependencyInput] = {}
     guards: ClassVar[Sequence[Callable[..., Any]]] = ()
     tags: ClassVar[Sequence[str]] = ()
     sync_to_thread: ClassVar[bool] = False
+    exception_handlers: ClassVar[Mapping[int | type[Exception], ExceptionHandler]] = {}
 
     @classmethod
     def get_routes(cls, instance: "Controller | None" = None) -> tuple[Route, ...]:
@@ -151,6 +177,7 @@ class Controller:
                             guards=cls.guards,
                             tags=cls.tags,
                             sync_to_thread=cls.sync_to_thread,
+                            exception_handlers=cls.exception_handlers,
                         )
                     )
         return tuple(collected)
@@ -181,38 +208,45 @@ class Controller:
         return tuple(collected)
 
     @classmethod
-    def _resolve_binding_mode(cls, instance: "Controller | None") -> tuple["Controller | None", dict[str, Any]]:
+    def _resolve_binding_mode(
+        cls,
+        instance: "Controller | None",
+    ) -> tuple["Controller | None", dict[DependencyKey, Provider]]:
         """Determine whether to bind to a singleton Controller instance or inject the Controller per request."""
-        merged_deps = dict(cls.dependencies) if cls.dependencies else {}
+        merged_deps = coerce_dependencies(cls.dependencies)
         if instance is not None:
             return instance, merged_deps
         init_bindings = inspect_callable_bindings(cls)
-        if all(b.has_default for b in init_bindings):
+        if all(b.has_default and b.marker is None for b in init_bindings):
             return cls(), merged_deps
         ctrl_key = f"__controller_{cls.__qualname__}__"
-        merged_deps[ctrl_key] = Provide(cls, scope="request")
+        merged_deps[ctrl_key] = Provider(cls, key=ctrl_key, kind="named", scope="request")
         return None, merged_deps
 
 
 class Router:
     """Group route handlers, Controllers, and sub-routers under a shared prefix, dependencies, and guards."""
 
-    __slots__ = ("dependencies", "guards", "prefix", "procedures", "routes", "tags")
+    __slots__ = ("dependencies", "exception_handlers", "guards", "prefix", "procedures", "routes", "tags")
 
     def __init__(
         self,
         prefix: str = "",
         *,
         route_handlers: Sequence[Any] = (),
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
         tags: Sequence[str] = (),
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     ) -> None:
-        """Initialize a Router with optional prefix, route_handlers, dependencies, guards, and tags."""
+        """Initialize a Router with optional prefix, route_handlers, dependencies, guards, tags, and exception handlers."""
         self.prefix = _normalize_prefix(prefix)
-        self.dependencies: dict[str, Any] = dict(dependencies) if dependencies else {}
+        self.dependencies: dict[DependencyKey, Provider] = coerce_dependencies(dependencies)
         self.guards: tuple[Callable[..., Any], ...] = tuple(guards) if guards else ()
         self.tags: tuple[str, ...] = tuple(tags)
+        self.exception_handlers: dict[int | type[Exception], ExceptionHandler] = (
+            dict(exception_handlers) if exception_handlers else {}
+        )
         self.routes: list[Route] = []
         self.procedures: list[Procedure] = []
         for item in route_handlers:
@@ -227,6 +261,7 @@ class Router:
                     dependencies=self.dependencies,
                     guards=self.guards,
                     tags=self.tags,
+                    exception_handlers=self.exception_handlers,
                 )
             )
             return target
@@ -239,6 +274,7 @@ class Router:
                         dependencies=self.dependencies,
                         guards=self.guards,
                         tags=self.tags,
+                        exception_handlers=self.exception_handlers,
                     )
                 )
             for proc in target.procedures:
@@ -258,6 +294,7 @@ class Router:
                         dependencies=self.dependencies,
                         guards=self.guards,
                         tags=self.tags,
+                        exception_handlers=self.exception_handlers,
                     )
                 )
             for proc in ctrl_cls.get_procedures(target):
@@ -273,6 +310,7 @@ class Router:
                         dependencies=self.dependencies,
                         guards=self.guards,
                         tags=self.tags,
+                        exception_handlers=self.exception_handlers,
                     )
                 )
             for proc in ctrl_type.get_procedures(None):
@@ -287,6 +325,7 @@ class Router:
                     dependencies=self.dependencies,
                     guards=self.guards,
                     tags=self.tags,
+                    exception_handlers=self.exception_handlers,
                 )
             )
         return target
@@ -296,10 +335,11 @@ def get(
     path: str = "/",
     *,
     sync_to_thread: bool = False,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP GET route."""
     return _route(
@@ -310,6 +350,7 @@ def get(
         guards=guards,
         tags=tags,
         status_code=status_code,
+        exception_handlers=exception_handlers,
     )
 
 
@@ -317,10 +358,11 @@ def post(
     path: str = "/",
     *,
     sync_to_thread: bool = False,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP POST route."""
     return _route(
@@ -331,6 +373,7 @@ def post(
         guards=guards,
         tags=tags,
         status_code=status_code,
+        exception_handlers=exception_handlers,
     )
 
 
@@ -338,10 +381,11 @@ def put(
     path: str = "/",
     *,
     sync_to_thread: bool = False,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PUT route."""
     return _route(
@@ -352,6 +396,7 @@ def put(
         guards=guards,
         tags=tags,
         status_code=status_code,
+        exception_handlers=exception_handlers,
     )
 
 
@@ -359,10 +404,11 @@ def delete(
     path: str = "/",
     *,
     sync_to_thread: bool = False,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP DELETE route."""
     return _route(
@@ -373,6 +419,7 @@ def delete(
         guards=guards,
         tags=tags,
         status_code=status_code,
+        exception_handlers=exception_handlers,
     )
 
 
@@ -380,10 +427,11 @@ def patch(
     path: str = "/",
     *,
     sync_to_thread: bool = False,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PATCH route."""
     return _route(
@@ -394,6 +442,7 @@ def patch(
         guards=guards,
         tags=tags,
         status_code=status_code,
+        exception_handlers=exception_handlers,
     )
 
 
@@ -423,14 +472,17 @@ def _route(
     path: str,
     *,
     sync_to_thread: bool = False,
-    dependencies: Mapping[str, Any] | None = None,
+    dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Construct a route decorator attaching Route metadata to the target callable."""
     normalized_path = _normalize_path(path)
     segments = _compile_path_template(normalized_path)
+    coerced_deps = coerce_dependencies(dependencies)
+    coerced_exc: dict[int | type[Exception], ExceptionHandler] = dict(exception_handlers) if exception_handlers else {}
 
     def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
         routes: list[Route] = list(getattr(handler, "__vertebra_routes__", ()))
@@ -440,10 +492,11 @@ def _route(
             handler=handler,
             segments=segments,
             sync_to_thread=sync_to_thread,
-            dependencies=dict(dependencies) if dependencies else {},
+            dependencies=dict(coerced_deps),
             guards=tuple(guards) if guards else (),
             tags=tuple(tags),
             status_code=status_code,
+            exception_handlers=dict(coerced_exc),
         )
         routes.append(route)
         target = cast("Any", handler)
@@ -463,7 +516,7 @@ def _bind_controller_method(
     """Wrap an unbound Controller method so self is resolved via DI per request."""
     sig = inspect.signature(raw_fn)
     params = list(sig.parameters.values())
-    ctrl_ann: Any = Inject.__class_getitem__((ctrl_cls, ctrl_dep_key))
+    ctrl_ann: Any = Annotated[ctrl_cls, Dependency(ctrl_dep_key)]
     if params and params[0].name == "self":
         new_self_param = params[0].replace(
             name="_controller_self",

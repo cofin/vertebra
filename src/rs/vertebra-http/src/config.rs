@@ -648,22 +648,69 @@ impl ServerConfig {
         {
             config.profile.bearer_token = Some(token);
         }
-        if let Ok(raw_log) = std::env::var("VERTEBRA_ACCESS_LOG") {
-            let trimmed = raw_log.trim();
-            if !trimmed.is_empty() && !matches!(trimmed, "0" | "false" | "FALSE" | "off") {
-                config.access_log = Some(match trimmed.to_ascii_lowercase().as_str() {
-                    "1" | "true" | "combined" => AccessLogFormat::Combined,
-                    "common" => AccessLogFormat::Common,
-                    "json" => AccessLogFormat::Json,
-                    _ => AccessLogFormat::Custom(trimmed.to_string()),
-                });
-            }
-        }
-
+        config.apply_access_log_env(
+            std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            std::env::var_os("NO_COLOR").is_some(),
+            |key| std::env::var(key).ok(),
+        );
         config.apply_http3_env(|key| std::env::var(key).ok());
         config.apply_limits_env(|key| std::env::var(key).ok());
         config.apply_zpages_env(|key| std::env::var(key).ok());
         config
+    }
+
+    /// Resolve the access log format from `VERTEBRA_ACCESS_LOG`, `VERTEBRA_ACCESS_LOG_FORMAT`,
+    /// and `VERTEBRA_LOG_FORMAT`.
+    ///
+    /// An unset or empty `VERTEBRA_ACCESS_LOG` enables access logging only when `stderr` is a
+    /// terminal. `0`/`false`/`off`/`no` disables it, `1`/`true`/`on`/`yes` enables it with the
+    /// resolved format, and any other value is honored directly as a format name or custom pattern.
+    fn apply_access_log_env<F>(&mut self, stderr_is_tty: bool, no_color: bool, get_env: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let read = |key: &str| {
+            get_env(key)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let named_format = |value: &str| match value.to_ascii_lowercase().as_str() {
+            "tty" | "pretty" => AccessLogFormat::Tty {
+                color: stderr_is_tty && !no_color,
+            },
+            "json" => AccessLogFormat::Json,
+            "common" => AccessLogFormat::Common,
+            "combined" => AccessLogFormat::Combined,
+            _ => AccessLogFormat::Custom(value.to_string()),
+        };
+        let resolved_format = || {
+            let explicit =
+                read("VERTEBRA_ACCESS_LOG_FORMAT").filter(|v| !v.eq_ignore_ascii_case("auto"));
+            if let Some(value) = explicit {
+                return named_format(&value);
+            }
+            let json_logs =
+                read("VERTEBRA_LOG_FORMAT").is_some_and(|v| v.eq_ignore_ascii_case("json"));
+            if json_logs {
+                AccessLogFormat::Json
+            } else if stderr_is_tty {
+                AccessLogFormat::Tty { color: !no_color }
+            } else {
+                AccessLogFormat::Combined
+            }
+        };
+
+        let Some(raw) = read("VERTEBRA_ACCESS_LOG") else {
+            if stderr_is_tty {
+                self.access_log = Some(resolved_format());
+            }
+            return;
+        };
+        self.access_log = match raw.to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => None,
+            "1" | "true" | "on" | "yes" => Some(resolved_format()),
+            _ => Some(named_format(&raw)),
+        };
     }
 
     fn apply_zpages_env<F>(&mut self, get_env: F)
@@ -1111,6 +1158,178 @@ mod tests {
             _ => None,
         });
         assert!(!cfg.zpages.enabled);
+    }
+
+    fn resolve_access_log_env(
+        stderr_is_tty: bool,
+        no_color: bool,
+        vars: &[(&str, &str)],
+    ) -> Option<AccessLogFormat> {
+        let mut cfg = ServerConfig::default();
+        cfg.apply_access_log_env(stderr_is_tty, no_color, |key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_string())
+        });
+        cfg.access_log
+    }
+
+    #[test]
+    fn access_log_env_defaults_follow_stderr_tty() {
+        assert_eq!(ServerConfig::default().access_log, None);
+        assert_eq!(
+            resolve_access_log_env(true, false, &[]),
+            Some(AccessLogFormat::Tty { color: true })
+        );
+        assert_eq!(
+            resolve_access_log_env(true, true, &[]),
+            Some(AccessLogFormat::Tty { color: false })
+        );
+        assert_eq!(resolve_access_log_env(false, false, &[]), None);
+        assert_eq!(
+            resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG", "  ")]),
+            Some(AccessLogFormat::Tty { color: true })
+        );
+        assert_eq!(
+            resolve_access_log_env(true, false, &[("VERTEBRA_LOG_FORMAT", "json")]),
+            Some(AccessLogFormat::Json)
+        );
+        assert_eq!(
+            resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG_FORMAT", "common")]),
+            Some(AccessLogFormat::Common)
+        );
+        assert_eq!(
+            resolve_access_log_env(false, false, &[("VERTEBRA_ACCESS_LOG_FORMAT", "json")]),
+            None
+        );
+    }
+
+    #[test]
+    fn access_log_env_opt_out_disables_on_tty() {
+        for value in ["0", "false", "FALSE", "off", "Off", "no", "NO", " 0 "] {
+            assert_eq!(
+                resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG", value)]),
+                None,
+                "value {value:?}"
+            );
+        }
+        let mut cfg = ServerConfig {
+            access_log: Some(AccessLogFormat::Json),
+            ..ServerConfig::default()
+        };
+        cfg.apply_access_log_env(true, false, |key| match key {
+            "VERTEBRA_ACCESS_LOG" => Some("0".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg.access_log, None);
+    }
+
+    #[test]
+    fn access_log_env_opt_in_resolves_format() {
+        for value in ["1", "true", "TRUE", "on", "yes"] {
+            assert_eq!(
+                resolve_access_log_env(false, false, &[("VERTEBRA_ACCESS_LOG", value)]),
+                Some(AccessLogFormat::Combined),
+                "value {value:?}"
+            );
+        }
+        assert_eq!(
+            resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG", "1")]),
+            Some(AccessLogFormat::Tty { color: true })
+        );
+        assert_eq!(
+            resolve_access_log_env(true, true, &[("VERTEBRA_ACCESS_LOG", "1")]),
+            Some(AccessLogFormat::Tty { color: false })
+        );
+        assert_eq!(
+            resolve_access_log_env(
+                false,
+                false,
+                &[
+                    ("VERTEBRA_ACCESS_LOG", "1"),
+                    ("VERTEBRA_LOG_FORMAT", "json")
+                ]
+            ),
+            Some(AccessLogFormat::Json)
+        );
+        assert_eq!(
+            resolve_access_log_env(
+                false,
+                false,
+                &[
+                    ("VERTEBRA_ACCESS_LOG", "1"),
+                    ("VERTEBRA_ACCESS_LOG_FORMAT", "auto"),
+                    ("VERTEBRA_LOG_FORMAT", "JSON")
+                ]
+            ),
+            Some(AccessLogFormat::Json)
+        );
+        for (format, expected) in [
+            ("json", AccessLogFormat::Json),
+            ("common", AccessLogFormat::Common),
+            ("combined", AccessLogFormat::Combined),
+            ("tty", AccessLogFormat::Tty { color: false }),
+            ("pretty", AccessLogFormat::Tty { color: false }),
+            ("%m %U %s", AccessLogFormat::Custom("%m %U %s".to_string())),
+        ] {
+            assert_eq!(
+                resolve_access_log_env(
+                    false,
+                    false,
+                    &[
+                        ("VERTEBRA_ACCESS_LOG", "1"),
+                        ("VERTEBRA_ACCESS_LOG_FORMAT", format),
+                        ("VERTEBRA_LOG_FORMAT", "json")
+                    ]
+                ),
+                Some(expected),
+                "format {format:?}"
+            );
+        }
+        assert_eq!(
+            resolve_access_log_env(
+                true,
+                false,
+                &[
+                    ("VERTEBRA_ACCESS_LOG", "1"),
+                    ("VERTEBRA_ACCESS_LOG_FORMAT", "tty")
+                ]
+            ),
+            Some(AccessLogFormat::Tty { color: true })
+        );
+        assert_eq!(
+            resolve_access_log_env(
+                true,
+                true,
+                &[
+                    ("VERTEBRA_ACCESS_LOG", "1"),
+                    ("VERTEBRA_ACCESS_LOG_FORMAT", "tty")
+                ]
+            ),
+            Some(AccessLogFormat::Tty { color: false })
+        );
+    }
+
+    #[test]
+    fn access_log_env_direct_format_values_stay_supported() {
+        for (value, expected) in [
+            ("json", AccessLogFormat::Json),
+            ("JSON", AccessLogFormat::Json),
+            ("common", AccessLogFormat::Common),
+            ("combined", AccessLogFormat::Combined),
+            ("tty", AccessLogFormat::Tty { color: false }),
+            ("%m %U %s", AccessLogFormat::Custom("%m %U %s".to_string())),
+        ] {
+            assert_eq!(
+                resolve_access_log_env(false, false, &[("VERTEBRA_ACCESS_LOG", value)]),
+                Some(expected),
+                "value {value:?}"
+            );
+        }
+        assert_eq!(
+            resolve_access_log_env(true, false, &[("VERTEBRA_ACCESS_LOG", "tty")]),
+            Some(AccessLogFormat::Tty { color: true })
+        );
     }
 
     #[test]

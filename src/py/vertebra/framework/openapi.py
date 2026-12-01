@@ -4,23 +4,39 @@ from __future__ import annotations
 
 import html
 import inspect
+import types
 import typing
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
+from vertebra._vertebra import Request, Response
 from vertebra.build._assets import escape_html_json
+from vertebra.framework._app import State, Vertebra
+from vertebra.framework._plugins import (
+    DIPlugin,
+    FieldDefinition,
+    InitPlugin,
+    MsgspecDIPlugin,
+    OpenAPISchemaPlugin,
+    ReceiveRoutePlugin,
+)
+from vertebra.framework._router import Controller, ParamSpec, Route, Router, normalize_path
 from vertebra.framework.di import inspect_callable_bindings
+from vertebra.framework.params import extract_param_declaration
+from vertebra.framework.security import Principal, SecurityContext
 from vertebra.utils.serializers import encode_json, format_json, schema_components
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import App
+    from vertebra.framework._config import AppConfig
 
 __all__ = (
     "AsyncAPIDocsConfig",
     "DocsBackendType",
     "ElementsDocsConfig",
     "OpenAPIConfig",
+    "OpenAPIPlugin",
     "OpenAPISpecBuilder",
     "RapiDocDocsConfig",
     "RedocDocsConfig",
@@ -404,6 +420,90 @@ class OpenAPIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return rendered
 
 
+def _excluded_paths_for_config(cfg: OpenAPIConfig) -> frozenset[str]:
+    """Return normalized OpenAPI schema and documentation portal paths excluded from operations."""
+    return frozenset(
+        normalize_path(path)
+        for path in (
+            cfg.schema_path,
+            cfg.scalar.path,
+            cfg.swagger.path,
+            cfg.redoc.path,
+            cfg.elements.path,
+            cfg.rapidoc.path,
+            cfg.asyncapi.path,
+            cfg.asyncapi.schema_path,
+        )
+    )
+
+
+_FRAMEWORK_SEED_TYPES: tuple[type[Any], ...] = (
+    Request,
+    Vertebra,
+    State,
+    SecurityContext,
+    Principal,
+)
+
+
+def _is_framework_seed_type(annotation: Any) -> bool:
+    """Return True when ``annotation`` matches a framework seed type or its Optional union."""
+    candidate = annotation
+    origin = typing.get_origin(candidate)
+    if origin is typing.Union or origin is types.UnionType:
+        non_none = [arg for arg in typing.get_args(candidate) if arg is not type(None)]
+        if len(non_none) == 1:
+            candidate = non_none[0]
+    return inspect.isclass(candidate) and issubclass(candidate, _FRAMEWORK_SEED_TYPES)
+
+
+def _collect_occupied_get_paths(route_handlers: Sequence[Any]) -> set[str]:
+    """Collect normalized GET/ANY route paths already present in ``route_handlers``."""
+    occupied: set[str] = set()
+    for item in route_handlers:
+        routes: Sequence[Route] = ()
+        if isinstance(item, Route):
+            routes = (item,)
+        elif isinstance(item, Router):
+            routes = item.routes
+        elif isinstance(item, Controller):
+            routes = type(item).get_routes(item)
+        elif isinstance(item, type) and issubclass(item, Controller):
+            routes = item.get_routes(None)
+        elif callable(item):
+            attached = getattr(item, "__vertebra_routes__", None)
+            if attached:
+                routes = attached
+        for route in routes:
+            if route.method.upper() in {"GET", "ANY"}:
+                occupied.add(normalize_path(route.path))
+    return occupied
+
+
+def _make_openapi_schema_handler(builder: OpenAPISpecBuilder) -> Callable[[], dict[str, Any]]:
+    """Build the GET handler serving the live OpenAPI specification dictionary."""
+
+    def _openapi_schema() -> dict[str, Any]:
+        return builder.build()
+
+    _openapi_schema.__name__ = "openapi_schema"
+    _openapi_schema.__qualname__ = "Vertebra.openapi_schema"
+    return _openapi_schema
+
+
+def _make_docs_handler(html_payload: str, route_label: str) -> Callable[[], Response]:
+    """Build a GET handler serving pre-encoded UTF-8 HTML for a documentation portal route."""
+    html_bytes = html_payload.encode("utf-8")
+
+    def _docs_handler() -> Response:
+        return Response(200, html_bytes, [("content-type", "text/html; charset=utf-8")])
+
+    slug = route_label.strip("/").replace("/", "_") or "docs"
+    _docs_handler.__name__ = f"docs_{slug}"
+    _docs_handler.__qualname__ = f"Vertebra.docs_{slug}"
+    return _docs_handler
+
+
 class OpenAPISpecBuilder:
     """Constructs OpenAPI 3.1/3.2 documents from route metadata and msgspec.Struct types."""
 
@@ -421,58 +521,120 @@ class OpenAPISpecBuilder:
         return self._config
 
     @classmethod
-    def from_app(cls, app: App, config: OpenAPIConfig | None = None) -> OpenAPISpecBuilder:
-        """Build an OpenAPISpecBuilder by inspecting routes on an App instance."""
+    def from_app(cls, app: Vertebra, config: OpenAPIConfig | None = None) -> OpenAPISpecBuilder:
+        """Build an OpenAPISpecBuilder by inspecting routes on a Vertebra instance."""
         cfg = config or OpenAPIConfig()
         builder = cls(config=cfg)
-        excluded_paths = {
-            cfg.schema_path,
-            cfg.scalar.path,
-            cfg.swagger.path,
-            cfg.redoc.path,
-            cfg.elements.path,
-            cfg.rapidoc.path,
-            cfg.asyncapi.path,
-            cfg.asyncapi.schema_path,
-        }
+        excluded_paths = _excluded_paths_for_config(cfg)
+        schema_plugins = app.plugins.openapi
+        di_plugins = app.plugins.di
         for route in app.routes:
-            if route.path in excluded_paths:
-                continue
-            handler = route.handler
-            resp_schema = None
-            try:
-                type_hints = typing.get_type_hints(handler)
-                resp_schema = type_hints.get("return")
-            except Exception:
-                sig = inspect.signature(handler)
-                if sig.return_annotation is not inspect.Signature.empty and isinstance(sig.return_annotation, type):
-                    resp_schema = sig.return_annotation
-
-            if resp_schema is type(None):
-                resp_schema = None
-
-            route_container = app.container.create_child(route.dependencies)
-            request_body_schema: type[Any] | None = None
-            for binding in inspect_callable_bindings(handler):
-                if binding.is_explicit_inject:
-                    continue
-                dep_key = route_container.graph.resolve_param_key(binding)
-                if dep_key is not None and dep_key in route_container.graph.providers:
-                    continue
-                if inspect.isclass(binding.annotation) and issubclass(binding.annotation, msgspec.Struct):
-                    request_body_schema = binding.annotation
-                    break
-
-            builder.add_operation(
-                path=route.path,
-                method=route.method,
-                summary=inspect.getdoc(handler) or "",
-                operation_id=getattr(handler, "__name__", None),
-                response_schema=resp_schema,
-                request_body_schema=request_body_schema,
-                tags=route.tags,
+            builder.add_route(
+                route,
+                excluded_paths=excluded_paths,
+                schema_plugins=schema_plugins,
+                di_plugins=di_plugins,
             )
         return builder
+
+    def add_route(
+        self,
+        route: Route,
+        *,
+        excluded_paths: frozenset[str] | None = None,
+        schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
+        di_plugins: Sequence[DIPlugin] = (),
+    ) -> None:
+        """Inspect a single Route and register its OpenAPI operation with DI parameter exclusion."""
+        effective_excluded = _excluded_paths_for_config(self._config) if excluded_paths is None else excluded_paths
+        if normalize_path(route.path) in effective_excluded:
+            return
+
+        handler = route.handler
+        resp_schema: Any = None
+        try:
+            type_hints = typing.get_type_hints(handler, include_extras=True)
+            resp_schema = type_hints.get("return")
+        except Exception:
+            sig = inspect.signature(handler)
+            if sig.return_annotation is not inspect.Signature.empty and not isinstance(sig.return_annotation, str):
+                resp_schema = sig.return_annotation
+
+        if resp_schema is type(None):
+            resp_schema = None
+
+        path_param_names = frozenset(seg.name for seg in route.segments if isinstance(seg, ParamSpec))
+        custom_schema_plugins = tuple(p for p in schema_plugins if not isinstance(p, MsgspecDIPlugin))
+        request_body_schema: Any = None
+        for binding in inspect_callable_bindings(handler, di_plugins=di_plugins):
+            if binding.marker is not None or _is_framework_seed_type(binding.annotation):
+                continue
+            param_decl = extract_param_declaration(
+                binding.name,
+                binding.raw_annotation,
+                has_default=binding.has_default,
+                default=binding.default,
+                path_param_names=path_param_names,
+            )
+            if param_decl is not None and param_decl.location == "body":
+                request_body_schema = param_decl.annotation
+                break
+            if inspect.isclass(binding.annotation) and issubclass(binding.annotation, msgspec.Struct):
+                request_body_schema = binding.annotation
+                break
+            if custom_schema_plugins and binding.annotation is not inspect.Parameter.empty:
+                candidate = binding.raw_annotation if binding.raw_annotation is not Any else binding.annotation
+                field_def = FieldDefinition.from_annotation(candidate, name=binding.name)
+                if any(plugin.is_plugin_supported_field(field_def) for plugin in custom_schema_plugins):
+                    request_body_schema = candidate
+                    break
+
+        self.add_operation(
+            path=route.path,
+            method=route.method,
+            summary=inspect.getdoc(handler) or "",
+            operation_id=getattr(handler, "__name__", None),
+            response_schema=resp_schema,
+            request_body_schema=request_body_schema,
+            tags=route.tags,
+            schema_plugins=schema_plugins,
+        )
+
+    def _resolve_schema_object(
+        self,
+        schema_type: Any,
+        *,
+        schema_plugins: Sequence[OpenAPISchemaPlugin],
+        default_name: str,
+    ) -> dict[str, Any] | None:
+        """Resolve an OpenAPI JSON Schema dict for ``schema_type`` using custom plugins or msgspec."""
+        if schema_type is None or schema_type is type(None):
+            return None
+
+        field_def = FieldDefinition.from_annotation(schema_type)
+        for plugin in schema_plugins:
+            if isinstance(plugin, MsgspecDIPlugin):
+                continue
+            if plugin.is_plugin_supported_field(field_def):
+                return dict(plugin.to_openapi_schema(field_def, schema_creator=self))
+
+        target = field_def.annotation
+        if not inspect.isclass(target):
+            return None
+
+        try:
+            schemas, components = schema_components(
+                (target,),
+                ref_template="#/components/schemas/{name}",
+            )
+        except TypeError:
+            return None
+
+        self._schemas.update(components)
+        if schemas:
+            return dict(schemas[0])
+        schema_name = getattr(target, "__name__", default_name)
+        return {"$ref": f"#/components/schemas/{schema_name}"}
 
     def add_operation(
         self,
@@ -481,9 +643,10 @@ class OpenAPISpecBuilder:
         *,
         summary: str = "",
         operation_id: str | None = None,
-        response_schema: type[Any] | None = None,
-        request_body_schema: type[Any] | None = None,
+        response_schema: Any = None,
+        request_body_schema: Any = None,
         tags: tuple[str, ...] = (),
+        schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
     ) -> None:
         """Register an HTTP operation in the OpenAPI path map."""
         method_lower = method.lower()
@@ -494,26 +657,24 @@ class OpenAPISpecBuilder:
         }
         if tags:
             op["tags"] = list(tags)
-        if request_body_schema is not None and inspect.isclass(request_body_schema):
-            body_name = getattr(request_body_schema, "__name__", "RequestModel")
-            _, body_components = schema_components(
-                (request_body_schema,),
-                ref_template="#/components/schemas/{name}",
-            )
-            self._schemas.update(body_components)
+        resolved_body = self._resolve_schema_object(
+            request_body_schema,
+            schema_plugins=schema_plugins,
+            default_name="RequestModel",
+        )
+        if resolved_body is not None:
             op["requestBody"] = {
                 "required": True,
-                "content": {"application/json": {"schema": {"$ref": f"#/components/schemas/{body_name}"}}},
+                "content": {"application/json": {"schema": resolved_body}},
             }
-        if response_schema is not None and inspect.isclass(response_schema):
-            schema_name = getattr(response_schema, "__name__", "ResponseModel")
-            _, components = schema_components(
-                (response_schema,),
-                ref_template="#/components/schemas/{name}",
-            )
-            self._schemas.update(components)
+        resolved_response = self._resolve_schema_object(
+            response_schema,
+            schema_plugins=schema_plugins,
+            default_name="ResponseModel",
+        )
+        if resolved_response is not None:
             op["responses"]["200"]["content"] = {
-                "application/json": {"schema": {"$ref": f"#/components/schemas/{schema_name}"}}
+                "application/json": {"schema": resolved_response},
             }
         self._paths.setdefault(path, {})[method_lower] = op
 
@@ -535,3 +696,92 @@ class OpenAPISpecBuilder:
     def to_json(self) -> str:
         """Serialize the complete OpenAPI specification dictionary to formatted JSON."""
         return format_json(self.build())
+
+
+class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
+    """First-party plugin managing OpenAPI 3.1/3.2 schema assembly and documentation portals."""
+
+    __slots__ = (
+        "_app_plugins",
+        "_builder",
+        "_config",
+        "_di_plugins",
+        "_excluded_paths",
+        "_plugins_resolved",
+        "_schema_plugins",
+    )
+
+    def __init__(self, config: OpenAPIConfig | None = None) -> None:
+        """Initialize the OpenAPI plugin with optional configuration."""
+        self._config = config or OpenAPIConfig()
+        self._builder = OpenAPISpecBuilder(config=self._config)
+        self._excluded_paths = _excluded_paths_for_config(self._config)
+        self._app_plugins: Sequence[Any] | None = None
+        self._plugins_resolved = False
+        self._di_plugins: tuple[DIPlugin, ...] = ()
+        self._schema_plugins: tuple[OpenAPISchemaPlugin, ...] = ()
+
+    @property
+    def config(self) -> OpenAPIConfig:
+        """Return the active OpenAPIConfig."""
+        return self._config
+
+    @property
+    def builder(self) -> OpenAPISpecBuilder:
+        """Return the incremental OpenAPISpecBuilder."""
+        return self._builder
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Attach OpenAPI config/state, retain DI and schema plugins, and mount schema and portal routes."""
+        app_config.openapi_config = self._config
+        app_config.state["openapi_plugin"] = self
+        app_config.state["openapi_builder"] = self._builder
+        self._app_plugins = app_config.plugins
+        self._plugins_resolved = False
+        self._di_plugins = tuple(plugin for plugin in app_config.plugins if isinstance(plugin, DIPlugin))
+        self._schema_plugins = tuple(plugin for plugin in app_config.plugins if isinstance(plugin, OpenAPISchemaPlugin))
+
+        occupied = _collect_occupied_get_paths(app_config.route_handlers)
+        schema_path = normalize_path(self._config.schema_path)
+        if schema_path not in occupied:
+            app_config.route_handlers.append(
+                Route(
+                    method="GET",
+                    path=self._config.schema_path,
+                    handler=_make_openapi_schema_handler(self._builder),
+                    tags=(),
+                )
+            )
+            occupied.add(schema_path)
+
+        for docs_path, docs_html in self._config.render_docs_routes().items():
+            norm_docs_path = normalize_path(docs_path)
+            if norm_docs_path not in occupied:
+                app_config.route_handlers.append(
+                    Route(
+                        method="GET",
+                        path=docs_path,
+                        handler=_make_docs_handler(docs_html, docs_path),
+                        tags=(),
+                    )
+                )
+                occupied.add(norm_docs_path)
+
+        return app_config
+
+    def receive_route(self, route: Route) -> None:
+        """Observe a registered route and incrementally record its OpenAPI operation."""
+        if normalize_path(route.path) in self._excluded_paths:
+            return
+        if not self._plugins_resolved and self._app_plugins is not None:
+            self._di_plugins = tuple(plugin for plugin in self._app_plugins if isinstance(plugin, DIPlugin))
+            self._schema_plugins = tuple(
+                plugin for plugin in self._app_plugins if isinstance(plugin, OpenAPISchemaPlugin)
+            )
+            self._plugins_resolved = True
+        self._builder.add_route(
+            route,
+            excluded_paths=self._excluded_paths,
+            schema_plugins=self._schema_plugins,
+            di_plugins=self._di_plugins,
+        )

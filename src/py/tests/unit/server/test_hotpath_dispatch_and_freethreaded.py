@@ -36,6 +36,8 @@ from vertebra.extensions.litestar import (
     extract_routes,
     offload_middlewares,
 )
+from vertebra.framework.di import DIRegistrationError
+from vertebra.framework.params import FromBody, FromHeader
 from vertebra.server._asgi._queues import AsgiSend
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._dispatch import compile_handler_spec, compile_handler_table
@@ -411,28 +413,27 @@ def test_request_body_and_asgi_scope_bitmask_slot_lifecycle() -> None:
 
 
 def test_compile_handler_spec_specializes_simple_extractors() -> None:
-    """Verify 1-arg and multi-arg simple extractors avoid dict/generator overhead while preserving semantics."""
+    """Verify typed Request fast path, RequestParams body/header extractors, and reserved-kwarg rejection."""
 
-    def body_handler(body: bytes) -> bytes:
+    def body_handler(body: FromBody[bytes]) -> bytes:
         return body
 
-    def method_handler(method: str) -> str:
-        return method
+    def request_handler(req: Request) -> Request:
+        return req
 
-    def path_handler(path: str) -> str:
-        return path
+    def multi_handler(req: Request, body: FromBody[bytes], x_id: FromHeader[int]) -> tuple[str, str, bytes, int]:
+        return req.method, req.path, body, x_id
 
-    def headers_handler(headers: Any) -> Any:
-        return headers
-
-    def query_handler(query: Any) -> Any:
-        return query
-
-    def multi_handler(method: str, path: str, body: bytes) -> tuple[str, str, bytes]:
-        return method, path, body
+    def any_handler(req: Any) -> Any:
+        return req
 
     req = Request.from_parts("POST", "/echo", b"abc", headers=[("x-id", "7")])
     empty_req = Request.from_parts("GET", "/empty", b"")
+
+    req_spec = compile_handler_spec(request_handler)
+    assert req_spec.invoker is request_handler
+    assert req_spec.arg_resolver is not None
+    assert req_spec.arg_resolver(req) == (req,)
 
     body_spec = compile_handler_spec(body_handler)
     assert body_spec.invoker(req) == b"abc"
@@ -440,15 +441,15 @@ def test_compile_handler_spec_specializes_simple_extractors() -> None:
     assert body_spec.arg_resolver is not None
     assert body_spec.arg_resolver(req) == (b"abc",)
 
-    assert compile_handler_spec(method_handler).invoker(req) == "POST"
-    assert compile_handler_spec(path_handler).invoker(req) == "/echo"
-    assert compile_handler_spec(headers_handler).invoker(req).get("x-id") == "7"
-    assert compile_handler_spec(query_handler).invoker(req) is None
-
     multi_spec = compile_handler_spec(multi_handler)
-    assert multi_spec.invoker(req) == ("POST", "/echo", b"abc")
+    assert multi_spec.invoker(req) == ("POST", "/echo", b"abc", 7)
     assert multi_spec.arg_resolver is not None
-    assert multi_spec.arg_resolver(req) == ("POST", "/echo", b"abc")
+    assert multi_spec.arg_resolver(req) == (req, b"abc", 7)
+
+    with pytest.raises(DIRegistrationError):
+        compile_handler_spec(lambda body: body)
+    with pytest.raises(DIRegistrationError):
+        compile_handler_spec(any_handler)
 
 
 def test_worker_native_only_mixed_sync_async_bypasses_partition_batch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -694,7 +695,7 @@ def test_asgi_scope_setdefault_pop_and_async_one_arg_extractor() -> None:
     assert "state" not in scope
     assert scope.setdefault("extensions", {"custom": {}}) == {"custom": {}}
 
-    async def echo_body(body: bytes) -> bytes:
+    async def echo_body(body: FromBody[bytes]) -> bytes:
         return body
 
     class BytearrayReq:

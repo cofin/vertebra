@@ -45,7 +45,10 @@ vtb run [OPTIONS] [APP]
 | `--topology` | `choice(auto | embedded | shm)` | - | Runtime topology (auto, embedded, or shm) |
 | `--jit`, `--no-jit` | `flag` | `False` | Enable or disable CPython experimental JIT (PYTHON_JIT) |
 | `--config` | `path` | - | Path to application config |
-| `--log-level` | `text` | `"info"` | Log level |
+| `--log-level` | `text` | - | Log level (default: info) |
+| `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
+| `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
+| `--access-log-format` | `text` | - | HTTP access log format |
 | `--drain-timeout` | `integer` | `5000` | Drain timeout in milliseconds |
 | `--shutdown-timeout` | `integer` | `30000` | Shutdown timeout in milliseconds |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
@@ -83,7 +86,10 @@ vtb dev [OPTIONS] [APP]
 | --- | --- | --- | --- |
 | `--host` | `text` | `"127.0.0.1"` | Bind host |
 | `--port` | `integer` | `8000` | Bind port |
-| `--log-level` | `text` | `"info"` | Log level |
+| `--log-level` | `text` | - | Log level (default: info) |
+| `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
+| `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
+| `--access-log-format` | `text` | - | HTTP access log format |
 | `--no-reload` | `flag` | `False` | Disable file watching and auto-reload |
 | `--asgi` | `flag` | `False` | Use standard ASGI instead of native C ABI offload |
 | `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
@@ -233,6 +239,46 @@ vtb js exec <CMD>...
 | `cmd` | `text` | Yes | - |
 
 ## Agent MCP & Background Workers
+
+#### `vtb info`
+
+Display application metadata, route and mount counts, and registered plugins.
+
+```bash
+vtb info [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--json` | `flag` | `False` | Emit application information as JSON. |
+
+#### `vtb routes`
+
+List application routes sorted by path and method.
+
+```bash
+vtb routes [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--method` | `text` | - | Filter routes by HTTP/WebSocket method (case-insensitive). |
+| `--tag` | `text` | - | Filter routes by tag (case-insensitive). |
+| `--json` | `flag` | `False` | Emit route entries as JSON. |
+
+#### `vtb schema`
+
+Export the application OpenAPI or AsyncAPI specification.
+
+```bash
+vtb schema [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--type` | `choice(openapi | asyncapi)` | `"openapi"` | Specification type to emit. |
+| `--format` | `choice(json | yaml)` | `"json"` | Serialization format for the emitted specification. |
+| `--output` | `file` | - | Write the rendered specification to a UTF-8 file instead of stdout. |
 
 #### `vtb ai models list`
 

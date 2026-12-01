@@ -63,7 +63,7 @@ from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_djan
 from vertebra.extensions.fastapi.mcp import mount_mcp_routes as mount_fastapi_mcp
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.framework.queues.base import QueueBackendSettings, QueueService
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -901,7 +901,7 @@ async def test_agent_plugin_native_and_litestar_skills_and_ui_validation(tmp_pat
     """Verify AgentPlugin wires SkillCatalog, well-known skills, and mount-time ui:// validation."""
     skills_cfg = _build_demo_skills_config(tmp_path)
 
-    native_app = App()
+    native_app = Vertebra()
 
     @mcp_tool(name="ping_native")
     def ping_native() -> str:
@@ -914,7 +914,7 @@ async def test_agent_plugin_native_and_litestar_skills_and_ui_validation(tmp_pat
     native_skills = await native_plugin.mcp_service._handle_skills_list()
     assert [s["name"] for s in native_skills["skills"]] == ["triage"]
 
-    broken_native_app = App()
+    broken_native_app = Vertebra()
 
     @mcp_tool(name="broken_native", ui_resource_uri="ui://missing/view.html")
     def broken_native() -> str:

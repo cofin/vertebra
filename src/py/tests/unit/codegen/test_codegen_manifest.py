@@ -2,12 +2,12 @@
 
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.utils.serializers import decode_json
 
 
 def test_manifest_uses_route_metadata() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/hello")
     def hello() -> str:
@@ -26,7 +26,7 @@ def test_manifest_uses_route_metadata() -> None:
 
 
 def test_manifest_handles_multiple_routes() -> None:
-    app = App()
+    app = Vertebra()
 
     @app.get("/items")
     def list_items() -> list[str]:

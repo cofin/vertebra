@@ -3,7 +3,7 @@
 __all__ = ("app", "check_stock")
 
 # --8<-- [start:example]
-from vertebra import App
+from vertebra import Vertebra
 from vertebra.agent import AgentPlugin, AgentPluginConfig
 from vertebra.agent.core import tool
 from vertebra.agent.mcp import MCPConfig
@@ -19,7 +19,7 @@ def check_stock(sku: str) -> dict[str, str | int]:
 
 plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="inventory")))
 plugin.mcp_registry.register_tool(check_stock)
-app = App()
+app = Vertebra()
 plugin.mount_native(app)
 
 # --8<-- [end:example]

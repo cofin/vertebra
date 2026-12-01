@@ -53,7 +53,7 @@ EXPECTED_NATIVE_PROCEDURES: tuple[str, ...] = (
 
 
 class _GrpcStubRequest:
-    """Minimal request stub for invoking native App gRPC procedure handlers."""
+    """Minimal request stub for invoking native Vertebra gRPC procedure handlers."""
 
     def __init__(self, body: bytes, content_type: str = "application/grpc+json", request_id: int = 1) -> None:
         self.body = body
@@ -113,7 +113,7 @@ def _decode_single_lpm_json(body: bytes, target_type: type[Any]) -> Any:
 
 
 def _find_route_handler(app: Any, method: str, path: str) -> Any:
-    """Locate a registered handler on a Vertebra ``App`` by HTTP method and path."""
+    """Locate a registered handler on a ``Vertebra`` app by HTTP method and path."""
     for route in app.routes:
         if route.method.upper() == method.upper() and route.path == path:
             return route.handler

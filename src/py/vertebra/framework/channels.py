@@ -9,17 +9,22 @@ from vertebra.db.driver import (
     AsyncNotificationSource,
     SyncNotificationSource,
 )
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.server._channels import ChannelBus, ChannelEnvelope, ChannelMessage
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
     from vertebra.db.cdc import ChangeFeed
+    from vertebra.framework._config import AppConfig
+    from vertebra.typing import LifecycleHook
 
 __all__ = (
     "ChannelBus",
     "ChannelEnvelope",
     "ChannelMessage",
     "ChannelsBackend",
+    "ChannelsPlugin",
     "create_channels_backend",
 )
 
@@ -155,3 +160,42 @@ def create_channels_backend(
         node_id=node_id,
         maxsize=maxsize,
     )
+
+
+class ChannelsPlugin(InitPlugin):
+    """Init plugin wiring a ChannelsBackend into application state, DI, and shutdown hooks."""
+
+    __slots__ = ("_backend", "_dependency_key", "_state_key")
+
+    def __init__(
+        self,
+        backend: str | ChannelBus | None = "memory",
+        *,
+        url: str | None = None,
+        history: int = 0,
+        state_key: str = "channels",
+        dependency_key: str = "channels",
+        **kwargs: Any,
+    ) -> None:
+        """Initialize the channels plugin and construct its backing ChannelsBackend."""
+        self._backend = create_channels_backend(backend, url=url, history=history, **kwargs)
+        self._state_key = state_key
+        self._dependency_key = dependency_key
+
+    @property
+    def backend(self) -> ChannelsBackend:
+        """Return the managed ChannelsBackend instance."""
+        return self._backend
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Attach the channels backend to app state, dependencies, and shutdown lifecycle."""
+        backend = self._backend
+        app_config.state[self._state_key] = backend
+        app_config.dependencies.setdefault(
+            self._dependency_key,
+            Provider.value(backend, key=self._dependency_key, scope="app"),
+        )
+        close_hook = getattr(backend, "aclose", None) or getattr(backend, "close", None)
+        if callable(close_hook):
+            app_config.on_shutdown.append(cast("LifecycleHook", close_hook))
+        return app_config

@@ -6,7 +6,7 @@ __all__ = ("CounterLive", "app", "counter_events", "counter_page")
 import asyncio
 from collections.abc import AsyncIterator
 
-from vertebra import App, get
+from vertebra import Vertebra, get
 from vertebra.framework.live import LiveState, LiveStateRoom, live_action
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -70,6 +70,6 @@ async def counter_events() -> tuple[int, list[tuple[str, str]], AsyncIterator[by
     )
 
 
-app = App(route_handlers=[counter_page, counter_events])
+app = Vertebra(route_handlers=[counter_page, counter_events])
 
 # --8<-- [end:example]

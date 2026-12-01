@@ -4,19 +4,33 @@ Provides routing, Controller and ProcedureRouter registration, hierarchical DI,
 sub-application mounting, handler ID indexing, and startup/shutdown lifecycle hooks.
 """
 
+from __future__ import annotations
+
 import contextlib
 import functools
 import inspect
 import os
-import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import msgspec
 
-from vertebra._vertebra import Response, discovery_publish
+from vertebra._vertebra import Request, Response, discovery_publish
+from vertebra.framework._config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
+from vertebra.framework._exceptions import ExceptionHandler
+from vertebra.framework._plugins import (
+    CLIPluginProtocol,
+    DIPlugin,
+    InitPluginProtocol,
+    MsgspecDIPlugin,
+    OpenAPISchemaPlugin,
+    PluginRegistry,
+    ReceiveRoutePlugin,
+    SerializationPlugin,
+)
 from vertebra.framework._router import (
     Controller,
+    DependencyInput,
     Route,
     Router,
     _compile_path_template,
@@ -25,64 +39,81 @@ from vertebra.framework._router import (
     _normalize_prefix,
 )
 from vertebra.framework._welcome import WelcomePageRenderer
-from vertebra.framework.di import Container, DependencyGraph
-from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
+from vertebra.framework.di import (
+    DEFAULT_SCOPES,
+    DependencyKey,
+    DIContext,
+    DIRegistry,
+    Provider,
+    coerce_dependencies,
+)
 from vertebra.framework.procedures import Procedure, ProcedureRouter
+from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._mounts import resolve_mount_target, validate_mount_target_spec
 from vertebra.typing import LifecycleHook
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_grpc_frame_into
 
-__all__ = ("App", "CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "_make_handler_id")
-
-type CrossOriginIsolationMode = Literal["off", "require-corp", "credentialless"]
-
-_ISOLATION_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/-]*")
+__all__ = ("CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "State", "Vertebra", "_make_handler_id")
 
 
-class CrossOriginIsolationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Opt one frontend into isolation and identify any shared asset subtrees."""
-
-    mode: CrossOriginIsolationMode = "off"
-    frontend_prefix: str = "/"
-    worker_paths: tuple[str, ...] = ()
-    shared_asset_prefixes: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        """Validate canonical paths and confine exemptions and workers to the frontend."""
-        if self.mode not in ("off", "require-corp", "credentialless"):
-            msg = f"Unsupported cross-origin isolation mode {self.mode!r}"
-            raise ValueError(msg)
-        prefix = _isolation_path(self.frontend_prefix)
-        workers = tuple(_isolation_path(path) for path in self.worker_paths)
-        shared = tuple(_isolation_path(path) for path in self.shared_asset_prefixes)
-        for path in shared:
-            if path == prefix or not _path_in_scope(path, prefix):
-                msg = f"Shared asset prefix {path!r} must be below the frontend prefix {prefix!r}"
-                raise ValueError(msg)
-        for path in workers:
-            if path == "/" or not _path_in_scope(path, prefix) or any(_path_in_scope(path, scope) for scope in shared):
-                msg = f"Worker path {path!r} must be inside the private frontend scope"
-                raise ValueError(msg)
-        msgspec.structs.force_setattr(self, "frontend_prefix", prefix)
-        msgspec.structs.force_setattr(self, "worker_paths", workers)
-        msgspec.structs.force_setattr(self, "shared_asset_prefixes", shared)
+class State(dict[str, Any]):
+    """Mutable application state dictionary seeded at app scope."""
 
 
-def _isolation_path(path: str) -> str:
-    if (
-        not isinstance(path, str)
-        or not _ISOLATION_PATH.fullmatch(path)
-        or "//" in path
-        or any(segment in (".", "..") for segment in path.split("/"))
-    ):
-        msg = f"Cross-origin isolation requires an absolute, unescaped path, got {path!r}"
-        raise ValueError(msg)
-    return path.rstrip("/") or "/"
+def _build_app_registry(
+    dependencies: Mapping[DependencyKey, Provider],
+    *,
+    scopes: Sequence[str],
+    di_plugins: Sequence[Any],
+) -> DIRegistry:
+    """Build and freeze the root application DIRegistry with framework seeds and user overrides."""
+    registry = DIRegistry(scopes=scopes, di_plugins=di_plugins)
+    if "app" in registry.scopes:
+        registry.register_seed(Vertebra, scope="app")
+        registry.register_seed(State, scope="app")
+    if "request" in registry.scopes:
+        registry.register_seed(Request, scope="request")
+        registry.register_seed(SecurityContext, scope="request")
+        registry.register_seed(Principal, scope="request")
+    if dependencies:
+        registry.register_many(dependencies)
+    return registry.freeze()
 
 
-def _path_in_scope(path: str, prefix: str) -> bool:
-    return prefix == "/" or path == prefix or path.startswith(f"{prefix}/")
+def _is_plugin(target: Any) -> bool:
+    """Return True when ``target`` implements a Vertebra plugin protocol or lifespan hook."""
+    return isinstance(
+        target,
+        (
+            InitPluginProtocol,
+            CLIPluginProtocol,
+            ReceiveRoutePlugin,
+            SerializationPlugin,
+            DIPlugin,
+            OpenAPISchemaPlugin,
+        ),
+    ) or callable(getattr(target, "server_lifespan", None))
+
+
+def _run_dynamic_plugin_init(app_config: AppConfig, *, seen: set[int]) -> AppConfig:
+    """Run ``on_app_init`` on every uninitialized ``InitPluginProtocol`` including appended children."""
+    while True:
+        initialized_any = False
+        for plugin in list(app_config.plugins):
+            plugin_id = id(plugin)
+            if plugin_id in seen:
+                continue
+            seen.add(plugin_id)
+            if isinstance(plugin, InitPluginProtocol):
+                updated = plugin.on_app_init(app_config)
+                if isinstance(updated, AppConfig):
+                    app_config = updated
+                initialized_any = True
+        if not initialized_any:
+            break
+    return app_config
 
 
 class HandlerInfo(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
@@ -95,17 +126,22 @@ class HandlerInfo(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     sync_to_thread: bool = False
 
 
-class App:
-    """High-performance application container for routing, DI, procedures, and lifecycle hooks."""
+class Vertebra:
+    """High-performance application container for routing, DI, procedures, plugins, and lifecycle hooks."""
 
     __slots__ = (
-        "_container",
+        "_after_exception",
+        "_app_di_context",
+        "_before_send",
         "_controllers",
         "_cross_origin_isolation",
         "_databases",
         "_debug",
         "_dependencies",
+        "_dependency_scopes",
+        "_di_registry",
         "_discovery_documents",
+        "_exception_handlers",
         "_guards",
         "_handler_index",
         "_handlers",
@@ -114,66 +150,156 @@ class App:
         "_openapi_config",
         "_plugins",
         "_procedure_router",
+        "_route_di_registries",
         "_routers",
         "_routes",
         "_shutdown_hooks",
         "_startup_hooks",
         "_state",
+        "_stores",
+        "_tags",
+        "_type_encoders",
         "_welcome_route_active",
     )
 
     def __init__(
         self,
-        *,
         route_handlers: Sequence[Any] = (),
-        dependencies: Mapping[str, Any] | None = None,
+        *,
+        dependencies: DependencyInput = None,
+        dependency_scopes: Sequence[str] = DEFAULT_SCOPES,
         guards: Sequence[Callable[..., Any]] | None = None,
+        exception_handlers: Mapping[int | type[Exception], Callable[..., Any]] | None = None,
+        after_exception: Sequence[Callable[..., Any]] = (),
+        before_send: Sequence[Callable[..., Any]] = (),
+        on_startup: Sequence[LifecycleHook] = (),
+        on_shutdown: Sequence[LifecycleHook] = (),
         plugins: Sequence[Any] = (),
-        container: Container | None = None,
+        state: Mapping[str, Any] | None = None,
+        stores: Mapping[str, Any] | None = None,
+        openapi_config: Any = None,
+        type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+        tags: Sequence[str] = (),
+        on_app_init: Sequence[Callable[[AppConfig], AppConfig]] = (),
+        discovery_documents: Sequence[Any] = (),
+        on_app_ready: Sequence[Callable[[Any], None]] = (),
         debug: bool = False,
         cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off",
     ) -> None:
-        """Initialize an App with optional route_handlers, dependencies, guards, plugins, DI container, and debug flag."""
-        self._debug: bool = bool(debug)
+        """Initialize a Vertebra application via the mutable AppConfig and plugin pipeline."""
+        app_config = AppConfig(
+            route_handlers=list(route_handlers),
+            dependencies=coerce_dependencies(dependencies),
+            dependency_scopes=tuple(dependency_scopes),
+            guards=list(guards) if guards else [],
+            exception_handlers=dict(exception_handlers) if exception_handlers else {},
+            after_exception=list(after_exception),
+            before_send=list(before_send),
+            on_startup=list(on_startup),
+            on_shutdown=list(on_shutdown),
+            plugins=list(plugins),
+            state=dict(state) if state else {},
+            stores=dict(stores) if stores else {},
+            openapi_config=openapi_config,
+            type_encoders=dict(type_encoders) if type_encoders else {},
+            debug=bool(debug),
+            cross_origin_isolation=cross_origin_isolation,
+            tags=list(tags),
+            on_app_init=list(on_app_init),
+            discovery_documents=list(discovery_documents),
+            on_app_ready=list(on_app_ready),
+        )
+
+        if not any(isinstance(plugin, MsgspecDIPlugin) for plugin in app_config.plugins):
+            app_config.plugins.append(MsgspecDIPlugin())
+
+        openapi_plugin_cls: Any = None
+        if app_config.openapi_config is not None:
+            openapi_mod = ensure_module("vertebra.framework.openapi")
+            openapi_plugin_cls = getattr(openapi_mod, "OpenAPIPlugin", None)
+            if openapi_plugin_cls is not None and not any(
+                isinstance(plugin, openapi_plugin_cls) for plugin in app_config.plugins
+            ):
+                app_config.plugins.append(openapi_plugin_cls(app_config.openapi_config))
+
+        for hook in list(app_config.on_app_init):
+            updated = hook(app_config)
+            if isinstance(updated, AppConfig):
+                app_config = updated
+
+        app_config = _run_dynamic_plugin_init(app_config, seen=set())
+
+        self._debug: bool = bool(app_config.debug)
         self._cross_origin_isolation = (
-            cross_origin_isolation
-            if isinstance(cross_origin_isolation, CrossOriginIsolationPolicy)
-            else CrossOriginIsolationPolicy(mode=cross_origin_isolation)
+            app_config.cross_origin_isolation
+            if isinstance(app_config.cross_origin_isolation, CrossOriginIsolationPolicy)
+            else CrossOriginIsolationPolicy(mode=app_config.cross_origin_isolation)
         )
         self._welcome_route_active: bool = False
         self._routers: list[Router] = []
         self._controllers: list[type[Controller] | Controller] = []
         self._routes: list[Route] = []
         self._databases: list[Any] = []
-        self._plugins: list[Any] = []
-        self._startup_hooks: list[LifecycleHook] = []
-        self._shutdown_hooks: list[LifecycleHook] = []
-        self._state: dict[str, Any] = {}
+        self._plugins: PluginRegistry = PluginRegistry(app_config.plugins)
+        self._startup_hooks: list[LifecycleHook] = list(app_config.on_startup)
+        self._shutdown_hooks: list[LifecycleHook] = list(app_config.on_shutdown)
+        self._state: State = State(app_config.state)
+        self._stores: dict[str, Any] = dict(app_config.stores)
         self._handler_index: dict[int, HandlerInfo] = {}
         self._handlers: dict[int, Callable[..., Any]] = {}
         self._mounts: list[tuple[str, Any, str]] = []
         self._discovery_documents: dict[str, DiscoveryDocument] = {}
-        self._openapi_config: Any = None
+        self._openapi_config: Any = app_config.openapi_config
         self._openapi_builder: Any = None
-        self._dependencies: dict[str, Any] = dict(dependencies) if dependencies else {}
-        self._guards: tuple[Callable[..., Any], ...] = tuple(guards) if guards else ()
-        if container is not None:
-            self._container = container
-            for key, prov in self._dependencies.items():
-                self._container.graph.register(key, prov)
-            if self._container.graph.providers:
-                self._container.graph.compile()
-        else:
-            self._container = Container(DependencyGraph(self._dependencies))
-        self._procedure_router = ProcedureRouter(
-            dependencies=self._dependencies,
-            guards=self._guards,
-            container=self._container,
+        self._dependencies: dict[DependencyKey, Provider] = coerce_dependencies(app_config.dependencies)
+        resolved_scopes = tuple(app_config.dependency_scopes) if app_config.dependency_scopes else DEFAULT_SCOPES
+        self._di_registry: DIRegistry = _build_app_registry(
+            self._dependencies,
+            scopes=resolved_scopes,
+            di_plugins=self._plugins.di,
         )
-        for item in route_handlers:
+        self._dependency_scopes: tuple[str, ...] = self._di_registry.scopes
+        self._route_di_registries: list[DIRegistry] = []
+        self._app_di_context: DIContext | None = None
+        if "app" in self._dependency_scopes:
+            active_app_seeds: dict[DependencyKey, Any] = {}
+            if Vertebra in self._di_registry.providers and self._di_registry.providers[Vertebra].is_seed:
+                active_app_seeds[Vertebra] = self
+            if State in self._di_registry.providers and self._di_registry.providers[State].is_seed:
+                active_app_seeds[State] = self._state
+            self._app_di_context = DIContext(self._di_registry, "app", seeds=active_app_seeds).__enter__()
+
+        self._guards: tuple[Callable[..., Any], ...] = tuple(app_config.guards)
+        self._exception_handlers: dict[int | type[Exception], Callable[..., Any]] = dict(app_config.exception_handlers)
+        self._after_exception: tuple[Callable[..., Any], ...] = tuple(app_config.after_exception)
+        self._before_send: tuple[Callable[..., Any], ...] = tuple(app_config.before_send)
+        self._type_encoders: dict[Any, Callable[[Any], Any]] = dict(app_config.type_encoders)
+        self._tags: tuple[str, ...] = tuple(app_config.tags)
+
+        self._procedure_router = ProcedureRouter(
+            guards=self._guards,
+            di_registry=self._di_registry,
+            app_di_context=self._app_di_context,
+        )
+
+        for doc in app_config.discovery_documents:
+            self.publish_discovery_document(doc)
+
+        for item in app_config.route_handlers:
             self.register(item)
-        for plugin in plugins:
-            self.register(plugin)
+
+        for callback in app_config.on_app_ready:
+            callback(self)
+
+        if app_config.openapi_config is not None:
+            if openapi_plugin_cls is None:
+                openapi_mod = ensure_module("vertebra.framework.openapi")
+                openapi_plugin_cls = getattr(openapi_mod, "OpenAPIPlugin", None)
+            has_openapi_plugin = openapi_plugin_cls is not None and any(
+                isinstance(plugin, openapi_plugin_cls) for plugin in self._plugins
+            )
+            if not has_openapi_plugin:
+                self.enable_docs(app_config.openapi_config)
 
     @property
     def cross_origin_isolation(self) -> CrossOriginIsolationPolicy:
@@ -186,7 +312,7 @@ class App:
         return tuple(self._routes)
 
     @property
-    def state(self) -> dict[str, Any]:
+    def state(self) -> State:
         """Return mutable application state shared with plugins, lifespan hooks, and worker runners."""
         return self._state
 
@@ -211,19 +337,64 @@ class App:
         return self._procedure_router
 
     @property
-    def container(self) -> Container:
-        """Return the application's root DI Container."""
-        return self._container
+    def di_registry(self) -> DIRegistry:
+        """Return the application's frozen root DIRegistry."""
+        return self._di_registry
 
     @property
-    def dependencies(self) -> dict[str, Any]:
+    def app_di_context(self) -> DIContext | None:
+        """Return the application's root app-scoped DIContext, or None when 'app' scope is omitted."""
+        return self._app_di_context
+
+    @property
+    def dependencies(self) -> dict[DependencyKey, Provider]:
         """Return application-level dependency providers."""
         return dict(self._dependencies)
+
+    @property
+    def dependency_scopes(self) -> tuple[str, ...]:
+        """Return configured dependency resolution scope names."""
+        return self._dependency_scopes
 
     @property
     def guards(self) -> tuple[Callable[..., Any], ...]:
         """Return application-level guard callables."""
         return self._guards
+
+    @property
+    def exception_handlers(self) -> dict[int | type[Exception], Callable[..., Any]]:
+        """Return registered exception handlers keyed by status code or exception type."""
+        return dict(self._exception_handlers)
+
+    @property
+    def after_exception(self) -> tuple[Callable[..., Any], ...]:
+        """Return registered post-exception hook callables."""
+        return self._after_exception
+
+    @property
+    def before_send(self) -> tuple[Callable[..., Any], ...]:
+        """Return registered before-send hook callables."""
+        return self._before_send
+
+    @property
+    def stores(self) -> dict[str, Any]:
+        """Return registered application stores keyed by name."""
+        return dict(self._stores)
+
+    @property
+    def type_encoders(self) -> dict[Any, Callable[[Any], Any]]:
+        """Return registered custom type encoders."""
+        return dict(self._type_encoders)
+
+    @property
+    def tags(self) -> tuple[str, ...]:
+        """Return application-level OpenAPI tags."""
+        return self._tags
+
+    @property
+    def openapi_config(self) -> Any:
+        """Return the configured OpenAPI configuration object, if any."""
+        return self._openapi_config
 
     @property
     def handler_index(self) -> dict[int, HandlerInfo]:
@@ -268,28 +439,81 @@ class App:
         return tuple(self._databases)
 
     @property
-    def plugins(self) -> tuple[Any, ...]:
-        """Return all registered application plugins."""
-        return tuple(self._plugins)
+    def plugins(self) -> PluginRegistry:
+        """Return the immutable bucketed registry of application plugins."""
+        return self._plugins
 
     @property
     def debug(self) -> bool:
-        """Return whether debug/development mode is enabled on this App instance."""
+        """Return whether debug/development mode is enabled on this Vertebra instance."""
         return self._debug
 
+    def extend_dependencies(self, dependencies: DependencyInput) -> DIRegistry:
+        """Merge additional dependencies into the application's frozen DIRegistry after init."""
+        coerced = coerce_dependencies(dependencies)
+        if not coerced:
+            return self._di_registry
+        new_registry = self._di_registry.merge(coerced, di_plugins=self._plugins.di).freeze()
+        if "app" in self._dependency_scopes:
+            for route_reg in self._route_di_registries:
+                new_registry.check_divergence(route_reg, shared_scopes=("app",))
+        if self._app_di_context is not None:
+            self._app_di_context.rebind_registry(new_registry)
+        self._di_registry = new_registry
+        self._dependencies.update(coerced)
+        self._procedure_router._di_registry = new_registry
+        return new_registry
+
     def add_route(self, route: Route) -> None:
-        """Append a single Route definition, bind its DI context, and index its handler."""
+        """Append a single Route definition, bind its DI registry, index its handler, and notify plugins."""
+        route_exception_handlers: dict[int | type[Exception], ExceptionHandler] = dict(route.exception_handlers)
         effective_route = (
-            route.with_context(dependencies=self._dependencies, guards=self._guards)
-            if (self._dependencies or self._guards)
+            route.with_context(
+                dependencies=self._dependencies,
+                guards=self._guards,
+                exception_handlers=self._exception_handlers,
+            )
+            if (self._dependencies or self._guards or self._exception_handlers)
             else route
         )
+        route_registry = self._di_registry.merge(effective_route.dependencies).freeze()
+        if "app" in self._dependency_scopes:
+            route_registry.check_divergence(self._di_registry, shared_scopes=("app",))
+            for existing_registry in self._route_di_registries:
+                route_registry.check_divergence(existing_registry, shared_scopes=("app",))
+
+        req_scope_index: int | None = None
+        if "request" in self._dependency_scopes:
+            active_req_seeds = tuple(
+                key
+                for key in (Request, SecurityContext, Principal)
+                if key in route_registry.providers and route_registry.providers[key].is_seed
+            )
+            req_scope_index = route_registry.validate_scope(
+                "request",
+                parent_scope="app" if self._app_di_context is not None else None,
+                seed_keys=active_req_seeds,
+            )
+
+        handler_scope_index: int | None = None
+        if "handler" in self._dependency_scopes:
+            handler_parent: str | None = (
+                "request"
+                if "request" in self._dependency_scopes
+                else ("app" if self._app_di_context is not None else None)
+            )
+            handler_scope_index = route_registry.validate_scope(
+                "handler",
+                parent_scope=handler_parent,
+            )
+
         method_upper = effective_route.method.upper()
         if effective_route.path == "/" and method_upper in {"GET", "ANY"} and self._welcome_route_active:
             welcome_id = _make_handler_id("GET", "/")
             self._handler_index.pop(welcome_id, None)
             self._handlers.pop(welcome_id, None)
             self._welcome_route_active = False
+        self._route_di_registries.append(route_registry)
         self._routes.append(effective_route)
         handler_id = _make_handler_id(effective_route.method, effective_route.path)
         info = HandlerInfo(
@@ -301,20 +525,26 @@ class App:
         )
         self._handler_index[handler_id] = info
         handler_fn = _wrap_registered_handler(effective_route.handler)
-        cast("Any", handler_fn).__vertebra_bound_route__ = effective_route
-        route_container = self._container.create_child(effective_route.dependencies)
-        if (
-            effective_route.segments
-            or effective_route.dependencies
-            or effective_route.guards
-            or effective_route.status_code != 200
-            or route_container.graph.providers
-        ):
-            cast("Any", handler_fn).__vertebra_container__ = route_container
+        wrapped = cast("Any", handler_fn)
+        wrapped.__vertebra_bound_route__ = effective_route
+        wrapped.__vertebra_route_exception_handlers__ = route_exception_handlers
+        wrapped.__vertebra_route_guards__ = route.guards
+        wrapped.__vertebra_app_hooks__ = (
+            self._after_exception,
+            self._before_send,
+            self._debug,
+            dict(self._type_encoders),
+        )
+        wrapped.__vertebra_di_registry__ = route_registry
+        wrapped.__vertebra_app_di_context__ = self._app_di_context
+        wrapped.__vertebra_request_scope_index__ = req_scope_index
+        wrapped.__vertebra_handler_scope_index__ = handler_scope_index
         self._handlers[handler_id] = handler_fn
+        for plugin in self._plugins.receive_route:
+            plugin.receive_route(effective_route)
 
     def register(self, target: Any) -> Any:
-        """Register a Router, Controller, ProcedureRouter, Procedure, Route, or route-decorated callable."""
+        """Register a Router, Controller, ProcedureRouter, Procedure, Route, plugin, or decorated callable."""
         if isinstance(target, Route):
             self.add_route(target)
             return target
@@ -368,25 +598,164 @@ class App:
             bind_key = getattr(target, "bind_key", None)
             session_key = f"{bind_key}_session" if bind_key and bind_key != "default" else "db_session"
             conn_key = f"{bind_key}_connection" if bind_key and bind_key != "default" else "db_connection"
+            added_db_deps: dict[DependencyKey, Provider | Callable[..., Any]] = {}
             if session_key not in self._dependencies and provide_session is not None:
-                self._dependencies[session_key] = provide_session
-                self._container.graph.register(session_key, provide_session)
+                added_db_deps[session_key] = provide_session
             if conn_key not in self._dependencies and provide_connection is not None:
-                self._dependencies[conn_key] = provide_connection
-                self._container.graph.register(conn_key, provide_connection)
+                added_db_deps[conn_key] = provide_connection
+            if added_db_deps:
+                self.extend_dependencies(added_db_deps)
             return target
 
-        if hasattr(target, "on_app_init") or hasattr(target, "on_cli_init") or hasattr(target, "server_lifespan"):
-            if target not in self._plugins:
-                self._plugins.append(target)
-            on_init = getattr(target, "on_app_init", None)
-            if callable(on_init):
-                with contextlib.suppress(TypeError, AttributeError):
-                    on_init(self)
+        if _is_plugin(target):
+            self._register_plugin(target)
             return target
 
         msg = "register expects a Router, Controller, ProcedureRouter, Procedure, Route, plugin, or decorated handler"
         raise TypeError(msg)
+
+    def _register_plugin(self, target: Any) -> None:
+        """Imperatively register a plugin after init, expanding children and replaying hooks."""
+        existing_plugin_ids = {id(plugin) for plugin in self._plugins}
+        live_config = AppConfig(
+            route_handlers=[],
+            dependencies=dict(self._dependencies),
+            dependency_scopes=self._dependency_scopes,
+            guards=list(self._guards),
+            exception_handlers=dict(self._exception_handlers),
+            after_exception=list(self._after_exception),
+            before_send=list(self._before_send),
+            on_startup=list(self._startup_hooks),
+            on_shutdown=list(self._shutdown_hooks),
+            plugins=[*self._plugins.plugins, target],
+            state=dict(self._state),
+            stores=dict(self._stores),
+            openapi_config=self._openapi_config,
+            type_encoders=dict(self._type_encoders),
+            debug=self._debug,
+            cross_origin_isolation=self._cross_origin_isolation,
+            tags=list(self._tags),
+            on_app_init=[],
+            discovery_documents=[],
+            on_app_ready=[],
+        )
+
+        live_config = _run_dynamic_plugin_init(live_config, seen=set(existing_plugin_ids))
+
+        new_plugins = PluginRegistry(live_config.plugins)
+        added_deps: dict[DependencyKey, Provider | Callable[..., Any]] = {
+            key: prov
+            for key, prov in live_config.dependencies.items()
+            if key not in self._dependencies or self._dependencies[key] is not prov
+        }
+        prev_plugins = self._plugins
+        self._plugins = new_plugins
+        try:
+            if added_deps:
+                self.extend_dependencies(added_deps)
+            elif len(new_plugins.di) != len(prev_plugins.di):
+                new_registry = self._di_registry.merge(di_plugins=new_plugins.di).freeze()
+                if "app" in self._dependency_scopes:
+                    for route_reg in self._route_di_registries:
+                        new_registry.check_divergence(route_reg, shared_scopes=("app",))
+                if self._app_di_context is not None:
+                    self._app_di_context.rebind_registry(new_registry)
+                self._di_registry = new_registry
+                self._procedure_router._di_registry = new_registry
+        except Exception:
+            self._plugins = prev_plugins
+            raise
+
+        prev_guards = self._guards
+        prev_exception_handlers = dict(self._exception_handlers)
+        prev_after_exception = self._after_exception
+        prev_before_send = self._before_send
+        prev_type_encoders = dict(self._type_encoders)
+        prev_debug = self._debug
+
+        self._state.update(live_config.state)
+        self._dependency_scopes = self._di_registry.scopes
+        self._guards = tuple(live_config.guards)
+        self._exception_handlers = dict(live_config.exception_handlers)
+        self._after_exception = tuple(live_config.after_exception)
+        self._before_send = tuple(live_config.before_send)
+        self._startup_hooks = list(live_config.on_startup)
+        self._shutdown_hooks = list(live_config.on_shutdown)
+        self._stores.update(live_config.stores)
+        self._type_encoders = dict(live_config.type_encoders)
+        self._tags = tuple(live_config.tags)
+        self._openapi_config = live_config.openapi_config
+        self._debug = bool(live_config.debug)
+        self._cross_origin_isolation = (
+            live_config.cross_origin_isolation
+            if isinstance(live_config.cross_origin_isolation, CrossOriginIsolationPolicy)
+            else CrossOriginIsolationPolicy(mode=live_config.cross_origin_isolation)
+        )
+
+        if self._guards != prev_guards:
+            self._procedure_router.rebind_guards(self._guards)
+
+        if (
+            self._guards != prev_guards
+            or self._exception_handlers != prev_exception_handlers
+            or self._after_exception != prev_after_exception
+            or self._before_send != prev_before_send
+            or self._type_encoders != prev_type_encoders
+            or self._debug != prev_debug
+        ):
+            self._refresh_bound_route_metadata()
+
+        newly_added_receive_route = [
+            plugin for plugin in self._plugins.receive_route if id(plugin) not in existing_plugin_ids
+        ]
+        if newly_added_receive_route:
+            for existing_route in list(self._routes):
+                for plugin in newly_added_receive_route:
+                    plugin.receive_route(existing_route)
+
+        for doc in live_config.discovery_documents:
+            self.publish_discovery_document(doc)
+
+        for item in live_config.route_handlers:
+            self.register(item)
+
+        for callback in live_config.on_app_ready:
+            callback(self)
+
+    def _refresh_bound_route_metadata(self) -> None:
+        """Rebind app guards and exception handlers around route-own values and refresh hook metadata on wrappers."""
+        app_hooks = (
+            self._after_exception,
+            self._before_send,
+            self._debug,
+            dict(self._type_encoders),
+        )
+        updated_routes_by_old_id: dict[int, Route] = {}
+        for handler_fn in self._handlers.values():
+            wrapped = cast("Any", handler_fn)
+            bound_route = getattr(wrapped, "__vertebra_bound_route__", None)
+            if not isinstance(bound_route, Route):
+                continue
+            route_exc = getattr(wrapped, "__vertebra_route_exception_handlers__", None)
+            merged_exc: dict[int | type[Exception], ExceptionHandler] = dict(self._exception_handlers)
+            if isinstance(route_exc, Mapping):
+                merged_exc.update(route_exc)
+            route_guards = getattr(wrapped, "__vertebra_route_guards__", None)
+            merged_guards = (*self._guards, *route_guards) if isinstance(route_guards, tuple) else bound_route.guards
+            updated_route = msgspec.structs.replace(
+                bound_route,
+                guards=merged_guards,
+                exception_handlers=merged_exc,
+            )
+            wrapped.__vertebra_bound_route__ = updated_route
+            wrapped.__vertebra_app_hooks__ = app_hooks
+            updated_routes_by_old_id[id(bound_route)] = updated_route
+
+        if updated_routes_by_old_id:
+            for idx, existing_route in enumerate(self._routes):
+                replacement = updated_routes_by_old_id.get(id(existing_route))
+                if replacement is not None:
+                    self._routes[idx] = replacement
 
     @contextlib.contextmanager
     def lifespan(self) -> Iterator[None]:
@@ -401,18 +770,25 @@ class App:
             yield
 
     async def call_procedure(self, name: str, payload: Any = None, *, request: Any = None) -> Any:
-        """Invoke a registered RPC Procedure by name using the application's DI container."""
-        return await self._procedure_router.call(name, payload, request=request, container=self._container)
+        """Invoke a registered RPC Procedure by name using the application's DI registry and app context."""
+        return await self._procedure_router.call(
+            name,
+            payload,
+            request=request,
+            di_registry=self._di_registry,
+            app_di_context=self._app_di_context,
+        )
 
     def get(
         self,
         path: str,
         *,
         sync_to_thread: bool = False,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a GET handler."""
         return self._route(
@@ -423,6 +799,7 @@ class App:
             guards=guards,
             tags=tags,
             status_code=status_code,
+            exception_handlers=exception_handlers,
         )
 
     def post(
@@ -430,10 +807,11 @@ class App:
         path: str,
         *,
         sync_to_thread: bool = False,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a POST handler."""
         return self._route(
@@ -444,6 +822,7 @@ class App:
             guards=guards,
             tags=tags,
             status_code=status_code,
+            exception_handlers=exception_handlers,
         )
 
     def put(
@@ -451,10 +830,11 @@ class App:
         path: str,
         *,
         sync_to_thread: bool = False,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PUT handler."""
         return self._route(
@@ -465,6 +845,7 @@ class App:
             guards=guards,
             tags=tags,
             status_code=status_code,
+            exception_handlers=exception_handlers,
         )
 
     def delete(
@@ -472,10 +853,11 @@ class App:
         path: str,
         *,
         sync_to_thread: bool = False,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a DELETE handler."""
         return self._route(
@@ -486,6 +868,7 @@ class App:
             guards=guards,
             tags=tags,
             status_code=status_code,
+            exception_handlers=exception_handlers,
         )
 
     def patch(
@@ -493,10 +876,11 @@ class App:
         path: str,
         *,
         sync_to_thread: bool = False,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PATCH handler."""
         return self._route(
@@ -507,6 +891,7 @@ class App:
             guards=guards,
             tags=tags,
             status_code=status_code,
+            exception_handlers=exception_handlers,
         )
 
     def mount(
@@ -577,17 +962,18 @@ class App:
 
     def enable_docs(self, config: Any = None) -> Any:
         """Enable OpenAPI schema and configured interactive documentation portals."""
-        cfg = config or OpenAPIConfig()
-        builder = OpenAPISpecBuilder.from_app(self, config=cfg)
+        openapi_mod = ensure_module("vertebra.framework.openapi")
+        cfg = config or openapi_mod.OpenAPIConfig()
+        builder = openapi_mod.OpenAPISpecBuilder.from_app(self, config=cfg)
         self._openapi_config = cfg
         self._openapi_builder = builder
 
         @self.get(cfg.schema_path)
         def _openapi_schema() -> dict[str, Any]:
-            return builder.build()
+            return cast("dict[str, Any]", builder.build())
 
         _openapi_schema.__name__ = "openapi_schema"
-        _openapi_schema.__qualname__ = "App.openapi_schema"
+        _openapi_schema.__qualname__ = "Vertebra.openapi_schema"
         schema_id = _make_handler_id("GET", cfg.schema_path)
         if schema_id in self._handler_index:
             prev = self._handler_index[schema_id]
@@ -595,7 +981,7 @@ class App:
                 handler_id=prev.handler_id,
                 method=prev.method,
                 path=prev.path,
-                handler_name="App.openapi_schema",
+                handler_name="Vertebra.openapi_schema",
                 sync_to_thread=prev.sync_to_thread,
             )
 
@@ -609,7 +995,7 @@ class App:
 
                 slug = route_label.strip("/").replace("/", "_") or "docs"
                 _docs_handler.__name__ = f"docs_{slug}"
-                _docs_handler.__qualname__ = f"App.docs_{slug}"
+                _docs_handler.__qualname__ = f"Vertebra.docs_{slug}"
                 return _docs_handler
 
             self.get(docs_path)(_make_docs_handler(docs_html, docs_path))
@@ -651,7 +1037,7 @@ class App:
         await self._run_hooks(self._startup_hooks)
 
     async def shutdown(self) -> None:
-        """Execute all registered shutdown hooks sequentially and close singleton DI resources."""
+        """Execute all registered shutdown hooks sequentially and close databases, stores, and DI resources."""
         try:
             await self._run_hooks(self._shutdown_hooks)
             for db in self._databases:
@@ -662,8 +1048,15 @@ class App:
                     res = close_pool_fn()
                     if inspect.isawaitable(res):
                         await res
+            for store in self._stores.values():
+                close_store_fn = getattr(store, "aclose", None) or getattr(store, "close", None)
+                if callable(close_store_fn):
+                    res = close_store_fn()
+                    if inspect.isawaitable(res):
+                        await res
         finally:
-            await self._container.aclose()
+            if self._app_di_context is not None:
+                await self._app_di_context.aclose()
 
     def _register_procedure_and_mount(self, proc: Procedure, *, prefix: str) -> None:
         """Register a Procedure in the app's ProcedureRouter and mount its HTTP and gRPC endpoints."""
@@ -673,14 +1066,15 @@ class App:
         grpc_path = f"/vertebra.rpc.ProcedureService/{bound.name}"
         proc_name = bound.name
 
-        async def _rpc_http_handler(request: Any) -> Any:
+        async def _rpc_http_handler(request: Request) -> Any:
             has_zero_copy = hasattr(request, "decode_msgspec") or hasattr(request, "body_view")
             payload = None if has_zero_copy else (getattr(request, "body", None) or None)
             result = await self._procedure_router.call(
                 proc_name,
                 payload,
                 request=request,
-                container=self._container,
+                di_registry=self._di_registry,
+                app_di_context=self._app_di_context,
             )
             headers_obj = getattr(request, "headers", None)
             req_ct = (
@@ -698,7 +1092,7 @@ class App:
             return result
 
         _rpc_http_handler.__name__ = f"rpc_{proc_name}"
-        _rpc_http_handler.__qualname__ = f"App.rpc_{proc_name}"
+        _rpc_http_handler.__qualname__ = f"Vertebra.rpc_{proc_name}"
         self.add_route(Route(method="POST", path=rpc_path, handler=_rpc_http_handler, tags=("rpc",)))
         self.add_route(Route(method="POST", path=grpc_path, handler=_rpc_http_handler, tags=("rpc", "grpc")))
         if bound.kind == "query":
@@ -710,12 +1104,13 @@ class App:
         path: str,
         *,
         sync_to_thread: bool = False,
-        dependencies: Mapping[str, Any] | None = None,
+        dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Create and register a Route on this App instance."""
+        """Create and register a Route on this Vertebra instance."""
         normalized = _normalize_path(path)
 
         def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
@@ -726,10 +1121,11 @@ class App:
                 handler=handler,
                 segments=segments,
                 sync_to_thread=sync_to_thread,
-                dependencies=dict(dependencies) if dependencies else {},
+                dependencies=coerce_dependencies(dependencies),
                 guards=tuple(guards) if guards else (),
                 tags=tuple(tags),
                 status_code=status_code,
+                exception_handlers=dict(exception_handlers) if exception_handlers else {},
             )
             self.add_route(route)
             return handler

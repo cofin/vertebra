@@ -1,7 +1,7 @@
 """RSGI v1.6 TechEmpower data, cache, and object-storage benchmark application.
 
-Exports both a raw RSGI v1.6 callable for Granian baselines and a Vertebra
-``App`` mounting the RSGI callable at ``/``.
+Exports both a raw RSGI v1.6 callable for Granian baselines and a ``Vertebra``
+application mounting the RSGI callable at ``/``.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from tools.benchmarks.apps._data_backend import (
     clamp_query_count,
     get_default_backend,
 )
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
@@ -119,18 +119,18 @@ def create_rsgi_data_app(backend: DataBackend | None = None) -> Callable[[Any, A
     return _rsgi_data_app
 
 
-def create_vertebra_rsgi_app(backend: DataBackend | None = None) -> App:
-    """Create a Vertebra ``App`` mounting the RSGI data callable at ``/``.
+def create_vertebra_rsgi_app(backend: DataBackend | None = None) -> Vertebra:
+    """Create a ``Vertebra`` app mounting the RSGI data callable at ``/``.
 
     Args:
         backend: Optional ``DataBackend`` instance. Uses the process-local
             default backend when omitted.
 
     Returns:
-        Configured ``App`` with a free-threaded startup check and root RSGI mount.
+        Configured ``Vertebra`` app with a free-threaded startup check and root RSGI mount.
     """
     resolved_backend = get_default_backend() if backend is None else backend
-    app = App()
+    app = Vertebra()
 
     @app.on_startup
     def _verify_free_threaded_startup() -> None:
@@ -142,4 +142,4 @@ def create_vertebra_rsgi_app(backend: DataBackend | None = None) -> App:
 
 
 rsgi_app: Callable[[Any, Any], Awaitable[None]] = create_rsgi_data_app()
-vertebra_rsgi_app: App = create_vertebra_rsgi_app()
+vertebra_rsgi_app: Vertebra = create_vertebra_rsgi_app()

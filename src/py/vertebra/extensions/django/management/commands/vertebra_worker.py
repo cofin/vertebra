@@ -6,7 +6,7 @@ import asyncio
 import traceback
 from typing import TYPE_CHECKING, Any
 
-from vertebra.framework.di import Container
+from vertebra.framework.di import DIRegistry
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -15,6 +15,8 @@ _base_cmd_mod = import_optional("django.core.management.base")
 
 if TYPE_CHECKING:
     from django.core.management.base import BaseCommand as _BaseCommand
+
+    from vertebra.framework.di import DIContext
 else:
     _BaseCommand = _base_cmd_mod.BaseCommand if _base_cmd_mod is not None else object
 
@@ -89,7 +91,8 @@ class Command(_BaseCommand):
         concurrency = options.get("concurrency", 1)
         once = options.get("once", False)
         burst = options.get("burst", False)
-        container = getattr(backend, "container", None) or Container()
+        di_registry: DIRegistry = getattr(backend, "di_registry", None) or DIRegistry()
+        app_di_context: DIContext | None = getattr(backend, "app_di_context", None)
 
         asyncio.run(
             self._run_async(
@@ -99,7 +102,8 @@ class Command(_BaseCommand):
                 concurrency=concurrency,
                 once=once,
                 burst=burst,
-                container=container,
+                di_registry=di_registry,
+                app_di_context=app_di_context,
             )
         )
 
@@ -112,7 +116,8 @@ class Command(_BaseCommand):
         concurrency: int,
         once: bool,
         burst: bool,
-        container: Container,
+        di_registry: DIRegistry,
+        app_di_context: DIContext | None = None,
     ) -> None:
         effective_queues = queues if queues else ["default"]
         lanes = [
@@ -132,7 +137,8 @@ class Command(_BaseCommand):
         runner = WorkerRunner(
             lanes=lanes,
             queue_service=backend.queue_service,
-            container=container,
+            di_registry=di_registry,
+            app_di_context=app_di_context,
         )
 
         worker_id = f"worker-{backend.alias}"
@@ -166,7 +172,11 @@ class Command(_BaseCommand):
                     return 1
 
             try:
-                result = await backend.queue_service.process_envelope(env, container=container)
+                result = await backend.queue_service.process_envelope(
+                    env,
+                    di_registry=di_registry,
+                    app_di_context=app_di_context,
+                )
                 backend.update_task_success(env.task_id, result=result, worker_id=worker_id)
             except Exception as exc:
                 tb = traceback.format_exc()

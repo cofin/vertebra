@@ -12,7 +12,8 @@ from tests.unit.agent._sse import generator_stream
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.a2a.models import Message, Task, TaskStatus, TaskStatusUpdateEvent, TextPart
 from vertebra.agent.core.context import AgentContext, CallerIdentity
-from vertebra.framework import App
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.framework import Vertebra
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -179,8 +180,6 @@ async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> 
     """Resolve both principals at registered native routes and reject an unrelated tenant."""
     from vertebra._vertebra import Request
     from vertebra.agent.core.identity import IdentityRequest
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-    from vertebra.framework import App
     from vertebra.server._dispatch import compile_handler_spec
     from vertebra.server._routing import RouterTable
 
@@ -192,7 +191,7 @@ async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> 
             principal = request.headers.get("authorization")
             return CallerIdentity(user_id=principal, tenant_id="red", auth_scheme="jwt") if principal else None
 
-    app = App()
+    app = Vertebra()
     plugin = AgentPlugin(
         AgentPluginConfig(
             mcp=None,
@@ -294,8 +293,6 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
 async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_selection(v03_only: bool) -> None:
     """Expose the advertised JSON-RPC endpoint with either conventional URL spelling."""
     from vertebra._vertebra import Request
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-    from vertebra.framework import App
     from vertebra.server._dispatch import compile_handler_spec
 
     guard_paths: list[str] = []
@@ -303,7 +300,7 @@ async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_sele
     def record_guard(request: Request) -> None:
         guard_paths.append(request.path)
 
-    app = App(guards=[record_guard])
+    app = Vertebra(guards=[record_guard])
     plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(), a2a_v03_only=v03_only))
     plugin.mount_native(app)
     service = plugin.a2a_service
@@ -371,7 +368,7 @@ async def test_fixed_origin_card_is_published_on_mount() -> None:
     )
     try:
         handler = A2AHttpHandler(service, bindings=A2ABindingsConfig())
-        app = App()
+        app = Vertebra()
         handler.mount(app)
         published = {document.path: document for document in app.discovery_documents}
         document = published["/card"]
@@ -389,7 +386,7 @@ async def test_dynamic_origin_card_is_not_published() -> None:
     service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="X")))
     try:
         handler = A2AHttpHandler(service, bindings=A2ABindingsConfig())
-        app = App()
+        app = Vertebra()
         handler.mount(app)
         assert "/card" not in {document.path for document in app.discovery_documents}
     finally:
@@ -464,7 +461,7 @@ class _EndpointCapture:
 def _mounted(service: A2AService, identity_source: Any = None) -> tuple[A2AHttpHandler, Any]:
     handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
     app = _EndpointCapture()
-    handler.mount(cast("App", app), identity_source=identity_source)
+    handler.mount(cast("Vertebra", app), identity_source=identity_source)
     return handler, app.endpoint
 
 
@@ -592,7 +589,7 @@ async def test_rest_endpoint_reads_router_matched_path_params(
 
     monkeypatch.setattr(handler, "_handle_rest", capture)
     app = _EndpointCapture()
-    handler.mount(cast("App", app))
+    handler.mount(cast("Vertebra", app))
     endpoint = next(e.handler for e in app.table.routes.values() if (e.method, e.path_template) == (method, template))
     request = Request.from_parts(method, "/rest/ignored", b"", headers=list(headers.items()), path_params=params)
     try:
@@ -1016,10 +1013,9 @@ async def test_native_app_shutdown_closes_the_a2a_service() -> None:
     """Deliver queued webhooks, close the owned client, and release replay buffers on app shutdown."""
     from tests.unit._wire import WireResponse, WireServer
     from vertebra.agent.a2a.models import A2ASendOptions, PushNotificationConfig
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     async with WireServer(lambda _: WireResponse(status=204)) as server:
-        app = App()
+        app = Vertebra()
         plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(allow_insecure_webhooks=True)))
         plugin.mount_native(app)
         service = plugin.a2a_service
@@ -1038,7 +1034,6 @@ async def test_native_app_shutdown_closes_the_a2a_service() -> None:
 @pytest.mark.anyio
 async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     """Register the A2A shutdown hook once however often the plugin mounts on one app."""
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig()))
     service = plugin.a2a_service
@@ -1051,7 +1046,7 @@ async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.Monk
         await close()
 
     monkeypatch.setattr(service, "aclose", counting_close)
-    app = App()
+    app = Vertebra()
     plugin.mount_native(app)
     plugin.mount_native(app)
     await app.shutdown()
@@ -1061,7 +1056,6 @@ async def test_native_mount_registers_one_shutdown_hook(monkeypatch: pytest.Monk
 def test_litestar_mount_dispatches_with_normalized_headers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Serve a Litestar A2A request through `dispatch` with lowercase headers."""
     testing = pytest.importorskip("litestar.testing")
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("The Litestar endpoint used the public normalizing entry")
@@ -1103,7 +1097,6 @@ _GRPC_PREFIX = "/lf.a2a.v1.A2AService/"
 
 
 def _grpc_plugin(**bindings: Any) -> Any:
-    from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
     return AgentPlugin(
         AgentPluginConfig(
@@ -1116,7 +1109,7 @@ def _grpc_plugin(**bindings: Any) -> Any:
 async def test_grpc_ingress_mounts_service_routes() -> None:
     """``grpc_ingress`` mounts all eleven A2A gRPC methods as native ``POST`` routes."""
     plugin = _grpc_plugin(grpc_ingress=True)
-    app = App()
+    app = Vertebra()
     plugin.mount_native(app)
     try:
         grpc_routes = [route for route in app.routes if route.path.startswith(_GRPC_PREFIX)]
@@ -1134,7 +1127,7 @@ async def test_grpc_ingress_off_registers_no_grpc_routes() -> None:
     import sys
 
     plugin = _grpc_plugin()
-    app = App()
+    app = Vertebra()
     plugin.mount_native(app)
     try:
         assert not any(route.path.startswith(_GRPC_PREFIX) for route in app.routes)
@@ -1144,10 +1137,10 @@ async def test_grpc_ingress_off_registers_no_grpc_routes() -> None:
         "import sys\n"
         "from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard\n"
         "from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig\n"
-        "from vertebra.framework import App\n"
+        "from vertebra.framework import Vertebra\n"
         "plugin = AgentPlugin(AgentPluginConfig(mcp=None, a2a=A2AConfig(agent_card=AgentCard(name='x')),"
         " a2a_bindings=A2ABindingsConfig()))\n"
-        "plugin.mount_native(App())\n"
+        "plugin.mount_native(Vertebra())\n"
         "print('vertebra.agent.a2a.grpc_routes' in sys.modules)\n"
     )
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, timeout=60)
@@ -1195,7 +1188,7 @@ def test_litestar_mount_rejects_grpc_ingress() -> None:
 async def test_grpc_require_auth_needs_identity_source() -> None:
     """``grpc_require_auth`` without an identity source fails at mount."""
     plugin = _grpc_plugin(grpc_ingress=True, grpc_require_auth=True)
-    app = App()
+    app = Vertebra()
     try:
         with pytest.raises(ValueError, match="identity source"):
             plugin.mount_native(app)
@@ -1297,3 +1290,56 @@ async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.Mo
     finally:
         _sse_capture(False)
         await service.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("grpc_ingress", [False, True], ids=["http-only", "with-grpc"])
+async def test_a2a_native_mount_via_vertebra_plugins_publishes_card_and_registers_single_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+    grpc_ingress: bool,
+) -> None:
+    """Mounting AgentPlugin via Vertebra(plugins=...) mounts A2A routes, discovery card, and one shutdown hook."""
+
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            a2a=A2AConfig(
+                path="/rpc",
+                agent_card_path="/card",
+                base_url="https://agent.example",
+                agent_card=AgentCard(name="PluginMounted"),
+            ),
+            a2a_bindings=A2ABindingsConfig(http_json_path="/rest", grpc_ingress=grpc_ingress),
+        )
+    )
+    service = plugin.a2a_service
+    assert service is not None
+    closes: list[None] = []
+    original_close = service.aclose
+
+    async def counting_close() -> None:
+        closes.append(None)
+        await original_close()
+
+    monkeypatch.setattr(service, "aclose", counting_close)
+    app = Vertebra(plugins=[plugin])
+    try:
+        assert app.plugins.get(AgentPlugin) is plugin
+        assert app.state["a2a_service"] is service
+        indexed = {(info.method, info.path) for info in app.handler_index.values()}
+        assert ("GET", "/card") in indexed
+        assert ("POST", "/rpc") in indexed
+        assert ("POST", "/rest/message:send") in indexed
+
+        published = {document.path: document for document in app.discovery_documents}
+        assert "/card" in published
+        assert dict(published["/card"].headers)["A2A-Version"] == "1.0"
+
+        grpc_routes = [route for route in app.routes if route.path.startswith(_GRPC_PREFIX)]
+        assert len(grpc_routes) == (11 if grpc_ingress else 0)
+
+        plugin.mount_native(app)
+    finally:
+        await app.shutdown()
+
+    assert closes == [None]

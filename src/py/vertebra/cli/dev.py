@@ -1,9 +1,11 @@
 """Dev command for single-worker development mode."""
 
 import logging
+import os
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import click
 import msgspec
@@ -16,8 +18,9 @@ from vertebra.cli._launch import (
 )
 from vertebra.cli._logging import configure_logging
 from vertebra.cli.banner.renderer import render_banner
-from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
+from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
+from vertebra.cli.run import build_startup_summary, resolve_logging_options
 from vertebra.server._loops import LOOP_BACKEND_CHOICES
 from vertebra.supervisor._supervisor import build_server_command, run_supervisor
 from vertebra.utils.serializers import decode_json
@@ -31,7 +34,15 @@ logger = logging.getLogger("vertebra.cli.dev")
 @click.argument("app", required=False, default=None)
 @click.option("--host", default="127.0.0.1", help="Bind host")
 @click.option("--port", default=8000, type=int, help="Bind port")
-@click.option("--log-level", default="info", help="Log level")
+@click.option("--log-level", default=None, help="Log level (default: info)")
+@click.option(
+    "--log-format",
+    type=click.Choice(["auto", "plain", "json", "rich"], case_sensitive=False),
+    default=None,
+    help="Log output format (auto, plain, json, or rich)",
+)
+@click.option("--access-log/--no-access-log", default=None, help="Enable or disable HTTP access logs")
+@click.option("--access-log-format", default=None, help="HTTP access log format")
 @click.option("--no-reload", is_flag=True, help="Disable file watching and auto-reload")
 @click.option("--asgi", is_flag=True, help="Use standard ASGI instead of native C ABI offload")
 @click.option(
@@ -70,7 +81,10 @@ def dev(
     app: str | None,
     host: str,
     port: int,
-    log_level: str,
+    log_level: str | None,
+    log_format: str | None,
+    access_log: bool | None,
+    access_log_format: str | None,
     no_reload: bool,
     asgi: bool,
     interface: str,
@@ -88,7 +102,21 @@ def dev(
 
     APP is the application import string (e.g., myapp:app).
     """
-    configure_logging(level=log_level, mode="dev", tracebacks_show_locals=verbose)
+    effective_log_level, effective_log_format, effective_access_log, effective_access_log_format = (
+        resolve_logging_options(
+            log_level=log_level,
+            log_format=log_format,
+            access_log=access_log,
+            access_log_format=access_log_format,
+        )
+    )
+    configure_logging(
+        level=effective_log_level,
+        mode="dev",
+        log_format=effective_log_format,
+        rich_tracebacks=verbose,
+        tracebacks_show_locals=verbose,
+    )
     resolved_app = resolve_cli_app_path(app)
     cfg_enabled, cfg_queues, cfg_lanes = load_workers_pyproject_config(Path.cwd())
     effective_with_workers = cfg_enabled if with_workers is None else with_workers
@@ -97,12 +125,27 @@ def dev(
     if lane_concurrency:
         effective_lanes.update(parse_lane_concurrency_map(lane_concurrency))
 
+    use_tui = sys.stderr.isatty() and not no_tui
+    if use_tui and effective_access_log is None and not os.environ.get("VERTEBRA_ACCESS_LOG"):
+        effective_access_log = True
+    if (
+        use_tui
+        and effective_access_log is True
+        and effective_access_log_format is None
+        and not os.environ.get("VERTEBRA_ACCESS_LOG_FORMAT")
+        and effective_log_format != "json"
+    ):
+        effective_access_log_format = "tty"
+
     launch_env = ServerLaunchEnv(
         app_path=resolved_app,
         host=host,
         port=port,
         workers=1,
-        log_level=log_level,
+        log_level=effective_log_level,
+        log_format=effective_log_format,
+        access_log=effective_access_log,
+        access_log_format=effective_access_log_format,
         dev=True,
         native=not asgi,
         loop=loop,
@@ -124,16 +167,36 @@ def dev(
             str(e), hint="Ensure vertebra-server binary is available/built.", exit_code=EXIT_CONFIG_ERROR
         ) from e
 
-    if not no_banner:
-        render_banner(mode="dev", host=host, port=port, workers=1)
-
-    use_tui = sys.stderr.isatty() and not no_tui
-
     frontend_orch = None
+    resolved_holder: list[Any] = []
+    lifespan_entered = False
     try:
-        with enter_app_server_lifespan(resolved_app, app_path=resolved_app, native=not asgi) as offload_json:
+        with enter_app_server_lifespan(
+            resolved_app,
+            app_path=resolved_app,
+            native=not asgi,
+            on_app_resolved=resolved_holder.append,
+        ) as offload_json:
+            lifespan_entered = True
             if offload_json:
                 env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
+            if not no_banner:
+                summary = build_startup_summary(
+                    mode="dev",
+                    app_path=resolved_app,
+                    host=host,
+                    port=port,
+                    env=env,
+                    app=resolved_holder[0] if resolved_holder else None,
+                )
+                render_banner(
+                    mode="dev",
+                    host=host,
+                    port=port,
+                    workers=1,
+                    summary=summary,
+                    log_level=effective_log_level,
+                )
             scope = _isolated_frontend_prefix(offload_json)
             notify_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else (f"[{host}]" if ":" in host else host)
             frontend_orch, _ = _start_frontend_dev(
@@ -161,6 +224,13 @@ def dev(
                     hint="Ensure shared libpython is available or set VERTEBRA_SERVER_BINARY.",
                     exit_code=EXIT_CONFIG_ERROR,
                 ) from e
+    except CLIError:
+        raise
+    except Exception as exc:
+        if lifespan_entered:
+            raise
+        logger.error("Application startup failed: %s", exc, exc_info=True)
+        sys.exit(EXIT_STARTUP_FAILURE)
     finally:
         if frontend_orch is not None:
             frontend_orch.stop()

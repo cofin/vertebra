@@ -129,11 +129,11 @@ def test_js_generate_types_respects_pyproject_targets_and_cli_override(
     (tmp_path / "cli_codegen_app.py").write_text(
         (
             "import msgspec\n"
-            "from vertebra.framework._app import App\n\n"
+            "from vertebra.framework._app import Vertebra\n\n"
             "class Book(msgspec.Struct):\n"
             "    id: int\n"
             "    title: str\n\n"
-            "app = App()\n\n"
+            "app = Vertebra()\n\n"
             '@app.get("/books/{book_id}")\n'
             "def get_book(book_id: int, include_meta: bool = False) -> Book:\n"
             '    return Book(id=book_id, title="Dune")\n'

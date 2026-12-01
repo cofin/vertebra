@@ -1,4 +1,4 @@
-"""Unit tests for the ASGI SSE framing helper and native App streaming dispatch."""
+"""Unit tests for the ASGI SSE framing helper and native Vertebra streaming dispatch."""
 
 import asyncio
 from collections.abc import AsyncIterator, Iterator
@@ -237,7 +237,7 @@ async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario:
 
 @pytest.mark.anyio
 async def test_drive_native_batch_streams_async_generator_before_gate_release() -> None:
-    """Verify dispatch_batch + drive_native_batch streams native App SSE before generator release."""
+    """Verify dispatch_batch + drive_native_batch streams native Vertebra SSE before generator release."""
     init_transport()
     gate = asyncio.Event()
     first_chunk_event = asyncio.Event()

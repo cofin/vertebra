@@ -24,8 +24,10 @@ from collections.abc import Callable
 from typing import Any
 
 from vertebra._vertebra import Response
+from vertebra.cli._logging import configure_logging_from_env
+from vertebra.cli.errors import EXIT_STARTUP_FAILURE
 from vertebra.cli.plugin_registry import ensure_vertebra_integration
-from vertebra.framework._app import App, _make_handler_id
+from vertebra.framework._app import Vertebra, _make_handler_id
 from vertebra.server._dispatch import _coerce_response
 from vertebra.server._gil_audit import GilAuditReport
 from vertebra.server._protocol import InterfaceMode, detect_interface
@@ -34,8 +36,6 @@ from vertebra.utils.module_loader import import_app
 
 __all__ = ("EXIT_STARTUP_FAILURE", "main", "resolve_worker_targets")
 
-EXIT_STARTUP_FAILURE = 78
-
 
 def resolve_worker_targets(
     app: Any,
@@ -43,7 +43,7 @@ def resolve_worker_targets(
     native: bool = True,
     interface: str = "auto",
 ) -> tuple[dict[int, Callable[..., Any]], list[tuple[str, Any, str]]]:
-    """Resolve native handler mapping and sub-application mounts without double-mounting App instances."""
+    """Resolve native handler mapping and sub-application mounts without double-mounting Vertebra instances."""
     normalized_interface: InterfaceMode
     if interface == "asgi":
         normalized_interface = "asgi"
@@ -54,7 +54,7 @@ def resolve_worker_targets(
     else:
         normalized_interface = "auto"
     ensure_vertebra_integration(app, native=native)
-    if isinstance(app, App):
+    if isinstance(app, Vertebra):
         app.ensure_dev_welcome_route()
         if native:
             return dict(app._handlers), list(app.mounts)
@@ -62,7 +62,7 @@ def resolve_worker_targets(
             return {}, list(app.mounts)
         asgi_target = app if callable(app) else _build_app_asgi_adapter(app)
         protocol = "asgi" if normalized_interface == "auto" else normalized_interface
-        wrapped = App()
+        wrapped = Vertebra()
         wrapped.mount("/", asgi_target, protocol=protocol)
         return {}, list(wrapped.mounts)
 
@@ -71,13 +71,19 @@ def resolve_worker_targets(
         if not native and normalized_interface == "auto"
         else detect_interface(app, configured=normalized_interface)
     )
-    wrapped = App()
+    wrapped = Vertebra()
     wrapped.mount("/", app, protocol=resolved_protocol)
     return {}, list(wrapped.mounts)
 
 
 def main() -> None:
-    """Initialize a worker process and start the batch runner loop."""
+    """Initialize a worker process and start the batch runner loop.
+
+    The application is imported before logging is configured so root handlers
+    installed by user code at import time win; ``configure_logging_from_env``
+    then leaves them untouched. Import and startup failures log one root-cause
+    traceback and exit with ``EXIT_STARTUP_FAILURE``.
+    """
     if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
         sys.stdout.write("Usage: python -m vertebra.supervisor._worker\n")
         return
@@ -87,16 +93,28 @@ def main() -> None:
     worker_id = int(os.environ.get("VERTEBRA_WORKER_ID", "0"))
 
     logger = logging.getLogger(f"vertebra.worker.{worker_id}")
-    logger.info("starting, app=%r, mode=%s", app_path, transport_mode)
 
     os.environ.setdefault("VERTEBRA_SERVER_ACTIVE", "1")
     before_extensions = GilAuditReport.snapshot_loaded_extensions()
-    app = import_app(app_path)
 
     raw_native = os.environ.get("VERTEBRA_NATIVE", "1").strip().lower()
     native = raw_native not in {"0", "false", "no", "off"}
     interface = os.environ.get("VERTEBRA_INTERFACE", "auto").strip().lower()
-    handlers, mounts = resolve_worker_targets(app, native=native, interface=interface)
+    try:
+        app = import_app(app_path)
+        handlers, mounts = resolve_worker_targets(app, native=native, interface=interface)
+    except Exception as exc:
+        configure_logging_from_env(preserve_user_handlers=True)
+        logger.error(
+            "Worker startup failed during import of %r: %s",
+            app_path,
+            exc,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
+        sys.exit(EXIT_STARTUP_FAILURE)
+
+    configure_logging_from_env(preserve_user_handlers=True)
+    logger.info("starting, app=%r, mode=%s", app_path, transport_mode)
 
     try:
         run_worker(
@@ -106,13 +124,20 @@ def main() -> None:
             batch_timeout_ms=100,
             before_extensions=before_extensions,
         )
-    except WorkerStartupError:
-        logger.exception("Worker startup failed; exiting with code %d", EXIT_STARTUP_FAILURE)
+    except WorkerStartupError as exc:
+        cause = exc.__cause__ if exc.__cause__ is not None else exc
+        logger.error(
+            "Worker startup failed (%s for %r): %s",
+            exc.phase,
+            exc.prefix,
+            cause,
+            exc_info=(type(cause), cause, cause.__traceback__),
+        )
         sys.exit(EXIT_STARTUP_FAILURE)
 
 
-def _build_app_asgi_adapter(app: App) -> Callable[..., Any]:
-    """Wrap a native App container in an ASGI 3.0 callable when VERTEBRA_NATIVE=0."""
+def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
+    """Wrap a native Vertebra container in an ASGI 3.0 callable when VERTEBRA_NATIVE=0."""
     route_map: dict[tuple[str, str], Callable[..., Any]] = {
         (route.method.upper(), route.path): route.handler for route in app.routes
     }

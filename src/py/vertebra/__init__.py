@@ -2,7 +2,7 @@
 
 Example::
 
-    from vertebra import App, get
+    from vertebra import Vertebra, get
 
 
     @get("/hello")
@@ -10,14 +10,51 @@ Example::
         return "world"
 
 
-    app = App(route_handlers=[hello])
+    app = Vertebra(route_handlers=[hello])
 """
 
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vertebra.embeddings import Embedder, VectorBatchView, VectorView
-    from vertebra.framework._app import App, CrossOriginIsolationPolicy, HandlerInfo, _make_handler_id
+    from vertebra.framework._app import HandlerInfo, State, Vertebra, _make_handler_id
+    from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
+    from vertebra.framework._exceptions import (
+        BadGatewayException,
+        BadRequestException,
+        ClientException,
+        ConflictException,
+        GatewayTimeoutException,
+        GoneException,
+        HTTPException,
+        InternalServerException,
+        LengthRequiredException,
+        MethodNotAllowedException,
+        NotAcceptableException,
+        NotAuthorizedException,
+        NotFoundException,
+        NotImplementedException,
+        PayloadTooLargeException,
+        PermissionDeniedException,
+        PreconditionFailedException,
+        ServerException,
+        ServiceUnavailableException,
+        TooManyRequestsException,
+        UnprocessableEntityException,
+        UnsupportedMediaTypeException,
+        ValidationException,
+        WebSocketDisconnect,
+        WebSocketException,
+    )
+    from vertebra.framework._plugins import (
+        CLIPlugin,
+        DIPlugin,
+        InitPlugin,
+        OpenAPISchemaPlugin,
+        PluginRegistry,
+        ReceiveRoutePlugin,
+        SerializationPlugin,
+    )
     from vertebra.framework._router import (
         Controller,
         Route,
@@ -30,7 +67,33 @@ if TYPE_CHECKING:
         post,
         put,
     )
-    from vertebra.framework.di import Container, DependencyGraph, Inject, Provide
+    from vertebra.framework.di import (
+        Dependency,
+        DIContext,
+        DIRegistry,
+        NamedDependency,
+        Provider,
+        ProviderPlan,
+        TypeDependency,
+        provide,
+    )
+    from vertebra.framework.params import (
+        Body,
+        FromBody,
+        FromCookie,
+        FromHeader,
+        FromPath,
+        FromQuery,
+        JSONBody,
+        MsgPackBody,
+        Parameter,
+        SkipValidation,
+    )
+    from vertebra.framework.problem_details import (
+        ProblemDetailsConfig,
+        ProblemDetailsException,
+        ProblemDetailsPlugin,
+    )
     from vertebra.framework.procedures import (
         Procedure,
         ProcedureRouter,
@@ -40,21 +103,71 @@ if TYPE_CHECKING:
     )
 
 __all__ = (
-    "App",
-    "Container",
+    "AppConfig",
+    "BadGatewayException",
+    "BadRequestException",
+    "Body",
+    "CLIPlugin",
+    "ClientException",
+    "ConflictException",
     "Controller",
     "CrossOriginIsolationPolicy",
-    "DependencyGraph",
+    "DIContext",
+    "DIPlugin",
+    "DIRegistry",
+    "Dependency",
     "Embedder",
+    "FromBody",
+    "FromCookie",
+    "FromHeader",
+    "FromPath",
+    "FromQuery",
+    "GatewayTimeoutException",
+    "GoneException",
+    "HTTPException",
     "HandlerInfo",
-    "Inject",
+    "InitPlugin",
+    "InternalServerException",
+    "JSONBody",
+    "LengthRequiredException",
+    "MethodNotAllowedException",
+    "MsgPackBody",
+    "NamedDependency",
+    "NotAcceptableException",
+    "NotAuthorizedException",
+    "NotFoundException",
+    "NotImplementedException",
+    "OpenAPISchemaPlugin",
+    "Parameter",
+    "PayloadTooLargeException",
+    "PermissionDeniedException",
+    "PluginRegistry",
+    "PreconditionFailedException",
+    "ProblemDetailsConfig",
+    "ProblemDetailsException",
+    "ProblemDetailsPlugin",
     "Procedure",
     "ProcedureRouter",
-    "Provide",
+    "Provider",
+    "ProviderPlan",
+    "ReceiveRoutePlugin",
     "Route",
     "Router",
+    "SerializationPlugin",
+    "ServerException",
+    "ServiceUnavailableException",
+    "SkipValidation",
+    "State",
+    "TooManyRequestsException",
+    "TypeDependency",
+    "UnprocessableEntityException",
+    "UnsupportedMediaTypeException",
+    "ValidationException",
     "VectorBatchView",
     "VectorView",
+    "Vertebra",
+    "WebSocketDisconnect",
+    "WebSocketException",
     "__version__",
     "_make_handler_id",
     "delete",
@@ -64,6 +177,7 @@ __all__ = (
     "mutation",
     "patch",
     "post",
+    "provide",
     "put",
     "query",
     "subscription",
@@ -87,7 +201,55 @@ __lazy_modules__ = [
     "vertebra.utils",
 ]
 
-_APP_EXPORTS = frozenset({"App", "CrossOriginIsolationPolicy", "HandlerInfo", "_make_handler_id"})
+_APP_EXPORTS = frozenset({"HandlerInfo", "State", "Vertebra", "_make_handler_id"})
+_CONFIG_EXPORTS = frozenset({"AppConfig", "CrossOriginIsolationPolicy"})
+_EXCEPTION_EXPORTS = frozenset(
+    {
+        "BadGatewayException",
+        "BadRequestException",
+        "ClientException",
+        "ConflictException",
+        "GatewayTimeoutException",
+        "GoneException",
+        "HTTPException",
+        "InternalServerException",
+        "LengthRequiredException",
+        "MethodNotAllowedException",
+        "NotAcceptableException",
+        "NotAuthorizedException",
+        "NotFoundException",
+        "NotImplementedException",
+        "PayloadTooLargeException",
+        "PermissionDeniedException",
+        "PreconditionFailedException",
+        "ServerException",
+        "ServiceUnavailableException",
+        "TooManyRequestsException",
+        "UnprocessableEntityException",
+        "UnsupportedMediaTypeException",
+        "ValidationException",
+        "WebSocketDisconnect",
+        "WebSocketException",
+    }
+)
+_PROBLEM_DETAILS_EXPORTS = frozenset(
+    {
+        "ProblemDetailsConfig",
+        "ProblemDetailsException",
+        "ProblemDetailsPlugin",
+    }
+)
+_PLUGIN_EXPORTS = frozenset(
+    {
+        "CLIPlugin",
+        "DIPlugin",
+        "InitPlugin",
+        "OpenAPISchemaPlugin",
+        "PluginRegistry",
+        "ReceiveRoutePlugin",
+        "SerializationPlugin",
+    }
+)
 _ROUTER_EXPORTS = frozenset(
     {
         "Controller",
@@ -102,7 +264,32 @@ _ROUTER_EXPORTS = frozenset(
         "put",
     }
 )
-_DI_EXPORTS = frozenset({"Container", "DependencyGraph", "Inject", "Provide"})
+_DI_EXPORTS = frozenset(
+    {
+        "DIContext",
+        "DIRegistry",
+        "Dependency",
+        "NamedDependency",
+        "Provider",
+        "ProviderPlan",
+        "TypeDependency",
+        "provide",
+    }
+)
+_PARAM_EXPORTS = frozenset(
+    {
+        "Body",
+        "FromBody",
+        "FromCookie",
+        "FromHeader",
+        "FromPath",
+        "FromQuery",
+        "JSONBody",
+        "MsgPackBody",
+        "Parameter",
+        "SkipValidation",
+    }
+)
 _PROCEDURE_EXPORTS = frozenset(
     {
         "Procedure",
@@ -123,6 +310,30 @@ def __getattr__(name: str) -> Any:
         value = getattr(_app, name)
         globals()[name] = value
         return value
+    if name in _CONFIG_EXPORTS:
+        from vertebra.framework import _config
+
+        value = getattr(_config, name)
+        globals()[name] = value
+        return value
+    if name in _EXCEPTION_EXPORTS:
+        from vertebra.framework import _exceptions
+
+        value = getattr(_exceptions, name)
+        globals()[name] = value
+        return value
+    if name in _PROBLEM_DETAILS_EXPORTS:
+        from vertebra.framework import problem_details
+
+        value = getattr(problem_details, name)
+        globals()[name] = value
+        return value
+    if name in _PLUGIN_EXPORTS:
+        from vertebra.framework import _plugins
+
+        value = getattr(_plugins, name)
+        globals()[name] = value
+        return value
     if name in _ROUTER_EXPORTS:
         from vertebra.framework import _router
 
@@ -133,6 +344,12 @@ def __getattr__(name: str) -> Any:
         from vertebra.framework import di
 
         value = getattr(di, name)
+        globals()[name] = value
+        return value
+    if name in _PARAM_EXPORTS:
+        from vertebra.framework import params
+
+        value = getattr(params, name)
         globals()[name] = value
         return value
     if name in _PROCEDURE_EXPORTS:

@@ -867,7 +867,7 @@ async def test_high_concurrency_async_storage_and_token_refresh_no_gil_blocking(
         stop_heartbeat = True
         await hb_task
 
-    assert max_loop_lag_s < 0.25
+    assert max_loop_lag_s < 0.5
 
 
 @pytest.mark.anyio

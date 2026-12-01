@@ -5,6 +5,7 @@
 //! `SO_REUSEPORT` embedded worker processes when `Topology::Embedded` runs with
 //! `workers > 1`, and spawns free-threaded Python worker pools on `3.14t`/`3.15t`.
 
+use std::process::ExitCode;
 use std::sync::Arc;
 #[cfg(feature = "python")]
 use std::thread::JoinHandle;
@@ -14,7 +15,7 @@ use pyo3::append_to_inittab;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 use tokio::signal;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -35,6 +36,159 @@ use vertebra_http::{
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Permanent startup failure whose root cause is already logged; `main` maps it to exit code `78`.
+#[derive(Debug)]
+struct StartupFailure;
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("worker startup failed")
+    }
+}
+
+impl std::error::Error for StartupFailure {}
+
+/// Set when an embedded Python worker thread fails with `WorkerStartupError`.
+#[cfg(feature = "python")]
+static EMBEDDED_STARTUP_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Build the `tracing` filter directive string from `RUST_LOG` or `VERTEBRA_LOG_LEVEL`.
+///
+/// A non-blank `RUST_LOG` wins verbatim. Otherwise Vertebra crates (including the
+/// `vertebra_server` binary target) follow `VERTEBRA_LOG_LEVEL` while HTTP and TLS
+/// dependencies stay at `warn`.
+fn build_rust_log_filter(rust_log: Option<&str>, vtb_level: Option<&str>) -> String {
+    if let Some(raw) = rust_log.map(str::trim).filter(|raw| !raw.is_empty()) {
+        return raw.to_string();
+    }
+    let normalized = vtb_level.map(|raw| raw.trim().to_ascii_lowercase());
+    let lvl = match normalized.as_deref() {
+        Some("trace") => "trace",
+        Some("debug") => "debug",
+        Some("warn" | "warning") => "warn",
+        Some("error" | "critical") => "error",
+        _ => "info",
+    };
+    format!(
+        "vertebra_server={lvl},vertebra_http={lvl},vertebra_core={lvl},hyper=warn,h2=warn,quinn=warn,rustls=warn,warn"
+    )
+}
+
+/// Report whether `VERTEBRA_LOG_FORMAT` selects JSON output for Rust tracing.
+fn resolve_rust_log_json(vtb_format: Option<&str>) -> bool {
+    vtb_format.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("json"))
+}
+
+/// Install the global `tracing` subscriber on `stderr` in compact or JSON format.
+fn init_tracing() {
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let vtb_level = std::env::var("VERTEBRA_LOG_LEVEL").ok();
+    let vtb_format = std::env::var("VERTEBRA_LOG_FORMAT").ok();
+    let filter_spec = build_rust_log_filter(rust_log.as_deref(), vtb_level.as_deref());
+    let filter = EnvFilter::try_new(&filter_spec).unwrap_or_else(|_| EnvFilter::new("info"));
+    if resolve_rust_log_json(vtb_format.as_deref()) {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(filter)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(filter)
+            .compact()
+            .init();
+    }
+}
+
+/// Configure Python root logging from `VERTEBRA_LOG_*` while keeping handlers the app installed.
+#[cfg(feature = "python")]
+fn configure_embedded_python_logging(py: Python<'_>) {
+    let Ok(module) = py.import("vertebra.cli._logging") else {
+        return;
+    };
+    let configured = (|| -> PyResult<()> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("preserve_user_handlers", true)?;
+        module
+            .getattr("configure_logging_from_env")?
+            .call((), Some(&kwargs))?;
+        Ok(())
+    })();
+    if let Err(e) = configured {
+        error!("failed to configure embedded Python logging: {e}");
+    }
+}
+
+/// Emit one Python `logging` error record carrying the traceback of `exc`.
+#[cfg(feature = "python")]
+fn log_python_exception<'py>(
+    py: Python<'py>,
+    logger_name: &str,
+    args: Bound<'py, PyTuple>,
+    exc: &Bound<'py, PyAny>,
+) -> PyResult<()> {
+    let logger = py
+        .import("logging")?
+        .call_method1("getLogger", (logger_name,))?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(
+        "exc_info",
+        (exc.get_type(), exc, exc.getattr("__traceback__")?),
+    )?;
+    logger.call_method("error", args, Some(&kwargs))?;
+    Ok(())
+}
+
+/// Log an application import failure once through the `vertebra.server` Python logger.
+#[cfg(feature = "python")]
+fn log_app_import_failure(py: Python<'_>, app_path: &str, err: &PyErr) -> PyResult<()> {
+    let value = err.value(py).as_any();
+    let args = (
+        "Worker startup failed during import of %r: %s",
+        app_path,
+        value,
+    )
+        .into_pyobject(py)?;
+    log_python_exception(py, "vertebra.server", args, value)
+}
+
+/// Report whether `err` is the Python `WorkerStartupError` raised by `run_worker`.
+#[cfg(feature = "python")]
+fn is_worker_startup_error(py: Python<'_>, err: &PyErr) -> bool {
+    err.get_type(py)
+        .name()
+        .is_ok_and(|name| name == "WorkerStartupError")
+}
+
+/// Log an embedded worker failure once, unwrapping `WorkerStartupError` to its root cause.
+#[cfg(feature = "python")]
+fn log_embedded_worker_failure(py: Python<'_>, idx: usize, err: &PyErr) -> PyResult<()> {
+    let value = err.value(py).as_any();
+    let logger_name = format!("vertebra.worker.{idx}");
+    if !is_worker_startup_error(py, err) {
+        let args = ("Python worker thread failed: %s", value).into_pyobject(py)?;
+        return log_python_exception(py, &logger_name, args, value);
+    }
+    let cause = value.getattr("__cause__")?;
+    let root = if cause.is_none() {
+        value.clone()
+    } else {
+        cause
+    };
+    let args = (
+        "Worker startup failed (%s for %r): %s",
+        value.getattr("phase")?,
+        value.getattr("prefix")?,
+        &root,
+    )
+        .into_pyobject(py)?;
+    log_python_exception(py, &logger_name, args, &root)
+}
 
 #[cfg(feature = "python")]
 struct EmbeddedPythonWorkers {
@@ -58,7 +212,7 @@ impl EmbeddedPythonWorkers {
     }
 }
 
-/// Extract routes from a Python App and build the Rust RouteTable.
+/// Extract routes from a Python Vertebra app and build the Rust RouteTable.
 #[cfg(feature = "python")]
 fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResult<RouteTable> {
     let mut table = RouteTable::new();
@@ -66,7 +220,7 @@ fn build_route_table_from_app(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResul
     let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
         info!("wrapping raw callable app in ASGI adapter");
         let app_mod = py.import("vertebra.framework._app")?;
-        let wrapped = app_mod.getattr("App")?.call0()?;
+        let wrapped = app_mod.getattr("Vertebra")?.call0()?;
         wrapped.getattr("mount")?.call1(("/", app))?;
         wrapped
     } else {
@@ -316,7 +470,7 @@ fn spawn_python_workers(
 
         let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
             let app_mod = py.import("vertebra.framework._app")?;
-            let wrapped = app_mod.getattr("App")?.call0()?;
+            let wrapped = app_mod.getattr("Vertebra")?.call0()?;
             wrapped.getattr("mount")?.call1(("/", &app))?;
             wrapped
         } else {
@@ -407,9 +561,15 @@ fn spawn_python_workers(
 
                     match result {
                         Err(e) => {
-                            error!("Python worker thread {idx} failed: {e}");
-                            e.print(py);
-                            worker_failed.store(true, std::sync::atomic::Ordering::Release);
+                            if !worker_failed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                if is_worker_startup_error(py, &e) {
+                                    EMBEDDED_STARTUP_FAILED
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                if log_embedded_worker_failure(py, idx, &e).is_err() {
+                                    e.print(py);
+                                }
+                            }
                             let _ = stop_ref.bind(py).call_method0("set");
                             shutdown_token.cancel();
                         }
@@ -499,9 +659,7 @@ fn realtime_needs_single_ingress(config: &ServerConfig) -> bool {
         && config.workers.count > 1
 }
 
-async fn run_server(
-    #[allow(unused_mut)] mut config: ServerConfig,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(), BoxError> {
     let server_shutdown_token = tokio_util::sync::CancellationToken::new();
     let embedded_worker_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shm_startup_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -515,7 +673,7 @@ async fn run_server(
     let (table, app_path) = {
         let app_path = std::env::var("VERTEBRA_APP").unwrap_or_else(|_| "app:app".to_string());
         let (table, offload_json, discovery_documents) =
-            Python::attach(|py| -> PyResult<(RouteTable, Option<String>, _)> {
+            Python::attach(|py| -> Result<(RouteTable, Option<String>, _), BoxError> {
                 ensure_embedded_python_path(py)?;
                 let native_mod = py.import("_vertebra")?;
                 let sys = py.import("sys")?;
@@ -530,10 +688,23 @@ async fn run_server(
                 if parts.len() != 2 {
                     return Err(pyo3::exceptions::PyValueError::new_err(format!(
                         "VERTEBRA_APP must be 'module:attr', got: {app_path}"
-                    )));
+                    ))
+                    .into());
                 }
-                let module = py.import(parts[0])?;
-                let app_obj = module.getattr(parts[1])?;
+                let imported = py
+                    .import(parts[0])
+                    .and_then(|module| module.getattr(parts[1]));
+                let app_obj = match imported {
+                    Ok(app_obj) => app_obj,
+                    Err(err) => {
+                        configure_embedded_python_logging(py);
+                        if log_app_import_failure(py, &app_path, &err).is_err() {
+                            err.print(py);
+                        }
+                        return Err(StartupFailure.into());
+                    }
+                };
+                configure_embedded_python_logging(py);
                 let extracted_offload = extract_offload_json_from_app(&app_obj);
                 let route_table = build_route_table_from_app(py, &app_obj)?;
                 let documents = collect_discovery_documents(&app_obj);
@@ -866,21 +1037,22 @@ async fn run_server(
     }
 
     if embedded_worker_failed.load(std::sync::atomic::Ordering::Acquire) {
+        #[cfg(feature = "python")]
+        if EMBEDDED_STARTUP_FAILED.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(StartupFailure.into());
+        }
         return Err("embedded Python worker thread terminated unexpectedly".into());
     }
 
     if shm_startup_failed.load(std::sync::atomic::Ordering::Acquire) {
-        return Err("SHM worker exited with permanent startup failure (exit code 78)".into());
+        return Err(StartupFailure.into());
     }
 
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
+/// Run the server or embedded supervisor until shutdown, dropping the Tokio runtime on return.
+fn run() -> Result<(), BoxError> {
     #[cfg(unix)]
     let is_embedded_child = std::env::var_os("VERTEBRA_EMBEDDED_WORKER").is_some();
 
@@ -926,4 +1098,91 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let rt = build_tokio_runtime(config.worker_threads)?;
     rt.block_on(run_server(config))
+}
+
+fn main() -> ExitCode {
+    init_tracing();
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.is::<StartupFailure>() => {
+            ExitCode::from(vertebra_http::workers::EXIT_STARTUP_FAILURE as u8)
+        }
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_rust_log_filter, resolve_rust_log_json};
+
+    fn vtb_filter(lvl: &str) -> String {
+        format!(
+            "vertebra_server={lvl},vertebra_http={lvl},vertebra_core={lvl},hyper=warn,h2=warn,quinn=warn,rustls=warn,warn"
+        )
+    }
+
+    #[test]
+    fn rust_log_takes_precedence_over_vertebra_level() {
+        assert_eq!(build_rust_log_filter(Some("debug"), Some("error")), "debug");
+        assert_eq!(
+            build_rust_log_filter(Some("  hyper=trace  "), None),
+            "hyper=trace"
+        );
+    }
+
+    #[test]
+    fn blank_rust_log_falls_back_to_vertebra_level() {
+        assert_eq!(
+            build_rust_log_filter(Some("   "), Some("debug")),
+            vtb_filter("debug")
+        );
+        assert_eq!(build_rust_log_filter(Some(""), None), vtb_filter("info"));
+    }
+
+    #[test]
+    fn vertebra_level_maps_to_tracing_directives() {
+        let cases = [
+            (Some("trace"), "trace"),
+            (Some("debug"), "debug"),
+            (Some("info"), "info"),
+            (Some("warn"), "warn"),
+            (Some("warning"), "warn"),
+            (Some(" WARNING "), "warn"),
+            (Some("error"), "error"),
+            (Some("critical"), "error"),
+            (Some("bogus"), "info"),
+            (None, "info"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                build_rust_log_filter(None, input),
+                vtb_filter(expected),
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_filter_parses_as_env_filter() {
+        let spec = build_rust_log_filter(None, Some("debug"));
+        assert!(tracing_subscriber::EnvFilter::try_new(&spec).is_ok());
+    }
+
+    #[test]
+    fn json_format_detection() {
+        let cases = [
+            (Some("json"), true),
+            (Some(" JSON "), true),
+            (Some("plain"), false),
+            (Some("auto"), false),
+            (Some(""), false),
+            (None, false),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(resolve_rust_log_json(input), expected, "input {input:?}");
+        }
+    }
 }

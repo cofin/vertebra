@@ -1,17 +1,22 @@
 """Unit tests for newly added and hardened CLI commands and flags."""
 
+import importlib.metadata
 import io
+import logging
 import os
 import runpy
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import click
 import pytest
 from click.testing import CliRunner
 
-from vertebra import App
+from vertebra import Vertebra
 from vertebra import supervisor as supervisor_pkg
 from vertebra._vertebra import Response
 from vertebra.build.packaging.standalone import StandaloneBuilder
@@ -20,10 +25,21 @@ from vertebra.cli import cli
 from vertebra.cli import run as cli_run_mod
 from vertebra.cli._launch import ServerLaunchEnv
 from vertebra.cli.banner.renderer import render_banner
-from vertebra.cli.errors import CLIError
-from vertebra.cli.plugin_registry import ensure_vertebra_integration
+from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
+from vertebra.cli.init import init as init_command
+from vertebra.cli.plugin_registry import (
+    CLIPlugin,
+    CLIPluginProtocol,
+    VertebraEnv,
+    VertebraExtensionGroup,
+    VertebraGroup,
+    discover_entry_point_commands,
+    ensure_vertebra_integration,
+)
 from vertebra.cli.theme import Console
 from vertebra.framework._app import _make_handler_id
+from vertebra.framework._plugins import CLIPlugin as FrameworkCLIPlugin
+from vertebra.framework._plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
 from vertebra.server._dispatch import compile_handler_table
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _supervisor as supervisor_mod
@@ -63,10 +79,11 @@ def test_vtb_init_web_template_scaffolding(tmp_path: Path) -> None:
 def _check_generated_health_route(path: Path) -> None:
     """Import the generated app and invoke the registered health route."""
     source = path.read_text(encoding="utf-8")
+    assert "from vertebra import Vertebra, get" in source
     assert '@get("/health")' in source
-    assert "App(route_handlers=[health])" in source
+    assert "Vertebra(route_handlers=[health])" in source
     app = runpy.run_path(str(path))["app"]
-    assert isinstance(app, App)
+    assert isinstance(app, Vertebra)
     handler = compile_handler_table(app._handlers)[_make_handler_id("GET", "/health")]
     assert handler.invoker(None) == {"status": "ok"}
 
@@ -205,16 +222,16 @@ def test_vtb_run_jit_flag_sets_python_jit_on_gil_and_skips_freethreaded(monkeypa
 
 
 def test_worker_main_asgi_app_avoids_double_mount(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify VERTEBRA_NATIVE=0 routes App once as ASGI without double-mounting or native handlers."""
+    """Verify VERTEBRA_NATIVE=0 routes Vertebra once as ASGI without double-mounting or native handlers."""
     captured: list[tuple[dict[int, Any], list[tuple[str, Any, str]]]] = []
 
     async def raw_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
         _ = (scope, receive, send)
 
-    mounted_app = App()
+    mounted_app = Vertebra()
     mounted_app.mount("/", raw_asgi, protocol="asgi")
 
-    native_app = App()
+    native_app = Vertebra()
 
     @native_app.get("/hello")
     def hello() -> bytes:
@@ -283,7 +300,7 @@ def test_resolve_worker_targets_registers_dev_welcome_route_when_vertebra_dev_en
 ) -> None:
     """Verify resolve_worker_targets finalizes the GET / welcome route when VERTEBRA_DEV=1."""
     monkeypatch.setenv("VERTEBRA_DEV", "1")
-    app = App()
+    app = Vertebra()
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -305,7 +322,7 @@ def test_resolve_worker_targets_omits_dev_welcome_route_in_production(
 ) -> None:
     """Verify resolve_worker_targets omits the GET / welcome route when debug=False and VERTEBRA_DEV is unset."""
     monkeypatch.delenv("VERTEBRA_DEV", raising=False)
-    app = App(debug=False)
+    app = Vertebra(debug=False)
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -321,7 +338,7 @@ async def test_resolve_worker_targets_asgi_fallback_serves_dev_welcome_route(
 ) -> None:
     """Verify resolve_worker_targets(native=False) ASGI fallback serves GET / in dev mode."""
     monkeypatch.setenv("VERTEBRA_DEV", "1")
-    app = App()
+    app = Vertebra()
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -350,9 +367,9 @@ async def test_resolve_worker_targets_asgi_fallback_serves_dev_welcome_route(
 def test_worker_init_finalizes_dev_welcome_route_on_app_instance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Worker(app) calls ensure_dev_welcome_route on App instances."""
+    """Verify Worker(app) calls ensure_dev_welcome_route on Vertebra instances."""
     monkeypatch.delenv("VERTEBRA_DEV", raising=False)
-    app = App(debug=True)
+    app = Vertebra(debug=True)
     worker = Worker(app)
     assert _make_handler_id("GET", "/") in worker._handlers
 
@@ -365,14 +382,14 @@ def test_vertebra_extension_group_plugin_cli_and_auto_integration(
     app_module = tmp_path / "custom_cli_app.py"
     app_module.write_text(
         "import click\n"
-        "from vertebra import App\n"
+        "from vertebra import Vertebra\n"
         "from vertebra.cli.plugin_registry import CLIPlugin, VertebraEnv\n\n"
         "class SeedPlugin(CLIPlugin):\n"
         "    def on_cli_init(self, cli: click.Group) -> None:\n"
         "        @cli.command('seed-data')\n"
-        "        def seed_data(app: App, env: VertebraEnv) -> None:\n"
+        "        def seed_data(app: Vertebra, env: VertebraEnv) -> None:\n"
         "            click.echo(f'seeded:{type(app).__name__}:{env.app_path}')\n\n"
-        "app = App(plugins=[SeedPlugin()])\n"
+        "app = Vertebra(plugins=[SeedPlugin()])\n"
         "@app.get('/ok')\n"
         "def ok() -> dict[str, str]:\n"
         "    return {'ok': 'yes'}\n",
@@ -385,7 +402,7 @@ def test_vertebra_extension_group_plugin_cli_and_auto_integration(
         ["--app-dir", str(tmp_path), "--app", "custom_cli_app:app", "seed-data"],
     )
     assert plugin_res.exit_code == 0, plugin_res.output
-    assert "seeded:App:custom_cli_app:app" in plugin_res.output
+    assert "seeded:Vertebra:custom_cli_app:app" in plugin_res.output
 
     captured: dict[str, Any] = {}
 
@@ -490,26 +507,223 @@ def test_supervisor_import_in_fresh_interpreter_and_worker_module_help() -> None
     assert "RuntimeWarning" not in help_proc.stderr
 
 
-def test_supervisor_worker_main_exits_78_on_worker_startup_error(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Verify supervisor._worker.main exits with code 78 and logs traceback on WorkerStartupError."""
+class _RecordCollector(logging.Handler):
+    """Collect emitted log records for assertions without touching root logger handlers."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@contextmanager
+def _isolated_worker_logging() -> Iterator[list[logging.LogRecord]]:
+    """Empty the root logger inside the test call phase and collect ``vertebra.worker.0`` records.
+
+    Pytest attaches its capture handlers to the root logger for the call phase, after
+    fixture setup, so the root logger is emptied here instead of in a fixture.
+    """
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    saved_level = root.level
+    root.handlers.clear()
+    root.setLevel(logging.WARNING)
+    worker_logger = logging.getLogger("vertebra.worker.0")
+    collector = _RecordCollector()
+    worker_logger.addHandler(collector)
+    try:
+        yield collector.records
+    finally:
+        worker_logger.removeHandler(collector)
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)
+
+
+@pytest.fixture
+def worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set the environment ``supervisor._worker.main`` reads and restore it after the test."""
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "0")
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE")
     monkeypatch.setenv("VERTEBRA_APP", "dummy:app")
-    monkeypatch.setattr(supervisor_worker, "import_app", lambda _path: object())
-    monkeypatch.setattr(supervisor_worker, "resolve_worker_targets", lambda *_args, **_kwargs: ({}, []))
-    monkeypatch.setattr(
-        supervisor_worker,
-        "run_worker",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(WorkerStartupError("/api", "lifespan")),
-    )
+    monkeypatch.setenv("VERTEBRA_WORKER_ID", "0")
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "inprocess")
+    monkeypatch.setenv("VERTEBRA_LOG_LEVEL", "info")
+    monkeypatch.setenv("VERTEBRA_LOG_FORMAT", "plain")
+    monkeypatch.delenv("VERTEBRA_DEV", raising=False)
     monkeypatch.setattr(sys, "argv", ["vertebra-worker"])
 
-    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as exc_info:
+
+@pytest.mark.parametrize("user_handler", [False, True], ids=["default_logging", "user_root_handler"])
+def test_supervisor_worker_main_bootstraps_logging_and_preserves_user_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_env: None,
+    user_handler: bool,
+) -> None:
+    """Verify supervisor._worker.main configures logging after app import and keeps user root handlers."""
+    root = logging.getLogger()
+    custom_handler = logging.StreamHandler(io.StringIO())
+    custom_handler.setLevel(logging.ERROR)
+    handlers_seen_by_import: list[list[logging.Handler]] = []
+
+    def fake_import_app(_path: str) -> object:
+        handlers_seen_by_import.append(list(root.handlers))
+        if user_handler:
+            root.addHandler(custom_handler)
+            root.setLevel(logging.ERROR)
+        return object()
+
+    monkeypatch.setattr(supervisor_worker, "import_app", fake_import_app)
+    monkeypatch.setattr(supervisor_worker, "resolve_worker_targets", lambda *_args, **_kwargs: ({}, []))
+    monkeypatch.setattr(supervisor_worker, "run_worker", lambda *_args, **_kwargs: None)
+
+    with _isolated_worker_logging() as records:
+        supervisor_worker.main()
+        root_handlers = list(root.handlers)
+        root_level = root.level
+
+    assert handlers_seen_by_import == [[]]
+    starting = [record for record in records if record.getMessage().startswith("starting, app=")]
+    if user_handler:
+        assert root_handlers == [custom_handler]
+        assert custom_handler.level == logging.ERROR
+        assert root_level == logging.ERROR
+        assert starting == []
+    else:
+        assert len(root_handlers) == 1
+        assert root_level == logging.INFO
+        assert len(starting) == 1
+        assert starting[0].levelno == logging.INFO
+        assert starting[0].getMessage() == "starting, app='dummy:app', mode=inprocess"
+
+
+@pytest.mark.parametrize("failing_seam", ["import_app", "resolve_worker_targets"])
+def test_supervisor_worker_main_exits_78_with_single_traceback_on_import_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_env: None,
+    failing_seam: str,
+) -> None:
+    """Verify supervisor._worker.main logs one root-cause traceback and exits 78 when app import fails."""
+    failure = ModuleNotFoundError("no_such_mod")
+    run_calls: list[object] = []
+
+    def raise_failure(*_args: object, **_kwargs: object) -> object:
+        raise failure
+
+    monkeypatch.setattr(supervisor_worker, "import_app", lambda _path: object())
+    monkeypatch.setattr(supervisor_worker, "resolve_worker_targets", lambda *_args, **_kwargs: ({}, []))
+    monkeypatch.setattr(supervisor_worker, failing_seam, raise_failure)
+    monkeypatch.setattr(supervisor_worker, "run_worker", lambda *_args, **_kwargs: run_calls.append(object()))
+
+    root_handler_count = 0
+    with _isolated_worker_logging() as records, pytest.raises(SystemExit) as exc_info:
+        try:
+            supervisor_worker.main()
+        finally:
+            root_handler_count = len(logging.getLogger().handlers)
+
+    assert exc_info.value.code == supervisor_worker.EXIT_STARTUP_FAILURE == EXIT_STARTUP_FAILURE == 78
+    assert run_calls == []
+    assert root_handler_count == 1
+    error_records = [record for record in records if record.levelno >= logging.ERROR]
+    assert len(error_records) == 1
+    message = error_records[0].getMessage()
+    assert "Worker startup failed during import of 'dummy:app'" in message
+    assert "no_such_mod" in message
+    assert error_records[0].exc_info is not None
+    assert error_records[0].exc_info[0] is ModuleNotFoundError
+    assert error_records[0].exc_info[1] is failure
+
+
+@pytest.mark.parametrize("chained", [True, False], ids=["with_cause", "without_cause"])
+def test_supervisor_worker_main_exits_78_on_worker_startup_error(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_env: None,
+    chained: bool,
+) -> None:
+    """Verify supervisor._worker.main exits 78 and logs the WorkerStartupError root cause exactly once."""
+    startup_error = WorkerStartupError("/api", "lifespan")
+    root_cause = RuntimeError("db down")
+
+    def raise_startup_error(*_args: object, **_kwargs: object) -> None:
+        if chained:
+            raise startup_error from root_cause
+        raise startup_error
+
+    monkeypatch.setattr(supervisor_worker, "import_app", lambda _path: object())
+    monkeypatch.setattr(supervisor_worker, "resolve_worker_targets", lambda *_args, **_kwargs: ({}, []))
+    monkeypatch.setattr(supervisor_worker, "run_worker", raise_startup_error)
+
+    with _isolated_worker_logging() as records, pytest.raises(SystemExit) as exc_info:
         supervisor_worker.main()
 
     assert exc_info.value.code == supervisor_worker.EXIT_STARTUP_FAILURE == 78
-    assert any("Worker startup failed" in record.getMessage() for record in caplog.records)
+    error_records = [record for record in records if record.levelno >= logging.ERROR]
+    assert len(error_records) == 1
+    message = error_records[0].getMessage()
+    assert "Worker startup failed (lifespan for '/api')" in message
+    assert error_records[0].exc_info is not None
+    if chained:
+        assert "db down" in message
+        assert error_records[0].exc_info[0] is RuntimeError
+        assert error_records[0].exc_info[1] is root_cause
+    else:
+        assert error_records[0].exc_info[0] is WorkerStartupError
+        assert error_records[0].exc_info[1] is startup_error
+
+
+class _FailingRsgiInitApp:
+    """RSGI application whose ``__rsgi_init__`` hook fails during worker startup."""
+
+    def __rsgi_init__(self, _loop: Any) -> None:
+        msg = "rsgi init boom"
+        raise RuntimeError(msg)
+
+    async def __rsgi__(self, _scope: Any, _proto: Any) -> None:
+        return None
+
+
+async def _failing_lifespan_asgi(scope: dict[str, Any], receive: Any, _send: Any) -> None:
+    """ASGI application whose lifespan startup raises."""
+    if scope["type"] == "lifespan":
+        await receive()
+        msg = "boom"
+        raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize(
+    ("mount", "expected_phase"),
+    [
+        (("/api", _failing_lifespan_asgi, "asgi"), "lifespan"),
+        (("/rsgi", _FailingRsgiInitApp(), "rsgi"), "rsgi_init"),
+        (("/broken", "nonexistent_vertebra_mount_pkg_xyz:app", "asgi"), "import"),
+    ],
+    ids=["lifespan", "rsgi_init", "import"],
+)
+def test_supervisor_worker_startup_error_chains_cause_without_pre_raise_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mount: tuple[str, Any, str],
+    expected_phase: str,
+) -> None:
+    """Verify Worker.run chains the root cause on WorkerStartupError and emits zero error records itself."""
+    monkeypatch.setenv("VERTEBRA_LIFESPAN_TIMEOUT", "0.05")
+    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [])
+
+    worker = Worker({}, mounts=[mount], max_batches=1)
+    with caplog.at_level(logging.DEBUG, logger="vertebra.server.worker"), pytest.raises(WorkerStartupError) as exc_info:
+        worker.run()
+
+    assert exc_info.value.prefix == mount[0]
+    assert exc_info.value.phase == expected_phase
+    assert exc_info.value.__cause__ is not None
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "vertebra.server.worker" and record.levelno >= logging.ERROR
+    ] == []
 
 
 @pytest.mark.parametrize(
@@ -710,7 +924,7 @@ def test_embedded_python_runtime_detection_guard_and_env_apply(
     monkeypatch.setattr(supervisor_mod.EmbeddedPythonRuntime, "detect", classmethod(lambda cls: static_rt))
     runner = CliRunner()
     app_file = tmp_path / "sample_cli_app.py"
-    app_file.write_text('"""Minimal app."""\nfrom vertebra import App\napp = App()\n')
+    app_file.write_text('"""Minimal app."""\nfrom vertebra import Vertebra\napp = Vertebra()\n')
     monkeypatch.syspath_prepend(str(tmp_path))
     res = runner.invoke(cli, ["run", "sample_cli_app:app", "--no-banner"])
     assert res.exit_code == 2
@@ -731,3 +945,234 @@ def test_embedded_python_runtime_detection_guard_and_env_apply(
     assert exit_code == 0
     assert recorded_env["PYTHONHOME"] == str(tmp_path / "pyhome")
     assert recorded_env["LD_LIBRARY_PATH"].startswith(str(tmp_path / "pyhome" / "lib"))
+
+
+def test_cli_plugin_reexports_match_framework_definitions() -> None:
+    """Verify CLIPlugin and CLIPluginProtocol in plugin_registry match framework._plugins."""
+    assert CLIPlugin is FrameworkCLIPlugin
+    assert CLIPluginProtocol is FrameworkCLIPluginProtocol
+
+    class CustomCLIPlugin(CLIPlugin):
+        def on_cli_init(self, cli: click.Group) -> None:
+            _ = cli
+
+    plugin = CustomCLIPlugin()
+    assert isinstance(plugin, CLIPlugin)
+    assert isinstance(plugin, FrameworkCLIPlugin)
+    assert isinstance(plugin, CLIPluginProtocol)
+    assert isinstance(plugin, FrameworkCLIPluginProtocol)
+
+
+def test_vertebra_extension_group_subgroup_class_and_injection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify @ext_group.group() creates plain VertebraGroup subgroups with app/env/ctx injection."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    module_name = "subgroup_inject_app"
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    app_file = tmp_path / f"{module_name}.py"
+    app_file.write_text("from vertebra import Vertebra\napp = Vertebra()\n", encoding="utf-8")
+
+    @click.group(cls=VertebraExtensionGroup, name="vtb")
+    @click.option("--app", "app_path", default=None)
+    @click.option("--app-dir", "app_dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+    def ext_group(app_path: str | None = None, app_dir: Path | None = None) -> None:
+        _ = (app_path, app_dir)
+
+    @ext_group.group()
+    def sub() -> None:
+        """Subgroup for injection test."""
+
+    @sub.group()
+    def nested() -> None:
+        """Nested subgroup for injection test."""
+
+    @sub.command()
+    def ping(app: Vertebra, env: VertebraEnv, ctx: click.Context) -> None:
+        click.echo(f"{type(app).__name__}:{env.app_path}:{isinstance(ctx, click.Context)}")
+
+    assert VertebraGroup.group_class is VertebraGroup
+    assert type(sub) is VertebraGroup
+    assert not isinstance(sub, VertebraExtensionGroup)
+    assert type(nested) is VertebraGroup
+    assert not isinstance(nested, VertebraExtensionGroup)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        ext_group,
+        ["--app-dir", str(tmp_path), "--app", f"{module_name}:app", "sub", "ping"],
+    )
+    assert result.exit_code == 0, result.output
+    assert f"Vertebra:{module_name}:app:True" in result.output
+
+
+def test_vertebra_extension_group_scans_entry_points_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify entry_points(group='vertebra.cli') is scanned only once per extension group."""
+    calls: list[str] = []
+
+    class _HealthyEntryPoint:
+        name = "ep-hello"
+
+        def load(self) -> click.Command:
+            @click.command("ep-hello")
+            def ep_hello() -> None:
+                click.echo("hello-from-ep")
+
+            return ep_hello
+
+    def fake_entry_points(*, group: str = "") -> list[Any]:
+        calls.append(group)
+        if group == "vertebra.cli":
+            return [_HealthyEntryPoint()]
+        return []
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", fake_entry_points)
+
+    ext_group = VertebraExtensionGroup(name="vtb")
+    ctx = ext_group.make_context("vtb", ["ep-hello"])
+    assert "ep-hello" in ext_group.list_commands(ctx)
+    assert ext_group.get_command(ctx, "ep-hello") is not None
+    ext_group.format_help(ctx, ctx.make_formatter())
+    ext_group.make_context("vtb", ["ep-hello"])
+    assert discover_entry_point_commands(ext_group) == []
+
+    runner = CliRunner()
+    help_res = runner.invoke(ext_group, ["--help"])
+    assert help_res.exit_code == 0, help_res.output
+    cmd_res = runner.invoke(ext_group, ["ep-hello"])
+    assert cmd_res.exit_code == 0, cmd_res.output
+    assert "hello-from-ep" in cmd_res.output
+
+    assert calls.count("vertebra.cli") == 1
+
+    discover_entry_point_commands(ext_group, group="vertebra.other")
+    discover_entry_point_commands(ext_group, group="vertebra.other")
+    assert calls.count("vertebra.other") == 1
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_fragment"),
+    [
+        (lambda: RuntimeError("boom"), "boom"),
+        (lambda: ImportError("missing dep"), "missing dep"),
+    ],
+    ids=["runtime-error", "import-error"],
+)
+def test_discover_entry_point_commands_logs_warning_and_loads_healthy_plugins(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    exc_factory: Any,
+    expected_fragment: str,
+) -> None:
+    """Verify broken entry points emit warning and debug traceback while healthy plugins still load."""
+
+    class _BrokenEntryPoint:
+        name = "broken-plugin"
+
+        def load(self) -> Any:
+            raise exc_factory()
+
+    class _HealthyEntryPoint:
+        name = "healthy-cmd"
+
+        def load(self) -> click.Command:
+            @click.command("healthy-cmd")
+            def healthy_cmd() -> None:
+                click.echo("healthy-ok")
+
+            return healthy_cmd
+
+    def fake_entry_points(*, group: str = "") -> list[Any]:
+        if group == "vertebra.cli":
+            return [_BrokenEntryPoint(), _HealthyEntryPoint()]
+        return []
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", fake_entry_points)
+
+    ext_group = VertebraExtensionGroup(name="vtb")
+    with caplog.at_level(logging.DEBUG, logger="vertebra.cli.plugin_registry"):
+        runner = CliRunner()
+        res = runner.invoke(ext_group, ["healthy-cmd"])
+
+    assert res.exit_code == 0, res.output
+    assert "healthy-ok" in res.output
+
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("broken-plugin" in msg and expected_fragment in msg for msg in warning_messages)
+
+    debug_records = [rec for rec in caplog.records if rec.levelno == logging.DEBUG]
+    assert any("broken-plugin" in rec.getMessage() and rec.exc_info is not None for rec in debug_records)
+
+
+@pytest.mark.parametrize(
+    ("broken_source", "expected_error_fragment"),
+    [
+        ("def broken(:\napp = None\n", "invalid syntax"),
+        ("import nonexistent_vertebra_test_dep_xyz\napp = None\n", "nonexistent_vertebra_test_dep_xyz"),
+    ],
+    ids=["syntax-error", "import-error"],
+)
+def test_broken_app_allows_help_and_init_but_surfaces_error_on_missing_or_app_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    broken_source: str,
+    expected_error_fragment: str,
+) -> None:
+    """Verify --help and init survive broken app.py while plugin and app-dependent commands surface the load error."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.delitem(sys.modules, "app", raising=False)
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+    monkeypatch.delenv("LITESTAR_APP", raising=False)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_kwargs: [])
+
+    bad_dir = tmp_path / "broken_project"
+    bad_dir.mkdir()
+    (bad_dir / "app.py").write_text(broken_source, encoding="utf-8")
+
+    empty_dir = tmp_path / "empty_project"
+    empty_dir.mkdir()
+
+    @click.group(cls=VertebraExtensionGroup, name="vtb")
+    @click.option("--app", "app_path", default=None)
+    @click.option("--app-dir", "app_dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+    def test_cli(app_path: str | None = None, app_dir: Path | None = None) -> None:
+        _ = (app_path, app_dir)
+
+    @test_cli.command("inspect-app")
+    def inspect_app(app: Vertebra, env: VertebraEnv) -> None:
+        click.echo(f"{app}:{env.app_path}")
+
+    test_cli.add_command(init_command)
+
+    runner = CliRunner()
+    monkeypatch.chdir(bad_dir)
+
+    with caplog.at_level(logging.DEBUG, logger="vertebra.cli.plugin_registry"):
+        help_res = runner.invoke(test_cli, ["--help"])
+    assert help_res.exit_code == 0, help_res.output
+    assert any("Deferred application load error" in rec.getMessage() for rec in caplog.records)
+
+    init_target = tmp_path / "scaffolded_demo"
+    init_res = runner.invoke(test_cli, ["init", str(init_target)])
+    assert init_res.exit_code == 0, init_res.output
+    assert (init_target / "app.py").is_file()
+
+    missing_cmd_res = runner.invoke(test_cli, ["plugin-seed"])
+    assert missing_cmd_res.exit_code == EXIT_CONFIG_ERROR
+    assert "Failed to load application" in missing_cmd_res.output
+    assert expected_error_fragment in missing_cmd_res.output
+    assert "No such command" not in missing_cmd_res.output
+
+    app_cmd_res = runner.invoke(test_cli, ["inspect-app"])
+    assert app_cmd_res.exit_code == EXIT_CONFIG_ERROR
+    assert "Failed to load application" in app_cmd_res.output
+    assert expected_error_fragment in app_cmd_res.output
+
+    monkeypatch.chdir(empty_dir)
+    unknown_res = runner.invoke(test_cli, ["truly-unknown"])
+    assert unknown_res.exit_code != 0
+    assert "No such command" in unknown_res.output

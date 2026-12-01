@@ -1,4 +1,4 @@
-"""Background task queue bridge for Flask applications backed by QueueService and Container DI."""
+"""Background task queue bridge for Flask applications backed by QueueService and DI v3."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from flask import Flask
 
-    from vertebra.framework.di import Container
+    from vertebra.framework.di import DIContext, DIRegistry
 
 __all__ = (
     "QueueBackend",
@@ -43,17 +43,23 @@ class TaskEnvelope(msgspec.Struct, frozen=True):
 class QueueBackend:
     """Dual sync/async background task queue for Flask applications backed by QueueService."""
 
-    __slots__ = ("_container", "_queue_service", "_tasks")
+    __slots__ = ("_app_di_context", "_di_registry", "_queue_service", "_tasks")
 
     def __init__(
         self,
         config: QueueConfig | QueueBackendSettings | None = None,
         *,
         queue_service: QueueService | None = None,
-        container: Container | None = None,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
     ) -> None:
-        self._container = container
-        self._queue_service = queue_service or QueueService(config=config, container=container)
+        self._di_registry = di_registry
+        self._app_di_context = app_di_context
+        self._queue_service = queue_service or QueueService(
+            config=config,
+            di_registry=di_registry,
+            app_di_context=app_di_context,
+        )
         self._tasks: dict[str, Callable[..., Any]] = {}
 
     @property
@@ -62,9 +68,14 @@ class QueueBackend:
         return self._queue_service
 
     @property
-    def container(self) -> Container | None:
-        """Return the bound Container if configured."""
-        return self._container
+    def di_registry(self) -> DIRegistry | None:
+        """Return the bound DI registry if configured."""
+        return self._di_registry
+
+    @property
+    def app_di_context(self) -> DIContext | None:
+        """Return the bound application DI context if configured."""
+        return self._app_di_context
 
     def init_app(self, app: Flask | Any) -> None:
         """Attach queue service to Flask app extensions."""
@@ -147,7 +158,11 @@ class QueueBackend:
                 )
                 return None
             self._queue_service.register(TaskDef(name=env.task_name, fn=fn, lane=env.lane))
-        return await self._queue_service.process_envelope(env, container=self._container)
+        return await self._queue_service.process_envelope(
+            env,
+            di_registry=self._di_registry,
+            app_di_context=self._app_di_context,
+        )
 
     @staticmethod
     def _run_coro_sync[T](coro: Coroutine[Any, Any, T]) -> T:

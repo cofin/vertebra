@@ -19,12 +19,13 @@ from vertebra.build.codegen._ir import (
 )
 from vertebra.build.codegen.markers import (
     BodyMarker,
+    Dependency,
     LocationMarker,
-    NamedDependencyMarker,
     ParameterLocation,
     ParameterMarker,
     SkipValidationMarker,
 )
+from vertebra.typing import UNSET
 
 __all__ = (
     "ParameterResolution",
@@ -172,10 +173,9 @@ def resolve_parameter_node(
     constraints: list[tuple[str, object]] = []
 
     for meta in metadata_items:
-        if isinstance(meta, NamedDependencyMarker) or type(meta).__name__ in {
+        if isinstance(meta, Dependency) or type(meta).__name__ in {
+            "Dependency",
             "DependencyKwarg",
-            "Inject",
-            "NamedDependencyMarker",
         }:
             include_in_schema = False
             continue
@@ -235,7 +235,7 @@ def resolve_parameter_node(
                 required = False
             for key in ("ge", "gt", "le", "lt", "multiple_of", "min_length", "max_length", "pattern", "default"):
                 val = getattr(meta, key, None)
-                if val is not None:
+                if val is not None and val is not UNSET:
                     constraints.append((key, val))
             continue
 

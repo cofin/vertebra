@@ -1,0 +1,100 @@
+"""Pre-freeze application configuration and cross-origin isolation policies.
+
+Provides ``AppConfig`` passed through ``InitPluginProtocol.on_app_init`` hooks before
+``Vertebra`` freezes its routes, dependencies, and runtime registries, alongside the
+immutable ``CrossOriginIsolationPolicy`` value object.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from typing import Any, Literal
+
+import msgspec
+
+from vertebra.typing import LifecycleHook
+
+__all__ = (
+    "AppConfig",
+    "CrossOriginIsolationMode",
+    "CrossOriginIsolationPolicy",
+    "_isolation_path",
+    "_path_in_scope",
+)
+
+type CrossOriginIsolationMode = Literal["off", "require-corp", "credentialless"]
+
+_ISOLATION_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/-]*")
+
+
+class CrossOriginIsolationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Opt one frontend into isolation and identify any shared asset subtrees."""
+
+    mode: CrossOriginIsolationMode = "off"
+    frontend_prefix: str = "/"
+    worker_paths: tuple[str, ...] = ()
+    shared_asset_prefixes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Validate canonical paths and confine exemptions and workers to the frontend."""
+        if self.mode not in ("off", "require-corp", "credentialless"):
+            msg = f"Unsupported cross-origin isolation mode {self.mode!r}"
+            raise ValueError(msg)
+        prefix = _isolation_path(self.frontend_prefix)
+        workers = tuple(_isolation_path(path) for path in self.worker_paths)
+        shared = tuple(_isolation_path(path) for path in self.shared_asset_prefixes)
+        for path in shared:
+            if path == prefix or not _path_in_scope(path, prefix):
+                msg = f"Shared asset prefix {path!r} must be below the frontend prefix {prefix!r}"
+                raise ValueError(msg)
+        for path in workers:
+            if path == "/" or not _path_in_scope(path, prefix) or any(_path_in_scope(path, scope) for scope in shared):
+                msg = f"Worker path {path!r} must be inside the private frontend scope"
+                raise ValueError(msg)
+        msgspec.structs.force_setattr(self, "frontend_prefix", prefix)
+        msgspec.structs.force_setattr(self, "worker_paths", workers)
+        msgspec.structs.force_setattr(self, "shared_asset_prefixes", shared)
+
+
+class AppConfig(msgspec.Struct, kw_only=True):
+    """Mutable pre-freeze configuration threaded through ``on_app_init`` hooks."""
+
+    route_handlers: list[Any] = msgspec.field(default_factory=list)
+    dependencies: dict[Any, Any] = msgspec.field(default_factory=dict)
+    dependency_scopes: tuple[str, ...] = ("app", "request", "handler")
+    guards: list[Callable[..., Any]] = msgspec.field(default_factory=list)
+    exception_handlers: dict[int | type[Exception], Callable[..., Any]] = msgspec.field(default_factory=dict)
+    after_exception: list[Callable[..., Any]] = msgspec.field(default_factory=list)
+    before_send: list[Callable[..., Any]] = msgspec.field(default_factory=list)
+    on_startup: list[LifecycleHook] = msgspec.field(default_factory=list)
+    on_shutdown: list[LifecycleHook] = msgspec.field(default_factory=list)
+    plugins: list[Any] = msgspec.field(default_factory=list)
+    state: dict[str, Any] = msgspec.field(default_factory=dict)
+    stores: dict[str, Any] = msgspec.field(default_factory=dict)
+    openapi_config: Any = None
+    type_encoders: dict[Any, Callable[[Any], Any]] = msgspec.field(default_factory=dict)
+    debug: bool = False
+    cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off"
+    tags: list[str] = msgspec.field(default_factory=list)
+    on_app_init: list[Callable[[AppConfig], AppConfig]] = msgspec.field(default_factory=list)
+    discovery_documents: list[Any] = msgspec.field(default_factory=list)
+    on_app_ready: list[Callable[[Any], None]] = msgspec.field(default_factory=list)
+
+
+def _isolation_path(path: str) -> str:
+    """Validate and normalize an absolute unescaped cross-origin isolation path."""
+    if (
+        not isinstance(path, str)
+        or not _ISOLATION_PATH.fullmatch(path)
+        or "//" in path
+        or any(segment in (".", "..") for segment in path.split("/"))
+    ):
+        msg = f"Cross-origin isolation requires an absolute, unescaped path, got {path!r}"
+        raise ValueError(msg)
+    return path.rstrip("/") or "/"
+
+
+def _path_in_scope(path: str, prefix: str) -> bool:
+    """Return True when ``path`` equals ``prefix`` or sits below it."""
+    return prefix == "/" or path == prefix or path.startswith(f"{prefix}/")

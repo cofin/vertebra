@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any
+import sys
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from click.testing import CliRunner
 
 from vertebra.cli import cli
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -123,3 +127,318 @@ def test_dev_sets_vertebra_dev_env(runner: CliRunner, monkeypatch: pytest.Monkey
     assert result.exit_code == 0, result.output
     assert captured["env"]["VERTEBRA_DEV"] == "1"
     assert captured["env"]["VERTEBRA_WORKERS"] == "1"
+
+
+_LOGGING_ENV_KEYS = (
+    "VERTEBRA_LOG_LEVEL",
+    "VERTEBRA_LOG_FORMAT",
+    "VERTEBRA_ACCESS_LOG",
+    "VERTEBRA_ACCESS_LOG_FORMAT",
+)
+
+_PYPROJECT_QUIET_JSON = """
+[tool.vertebra.logging]
+level = "warning"
+format = "json"
+access_log_enabled = false
+"""
+
+_PYPROJECT_DEBUG_JSON = """
+[tool.vertebra.logging]
+level = "debug"
+format = "json"
+access_log_enabled = false
+access_log_format = "json"
+"""
+
+_FAILING_APP_SOURCE = """
+import contextlib
+
+from vertebra import Vertebra
+
+
+class FailingPlugin:
+    @contextlib.contextmanager
+    def server_lifespan(self, app):
+        raise RuntimeError("db unreachable")
+        yield
+
+
+app = Vertebra(plugins=[FailingPlugin()])
+"""
+
+_HEALTHY_APP_SOURCE = """
+import contextlib
+
+from vertebra import Vertebra
+
+
+class HealthyPlugin:
+    @contextlib.contextmanager
+    def server_lifespan(self, app):
+        yield
+
+
+app = Vertebra(plugins=[HealthyPlugin()])
+
+
+@app.get("/ping")
+def ping() -> str:
+    return "pong"
+"""
+
+
+@pytest.fixture
+def launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """Stub the server launch seams of ``vtb run`` and ``vtb dev`` inside an empty project directory."""
+    captured: dict[str, Any] = {"banners": []}
+
+    def fake_run_supervisor(**kwargs: Any) -> int:
+        captured["env"] = kwargs["env"]
+        return 0
+
+    real_render_banner = importlib.import_module("vertebra.cli.banner.renderer").render_banner
+
+    def recording_render_banner(**kwargs: Any) -> None:
+        captured["banners"].append(kwargs)
+        real_render_banner(**kwargs)
+
+    for module_name in ("vertebra.cli.run", "vertebra.cli.dev"):
+        module = importlib.import_module(module_name)
+        monkeypatch.setattr(module, "build_server_command", lambda: ["vertebra-server"])
+        monkeypatch.setattr(module, "run_supervisor", fake_run_supervisor)
+        monkeypatch.setattr(module, "render_banner", recording_render_banner)
+    monkeypatch.setattr(
+        importlib.import_module("vertebra.cli.dev"), "_start_frontend_dev", lambda *args, **kwargs: (None, None)
+    )
+    monkeypatch.setattr(
+        importlib.import_module("vertebra.cli.run").cli_workers_mod, "execute_worker_cli", lambda *args, **kwargs: 0
+    )
+    for key in _LOGGING_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    return captured
+
+
+@pytest.mark.parametrize("command", ["run", "dev"])
+@pytest.mark.parametrize(
+    "option", ["--log-level", "--log-format", "--access-log", "--no-access-log", "--access-log-format"]
+)
+def test_help_shows_logging_options(runner: CliRunner, command: str, option: str) -> None:
+    """Verify ``vtb run --help`` and ``vtb dev --help`` list the logging options."""
+    result = runner.invoke(cli, [command, "--help"])
+    assert result.exit_code == 0, result.output
+    assert option in result.output, f"Expected {option!r} in {command} --help output"
+
+
+@pytest.mark.parametrize("command", ["run", "dev"])
+@pytest.mark.parametrize(
+    ("pyproject", "inherited", "args", "expected", "absent"),
+    [
+        (
+            _PYPROJECT_QUIET_JSON,
+            {},
+            ["--log-level", "debug", "--log-format", "plain", "--access-log"],
+            {"VERTEBRA_LOG_LEVEL": "debug", "VERTEBRA_LOG_FORMAT": "plain", "VERTEBRA_ACCESS_LOG": "1"},
+            ("VERTEBRA_ACCESS_LOG_FORMAT",),
+        ),
+        (
+            _PYPROJECT_DEBUG_JSON,
+            {"VERTEBRA_LOG_LEVEL": "error"},
+            [],
+            {
+                "VERTEBRA_LOG_LEVEL": "debug",
+                "VERTEBRA_LOG_FORMAT": "json",
+                "VERTEBRA_ACCESS_LOG": "0",
+                "VERTEBRA_ACCESS_LOG_FORMAT": "json",
+            },
+            (),
+        ),
+        (
+            None,
+            {"VERTEBRA_LOG_LEVEL": "debug", "VERTEBRA_LOG_FORMAT": "json"},
+            [],
+            {"VERTEBRA_LOG_LEVEL": "debug", "VERTEBRA_LOG_FORMAT": "json"},
+            ("VERTEBRA_ACCESS_LOG", "VERTEBRA_ACCESS_LOG_FORMAT"),
+        ),
+        (
+            None,
+            {},
+            [],
+            {"VERTEBRA_LOG_LEVEL": "info", "VERTEBRA_LOG_FORMAT": "auto"},
+            ("VERTEBRA_ACCESS_LOG", "VERTEBRA_ACCESS_LOG_FORMAT"),
+        ),
+        (None, {}, ["--no-access-log"], {"VERTEBRA_ACCESS_LOG": "0"}, ("VERTEBRA_ACCESS_LOG_FORMAT",)),
+        (
+            None,
+            {"VERTEBRA_ACCESS_LOG": "1"},
+            ["--no-access-log", "--access-log-format", "json"],
+            {"VERTEBRA_ACCESS_LOG": "0", "VERTEBRA_ACCESS_LOG_FORMAT": "json"},
+            (),
+        ),
+        (
+            None,
+            {"VERTEBRA_ACCESS_LOG": "0", "VERTEBRA_ACCESS_LOG_FORMAT": "combined"},
+            [],
+            {"VERTEBRA_ACCESS_LOG": "0", "VERTEBRA_ACCESS_LOG_FORMAT": "combined"},
+            (),
+        ),
+    ],
+    ids=[
+        "cli-over-pyproject",
+        "pyproject-over-inherited-env",
+        "inherited-env-preserved",
+        "defaults",
+        "no-access-log",
+        "cli-over-inherited-access-log",
+        "inherited-access-log-preserved",
+    ],
+)
+def test_logging_option_precedence(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    launch: dict[str, Any],
+    command: str,
+    pyproject: str | None,
+    inherited: dict[str, str],
+    args: list[str],
+    expected: dict[str, str],
+    absent: tuple[str, ...],
+) -> None:
+    """Verify CLI flags beat ``[tool.vertebra.logging]``, which beats inherited ``VERTEBRA_LOG_*`` values."""
+    if pyproject is not None:
+        (tmp_path / "pyproject.toml").write_text(pyproject)
+    for key, value in inherited.items():
+        monkeypatch.setenv(key, value)
+
+    result = runner.invoke(cli, [command, "sample_app:app", "--no-banner", *args])
+
+    assert result.exit_code == 0, result.output
+    env = launch["env"]
+    assert {key: env.get(key) for key in expected} == expected
+    assert [key for key in absent if key in env] == []
+
+
+@pytest.mark.parametrize("command", ["run", "dev"])
+def test_log_format_rejects_unknown_choice(runner: CliRunner, launch: dict[str, Any], command: str) -> None:
+    """Verify ``--log-format`` rejects values outside auto, plain, json, and rich."""
+    result = runner.invoke(cli, [command, "sample_app:app", "--log-format", "yaml"])
+
+    assert result.exit_code == 2, result.output
+    assert "env" not in launch
+
+
+@pytest.mark.parametrize(
+    ("args", "mode"),
+    [
+        (["run", "sample_app:app"], "serve"),
+        (["run", "sample_app:app", "--worker-only"], "worker"),
+        (["dev", "sample_app:app"], "dev"),
+    ],
+    ids=["run", "run-worker-only", "dev"],
+)
+def test_banner_is_silent_at_warning_level(
+    runner: CliRunner, launch: dict[str, Any], args: list[str], mode: str
+) -> None:
+    """Verify the banner receives the effective log level and prints nothing at ``warning``."""
+    result = runner.invoke(cli, [*args, "--log-level", "warning"])
+
+    assert result.exit_code == 0, result.output
+    assert [(banner["mode"], banner["log_level"]) for banner in launch["banners"]] == [(mode, "warning")]
+    assert result.output.strip() == ""
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "tls", "mode", "url"),
+    [
+        ("run", [], False, "serve", "http://127.0.0.1:8000"),
+        ("run", ["--host", "::1", "--port", "9000"], False, "serve", "http://[::1]:9000"),
+        ("run", ["--host", "0.0.0.0", "--port", "8443"], True, "serve", "https://0.0.0.0:8443"),
+        ("dev", ["--host", "::1", "--port", "9000"], False, "dev", "http://[::1]:9000"),
+    ],
+    ids=["run-default", "run-ipv6", "run-tls", "dev-ipv6"],
+)
+def test_banner_receives_startup_summary(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    launch: dict[str, Any],
+    command: str,
+    args: list[str],
+    tls: bool,
+    mode: str,
+    url: str,
+) -> None:
+    """Verify the banner renders a ``StartupSummary`` built from the resolved application and launch env."""
+    module_name = f"healthy_startup_app_{command}"
+    (tmp_path / f"{module_name}.py").write_text(_HEALTHY_APP_SOURCE)
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    tls_args: list[str] = []
+    if tls:
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        cert.write_text("test-token-placeholder")
+        key.write_text("test-token-placeholder")
+        tls_args = ["--tls-cert", str(cert), "--tls-key", str(key)]
+
+    result = runner.invoke(cli, [command, f"{module_name}:app", *args, *tls_args])
+    sys.modules.pop(module_name, None)
+
+    assert result.exit_code == 0, result.output
+    assert len(launch["banners"]) == 1
+    summary = launch["banners"][0]["summary"]
+    assert (summary.mode, summary.url, summary.app_path) == (mode, url, f"{module_name}:app")
+    assert summary.route_count == 1
+    assert "HealthyPlugin" in summary.plugins
+    assert summary.topology == launch["env"]["VERTEBRA_TOPOLOGY"]
+    assert f"vertebra {mode} | {module_name}:app | {url}" in result.output
+    assert "1 route" in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "args"),
+    [("run", []), ("dev", ["--log-format", "plain"])],
+    ids=["run", "dev"],
+)
+def test_parent_lifespan_failure_logs_once_and_exits_78(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    launch: dict[str, Any],
+    command: str,
+    args: list[str],
+) -> None:
+    """Verify a real ``Vertebra`` lifespan failure skips the banner, logs one traceback, and exits ``78``."""
+    module_name = f"failing_startup_app_{command}"
+    (tmp_path / f"{module_name}.py").write_text(_FAILING_APP_SOURCE)
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+
+    result = runner.invoke(cli, [command, f"{module_name}:app", *args])
+    sys.modules.pop(module_name, None)
+
+    assert result.exit_code == 78, result.output
+    assert launch["banners"] == []
+    assert "env" not in launch
+    assert result.output.count("Application startup failed: db unreachable") == 1
+    assert result.output.count("Traceback (most recent call last)") == 1
+    assert result.output.count("RuntimeError: db unreachable") == 1
+
+
+@pytest.mark.parametrize("command", ["run", "dev"])
+def test_supervisor_failure_is_not_reported_as_startup_failure(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, launch: dict[str, Any], command: str
+) -> None:
+    """Verify errors raised after the lifespan is entered keep their own exit path."""
+
+    def failing_run_supervisor(**kwargs: Any) -> int:
+        msg = "supervisor crashed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(importlib.import_module(f"vertebra.cli.{command}"), "run_supervisor", failing_run_supervisor)
+
+    result = runner.invoke(cli, [command, "sample_app:app", "--no-banner"])
+
+    assert result.exit_code != 78, result.output
+    assert isinstance(result.exception, RuntimeError)
+    assert "Application startup failed" not in result.output

@@ -12,6 +12,7 @@ __all__ = (
     "ConfigResolverError",
     "EXIT_CONFIG_ERROR",
     "EXIT_INTERNAL_ERROR",
+    "EXIT_STARTUP_FAILURE",
     "EXIT_SUCCESS",
     "EXIT_USER_ERROR",
     "ImproperConfigurationError",
@@ -25,6 +26,7 @@ __all__ = (
 EXIT_SUCCESS = 0
 EXIT_USER_ERROR = 1
 EXIT_CONFIG_ERROR = 2
+EXIT_STARTUP_FAILURE = 78
 EXIT_INTERNAL_ERROR = 99
 
 

@@ -114,7 +114,7 @@ def test_lazy_vertebra_import_and_native_server_import() -> None:
         "'vertebra.framework._app', 'vertebra.framework._router') if m in sys.modules]; "
         "assert not heavy, f'Unexpected eager imports: {heavy}'; "
         "import vertebra.server._dispatch; "
-        "assert vertebra.App is not None"
+        "assert vertebra.Vertebra is not None"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr

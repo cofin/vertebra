@@ -10,8 +10,9 @@ use pyo3::types::{PyBytes, PyList, PyTraceback, PyTuple};
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
 use crate::asgi::{
-    BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW, FlushedProtocolResponse, PreparedRawBody,
-    collect_batch_targets, encode_py_headers_into, log_app_exception,
+    AppExceptionContext, BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW,
+    FlushedProtocolResponse, PreparedRawBody, collect_batch_targets, encode_py_headers_into,
+    log_app_exception,
 };
 use crate::response::{Response, extract_buffer_bytes};
 use crate::wsgi::environ::{WsgiEnviron, WsgiServerConfig};
@@ -499,6 +500,7 @@ pub(super) fn execute_single_wsgi_item(
     config: Arc<WsgiServerConfig>,
     request_id: u64,
 ) -> FlushedProtocolResponse {
+    let error_snapshot = Arc::clone(&snapshot);
     let result = (|| -> PyResult<FlushedProtocolResponse> {
         let environ = Py::new(py, WsgiEnviron::with_config(snapshot, index, config))?;
         let start_resp = Py::new(py, WsgiStartResponse::default())?;
@@ -507,7 +509,16 @@ pub(super) fn execute_single_wsgi_item(
     match result {
         Ok(flushed) => flushed,
         Err(err) => {
-            log_app_exception(py, "WSGI", &err);
+            log_app_exception(
+                py,
+                "WSGI",
+                &err,
+                AppExceptionContext {
+                    method: Some(error_snapshot.node(index).method_name()),
+                    path: Some(error_snapshot.path(index)),
+                    request_id: Some(request_id),
+                },
+            );
             FlushedProtocolResponse {
                 request_id,
                 status: 500,

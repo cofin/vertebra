@@ -1196,6 +1196,18 @@ pub(crate) struct FlushedProtocolResponse {
 }
 
 impl AsgiProtocol {
+    /// Borrow method, path, and request id for error logging without allocating.
+    pub(crate) fn error_context(&self) -> (Option<&'static str>, Option<&str>, u64) {
+        match &self.body_source {
+            AsgiBodySource::Snapshot { batch, index } => (
+                Some(batch.node(*index).method_name()),
+                Some(batch.path(*index)),
+                self.request_id,
+            ),
+            AsgiBodySource::Owned(_) => (None, None, self.request_id),
+        }
+    }
+
     pub(crate) fn from_batch(
         batch: Arc<BatchSnapshot>,
         index: usize,
@@ -2282,6 +2294,33 @@ impl ProtocolFinalizer {
         }
     }
 
+    fn log_error(&self, py: Python<'_>, protocol_label: &str, err: &PyErr) {
+        let ctx = match self {
+            Self::Asgi(proto) => {
+                let (method, path, request_id) = proto.bind(py).get().error_context();
+                AppExceptionContext {
+                    method,
+                    path,
+                    request_id: Some(request_id),
+                }
+            }
+            Self::Rsgi(proto) => {
+                let (method, path, request_id) = proto.bind(py).get().error_context();
+                AppExceptionContext {
+                    method,
+                    path,
+                    request_id: Some(request_id),
+                }
+            }
+            Self::Native { request_id, .. } => AppExceptionContext {
+                request_id: Some(*request_id),
+                ..AppExceptionContext::default()
+            },
+            Self::StreamDone => AppExceptionContext::default(),
+        };
+        log_app_exception(py, protocol_label, err, ctx);
+    }
+
     fn on_error(&self, py: Python<'_>, err: &PyErr) -> PyResult<()> {
         match self {
             Self::Asgi(proto) => proto.bind(py).get().finalize_async_error(py),
@@ -2301,20 +2340,82 @@ impl ProtocolFinalizer {
     }
 }
 
-pub(crate) fn log_app_exception(py: Python<'_>, protocol_label: &str, err: &PyErr) {
-    if let Ok(logging) = py.import(pyo3::intern!(py, "logging"))
-        && let Ok(logger) =
-            logging.call_method1(pyo3::intern!(py, "getLogger"), ("vertebra.server",))
-    {
-        let _ = logger.call_method1(
-            pyo3::intern!(py, "error"),
-            (
+/// Request coordinates attached to unhandled application exception log records.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct AppExceptionContext<'a> {
+    pub method: Option<&'a str>,
+    pub path: Option<&'a str>,
+    pub request_id: Option<u64>,
+}
+
+/// Log an unhandled application exception on `vertebra.server` with a full `exc_info` tuple.
+pub(crate) fn log_app_exception(
+    py: Python<'_>,
+    protocol_label: &str,
+    err: &PyErr,
+    ctx: AppExceptionContext<'_>,
+) {
+    let emit = || -> PyResult<()> {
+        let logger = py
+            .import(pyo3::intern!(py, "logging"))?
+            .call_method1(pyo3::intern!(py, "getLogger"), ("vertebra.server",))?;
+        let value = err.value(py);
+        let tb_obj = err
+            .traceback(py)
+            .map_or_else(|| py.None().into_bound(py), |tb| tb.into_any());
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(
+            pyo3::intern!(py, "exc_info"),
+            (err.get_type(py), value, tb_obj),
+        )?;
+        let extra = PyDict::new(py);
+        extra.set_item(pyo3::intern!(py, "protocol"), protocol_label)?;
+        if let Some(method) = ctx.method {
+            extra.set_item(pyo3::intern!(py, "method"), method)?;
+        }
+        if let Some(path) = ctx.path {
+            extra.set_item(pyo3::intern!(py, "path"), path)?;
+        }
+        if let Some(request_id) = ctx.request_id {
+            extra.set_item(pyo3::intern!(py, "request_id"), request_id)?;
+        }
+        kwargs.set_item(pyo3::intern!(py, "extra"), extra)?;
+        let args = match (ctx.method, ctx.path, ctx.request_id) {
+            (Some(method), Some(path), Some(request_id)) => (
+                "Unhandled exception in %s application (%s %s, request_id=%s): %s",
+                protocol_label,
+                method,
+                path,
+                request_id,
+                value,
+            )
+                .into_pyobject(py)?,
+            (Some(method), Some(path), None) => (
+                "Unhandled exception in %s application (%s %s): %s",
+                protocol_label,
+                method,
+                path,
+                value,
+            )
+                .into_pyobject(py)?,
+            (_, _, Some(request_id)) => (
+                "Unhandled exception in %s application (request_id=%s): %s",
+                protocol_label,
+                request_id,
+                value,
+            )
+                .into_pyobject(py)?,
+            _ => (
                 "Unhandled exception in %s application: %s",
                 protocol_label,
-                err.value(py),
-            ),
-        );
-    }
+                value,
+            )
+                .into_pyobject(py)?,
+        };
+        logger.call_method(pyo3::intern!(py, "error"), args, Some(&kwargs))?;
+        Ok(())
+    };
+    let _ = emit();
 }
 
 /// Rust coroutine continuation resuming a coroutine that yielded on its initial `PyIter_Send`.
@@ -2371,7 +2472,15 @@ impl SteppedCoroutine {
                     let err = PyErr::fetch(py);
                     self.coro = None;
                     self.self_task = None;
-                    log_app_exception(py, self.protocol_label, &err);
+                    match self.finalizer.as_ref() {
+                        Some(fin) => fin.log_error(py, self.protocol_label, &err),
+                        None => log_app_exception(
+                            py,
+                            self.protocol_label,
+                            &err,
+                            AppExceptionContext::default(),
+                        ),
+                    }
                     if let Some(fin) = self.finalizer.take() {
                         let _ = fin.on_error(py, &err);
                     }
@@ -2459,7 +2568,15 @@ impl SteppedCoroutine {
                     self.finalizer = None;
                     return Err(err);
                 }
-                log_app_exception(py, self.protocol_label, &err);
+                match self.finalizer.as_ref() {
+                    Some(fin) => fin.log_error(py, self.protocol_label, &err),
+                    None => log_app_exception(
+                        py,
+                        self.protocol_label,
+                        &err,
+                        AppExceptionContext::default(),
+                    ),
+                }
                 if let Some(fin) = self.finalizer.take() {
                     let _ = fin.on_error(py, &err);
                 }
@@ -2794,7 +2911,16 @@ fn drive_asgi_targets_inline(
         let coro = match app.call1((scope_py.bind(py), receive_fn, proto_bound)) {
             Ok(c) => c,
             Err(err) => {
-                log_app_exception(py, "ASGI", &err);
+                log_app_exception(
+                    py,
+                    "ASGI",
+                    &err,
+                    AppExceptionContext {
+                        method: Some(snap.node(idx).method_name()),
+                        path: Some(snap.path(idx)),
+                        request_id: Some(snap.node(idx).correlation_id),
+                    },
+                );
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
                     ready_responses.push(err_resp);
                 }
@@ -2811,7 +2937,16 @@ fn drive_asgi_targets_inline(
                 completed_inline += 1;
             }
             CoroStep::Error(err) => {
-                log_app_exception(py, "ASGI", &err);
+                log_app_exception(
+                    py,
+                    "ASGI",
+                    &err,
+                    AppExceptionContext {
+                        method: Some(snap.node(idx).method_name()),
+                        path: Some(snap.path(idx)),
+                        request_id: Some(snap.node(idx).correlation_id),
+                    },
+                );
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
                     ready_responses.push(err_resp);
                 }
@@ -2960,7 +3095,15 @@ fn drive_native_items_inline(
                                 completed_inline += 1;
                             }
                             CoroStep::Error(err) => {
-                                log_app_exception(py, "NativeStream", &err);
+                                log_app_exception(
+                                    py,
+                                    "NativeStream",
+                                    &err,
+                                    AppExceptionContext {
+                                        request_id: Some(request_id),
+                                        ..AppExceptionContext::default()
+                                    },
+                                );
                                 completed_inline += 1;
                             }
                             CoroStep::Yielded(first_yielded) => {
@@ -2988,7 +3131,15 @@ fn drive_native_items_inline(
                         ) {
                             Ok(flushed) => ready_responses.push(flushed),
                             Err(err) => {
-                                log_app_exception(py, "Native", &err);
+                                log_app_exception(
+                                    py,
+                                    "Native",
+                                    &err,
+                                    AppExceptionContext {
+                                        request_id: Some(request_id),
+                                        ..AppExceptionContext::default()
+                                    },
+                                );
                                 ready_responses
                                     .push(prepare_native_error_response(py, request_id, &err));
                             }
@@ -2996,14 +3147,30 @@ fn drive_native_items_inline(
                         completed_inline += 1;
                     }
                     Err(err) => {
-                        log_app_exception(py, "Native", &err);
+                        log_app_exception(
+                            py,
+                            "Native",
+                            &err,
+                            AppExceptionContext {
+                                request_id: Some(request_id),
+                                ..AppExceptionContext::default()
+                            },
+                        );
                         ready_responses.push(prepare_native_error_response(py, request_id, &err));
                         completed_inline += 1;
                     }
                 }
             }
             CoroStep::Error(err) => {
-                log_app_exception(py, "Native", &err);
+                log_app_exception(
+                    py,
+                    "Native",
+                    &err,
+                    AppExceptionContext {
+                        request_id: Some(request_id),
+                        ..AppExceptionContext::default()
+                    },
+                );
                 ready_responses.push(prepare_native_error_response(py, request_id, &err));
                 completed_inline += 1;
             }

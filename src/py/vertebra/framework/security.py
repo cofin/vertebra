@@ -14,12 +14,16 @@ import msgspec
 from vertebra._vertebra import AsyncHttpClient, HttpClientError, SyncHttpClient
 from vertebra._vertebra import JWTGuard as NativeJWTGuard
 from vertebra._vertebra import RateLimiter as NativeRateLimiter
+from vertebra.framework._exceptions import PermissionDeniedException
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
+    from vertebra.framework._config import AppConfig
     from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
 __all__ = (
@@ -37,6 +41,7 @@ __all__ = (
     "RateLimiter",
     "SecurityConfig",
     "SecurityContext",
+    "SecurityPlugin",
     "requires_capability",
     "requires_role",
     "requires_scope",
@@ -44,8 +49,13 @@ __all__ = (
 )
 
 
-class PermissionDeniedError(PermissionError):
+class PermissionDeniedError(PermissionDeniedException, PermissionError):
     """Raised when a security guard rejects a principal or request."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> PermissionDeniedError:
+        """Construct the dual-inherited PermissionError while tolerating HTTPException keyword arguments."""
+        first_msg = args[0] if args else kwargs.get("detail", "Forbidden")
+        return PermissionError.__new__(cls, first_msg)
 
 
 class Principal(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -684,3 +694,75 @@ def requires_tenant(allowed_tenants: str | Iterable[str]) -> Guard:
 def requires_capability(*capabilities: str) -> Guard:
     """Return a guard requiring all specified fine-grained capabilities."""
     return Guard.requires(capabilities=capabilities)
+
+
+def _default_security_context() -> SecurityContext:
+    """Return a default unauthenticated SecurityContext."""
+    return SecurityContext()
+
+
+class SecurityPlugin(InitPlugin):
+    """Init plugin wiring guards, CSRF middleware, rate limiting, and SecurityContext DI."""
+
+    __slots__ = (
+        "_config",
+        "_csrf_middleware",
+        "_guards",
+        "_rate_limiter",
+        "_security_context_provider",
+        "_state_key",
+    )
+
+    def __init__(
+        self,
+        config: SecurityConfig | None = None,
+        *,
+        guards: Sequence[Callable[..., Any]] = (),
+        security_context_provider: Callable[..., Any] | None = None,
+        state_key: str = "security_config",
+    ) -> None:
+        """Initialize the security plugin with configuration, guards, and optional context provider."""
+        self._config = config or SecurityConfig()
+        self._guards = tuple(guards)
+        self._security_context_provider = security_context_provider
+        self._state_key = state_key
+        self._csrf_middleware: CsrfMiddleware | None = None
+        self._rate_limiter: RateLimiter | None = None
+
+    @property
+    def config(self) -> SecurityConfig:
+        """Return the aggregate SecurityConfig."""
+        return self._config
+
+    @property
+    def csrf_middleware(self) -> CsrfMiddleware | None:
+        """Return the constructed CsrfMiddleware when CSRF protection is configured."""
+        return self._csrf_middleware
+
+    @property
+    def rate_limiter(self) -> RateLimiter | None:
+        """Return the constructed RateLimiter when rate limiting is configured."""
+        return self._rate_limiter
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register security configuration, guards, CSRF, rate limiting, and context DI provider."""
+        app_config.state[self._state_key] = self._config
+        app_config.state["security_plugin"] = self
+        for guard in self._guards:
+            app_config.guards.append(guard)
+        if self._config.csrf is not None:
+            self._csrf_middleware = CsrfMiddleware(self._config.csrf)
+            app_config.state["csrf_middleware"] = self._csrf_middleware
+        else:
+            self._csrf_middleware = None
+        if self._config.rate_limit is not None:
+            self._rate_limiter = RateLimiter(self._config.rate_limit)
+            app_config.state["rate_limiter"] = self._rate_limiter
+        else:
+            self._rate_limiter = None
+        provider_fn = self._security_context_provider or _default_security_context
+        app_config.dependencies.setdefault(
+            "security_context",
+            Provider(provider_fn, key="security_context", scope="request"),
+        )
+        return app_config

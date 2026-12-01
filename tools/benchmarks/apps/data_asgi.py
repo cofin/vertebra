@@ -1,7 +1,7 @@
 """ASGI 3.0 TechEmpower data, cache, and object-storage benchmark application.
 
 Exports both a raw ASGI callable for Granian and Uvicorn baselines and a
-Vertebra ``App`` mounting the ASGI callable at ``/``.
+``Vertebra`` application mounting the ASGI callable at ``/``.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from tools.benchmarks.apps._data_backend import (
     clamp_query_count,
     get_default_backend,
 )
-from vertebra.framework._app import App
+from vertebra.framework._app import Vertebra
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
@@ -176,18 +176,18 @@ def create_asgi_data_app(
     return _asgi_data_app
 
 
-def create_vertebra_asgi_app(backend: DataBackend | None = None) -> App:
-    """Create a Vertebra ``App`` mounting the ASGI data callable at ``/``.
+def create_vertebra_asgi_app(backend: DataBackend | None = None) -> Vertebra:
+    """Create a ``Vertebra`` app mounting the ASGI data callable at ``/``.
 
     Args:
         backend: Optional ``DataBackend`` instance. Uses the process-local
             default backend when omitted.
 
     Returns:
-        Configured ``App`` with a free-threaded startup check and root ASGI mount.
+        Configured ``Vertebra`` app with a free-threaded startup check and root ASGI mount.
     """
     resolved_backend = get_default_backend() if backend is None else backend
-    app = App()
+    app = Vertebra()
 
     @app.on_startup
     def _verify_free_threaded_startup() -> None:
@@ -199,4 +199,4 @@ def create_vertebra_asgi_app(backend: DataBackend | None = None) -> App:
 
 
 asgi_app: Callable[[ASGIScope, ASGIReceive, ASGISend], Awaitable[None]] = create_asgi_data_app()
-vertebra_asgi_app: App = create_vertebra_asgi_app()
+vertebra_asgi_app: Vertebra = create_vertebra_asgi_app()

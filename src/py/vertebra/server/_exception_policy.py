@@ -1,0 +1,679 @@
+"""Centralized exception resolution, traceback logging policy, and hook execution engine."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Final, Literal
+
+import msgspec
+
+from vertebra._vertebra import Response, parse_traceparent
+from vertebra.framework._exceptions import (
+    AfterExceptionHookHandler,
+    BeforeSendHookHandler,
+    ExceptionHandler,
+    HTTPException,
+    ValidationException,
+    WebSocketException,
+    create_debug_response,
+    create_exception_response,
+    get_exception_handler,
+)
+from vertebra.telemetry.otel import TraceContext
+from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
+
+__all__ = (
+    "ExceptionDispatchContext",
+    "ExceptionLogMode",
+    "apply_before_send_async",
+    "apply_before_send_sync",
+    "classify_exception_logging",
+    "handle_exception_async",
+    "handle_exception_sync",
+    "log",
+    "log_exception_event",
+)
+
+type ExceptionLogMode = Literal["none", "summary", "traceback"]
+
+log = logging.getLogger("vertebra.server.exceptions")
+
+_LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
+
+
+def _is_async_callable(fn: Any) -> bool:
+    """Return True when fn is a coroutine function or callable instance with async __call__."""
+    if inspect.iscoroutinefunction(fn):
+        return True
+    if callable(fn) and not inspect.isclass(fn):
+        return inspect.iscoroutinefunction(type(fn).__call__)
+    return False
+
+
+class ExceptionDispatchContext(msgspec.Struct, frozen=True, gc=False):
+    """Precomputed exception handling, hook, and debug context for native request dispatch."""
+
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] = msgspec.field(default_factory=dict)
+    after_exception: tuple[AfterExceptionHookHandler, ...] = ()
+    before_send: tuple[BeforeSendHookHandler, ...] = ()
+    debug: bool = False
+    error_handler: Callable[..., Any] | None = None
+    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None
+    has_async_before_send: bool = False
+    has_async_exception_hooks: bool = False
+    has_custom_pipeline: bool = False
+
+    def __post_init__(self) -> None:
+        async_before = any(_is_async_callable(hook) for hook in self.before_send)
+        async_exc = (
+            async_before
+            or any(_is_async_callable(handler) for handler in self.exception_handlers.values())
+            or any(_is_async_callable(hook) for hook in self.after_exception)
+            or (self.error_handler is not None and _is_async_callable(self.error_handler))
+        )
+        custom = bool(
+            self.exception_handlers
+            or self.after_exception
+            or self.before_send
+            or self.debug
+            or self.error_handler is not None
+        )
+        msgspec.structs.force_setattr(self, "has_async_before_send", async_before)
+        msgspec.structs.force_setattr(self, "has_async_exception_hooks", async_exc)
+        msgspec.structs.force_setattr(self, "has_custom_pipeline", custom)
+
+    def with_overrides(
+        self,
+        *,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        after_exception: Sequence[AfterExceptionHookHandler] | None = None,
+        before_send: Sequence[BeforeSendHookHandler] | None = None,
+        debug: bool | None = None,
+        error_handler: Callable[..., Any] | None = None,
+        type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+    ) -> ExceptionDispatchContext:
+        """Return a new context merging provided overrides and recomputing hook flags."""
+        if (
+            exception_handlers is None
+            and after_exception is None
+            and before_send is None
+            and debug is None
+            and error_handler is None
+            and type_encoders is None
+        ):
+            return self
+        merged_handlers: Mapping[int | type[Exception], ExceptionHandler] = (
+            {**self.exception_handlers, **exception_handlers}
+            if exception_handlers is not None
+            else self.exception_handlers
+        )
+        merged_after = tuple(after_exception) if after_exception is not None else self.after_exception
+        merged_before = tuple(before_send) if before_send is not None else self.before_send
+        merged_debug = bool(debug) if debug is not None else self.debug
+        merged_error_handler = error_handler if error_handler is not None else self.error_handler
+        merged_encoders: Mapping[Any, Callable[[Any], Any]] | None
+        if type_encoders is not None:
+            merged_encoders = {**self.type_encoders, **type_encoders} if self.type_encoders else dict(type_encoders)
+        else:
+            merged_encoders = self.type_encoders
+        return ExceptionDispatchContext(
+            exception_handlers=merged_handlers,
+            after_exception=merged_after,
+            before_send=merged_before,
+            debug=merged_debug,
+            error_handler=merged_error_handler,
+            type_encoders=merged_encoders,
+        )
+
+    def merge_route(self, route_ctx: ExceptionDispatchContext | None) -> ExceptionDispatchContext:
+        """Merge a route-scoped context over this context while preserving error_handler."""
+        if route_ctx is None or (
+            not route_ctx.exception_handlers
+            and not route_ctx.after_exception
+            and not route_ctx.before_send
+            and not route_ctx.debug
+            and not route_ctx.type_encoders
+        ):
+            return self
+        merged_handlers: Mapping[int | type[Exception], ExceptionHandler] = (
+            {**self.exception_handlers, **route_ctx.exception_handlers}
+            if route_ctx.exception_handlers
+            else self.exception_handlers
+        )
+        merged_after = route_ctx.after_exception if route_ctx.after_exception else self.after_exception
+        merged_before = route_ctx.before_send if route_ctx.before_send else self.before_send
+        merged_encoders: Mapping[Any, Callable[[Any], Any]] | None
+        if route_ctx.type_encoders:
+            merged_encoders = (
+                {**self.type_encoders, **route_ctx.type_encoders} if self.type_encoders else route_ctx.type_encoders
+            )
+        else:
+            merged_encoders = self.type_encoders
+        return ExceptionDispatchContext(
+            exception_handlers=merged_handlers,
+            after_exception=merged_after,
+            before_send=merged_before,
+            debug=self.debug or route_ctx.debug,
+            error_handler=self.error_handler,
+            type_encoders=merged_encoders,
+        )
+
+
+_DEFAULT_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
+
+
+def classify_exception_logging(
+    exc: Exception,
+    *,
+    status_code: int,
+    matched_handler: ExceptionHandler | None,
+) -> ExceptionLogMode:
+    """Classify logging verbosity from exception type, HTTP status code, and matched handler."""
+    if isinstance(exc, WebSocketException):
+        return "none"
+    if matched_handler is not None:
+        if status_code < 500:
+            return "none"
+        if getattr(matched_handler, _LOG_TRACEBACK_ATTR, False):
+            return "traceback"
+        return "summary"
+    if isinstance(exc, HTTPException):
+        if status_code < 500:
+            return "none"
+        return "traceback"
+    return "traceback"
+
+
+def log_exception_event(
+    exc: Exception,
+    request: Any,
+    *,
+    status_code: int,
+    mode: ExceptionLogMode,
+    logger: logging.Logger = log,
+) -> None:
+    """Emit structured exception diagnostics according to the classified log mode."""
+    if mode == "none":
+        return
+    method, path, request_id, trace_suffix = _extract_request_context(request)
+    if mode == "summary":
+        logger.error(
+            "Handled %s %s -> %d (%s: %s) [request_id=%s%s]",
+            method,
+            path,
+            status_code,
+            type(exc).__qualname__,
+            exc,
+            request_id,
+            trace_suffix,
+        )
+        return
+    logger.error(
+        "Unhandled exception in %s %s -> %d [request_id=%s%s]",
+        method,
+        path,
+        status_code,
+        request_id,
+        trace_suffix,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+
+
+def apply_before_send_sync(
+    response: Any,
+    request: Any,
+    hooks: Sequence[BeforeSendHookHandler],
+    *,
+    vr_cls: Any = Response,
+) -> Any:
+    """Run before_send hooks sequentially in synchronous dispatch, preserving request_id."""
+    if not hooks:
+        return response
+    req_id = _extract_request_id(request)
+    current = response
+    for hook in hooks:
+        current_req_id = int(getattr(current, "request_id", 0) or 0) or req_id
+        current_status = int(getattr(current, "status", 200) or 200)
+        updated = hook(current, request)
+        if inspect.isawaitable(updated):
+            updated = _resolve_sync_awaitable(updated, "before_send hook")
+        if updated is not None:
+            current = _default_coerce_response(
+                updated,
+                current_req_id,
+                vr_cls,
+                status_code=current_status,
+                type_encoders=None,
+            )
+    return current
+
+
+async def apply_before_send_async(
+    response: Any,
+    request: Any,
+    hooks: Sequence[BeforeSendHookHandler],
+    *,
+    vr_cls: Any = Response,
+) -> Any:
+    """Run before_send hooks sequentially in asynchronous dispatch, preserving request_id."""
+    if not hooks:
+        return response
+    req_id = _extract_request_id(request)
+    current = response
+    for hook in hooks:
+        current_req_id = int(getattr(current, "request_id", 0) or 0) or req_id
+        current_status = int(getattr(current, "status", 200) or 200)
+        updated = hook(current, request)
+        if inspect.isawaitable(updated):
+            updated = await updated
+        if updated is not None:
+            current = _default_coerce_response(
+                updated,
+                current_req_id,
+                vr_cls,
+                status_code=current_status,
+                type_encoders=None,
+            )
+    return current
+
+
+def handle_exception_sync(
+    exc: Exception,
+    request: Any,
+    ctx: ExceptionDispatchContext | None = None,
+    *,
+    vr_cls: Any = Response,
+    coerce_response: Callable[..., Any] | None = None,
+    logger: logging.Logger = log,
+    run_before_send: bool = True,
+) -> Any:
+    """Resolve an exception synchronously, log once per policy, and run after_exception and before_send hooks."""
+    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
+    req_id = _extract_request_id(request)
+    effective_exc = _normalize_validation_error(exc, resolved_ctx.exception_handlers)
+    default_status = effective_exc.status_code if isinstance(effective_exc, HTTPException) else 500
+    matched_handler = get_exception_handler(resolved_ctx.exception_handlers, effective_exc)
+
+    raw_response: Any = None
+    effective_matched: ExceptionHandler | None = None
+    already_logged = False
+
+    if matched_handler is not None:
+        try:
+            raw_response = matched_handler(request, effective_exc)
+            if inspect.isawaitable(raw_response):
+                raw_response = _resolve_sync_awaitable(raw_response, "exception handler")
+            if raw_response is not None:
+                effective_matched = matched_handler
+        except Exception as secondary_exc:
+            _log_secondary_handler_failure(secondary_exc, request, logger=logger)
+            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, vr_cls=vr_cls)
+            already_logged = True
+    elif resolved_ctx.error_handler is not None:
+        try:
+            raw_response = resolved_ctx.error_handler(request, effective_exc)
+            if inspect.isawaitable(raw_response):
+                raw_response = _resolve_sync_awaitable(raw_response, "legacy error_handler")
+            if raw_response is not None:
+                effective_matched = resolved_ctx.error_handler
+        except Exception as secondary_exc:
+            _log_secondary_handler_failure(secondary_exc, request, logger=logger)
+            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, vr_cls=vr_cls)
+            already_logged = True
+
+    if raw_response is None:
+        raw_response = create_exception_response(
+            request,
+            effective_exc,
+            debug=resolved_ctx.debug,
+            type_encoders=resolved_ctx.type_encoders,
+            vr_cls=vr_cls,
+        )
+
+    response = _coerce_with_callback(
+        raw_response,
+        req_id,
+        vr_cls,
+        coerce_response=coerce_response,
+        status_code=default_status,
+        type_encoders=resolved_ctx.type_encoders,
+    )
+    status_code = int(getattr(response, "status", 500))
+
+    if not already_logged:
+        mode = classify_exception_logging(
+            effective_exc,
+            status_code=status_code,
+            matched_handler=effective_matched,
+        )
+        log_exception_event(effective_exc, request, status_code=status_code, mode=mode, logger=logger)
+
+    for hook in resolved_ctx.after_exception:
+        try:
+            hook_result = hook(effective_exc, request)
+            if inspect.isawaitable(hook_result):
+                _resolve_sync_awaitable(hook_result, "after_exception hook")
+        except Exception:
+            logger.exception("after_exception hook failed for request %s", req_id)
+
+    if run_before_send and resolved_ctx.before_send:
+        for before_hook in resolved_ctx.before_send:
+            try:
+                response = apply_before_send_sync(response, request, (before_hook,), vr_cls=vr_cls)
+            except Exception:
+                logger.exception("before_send hook failed while handling exception for request %s", req_id)
+
+    return response
+
+
+async def handle_exception_async(
+    exc: Exception,
+    request: Any,
+    ctx: ExceptionDispatchContext | None = None,
+    *,
+    vr_cls: Any = Response,
+    coerce_response: Callable[..., Any] | None = None,
+    logger: logging.Logger = log,
+    run_before_send: bool = True,
+) -> Any:
+    """Resolve an exception asynchronously, log once per policy, and run after_exception and before_send hooks."""
+    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
+    req_id = _extract_request_id(request)
+    effective_exc = _normalize_validation_error(exc, resolved_ctx.exception_handlers)
+    default_status = effective_exc.status_code if isinstance(effective_exc, HTTPException) else 500
+    matched_handler = get_exception_handler(resolved_ctx.exception_handlers, effective_exc)
+
+    raw_response: Any = None
+    effective_matched: ExceptionHandler | None = None
+    already_logged = False
+
+    if matched_handler is not None:
+        try:
+            raw_response = matched_handler(request, effective_exc)
+            if inspect.isawaitable(raw_response):
+                raw_response = await raw_response
+            if raw_response is not None:
+                effective_matched = matched_handler
+        except Exception as secondary_exc:
+            _log_secondary_handler_failure(secondary_exc, request, logger=logger)
+            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, vr_cls=vr_cls)
+            already_logged = True
+    elif resolved_ctx.error_handler is not None:
+        try:
+            raw_response = resolved_ctx.error_handler(request, effective_exc)
+            if inspect.isawaitable(raw_response):
+                raw_response = await raw_response
+            if raw_response is not None:
+                effective_matched = resolved_ctx.error_handler
+        except Exception as secondary_exc:
+            _log_secondary_handler_failure(secondary_exc, request, logger=logger)
+            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, vr_cls=vr_cls)
+            already_logged = True
+
+    if raw_response is None:
+        raw_response = create_exception_response(
+            request,
+            effective_exc,
+            debug=resolved_ctx.debug,
+            type_encoders=resolved_ctx.type_encoders,
+            vr_cls=vr_cls,
+        )
+
+    response = _coerce_with_callback(
+        raw_response,
+        req_id,
+        vr_cls,
+        coerce_response=coerce_response,
+        status_code=default_status,
+        type_encoders=resolved_ctx.type_encoders,
+    )
+    status_code = int(getattr(response, "status", 500))
+
+    if not already_logged:
+        mode = classify_exception_logging(
+            effective_exc,
+            status_code=status_code,
+            matched_handler=effective_matched,
+        )
+        log_exception_event(effective_exc, request, status_code=status_code, mode=mode, logger=logger)
+
+    for hook in resolved_ctx.after_exception:
+        try:
+            hook_result = hook(effective_exc, request)
+            if inspect.isawaitable(hook_result):
+                await hook_result
+        except Exception:
+            logger.exception("after_exception hook failed for request %s", req_id)
+
+    if run_before_send and resolved_ctx.before_send:
+        for before_hook in resolved_ctx.before_send:
+            try:
+                response = await apply_before_send_async(response, request, (before_hook,), vr_cls=vr_cls)
+            except Exception:
+                logger.exception("before_send hook failed while handling exception for request %s", req_id)
+
+    return response
+
+
+def _normalize_validation_error(
+    exc: Exception,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler],
+) -> Exception:
+    """Wrap unmapped ParamValidationError and msgspec.ValidationError into ValidationException."""
+    if not isinstance(exc, msgspec.ValidationError):
+        return exc
+    if get_exception_handler(exception_handlers, exc) is not None:
+        return exc
+    params_mod = sys.modules.get("vertebra.framework.params")
+    param_err_cls = getattr(params_mod, "ParamValidationError", None) if params_mod is not None else None
+    if isinstance(param_err_cls, type) and isinstance(exc, param_err_cls):
+        raw_errors = getattr(exc, "errors", ())
+        raw_status = getattr(exc, "status_code", 400)
+        return ValidationException(
+            detail=str(exc),
+            status_code=int(raw_status),
+            extra=list(raw_errors),
+        )
+    return ValidationException(detail=str(exc))
+
+
+async def _await_any(awaitable: Any) -> Any:
+    """Await a generic awaitable inside asyncio.run."""
+    return await awaitable
+
+
+def _has_running_event_loop() -> bool:
+    """Return True when an asyncio event loop is currently running on this thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _resolve_sync_awaitable(awaitable: Any, label: str) -> Any:
+    """Execute an awaitable in synchronous mode or close it with a clear RuntimeError if a loop is active."""
+    if _has_running_event_loop():
+        if inspect.iscoroutine(awaitable) or (hasattr(awaitable, "close") and callable(awaitable.close)):
+            awaitable.close()
+        msg = f"Async {label} returned a coroutine while an event loop is already running on the current thread"
+        raise RuntimeError(msg)
+    if inspect.iscoroutine(awaitable):
+        return asyncio.run(awaitable)
+    return asyncio.run(_await_any(awaitable))
+
+
+def _build_fallback_500(
+    request: Any,
+    exc: Exception,
+    *,
+    debug: bool,
+    vr_cls: Any,
+) -> Any:
+    """Build a fallback 500 JSON or plain-traceback debug response after secondary handler failure."""
+    if debug:
+        return create_debug_response(request, exc, vr_cls=vr_cls)
+    req_id = _extract_request_id(request)
+    body = encode_json_bytes({"status_code": 500, "detail": "Internal Server Error"})
+    return vr_cls(
+        status=500,
+        body=body,
+        headers=[("content-type", "application/json")],
+        request_id=req_id,
+    )
+
+
+def _log_secondary_handler_failure(
+    secondary_exc: Exception,
+    request: Any,
+    *,
+    logger: logging.Logger,
+) -> None:
+    """Log a secondary exception raised while executing an exception handler."""
+    method, path, request_id, trace_suffix = _extract_request_context(request)
+    logger.error(
+        "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
+        method,
+        path,
+        request_id,
+        trace_suffix,
+        exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
+    )
+
+
+def _coerce_with_callback(
+    raw: Any,
+    request_id: int,
+    vr_cls: Any,
+    *,
+    coerce_response: Callable[..., Any] | None,
+    status_code: int,
+    type_encoders: Mapping[Any, Callable[[Any], Any]] | None,
+) -> Any:
+    """Coerce raw handler output into a Response using coerce_response when supplied."""
+    if isinstance(raw, vr_cls):
+        if getattr(raw, "request_id", 0) == 0 and request_id:
+            raw.request_id = request_id
+        return raw
+    if coerce_response is not None:
+        params = inspect.signature(coerce_response).parameters
+        if "status_code" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            coerced = coerce_response(raw, request_id, vr_cls, status_code=status_code)
+        else:
+            coerced = coerce_response(raw, request_id, vr_cls)
+        if isinstance(coerced, vr_cls) and getattr(coerced, "request_id", 0) == 0 and request_id:
+            coerced.request_id = request_id
+        return coerced
+    return _default_coerce_response(
+        raw,
+        request_id,
+        vr_cls,
+        status_code=status_code,
+        type_encoders=type_encoders,
+    )
+
+
+def _default_coerce_response(
+    raw: Any,
+    request_id: int,
+    vr_cls: Any,
+    *,
+    status_code: int,
+    type_encoders: Mapping[Any, Callable[[Any], Any]] | None,
+) -> Any:
+    """Convert a Response, bytes, str, or JSON-serializable payload into vr_cls with request_id preserved."""
+    if isinstance(raw, vr_cls):
+        if getattr(raw, "request_id", 0) == 0 and request_id:
+            raw.request_id = request_id
+        return raw
+    if isinstance(raw, bytes):
+        return vr_cls(status=status_code, body=raw, request_id=request_id)
+    if isinstance(raw, bytearray | memoryview):
+        return vr_cls(status=status_code, body=bytes(raw), request_id=request_id)
+    if isinstance(raw, str):
+        return vr_cls(
+            status=status_code,
+            body=raw.encode("utf-8"),
+            headers=[("content-type", "text/plain; charset=utf-8")],
+            request_id=request_id,
+        )
+    body = encode_json_bytes_with_encoders(raw, type_encoders)
+    return vr_cls(
+        status=status_code,
+        body=body,
+        headers=[("content-type", "application/json")],
+        request_id=request_id,
+    )
+
+
+def _extract_request_id(request: Any) -> int:
+    """Extract an integer request identifier from request, defaulting to 0."""
+    raw_id = getattr(request, "request_id", 0)
+    return int(raw_id) if raw_id is not None else 0
+
+
+def _extract_request_context(request: Any) -> tuple[str, str, int, str]:
+    """Extract (method, path, request_id, trace_suffix) for structured exception logging."""
+    method = str(getattr(request, "method", "-") or "-")
+    path = str(getattr(request, "path", "-") or "-")
+    request_id = _extract_request_id(request)
+    trace_id = _extract_trace_id(request)
+    trace_suffix = f" trace_id={trace_id}" if trace_id else ""
+    return method, path, request_id, trace_suffix
+
+
+def _extract_trace_id(request: Any) -> str | None:
+    """Extract an active trace identifier from Vertebra TraceContext, OpenTelemetry, or request headers."""
+    active_ctx = TraceContext.current()
+    if active_ctx is not None and active_ctx.trace_id:
+        return active_ctx.trace_id
+    otel_trace = sys.modules.get("opentelemetry.trace")
+    if otel_trace is not None:
+        get_current_span = getattr(otel_trace, "get_current_span", None)
+        if callable(get_current_span):
+            span = get_current_span()
+            get_span_context = getattr(span, "get_span_context", None)
+            if callable(get_span_context):
+                span_ctx = get_span_context()
+                raw_trace_id = getattr(span_ctx, "trace_id", 0)
+                if isinstance(raw_trace_id, int) and raw_trace_id:
+                    return f"{raw_trace_id:032x}"
+                if isinstance(raw_trace_id, str) and raw_trace_id:
+                    return raw_trace_id
+    raw_attr = getattr(request, "trace_id", None)
+    if isinstance(raw_attr, str) and raw_attr:
+        return raw_attr
+    headers = getattr(request, "headers", None)
+    direct = _extract_header(headers, "x-trace-id")
+    if direct:
+        return direct
+    traceparent = _extract_header(headers, "traceparent")
+    if traceparent:
+        parsed = parse_traceparent(traceparent)
+        if parsed is not None and parsed[0]:
+            return parsed[0]
+    return None
+
+
+def _extract_header(headers: Any, name: str) -> str:
+    """Extract a header value case-insensitively from Headers, mappings, or pair sequences."""
+    if headers is None or isinstance(headers, str | bytes | bytearray):
+        return ""
+    target = name.lower()
+    items = headers.items() if hasattr(headers, "items") else headers
+    if not hasattr(items, "__iter__"):
+        return ""
+    for item in items:
+        if not isinstance(item, tuple) or len(item) != 2:
+            continue
+        key, value = item
+        decoded_key = key.decode("latin-1") if isinstance(key, bytes | bytearray) else str(key)
+        if decoded_key.lower() == target:
+            decoded_value = value.decode("latin-1") if isinstance(value, bytes | bytearray) else str(value)
+            if decoded_value:
+                return decoded_value
+    return ""

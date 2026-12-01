@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from vertebra._vertebra import WsgiEnviron
+from vertebra._vertebra import Request, WsgiEnviron
 from vertebra.server._asgi._queues import AsgiResponse
 from vertebra.server._asgi._runner import AsgiRunner
 from vertebra.server._dispatch import dispatch_batch, partition_batch
@@ -153,7 +153,7 @@ def _mount_dispatch_dispatch_single(
 
 
 def test_mount_dispatch_dispatch_native_handler() -> None:
-    def handler(req: Any) -> MockResponse:
+    def handler(req: Request) -> MockResponse:
         return MockResponse(status=200, body=b"native", request_id=req.request_id)
 
     req = MockRequest(handler_id=1, request_id=10)
@@ -196,7 +196,7 @@ def test_mount_dispatch_dispatch_no_match_returns_404() -> None:
 def test_mount_dispatch_native_handler_takes_priority() -> None:
     """Native handler_id match beats mount prefix match."""
 
-    def handler(req: Any) -> MockResponse:
+    def handler(req: Request) -> MockResponse:
         return MockResponse(status=200, body=b"native wins", request_id=req.request_id)
 
     class FakeWsgiAdapter:

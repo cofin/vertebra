@@ -25,7 +25,7 @@ from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.sdk import A2ABindingsConfig
 from vertebra.agent.a2a.service import A2AConfig, A2AService, PushNotificationDispatcher
 from vertebra.agent.core.context import AgentContext
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 
 
 class _AcceptingWebhooks:
@@ -86,7 +86,7 @@ async def respond(message: Message, context: AgentContext) -> Message | None:
 
 _grpc_target = os.getenv("VERTEBRA_A2A_TEST_GRPC", "127.0.0.1:9998")
 _public_origin = os.getenv("VERTEBRA_A2A_TEST_ORIGIN", "http://127.0.0.1:9999")
-app = App()
+app = Vertebra()
 service = A2AService(
     A2AConfig(
         base_url=_public_origin,

@@ -14,11 +14,14 @@ from typing import Any, cast
 import pytest
 
 from tests.unit.framework.queue_test_doubles import FakeRedisStreamClient
+from vertebra import Vertebra
+from vertebra.framework.di import Provider
 from vertebra.framework.email import (
     EmailAttachment,
     EmailConfig,
     EmailDeliveryError,
     EmailMessage,
+    EmailPlugin,
     EmailService,
     HttpResponseData,
     MailgunEmailTransport,
@@ -29,7 +32,14 @@ from vertebra.framework.email import (
     SMTPEmailTransport,
     WebhookVerifier,
 )
-from vertebra.framework.queues import QueueConfig, QueueService, RedisQueueBackend
+from vertebra.framework.queues import (
+    MemoryQueueBackend,
+    QueueConfig,
+    QueuePlugin,
+    QueueService,
+    RedisQueueBackend,
+)
+from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 from vertebra.utils.serializers import decode_json
 
 
@@ -580,3 +590,132 @@ async def test_email_service_enqueue_and_enqueue_batch_via_queue_service(backend
     assert "Queued Email 2" in outbox_subjects
     assert "Queued Email 3" in outbox_subjects
     await q_service.close()
+
+
+class _RecordingEmailTransport(MemoryEmailTransport):
+    """Memory email transport subclass tracking close calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_calls = 0
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        await super().close()
+
+
+class _RecordingQueueBackend(MemoryQueueBackend):
+    """Memory queue backend subclass tracking close calls."""
+
+    def __init__(self, config: QueueConfig | None = None) -> None:
+        super().__init__(config)
+        self.close_calls = 0
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        await super().close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("state_key", "dependency_key"),
+    [
+        ("email_service", "email_service"),
+        ("custom_email_state", "custom_email_dep"),
+    ],
+)
+async def test_email_plugin_standalone_registration_send_and_shutdown(
+    state_key: str,
+    dependency_key: str,
+) -> None:
+    """Standalone EmailPlugin registers state and DI, sends directly, and closes transport on shutdown."""
+    transport = _RecordingEmailTransport()
+    plugin = EmailPlugin(
+        EmailConfig(default_from="noreply@vertebra.test"),
+        transport=transport,
+        state_key=state_key,
+        dependency_key=dependency_key,
+    )
+    app = Vertebra(plugins=[plugin])
+
+    service = app.state[state_key]
+    assert service is plugin.service
+    assert isinstance(service, EmailService)
+    assert service.queue_service is None
+    assert dependency_key in app.dependencies
+    assert dependency_key in app.di_registry.providers
+
+    provider = app.di_registry.providers[dependency_key]
+    assert isinstance(provider, Provider)
+    assert provider.scope == "app"
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(dependency_key) is service
+    assert app.plugins.get(EmailPlugin) is plugin
+
+    message_id = await service.send(
+        EmailMessage(
+            subject="Direct Standalone Email",
+            to=("user@vertebra.test",),
+            text_body="Hello standalone",
+        )
+    )
+    assert isinstance(message_id, str)
+    assert message_id
+    assert len(service.outbox) == 1
+    assert service.outbox[0].from_email == "noreply@vertebra.test"
+
+    assert transport.close_calls == 0
+    await app.shutdown()
+    assert transport.close_calls == 1
+
+
+@pytest.mark.anyio
+async def test_email_plugin_prebuilt_service_and_lazy_property() -> None:
+    """EmailPlugin reuses pre-built EmailService verbatim and builds lazily on early property access."""
+    transport = _RecordingEmailTransport()
+    prebuilt = EmailService(EmailConfig(default_from="prebuilt@vertebra.test"), transport=transport)
+    plugin = EmailPlugin(service=prebuilt)
+    app = Vertebra(plugins=[plugin])
+
+    assert plugin.service is prebuilt
+    assert app.state["email_service"] is prebuilt
+    assert "email_service" in app.di_registry.providers
+    assert app.di_registry.providers["email_service"].scope == "app"
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("email_service") is prebuilt
+    await app.shutdown()
+    assert transport.close_calls == 1
+
+    lazy_plugin = EmailPlugin(EmailConfig(default_from="lazy@vertebra.test"))
+    early_service = lazy_plugin.service
+    lazy_app = Vertebra(plugins=[QueuePlugin(), lazy_plugin])
+    assert lazy_app.state["email_service"] is early_service
+    assert early_service.queue_service is None
+    await lazy_app.shutdown()
+
+
+@pytest.mark.anyio
+async def test_email_plugin_composes_with_queue_plugin_and_shuts_down_both() -> None:
+    """QueuePlugin followed by EmailPlugin binds queue_service and closes both services on shutdown."""
+    queue_backend = _RecordingQueueBackend(QueueConfig(backend_url="memory://"))
+    queue_service = QueueService(QueueConfig(backend_url="memory://"), backend=queue_backend)
+    email_transport = _RecordingEmailTransport()
+
+    app = Vertebra(
+        plugins=[
+            QueuePlugin(queue_service=queue_service),
+            EmailPlugin(transport=email_transport),
+        ]
+    )
+
+    email_service = app.state["email_service"]
+    assert isinstance(email_service, EmailService)
+    assert email_service.queue_service is app.state[QUEUE_SERVICE_STATE_KEY]
+    assert email_service.queue_service is queue_service
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("email_service") is email_service
+    assert app.app_di_context.solve_sync("queue_service") is queue_service
+
+    await app.shutdown()
+    assert queue_backend.close_calls == 1
+    assert email_transport.close_calls == 1

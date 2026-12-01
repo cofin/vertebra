@@ -1,12 +1,13 @@
-"""Store-backed queue backend and container dependency provider for litestar-queues."""
+"""Store-backed queue backend and DI task dependency provider for litestar-queues."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import inspect as _inspect
+import threading
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
 import msgspec
@@ -22,7 +23,13 @@ from vertebra.extensions.litestar.queues.shm_backend import (
     SHMQueueBackend,
     SHMQueueBackendConfig,
 )
-from vertebra.framework.di import inspect_callable_bindings
+from vertebra.framework.di import (
+    DIContext,
+    DIRegistrationError,
+    DIRegistry,
+    MissingProviderError,
+    inspect_callable_bindings,
+)
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -56,10 +63,10 @@ if TYPE_CHECKING:
 
     from litestar_queues.config import QueueConfig
 
-    from vertebra.framework.di import Container
+    from vertebra.framework.di import DependencyKey
 
 __all__ = (
-    "ContainerTaskDependencyProvider",
+    "DITaskDependencyProvider",
     "SHMExecutionBackend",
     "SHMQueueBackend",
     "SHMQueueBackendConfig",
@@ -1016,14 +1023,147 @@ class StoreQueueBackend(BaseQueueBackend):
 queue_backend("vertebra_store")(StoreQueueBackend)
 
 
-class ContainerTaskDependencyProvider:
-    """TaskDependencyProvider entering Container.scope() per task execution."""
+_TASK_REQUEST_SEEDS: Final[tuple[str, ...]] = ("task", "record", "context", "task_id")
 
-    __slots__ = ("_container",)
 
-    def __init__(self, container: Container) -> None:
-        """Initialize with parent Container."""
-        self._container = container
+async def _resolve_task_dependencies(
+    task: Any,
+    task_registry: DIRegistry,
+    active_ctx: DIContext,
+) -> dict[str, Any]:
+    """Resolve explicit Dependency-marked parameters for a litestar-queues task callable."""
+    fn = getattr(task, "fn", getattr(task, "callable", None))
+    if fn is None:
+        return {}
+
+    deps: dict[str, Any] = {}
+    bindings = inspect_callable_bindings(fn, di_plugins=task_registry.di_plugins)
+    for binding in bindings:
+        if binding.is_variadic or binding.marker is None:
+            continue
+
+        dep_key = binding.dependency_key
+        if dep_key is None:
+            if binding.has_default:
+                continue
+            task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
+            msg = (
+                f"Task {task_name!r} parameter {binding.name!r} "
+                "declares a TypeDependency marker without a concrete type annotation"
+            )
+            raise DIRegistrationError(msg)
+
+        if dep_key not in task_registry.providers:
+            if binding.has_default:
+                continue
+            task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
+            raise MissingProviderError(
+                dep_key,
+                consumer=f"task {task_name!r} parameter {binding.name!r}",
+            )
+
+        deps[binding.name] = await active_ctx.solve(dep_key)
+    return deps
+
+
+class DITaskDependencyProvider:
+    """TaskDependencyProvider entering DIContext scopes per task execution."""
+
+    __slots__ = (
+        "_app_di_context",
+        "_di_lock",
+        "_di_registry",
+        "_owned_app_di_contexts",
+        "_task_registry",
+        "_task_registry_state",
+    )
+
+    def __init__(
+        self,
+        di_registry: DIRegistry,
+        *,
+        app_di_context: DIContext | None = None,
+    ) -> None:
+        """Initialize with a DIRegistry and optional parent app-scoped DIContext."""
+        self._di_registry: DIRegistry = di_registry
+        self._app_di_context: DIContext | None = app_di_context
+        self._di_lock: threading.Lock = threading.Lock()
+        self._task_registry: DIRegistry | None = None
+        self._task_registry_state: tuple[int, bool] | None = None
+        self._owned_app_di_contexts: dict[DIRegistry, DIContext] = {}
+
+    @property
+    def di_registry(self) -> DIRegistry:
+        """Return the configured DIRegistry."""
+        return self._di_registry
+
+    @property
+    def app_di_context(self) -> DIContext | None:
+        """Return the externally supplied app-scoped DIContext, if any."""
+        return self._app_di_context
+
+    def _get_task_registry(self) -> DIRegistry:
+        """Return a cached frozen registry containing request-scope task seeds."""
+        registry = self._di_registry
+        if registry.is_frozen and all(seed_key in registry.providers for seed_key in _TASK_REQUEST_SEEDS):
+            return registry
+
+        provider_count = len(registry.providers)
+        is_frozen = registry.is_frozen
+        with self._di_lock:
+            if self._task_registry is not None and self._task_registry_state == (provider_count, is_frozen):
+                return self._task_registry
+
+            derived = registry.merge()
+            if "request" in derived.scopes:
+                for seed_key in _TASK_REQUEST_SEEDS:
+                    if seed_key not in derived.providers:
+                        derived.register_seed(seed_key, scope="request")
+            derived.freeze()
+            self._task_registry = derived
+            self._task_registry_state = (provider_count, is_frozen)
+            return derived
+
+    def _get_or_create_owned_app_context(self, task_registry: DIRegistry) -> DIContext:
+        """Lazily create and cache a provider-owned app-scoped DIContext."""
+        with self._di_lock:
+            existing = self._owned_app_di_contexts.get(task_registry)
+            if existing is not None:
+                return existing
+            created = DIContext(task_registry, "app")
+            self._owned_app_di_contexts[task_registry] = created
+            return created
+
+    async def open(self) -> None:
+        """Prepare the frozen task registry and lazily initialize an owned app DIContext if needed."""
+        task_registry = self._get_task_registry()
+        if self._app_di_context is None and "app" in task_registry.scopes:
+            self._get_or_create_owned_app_context(task_registry)
+
+    async def close(self) -> None:
+        """Close any provider-owned app-scoped DIContext instances in LIFO order."""
+        with self._di_lock:
+            owned_contexts = list(self._owned_app_di_contexts.values())
+            self._owned_app_di_contexts.clear()
+
+        first_exc: BaseException | None = None
+        for ctx in reversed(owned_contexts):
+            try:
+                await ctx.aclose()
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+    async def __aenter__(self) -> DITaskDependencyProvider:
+        """Enter the provider lifecycle asynchronously."""
+        await self.open()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
+        """Exit the provider lifecycle and close owned app-scoped DI contexts."""
+        await self.close()
 
     @contextlib.asynccontextmanager
     async def __call__(
@@ -1032,25 +1172,49 @@ class ContainerTaskDependencyProvider:
         record: Any,
         context: Any,
     ) -> AsyncIterator[Mapping[str, Any]]:
-        """Enter per-task Container.scope() and resolve dependencies."""
-        extra: dict[str, Any] = {"task": task, "record": record, "context": context}
+        """Enter per-task request and handler DIContext scopes and resolve dependencies."""
+        task_registry = self._get_task_registry()
+        parent_app_ctx = self._app_di_context
+        if parent_app_ctx is None and "app" in task_registry.scopes:
+            parent_app_ctx = self._get_or_create_owned_app_context(task_registry)
+
+        seed_values: dict[str, Any] = {
+            "task": task,
+            "record": record,
+            "context": context,
+        }
         if hasattr(record, "id"):
-            extra["task_id"] = str(record.id)
-        async with self._container.scope(extra_context=extra) as scope:
-            fn = getattr(task, "fn", getattr(task, "callable", None))
-            deps: dict[str, Any] = {}
-            if fn is not None:
-                bindings = inspect_callable_bindings(fn)
-                for binding in bindings:
-                    dep_key = self._container.graph.resolve_param_key(binding)
-                    if dep_key is None:
-                        if binding.name in self._container.singletons:
-                            dep_key = binding.name
-                        elif binding.annotation is not None and _inspect.isclass(binding.annotation):
-                            for s_key, s_val in self._container.singletons.items():
-                                if isinstance(s_val, binding.annotation):
-                                    dep_key = s_key
-                                    break
-                    if dep_key is not None:
-                        deps[binding.name] = await scope.resolve(dep_key)
-            yield deps
+            seed_values["task_id"] = str(record.id)
+
+        request_seeds: dict[DependencyKey, Any] = {}
+        for seed_key, seed_value in seed_values.items():
+            provider = task_registry.providers.get(seed_key)
+            if provider is not None and provider.is_seed and provider.scope == "request":
+                request_seeds[seed_key] = seed_value
+
+        if "request" in task_registry.scopes and "handler" in task_registry.scopes:
+            async with (
+                DIContext(
+                    task_registry,
+                    "request",
+                    parent=parent_app_ctx,
+                    seeds=request_seeds,
+                ) as request_ctx,
+                DIContext(task_registry, "handler", parent=request_ctx) as handler_ctx,
+            ):
+                yield await _resolve_task_dependencies(task, task_registry, handler_ctx)
+        elif "request" in task_registry.scopes:
+            async with DIContext(
+                task_registry,
+                "request",
+                parent=parent_app_ctx,
+                seeds=request_seeds,
+            ) as request_ctx:
+                yield await _resolve_task_dependencies(task, task_registry, request_ctx)
+        else:
+            innermost_scope = task_registry.scopes[-1]
+            if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
+                yield await _resolve_task_dependencies(task, task_registry, parent_app_ctx)
+            else:
+                async with DIContext(task_registry, innermost_scope, parent=parent_app_ctx) as active_ctx:
+                    yield await _resolve_task_dependencies(task, task_registry, active_ctx)

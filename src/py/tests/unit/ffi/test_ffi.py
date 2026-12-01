@@ -49,7 +49,7 @@ from vertebra._vertebra import (
     submit_response,
     submit_stream_frame,
 )
-from vertebra.framework._app import App, _make_handler_id
+from vertebra.framework._app import Vertebra, _make_handler_id
 from vertebra.framework._router import handler_id
 from vertebra.server import worker as server_worker_module
 from vertebra.server._dispatch import (
@@ -136,8 +136,8 @@ def test_handler_id_cross_language_routing_module_matches() -> None:
 
 
 def test_worker_import_app_valid() -> None:
-    app = import_app("vertebra.framework._app:App")
-    assert app is App
+    app = import_app("vertebra.framework._app:Vertebra")
+    assert app is Vertebra
 
 
 def test_worker_import_app_invalid_format() -> None:
@@ -192,13 +192,13 @@ def test_worker_main_clears_executor_on_shutdown(monkeypatch: pytest.MonkeyPatch
     def blocking_handler() -> bytes:
         return b"ok"
 
-    inline_only_app = App()
+    inline_only_app = Vertebra()
 
     @inline_only_app.get("/fast")
     def fast_handler() -> bytes:
         return b"ok"
 
-    threaded_app = App()
+    threaded_app = Vertebra()
     threaded_app.get("/block", sync_to_thread=True)(blocking_handler)
 
     orig_worker_cls = server_worker_module.Worker

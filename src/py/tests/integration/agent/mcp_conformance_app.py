@@ -28,9 +28,9 @@ from vertebra.agent.mcp.mrtr import (
     MRTRManager,
 )
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.framework import App
+from vertebra.framework import Vertebra
 
-app = App()
+app = Vertebra()
 _AUTHORITY = os.environ.get("VERTEBRA_MCP_TEST_AUTHORITY", "127.0.0.1:29728")
 plugin = AgentPlugin(
     AgentPluginConfig(

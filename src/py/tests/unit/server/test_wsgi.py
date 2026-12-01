@@ -1,8 +1,10 @@
 """Unit tests for the WSGI 1.0 (PEP 3333) server adapter."""
 
 import io
+import logging
 import sys
 import threading
+import traceback
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
@@ -515,3 +517,57 @@ def test_wsgi_start_response_send_raw_response_in_batch() -> None:
     assert resp.body == b'{"wsgi":true}'
     assert (b"content-type", b"application/json") in resp.headers
     assert (b"x-wsgi-fast", b"1") in resp.headers
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "request_id"),
+    [("GET", "/wsgi-fail", 9301), ("POST", "/wsgi-fail/nested", 9302)],
+)
+def test_wsgi_spawn_batch_exception_logs_exc_info_and_request_context(
+    caplog: pytest.LogCaptureFixture, method: str, path: str, request_id: int
+) -> None:
+    """Verify unhandled WSGI exceptions log a full exc_info tuple with method, path, and request_id.
+
+    The record is emitted on a pool thread, so the test reads it from the handler that signals completion
+    instead of from a handler further along the propagation chain.
+    """
+    init_transport()
+    logged = threading.Event()
+    captured: list[logging.LogRecord] = []
+
+    class _SignalHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record)
+            logged.set()
+
+    def failing_wsgi_handler(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        raise KeyError("wsgi boom")
+
+    server_logger = logging.getLogger("vertebra.server")
+    signal_handler = _SignalHandler(level=logging.ERROR)
+    server_logger.addHandler(signal_handler)
+    try:
+        with caplog.at_level(logging.ERROR, logger="vertebra.server"):
+            adapter = WsgiAdapter(failing_wsgi_handler)
+            assert adapter.spawn_batch([Request.from_parts(method, path, request_id=request_id)]) == 1
+            assert logged.wait(timeout=5.0)
+    finally:
+        server_logger.removeHandler(signal_handler)
+
+    records = [r for r in captured if r.name == "vertebra.server" and r.levelno == logging.ERROR]
+    assert len(records) == 1
+    record = records[0]
+    assert record.exc_info is not None
+    assert record.exc_info[0] is KeyError
+    assert record.exc_info[2] is not None
+    rendered = "".join(traceback.format_exception(*record.exc_info))
+    assert "failing_wsgi_handler" in rendered
+    assert "wsgi boom" in rendered
+    message = record.getMessage()
+    assert f"{method} {path}" in message
+    assert f"request_id={request_id}" in message
+    extra = record.__dict__
+    assert extra["protocol"] == "WSGI"
+    assert extra["method"] == method
+    assert extra["path"] == path
+    assert extra["request_id"] == request_id

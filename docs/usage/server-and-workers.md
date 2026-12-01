@@ -42,7 +42,7 @@ With `--worker-only`, Vertebra skips the HTTP ingress server and serves health p
 
 ## Multi-Protocol Adapters
 
-Alongside native `App` routes and streaming iterables, the server runs standard Python web applications directly:
+Alongside native `Vertebra` routes and streaming iterables, the server runs standard Python web applications directly:
 
 - **ASGI 3.0**: Runs Litestar, FastAPI, and Starlette apps with startup/shutdown lifespans, SSE, WebSockets, file responses, and progressive HTTP/1.1 and HTTP/2 streaming. Live mounts flush response headers on the first non-final chunk and terminate cleanly if a stream raises mid-response.
 - **RSGI 1.6**: Runs RSGI HTTP (including streaming responses) and WebSocket apps directly.

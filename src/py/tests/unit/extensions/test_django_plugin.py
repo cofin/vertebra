@@ -93,7 +93,7 @@ from vertebra.extensions.django.management.commands.vertebra_worker import Comma
 from vertebra.extensions.django.templatetags.vertebra_vite import vite_asset, vite_hmr_client
 from vertebra.extensions.django.vite import clear_vite_bridges
 from vertebra.extensions.sqlspec.adapters import PostgresSyncConfig, SQLiteSyncConfig
-from vertebra.framework.di import Container
+from vertebra.framework.di import DIContext, DIRegistry, NamedDependency, Provider
 from vertebra.framework.security import JWKSVerifier as NeutralJWKSVerifier
 from vertebra.framework.storage import (
     AsyncStorageRegistry as NeutralAsyncStorageRegistry,
@@ -1355,9 +1355,15 @@ def compute_sum_task(a: int, b: int) -> int:
     return a + b
 
 
+_UNSET_MULTIPLIER_SERVICE: MultiplierService = cast("MultiplierService", None)
+
+
 @task
-async def async_mult_task(a: int, b: int, service: MultiplierService | None = None) -> int:
-    assert service is not None
+async def async_mult_task(
+    a: int,
+    b: int,
+    service: NamedDependency[MultiplierService] = _UNSET_MULTIPLIER_SERVICE,
+) -> int:
     return service.calc(a, b)
 
 
@@ -1372,17 +1378,54 @@ def test_django_tasks_backend_and_worker_command() -> None:
     assert updated.status == TaskResultStatus.SUCCESSFUL
     assert updated.return_value == 40
 
-    container = Container(singletons={"service": MultiplierService()})
-    cast(TaskBackend, task_backends["default"])._container = container
+    default_backend = cast(TaskBackend, task_backends["default"])
+    previous_registry = default_backend._di_registry
+    di_registry = DIRegistry([Provider.value(MultiplierService(), key="service")])
+    default_backend._di_registry = di_registry
+    try:
+        res_async = asyncio.run(async_mult_task.aenqueue(6, 7))
+        assert res_async.status == TaskResultStatus.READY
 
-    res_async = asyncio.run(async_mult_task.aenqueue(6, 7))
-    assert res_async.status == TaskResultStatus.READY
+        call_command("vertebra_worker", "--once")
 
-    call_command("vertebra_worker", "--once")
+        updated_async = async_mult_task.get_result(res_async.id)
+        assert updated_async.status == TaskResultStatus.SUCCESSFUL
+        assert cast(Any, updated_async.return_value) == 42
+    finally:
+        default_backend._di_registry = previous_registry
 
-    updated_async = async_mult_task.get_result(res_async.id)
-    assert updated_async.status == TaskResultStatus.SUCCESSFUL
-    assert cast(Any, updated_async.return_value) == 42
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provide_app_context", [False, True])
+async def test_django_task_backend_di_options_and_arun_next(provide_app_context: bool) -> None:
+    """TaskBackend forwards di_registry and app_di_context options to QueueService and resolves task DI."""
+    registry = DIRegistry([Provider.value(MultiplierService(), key="service")])
+    registry.freeze()
+    app_ctx = DIContext(registry, "app") if provide_app_context else None
+    options: dict[str, Any] = {"di_registry": registry}
+    if app_ctx is not None:
+        options["app_di_context"] = app_ctx
+
+    backend = TaskBackend(alias=f"di-test-{provide_app_context}", params={"OPTIONS": options})
+    assert backend.di_registry is registry
+    assert backend.app_di_context is app_ctx
+    assert backend.queue_service.di_registry is registry
+    assert backend.queue_service.app_di_context is app_ctx
+
+    @backend.task("multiply_di")
+    async def multiply_di(x: int, y: int, service: NamedDependency[MultiplierService]) -> int:
+        return service.calc(x, y)
+
+    if app_ctx is not None:
+        async with app_ctx:
+            await backend.aenqueue("multiply_di", 5, 9)
+            result = await backend.arun_next()
+            assert result == 45
+    else:
+        await backend.aenqueue("multiply_di", 5, 9)
+        result = await backend.arun_next()
+        assert result == 45
+        await backend.queue_service.close()
 
 
 @pytest.mark.anyio
