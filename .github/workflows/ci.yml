@@ -465,10 +465,14 @@ jobs:
     timeout-minutes: 25
     needs: [changes, build-native]
     if: >-
-      needs.changes.outputs.run_full == 'true' ||
-      needs.changes.outputs.python == 'true' ||
-      needs.changes.outputs.rust == 'true' ||
-      needs.changes.outputs.ci == 'true'
+      !cancelled() &&
+      needs.build-native.result == 'success' &&
+      (
+        needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.python == 'true' ||
+        needs.changes.outputs.rust == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      )
     strategy:
       fail-fast: false
       matrix:
@@ -480,6 +484,8 @@ jobs:
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: ${{ matrix.python-version }}
+          cache-python: ${{ matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
+          prune-cache: ${{ matrix.python-version != '3.14t' && matrix.python-version != '3.15t' }}
           save-cache: false
       - name: Download prebuilt wheels and TS bundle
         uses: actions/download-artifact@v8
@@ -524,11 +530,15 @@ jobs:
     timeout-minutes: 15
     needs: [changes, build-native]
     if: >-
-      needs.changes.outputs.run_full == 'true' ||
-      needs.changes.outputs.packaging == 'true' ||
-      needs.changes.outputs.python == 'true' ||
-      needs.changes.outputs.rust == 'true' ||
-      needs.changes.outputs.ci == 'true'
+      !cancelled() &&
+      needs.build-native.result == 'success' &&
+      (
+        needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.packaging == 'true' ||
+        needs.changes.outputs.python == 'true' ||
+        needs.changes.outputs.rust == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      )
     steps:
       - uses: actions/checkout@v7
         with:
@@ -636,9 +646,13 @@ jobs:
     timeout-minutes: 25
     needs: [changes, build-native]
     if: >-
-      needs.changes.outputs.run_full == 'true' ||
-      needs.changes.outputs.db_code == 'true' ||
-      needs.changes.outputs.ci == 'true'
+      !cancelled() &&
+      needs.build-native.result == 'success' &&
+      (
+        needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.db_code == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      )
     strategy:
       fail-fast: false
       matrix:
@@ -680,9 +694,13 @@ jobs:
     timeout-minutes: 30
     needs: [changes, build-native]
     if: >-
-      needs.changes.outputs.run_full == 'true' ||
-      needs.changes.outputs.db_code == 'true' ||
-      needs.changes.outputs.ci == 'true'
+      !cancelled() &&
+      needs.build-native.result == 'success' &&
+      (
+        needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.db_code == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      )
     strategy:
       fail-fast: false
       matrix:
@@ -694,6 +712,8 @@ jobs:
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: ${{ matrix.python-version }}
+          cache-python: ${{ matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
+          prune-cache: ${{ matrix.python-version != '3.14t' && matrix.python-version != '3.15t' }}
           save-cache: false
       - name: Download prebuilt wheels
         uses: actions/download-artifact@v8
@@ -722,9 +742,13 @@ jobs:
     timeout-minutes: 30
     needs: [changes, build-native]
     if: >-
-      needs.changes.outputs.run_full == 'true' ||
-      needs.changes.outputs.db_code == 'true' ||
-      needs.changes.outputs.ci == 'true'
+      !cancelled() &&
+      needs.build-native.result == 'success' &&
+      (
+        needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.db_code == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      )
     steps:
       - uses: actions/checkout@v7
         with:

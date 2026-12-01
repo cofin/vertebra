@@ -8,6 +8,7 @@ import sys
 import textwrap
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -465,6 +466,48 @@ def test_ci_workflow_lint_macos_and_thirteen_wheel_checks() -> None:
     assert cache_cleanup.is_file()
     assert (_REPO_ROOT / ".github" / "actions" / "setup-rust-build" / "action.yml").is_file()
     assert (_REPO_ROOT / ".github" / "actions" / "setup-python-env" / "action.yml").is_file()
+
+
+def _ci_jobs() -> dict[str, Any]:
+    ci_data = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    jobs: dict[str, Any] = ci_data["jobs"]
+    return jobs
+
+
+def _python_env_inputs(job: dict[str, Any]) -> dict[str, Any]:
+    step = next(step for step in job["steps"] if str(step.get("uses", "")).endswith("/setup-python-env"))
+    inputs: dict[str, Any] = step["with"]
+    return inputs
+
+
+@pytest.mark.parametrize(
+    "job", ["test-python", "verify-wheels", "postgres-conformance", "test-db-conformance", "conformance-oracle"]
+)
+def test_ci_jobs_behind_build_native_state_their_own_status_check(job: str) -> None:
+    """A job behind ``build-native`` still runs when a lint job that ``build-native`` tolerates is skipped.
+
+    GitHub skips a job without a status function whenever any job up its ``needs`` chain was skipped,
+    even when the job it needs directly succeeded.
+    """
+    condition = _ci_jobs()[job]["if"]
+    assert "!cancelled()" in condition
+    assert "needs.build-native.result == 'success'" in condition
+
+
+@pytest.mark.parametrize("job", ["test-python", "test-db-conformance"])
+def test_ci_matrix_jobs_restore_the_uv_cache_that_build_native_saves(job: str) -> None:
+    """Matrix jobs pass the cache inputs ``build-native`` saves under and never save their own cache.
+
+    The uv cache key includes the prune and Python-toolchain settings. A job with different settings
+    misses the cache and rebuilds every dependency that has no free-threaded wheel.
+    """
+    jobs = _ci_jobs()
+    saved = _python_env_inputs(jobs["build-native"])
+    restored = _python_env_inputs(jobs[job])
+    assert restored["python-version"] == saved["python-version"]
+    assert restored["cache-python"] == saved["cache-python"]
+    assert restored["prune-cache"] == saved["prune-cache"]
+    assert restored["save-cache"] is False
 
 
 def _extract_release_manifest_script() -> str:
