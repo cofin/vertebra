@@ -16,6 +16,11 @@ Server-driven UI primitives in `vertebra.framework.inertia`, `vertebra.framework
       heading_level: 4
       members: false
 
+::: vertebra.framework.inertia.InertiaPlugin
+    options:
+      heading_level: 4
+      members: false
+
 ::: vertebra.framework.inertia.InertiaResponse
     options:
       heading_level: 4
@@ -69,6 +74,11 @@ Server-driven UI primitives in `vertebra.framework.inertia`, `vertebra.framework
       heading_level: 4
       members: false
 
+::: vertebra.framework.ssr.SSRPlugin
+    options:
+      heading_level: 4
+      members: false
+
 ::: vertebra.framework.ssr.SSRResult
     options:
       heading_level: 4
@@ -95,6 +105,11 @@ Server-driven UI primitives in `vertebra.framework.inertia`, `vertebra.framework
 
 ## HTMX Request & Response Helpers
 
+::: vertebra.framework.htmx.HTMXPlugin
+    options:
+      heading_level: 4
+      members: false
+
 ::: vertebra.framework.htmx.HxSwap
     options:
       heading_level: 4
@@ -107,3 +122,18 @@ Server-driven UI primitives in `vertebra.framework.inertia`, `vertebra.framework
 ::: vertebra.framework.htmx.HTMXResponse
     options:
       heading_level: 3
+
+::: vertebra.framework.vite.ViteConfig
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.framework.vite.ViteBridge
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.framework.vite.VitePlugin
+    options:
+      heading_level: 4
+      members: false

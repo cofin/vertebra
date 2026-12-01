@@ -10,6 +10,7 @@ Save this example as `app.py`.
 import msgspec
 
 from vertebra import Vertebra, get, post
+from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin
 
 
 class CreateItemRequest(msgspec.Struct):
@@ -33,12 +34,17 @@ async def create_item(body: CreateItemRequest) -> ItemResponse:
     return ItemResponse(id=1, name=body.name, quantity=body.quantity)
 
 
-app = Vertebra(route_handlers=[health, create_item])
-app.enable_docs()
+app = Vertebra(
+    route_handlers=[health, create_item],
+    plugins=[
+        OpenAPIPlugin(OpenAPIConfig(title="Items API", version="1.0.0")),
+    ],
+)
 ```
 
-`get` and `post` declare handlers. The `Vertebra` call registers them and supplies the
-routing configuration. The `msgspec.Struct` types describe the JSON request and response.
+`get` and `post` declare handlers. `Vertebra` registers them alongside `OpenAPIPlugin`
+to serve `/openapi.json` and interactive `/docs`. The `msgspec.Struct` types describe
+the JSON request and response.
 
 ## Run the server
 

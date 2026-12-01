@@ -17,9 +17,10 @@ def check_stock(sku: str) -> dict[str, str | int]:
     return {"sku": sku, "available": STOCK.get(sku, 0)}
 
 
-plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="inventory")))
-plugin.mcp_registry.register_tool(check_stock)
-app = Vertebra()
-plugin.mount_native(app)
+plugin = AgentPlugin(
+    AgentPluginConfig(mcp=MCPConfig(server_name="inventory")),
+    tools=[check_stock],
+)
+app = Vertebra(plugins=[plugin])
 
 # --8<-- [end:example]

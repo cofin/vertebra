@@ -5,10 +5,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vertebra.framework import Vertebra
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.ssr import (
+    SSRConfig,
+    SSRPlugin,
     SSRResult,
     SyncEmbeddedSSRClient,
     SyncSidecarSSRClient,
+    SyncSSRClient,
     create_ssr_client,
     render_page_shell,
 )
@@ -167,3 +172,35 @@ def test_render_page_shell_always_emits_escaped_data_page_once(template: str, ex
     assert "<h1>Rendered</h1>" in html
     if expect_head:
         assert "<title>SSR Title</title>" in html
+
+
+@pytest.mark.anyio
+async def test_ssr_plugin_registers_embedded_client_di_and_stops_on_shutdown(tmp_path: Path) -> None:
+    """SSRPlugin registers SSRConfig and SSR clients in DI and stops owned clients during shutdown."""
+    bundle_file = tmp_path / "ssr-plugin.js"
+    bundle_file.write_text(
+        """
+        globalThis.__ssr_render = function(component, props) {
+            return { head: ["<title>Plugin SSR</title>"], body: "<main>" + component + "</main>" };
+        };
+        """,
+        encoding="utf-8",
+    )
+    cfg = SSRConfig(mode="native", entry=str(bundle_file), pool_size=1)
+    plugin = SSRPlugin(cfg, async_mode=False)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/ssr-check")
+    def ssr_check(ssr_cfg: TypeDependency[SSRConfig], client: TypeDependency[SyncSSRClient]) -> str:
+        assert ssr_cfg is cfg
+        return client.render({"component": "Landing"}).body
+
+    assert app.plugins.get(SSRPlugin) is plugin
+    assert app.state["ssr_config"] is cfg
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(SSRConfig) is cfg
+    sync_client = app.app_di_context.solve_sync("ssr_client")
+    assert sync_client is app.app_di_context.solve_sync(SyncSSRClient)
+    assert sync_client.render({"component": "Landing"}).body == "<main>Landing</main>"
+
+    await app.shutdown()

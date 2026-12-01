@@ -58,6 +58,10 @@ class EmailPlugin(InitPlugin):
         service = self._service
         app_config.state[self._state_key] = service
         app_config.dependencies.setdefault(
+            EmailService,
+            Provider.value(service, key=EmailService, scope="app"),
+        )
+        app_config.dependencies.setdefault(
             self._dependency_key,
             Provider.value(service, key=self._dependency_key, scope="app"),
         )

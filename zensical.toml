@@ -27,7 +27,7 @@ nav = [
     { "Framework & Routing" = [
       { "Routing, Controllers & Procedures" = "usage/routing-and-handlers.md" },
       { "DI, Security & OpenAPI" = "usage/framework-features.md" },
-      { "Passkeys and OAuth for native webviews" = "usage/native-webview-identity.md" },
+      { "Passkeys, OAuth & App Associations" = "usage/native-webview-identity.md" },
       { "Queues, LiveState, Email & Telemetry" = "usage/queues-and-realtime.md" },
     ] },
     { "Server & Runtime" = [
@@ -69,6 +69,7 @@ nav = [
     { "Framework & Routing" = [
       { "vertebra" = "reference/vertebra.md" },
       { "Framework" = "reference/framework.md" },
+      { "Security, Passkeys & OAuth" = "reference/auth.md" },
       { "Task Queues" = "reference/queues.md" },
     ] },
     { "Server & Runtime" = [

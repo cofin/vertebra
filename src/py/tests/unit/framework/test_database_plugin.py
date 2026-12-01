@@ -59,6 +59,7 @@ async def test_database_plugin_single_registration_and_di(
     assert app.app_di_context is not None
     resolved_registry = app.app_di_context.solve_sync("db_registry")
     assert resolved_registry is plugin.registry
+    assert app.app_di_context.solve_sync(DatabaseRegistry) is plugin.registry
 
     async_driver = app.app_di_context.solve_sync(expected_async_key)
     sync_driver = app.app_di_context.solve_sync(expected_sync_key)

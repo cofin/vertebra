@@ -10,10 +10,12 @@ import anyio
 import httpx2
 import pytest
 
-from vertebra.framework import realtime_auth
+from vertebra.framework import Vertebra, realtime_auth
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
+    LiveStatePlugin,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
     RealtimeSession,
@@ -527,3 +529,22 @@ def test_ingress_config_and_attach_rules(mount: LiveStateTicketMount) -> None:
     mount.attach_ingress("live")
     with pytest.raises(ValueError, match="one prefix"):
         mount.attach_ingress("/other")
+
+
+def test_live_state_plugin_mounts_ticket_endpoint_and_registers_rooms_and_di(mount: LiveStateTicketMount) -> None:
+    """LiveStatePlugin registers LiveStateTicketMount and rooms in state/DI and mounts at the configured prefix."""
+    room = LiveStateRoom("team:counter", Counter())
+    plugin = LiveStatePlugin(mount, prefix="/_live", rooms=[room])
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/live-check")
+    def live_check(m: TypeDependency[LiveStateTicketMount]) -> bool:
+        return m is mount
+
+    assert app.plugins.get(LiveStatePlugin) is plugin
+    assert app.state["live_state_mount"] is mount
+    assert app.state["live_state_rooms"]["team:counter"] is room
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(LiveStateTicketMount) is mount
+    assert app.app_di_context.solve_sync("live_state_mount") is mount
+    assert any(m[0] == "/_live" and m[1] is mount for m in app.mounts)

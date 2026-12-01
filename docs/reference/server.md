@@ -97,6 +97,16 @@
       heading_level: 4
       members: false
 
+::: vertebra.server.platform.ZPagesConfig
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.server.platform.ZPagesPlugin
+    options:
+      heading_level: 4
+      members: false
+
 ::: vertebra.server.platform.ZPagesRegistry
     options:
       heading_level: 4

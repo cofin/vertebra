@@ -27,12 +27,19 @@ import pytest
 
 import vertebra
 import vertebra.telemetry as telemetry_pkg
+from vertebra._vertebra import Request as NativeRequest
+from vertebra._vertebra import Response as NativeResponse
+from vertebra.framework import Vertebra
+from vertebra.framework.di import TypeDependency
+from vertebra.server._dispatch import _materialize_response, _run_before_send_sync, compile_handler_spec
 from vertebra.server._loops import EventLoopPool, LoopBackend
 from vertebra.server.platform import (
     CgroupQuota,
     HealthProbeServer,
     LameDuckController,
     SHMAllocationPolicy,
+    ZPagesConfig,
+    ZPagesPlugin,
     ZPagesRegistry,
 )
 from vertebra.server.worker import Worker, run_worker
@@ -49,6 +56,8 @@ from vertebra.telemetry import (
     SpanData,
     SpanExporter,
     SqlTracePropagator,
+    TelemetryConfig,
+    TelemetryPlugin,
     TraceContext,
 )
 from vertebra.telemetry.otel import (
@@ -1691,3 +1700,94 @@ def test_live_embedded_server_zpages_bearer_token_guard(tmp_path: Path) -> None:
         assert ok_code == 200
         ok_payload = decode_json(ok_body)
         assert "worker-0.shard.0" in ok_payload["loops"]
+
+
+@pytest.mark.anyio
+async def test_zpages_plugin_and_telemetry_plugin_end_to_end_wiring() -> None:
+    """ZPagesPlugin and TelemetryPlugin wire DI, automatic /rpcz & span recording, traceparent headers, and Worker adoption."""
+    zpages_plugin = ZPagesPlugin(
+        ZPagesConfig(
+            service_name="billing-api",
+            vars={"region": "us-central1"},
+            mount_routes=True,
+        )
+    )
+    telemetry_plugin = TelemetryPlugin(
+        TelemetryConfig(
+            service_name="billing-api",
+            span_capacity=32,
+        )
+    )
+    app = Vertebra(plugins=[zpages_plugin, telemetry_plugin])
+
+    @app.get("/orders")
+    def list_orders(
+        trace: TypeDependency[TraceContext],
+        zpages: TypeDependency[ZPagesRegistry],
+        exporter: TypeDependency[SpanExporter],
+    ) -> dict[str, Any]:
+        zpages.set_var("last_trace", trace.trace_id)
+        return {"trace_id": trace.trace_id, "span_id": trace.span_id, "capacity": exporter.capacity}
+
+    assert app.plugins.get(ZPagesPlugin) is zpages_plugin
+    assert app.plugins.get(TelemetryPlugin) is telemetry_plugin
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
+    assert app.app_di_context.solve_sync(LameDuckController) is zpages_plugin.lame_duck
+    assert app.app_di_context.solve_sync(SpanExporter) is telemetry_plugin.span_exporter
+    assert app.app_di_context.solve_sync(GenAiRecorder) is telemetry_plugin.genai_recorder
+    assert app.app_di_context.solve_sync(DbPoolRecorder) is telemetry_plugin.db_pool_recorder
+
+    inbound_traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    orders_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/orders")
+    orders_spec = compile_handler_spec(app._handlers[orders_id])
+    orders_req = NativeRequest.from_parts(
+        "GET",
+        "/orders",
+        b"",
+        headers=[("traceparent", inbound_traceparent)],
+    )
+    orders_raw = orders_spec.invoker(orders_req)
+    assert orders_spec.exception_context is not None
+    orders_resp = _run_before_send_sync(
+        _materialize_response(orders_raw, 1, NativeResponse, orders_spec.status_code),
+        orders_req,
+        orders_spec.exception_context,
+        NativeResponse,
+    )
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in orders_resp.headers}
+    assert orders_resp.status == 200
+    assert "traceparent" in header_map
+    assert "4bf92f3577b34da6a3ce929d0e0e4736" in header_map["traceparent"]
+    payload = decode_json(bytes(orders_resp.body))
+    assert payload["trace_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert payload["span_id"] in header_map["traceparent"]
+    assert TraceContext.current() is None
+
+    spans = telemetry_plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    assert spans[0].name == "GET /orders"
+    assert spans[0].span_id == payload["span_id"]
+    assert spans[0].parent_span_id == "00f067aa0ba902b7"
+    assert spans[0].status_code == 200
+    assert spans[0].attributes["http.status_code"] == 200
+
+    rpcz_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/rpcz")
+    rpcz_spec = compile_handler_spec(app._handlers[rpcz_id])
+    rpcz_status, _, rpcz_body = rpcz_spec.invoker(NativeRequest.from_parts("GET", "/rpcz", b""))
+    assert rpcz_status == 200
+    rpcz_doc = decode_json(rpcz_body)
+    assert "GET /orders" in rpcz_doc
+    assert rpcz_doc["GET /orders"]["count"] == 1
+
+    varz_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/varz")
+    varz_spec = compile_handler_spec(app._handlers[varz_id])
+    _, _, varz_body = varz_spec.invoker(NativeRequest.from_parts("GET", "/varz", b""))
+    varz_doc = decode_json(varz_body)
+    assert varz_doc["region"] == "us-central1"
+    assert varz_doc["last_trace"] == "4bf92f3577b34da6a3ce929d0e0e4736"
+
+    worker = Worker(app)
+    assert worker.zpages is zpages_plugin.registry
+    assert worker.lame_duck is zpages_plugin.lame_duck
+    await app.shutdown()

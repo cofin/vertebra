@@ -1,4 +1,4 @@
-"""HTMX request detection, HX-* response header builders, and HTML fragment responses."""
+"""HTMX request detection, HX-* response header builders, HTML fragment responses, and DI plugin."""
 
 from __future__ import annotations
 
@@ -7,12 +7,18 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
+from vertebra._vertebra import Request
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from vertebra.framework._config import AppConfig
+
 __all__ = (
+    "HTMXPlugin",
     "HTMXRequest",
     "HTMXResponse",
     "HxSwap",
@@ -28,29 +34,6 @@ type HxSwap = Literal[
     "delete",
     "none",
 ]
-
-
-def _tristate(value: bool | str) -> str:
-    """Format boolean or string URL into an HTMX header value."""
-    if value is False:
-        return "false"
-    if value is True:
-        return "true"
-    return value
-
-
-def _lookup_header(headers: Mapping[str, str], *names: str) -> str | None:
-    """Case-insensitive header lookup without full dictionary reallocation."""
-    for name in names:
-        val = headers.get(name)
-        if val is not None:
-            return val
-    for key, val in headers.items():
-        key_lower = key.lower()
-        for name in names:
-            if key_lower == name.lower():
-                return val
-    return None
 
 
 class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -70,8 +53,12 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Construct an HTMXRequest from case-insensitive HTTP request headers or raw wire tuples."""
         if not isinstance(headers, Mapping):
             raw_map: dict[str, str] = {}
-            for k_bytes, v_bytes in headers:
-                raw_map[k_bytes.decode("latin1").lower()] = v_bytes.decode("latin1")
+            for item in headers:
+                if isinstance(item, tuple) and len(item) == 2:
+                    k_raw, v_raw = item
+                    k_str = k_raw.decode("latin1") if isinstance(k_raw, bytes | bytearray) else str(k_raw)
+                    v_str = v_raw.decode("latin1") if isinstance(v_raw, bytes | bytearray) else str(v_raw)
+                    raw_map[k_str.lower()] = v_str
             return cls(
                 is_htmx=raw_map.get("hx-request") == "true",
                 is_boosted=raw_map.get("hx-boosted") == "true",
@@ -141,3 +128,62 @@ class HTMXResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             if val is not None:
                 headers[hdr_name] = val if isinstance(val, str) else encode_json(val)
         return headers
+
+
+class HTMXPlugin(InitPlugin):
+    """Init plugin registering request-scoped HTMXRequest dependency injection."""
+
+    __slots__ = ("_dependency_key",)
+
+    def __init__(self, *, dependency_key: str = "htmx") -> None:
+        """Initialize the HTMX plugin with an optional named dependency key."""
+        self._dependency_key = dependency_key
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register request-scoped HTMXRequest providers by type and named key."""
+        app_config.state["htmx_plugin"] = self
+        app_config.dependencies.setdefault(
+            HTMXRequest,
+            Provider(_provide_htmx_request, key=HTMXRequest, scope="request"),
+        )
+        app_config.dependencies.setdefault(
+            self._dependency_key,
+            Provider(_provide_htmx_request, key=self._dependency_key, scope="request"),
+        )
+        return app_config
+
+
+def _provide_htmx_request(request: Request | None = None) -> HTMXRequest:
+    if request is None:
+        return HTMXRequest()
+    raw_headers = getattr(request, "headers", None)
+    if raw_headers is None:
+        return HTMXRequest()
+    if isinstance(raw_headers, Mapping):
+        return HTMXRequest.from_headers(raw_headers)
+    if hasattr(raw_headers, "items"):
+        return HTMXRequest.from_headers(dict(raw_headers.items()))
+    return HTMXRequest.from_headers(raw_headers)
+
+
+def _tristate(value: bool | str) -> str:
+    """Format boolean or string URL into an HTMX header value."""
+    if value is False:
+        return "false"
+    if value is True:
+        return "true"
+    return value
+
+
+def _lookup_header(headers: Mapping[str, str], *names: str) -> str | None:
+    """Case-insensitive header lookup without full dictionary reallocation."""
+    for name in names:
+        val = headers.get(name)
+        if val is not None:
+            return val
+    for key, val in headers.items():
+        key_lower = key.lower()
+        for name in names:
+            if key_lower == name.lower():
+                return val
+    return None

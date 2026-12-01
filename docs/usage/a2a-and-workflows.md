@@ -4,17 +4,40 @@ Vertebra supports peer-to-peer Agent-to-Agent (A2A 1.0) discovery and streaming 
 
 ## Agent-to-Agent Protocol
 
-Install `vertebra-core[a2a]` to serve A2A 1.0.1. Requests use `A2A-Version: 1.0`. The native handler publishes the Agent Card and serves JSON-RPC and HTTP+JSON with Vertebra's streaming response path.
+Install `vertebra-core[a2a]` to serve A2A 1.0.1. Requests use `A2A-Version: 1.0`. `AgentPlugin` publishes the Agent Card and mounts JSON-RPC and HTTP+JSON bindings onto `Vertebra`'s streaming response path.
 
-Configure the public origin used for discovery and mount the two HTTP bindings on the same task service.
+=== "uv"
+
+    ```bash
+    uv add "vertebra-core[a2a]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "vertebra-core[a2a]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "vertebra-core[a2a]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "vertebra-core[a2a]"
+    ```
+
+Configure the public origin used for discovery and register `AgentPlugin` on `Vertebra(plugins=[...])`:
 
 ```python
 from vertebra import Vertebra
+from vertebra.agent import AgentPlugin, AgentPluginConfig
 from vertebra.agent.a2a import (
     A2ABindingsConfig,
     A2AConfig,
-    A2AHttpHandler,
-    A2AService,
     AgentCapabilities,
     AgentCard,
     AgentSkill,
@@ -31,14 +54,21 @@ card = AgentCard(
     capabilities=AgentCapabilities(streaming=True),
     skills=(skill,),
 )
-service = A2AService(
-    A2AConfig(path="/a2a", base_url="https://orders.example.com", agent_card=card)
+app = Vertebra(
+    plugins=[
+        AgentPlugin(
+            AgentPluginConfig(
+                mcp=None,
+                a2a=A2AConfig(
+                    path="/a2a",
+                    base_url="https://orders.example.com",
+                    agent_card=card,
+                ),
+                a2a_bindings=A2ABindingsConfig(http_json_path="/a2a/http"),
+            )
+        ),
+    ],
 )
-handler = A2AHttpHandler(
-    service, bindings=A2ABindingsConfig(http_json_path="/a2a/http")
-)
-app = Vertebra()
-handler.mount(app)
 ```
 
 A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant.
@@ -58,16 +88,23 @@ from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard
 from vertebra.agent.core.identity import CallableIdentitySource
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 
-plugin = AgentPlugin(
-    AgentPluginConfig(
-        mcp=None,
-        a2a=A2AConfig(agent_card=AgentCard(name="OrderSupportAgent")),
-        a2a_bindings=A2ABindingsConfig(grpc_ingress=True, grpc_require_auth=True),
-        identity_source=CallableIdentitySource(resolver=lambda request: None),
-    )
+app = Vertebra(
+    plugins=[
+        AgentPlugin(
+            AgentPluginConfig(
+                mcp=None,
+                a2a=A2AConfig(agent_card=AgentCard(name="OrderSupportAgent")),
+                a2a_bindings=A2ABindingsConfig(
+                    grpc_ingress=True,
+                    grpc_require_auth=True,
+                ),
+                identity_source=CallableIdentitySource(
+                    resolver=lambda request: None
+                ),
+            )
+        ),
+    ],
 )
-app = Vertebra()
-plugin.mount_native(app)
 ```
 
 `grpc_require_auth=True` ends calls without an authenticated identity with status `16` and needs an identity
@@ -123,7 +160,7 @@ await dispatcher.aclose()
 
 `drain()` waits for the events queued on the running loop. `aclose()` stops intake, drains for up to five seconds,
 and closes the client the dispatcher built. `A2AService.aclose` closes a dispatcher the service built itself, and
-`AgentPlugin.mount_native` registers `aclose` as an app shutdown hook. Close a dispatcher you pass in yourself.
+`AgentPlugin` registers `aclose` on `Vertebra.shutdown()`. Close a dispatcher you pass in yourself.
 
 ## Browser WebMCP & Protocol Bridges
 

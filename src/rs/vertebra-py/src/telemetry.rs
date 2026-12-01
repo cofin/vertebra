@@ -329,6 +329,7 @@ impl JWTGuard {
         let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
         validation.leeway = self.leeway_secs;
         validation.validate_exp = true;
+        validation.validate_aud = false;
         let token_data = jsonwebtoken::decode::<serde_json::Value>(
             token,
             &jsonwebtoken::DecodingKey::from_secret(&self.secret),

@@ -41,6 +41,9 @@ class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
     ``default_params`` lists only static defaults. A parameter whose default comes from a ``msgspec.Struct``
     field factory is left out, so the provider callable builds that default itself on every call. The same
     holds for an absent request parameter whose ``ParamDeclaration`` carries a ``default_factory``.
+    ``seed_specs`` pairs each entry in ``seed_params`` with its absence policy ``(name, key, mode, fallback)``
+    where ``mode`` is ``0`` for required seeds, ``1`` for static default or ``Optional`` fallback, and ``2``
+    when the argument should be omitted so a struct ``default_factory`` runs.
     """
 
     key: DependencyKey
@@ -54,6 +57,7 @@ class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
     is_subgraph_async: bool
     is_subgraph_generator: bool
     requires_thread: bool
+    seed_specs: tuple[tuple[str, DependencyKey, int, Any], ...] = ()
 
 
 class DIRegistry:
@@ -188,6 +192,7 @@ class DIRegistry:
         bindings_by_key: dict[DependencyKey, tuple[DependencyBinding, ...]] = {}
         dep_params_by_key: dict[DependencyKey, tuple[tuple[str, DependencyKey], ...]] = {}
         seed_params_by_key: dict[DependencyKey, tuple[tuple[str, DependencyKey], ...]] = {}
+        seed_specs_by_key: dict[DependencyKey, tuple[tuple[str, DependencyKey, int, Any], ...]] = {}
         request_params_by_key: dict[DependencyKey, tuple[ParamDeclaration, ...]] = {}
         default_params_by_key: dict[DependencyKey, tuple[tuple[str, Any], ...]] = {}
         graph_deps_by_key: dict[DependencyKey, list[DependencyKey]] = {}
@@ -199,6 +204,7 @@ class DIRegistry:
                 bindings_by_key[key] = ()
                 dep_params_by_key[key] = ()
                 seed_params_by_key[key] = ()
+                seed_specs_by_key[key] = ()
                 request_params_by_key[key] = ()
                 default_params_by_key[key] = ()
                 graph_deps_by_key[key] = []
@@ -207,6 +213,7 @@ class DIRegistry:
             bindings = self.resolve_callable_bindings(provider.dependency)
             dep_params: list[tuple[str, DependencyKey]] = []
             seed_params: list[tuple[str, DependencyKey]] = []
+            seed_specs: list[tuple[str, DependencyKey, int, Any]] = []
             request_params: list[ParamDeclaration] = []
             default_params: list[tuple[str, Any]] = []
             graph_deps: list[DependencyKey] = []
@@ -246,6 +253,7 @@ class DIRegistry:
 
                     if target_provider.is_seed:
                         seed_params.append((binding.name, dep_key))
+                        seed_specs.append(_build_seed_spec(binding, dep_key))
                     else:
                         dep_params.append((binding.name, dep_key))
                     graph_deps.append(dep_key)
@@ -258,6 +266,7 @@ class DIRegistry:
                     if scope_index < seed_scope_index:
                         raise CaptiveDependencyError(key, provider.scope, seed_key, seed_provider.scope)
                     seed_params.append((binding.name, seed_key))
+                    seed_specs.append(_build_seed_spec(binding, seed_key))
                     graph_deps.append(seed_key)
                     continue
 
@@ -307,6 +316,7 @@ class DIRegistry:
             bindings_by_key[key] = bindings
             dep_params_by_key[key] = tuple(dep_params)
             seed_params_by_key[key] = tuple(seed_params)
+            seed_specs_by_key[key] = tuple(seed_specs)
             request_params_by_key[key] = tuple(request_params)
             default_params_by_key[key] = tuple(default_params)
             graph_deps_by_key[key] = graph_deps
@@ -346,6 +356,7 @@ class DIRegistry:
                 is_subgraph_async=is_subgraph_async,
                 is_subgraph_generator=is_subgraph_generator,
                 requires_thread=requires_thread,
+                seed_specs=seed_specs_by_key[key],
             )
 
         self._plans.clear()
@@ -645,6 +656,18 @@ def _match_seed_key(annotation: Any, providers: Mapping[DependencyKey, Provider]
     return None
 
 
+def _build_seed_spec(binding: DependencyBinding, seed_key: DependencyKey) -> tuple[str, DependencyKey, int, Any]:
+    """Compile the absent-seed fallback policy for one seed parameter binding."""
+    allows_none = unwrap_optional_type(binding.annotation) is not binding.annotation
+    if binding.has_default and binding.default_factory is not None:
+        return (binding.name, seed_key, 2, None)
+    if binding.has_default:
+        return (binding.name, seed_key, 1, binding.default)
+    if allows_none:
+        return (binding.name, seed_key, 1, None)
+    return (binding.name, seed_key, 0, None)
+
+
 def _providers_equivalent(left: Provider, right: Provider) -> bool:
     """Return True when two providers share identical scope, execution flags, and callable identity."""
     if left is right:
@@ -705,10 +728,18 @@ def _assert_subgraph_equivalent(
         if (
             left_plan.dep_params != right_plan.dep_params
             or left_plan.seed_params != right_plan.seed_params
+            or len(left_plan.seed_specs) != len(right_plan.seed_specs)
             or left_plan.request_params != right_plan.request_params
             or len(left_plan.default_params) != len(right_plan.default_params)
         ):
             raise DIDivergenceError(root_key, report_scope)
+        for (l_name, l_key, l_mode, l_val), (r_name, r_key, r_mode, r_val) in zip(
+            left_plan.seed_specs,
+            right_plan.seed_specs,
+            strict=True,
+        ):
+            if l_name != r_name or l_key != r_key or l_mode != r_mode or not _defaults_equal(l_val, r_val):
+                raise DIDivergenceError(root_key, report_scope)
         for (l_name, l_val), (r_name, r_val) in zip(
             left_plan.default_params,
             right_plan.default_params,

@@ -115,6 +115,14 @@ class BrokerPlugin(InitPlugin):
 
             if isinstance(app_config, AppConfig):
                 dependencies.setdefault(
+                    BrokerConfig,
+                    Provider.value(self.config, key=BrokerConfig, scope="app"),
+                )
+                dependencies.setdefault(
+                    type(transport),
+                    Provider.value(transport, key=type(transport), scope="app"),
+                )
+                dependencies.setdefault(
                     self.config.state_key,
                     Provider.value(transport, key=self.config.state_key, scope="app"),
                 )
@@ -161,6 +169,7 @@ class BrokerPlugin(InitPlugin):
 
     def _register_zpages(self, zpages: ZPagesRegistry) -> None:
         """Register broker telemetry snapshot provider with ZPagesRegistry."""
+        self.zpages = zpages
 
         def provider() -> dict[str, object]:
             m = self._transport.metrics()

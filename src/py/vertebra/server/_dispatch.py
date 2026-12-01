@@ -9,6 +9,7 @@ import dataclasses
 import inspect
 import logging
 import os
+import sys
 import threading
 import types
 from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
@@ -211,6 +212,31 @@ def compile_handler_spec(
     app_di_context: DIContext | None = None,
 ) -> HandlerSpec:
     """Compile one-shot request parameters, DI v3 plans, guards, and invocation strategy for a handler."""
+    bound_app_ctx: DIContext | None = app_di_context or getattr(handler, "__vertebra_app_di_context__", None)
+    spec = _compile_handler_spec_core(
+        handler,
+        sync_to_thread=sync_to_thread,
+        route=route,
+        di_registry=di_registry,
+        app_di_context=app_di_context,
+    )
+    if bound_app_ctx is not None:
+        app_state = bound_app_ctx.seeds.get(State)
+        inertia_plugin = app_state.get("inertia_plugin") if isinstance(app_state, Mapping) else None
+        if inertia_plugin is not None:
+            return _wrap_inertia_handler_spec(spec, inertia_plugin)
+    return spec
+
+
+def _compile_handler_spec_core(
+    handler: Callable[..., Any],
+    *,
+    sync_to_thread: bool | None = None,
+    route: Route | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
+) -> HandlerSpec:
+    """Compile the core parameter, DI, and guard execution spec prior to optional protocol wrappers."""
     registered_route: Route | None = getattr(handler, "__vertebra_bound_route__", None)
     bound_route = route or registered_route
     if bound_route is None:
@@ -2726,14 +2752,67 @@ def _resolve_asgi_batch_timeout() -> float | None:
     return None if timeout == 0 else timeout
 
 
+def _wrap_inertia_handler_spec(spec: HandlerSpec, inertia_plugin: Any) -> HandlerSpec:
+    """Wrap a compiled HandlerSpec so InertiaResponse returns negotiate through InertiaPlugin middleware."""
+    inertia_mod = sys.modules.get("vertebra.framework.inertia")
+    inertia_resp_cls = getattr(inertia_mod, "InertiaResponse", None) if inertia_mod is not None else None
+    if not isinstance(inertia_resp_cls, type):
+        return spec
+
+    base_invoker = spec.invoker
+    async_mw = inertia_plugin.async_middleware
+    sync_mw = inertia_plugin.sync_middleware
+
+    if spec.is_async or getattr(inertia_plugin, "has_async_ssr", False):
+        base_is_async = spec.is_async
+
+        async def _invoke_inertia_async(request: Any) -> Any:
+            raw = await base_invoker(request) if base_is_async else base_invoker(request)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            if isinstance(raw, inertia_resp_cls):
+                return await async_mw.process(request, raw)
+            return raw
+
+        return msgspec.structs.replace(
+            spec,
+            is_async=True,
+            sync_to_thread=False,
+            invoker=_invoke_inertia_async,
+        )
+
+    def _invoke_inertia_sync(request: Any) -> Any:
+        raw = base_invoker(request)
+        if isinstance(raw, inertia_resp_cls):
+            return sync_mw.process(request, raw)
+        return raw
+
+    return msgspec.structs.replace(spec, invoker=_invoke_inertia_sync)
+
+
+def _is_special_struct_response(raw: Any) -> bool:
+    """Return True when raw is an HTMXResponse or InertiaHttpResponse struct."""
+    htmx_mod = sys.modules.get("vertebra.framework.htmx")
+    if htmx_mod is not None:
+        htmx_cls = getattr(htmx_mod, "HTMXResponse", None)
+        if isinstance(htmx_cls, type) and isinstance(raw, htmx_cls):
+            return True
+    inertia_mod = sys.modules.get("vertebra.framework.inertia")
+    if inertia_mod is not None:
+        inertia_http_cls = getattr(inertia_mod, "InertiaHttpResponse", None)
+        if isinstance(inertia_http_cls, type) and isinstance(raw, inertia_http_cls):
+            return True
+    return False
+
+
 def _is_potential_special_return(raw: Any) -> bool:
-    """Return True when a handler result may be a streaming, Arrow, storage, or tuple response."""
+    """Return True when a handler result may be a streaming, Arrow, storage, frontend, or tuple response."""
     if raw is None or isinstance(
         raw,
         dict | list | bool | int | float | bytes | bytearray | memoryview | str | Response,
     ):
         return False
-    if isinstance(raw, ArrowCursor | RustArrowCursor | StreamingStorageResponse):
+    if isinstance(raw, ArrowCursor | RustArrowCursor | StreamingStorageResponse) or _is_special_struct_response(raw):
         return True
     if isinstance(raw, msgspec.Struct) or dataclasses.is_dataclass(raw):
         return False
@@ -3137,8 +3216,8 @@ def _try_submit_native_special_return(
     request_id: int,
     default_status: int = 200,
 ) -> bool | Coroutine[Any, Any, None]:
-    """Handle streaming, Arrow, storage, or tuple native handler returns from drive_native_batch."""
-    if isinstance(raw, ArrowCursor | RustArrowCursor | StreamingStorageResponse):
+    """Handle streaming, Arrow, storage, frontend, or tuple native handler returns from drive_native_batch."""
+    if isinstance(raw, ArrowCursor | RustArrowCursor | StreamingStorageResponse) or _is_special_struct_response(raw):
         return _dispatch_special_return(raw, request_id, Response, submit_response, status_code=default_status)
     if isinstance(raw, msgspec.Struct) or dataclasses.is_dataclass(raw):
         return False

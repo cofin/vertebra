@@ -1,5 +1,7 @@
 """Cloud and internal platform runtime adapter, cgroup v2 sizing, z-pages, and lame-duck drain."""
 
+from __future__ import annotations
+
 import array
 import asyncio
 import collections.abc
@@ -14,12 +16,17 @@ import threading
 import time
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 import msgspec
 
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.framework._config import AppConfig
 
 __all__ = (
     "CgroupQuota",
@@ -27,6 +34,8 @@ __all__ = (
     "LameDuckController",
     "PlatformAdapter",
     "SHMAllocationPolicy",
+    "ZPagesConfig",
+    "ZPagesPlugin",
     "ZPagesRegistry",
 )
 
@@ -57,7 +66,7 @@ class CgroupQuota(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         memory_max_path: str | Path = "/sys/fs/cgroup/memory.max",
         host_cpus: int | None = None,
         fallback_cpus: int | None = None,
-    ) -> "CgroupQuota":
+    ) -> CgroupQuota:
         """Read Linux cgroup v2 cpu.max and memory.max to compute container-safe worker counts."""
         resolved_cpus = host_cpus or fallback_cpus or (os.cpu_count() or 1)
         cpu_cores = float(resolved_cpus)
@@ -202,7 +211,7 @@ class SHMAllocationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         cls,
         name: str,
         size: int,
-        policy: "SHMAllocationPolicy | None" = None,
+        policy: SHMAllocationPolicy | None = None,
     ) -> tuple[int, str]:
         """Allocate an anonymous shared-memory file descriptor using policy or defaults."""
         active_policy = policy if policy is not None else cls()
@@ -305,7 +314,7 @@ class ZPagesRegistry:
     @staticmethod
     def discover_adapters(
         group: str = "vertebra.platform_adapters",
-    ) -> "list[PlatformAdapter]":
+    ) -> list[PlatformAdapter]:
         """Load installed PlatformAdapter plugins registered under group."""
         adapters: list[PlatformAdapter] = []
         for ep in entry_points(group=group):
@@ -726,3 +735,155 @@ class PlatformAdapter(Protocol):
     def configure_server(self, zpages: ZPagesRegistry, quota: CgroupQuota) -> None:
         """Configure platform-specific z-pages, telemetry exporters, or credentials."""
         ...
+
+
+class ZPagesConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Configuration for diagnostic z-pages, lame-duck readiness draining, and RPC stats."""
+
+    service_name: str = "vertebra"
+    drain_grace_seconds: float = 10.0
+    vars: dict[str, Any] = msgspec.field(default_factory=dict)
+    track_rpcs: bool = True
+    discover_platform_adapters: bool = True
+    mount_routes: bool = False
+
+
+class ZPagesPlugin(InitPlugin):
+    """Init plugin wiring ZPagesRegistry and LameDuckController into application state, DI, and Worker."""
+
+    __slots__ = ("_config", "_lame_duck", "_state_key", "_zpages")
+
+    def __init__(
+        self,
+        config: ZPagesConfig | None = None,
+        *,
+        zpages: ZPagesRegistry | None = None,
+        lame_duck: LameDuckController | None = None,
+        state_key: str = "zpages",
+    ) -> None:
+        """Initialize the z-pages plugin with configuration or pre-built registry and drain controller."""
+        self._config = config or ZPagesConfig()
+        if zpages is not None:
+            self._zpages = zpages
+            self._lame_duck = lame_duck if lame_duck is not None else zpages.lame_duck
+        else:
+            self._lame_duck = (
+                lame_duck
+                if lame_duck is not None
+                else LameDuckController(drain_grace_seconds=self._config.drain_grace_seconds)
+            )
+            self._zpages = ZPagesRegistry(service_name=self._config.service_name, lame_duck=self._lame_duck)
+        self._state_key = state_key
+        for key, value in self._config.vars.items():
+            self._zpages.set_var(key, value)
+
+    @property
+    def config(self) -> ZPagesConfig:
+        """Return the configured ZPagesConfig."""
+        return self._config
+
+    @property
+    def registry(self) -> ZPagesRegistry:
+        """Return the managed ZPagesRegistry instance."""
+        return self._zpages
+
+    @property
+    def lame_duck(self) -> LameDuckController:
+        """Return the managed LameDuckController instance."""
+        return self._lame_duck
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Attach z-pages and lame-duck controllers to app state, DI, optional routes, and RPC hooks."""
+        app_config.state[self._state_key] = self._zpages
+        app_config.state["zpages"] = self._zpages
+        app_config.state["lame_duck"] = self._lame_duck
+        app_config.state["zpages_plugin"] = self
+
+        if self._config.discover_platform_adapters:
+            quota = CgroupQuota.detect()
+            for adapter in ZPagesRegistry.discover_adapters():
+                adapter.configure_server(self._zpages, quota)
+
+        broker_plugin = app_config.state.get("db_broker_plugin")
+        if broker_plugin is not None and getattr(broker_plugin, "zpages", None) is None:
+            register_fn = getattr(broker_plugin, "_register_zpages", None)
+            if callable(register_fn):
+                register_fn(self._zpages)
+
+        app_config.dependencies.setdefault(
+            ZPagesConfig,
+            Provider.value(self._config, key=ZPagesConfig, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            ZPagesRegistry,
+            Provider.value(self._zpages, key=ZPagesRegistry, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            self._state_key,
+            Provider.value(self._zpages, key=self._state_key, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            LameDuckController,
+            Provider.value(self._lame_duck, key=LameDuckController, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            "lame_duck",
+            Provider.value(self._lame_duck, key="lame_duck", scope="app"),
+        )
+
+        if self._config.track_rpcs:
+            app_config.before_send.append(self._make_rpc_tracker())
+
+        if self._config.mount_routes:
+            self._append_zpage_routes(app_config)
+
+        return app_config
+
+    def _make_rpc_tracker(self) -> collections.abc.Callable[[Any, Any], None]:
+        """Build a before_send hook recording per-route request and 5xx error counts in /rpcz."""
+        zpages = self._zpages
+
+        def record_response(response: Any, request: Any) -> None:
+            method = str(getattr(request, "method", "GET") or "GET")
+            path = str(getattr(request, "path", "/") or "/")
+            status = int(getattr(response, "status", 200) or 200)
+            zpages.record_rpc(f"{method} {path}", ok=(status < 500))
+
+        return record_response
+
+    def _append_zpage_routes(self, app_config: AppConfig) -> None:
+        """Mount diagnostic GET routes directly on the application when mount_routes is enabled."""
+        router_mod = ensure_module("vertebra.framework._router")
+        route_cls = router_mod.Route
+        occupied = {
+            getattr(item, "path", None)
+            for item in app_config.route_handlers
+            if getattr(item, "method", "GET") in ("GET", "ANY")
+        }
+        zpages = self._zpages
+        headers = {"Content-Type": "application/json"}
+
+        for zpath in ("/healthz", "/statusz", "/varz", "/rpcz", "/brokerz"):
+            if zpath in occupied:
+                continue
+
+            def _make_sync_handler(target_path: str) -> collections.abc.Callable[[], tuple[int, dict[str, str], bytes]]:
+                def serve_zpage() -> tuple[int, dict[str, str], bytes]:
+                    status, body = zpages.handle_zpage(target_path)
+                    return status, dict(headers), body
+
+                return serve_zpage
+
+            app_config.route_handlers.append(
+                route_cls(method="GET", path=zpath, handler=_make_sync_handler(zpath), tags=("zpages",))
+            )
+
+        if "/taskz" not in occupied:
+
+            async def serve_taskz() -> tuple[int, dict[str, str], bytes]:
+                payload = await zpages.get_tasks_payload_async()
+                return 200, dict(headers), encode_json_bytes(payload)
+
+            app_config.route_handlers.append(
+                route_cls(method="GET", path="/taskz", handler=serve_taskz, tags=("zpages",))
+            )

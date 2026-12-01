@@ -1,6 +1,6 @@
 # Framework Primitives
 
-Core primitives in `vertebra.framework` for dependency injection, security guards, OpenAPI and AsyncAPI specs, live state sync, typed RPC procedures, email, and key-value stores. See [Framework Features](../usage/framework-features.md) for usage examples.
+Core primitives in `vertebra.framework` for dependency injection, OpenAPI and AsyncAPI specs, live state sync, typed RPC procedures, email, and key-value stores. See [Security, Passkeys & OAuth](auth.md) for authentication and guard APIs, and [Framework Features](../usage/framework-features.md) for usage examples.
 
 ## Dependency Injection
 
@@ -18,25 +18,15 @@ Core primitives in `vertebra.framework` for dependency injection, security guard
     options:
       heading_level: 3
 
-## Security & Guards
-
-::: vertebra.framework.security.Principal
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.framework.security.SecurityConfig
-    options:
-      heading_level: 4
-      members: false
-
-::: vertebra.framework.security.Guard
-    options:
-      heading_level: 3
-
 ## OpenAPI & AsyncAPI
 
 ::: vertebra.framework.openapi.OpenAPIConfig
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.openapi.OpenAPIPlugin
     options:
       heading_level: 4
       members: false
@@ -49,6 +39,12 @@ Core primitives in `vertebra.framework` for dependency injection, security guard
     options:
       heading_level: 4
       members: false
+      summary: false
+
+::: vertebra.framework.asyncapi.AsyncAPIPlugin
+    options:
+      heading_level: 4
+      members: false
 
 ## Live State & Procedures
 
@@ -56,15 +52,36 @@ Core primitives in `vertebra.framework` for dependency injection, security guard
     options:
       heading_level: 3
 
+::: vertebra.framework.realtime_auth.LiveStateTicketMount
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.realtime_auth.LiveStatePlugin
+    options:
+      heading_level: 4
+      members: false
+
 ::: vertebra.framework.procedures.ProcedureRouter
     options:
       heading_level: 3
 
 ## Email & Stores
 
+::: vertebra.framework.email.plugin.EmailPlugin
+    options:
+      heading_level: 4
+      members: false
+
 ::: vertebra.framework.email.base.EmailService
     options:
       heading_level: 3
+
+::: vertebra.framework.stores.StoresPlugin
+    options:
+      heading_level: 4
+      members: false
 
 ::: vertebra.framework.stores.KeyValueStore
     options:

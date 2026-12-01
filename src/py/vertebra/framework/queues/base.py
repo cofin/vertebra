@@ -631,6 +631,17 @@ class QueueService:
         self._tasks[task_def.name] = task_def
         return task_def
 
+    def bind_di(
+        self,
+        di_registry: DIRegistry | None,
+        app_di_context: DIContext | None = None,
+    ) -> None:
+        """Bind application DI registry and root app scope context for task execution."""
+        with self._di_lock:
+            self._di_registry = di_registry
+            self._app_di_context = app_di_context
+            self._task_registry_cache.clear()
+
     def enqueue_sync(
         self,
         task_name: str,

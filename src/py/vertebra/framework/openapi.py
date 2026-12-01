@@ -23,7 +23,7 @@ from vertebra.framework._plugins import (
     ReceiveRoutePlugin,
 )
 from vertebra.framework._router import Controller, ParamSpec, Route, Router, normalize_path
-from vertebra.framework.di import inspect_callable_bindings
+from vertebra.framework.di import Provider, inspect_callable_bindings
 from vertebra.framework.params import extract_param_declaration
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.utils.serializers import encode_json, format_json, schema_components
@@ -736,6 +736,14 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         app_config.openapi_config = self._config
         app_config.state["openapi_plugin"] = self
         app_config.state["openapi_builder"] = self._builder
+        app_config.dependencies.setdefault(
+            OpenAPIConfig,
+            Provider.value(self._config, key=OpenAPIConfig, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            OpenAPISpecBuilder,
+            Provider.value(self._builder, key=OpenAPISpecBuilder, scope="app"),
+        )
         self._app_plugins = app_config.plugins
         self._plugins_resolved = False
         self._di_plugins = tuple(plugin for plugin in app_config.plugins if isinstance(plugin, DIPlugin))

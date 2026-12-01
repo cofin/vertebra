@@ -6,23 +6,30 @@ import collections.abc
 import enum
 import inspect
 import struct
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
-from typing import Any, Protocol, cast, get_args, get_origin, get_type_hints
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 import msgspec.inspect
 
 from vertebra.agent.core.context import AgentContext, bind_agent_context, reset_agent_context
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
-from vertebra.framework.security import AuthenticatedPrincipal, JWKSVerifier
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
+from vertebra.framework.security import AuthenticatedPrincipal, JWKSConfig, JWKSVerifier
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 from vertebra.utils.text import pascalize
+
+if TYPE_CHECKING:
+    from vertebra.framework._app import Vertebra
+    from vertebra.framework._config import AppConfig
 
 __all__ = (
     "GrpcContext",
     "GrpcError",
     "GrpcMethodKind",
     "GrpcMethodSpec",
+    "GrpcPlugin",
     "GrpcServiceRegistry",
     "GrpcStatus",
     "ProtobufSchemaGenerator",
@@ -777,6 +784,90 @@ class ProtobufSchemaGenerator:
         if isinstance(type_info, msgspec.inspect.StructType):
             return type_info.cls.__name__
         return "bytes"
+
+
+class GrpcPlugin(InitPlugin):
+    """Init plugin registering gRPC handlers, native streaming routes, ASGI mounts, and DI providers."""
+
+    __slots__ = (
+        "_jwks_verifier",
+        "_mount_prefix",
+        "_owns_jwks",
+        "_registry",
+        "_routes",
+        "_state_key",
+    )
+
+    def __init__(
+        self,
+        registry: GrpcServiceRegistry | None = None,
+        *,
+        handlers: Sequence[Callable[..., Any]] = (),
+        routes: Sequence[Any] = (),
+        mount_prefix: str | None = None,
+        max_message_bytes: int = 4 * 1024 * 1024,
+        jwks: JWKSConfig | JWKSVerifier | None = None,
+        auth_required: bool = False,
+        state_key: str = "grpc_registry",
+    ) -> None:
+        """Initialize the gRPC plugin with a service registry, decorated handlers, or native routes."""
+        if isinstance(jwks, JWKSConfig):
+            resolved_verifier: JWKSVerifier | None = JWKSVerifier(jwks)
+            self._owns_jwks = True
+        else:
+            resolved_verifier = jwks
+            self._owns_jwks = False
+        self._jwks_verifier = resolved_verifier
+        self._registry = (
+            registry
+            if registry is not None
+            else GrpcServiceRegistry(
+                max_message_bytes=max_message_bytes,
+                jwks_verifier=resolved_verifier,
+                auth_required=auth_required,
+            )
+        )
+        for handler in handlers:
+            self._registry.register(handler)
+        self._routes = tuple(routes)
+        self._mount_prefix = mount_prefix
+        self._state_key = state_key
+
+    @property
+    def registry(self) -> GrpcServiceRegistry:
+        """Return the managed GrpcServiceRegistry."""
+        return self._registry
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register GrpcServiceRegistry in state/DI, attach native routes, and schedule mounts."""
+        app_config.state[self._state_key] = self._registry
+        app_config.state["grpc_plugin"] = self
+        app_config.dependencies.setdefault(
+            GrpcServiceRegistry,
+            Provider.value(self._registry, key=GrpcServiceRegistry, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            self._state_key,
+            Provider.value(self._registry, key=self._state_key, scope="app"),
+        )
+        for route in self._routes:
+            app_config.route_handlers.append(route)
+        if self._mount_prefix is not None:
+            app_config.on_app_ready.append(self._mount_on_app)
+        if self._owns_jwks and self._jwks_verifier is not None:
+            app_config.on_shutdown.append(self._close_jwks)
+        return app_config
+
+    def _mount_on_app(self, app: Vertebra) -> None:
+        """Mount the GrpcServiceRegistry ASGI dispatcher at the configured prefix."""
+        if self._mount_prefix is not None:
+            app.mount(self._mount_prefix, self._registry.handle_asgi, protocol="asgi")
+
+    async def _close_jwks(self) -> None:
+        """Close plugin-owned JWKSVerifier HTTP clients during shutdown."""
+        if self._jwks_verifier is not None:
+            self._jwks_verifier.close()
+            await self._jwks_verifier.aclose()
 
 
 def _is_protobuf_type(candidate: Any) -> bool:

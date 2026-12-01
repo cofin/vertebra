@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import msgspec
 
@@ -18,6 +19,11 @@ from vertebra.build._assets import (
     is_protected_build_metadata_path,
 )
 from vertebra.build._import_map import load_client_subpaths
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
+
+if TYPE_CHECKING:
+    from vertebra.framework._config import AppConfig
 
 __all__ = (
     "PROTECTED_METADATA_FILENAMES",
@@ -27,6 +33,7 @@ __all__ = (
     "ResolvedAssetTags",
     "ViteBridge",
     "ViteConfig",
+    "VitePlugin",
     "clear_vite_bridges",
     "escape_html_json",
     "get_active_vite_bridge",
@@ -135,6 +142,58 @@ class ViteBridge:
         prefix = self._config.asset_url.rstrip("/")
         src = html.escape(f"{prefix}/{clean}", quote=True)
         return f'<script type="module" src="{src}"{nonce_attr}></script>'
+
+
+class VitePlugin(InitPlugin):
+    """Init plugin registering ViteBridge and ViteConfig in state, DI, and the active bridge table."""
+
+    __slots__ = ("_bridge", "_dependency_key", "_name", "_state_key")
+
+    def __init__(
+        self,
+        config: ViteConfig | None = None,
+        *,
+        bridge: ViteBridge | None = None,
+        manifest: AssetManifest | None = None,
+        name: str = "default",
+        dependency_key: str | None = None,
+        state_key: str | None = None,
+    ) -> None:
+        """Initialize the Vite plugin and construct or adopt a ViteBridge."""
+        self._bridge = bridge if bridge is not None else ViteBridge(config, manifest=manifest)
+        self._name = name
+        self._dependency_key = dependency_key or ("vite" if name == "default" else f"{name}_vite")
+        self._state_key = state_key or ("vite_bridge" if name == "default" else f"{name}_vite_bridge")
+
+    @property
+    def bridge(self) -> ViteBridge:
+        """Return the managed ViteBridge instance."""
+        return self._bridge
+
+    @property
+    def config(self) -> ViteConfig:
+        """Return the active ViteConfig."""
+        return self._bridge.config
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register the Vite bridge in the module registry, app state, and dependency injection."""
+        register_vite_bridge(self._bridge, self._name)
+        app_config.state[self._state_key] = self._bridge
+        if self._name == "default":
+            app_config.state["vite_config"] = self._bridge.config
+            app_config.dependencies.setdefault(
+                ViteBridge,
+                Provider.value(self._bridge, key=ViteBridge, scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                ViteConfig,
+                Provider.value(self._bridge.config, key=ViteConfig, scope="app"),
+            )
+        app_config.dependencies.setdefault(
+            self._dependency_key,
+            Provider.value(self._bridge, key=self._dependency_key, scope="app"),
+        )
+        return app_config
 
 
 _VITE_BRIDGES: dict[str, ViteBridge] = {}

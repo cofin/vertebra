@@ -22,6 +22,7 @@ from vertebra.extensions.grpc import (
     GrpcContext,
     GrpcError,
     GrpcMethodKind,
+    GrpcPlugin,
     GrpcServiceRegistry,
     GrpcStatus,
     ProtobufSchemaGenerator,
@@ -29,6 +30,9 @@ from vertebra.extensions.grpc import (
     encode_lpm_frame,
     grpc_method,
 )
+from vertebra.extensions.grpc.routes import grpc_unary_route
+from vertebra.framework import Vertebra
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
@@ -924,3 +928,31 @@ async def test_grpc_stream_route_deadline_mid_stream_sets_deadline_status(frame_
     await asyncio.wait_for(route.handler(_grpc_request(_string_value("n"), timeout="50m")), 2)
     assert finalized == [True]
     assert frame_capture.trailers == {b"grpc-status": b"4", b"grpc-message": b"deadline%20exceeded"}
+
+
+@pytest.mark.anyio
+async def test_grpc_plugin_registers_methods_routes_di_and_mount() -> None:
+    """GrpcPlugin registers @grpc_method handlers, native gRPC routes, DI providers, and optional ASGI mounts."""
+
+    async def say_pb(message: Any, _request: Any) -> bytes:
+        payload = _ProtoStringValue._pb_cls(value=f"hi:{message.value}").SerializeToString()
+        assert isinstance(payload, bytes)
+        return payload
+
+    pb_route = grpc_unary_route("/echo.Echo/Say", _ProtoStringValue._pb_cls, say_pb)
+    plugin = GrpcPlugin(handlers=[echo_unary], routes=[pb_route], mount_prefix="/grpc")
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/grpc-services")
+    def list_services(reg: TypeDependency[GrpcServiceRegistry]) -> list[str]:
+        return list(reg.methods.keys())
+
+    assert app.plugins.get(GrpcPlugin) is plugin
+    assert app.state["grpc_registry"] is plugin.registry
+    assert "/vertebra.echo.EchoService/EchoUnary" in plugin.registry.methods
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(GrpcServiceRegistry) is plugin.registry
+    assert app.app_di_context.solve_sync("grpc_registry") is plugin.registry
+    assert ("POST", "/echo.Echo/Say") in {(r.method, r.path) for r in app.routes}
+    assert any(m[0] == "/grpc" and m[1] == plugin.registry.handle_asgi for m in app.mounts)
+    await app.shutdown()

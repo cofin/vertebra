@@ -13,11 +13,13 @@ import inspect
 import logging
 from collections.abc import AsyncIterable, Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ResolvedAssetTags
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.framework.ssr import (
     AsyncSSRClient,
     SSRConfig,
@@ -27,6 +29,9 @@ from vertebra.framework.ssr import (
 )
 from vertebra.utils.serializers import encode_json
 
+if TYPE_CHECKING:
+    from vertebra.framework._config import AppConfig
+
 __all__ = (
     "AsyncInertiaMiddleware",
     "AsyncSSRClient",
@@ -34,6 +39,7 @@ __all__ = (
     "DeferredProp",
     "InertiaConfig",
     "InertiaHttpResponse",
+    "InertiaPlugin",
     "InertiaResponse",
     "MergeProp",
     "OnceProp",
@@ -607,3 +613,116 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
                 ssr_result = None
 
         return self._render_html_response(request, page, ssr_result)
+
+
+class InertiaPlugin(InitPlugin):
+    """Init plugin registering Inertia.js v3 middleware, DI providers, and automatic response negotiation."""
+
+    __slots__ = (
+        "_async_middleware",
+        "_async_ssr_client",
+        "_config",
+        "_owns_ssr_clients",
+        "_sync_middleware",
+        "_sync_ssr_client",
+    )
+
+    def __init__(
+        self,
+        config: InertiaConfig | None = None,
+        *,
+        ssr_client: AsyncSSRClient | SyncSSRClient | None = None,
+    ) -> None:
+        """Initialize the Inertia plugin with configuration and an optional SSR client."""
+        resolved_config = config if config is not None else InertiaConfig(enabled=True)
+        if not resolved_config.enabled:
+            resolved_config = msgspec.structs.replace(resolved_config, enabled=True)
+        self._config = resolved_config
+        self._owns_ssr_clients = False
+        self._async_ssr_client: AsyncSSRClient | None = None
+        self._sync_ssr_client: SyncSSRClient | None = None
+
+        if ssr_client is not None:
+            render_fn = getattr(ssr_client, "render", None)
+            if inspect.iscoroutinefunction(render_fn):
+                self._async_ssr_client = cast("AsyncSSRClient", ssr_client)
+            else:
+                self._sync_ssr_client = cast("SyncSSRClient", ssr_client)
+                self._async_ssr_client = cast("AsyncSSRClient", ssr_client)
+        elif self._config.ssr is not None and (self._config.ssr.entry or self._config.ssr.bundle_path):
+            self._async_ssr_client = AsyncSSRClient.from_config(self._config.ssr)
+            self._owns_ssr_clients = self._async_ssr_client is not None
+
+        self._async_middleware = AsyncInertiaMiddleware(self._config, ssr_client=self._async_ssr_client)
+        self._sync_middleware = SyncInertiaMiddleware(self._config, ssr_client=self._sync_ssr_client)
+
+    @property
+    def config(self) -> InertiaConfig:
+        """Return the active InertiaConfig."""
+        return self._config
+
+    @property
+    def async_middleware(self) -> AsyncInertiaMiddleware:
+        """Return the asynchronous Inertia middleware."""
+        return self._async_middleware
+
+    @property
+    def sync_middleware(self) -> SyncInertiaMiddleware:
+        """Return the synchronous Inertia middleware."""
+        return self._sync_middleware
+
+    @property
+    def has_async_ssr(self) -> bool:
+        """Return True when an asynchronous SSR client is attached."""
+        return self._async_ssr_client is not None and inspect.iscoroutinefunction(
+            getattr(self._async_ssr_client, "render", None)
+        )
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register Inertia middleware in state, DI, and shutdown hooks."""
+        if self._async_ssr_client is None and self._sync_ssr_client is None:
+            existing_ssr = app_config.state.get("ssr_client")
+            if existing_ssr is not None:
+                render_fn = getattr(existing_ssr, "render", None)
+                if inspect.iscoroutinefunction(render_fn):
+                    self._async_ssr_client = existing_ssr
+                else:
+                    self._sync_ssr_client = existing_ssr
+                    self._async_ssr_client = existing_ssr
+                self._async_middleware = AsyncInertiaMiddleware(self._config, ssr_client=self._async_ssr_client)
+                self._sync_middleware = SyncInertiaMiddleware(self._config, ssr_client=self._sync_ssr_client)
+
+        app_config.state["inertia_plugin"] = self
+        app_config.state["inertia_config"] = self._config
+        app_config.state["inertia_middleware"] = self._async_middleware
+        app_config.state["sync_inertia_middleware"] = self._sync_middleware
+
+        app_config.dependencies.setdefault(
+            InertiaConfig,
+            Provider.value(self._config, key=InertiaConfig, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            AsyncInertiaMiddleware,
+            Provider.value(self._async_middleware, key=AsyncInertiaMiddleware, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            SyncInertiaMiddleware,
+            Provider.value(self._sync_middleware, key=SyncInertiaMiddleware, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            "inertia_middleware",
+            Provider.value(self._async_middleware, key="inertia_middleware", scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            "sync_inertia_middleware",
+            Provider.value(self._sync_middleware, key="sync_inertia_middleware", scope="app"),
+        )
+
+        if self._owns_ssr_clients:
+            app_config.on_shutdown.append(self._stop_ssr)
+        return app_config
+
+    def _stop_ssr(self) -> None:
+        """Stop plugin-owned SSR clients during application shutdown."""
+        if self._async_ssr_client is not None:
+            self._async_ssr_client.stop()

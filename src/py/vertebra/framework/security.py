@@ -6,23 +6,27 @@ import hmac
 import secrets
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from http.cookies import SimpleCookie
+from typing import TYPE_CHECKING, Annotated, Any
 
 import anyio
 import msgspec
 
-from vertebra._vertebra import AsyncHttpClient, HttpClientError, SyncHttpClient
+from vertebra._vertebra import AsyncHttpClient, HttpClientError, Request, SyncHttpClient
 from vertebra._vertebra import JWTGuard as NativeJWTGuard
 from vertebra._vertebra import RateLimiter as NativeRateLimiter
-from vertebra.framework._exceptions import PermissionDeniedException
+from vertebra.framework._exceptions import (
+    NotAuthorizedException,
+    PermissionDeniedException,
+    TooManyRequestsException,
+)
 from vertebra.framework._plugins import InitPlugin
-from vertebra.framework.di import Provider
+from vertebra.framework.di import Dependency, Provider, TypeDependency
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
-
     from vertebra.framework._config import AppConfig
     from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
@@ -80,6 +84,33 @@ class Principal(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def has_capability(self, capability: str) -> bool:
         """Return True if the principal holds capability."""
         return capability in self.capabilities
+
+    @classmethod
+    def from_jwt(
+        cls,
+        authenticated: AuthenticatedPrincipal,
+        *,
+        tenant_claim: str = "tenant_id",
+        roles_claim: str = "roles",
+        capabilities_claim: str = "capabilities",
+    ) -> Principal:
+        """Construct a Principal from a verified JWT AuthenticatedPrincipal and its claims."""
+        claims = authenticated.claims
+        raw_email = claims.get("email")
+        email = raw_email if isinstance(raw_email, str) and raw_email else None
+        raw_tenant = claims.get(tenant_claim)
+        tenant_id = raw_tenant.strip() if isinstance(raw_tenant, str) and raw_tenant.strip() else None
+        roles = _parse_claim_set(claims.get(roles_claim))
+        capabilities = _parse_claim_set(claims.get(capabilities_claim))
+        return cls(
+            subject=authenticated.sub,
+            email=email,
+            tenant_id=tenant_id,
+            roles=roles,
+            scopes=frozenset(authenticated.scopes),
+            capabilities=capabilities,
+            claims=dict(claims),
+        )
 
 
 class AuthenticatedPrincipal(msgspec.Struct, frozen=True, gc=False):
@@ -191,6 +222,7 @@ class CsrfConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     cookie_name: str = "vtb_csrf"
     header_name: str = "x-csrf-token"
     safe_methods: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
+    exclude_paths: tuple[str, ...] = ()
 
 
 class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -199,6 +231,7 @@ class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     requests_per_window: int = 100
     window_seconds: int = 60
     key_header: str = "x-forwarded-for"
+    exclude_paths: tuple[str, ...] = ()
 
 
 class SecurityConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -262,12 +295,13 @@ class CsrfMiddleware:
 class RateLimiter:
     """Token-bucket rate limiter tracking request quotas per client key."""
 
-    __slots__ = ("_buckets", "_config")
+    __slots__ = ("_buckets", "_config", "_lock")
 
     def __init__(self, config: RateLimitConfig) -> None:
         """Initialize rate limiter with configuration."""
         self._config = config
         self._buckets: dict[str, tuple[float, float]] = {}
+        self._lock = threading.Lock()
 
     @property
     def config(self) -> RateLimitConfig:
@@ -280,19 +314,21 @@ class RateLimiter:
         capacity = float(self._config.requests_per_window)
         refill_rate = capacity / float(self._config.window_seconds)
 
-        tokens, last_time = self._buckets.get(key, (capacity, current_time))
-        elapsed = max(0.0, current_time - last_time)
-        tokens = min(capacity, tokens + elapsed * refill_rate)
+        with self._lock:
+            tokens, last_time = self._buckets.get(key, (capacity, current_time))
+            elapsed = max(0.0, current_time - last_time)
+            tokens = min(capacity, tokens + elapsed * refill_rate)
 
-        if tokens >= 1.0:
-            self._buckets[key] = (tokens - 1.0, current_time)
-            return True
-        self._buckets[key] = (tokens, current_time)
-        return False
+            if tokens >= 1.0:
+                self._buckets[key] = (tokens - 1.0, current_time)
+                return True
+            self._buckets[key] = (tokens, current_time)
+            return False
 
     def reset(self) -> None:
         """Clear all active client rate limit buckets."""
-        self._buckets.clear()
+        with self._lock:
+            self._buckets.clear()
 
 
 class RateLimitGuard:
@@ -375,18 +411,22 @@ class RateLimitGuard:
 class JWTAuthGuard:
     """Framework-neutral HMAC JWT guard backed by Rust ``JWTGuard``."""
 
-    __slots__ = ("_guard", "_scheme")
+    __slots__ = ("_audience", "_guard", "_issuer", "_scheme")
 
     def __init__(
         self,
         secret: str | bytes,
         *,
         leeway_secs: int = 60,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
         scheme: str = "Bearer",
     ) -> None:
-        """Initialize the HMAC JWT guard with secret bytes and clock leeway."""
+        """Initialize the HMAC JWT guard with secret bytes, clock leeway, and optional issuer/audience."""
         secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
         self._guard = NativeJWTGuard(secret_bytes, int(leeway_secs))
+        self._issuer = issuer
+        self._audience = audience
         self._scheme = scheme.lower()
 
     def verify_token(self, token: str) -> AuthenticatedPrincipal:
@@ -403,6 +443,21 @@ class JWTAuthGuard:
         if not isinstance(claims, dict):
             msg = "Decoded JWT claims must be a JSON object"
             raise ValueError(msg)
+        if self._issuer is not None and claims.get("iss") != self._issuer:
+            msg = "Invalid JWT issuer"
+            raise ValueError(msg)
+        if self._audience is not None:
+            allowed = (self._audience,) if isinstance(self._audience, str) else self._audience
+            aud_claim = claims.get("aud")
+            if isinstance(aud_claim, str):
+                valid_aud = aud_claim in allowed
+            elif isinstance(aud_claim, list | tuple):
+                valid_aud = any(item in allowed for item in aud_claim)
+            else:
+                valid_aud = False
+            if not valid_aud:
+                msg = "Invalid JWT audience"
+                raise ValueError(msg)
         return _principal_from_claims(claims)
 
     def verify_header(self, header_value: str | None) -> AuthenticatedPrincipal | None:
@@ -663,16 +718,351 @@ class JWKSVerifier:
         return _principal_from_claims(claims)
 
 
-def _principal_from_claims(claims: dict[str, Any]) -> AuthenticatedPrincipal:
-    sub = str(claims.get("sub", ""))
-    raw_scopes = claims.get("scope") or claims.get("scopes") or ()
-    if isinstance(raw_scopes, str):
-        scopes = tuple(s for s in raw_scopes.split() if s)
-    elif isinstance(raw_scopes, list | tuple):
-        scopes = tuple(str(s) for s in raw_scopes)
-    else:
-        scopes = ()
-    return AuthenticatedPrincipal(sub=sub, scopes=scopes, claims=claims)
+class SecurityPlugin(InitPlugin):
+    """Init plugin wiring authentication, guards, CSRF protection, rate limiting, and SecurityContext DI."""
+
+    __slots__ = (
+        "_config",
+        "_csrf_middleware",
+        "_guards",
+        "_iap_source",
+        "_jwks_verifier",
+        "_jwt_auth",
+        "_owns_jwks_verifier",
+        "_rate_limiter",
+        "_security_context_provider",
+        "_state_key",
+    )
+
+    def __init__(
+        self,
+        config: SecurityConfig | None = None,
+        *,
+        guards: Sequence[Callable[..., Any]] = (),
+        jwt_auth: JWTAuthGuard | None = None,
+        jwks: JWKSConfig | JWKSVerifier | None = None,
+        iap_source: Any | None = None,
+        security_context_provider: Callable[..., Any] | None = None,
+        state_key: str = "security_config",
+    ) -> None:
+        """Initialize the security plugin with configuration, guards, and optional authentication sources."""
+        self._config = config or SecurityConfig()
+        self._guards = tuple(guards)
+        self._jwt_auth = jwt_auth
+        self._security_context_provider = security_context_provider
+        self._state_key = state_key
+        self._csrf_middleware: CsrfMiddleware | None = None
+        self._rate_limiter: RateLimiter | None = None
+
+        if isinstance(jwks, JWKSConfig):
+            resolved_jwks = msgspec.structs.replace(
+                jwks,
+                issuer=jwks.issuer if jwks.issuer is not None else self._config.jwt_issuer,
+                audience=jwks.audience if jwks.audience is not None else self._config.jwt_audience,
+            )
+            self._jwks_verifier: JWKSVerifier | None = JWKSVerifier(resolved_jwks)
+            self._owns_jwks_verifier = True
+        else:
+            self._jwks_verifier = jwks
+            self._owns_jwks_verifier = False
+
+        if iap_source is not None:
+            self._iap_source: Any | None = iap_source
+        elif self._config.enable_iap:
+            if not self._config.jwt_audience:
+                msg = "SecurityConfig.enable_iap requires SecurityConfig.jwt_audience"
+                raise ValueError(msg)
+            identity_mod = ensure_module("vertebra.agent.core.identity")
+            self._iap_source = identity_mod.IapIdentitySource(self._config.jwt_audience)
+        else:
+            self._iap_source = None
+
+    @property
+    def config(self) -> SecurityConfig:
+        """Return the aggregate SecurityConfig."""
+        return self._config
+
+    @property
+    def csrf_middleware(self) -> CsrfMiddleware | None:
+        """Return the constructed CsrfMiddleware when CSRF protection is configured."""
+        return self._csrf_middleware
+
+    @property
+    def rate_limiter(self) -> RateLimiter | None:
+        """Return the constructed RateLimiter when rate limiting is configured."""
+        return self._rate_limiter
+
+    @property
+    def jwt_auth(self) -> JWTAuthGuard | None:
+        """Return the configured HMAC JWTAuthGuard when present."""
+        return self._jwt_auth
+
+    @property
+    def jwks_verifier(self) -> JWKSVerifier | None:
+        """Return the configured JWKSVerifier when asymmetric JWKS verification is enabled."""
+        return self._jwks_verifier
+
+    @property
+    def iap_source(self) -> Any | None:
+        """Return the configured Cloud Run IAP identity source when enabled."""
+        return self._iap_source
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register security configuration, authentication providers, guards, CSRF, and rate limiting."""
+        app_config.state[self._state_key] = self._config
+        app_config.state["security_plugin"] = self
+        app_config.dependencies.setdefault(
+            SecurityConfig,
+            Provider.value(self._config, key=SecurityConfig, scope="app"),
+        )
+
+        if self._config.rate_limit is not None:
+            self._rate_limiter = RateLimiter(self._config.rate_limit)
+            app_config.state["rate_limiter"] = self._rate_limiter
+            app_config.dependencies.setdefault(
+                RateLimiter,
+                Provider.value(self._rate_limiter, key=RateLimiter, scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                "rate_limiter",
+                Provider.value(self._rate_limiter, key="rate_limiter", scope="app"),
+            )
+            app_config.guards.append(self._make_rate_limit_guard(self._rate_limiter))
+        else:
+            self._rate_limiter = None
+
+        if self._config.csrf is not None:
+            self._csrf_middleware = CsrfMiddleware(self._config.csrf)
+            app_config.state["csrf_middleware"] = self._csrf_middleware
+            app_config.dependencies.setdefault(
+                CsrfMiddleware,
+                Provider.value(self._csrf_middleware, key=CsrfMiddleware, scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                "csrf_middleware",
+                Provider.value(self._csrf_middleware, key="csrf_middleware", scope="app"),
+            )
+            app_config.guards.append(self._make_csrf_guard(self._csrf_middleware))
+        else:
+            self._csrf_middleware = None
+
+        if self._jwt_auth is not None:
+            app_config.state["jwt_auth"] = self._jwt_auth
+            app_config.dependencies.setdefault(
+                JWTAuthGuard,
+                Provider.value(self._jwt_auth, key=JWTAuthGuard, scope="app"),
+            )
+
+        if self._jwks_verifier is not None:
+            app_config.state["jwks_verifier"] = self._jwks_verifier
+            app_config.dependencies.setdefault(
+                JWKSVerifier,
+                Provider.value(self._jwks_verifier, key=JWKSVerifier, scope="app"),
+            )
+            if self._owns_jwks_verifier:
+                app_config.on_shutdown.append(self._close_jwks)
+
+        for guard in self._guards:
+            app_config.guards.append(guard)
+
+        has_auth_source = (
+            self._security_context_provider is not None
+            or self._jwt_auth is not None
+            or self._jwks_verifier is not None
+            or self._iap_source is not None
+        )
+        if self._security_context_provider is not None:
+            ctx_fn = self._security_context_provider
+        elif self._jwks_verifier is not None:
+            ctx_fn = self._make_async_context_provider()
+        elif self._jwt_auth is not None or self._iap_source is not None:
+            ctx_fn = self._make_sync_context_provider()
+        else:
+            ctx_fn = _default_security_context
+
+        app_config.dependencies.setdefault(
+            SecurityContext,
+            Provider(ctx_fn, key=SecurityContext, scope="request"),
+        )
+        app_config.dependencies.setdefault(
+            "security_context",
+            Provider(_alias_security_context, key="security_context", scope="request"),
+        )
+        if has_auth_source:
+            app_config.dependencies.setdefault(
+                Principal,
+                Provider(_principal_from_security_context, key=Principal, scope="request"),
+            )
+        return app_config
+
+    async def _close_jwks(self) -> None:
+        """Close plugin-owned JWKS HTTP clients during application shutdown."""
+        if self._jwks_verifier is not None:
+            self._jwks_verifier.close()
+            await self._jwks_verifier.aclose()
+
+    def _make_rate_limit_guard(self, limiter: RateLimiter) -> Callable[..., bool]:
+        """Build a compiled request guard enforcing token-bucket rate limits."""
+        exclude_paths = (*self._config.exclude_paths, *limiter.config.exclude_paths)
+        key_header = limiter.config.key_header
+        window_seconds = str(limiter.config.window_seconds)
+
+        def enforce_rate_limit(request: Request | None = None) -> bool:
+            if request is None:
+                return True
+            path = str(getattr(request, "path", "") or "")
+            if _is_excluded_path(path, exclude_paths):
+                return True
+            headers = _normalize_headers_map(getattr(request, "headers", None))
+            client_key = _extract_client_key(request, headers, key_header)
+            if not limiter.allow(client_key):
+                raise TooManyRequestsException(
+                    "Rate limit exceeded",
+                    headers={"Retry-After": window_seconds},
+                )
+            return True
+
+        return enforce_rate_limit
+
+    def _make_csrf_guard(self, middleware: CsrfMiddleware) -> Callable[..., bool]:
+        """Build a compiled request guard enforcing double-submit CSRF tokens on unsafe methods."""
+        exclude_paths = (*self._config.exclude_paths, *middleware.config.exclude_paths)
+
+        def enforce_csrf(request: Request | None = None) -> bool:
+            if request is None:
+                return True
+            path = str(getattr(request, "path", "") or "")
+            if _is_excluded_path(path, exclude_paths):
+                return True
+            method = str(getattr(request, "method", "GET") or "GET")
+            headers = _normalize_headers_map(getattr(request, "headers", None))
+            cookies = _extract_cookies_map(request, headers)
+            if not middleware.verify_request(method, headers, cookies):
+                raise PermissionDeniedError("CSRF token missing or invalid")
+            return True
+
+        return enforce_csrf
+
+    def _make_sync_context_provider(self) -> Callable[..., SecurityContext]:
+        """Build a synchronous request SecurityContext provider backed by JWTAuthGuard and/or IAP."""
+        exclude_paths = self._config.exclude_paths
+
+        def resolve_security_context(request: Request | None = None) -> SecurityContext:
+            if request is None:
+                return SecurityContext()
+            existing = getattr(request, "security_context", None)
+            if isinstance(existing, SecurityContext):
+                return existing
+            headers = _normalize_headers_map(getattr(request, "headers", None))
+            client_ip = _extract_client_key(request, headers, "x-forwarded-for")
+            path = str(getattr(request, "path", "") or "")
+            excluded = _is_excluded_path(path, exclude_paths)
+            principal = self._resolve_principal_sync(headers, excluded)
+            if principal is None:
+                seeded = getattr(request, "principal", None)
+                if isinstance(seeded, Principal):
+                    principal = seeded
+            return SecurityContext(principal=principal, client_ip=client_ip, headers=headers)
+
+        return resolve_security_context
+
+    def _make_async_context_provider(self) -> Callable[..., Any]:
+        """Build an asynchronous request SecurityContext provider backed by JWKSVerifier, JWTAuthGuard, or IAP."""
+        exclude_paths = self._config.exclude_paths
+
+        async def resolve_security_context_async(request: Request | None = None) -> SecurityContext:
+            if request is None:
+                return SecurityContext()
+            existing = getattr(request, "security_context", None)
+            if isinstance(existing, SecurityContext):
+                return existing
+            headers = _normalize_headers_map(getattr(request, "headers", None))
+            client_ip = _extract_client_key(request, headers, "x-forwarded-for")
+            path = str(getattr(request, "path", "") or "")
+            excluded = _is_excluded_path(path, exclude_paths)
+            principal = await self._resolve_principal_async(headers, excluded)
+            if principal is None:
+                seeded = getattr(request, "principal", None)
+                if isinstance(seeded, Principal):
+                    principal = seeded
+            return SecurityContext(principal=principal, client_ip=client_ip, headers=headers)
+
+        return resolve_security_context_async
+
+    def _resolve_principal_sync(self, headers: dict[str, str], excluded: bool) -> Principal | None:
+        """Verify inbound JWT or IAP headers synchronously and return a Principal."""
+        if self._iap_source is not None and "x-goog-iap-jwt-assertion" in headers:
+            identity_mod = ensure_module("vertebra.agent.core.identity")
+            identity = self._iap_source.resolve(identity_mod.IdentityRequest(headers=headers))
+            if identity is None:
+                if excluded:
+                    return None
+                raise NotAuthorizedException("Invalid IAP assertion")
+            return Principal(
+                subject=identity.user_id or identity.email or "",
+                email=identity.email,
+                tenant_id=identity.tenant_id,
+                roles=frozenset(identity.roles),
+                scopes=frozenset(identity.scopes),
+            )
+
+        if self._jwt_auth is not None:
+            auth_header = headers.get("authorization")
+            try:
+                authenticated = self._jwt_auth.verify_header(auth_header)
+                if authenticated is not None:
+                    self._validate_jwt_claims(authenticated)
+                    return Principal.from_jwt(authenticated)
+            except ValueError as exc:
+                if excluded:
+                    return None
+                raise NotAuthorizedException(
+                    "Invalid authentication credentials",
+                    headers={"WWW-Authenticate": "Bearer"},
+                ) from exc
+        return None
+
+    async def _resolve_principal_async(self, headers: dict[str, str], excluded: bool) -> Principal | None:
+        """Verify inbound JWKS, JWT, or IAP headers asynchronously and return a Principal."""
+        if self._iap_source is not None and "x-goog-iap-jwt-assertion" in headers:
+            return self._resolve_principal_sync(headers, excluded)
+
+        auth_header = headers.get("authorization")
+        if self._jwks_verifier is not None and auth_header:
+            try:
+                authenticated = await self._jwks_verifier.verify_header(auth_header)
+                if authenticated is not None:
+                    self._validate_jwt_claims(authenticated)
+                    return Principal.from_jwt(authenticated)
+            except ValueError as exc:
+                if excluded:
+                    return None
+                raise NotAuthorizedException(
+                    "Invalid authentication credentials",
+                    headers={"WWW-Authenticate": "Bearer"},
+                ) from exc
+
+        if self._jwt_auth is not None:
+            return self._resolve_principal_sync(headers, excluded)
+        return None
+
+    def _validate_jwt_claims(self, authenticated: AuthenticatedPrincipal) -> None:
+        """Enforce SecurityConfig issuer and audience constraints against decoded JWT claims."""
+        claims = authenticated.claims
+        if self._config.jwt_issuer is not None and claims.get("iss") != self._config.jwt_issuer:
+            msg = "Invalid JWT issuer"
+            raise ValueError(msg)
+        if self._config.jwt_audience is not None:
+            aud = claims.get("aud")
+            if isinstance(aud, str):
+                valid_aud = aud == self._config.jwt_audience
+            elif isinstance(aud, list | tuple):
+                valid_aud = self._config.jwt_audience in aud
+            else:
+                valid_aud = False
+            if not valid_aud:
+                msg = "Invalid JWT audience"
+                raise ValueError(msg)
 
 
 def requires_role(*roles: str, any_role: bool = False) -> Guard:
@@ -696,73 +1086,105 @@ def requires_capability(*capabilities: str) -> Guard:
     return Guard.requires(capabilities=capabilities)
 
 
-def _default_security_context() -> SecurityContext:
-    """Return a default unauthenticated SecurityContext."""
-    return SecurityContext()
+def _principal_from_claims(claims: dict[str, Any]) -> AuthenticatedPrincipal:
+    sub = str(claims.get("sub", ""))
+    raw_scopes = claims.get("scope") or claims.get("scopes") or ()
+    if isinstance(raw_scopes, str):
+        scopes = tuple(s for s in raw_scopes.split() if s)
+    elif isinstance(raw_scopes, list | tuple):
+        scopes = tuple(str(s) for s in raw_scopes)
+    else:
+        scopes = ()
+    return AuthenticatedPrincipal(sub=sub, scopes=scopes, claims=claims)
 
 
-class SecurityPlugin(InitPlugin):
-    """Init plugin wiring guards, CSRF middleware, rate limiting, and SecurityContext DI."""
+def _parse_claim_set(raw_value: Any) -> frozenset[str]:
+    if isinstance(raw_value, str):
+        return frozenset(item for item in raw_value.split() if item)
+    if isinstance(raw_value, list | tuple | set | frozenset):
+        return frozenset(str(item) for item in raw_value if str(item))
+    return frozenset()
 
-    __slots__ = (
-        "_config",
-        "_csrf_middleware",
-        "_guards",
-        "_rate_limiter",
-        "_security_context_provider",
-        "_state_key",
-    )
 
-    def __init__(
-        self,
-        config: SecurityConfig | None = None,
-        *,
-        guards: Sequence[Callable[..., Any]] = (),
-        security_context_provider: Callable[..., Any] | None = None,
-        state_key: str = "security_config",
-    ) -> None:
-        """Initialize the security plugin with configuration, guards, and optional context provider."""
-        self._config = config or SecurityConfig()
-        self._guards = tuple(guards)
-        self._security_context_provider = security_context_provider
-        self._state_key = state_key
-        self._csrf_middleware: CsrfMiddleware | None = None
-        self._rate_limiter: RateLimiter | None = None
+def _is_excluded_path(path: str, exclude_paths: tuple[str, ...]) -> bool:
+    if not path or not exclude_paths:
+        return False
+    normalized = path.rstrip("/") or "/"
+    for pattern in exclude_paths:
+        if pattern.endswith("*"):
+            if path.startswith(pattern[:-1]):
+                return True
+        elif path == pattern or normalized == (pattern.rstrip("/") or "/"):
+            return True
+    return False
 
-    @property
-    def config(self) -> SecurityConfig:
-        """Return the aggregate SecurityConfig."""
-        return self._config
 
-    @property
-    def csrf_middleware(self) -> CsrfMiddleware | None:
-        """Return the constructed CsrfMiddleware when CSRF protection is configured."""
-        return self._csrf_middleware
+def _normalize_headers_map(raw_headers: Any) -> dict[str, str]:
+    if raw_headers is None:
+        return {}
+    if isinstance(raw_headers, Mapping):
+        return {str(key).lower(): str(value) for key, value in raw_headers.items()}
+    items = raw_headers.items() if hasattr(raw_headers, "items") else raw_headers
+    if hasattr(items, "__iter__"):
+        normalized: dict[str, str] = {}
+        for entry in items:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                k, v = entry
+                key_str = k.decode("latin-1") if isinstance(k, bytes | bytearray) else str(k)
+                val_str = v.decode("latin-1") if isinstance(v, bytes | bytearray) else str(v)
+                normalized[key_str.lower()] = val_str
+        return normalized
+    return {}
 
-    @property
-    def rate_limiter(self) -> RateLimiter | None:
-        """Return the constructed RateLimiter when rate limiting is configured."""
-        return self._rate_limiter
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register security configuration, guards, CSRF, rate limiting, and context DI provider."""
-        app_config.state[self._state_key] = self._config
-        app_config.state["security_plugin"] = self
-        for guard in self._guards:
-            app_config.guards.append(guard)
-        if self._config.csrf is not None:
-            self._csrf_middleware = CsrfMiddleware(self._config.csrf)
-            app_config.state["csrf_middleware"] = self._csrf_middleware
-        else:
-            self._csrf_middleware = None
-        if self._config.rate_limit is not None:
-            self._rate_limiter = RateLimiter(self._config.rate_limit)
-            app_config.state["rate_limiter"] = self._rate_limiter
-        else:
-            self._rate_limiter = None
-        provider_fn = self._security_context_provider or _default_security_context
-        app_config.dependencies.setdefault(
-            "security_context",
-            Provider(provider_fn, key="security_context", scope="request"),
-        )
-        return app_config
+def _extract_cookies_map(request: Any, headers: Mapping[str, str]) -> dict[str, str]:
+    raw_cookies = getattr(request, "cookies", None)
+    if isinstance(raw_cookies, Mapping) and raw_cookies:
+        return {str(key): str(value) for key, value in raw_cookies.items()}
+    cookie_header = headers.get("cookie")
+    if not cookie_header:
+        return {}
+    jar = SimpleCookie()
+    jar.load(cookie_header)
+    return {name: morsel.value for name, morsel in jar.items()}
+
+
+def _extract_client_key(request: Any, headers: Mapping[str, str], key_header: str) -> str:
+    forwarded = headers.get(key_header.lower())
+    if forwarded:
+        first_hop = forwarded.split(",", 1)[0].strip()
+        if first_hop:
+            return first_hop
+    for attr in ("client_ip", "remote_addr"):
+        candidate = getattr(request, attr, None)
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return "127.0.0.1"
+
+
+def _alias_security_context(ctx: TypeDependency[SecurityContext]) -> SecurityContext:
+    return ctx
+
+
+def _principal_from_security_context(ctx: TypeDependency[SecurityContext]) -> Principal | None:
+    return ctx.principal
+
+
+def _default_security_context(
+    request: Request | None = None,
+    typed_principal: TypeDependency[Principal | None] = None,
+    named_principal: Annotated[Principal | None, Dependency(key="principal")] = None,
+) -> SecurityContext:
+    """Return a request SecurityContext composing any seeded or DI-provided Principal."""
+    if request is not None:
+        existing_ctx = getattr(request, "security_context", None)
+        if isinstance(existing_ctx, SecurityContext):
+            return existing_ctx
+    headers = _normalize_headers_map(getattr(request, "headers", None)) if request is not None else {}
+    client_ip = _extract_client_key(request, headers, "x-forwarded-for") if request is not None else "127.0.0.1"
+    resolved_principal = typed_principal if typed_principal is not None else named_principal
+    if resolved_principal is None and request is not None:
+        attr_principal = getattr(request, "principal", None)
+        if isinstance(attr_principal, Principal):
+            resolved_principal = attr_principal
+    return SecurityContext(principal=resolved_principal, client_ip=client_ip, headers=headers)

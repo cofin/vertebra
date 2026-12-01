@@ -6,7 +6,7 @@ import inspect
 import sys
 import uuid
 from collections.abc import Callable
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import msgspec
 
@@ -136,7 +136,7 @@ def serialize_fastpath_special_result(
     *,
     default_status: int = 200,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
-    """Serialize ``ArrowCursor`` or ``StreamingStorageResponse`` directly without JSON encoding."""
+    """Serialize ``ArrowCursor``, ``StreamingStorageResponse``, ``HTMXResponse``, or ``InertiaHttpResponse``."""
     if result is None:
         return None
     if isinstance(result, ArrowCursor | RustArrowCursor):
@@ -151,6 +151,21 @@ def serialize_fastpath_special_result(
         )
     if isinstance(result, StreamingStorageResponse):
         return result.to_fastpath_tuple()
+    htmx_mod = sys.modules.get("vertebra.framework.htmx")
+    if htmx_mod is not None:
+        htmx_cls = getattr(htmx_mod, "HTMXResponse", None)
+        if isinstance(htmx_cls, type) and isinstance(result, htmx_cls):
+            htmx_res = cast("Any", result)
+            body_bytes = str(htmx_res.html).encode("utf-8")
+            hdrs = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in htmx_res.to_headers().items()]
+            return int(htmx_res.status_code), hdrs, body_bytes
+    inertia_mod = sys.modules.get("vertebra.framework.inertia")
+    if inertia_mod is not None:
+        inertia_http_cls = getattr(inertia_mod, "InertiaHttpResponse", None)
+        if isinstance(inertia_http_cls, type) and isinstance(result, inertia_http_cls):
+            inertia_res = cast("Any", result)
+            hdrs = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in inertia_res.headers.items()]
+            return int(inertia_res.status), hdrs, bytes(inertia_res.body)
     return None
 
 

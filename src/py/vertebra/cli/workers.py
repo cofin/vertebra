@@ -117,8 +117,15 @@ def execute_worker_cli(
                 return asyncio.run(WorkerRunner.run_oneshot(app, oneshot_job, payload=payload))
 
         lanes = WorkerRunner.parse_lanes(queues, concurrency, drain_timeout_s=drain_timeout_s)
-        lame_duck = LameDuckController()
-        zpages = ZPagesRegistry("vertebra-worker", lame_duck=lame_duck)
+        initial_state = getattr(app, "state", None)
+        existing_ld = initial_state.get("lame_duck") if isinstance(initial_state, MutableMapping) else None
+        existing_zp = initial_state.get("zpages") if isinstance(initial_state, MutableMapping) else None
+        lame_duck = existing_ld if isinstance(existing_ld, LameDuckController) else LameDuckController()
+        zpages = (
+            existing_zp
+            if isinstance(existing_zp, ZPagesRegistry)
+            else ZPagesRegistry("vertebra-worker", lame_duck=lame_duck)
+        )
 
         async def _serve_workers() -> int:
             async with contextlib.AsyncExitStack() as async_stack:

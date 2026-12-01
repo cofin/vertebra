@@ -7,9 +7,11 @@ from vertebra.framework import Vertebra
 from vertebra.framework.auth import (
     AndroidAppAssociation,
     AppAssociations,
+    AppAssociationsPlugin,
     AppleAppAssociation,
     mount_app_associations,
 )
+from vertebra.framework.di import TypeDependency
 from vertebra.server._dispatch import compile_handler_spec
 from vertebra.utils.serializers import decode_json
 
@@ -117,3 +119,43 @@ def test_native_apps_validate_config_and_keep_existing_route_on_conflict() -> No
         )
     assert len(app.handler_index) == 1
     assert app.discovery_documents == ()
+
+
+def test_app_associations_plugin_publishes_routes_di_and_rejects_conflicts() -> None:
+    """AppAssociationsPlugin wires AppAssociations into state, DI, discovery documents, and well-known GET routes."""
+    associations = _associations()
+    plugin = AppAssociationsPlugin(associations)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/assoc-summary")
+    def summary(cfg: TypeDependency[AppAssociations]) -> dict[str, int]:
+        return {"apple": len(cfg.apple), "android": len(cfg.android)}
+
+    assert app.plugins.get(AppAssociationsPlugin) is plugin
+    assert app.state["app_associations"] is associations
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(AppAssociations) is associations
+    assert app.app_di_context.solve_sync("app_associations") is associations
+
+    apple_status, apple_headers, apple_body = _invoke(app, APPLE_PATH)
+    assert apple_status == 200
+    assert apple_headers["Content-Type"] == "application/json"
+    assert decode_json(apple_body)["webcredentials"] == {"apps": ["AB12CDE345.com.example.mobile"]}
+
+    android_status, _, android_body = _invoke(app, ANDROID_PATH)
+    assert android_status == 200
+    assert decode_json(android_body)[0]["target"]["package_name"] == "com.example.mobile"
+
+    summary_entry = next(info for info in app.handler_index.values() if info.path == "/assoc-summary")
+    summary_req = Request.from_parts("GET", "/assoc-summary", b"", handler_id=summary_entry.handler_id)
+    summary_payload = compile_handler_spec(app._handlers[summary_entry.handler_id]).invoker(summary_req)
+    assert summary_payload == {"apple": 1, "android": 1}
+
+    @pytest.mark.anyio
+    async def existing() -> str:
+        return "conflict"
+
+    conflict_app = Vertebra()
+    conflict_app.get(APPLE_PATH)(existing)
+    with pytest.raises(ValueError, match="already registered"):
+        conflict_app.register(AppAssociationsPlugin(associations))

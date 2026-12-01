@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
@@ -10,12 +12,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
+import jwt as pyjwt
 import msgspec
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 
-from vertebra._vertebra import Response
+import vertebra.framework as framework_pkg
+from tests.unit._wire import StubRequester
+from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
+from vertebra.framework import NotAuthorizedException, TooManyRequestsException
 from vertebra.framework._app import Vertebra, _make_handler_id
 from vertebra.framework.asyncapi import AsyncAPISpecBuilder, AsyncChannelDef
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader, AutowirePlugin
@@ -30,7 +37,7 @@ from vertebra.framework.di import (
     TypeDependency,
 )
 from vertebra.framework.email import EmailConfig, EmailMessage, EmailService
-from vertebra.framework.htmx import HTMXRequest, HTMXResponse
+from vertebra.framework.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.procedures import Procedure, ProcedureRouter, mutation, query
 from vertebra.framework.queues import (
@@ -46,6 +53,9 @@ from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
     Guard,
+    JWKSConfig,
+    JWKSVerifier,
+    JWTAuthGuard,
     PermissionDeniedError,
     Principal,
     RateLimitConfig,
@@ -59,8 +69,12 @@ from vertebra.framework.security import (
     requires_tenant,
 )
 from vertebra.framework.ssr import SSRFrame
-from vertebra.framework.stores import BaseKeyValueStore, KeyValueStore, MemoryStore, NamespacedStore
+from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, StoragePlugin, SyncStorageRegistry
+from vertebra.framework.stores import BaseKeyValueStore, KeyValueStore, MemoryStore, NamespacedStore, StoresPlugin
+from vertebra.server._dispatch import _materialize_response, compile_handler_spec
+from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError, UnsupportedBackendError
+from vertebra.utils.serializers import encode_json_bytes
 from vertebra.wasm import WASM_MAGIC_HEADER, WASMModuleConfig, WASMSandboxPolicy
 
 if TYPE_CHECKING:
@@ -790,3 +804,282 @@ async def test_security_plugin_custom_and_preserved_context_provider() -> None:
     )
     async with DIContext(preserved_app.di_registry, "request", parent=preserved_app.app_di_context) as req_ctx:
         assert await req_ctx.solve("security_context") is override_ctx
+
+
+@pytest.mark.anyio
+async def test_security_plugin_enforces_csrf_rate_limit_and_procedure_calls() -> None:
+    """SecurityPlugin enforces CSRF and rate-limit guards on HTTP routes while letting non-HTTP procedures run."""
+    cfg = SecurityConfig(
+        csrf=CsrfConfig(secret="csrf-secret", exclude_paths=("/webhook",)),
+        rate_limit=RateLimitConfig(requests_per_window=2, window_seconds=60, exclude_paths=("/health",)),
+    )
+    plugin = SecurityPlugin(cfg)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/token")
+    def issue_token(csrf: TypeDependency[CsrfMiddleware]) -> dict[str, str]:
+        return {"token": csrf.generate_token()}
+
+    @app.post("/submit")
+    def submit_form() -> dict[str, str]:
+        return {"status": "submitted"}
+
+    @app.post("/webhook")
+    def webhook() -> dict[str, str]:
+        return {"status": "webhook-ok"}
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "healthy"}
+
+    @query()
+    def internal_ping() -> str:
+        return "pong"
+
+    app.register(internal_ping)
+    assert await app.call_procedure("internal_ping") == "pong"
+
+    token_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/token")])
+    csrf_token = token_spec.invoker(Request.from_parts("GET", "/token", b""))["token"]
+
+    submit_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/submit")])
+    with pytest.raises(PermissionDeniedError):
+        submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=[("x-forwarded-for", "10.0.0.10")]))
+
+    ok_headers = [
+        ("x-csrf-token", csrf_token),
+        ("cookie", f"vtb_csrf={csrf_token}"),
+        ("x-forwarded-for", "10.0.0.20"),
+    ]
+    assert submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=ok_headers)) == {
+        "status": "submitted"
+    }
+    assert submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=ok_headers)) == {
+        "status": "submitted"
+    }
+
+    with pytest.raises(TooManyRequestsException) as rl_exc:
+        submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=ok_headers))
+    assert rl_exc.value.status_code == 429
+    assert rl_exc.value.headers is not None
+    assert "Retry-After" in rl_exc.value.headers
+
+    webhook_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/webhook")])
+    assert webhook_spec.invoker(
+        Request.from_parts("POST", "/webhook", b"{}", headers=[("x-forwarded-for", "10.0.0.30")])
+    ) == {"status": "webhook-ok"}
+
+    health_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/health")])
+    health_req = Request.from_parts("GET", "/health", b"", headers=[("x-forwarded-for", "10.0.0.20")])
+    assert health_spec.invoker(health_req) == {"status": "healthy"}
+    assert health_spec.invoker(health_req) == {"status": "healthy"}
+    assert health_spec.invoker(health_req) == {"status": "healthy"}
+
+
+@pytest.mark.parametrize(
+    ("auth_case", "expected_status", "expected_subject"),
+    [
+        ("valid", 200, "alice"),
+        ("anonymous", 200, None),
+        ("invalid_signature", 401, None),
+        ("wrong_audience", 401, None),
+    ],
+)
+def test_security_plugin_jwt_auth_populates_principal_and_rejects_bad_bearer(
+    auth_case: str,
+    expected_status: int,
+    expected_subject: str | None,
+) -> None:
+    """SecurityPlugin with jwt_auth verifies Bearer tokens into Principal/SecurityContext and rejects bad tokens."""
+    secret = "super-secret-hmac-key-32-bytes-minimum"
+    cfg = SecurityConfig(jwt_issuer="https://auth.example.test", jwt_audience="orders-api")
+    app = Vertebra(plugins=[SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(secret=secret))])
+
+    @app.get("/whoami")
+    def whoami(
+        principal: TypeDependency[Principal | None],
+        sec_ctx: TypeDependency[SecurityContext],
+    ) -> dict[str, Any]:
+        return {
+            "subject": principal.subject if principal is not None else None,
+            "authenticated": sec_ctx.is_authenticated,
+            "roles": sorted(principal.roles) if principal is not None else [],
+        }
+
+    headers: list[tuple[str, str]] = []
+    now = int(time.time())
+    if auth_case == "valid":
+        tok = pyjwt.encode(
+            {
+                "sub": "alice",
+                "roles": ["admin"],
+                "iss": "https://auth.example.test",
+                "aud": "orders-api",
+                "exp": now + 300,
+            },
+            secret,
+            algorithm="HS256",
+        )
+        headers.append(("authorization", f"Bearer {tok}"))
+    elif auth_case == "invalid_signature":
+        tok = pyjwt.encode(
+            {"sub": "alice", "iss": "https://auth.example.test", "aud": "orders-api", "exp": now + 300},
+            "wrong-secret-hmac-key-32-bytes-minimum",
+            algorithm="HS256",
+        )
+        headers.append(("authorization", f"Bearer {tok}"))
+    elif auth_case == "wrong_audience":
+        tok = pyjwt.encode(
+            {"sub": "alice", "iss": "https://auth.example.test", "aud": "other-api", "exp": now + 300},
+            secret,
+            algorithm="HS256",
+        )
+        headers.append(("authorization", f"Bearer {tok}"))
+
+    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/whoami")])
+    if expected_status == 401:
+        with pytest.raises(NotAuthorizedException):
+            spec.invoker(Request.from_parts("GET", "/whoami", b"", headers=headers))
+    else:
+        payload = spec.invoker(Request.from_parts("GET", "/whoami", b"", headers=headers))
+        assert payload["subject"] == expected_subject
+        assert payload["authenticated"] is (expected_subject is not None)
+
+
+@pytest.mark.anyio
+async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() -> None:
+    """SecurityPlugin verifies async JWKS tokens, closes owned JWKSVerifier, and honors user Principal providers."""
+    rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk_doc = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(rsa_priv.public_key()))
+    jwk_doc["kid"] = "sec-rsa-1"
+    jwk_doc["alg"] = "RS256"
+    jwk_doc["use"] = "sig"
+
+    requester = StubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]})))
+    verifier = JWKSVerifier(
+        JWKSConfig(
+            jwks_url="https://idp.example.test/.well-known/jwks.json",
+            issuer="https://idp.example.test",
+            audience="app-api",
+        ),
+        async_client=requester,
+    )
+    jwks_app = Vertebra(plugins=[SecurityPlugin(jwks=verifier)])
+
+    @jwks_app.get("/jwks-me")
+    async def jwks_me(sec_ctx: TypeDependency[SecurityContext]) -> dict[str, str | None]:
+        return {"sub": sec_ctx.principal.subject if sec_ctx.principal else None}
+
+    tok = pyjwt.encode(
+        {
+            "sub": "jwks-user",
+            "iss": "https://idp.example.test",
+            "aud": "app-api",
+            "exp": int(time.time()) + 300,
+        },
+        rsa_priv,
+        algorithm="RS256",
+        headers={"kid": "sec-rsa-1"},
+    )
+    jwks_spec = compile_handler_spec(jwks_app._handlers[_make_handler_id("GET", "/jwks-me")])
+    jwks_payload = await jwks_spec.invoker(
+        Request.from_parts("GET", "/jwks-me", b"", headers=[("authorization", f"Bearer {tok}")])
+    )
+    assert jwks_payload == {"sub": "jwks-user"}
+    await jwks_app.shutdown()
+
+    custom_principal = Principal(subject="custom-admin", roles=frozenset({"admin"}))
+    composed_app = Vertebra(
+        dependencies={Principal: Provider(lambda: custom_principal, key=Principal, kind="type", scope="request")},
+        plugins=[SecurityPlugin()],
+    )
+
+    @composed_app.get("/admin-only", guards=[requires_role("admin")])
+    def admin_only(sec_ctx: TypeDependency[SecurityContext]) -> dict[str, str]:
+        assert sec_ctx.principal is custom_principal
+        return {"subject": sec_ctx.principal.subject}
+
+    admin_spec = compile_handler_spec(composed_app._handlers[_make_handler_id("GET", "/admin-only")])
+    assert admin_spec.invoker(Request.from_parts("GET", "/admin-only", b"")) == {"subject": "custom-admin"}
+
+
+@pytest.mark.parametrize("submodule_name", ["auth", "database", "realtime_auth", "storage", "vite"])
+def test_framework_package_lazy_submodule_exports(submodule_name: str) -> None:
+    """Verify vertebra.framework lazily exports auth, database, realtime_auth, storage, and vite submodules."""
+    assert submodule_name in framework_pkg.__all__
+    assert getattr(framework_pkg, submodule_name) is not None
+
+
+@pytest.mark.anyio
+async def test_htmx_storage_stores_channels_plugins_and_native_htmx_dispatch() -> None:
+    """Verify HTMXPlugin native HTMXResponse dispatch, StoragePlugin, StoresPlugin, and ChannelsPlugin TypeDependency."""
+    closed: list[bool] = []
+
+    class _StubDriver:
+        async def set(self, _key: str, _value: bytes, *, px: int | None = None) -> None:
+            _ = px
+
+        async def get(self, _key: str) -> bytes | None:
+            return None
+
+        async def close(self) -> None:
+            closed.append(True)
+
+    mem_store = MemoryStore(driver=_StubDriver())
+    app = Vertebra(
+        plugins=[
+            HTMXPlugin(),
+            StoragePlugin({"uploads": MemoryConfig(), "avatars": "memory://"}),
+            StoresPlugin({"cache": mem_store}),
+            ChannelsPlugin(backend="memory", history=4),
+        ]
+    )
+
+    @app.post("/hx-save")
+    def hx_save(hx: TypeDependency[HTMXRequest]) -> HTMXResponse:
+        label = hx.target or "none"
+        return HTMXResponse(
+            html=f"<div>saved:{label}</div>",
+            status_code=201,
+            reswap="outerHTML",
+            trigger={"saved": True},
+        )
+
+    hx_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/hx-save")])
+    hx_raw = hx_spec.invoker(
+        Request.from_parts(
+            "POST",
+            "/hx-save",
+            b"",
+            headers=[("hx-request", "true"), ("hx-target", "card-7")],
+        )
+    )
+    hx_resp = _materialize_response(hx_raw, 1, Response, hx_spec.status_code)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in hx_resp.headers}
+    assert hx_resp.status == 201
+    assert header_map["content-type"] == "text/html; charset=utf-8"
+    assert header_map["hx-reswap"] == "outerHTML"
+    assert header_map["hx-trigger"] == '{"saved":true}'
+    assert bytes(hx_resp.body) == b"<div>saved:card-7</div>"
+
+    assert app.app_di_context is not None
+    assert isinstance(app.app_di_context.solve_sync(AsyncStorageRegistry), AsyncStorageRegistry)
+    assert isinstance(app.app_di_context.solve_sync(SyncStorageRegistry), SyncStorageRegistry)
+    assert isinstance(app.app_di_context.solve_sync(AsyncObjectStore), AsyncObjectStore)
+    assert isinstance(app.app_di_context.solve_sync(SyncObjectStore), SyncObjectStore)
+    assert app.app_di_context.solve_sync("uploads_store") is app.state["storage_registry"]["uploads"]
+    assert app.app_di_context.solve_sync("avatars_sync_store") is app.state["sync_storage_registry"]["avatars"]
+
+    assert app.app_di_context.solve_sync(BaseKeyValueStore) is mem_store
+    assert app.app_di_context.solve_sync(MemoryStore) is mem_store
+    assert app.app_di_context.solve_sync("store") is mem_store
+    assert app.app_di_context.solve_sync("cache_store") is mem_store
+    assert app.stores["cache"] is mem_store
+
+    assert isinstance(app.app_di_context.solve_sync(ChannelsBackend), ChannelsBackend)
+    assert isinstance(app.app_di_context.solve_sync(ChannelBus), ChannelBus)
+
+    await mem_store.set("k1", b"v1")
+    assert await mem_store.get("k1") == b"v1"
+    await app.shutdown()
+    assert closed == [True]

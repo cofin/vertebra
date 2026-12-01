@@ -7,7 +7,7 @@ vertebra.framework.Vertebra and Litestar applications with automatic opt-attribu
 
 import contextlib
 import re
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -18,8 +18,9 @@ from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AConfig, A2AService
 from vertebra.agent.controller import AgentChatController
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.controllers import PromptController, SkillController
-from vertebra.agent.mcp.models import MCPConfig
+from vertebra.agent.mcp.models import MCPConfig, PromptEntry, ResourceEntry, ResourceTemplateEntry
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.routes import MCPBindingsConfig, MCPHttpHandler
 from vertebra.agent.mcp.service import MCPCore
@@ -98,12 +99,19 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         ("DELETE", "/sessions/{session_id}"),
     )
 
-    def __init__(self, config: AgentPluginConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: AgentPluginConfig | None = None,
+        *,
+        tools: Sequence[Any] = (),
+    ) -> None:
         self.config = config or AgentPluginConfig()
         self.observability = self.config.observability or AgentTelemetryRecorder()
         recorder = getattr(self.observability, "recorder", self.observability)
         self.runtime = self.config.runtime or AgentRuntime(telemetry=recorder)
         self.mcp_registry = ToolRegistry(confirmation_gate=self.runtime.confirmation_gate)
+        for item in tools:
+            self._inspect_item(item)
         self.skill_catalog = SkillCatalog.coerce(self.config.skills, telemetry=recorder)
         self.mcp_service = (
             MCPCore(
@@ -207,13 +215,39 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             app_config.state["agent_chat_controller"] = self.chat_controller
 
             app_config.dependencies.setdefault(
+                ToolRegistry,
+                Provider.value(self.mcp_registry, key=ToolRegistry, scope="app"),
+            )
+            app_config.dependencies.setdefault(
                 "mcp_registry",
                 Provider.value(self.mcp_registry, key="mcp_registry", scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                AgentRuntime,
+                Provider.value(self.runtime, key=AgentRuntime, scope="app"),
             )
             app_config.dependencies.setdefault(
                 "agent_runtime",
                 Provider.value(self.runtime, key="agent_runtime", scope="app"),
             )
+            app_config.dependencies.setdefault(
+                SkillCatalog,
+                Provider.value(self.skill_catalog, key=SkillCatalog, scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                AgentTelemetryRecorder,
+                Provider.value(self.observability, key=AgentTelemetryRecorder, scope="app"),
+            )
+            if self.mcp_service is not None:
+                app_config.dependencies.setdefault(
+                    MCPCore,
+                    Provider.value(self.mcp_service, key=MCPCore, scope="app"),
+                )
+            if self.a2a_service is not None:
+                app_config.dependencies.setdefault(
+                    A2AService,
+                    Provider.value(self.a2a_service, key=A2AService, scope="app"),
+                )
 
             self.chat_controller.mark_native_mount()
             app_config.route_handlers.extend(self._native_chat_routes())
@@ -272,7 +306,23 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             self._inspect_item(item)
 
     def _inspect_item(self, item: Any) -> None:
-        """Inspect an individual handler, controller, or router."""
+        """Inspect an individual handler, tool descriptor, controller, or router."""
+        if isinstance(item, Tool):
+            self.mcp_registry.register_tool(item)
+            return
+        if isinstance(item, ResourceEntry):
+            self.mcp_registry.register_resource(item)
+            return
+        if isinstance(item, ResourceTemplateEntry):
+            self.mcp_registry.register_resource_template(item)
+            return
+        if isinstance(item, PromptEntry):
+            self.mcp_registry.register_prompt(item)
+            return
+        if callable(getattr(item, "operations", None)):
+            self.mcp_registry.register_provider(item)
+            return
+
         opt = getattr(item, "opt", None) or {}
         fn = getattr(item, "fn", item)
         if (

@@ -47,31 +47,58 @@ def test_controller_and_params() -> None:
 
 ## Testing Async Queues & Storage
 
-Use `pytest` and `anyio` to test async handlers, `memory://` queues, and in-memory object storage:
+Use `pytest` and `anyio` to test async handlers, `QueuePlugin`, and `StoragePlugin` with in-memory backends:
 
 ```python
 import pytest
-from vertebra.framework.queues import QueueConfig, QueueService, TaskDef
-from vertebra.storage import SyncObjectStore
+from vertebra import TypeDependency, Vertebra, post
+from vertebra.framework.queues import (
+    QueueBackendSettings,
+    QueuePlugin,
+    QueueService,
+    task,
+)
+from vertebra.framework.storage import StoragePlugin
+from vertebra.storage import AsyncObjectStore, MemoryConfig
 
 
+@task(name="jobs.process")
 async def process_item(item_id: int) -> int:
     return item_id
 
 
 @pytest.mark.anyio
 async def test_memory_queue_and_storage() -> None:
-    store = SyncObjectStore.from_memory(namespace="test-uploads")
-    store.put("items/7.json", b'{"item_id": 7}')
-    assert store.get("items/7.json") == b'{"item_id": 7}'
+    app = Vertebra(
+        plugins=[
+            StoragePlugin({"uploads": MemoryConfig(namespace="test-uploads")}),
+            QueuePlugin(
+                QueueBackendSettings(kind="memory"),
+                tasks=[process_item],
+            ),
+        ],
+    )
 
-    queue = QueueService(QueueConfig(backend_url="memory://"))
-    queue.register(TaskDef(name="jobs.process", fn=process_item))
+    @post("/items/{item_id:int}")
+    async def upload_item(
+        item_id: int,
+        store: TypeDependency[AsyncObjectStore],
+        queue: TypeDependency[QueueService],
+    ) -> str:
+        await store.put(f"items/{item_id}.json", b'{"ok": true}')
+        env = await queue.enqueue("jobs.process", item_id=item_id)
+        return env.task_name
+
+    assert app.app_di_context is not None
+    store = app.app_di_context.solve_sync(AsyncObjectStore)
+    queue = app.app_di_context.solve_sync(QueueService)
     try:
+        await store.put("items/7.json", b'{"item_id": 7}')
+        assert await store.get("items/7.json") == b'{"item_id": 7}'
         env = await queue.enqueue("jobs.process", item_id=7)
         assert env.task_name == "jobs.process"
     finally:
-        await queue.close()
+        await app.shutdown()
 ```
 
 ## In-Memory Backends for Fast Tests

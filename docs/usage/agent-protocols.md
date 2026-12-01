@@ -13,22 +13,24 @@ Expose typed Python functions, prompt templates, resources, and `SKILL.md` bundl
 
 ## Registering Tools, Prompts & Resources
 
-Decorate typed Python tools with `@tool()` and register them on a
-`ToolRegistry`. Use `PromptEntry` and `ResourceEntry` for prompts and
-resources. Tool JSON Schemas compile once at registration time.
+Decorate typed Python tools with `@tool()`, wrap prompts and resources in
+`PromptEntry` and `ResourceEntry`, and pass them directly to
+`AgentPlugin(..., tools=[...])` on `Vertebra(plugins=[...])`. Tool JSON Schemas
+compile once at registration time, and `AgentPlugin` injects `MCPCore`,
+`A2AService`, and `AgentRuntime` into DI.
 
 ```python
+from vertebra import Vertebra
+from vertebra.agent import AgentPlugin, AgentPluginConfig
 from vertebra.agent.core import tool
 from vertebra.agent.mcp import (
+    MCPConfig,
     PromptArgument,
     PromptEntry,
     PromptMessage,
     ResourceEntry,
     TextContent,
-    ToolRegistry,
 )
-
-registry = ToolRegistry()
 
 
 @tool(description="Look up current stock count for a SKU.")
@@ -45,19 +47,29 @@ def list_warehouses() -> str:
     return "us-east, us-west, eu-central"
 
 
-registry.register_tool(check_stock)
-registry.register_prompt(PromptEntry(
-    name="restock_prompt", description="Draft a restock request.",
-    arguments=(
-        PromptArgument(name="sku", required=True),
-        PromptArgument(name="quantity"),
-    ),
-    getter=restock_prompt,
-))
-registry.register_resource(
-    ResourceEntry(
-        uri="inventory://warehouses", name="Warehouses", reader=list_warehouses
-    )
+app = Vertebra(
+    plugins=[
+        AgentPlugin(
+            AgentPluginConfig(mcp=MCPConfig(server_name="inventory")),
+            tools=[
+                check_stock,
+                PromptEntry(
+                    name="restock_prompt",
+                    description="Draft a restock request.",
+                    arguments=(
+                        PromptArgument(name="sku", required=True),
+                        PromptArgument(name="quantity"),
+                    ),
+                    getter=restock_prompt,
+                ),
+                ResourceEntry(
+                    uri="inventory://warehouses",
+                    name="Warehouses",
+                    reader=list_warehouses,
+                ),
+            ],
+        ),
+    ],
 )
 ```
 

@@ -7,15 +7,16 @@ Reference documentation for Vertebra's Python packages, PyO3 extension stubs, th
 | Module / Page | Summary |
 | --- | --- |
 | **[vertebra](vertebra.md)** | Top-level application setup, routing primitives, base `msgspec` schemas, JSON and Msgpack serializers, and core utilities. |
-| **[Framework](framework.md)** | Dependency injection, security guards, OpenAPI and AsyncAPI builders, live state, RPC procedures, channels, email, and cache stores. |
+| **[Framework](framework.md)** | Dependency injection, OpenAPI and AsyncAPI plugins, live state, RPC procedures, channels, email, and cache stores. |
+| **[Security, Passkeys & OAuth](auth.md)** | `SecurityPlugin`, JWT and JWKS verifiers, guards, CSRF, rate limiting, WebAuthn passkeys, OAuth 2.1 / OIDC, and app associations. |
 | **[Task Queues](queues.md)** | Background task queues, retry and dead-letter policies, distributed cron scheduling, and database or cache queue backends. |
 
 ## Server & Runtime
 
 | Module / Page | Summary |
 | --- | --- |
-| **[Server & Workers](server.md)** | Worker poll loops, isolated execution lanes, sharded event loops, ASGI/RSGI/WSGI adapters, GIL audits, and cgroup introspection. |
-| **[Telemetry & Logging](telemetry.md)** | OpenTelemetry span export, GenAI token and cost metrics, database pool and event loop telemetry, SQL trace propagation, and structured logging. |
+| **[Server & Workers](server.md)** | Worker poll loops, isolated execution lanes, sharded event loops, ASGI/RSGI/WSGI adapters, `ZPagesPlugin` diagnostics, GIL audits, and cgroup introspection. |
+| **[Telemetry & Logging](telemetry.md)** | `TelemetryPlugin`, OpenTelemetry span export, GenAI token and cost metrics, database pool and event loop telemetry, SQL trace propagation, and structured logging. |
 | **[Build, Wasm & Supervisor](build-and-wasm.md)** | Build orchestration, schema and client code generation, standalone and onefile packaging, Wasm sandboxes, and process supervision. |
 | **[CLI Reference](cli.md)** | Generated reference for all `vtb` CLI commands, arguments, and options. |
 

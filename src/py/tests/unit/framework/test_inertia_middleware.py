@@ -5,11 +5,15 @@ from typing import Any
 
 import pytest
 
+from vertebra._vertebra import Request, Response
+from vertebra.framework import Vertebra
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.inertia import (
     AsyncInertiaMiddleware,
     DeepMergeProp,
     DeferredProp,
     InertiaConfig,
+    InertiaPlugin,
     InertiaResponse,
     MergeProp,
     OnceProp,
@@ -19,6 +23,7 @@ from vertebra.framework.inertia import (
     inertia,
 )
 from vertebra.framework.ssr import AsyncSSRClient, SSRConfig, SSRResult, SyncSSRClient
+from vertebra.server._dispatch import _materialize_response, compile_handler_spec
 from vertebra.utils.serializers import decode_json
 
 
@@ -756,3 +761,91 @@ async def test_async_inertia_v3_protocol_props_headers_and_resets() -> None:
     assert "stats" not in except_page["props"]
     assert "deferredProps" not in except_page
     assert "onceProps" not in except_page
+
+
+@pytest.mark.anyio
+async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_vertebra_routes() -> None:
+    """InertiaPlugin automatically negotiates InertiaResponse returns from sync and async Vertebra route handlers."""
+    plugin = InertiaPlugin(InertiaConfig(version="v2", shared_data={"app": "Vertebra"}))
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/dashboard")
+    def dashboard() -> InertiaResponse:
+        return inertia("Pages/Dashboard", {"count": 3})
+
+    @app.get("/async-dashboard")
+    async def async_dashboard(mw: TypeDependency[AsyncInertiaMiddleware]) -> InertiaResponse:
+        assert mw is plugin.async_middleware
+        return inertia("Pages/AsyncDashboard", {"ready": True})
+
+    assert app.plugins.get(InertiaPlugin) is plugin
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(InertiaConfig).version == "v2"
+    assert app.app_di_context.solve_sync(SyncInertiaMiddleware) is plugin.sync_middleware
+    assert app.app_di_context.solve_sync(AsyncInertiaMiddleware) is plugin.async_middleware
+
+    dash_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/dashboard")
+    dash_spec = compile_handler_spec(app._handlers[dash_id])
+
+    html_resp = _materialize_response(
+        dash_spec.invoker(Request.from_parts("GET", "/dashboard", b"")),
+        1,
+        Response,
+        dash_spec.status_code,
+    )
+    html_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in html_resp.headers}
+    assert html_resp.status == 200
+    assert html_header_map["content-type"] == "text/html; charset=utf-8"
+    assert b'data-page="app"' in bytes(html_resp.body)
+    assert b"Pages/Dashboard" in bytes(html_resp.body)
+
+    json_resp = _materialize_response(
+        dash_spec.invoker(
+            Request.from_parts(
+                "GET",
+                "/dashboard",
+                b"",
+                headers=[("x-inertia", "true"), ("x-inertia-version", "v2")],
+            )
+        ),
+        2,
+        Response,
+        dash_spec.status_code,
+    )
+    json_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in json_resp.headers}
+    assert json_resp.status == 200
+    assert json_header_map["x-inertia"] == "true"
+    page_doc = decode_json(bytes(json_resp.body))
+    assert page_doc["component"] == "Pages/Dashboard"
+    assert page_doc["props"] == {"app": "Vertebra", "count": 3}
+
+    conflict_resp = _materialize_response(
+        dash_spec.invoker(
+            Request.from_parts(
+                "GET",
+                "/dashboard",
+                b"",
+                headers=[("x-inertia", "true"), ("x-inertia-version", "v1")],
+            )
+        ),
+        3,
+        Response,
+        dash_spec.status_code,
+    )
+    conflict_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in conflict_resp.headers}
+    assert conflict_resp.status == 409
+    assert conflict_header_map["x-inertia-location"] == "/dashboard"
+
+    async_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/async-dashboard")
+    async_spec = compile_handler_spec(app._handlers[async_id])
+    async_raw = await async_spec.invoker(
+        Request.from_parts(
+            "GET",
+            "/async-dashboard",
+            b"",
+            headers=[("x-inertia", "true"), ("x-inertia-version", "v2")],
+        )
+    )
+    async_resp = _materialize_response(async_raw, 4, Response, async_spec.status_code)
+    assert async_resp.status == 200
+    assert decode_json(bytes(async_resp.body))["component"] == "Pages/AsyncDashboard"

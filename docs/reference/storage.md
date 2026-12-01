@@ -37,6 +37,21 @@ Construct a store from a URI or configuration with `SyncObjectStore(target, *, o
       heading_level: 3
       members: false
 
+::: vertebra.framework.storage.StoragePlugin
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.framework.storage.SyncStorageRegistry
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.framework.storage.AsyncStorageRegistry
+    options:
+      heading_level: 4
+      members: false
+
 ## Backend configurations
 
 All configurations are frozen `msgspec.Struct` types. `GCSConfig.sync_token_cache()` and `GCSConfig.async_token_cache()` build a shared token cache for the configured identity.

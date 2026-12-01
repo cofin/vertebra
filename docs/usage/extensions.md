@@ -4,9 +4,29 @@
 
 Install the frameworks and libraries your app uses; Vertebra has no extras for them:
 
-```bash
-uv add vertebra-core sqlspec advanced-alchemy
-```
+=== "uv"
+
+    ```bash
+    uv add vertebra-core sqlspec advanced-alchemy
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install vertebra-core sqlspec advanced-alchemy
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add vertebra-core sqlspec advanced-alchemy
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add vertebra-core sqlspec advanced-alchemy
+    ```
 
 ## Litestar Integration
 
@@ -183,12 +203,14 @@ CHANNEL_LAYERS = {
 
 ## gRPC Services
 
-`GrpcServiceRegistry` and `@grpc_method` route HTTP/2 gRPC requests to typed Python handlers across unary, server-streaming, client-streaming, and bidirectional-streaming RPCs. `ProtobufSchemaGenerator` generates `.proto` definitions from your msgspec models:
+Register `GrpcPlugin` on `Vertebra(plugins=[...])` to wire `@grpc_method` handlers into `GrpcServiceRegistry`, inject `TypeDependency[GrpcServiceRegistry]`, and optionally mount the ASGI gRPC dispatcher under a prefix. `ProtobufSchemaGenerator` generates `.proto` definitions from your msgspec models:
 
 ```python
 import msgspec
+from vertebra import TypeDependency, Vertebra, get
 from vertebra.extensions.grpc import (
     GrpcContext,
+    GrpcPlugin,
     GrpcServiceRegistry,
     ProtobufSchemaGenerator,
     grpc_method,
@@ -204,17 +226,24 @@ class LookupReply(msgspec.Struct):
     available: int
 
 
-registry = GrpcServiceRegistry()
-
-
 @grpc_method(service="Inventory", package="inventory", name="Lookup")
 async def lookup(request: LookupRequest, ctx: GrpcContext) -> LookupReply:
+    _ = ctx
     return LookupReply(sku=request.sku, available=42)
 
 
-registry.register(lookup)
-schema_gen = ProtobufSchemaGenerator(package="inventory")
-proto_source = schema_gen.generate_from_registry(registry)
+@get("/proto")
+def export_proto(
+    registry: TypeDependency[GrpcServiceRegistry],
+) -> dict[str, str]:
+    schema_gen = ProtobufSchemaGenerator(package="inventory")
+    return {"proto": schema_gen.generate_from_registry(registry)}
+
+
+app = Vertebra(
+    route_handlers=[export_proto],
+    plugins=[GrpcPlugin(handlers=[lookup])],
+)
 ```
 
 ### Native gRPC routes
@@ -222,7 +251,7 @@ proto_source = schema_gen.generate_from_registry(registry)
 `grpc_unary_route` and `grpc_stream_route` serve protobuf methods from native routes. The endpoint decodes one
 Length-Prefixed request message with the protobuf class's `FromString`, calls your coroutine or async iterator,
 and returns a `GrpcResponseStream`. Rust frames each reply message and sends the response headers and the
-`grpc-status` trailers, so Python handles only serialized bytes.
+`grpc-status` trailers, so Python handles only serialized bytes. Pass native gRPC routes directly to `GrpcPlugin(routes=[...])`:
 
 ```python
 from collections.abc import AsyncIterator
@@ -231,24 +260,36 @@ from google.protobuf.wrappers_pb2 import StringValue
 
 from vertebra import Vertebra
 from vertebra._vertebra import Request
-from vertebra.extensions.grpc import GrpcError, GrpcStatus
+from vertebra.extensions.grpc import GrpcError, GrpcPlugin, GrpcStatus
 from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
 
 
 async def echo(message: StringValue, request: Request) -> bytes:
+    _ = request
     if not message.value:
         raise GrpcError(GrpcStatus.INVALID_ARGUMENT, "value is required")
     return StringValue(value=message.value.upper()).SerializeToString()
 
 
-async def count(message: StringValue, request: Request) -> AsyncIterator[bytes]:
+async def count(
+    message: StringValue,
+    request: Request,
+) -> AsyncIterator[bytes]:
+    _ = request
     for index in range(3):
         yield StringValue(value=f"{message.value}-{index}").SerializeToString()
 
 
-app = Vertebra()
-app.add_route(grpc_unary_route("/echo.Echo/Say", StringValue, echo))
-app.add_route(grpc_stream_route("/echo.Echo/Count", StringValue, count))
+app = Vertebra(
+    plugins=[
+        GrpcPlugin(
+            routes=[
+                grpc_unary_route("/echo.Echo/Say", StringValue, echo),
+                grpc_stream_route("/echo.Echo/Count", StringValue, count),
+            ]
+        ),
+    ],
+)
 ```
 
 | Outcome | Trailers |
@@ -278,7 +319,7 @@ Extend Oracle APEX applications incrementally with `vertebra.extensions.apex` an
 ![Shared-memory connection broker](../assets/diagrams/shm-broker-light.svg#only-light)
 ![Shared-memory connection broker](../assets/diagrams/shm-broker-dark.svg#only-dark)
 
-- **Attaching workers**: Workers attach by shared-memory name or over an authenticated Unix domain socket using `VERTEBRA_BROKER_SECRET`.
+- **Attaching workers**: Register `BrokerPlugin(BrokerConfig(...))` on `Vertebra(plugins=[...])` (alongside `ZPagesPlugin` when exposing `/brokerz` metrics); workers attach by shared-memory name or over an authenticated Unix domain socket using `VERTEBRA_BROKER_SECRET`.
 - **Supervision and recovery**: `vtb run` creates the broker and hands it to every worker it starts; nothing else needs to run. If a worker crashes or a check-in fails, the broker quarantines the slot, rolls back the server transaction, disposes the dirty connection, and raises `LeaseQuarantinedError`. Inspect pool health on the `/brokerz` diagnostics page.
 - **SQLAlchemy and Advanced Alchemy**: Pass `SyncBrokerPool` (or its async variant) and `broker_creator` to engine creation, or pass a transport to your Advanced Alchemy config factory.
 

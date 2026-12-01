@@ -1,32 +1,137 @@
-# Passkeys and OAuth for native webviews
+# Passkeys, OAuth, and App Associations
 
-Use `vertebra.framework.auth.passkeys` for WebAuthn and
-`vertebra.framework.auth.oauth` for the authorization-code flow. Both produce
-Vertebra principals or verified identities. Your application owns account linking,
-recovery, role assignment, and the session or token it issues.
+Use `PasskeyPlugin`, `OAuthPlugin`, and `AppAssociationsPlugin` from
+`vertebra.framework.auth` to register WebAuthn ceremonies, OAuth 2.1 / OIDC
+authorization-code flows, and Apple / Android well-known association manifests
+on `Vertebra(plugins=[...])`. All three plugins publish typed dependencies for
+route handlers and wire store or HTTP client cleanup into `Vertebra.shutdown()`.
+Your application owns account linking, recovery, role assignment, and the
+session cookie or token it issues.
+
+Install the optional extras needed for WebAuthn and OIDC signature verification:
+
+=== "uv"
+
+    ```bash
+    uv add "vertebra-core[passkeys,iap]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "vertebra-core[passkeys,iap]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "vertebra-core[passkeys,iap]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "vertebra-core[passkeys,iap]"
+    ```
 
 ## Passkey registration and sign-in
 
-Install `vertebra-core[passkeys]` and configure a relying-party domain and exact
-origins. A related HTTPS origin can serve the browser ceremony. Android native
-credentials use `android:apk-key-hash:` followed by the unpadded base64url encoding
-of the app signing certificate's 32-byte SHA-256 fingerprint. Apple uses the
-associated relying-party domain.
+Configure `PasskeyPlugin` with a relying-party domain and exact origins, then
+inject `TypeDependency[PasskeyService]` into ceremony routes. A related HTTPS
+origin can serve the browser ceremony. Android native credentials use
+`android:apk-key-hash:` followed by the unpadded base64url encoding of the app
+signing certificate's 32-byte SHA-256 fingerprint. Apple uses the associated
+relying-party domain.
 
 ```python
-from vertebra.framework.auth.passkeys import (
+from typing import Any
+
+from vertebra import FromHeader, JSONBody, TypeDependency, Vertebra, post
+from vertebra.framework.auth import (
+    PasskeyAssertion,
     PasskeyConfig,
     PasskeyMemoryStore,
+    PasskeyPlugin,
+    PasskeyRegistrationCredential,
     PasskeyService,
 )
+from vertebra.framework.security import (
+    Principal,
+    SecurityPlugin,
+    requires_role,
+)
 
-passkeys = PasskeyService(
-    PasskeyConfig(
-        rp_id="login.example.com",
-        rp_name="Inventory",
-        origins=("https://login.example.com",),
-    ),
-    PasskeyMemoryStore(),
+
+@post("/auth/passkeys/register/begin", guards=[requires_role("member")])
+async def begin_register(
+    principal: TypeDependency[Principal],
+    passkeys: TypeDependency[PasskeyService],
+    session_id: FromHeader[str],
+) -> dict[str, Any]:
+    ceremony = await passkeys.begin_registration(
+        principal,
+        "https://login.example.com",
+        binding=session_id,
+        user_name=principal.subject,
+    )
+    return {"challengeId": ceremony.challenge_id, "publicKey": ceremony.options}
+
+
+@post("/auth/passkeys/register/finish", guards=[requires_role("member")])
+async def finish_register(
+    principal: TypeDependency[Principal],
+    passkeys: TypeDependency[PasskeyService],
+    session_id: FromHeader[str],
+    credential: JSONBody[PasskeyRegistrationCredential],
+) -> dict[str, str]:
+    record = await passkeys.finish_registration(
+        principal,
+        credential,
+        ceremony_id=session_id,
+        binding=session_id,
+    )
+    return {"credentialId": record.credential_id}
+
+
+@post("/auth/passkeys/login/begin")
+async def begin_login(
+    passkeys: TypeDependency[PasskeyService],
+    login_tx: FromHeader[str],
+) -> dict[str, Any]:
+    ceremony = await passkeys.begin_authentication(
+        "https://login.example.com",
+        binding=login_tx,
+    )
+    return {"challengeId": ceremony.challenge_id, "publicKey": ceremony.options}
+
+
+@post("/auth/passkeys/login/finish")
+async def finish_login(
+    passkeys: TypeDependency[PasskeyService],
+    login_tx: FromHeader[str],
+    assertion: JSONBody[PasskeyAssertion],
+) -> dict[str, str]:
+    verified = await passkeys.finish_authentication(
+        assertion,
+        ceremony_id=login_tx,
+        binding=login_tx,
+    )
+    return {"subject": verified.subject}
+
+
+app = Vertebra(
+    route_handlers=[begin_register, finish_register, begin_login, finish_login],
+    plugins=[
+        SecurityPlugin(),
+        PasskeyPlugin(
+            PasskeyConfig(
+                rp_id="login.example.com",
+                rp_name="Inventory",
+                origins=("https://login.example.com",),
+            ),
+            PasskeyMemoryStore(),
+        ),
+    ],
 )
 ```
 
@@ -62,36 +167,98 @@ read and delete leaves a replay window across workers.
 
 ## OAuth and OpenID Connect
 
-Install `vertebra-core[iap]` for OIDC signature verification. Requests use the
-native HTTP client, and `OAuthClient(client=...)` accepts any `AsyncHttpRequester`. Register the allowed callback addresses with both the provider
-and `OAuthProvider`. Google and custom OIDC use issuer discovery and JWKS.
-GitHub and Discord read the authenticated provider profile. The Apple native
-profile uses the provider's confidential HTTPS `form_post` callback.
+Configure `OAuthPlugin` with your `OAuthProvider` definitions and session
+issuer, then inject `TypeDependency[OAuthClient]` into login and callback
+routes. Outbound discovery and token requests use the native HTTP client, and
+`OAuthPlugin(..., http_client=...)` accepts any `AsyncHttpRequester`. Register
+the allowed callback addresses with both the provider and `OAuthProvider`.
+Google and custom OIDC use issuer discovery and JWKS. GitHub and Discord read
+the authenticated provider profile. The Apple native profile uses the
+provider's confidential HTTPS `form_post` callback.
 
 ```python
-from vertebra.framework.auth.oauth import (
+import os
+
+from vertebra import FromHeader, TypeDependency, Vertebra, get
+from vertebra._vertebra import Request
+from vertebra.framework.auth import (
     MemoryOAuthTransactionStore,
+    OAuthCallback,
     OAuthClient,
+    OAuthContext,
+    OAuthIdentity,
+    OAuthPlugin,
     OAuthProvider,
 )
 
-oauth = OAuthClient(
-    {
-        "google": OAuthProvider.google(
-            "registered-client-id",
-            ("https://login.example.com/oauth/google/callback",),
-            client_secret=load_google_secret,
+
+def load_google_secret() -> str:
+    return os.environ["GOOGLE_OAUTH_CLIENT_SECRET"]
+
+
+async def issue_application_session(
+    identity: OAuthIdentity,
+    context: OAuthContext,
+) -> dict[str, str]:
+    return {
+        "issuer": identity.issuer,
+        "subject": identity.subject,
+        "binding": context.binding,
+    }
+
+
+@get("/oauth/google/start")
+async def start_google_oauth(
+    oauth: TypeDependency[OAuthClient[dict[str, str]]],
+    login_tx: FromHeader[str],
+) -> dict[str, str]:
+    started = await oauth.begin(
+        "google",
+        OAuthContext(binding=login_tx),
+        redirect_uri="https://login.example.com/oauth/google/callback",
+    )
+    return {"authorization_url": started.authorization_url}
+
+
+@get("/oauth/google/callback")
+async def finish_google_oauth(
+    request: Request,
+    oauth: TypeDependency[OAuthClient[dict[str, str]]],
+    login_tx: FromHeader[str],
+) -> dict[str, str | None]:
+    callback_url = (
+        f"https://login.example.com{request.path}?{request.raw_query.decode()}"
+    )
+    completion = await oauth.complete(
+        "google",
+        OAuthCallback.parse(callback_url),
+        OAuthContext(binding=login_tx),
+    )
+    return {"session": str(completion.session)}
+
+
+app = Vertebra(
+    route_handlers=[start_google_oauth, finish_google_oauth],
+    plugins=[
+        OAuthPlugin(
+            {
+                "google": OAuthProvider.google(
+                    "registered-client-id",
+                    ("https://login.example.com/oauth/google/callback",),
+                    client_secret=load_google_secret,
+                ),
+            },
+            issue_session=issue_application_session,
+            store=MemoryOAuthTransactionStore(),
         ),
-    },
-    MemoryOAuthTransactionStore(),
-    issue_application_session,
+    ],
 )
 ```
 
 The session issuer receives the verified `OAuthIdentity` and the trusted
 `OAuthContext`. Resolve accounts by `(identity.issuer, identity.subject)`,
 assign local permissions, and issue the application's own cookie or token.
-Close the client with `await oauth.aclose()` during application shutdown.
+`OAuthPlugin` registers `oauth.aclose` on `Vertebra.shutdown()` automatically.
 
 Call `oauth.begin("google", context, redirect_uri=...)` and redirect to its
 authorization URL. Bind `context` to a trusted initiation transaction such as
@@ -119,22 +286,41 @@ identifier in the authorization response.
 
 ## Publish native associations
 
-Mount `AppAssociations` on the HTTPS app that serves the relying-party domain.
+Register `AppAssociationsPlugin` on the HTTPS app that serves the relying-party
+domain. On native `Vertebra` apps, the plugin registers both sync routes and
+Rust ingress discovery documents with ETags for
+`/.well-known/apple-app-site-association` and `/.well-known/assetlinks.json`.
 
 ```python
+from vertebra import Vertebra
 from vertebra.framework.auth import (
-    AppleAppAssociation,
+    AndroidAppAssociation,
     AppAssociations,
-    mount_app_associations,
+    AppAssociationsPlugin,
+    AppleAppAssociation,
 )
 
-mount_app_associations(
-    app,
-    AppAssociations(apple=(
-        AppleAppAssociation(
-            team_id="ABCDE12345", bundle_id="com.example.inventory",
+app = Vertebra(
+    plugins=[
+        AppAssociationsPlugin(
+            AppAssociations(
+                apple=(
+                    AppleAppAssociation(
+                        team_id="ABCDE12345",
+                        bundle_id="com.example.inventory",
+                        link_paths=("/oauth/*",),
+                    ),
+                ),
+                android=(
+                    AndroidAppAssociation(
+                        package_name="com.example.inventory",
+                        sha256_cert_fingerprints=("AA:" * 31 + "BB",),
+                        handle_all_urls=True,
+                    ),
+                ),
+            )
         ),
-    )),
+    ],
 )
 ```
 

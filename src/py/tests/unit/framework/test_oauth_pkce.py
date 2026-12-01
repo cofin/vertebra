@@ -20,7 +20,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from vertebra._vertebra import HttpResponse
-from vertebra.framework.auth import oauth
+from vertebra.framework import Vertebra
+from vertebra.framework.auth import OAuthPlugin, oauth
 from vertebra.framework.auth.oauth import (
     MemoryOAuthTransactionStore,
     OAuthCallback,
@@ -32,6 +33,7 @@ from vertebra.framework.auth.oauth import (
     OAuthProvider,
     OAuthTransaction,
 )
+from vertebra.framework.di import TypeDependency
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -719,3 +721,65 @@ async def test_auth_store_can_serialize_state_and_metric_labels_are_bounded(
         {"ceremony": "callback", "outcome": "rejected"},
         {"ceremony": "callback", "outcome": "success"},
     ]
+
+
+async def test_oauth_plugin_wires_state_di_and_shutdown_aclose() -> None:
+    """OAuthPlugin registers OAuthClient in state and DI, completes PKCE ceremonies, and closes on shutdown."""
+    fixture = _IssuerFixture()
+    closed = False
+
+    class _TrackedTransport:
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+            body: Buffer | None = None,
+            timeout_s: float | None = None,
+        ) -> HttpResponse:
+            _ = timeout_s
+            header_dict = dict(headers) if headers is not None else None
+            raw_body = bytes(body) if body is not None else None
+            return await fixture.transport.request(method, url, headers=header_dict, body=raw_body)
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    plugin = OAuthPlugin(
+        {"test": _issuer()},
+        store=MemoryOAuthTransactionStore(),
+        issue_session=fixture.issue,
+        http_client=_TrackedTransport(),
+    )
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/oauth/providers")
+    def list_providers(client: TypeDependency[OAuthClient[Any]]) -> list[str]:
+        return list(client.providers.keys())
+
+    assert app.plugins.get(OAuthPlugin) is plugin
+    assert app.state["oauth"] is plugin.client
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(OAuthClient) is plugin.client
+    assert app.app_di_context.solve_sync("oauth") is plugin.client
+    assert plugin.client.providers["test"].issuer == _ISSUER
+    assert isinstance(plugin.client.store, MemoryOAuthTransactionStore)
+
+    start = await plugin.client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)
+    query = _params(start.authorization_url)
+    fixture.nonce = query["nonce"]
+    callback = _query_callback(_REDIRECT, code="plugin-code", state=query["state"], iss=_ISSUER)
+    completed = await plugin.client.complete("test", callback, _CONTEXT)
+    assert completed.session == "app-session"
+
+    await app.shutdown()
+    assert closed is False
+
+    owned_plugin = OAuthPlugin({"test": _issuer()}, issue_session=fixture.issue)
+    owned_app = Vertebra(plugins=[owned_plugin])
+    owned_client = owned_plugin.client._client()
+    assert owned_plugin.client._http is owned_client
+    await owned_app.shutdown()
+    assert owned_plugin.client._http is None

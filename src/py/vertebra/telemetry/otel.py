@@ -79,6 +79,11 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
         """Bind ctx as the active W3C trace context for the current execution context."""
         return _ACTIVE_TRACE_CTX.set(ctx)
 
+    @staticmethod
+    def reset_current(token: Token[TraceContext | None]) -> None:
+        """Restore the active W3C trace context to a previously captured token."""
+        _ACTIVE_TRACE_CTX.reset(token)
+
     def new_child(self) -> TraceContext:
         """Create a child span context sharing trace_id."""
         return TraceContext(

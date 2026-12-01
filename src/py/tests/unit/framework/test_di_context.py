@@ -9,9 +9,11 @@ import time
 from collections.abc import AsyncGenerator, Generator
 from typing import Annotated, Any
 
+import msgspec
 import pytest
 
 import vertebra.framework.di as di_pkg
+from vertebra.framework._plugins import MsgspecDIPlugin
 from vertebra.framework.di import (
     Dependency,
     DependencyKey,
@@ -943,3 +945,74 @@ async def test_teardown_replacement_exception_and_direct_aclose_with_exc() -> No
     await direct_ctx.aclose(ValueError("direct"))
     await direct_ctx.aclose(ValueError("ignored-second-close"))
     assert events == ["B_value", "A_value"]
+
+
+class OptionalSeedCarrier(msgspec.Struct):
+    """Sample msgspec.Struct depending on an optional seed and a default_factory field."""
+
+    principal: SamplePrincipal | None = None
+    tags: list[str] = msgspec.field(default_factory=list)
+
+
+@pytest.mark.parametrize("supply_seed", [False, True])
+@pytest.mark.anyio
+async def test_optional_and_defaulted_seed_resolution_across_sync_async_and_fast(supply_seed: bool) -> None:
+    """Optional and defaulted seed parameters fall back cleanly when absent from an active scope."""
+    fallback = SamplePrincipal("fallback-token")
+
+    def read_optional_default(principal: SamplePrincipal | None = None) -> str:
+        return principal.token if principal is not None else "anonymous"
+
+    def read_optional_no_default(principal: SamplePrincipal | None) -> str:
+        return principal.token if principal is not None else "anonymous-union"
+
+    def read_default_non_none(principal: SamplePrincipal = fallback) -> str:
+        return principal.token
+
+    def read_type_dep_optional(principal: TypeDependency[SamplePrincipal | None] = None) -> str:
+        return principal.token if principal is not None else "anonymous-marker"
+
+    registry = DIRegistry(di_plugins=(MsgspecDIPlugin(),))
+    registry.register_seed(SamplePrincipal, scope="request")
+    registry.register_many(
+        [
+            provide(read_optional_default, key="opt_default", scope="handler"),
+            provide(read_optional_no_default, key="opt_union", scope="handler"),
+            provide(read_default_non_none, key="default_fallback", scope="handler"),
+            provide(read_type_dep_optional, key="opt_marker", scope="handler"),
+            provide(OptionalSeedCarrier, key=OptionalSeedCarrier, scope="handler"),
+        ]
+    )
+    registry.freeze()
+
+    provided = SamplePrincipal("live-token")
+    seeds: dict[DependencyKey, Any] | None = {SamplePrincipal: provided} if supply_seed else None
+
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx, seeds=seeds) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx) as hdl_ctx,
+    ):
+        expected_opt = "live-token" if supply_seed else "anonymous"
+        expected_union = "live-token" if supply_seed else "anonymous-union"
+        expected_fallback = "live-token" if supply_seed else "fallback-token"
+        expected_marker = "live-token" if supply_seed else "anonymous-marker"
+
+        assert hdl_ctx.solve_sync("opt_default") == expected_opt
+        assert await hdl_ctx.solve("opt_default") == expected_opt
+        assert hdl_ctx.solve_sync("opt_union") == expected_union
+        assert await hdl_ctx.solve("opt_union") == expected_union
+        assert hdl_ctx.solve_sync("default_fallback") == expected_fallback
+        assert await hdl_ctx.solve("default_fallback") == expected_fallback
+        assert hdl_ctx.solve_sync("opt_marker") == expected_marker
+        assert await hdl_ctx.solve("opt_marker") == expected_marker
+
+        carrier = await hdl_ctx.solve(OptionalSeedCarrier)
+        assert carrier.principal is (provided if supply_seed else None)
+        assert carrier.tags == []
+
+        fast_val = DIContext.solve_sync_fast(registry, 2, "opt_default", parent=req_ctx)
+        assert fast_val == expected_opt
+        fast_carrier = DIContext.solve_sync_fast(registry, 2, OptionalSeedCarrier, parent=req_ctx)
+        assert fast_carrier.principal is (provided if supply_seed else None)
+        assert fast_carrier.tags == []

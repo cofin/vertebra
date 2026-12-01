@@ -87,6 +87,10 @@ class DatabasePlugin(InitPlugin):
         app_config.state[self._state_key] = self._registry
         app_config.state["database_plugin"] = self
         app_config.dependencies.setdefault(
+            DatabaseRegistry,
+            Provider.value(self._registry, key=DatabaseRegistry, scope="app"),
+        )
+        app_config.dependencies.setdefault(
             "db_registry",
             Provider.value(self._registry, key="db_registry", scope="app"),
         )

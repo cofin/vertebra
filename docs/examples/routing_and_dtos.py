@@ -6,9 +6,15 @@ from hmac import compare_digest
 
 import msgspec
 
-from vertebra import Controller, JSONBody, NamedDependency, Provider, Router, Vertebra, get, post
+from vertebra import Controller, JSONBody, Provider, Router, TypeDependency, Vertebra, get, post
 from vertebra._vertebra import Request
-from vertebra.framework.security import Principal, requires_role, requires_scope
+from vertebra.framework.security import (
+    Principal,
+    SecurityContext,
+    SecurityPlugin,
+    requires_role,
+    requires_scope,
+)
 
 
 class CreateItemRequest(msgspec.Struct):
@@ -42,16 +48,16 @@ class ItemController(Controller):
     """Group inventory routes under a common path and provider."""
 
     path = "/items"
-    dependencies = {"inventory": Provider(InventoryService, scope="app")}
+    dependencies = {InventoryService: Provider(InventoryService, scope="app")}
 
     @get("/{item_id:int}")
-    async def get_item(self, item_id: int, inventory: NamedDependency[InventoryService]) -> ItemResponse:
+    async def get_item(self, item_id: int, inventory: TypeDependency[InventoryService]) -> ItemResponse:
         """Return an item by ID."""
         return inventory.fetch(item_id)
 
     @post("/", status_code=201, guards=[requires_scope("inventory:write")])
     async def create_item(
-        self, body: JSONBody[CreateItemRequest], inventory: NamedDependency[InventoryService]
+        self, body: JSONBody[CreateItemRequest], inventory: TypeDependency[InventoryService]
     ) -> ItemResponse:
         """Register an inventory item."""
         return inventory.register(body)
@@ -67,23 +73,24 @@ def create_app(token: str | None = None) -> Vertebra:
     """Assemble a fresh app using the local inventory credential."""
     secret = token if token is not None else os.environ.get("VERTEBRA_INVENTORY_TOKEN", "")
 
-    def provide_principal(request: Request) -> Principal | None:
-        """Authenticate the local bearer token and supply the inventory principal."""
+    def provide_security_context(request: Request) -> SecurityContext:
+        """Authenticate the local bearer token and supply the inventory security context."""
         authorization = request.headers.get("authorization") or ""
         scheme, _, supplied = authorization.partition(" ")
+        principal: Principal | None = None
         if secret and scheme.lower() == "bearer" and compare_digest(supplied.encode(), secret.encode()):
-            return Principal(
+            principal = Principal(
                 subject="local-inventory",
                 roles=frozenset({"inventory"}),
                 scopes=frozenset({"inventory:write"}),
             )
-        return None
+        return SecurityContext(principal=principal)
 
     version = Router(prefix="/v1", route_handlers=[ItemController])
     api = Router(prefix="/api", route_handlers=[version], guards=[requires_role("inventory")])
     return Vertebra(
         route_handlers=[health, api],
-        dependencies={"principal": Provider(provide_principal, scope="request")},
+        plugins=[SecurityPlugin(security_context_provider=provide_security_context)],
     )
 
 

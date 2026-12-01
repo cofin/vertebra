@@ -8,9 +8,29 @@ See the focused guides for [Cloud SQL & AlloyDB Dialers](cloud-dialers.md), [RLS
 
 Core database configuration contracts ship in `vertebra-core`. Install only the engine extras you need:
 
-```bash
-uv add "vertebra-core[postgres]"
-```
+=== "uv"
+
+    ```bash
+    uv add "vertebra-core[postgres]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "vertebra-core[postgres]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "vertebra-core[postgres]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "vertebra-core[postgres]"
+    ```
 
 Available extras cover PostgreSQL (`postgres`), MySQL (`mysql`), SQL Server (`mssql`), Oracle (`oracle`), SQLite (`sqlite`), DuckDB (`duckdb`), BigQuery (`bigquery`), Spanner (`spanner`), Redis (`redis`), and Valkey (`valkey`), plus optional SQLAlchemy dialect add-ons (`sqlalchemy-duckdb` and `sqlalchemy-gcp`).
 
@@ -93,9 +113,45 @@ DB-API exception names alias the driver exception classes directly, so specific 
 
 BigQuery, Spanner, and Spangres manage transactions at statement or RPC boundaries. Passing `autocommit=False` to a DB-API connection for those engines raises `NotSupportedError`.
 
-## SQLSpec & Litestar Integration
+## Native `DatabasePlugin` & SQLSpec Integration
 
-Pass an adapter config to `create_sqlspec_plugin` to wire connection pooling, statement caching, and dependency injection into Litestar:
+On a `Vertebra` application, register `DatabasePlugin` to configure named driver aliases in `DatabaseRegistry`, inject `TypeDependency[DatabaseRegistry]` or `"db_driver"` into route handlers, and close all pooled drivers on `Vertebra.shutdown()`:
+
+```python
+from typing import Any
+
+from vertebra import NamedDependency, TypeDependency, Vertebra, get
+from vertebra.db import DatabaseRegistry
+from vertebra.db.adapters.sqlite import SQLiteConfig
+from vertebra.framework.database import DatabasePlugin
+
+
+@get("/items/{item_id:int}")
+def get_item(
+    item_id: int,
+    registry: TypeDependency[DatabaseRegistry],
+    db_driver: NamedDependency[Any],
+) -> dict[str, Any]:
+    _ = registry
+    row = db_driver.select_one(
+        "SELECT id, name FROM items WHERE id = ?",
+        (item_id,),
+    )
+    return dict(row)
+
+
+app = Vertebra(
+    route_handlers=[get_item],
+    plugins=[
+        DatabasePlugin(
+            {"default": SQLiteConfig(path=":memory:")},
+            sync=True,
+        ),
+    ],
+)
+```
+
+For Litestar applications, pass an adapter config to `create_sqlspec_plugin` to wire connection pooling, statement caching, and dependency injection:
 
 ```python
 from litestar import Litestar, get

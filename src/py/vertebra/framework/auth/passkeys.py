@@ -1,8 +1,11 @@
 """WebAuthn ceremonies with application-owned challenge and credential storage."""
 
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
+import inspect
 import re
 import secrets
 import threading
@@ -10,16 +13,21 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from functools import partial, wraps
-from typing import Annotated, Any, Concatenate, Literal, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Concatenate, Literal, Protocol
 from urllib.parse import urlsplit
 
 import msgspec
 from anyio import to_thread
 
 from vertebra.framework._expiry import ExpiringStore
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.framework.security import Principal
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
+
+if TYPE_CHECKING:
+    from vertebra.framework._config import AppConfig
 
 __all__ = (
     "PasskeyAssertion",
@@ -30,6 +38,7 @@ __all__ = (
     "PasskeyCredential",
     "PasskeyError",
     "PasskeyMemoryStore",
+    "PasskeyPlugin",
     "PasskeyRegistrationCredential",
     "PasskeyRegistrationResponse",
     "PasskeyRegistrationStart",
@@ -50,7 +59,7 @@ class PasskeyError(ValueError):
     """Raised when a WebAuthn ceremony cannot be completed."""
 
 
-class PasskeyConfig(msgspec.Struct, frozen=True, kw_only=True):
+class PasskeyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Configure a relying party, exact browser or Android origins, and challenge lifetime."""
 
     rp_id: str
@@ -79,7 +88,9 @@ class PasskeyConfig(msgspec.Struct, frozen=True, kw_only=True):
                 raise ValueError("Passkey origins must be exact origins under the relying party domain")
 
 
-class PasskeyRegistrationResponse(msgspec.Struct, frozen=True, kw_only=True, rename="camel", omit_defaults=True):
+class PasskeyRegistrationResponse(
+    msgspec.Struct, frozen=True, gc=False, kw_only=True, rename="camel", omit_defaults=True
+):
     """Browser or native registration response bytes encoded as base64url."""
 
     client_data_json: _ClientData = msgspec.field(name="clientDataJSON")
@@ -87,7 +98,7 @@ class PasskeyRegistrationResponse(msgspec.Struct, frozen=True, kw_only=True, ren
     transports: tuple[str, ...] = ()
 
 
-class PasskeyRegistrationCredential(msgspec.Struct, frozen=True, kw_only=True, rename="camel"):
+class PasskeyRegistrationCredential(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename="camel"):
     """Registration credential returned by a platform authenticator."""
 
     id: _CredentialID
@@ -96,7 +107,7 @@ class PasskeyRegistrationCredential(msgspec.Struct, frozen=True, kw_only=True, r
     type: Literal["public-key"] = "public-key"
 
 
-class PasskeyAssertionResponse(msgspec.Struct, frozen=True, kw_only=True, rename="camel", omit_defaults=True):
+class PasskeyAssertionResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename="camel", omit_defaults=True):
     """Authenticator assertion with the discoverable credential's opaque user handle."""
 
     client_data_json: _ClientData = msgspec.field(name="clientDataJSON")
@@ -105,7 +116,7 @@ class PasskeyAssertionResponse(msgspec.Struct, frozen=True, kw_only=True, rename
     user_handle: Annotated[str, msgspec.Meta(min_length=2, max_length=86)] | None = None
 
 
-class PasskeyAssertion(msgspec.Struct, frozen=True, kw_only=True, rename="camel"):
+class PasskeyAssertion(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename="camel"):
     """Assertion credential returned by a platform authenticator."""
 
     id: _CredentialID
@@ -114,29 +125,29 @@ class PasskeyAssertion(msgspec.Struct, frozen=True, kw_only=True, rename="camel"
     type: Literal["public-key"] = "public-key"
 
 
-class _RelyingParty(msgspec.Struct, frozen=True):
+class _RelyingParty(msgspec.Struct, frozen=True, gc=False):
     id: str
     name: str
 
 
-class _User(msgspec.Struct, frozen=True, rename="camel"):
+class _User(msgspec.Struct, frozen=True, gc=False, rename="camel"):
     id: str
     name: str
     display_name: str
 
 
-class _Algorithm(msgspec.Struct, frozen=True):
+class _Algorithm(msgspec.Struct, frozen=True, gc=False):
     type: Literal["public-key"]
     alg: int
 
 
-class _Selection(msgspec.Struct, frozen=True, rename="camel"):
+class _Selection(msgspec.Struct, frozen=True, gc=False, rename="camel"):
     resident_key: Literal["required"]
     require_resident_key: Literal[True]
     user_verification: Literal["required"]
 
 
-class _CreationOptions(msgspec.Struct, frozen=True, rename="camel", kw_only=True):
+class _CreationOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw_only=True):
     rp: _RelyingParty
     user: _User
     challenge: str
@@ -146,28 +157,28 @@ class _CreationOptions(msgspec.Struct, frozen=True, rename="camel", kw_only=True
     attestation: Literal["none"]
 
 
-class _RequestOptions(msgspec.Struct, frozen=True, rename="camel", kw_only=True):
+class _RequestOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw_only=True):
     challenge: str
     timeout: int
     rp_id: str
     user_verification: Literal["required"]
 
 
-class PasskeyRegistrationStart(msgspec.Struct, frozen=True, rename="camel"):
+class PasskeyRegistrationStart(msgspec.Struct, frozen=True, gc=False, rename="camel"):
     """Opaque registration transaction ID and platform WebAuthn creation options."""
 
     challenge_id: str
     public_key: _CreationOptions
 
 
-class PasskeyAuthenticationStart(msgspec.Struct, frozen=True, rename="camel"):
+class PasskeyAuthenticationStart(msgspec.Struct, frozen=True, gc=False, rename="camel"):
     """Opaque authentication transaction ID and platform WebAuthn assertion options."""
 
     challenge_id: str
     public_key: _RequestOptions
 
 
-class PasskeyChallenge(msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=True):
+class PasskeyChallenge(msgspec.Struct, frozen=True, gc=False, kw_only=True, repr_omit_defaults=True):
     """Server-side challenge and the trusted context allowed to finish the ceremony."""
 
     challenge_id: str
@@ -182,7 +193,7 @@ class PasskeyChallenge(msgspec.Struct, frozen=True, kw_only=True, repr_omit_defa
     user_handle: bytes | None = None
 
 
-class PasskeyCredential(msgspec.Struct, frozen=True, kw_only=True):
+class PasskeyCredential(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Verified credential and the owner, public key, and counter state to persist."""
 
     id: bytes
@@ -309,14 +320,14 @@ class PasskeyMemoryStore:
 def _record_ceremony[**P, T](
     name: str,
 ) -> Callable[
-    [Callable[Concatenate["PasskeyService", P], Awaitable[T]]],
-    Callable[Concatenate["PasskeyService", P], Awaitable[T]],
+    [Callable[Concatenate[PasskeyService, P], Awaitable[T]]],
+    Callable[Concatenate[PasskeyService, P], Awaitable[T]],
 ]:
     def decorate(
-        operation: Callable[Concatenate["PasskeyService", P], Awaitable[T]],
-    ) -> Callable[Concatenate["PasskeyService", P], Awaitable[T]]:
+        operation: Callable[Concatenate[PasskeyService, P], Awaitable[T]],
+    ) -> Callable[Concatenate[PasskeyService, P], Awaitable[T]]:
         @wraps(operation)
-        async def measured(service: "PasskeyService", /, *args: P.args, **kwargs: P.kwargs) -> T:
+        async def measured(service: PasskeyService, /, *args: P.args, **kwargs: P.kwargs) -> T:
             try:
                 result = await operation(service, *args, **kwargs)
             except PasskeyError:
@@ -353,6 +364,16 @@ class PasskeyService:
                 self._counter = metrics.get_meter("vertebra.auth").create_counter(
                     "vertebra.auth.passkeys.ceremonies", unit="{ceremony}"
                 )
+
+    @property
+    def config(self) -> PasskeyConfig:
+        """Return the relying party and origin configuration."""
+        return self._config
+
+    @property
+    def store(self) -> PasskeyStore:
+        """Return the backing passkey challenge and credential store."""
+        return self._store
 
     @_record_ceremony("registration_options")
     async def begin_registration(
@@ -528,6 +549,86 @@ class PasskeyService:
         if grant is None or grant.origin not in self._config.origins:
             raise PasskeyError("Passkey challenge is invalid or expired")
         return grant
+
+
+class PasskeyPlugin(InitPlugin):
+    """Init plugin registering PasskeyService in application state and dependency injection."""
+
+    __slots__ = ("_dependency_key", "_owns_store", "_service", "_state_key")
+
+    def __init__(
+        self,
+        service_or_config: PasskeyService | PasskeyConfig,
+        store: PasskeyStore | None = None,
+        *,
+        clock: Callable[[], float] = time.time,
+        dependency_key: str = "passkeys",
+        state_key: str = "passkeys",
+    ) -> None:
+        """Initialize the passkey plugin from a PasskeyService or PasskeyConfig and optional store."""
+        if isinstance(service_or_config, PasskeyService):
+            if store is not None:
+                msg = "PasskeyPlugin accepts either a PasskeyService instance or (PasskeyConfig, store), not both"
+                raise ValueError(msg)
+            self._service = service_or_config
+            self._owns_store = False
+        else:
+            resolved_store = store if store is not None else PasskeyMemoryStore()
+            self._service = PasskeyService(service_or_config, resolved_store, clock=clock)
+            self._owns_store = store is None
+        self._dependency_key = dependency_key
+        self._state_key = state_key
+
+    @property
+    def service(self) -> PasskeyService:
+        """Return the managed PasskeyService instance."""
+        return self._service
+
+    @property
+    def config(self) -> PasskeyConfig:
+        """Return the relying party configuration."""
+        return self._service.config
+
+    @property
+    def store(self) -> PasskeyStore:
+        """Return the backing PasskeyStore."""
+        return self._service.store
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register PasskeyService and PasskeyConfig in application state, DI, and shutdown hooks."""
+        app_config.state[self._state_key] = self._service
+        app_config.state[f"{self._state_key}_config"] = self._service.config
+        app_config.dependencies.setdefault(
+            PasskeyService,
+            Provider.value(self._service, key=PasskeyService, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            PasskeyConfig,
+            Provider.value(self._service.config, key=PasskeyConfig, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            self._dependency_key,
+            Provider.value(self._service, key=self._dependency_key, scope="app"),
+        )
+        close_fn = getattr(self._service.store, "aclose", None) or getattr(self._service.store, "close", None)
+        if callable(close_fn):
+            app_config.on_shutdown.append(self._close_store)
+        return app_config
+
+    async def _close_store(self) -> None:
+        """Close the passkey store during application shutdown when a close hook is available."""
+        store = self._service.store
+        aclose_fn = getattr(store, "aclose", None)
+        if callable(aclose_fn):
+            result = aclose_fn()
+            if inspect.isawaitable(result):
+                await result
+            return
+        close_fn = getattr(store, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
 
 
 def _binding_digest(binding: str) -> bytes:

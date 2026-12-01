@@ -460,9 +460,32 @@ class Worker:
         self._exception_context: ExceptionDispatchContext = _build_exception_context(app_obj, error_handler)
         self._worker_count = worker_count
         self._before_extensions = before_extensions
+        app_state = getattr(app_obj, "state", None) if app_obj is not None else None
+        state_lame_duck = (
+            app_state.get("lame_duck") if isinstance(app_state, Mapping) else getattr(app_state, "lame_duck", None)
+        )
+        state_zpages = app_state.get("zpages") if isinstance(app_state, Mapping) else getattr(app_state, "zpages", None)
+        resolved_lame_duck = (
+            lame_duck
+            if lame_duck is not None
+            else (
+                state_lame_duck
+                if isinstance(state_lame_duck, LameDuckController)
+                else (state_zpages.lame_duck if isinstance(state_zpages, ZPagesRegistry) else LameDuckController())
+            )
+        )
+        resolved_zpages = (
+            zpages
+            if zpages is not None
+            else (
+                state_zpages
+                if isinstance(state_zpages, ZPagesRegistry)
+                else ZPagesRegistry(lame_duck=resolved_lame_duck)
+            )
+        )
         self._shm_policy = shm_policy if shm_policy is not None else SHMAllocationPolicy()
-        self._lame_duck = lame_duck if lame_duck is not None else LameDuckController()
-        self._zpages = zpages if zpages is not None else ZPagesRegistry(lame_duck=self._lame_duck)
+        self._lame_duck = resolved_lame_duck
+        self._zpages = resolved_zpages
         self._stop_event = stop_event
         self._max_batches = max_batches
         self._queue_service = queue_service
