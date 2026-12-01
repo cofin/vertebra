@@ -128,15 +128,15 @@ def test_log_handler_emits_exception_traceback_and_stack_info(
         logger.removeHandler(handler)
         logger.propagate = True
 
-    drained = sink.drain()
-    assert len(drained) == 2
-    failed = msgspec.json.decode(drained[0])
+    records = [line for chunk in sink.drain() for line in chunk.splitlines()]
+    assert len(records) == 2
+    failed = msgspec.json.decode(records[0])
     assert failed["message"] == "request failed"
     assert failed["exception"].startswith(expected_prefix)
     assert failed["exception"].endswith("ValueError: boom")
     assert failed["stack_info"].startswith("Stack (most recent call last):")
     assert "test_log_handler_emits_exception_traceback_and_stack_info" in failed["stack_info"]
-    completed = msgspec.json.decode(drained[1])
+    completed = msgspec.json.decode(records[1])
     assert "exception" not in completed
     assert "stack_info" not in completed
 
