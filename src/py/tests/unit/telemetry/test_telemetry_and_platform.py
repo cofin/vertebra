@@ -29,6 +29,7 @@ import vertebra
 import vertebra.server.platform as platform_module
 import vertebra.telemetry as telemetry_pkg
 import vertebra.telemetry.otel as otel_module
+import vertebra.telemetry.plugin as telemetry_plugin_module
 from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.framework import Vertebra
@@ -1907,21 +1908,33 @@ def _serve(app: Vertebra, request: NativeRequest) -> NativeResponse:
     return sent
 
 
-def _leave_span_open(app: Vertebra) -> int:
-    """Dispatch a GET /export request whose response never reaches before_send and return its address."""
-    skipped = _route_request("GET", "/export", request_id=7, headers=[("traceparent", _SKIPPED_TRACEPARENT)])
-    assert _materialize(app, skipped).status == 200
-    return id(skipped)
+def _leave_span_open_at(
+    app: Vertebra,
+    target: NativeRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dispatch a GET /export request whose response skips before_send under ``id(target)``.
 
-
-def _request_at(address: int, build: Callable[[], NativeRequest]) -> NativeRequest:
-    """Return a request from ``build`` that occupies ``address``.
-
-    The native Request type recycles freed objects, so a request built right after another one
-    was dropped takes over its address; the search fails loudly if that stops holding.
+    Free-threaded Python disables the native ``Request`` freelist, so allocator reuse of a
+    dropped request's address is not guaranteed. Aliasing ``id`` only for the skipped request
+    inside ``vertebra.telemetry.plugin`` reproduces the address collision deterministically.
     """
-    candidates = [build() for _ in range(64)]
-    return next(candidate for candidate in candidates if id(candidate) == address)
+    skipped = _route_request("GET", "/export", request_id=7, headers=[("traceparent", _SKIPPED_TRACEPARENT)])
+    target_address = id(target)
+    real_id = id
+    aliased = False
+
+    def _aliased_id(obj: object) -> int:
+        nonlocal aliased
+        if obj is skipped:
+            aliased = True
+            return target_address
+        return real_id(obj)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(telemetry_plugin_module, "id", _aliased_id, raising=False)
+        assert _materialize(app, skipped).status == 200
+    assert aliased
 
 
 def _header_values(response: NativeResponse, name: str) -> list[str]:
@@ -2010,7 +2023,9 @@ def test_named_trace_context_dependency_is_the_typed_trace_context(request_hooks
     assert TraceContext.current() is None
 
 
-def test_unmatched_request_ignores_span_left_open_at_a_reused_request_address() -> None:
+def test_unmatched_request_ignores_span_left_open_at_a_reused_request_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A request whose response skipped before_send does not lend its trace to a later unmatched request at its address."""
     clock = _ManualClock()
     telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8), clock_ns=clock)
@@ -2020,12 +2035,9 @@ def test_unmatched_request_ignores_span_left_open_at_a_reused_request_address() 
     def export() -> bytes:
         return b"chunk"
 
-    reused_address = _leave_span_open(app)
+    later = _unrouted_request("/missing", request_id=7, headers=[("traceparent", _LATER_TRACEPARENT)])
+    _leave_span_open_at(app, later, monkeypatch)
     clock.advance(5_000)
-    later = _request_at(
-        reused_address,
-        lambda: _unrouted_request("/missing", request_id=7, headers=[("traceparent", _LATER_TRACEPARENT)]),
-    )
 
     sent = _run_hooks(app, later, NativeResponse(404, b"not found"))
 
@@ -2036,7 +2048,9 @@ def test_unmatched_request_ignores_span_left_open_at_a_reused_request_address() 
     assert _header_values(sent, "traceparent") == [f"00-{'b' * 32}-{spans[0].span_id}-01"]
 
 
-def test_request_rejected_before_guards_ignores_span_left_open_at_a_reused_request_address() -> None:
+def test_request_rejected_before_guards_ignores_span_left_open_at_a_reused_request_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A matched request that fails validation before its guards run does not close a span another request left at its address."""
     clock = _ManualClock()
     telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8), clock_ns=clock)
@@ -2050,18 +2064,15 @@ def test_request_rejected_before_guards_ignores_span_left_open_at_a_reused_reque
     def create_order(data: _OrderBody, trace: TypeDependency[TraceContext]) -> dict[str, Any]:
         return {"quantity": data.quantity, "trace_id": trace.trace_id}
 
-    reused_address = _leave_span_open(app)
-    clock.advance(5_000)
-    later = _request_at(
-        reused_address,
-        lambda: _route_request(
-            "POST",
-            "/orders",
-            body=b'{"quantity": "many"}',
-            request_id=8,
-            headers=[("traceparent", _LATER_TRACEPARENT)],
-        ),
+    later = _route_request(
+        "POST",
+        "/orders",
+        body=b'{"quantity": "many"}',
+        request_id=8,
+        headers=[("traceparent", _LATER_TRACEPARENT)],
     )
+    _leave_span_open_at(app, later, monkeypatch)
+    clock.advance(5_000)
 
     sent = _serve(app, later)
 

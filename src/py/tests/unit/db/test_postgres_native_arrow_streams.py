@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import datetime
 import decimal
+import gc
 import inspect
 import json
 import random
@@ -2272,18 +2273,23 @@ def test_arrow_cursor_to_pylist_honors_keyboard_interrupt() -> None:
     def _raise_keyboard_interrupt(_signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt
 
+    gc.collect()
+    gc_was_enabled = gc.isenabled()
     previous_handler = signal.getsignal(signal.SIGALRM)
     signal.signal(signal.SIGALRM, _raise_keyboard_interrupt)
     try:
+        gc.disable()
         started = time.monotonic()
-        signal.setitimer(signal.ITIMER_REAL, 0.01)
         with pytest.raises(KeyboardInterrupt):
+            signal.setitimer(signal.ITIMER_REAL, 0.01)
             cursor.to_pylist()
         elapsed = time.monotonic() - started
         assert elapsed < 2.0
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0.0)
         signal.signal(signal.SIGALRM, previous_handler)
+        if gc_was_enabled:
+            gc.enable()
         cursor.release()
 
 
