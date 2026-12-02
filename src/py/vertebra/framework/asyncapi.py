@@ -11,6 +11,7 @@ import msgspec
 
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework._router import Controller, Route, Router, normalize_path
+from vertebra.framework.di import Provider
 from vertebra.utils.serializers import format_json
 
 if TYPE_CHECKING:
@@ -181,6 +182,14 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         """Populate state, import configured and bus channels, and mount the AsyncAPI schema route."""
         app_config.state["asyncapi_plugin"] = self
         app_config.state["asyncapi_builder"] = self._builder
+        app_config.dependencies.setdefault(
+            AsyncAPIConfig,
+            Provider.value(self._config, key=AsyncAPIConfig, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            AsyncAPISpecBuilder,
+            Provider.value(self._builder, key=AsyncAPISpecBuilder, scope="app"),
+        )
         bus = self._channel_bus if self._channel_bus is not None else app_config.state.get("channels")
         self._import_bus_channels(bus)
         for name, channel in self._explicit_channels.items():

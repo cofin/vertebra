@@ -11,11 +11,15 @@ from typing import TYPE_CHECKING, Any, Self
 
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from litestar.stores.base import Store as _StoreBase
+
+    from vertebra.framework._config import AppConfig
 else:
     _base_store_mod = import_optional("litestar.stores.base")
     _StoreBase = _base_store_mod.Store if _base_store_mod is not None else object
@@ -26,6 +30,7 @@ __all__ = (
     "MemoryStore",
     "NamespacedStore",
     "RedisStore",
+    "StoresPlugin",
     "ValkeyStore",
 )
 
@@ -442,6 +447,71 @@ class NamespacedStore:
     async def delete(self, key: str) -> None:
         """Delete the namespaced key."""
         await self._store.delete(f"{self._namespace}:{key}")
+
+
+class StoresPlugin(InitPlugin):
+    """Init plugin registering key-value stores in app.stores, state, DI, and graceful shutdown."""
+
+    __slots__ = ("_default_name", "_dependency_key", "_stores")
+
+    def __init__(
+        self,
+        stores: Mapping[str, BaseKeyValueStore] | BaseKeyValueStore | None = None,
+        *,
+        default_name: str = "default",
+        dependency_key: str = "store",
+    ) -> None:
+        """Initialize the stores plugin with a single store, mapping of named stores, or default MemoryStore."""
+        self._default_name = default_name
+        self._dependency_key = dependency_key
+        if stores is None:
+            self._stores: dict[str, BaseKeyValueStore] = {default_name: MemoryStore()}
+        elif isinstance(stores, Mapping):
+            self._stores = dict(stores)
+        else:
+            self._stores = {default_name: stores}
+
+    @property
+    def stores(self) -> dict[str, BaseKeyValueStore]:
+        """Return a shallow copy of configured key-value stores keyed by alias."""
+        return dict(self._stores)
+
+    def get(self, name: str | None = None) -> BaseKeyValueStore:
+        """Return the store registered under name or the default store."""
+        target = self._default_name if name is None else name
+        if target in self._stores:
+            return self._stores[target]
+        if name is None and self._stores:
+            return next(iter(self._stores.values()))
+        msg = f"Unknown store alias {target!r}"
+        raise KeyError(msg)
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Populate app_config.stores for automatic shutdown and register DI providers."""
+        app_config.state["stores_plugin"] = self
+        for name, store in self._stores.items():
+            app_config.stores[name] = store
+            named_key = self._dependency_key if name == self._default_name else f"{name}_store"
+            app_config.dependencies.setdefault(
+                named_key,
+                Provider.value(store, key=named_key, scope="app"),
+            )
+
+        if self._stores:
+            default_store = self.get()
+            app_config.dependencies.setdefault(
+                self._dependency_key,
+                Provider.value(default_store, key=self._dependency_key, scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                BaseKeyValueStore,
+                Provider.value(default_store, key=BaseKeyValueStore, scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                type(default_store),
+                Provider.value(default_store, key=type(default_store), scope="app"),
+            )
+        return app_config
 
 
 def _register_stores() -> None:

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import importlib
+import json
 import sys
+import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
@@ -10,12 +16,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
+import jwt as pyjwt
 import msgspec
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from vertebra._vertebra import Response
+import vertebra.framework as framework_pkg
+from tests.unit._wire import StubRequester
+from vertebra._vertebra import HttpResponse, Request, Response
+from vertebra.agent.core.context import CallerIdentity
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
+from vertebra.framework import NotAuthorizedException, TooManyRequestsException
 from vertebra.framework._app import Vertebra, _make_handler_id
 from vertebra.framework.asyncapi import AsyncAPISpecBuilder, AsyncChannelDef
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader, AutowirePlugin
@@ -30,7 +42,7 @@ from vertebra.framework.di import (
     TypeDependency,
 )
 from vertebra.framework.email import EmailConfig, EmailMessage, EmailService
-from vertebra.framework.htmx import HTMXRequest, HTMXResponse
+from vertebra.framework.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.procedures import Procedure, ProcedureRouter, mutation, query
 from vertebra.framework.queues import (
@@ -46,6 +58,9 @@ from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
     Guard,
+    JWKSConfig,
+    JWKSVerifier,
+    JWTAuthGuard,
     PermissionDeniedError,
     Principal,
     RateLimitConfig,
@@ -59,8 +74,12 @@ from vertebra.framework.security import (
     requires_tenant,
 )
 from vertebra.framework.ssr import SSRFrame
-from vertebra.framework.stores import BaseKeyValueStore, KeyValueStore, MemoryStore, NamespacedStore
+from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, StoragePlugin, SyncStorageRegistry
+from vertebra.framework.stores import BaseKeyValueStore, KeyValueStore, MemoryStore, NamespacedStore, StoresPlugin
+from vertebra.server._dispatch import _materialize_response, compile_handler_spec
+from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError, UnsupportedBackendError
+from vertebra.utils.serializers import encode_json_bytes
 from vertebra.wasm import WASM_MAGIC_HEADER, WASMModuleConfig, WASMSandboxPolicy
 
 if TYPE_CHECKING:
@@ -345,7 +364,7 @@ def test_wasm_module_config_and_litestar_mcp_optional_dependency(
 
 
 def test_guard_requires_and_security_middleware() -> None:
-    """Verify compiled Guard.requires, CsrfMiddleware token validation, and RateLimiter token bucket."""
+    """Verify compiled Guard.requires, CsrfMiddleware signed token validation, and RateLimiter token bucket."""
     principal = Principal(
         subject="admin-42",
         tenant_id="tenant-corp",
@@ -369,6 +388,10 @@ def test_guard_requires_and_security_middleware() -> None:
 
     csrf = CsrfMiddleware(CsrfConfig(secret="test-secret"))
     token = csrf.generate_token()
+    nonce, _, signature = token.rpartition(".")
+    assert nonce
+    assert signature == hmac.new(b"test-secret", nonce.encode("ascii"), hashlib.sha256).hexdigest()
+    assert csrf.generate_token() != token
     assert csrf.verify_request("GET", {}, {}) is True
     assert csrf.verify_request("POST", {"x-csrf-token": token}, {"vtb_csrf": token}) is True
     assert csrf.verify_request("POST", {"x-csrf-token": "bad"}, {"vtb_csrf": token}) is False
@@ -790,3 +813,1234 @@ async def test_security_plugin_custom_and_preserved_context_provider() -> None:
     )
     async with DIContext(preserved_app.di_registry, "request", parent=preserved_app.app_di_context) as req_ctx:
         assert await req_ctx.solve("security_context") is override_ctx
+
+
+@pytest.mark.anyio
+async def test_security_plugin_enforces_csrf_rate_limit_and_procedure_calls() -> None:
+    """SecurityPlugin enforces CSRF and rate-limit guards on HTTP routes while letting non-HTTP procedures run."""
+    cfg = SecurityConfig(
+        csrf=CsrfConfig(secret="csrf-secret", exclude_paths=("/webhook",)),
+        rate_limit=RateLimitConfig(requests_per_window=2, window_seconds=60),
+    )
+    plugin = SecurityPlugin(cfg)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/token")
+    def issue_token(csrf: TypeDependency[CsrfMiddleware]) -> dict[str, str]:
+        return {"token": csrf.generate_token()}
+
+    @app.post("/submit")
+    def submit_form() -> dict[str, str]:
+        return {"status": "submitted"}
+
+    @app.post("/webhook")
+    def webhook() -> dict[str, str]:
+        return {"status": "webhook-ok"}
+
+    @query()
+    def internal_ping() -> str:
+        return "pong"
+
+    app.register(internal_ping)
+    assert await app.call_procedure("internal_ping") == "pong"
+
+    token_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/token")])
+    csrf_token = token_spec.invoker(Request.from_parts("GET", "/token", b""))["token"]
+
+    submit_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/submit")])
+    with pytest.raises(PermissionDeniedError):
+        submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=[("x-forwarded-for", "10.0.0.10")]))
+
+    ok_headers = [
+        ("x-csrf-token", csrf_token),
+        ("cookie", f"vtb_csrf={csrf_token}"),
+        ("x-forwarded-for", "10.0.0.20"),
+    ]
+    assert submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=ok_headers)) == {
+        "status": "submitted"
+    }
+    assert submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=ok_headers)) == {
+        "status": "submitted"
+    }
+
+    with pytest.raises(TooManyRequestsException) as rl_exc:
+        submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=ok_headers))
+    assert rl_exc.value.status_code == 429
+    assert rl_exc.value.headers == {"Retry-After": "30"}
+
+    webhook_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/webhook")])
+    assert webhook_spec.invoker(
+        Request.from_parts("POST", "/webhook", b"{}", headers=[("x-forwarded-for", "10.0.0.30")])
+    ) == {"status": "webhook-ok"}
+
+
+_JWT_SECRET = "super-secret-hmac-key-32-bytes-minimum"
+_JWT_FORGING_SECRET = "wrong-secret-hmac-key-32-bytes-minimum"
+_JWT_ISSUER = "https://auth.example.test"
+_JWT_CLAIMS: dict[str, Any] = {"sub": "alice", "iss": _JWT_ISSUER, "aud": "orders-api"}
+
+
+def _hs256_token(claims: dict[str, Any], secret: str = _JWT_SECRET, *, exp_delta: int = 300) -> str:
+    """Return an HS256 token carrying claims and an expiry exp_delta seconds from now."""
+    return pyjwt.encode({**claims, "exp": int(time.time()) + exp_delta}, secret, algorithm="HS256")
+
+
+@pytest.mark.parametrize(
+    ("claims", "exp_delta", "signing_secret"),
+    [
+        pytest.param(_JWT_CLAIMS, -3600, _JWT_SECRET, id="expired"),
+        pytest.param({**_JWT_CLAIMS, "nbf": 4_102_444_800}, 300, _JWT_SECRET, id="not-yet-valid"),
+        pytest.param({**_JWT_CLAIMS, "iss": "https://evil.example.test"}, 300, _JWT_SECRET, id="wrong-issuer"),
+        pytest.param({"sub": "alice", "aud": "orders-api"}, 300, _JWT_SECRET, id="missing-issuer"),
+        pytest.param({**_JWT_CLAIMS, "aud": "other-api"}, 300, _JWT_SECRET, id="wrong-audience"),
+        pytest.param(
+            {**_JWT_CLAIMS, "aud": ["other-api", "third-api"]}, 300, _JWT_SECRET, id="audience-list-without-match"
+        ),
+        pytest.param({"sub": "alice", "iss": _JWT_ISSUER}, 300, _JWT_SECRET, id="missing-audience"),
+        pytest.param({**_JWT_CLAIMS, "aud": {"orders-api": True}}, 300, _JWT_SECRET, id="audience-of-another-type"),
+        pytest.param(_JWT_CLAIMS, 300, _JWT_FORGING_SECRET, id="forged-signature"),
+    ],
+)
+def test_security_plugin_jwt_auth_rejects_invalid_token_with_bearer_challenge(
+    claims: dict[str, Any], exp_delta: int, signing_secret: str
+) -> None:
+    """Expired, mis-issued, mis-addressed, and forged HMAC tokens get a 401 with a Bearer challenge."""
+    cfg = SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api")
+    app = Vertebra(plugins=[SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(secret=_JWT_SECRET))])
+
+    @app.get("/whoami")
+    def whoami(sec_ctx: TypeDependency[SecurityContext]) -> dict[str, bool]:
+        return {"authenticated": sec_ctx.is_authenticated}
+
+    token = _hs256_token(claims, signing_secret, exp_delta=exp_delta)
+    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/whoami")])
+    with pytest.raises(NotAuthorizedException) as exc_info:
+        spec.invoker(Request.from_parts("GET", "/whoami", b"", headers=[("authorization", f"Bearer {token}")]))
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.headers == {"WWW-Authenticate": "Bearer"}
+
+
+_ANONYMOUS_IDENTITY: dict[str, Any] = {"subject": None, "roles": [], "scopes": [], "tenant": None}
+
+
+@pytest.mark.parametrize(
+    ("path", "signing_secret", "expected"),
+    [
+        pytest.param(
+            "/whoami",
+            _JWT_SECRET,
+            {"subject": "alice", "roles": ["admin"], "scopes": ["orders:read"], "tenant": "acme"},
+            id="valid-token-maps-claims",
+        ),
+        pytest.param("/whoami", None, _ANONYMOUS_IDENTITY, id="no-token-is-anonymous"),
+        pytest.param("/health", _JWT_FORGING_SECRET, _ANONYMOUS_IDENTITY, id="forged-token-on-excluded-path"),
+    ],
+)
+def test_security_plugin_jwt_auth_maps_claims_and_downgrades_on_excluded_path(
+    path: str, signing_secret: str | None, expected: dict[str, Any]
+) -> None:
+    """Verified claims populate Principal; a missing token or a bad token on an excluded path is anonymous."""
+    cfg = SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api", exclude_paths=("/health",))
+    app = Vertebra(plugins=[SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(secret=_JWT_SECRET))])
+
+    @app.get(path)
+    def whoami(principal: TypeDependency[Principal | None]) -> dict[str, Any]:
+        return {
+            "subject": principal.subject if principal is not None else None,
+            "roles": sorted(principal.roles) if principal is not None else [],
+            "scopes": sorted(principal.scopes) if principal is not None else [],
+            "tenant": principal.tenant_id if principal is not None else None,
+        }
+
+    claims = {**_JWT_CLAIMS, "roles": ["admin"], "scope": "orders:read", "tenant_id": "acme"}
+    headers = [("authorization", f"Bearer {_hs256_token(claims, signing_secret)}")] if signing_secret else []
+    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", path)])
+    assert spec.invoker(Request.from_parts("GET", path, b"", headers=headers)) == expected
+
+
+@pytest.mark.anyio
+async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() -> None:
+    """SecurityPlugin verifies async JWKS tokens and composes a user-registered Principal provider."""
+    rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk_doc = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(rsa_priv.public_key()))
+    jwk_doc["kid"] = "sec-rsa-1"
+    jwk_doc["alg"] = "RS256"
+    jwk_doc["use"] = "sig"
+
+    requester = StubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]})))
+    verifier = JWKSVerifier(
+        JWKSConfig(
+            jwks_url="https://idp.example.test/.well-known/jwks.json",
+            issuer="https://idp.example.test",
+            audience="app-api",
+        ),
+        async_client=requester,
+    )
+    jwks_app = Vertebra(plugins=[SecurityPlugin(jwks=verifier)])
+
+    @jwks_app.get("/jwks-me")
+    async def jwks_me(sec_ctx: TypeDependency[SecurityContext]) -> dict[str, str | None]:
+        return {"sub": sec_ctx.principal.subject if sec_ctx.principal else None}
+
+    tok = pyjwt.encode(
+        {
+            "sub": "jwks-user",
+            "iss": "https://idp.example.test",
+            "aud": "app-api",
+            "exp": int(time.time()) + 300,
+        },
+        rsa_priv,
+        algorithm="RS256",
+        headers={"kid": "sec-rsa-1"},
+    )
+    jwks_spec = compile_handler_spec(jwks_app._handlers[_make_handler_id("GET", "/jwks-me")])
+    jwks_payload = await jwks_spec.invoker(
+        Request.from_parts("GET", "/jwks-me", b"", headers=[("authorization", f"Bearer {tok}")])
+    )
+    assert jwks_payload == {"sub": "jwks-user"}
+    await jwks_app.shutdown()
+
+    custom_principal = Principal(subject="custom-admin", roles=frozenset({"admin"}))
+    composed_app = Vertebra(
+        dependencies={Principal: Provider(lambda: custom_principal, key=Principal, kind="type", scope="request")},
+        plugins=[SecurityPlugin()],
+    )
+
+    @composed_app.get("/admin-only", guards=[requires_role("admin")])
+    def admin_only(sec_ctx: TypeDependency[SecurityContext]) -> dict[str, str]:
+        assert sec_ctx.principal is custom_principal
+        return {"subject": sec_ctx.principal.subject}
+
+    admin_spec = compile_handler_spec(composed_app._handlers[_make_handler_id("GET", "/admin-only")])
+    assert admin_spec.invoker(Request.from_parts("GET", "/admin-only", b"")) == {"subject": "custom-admin"}
+
+
+def _status_route(app: Vertebra, method: str, path: str) -> Any:
+    """Register a route answering ``{"status": "ok"}`` and return its compiled handler spec."""
+
+    def respond() -> dict[str, str]:
+        return {"status": "ok"}
+
+    register = app.post if method == "POST" else app.get
+    register(path)(respond)
+    return compile_handler_spec(app._handlers[_make_handler_id(method, path)])
+
+
+def _subject_route(plugin: SecurityPlugin, path: str = "/whoami") -> Any:
+    """Return the compiled spec of an async GET route reporting the request Principal subject."""
+    app = Vertebra(plugins=[plugin])
+
+    @app.get(path)
+    async def whoami(principal: TypeDependency[Principal | None]) -> dict[str, str | None]:
+        return {"subject": principal.subject if principal is not None else None}
+
+    return compile_handler_spec(app._handlers[_make_handler_id("GET", path)])
+
+
+@pytest.mark.parametrize(
+    ("guard_kwargs", "call_kwargs", "claims"),
+    [
+        pytest.param({}, {}, {"sub": "alice"}, id="no-audience-expected-or-carried"),
+        pytest.param({"audience": "orders-api"}, {}, {"sub": "alice", "aud": "orders-api"}, id="configured-audience"),
+        pytest.param(
+            {"audience": ("orders-api", "billing-api")},
+            {},
+            {"sub": "alice", "aud": ["reports-api", "billing-api"]},
+            id="audience-list-with-one-match",
+        ),
+        pytest.param({}, {"audience": "orders-api"}, {"sub": "alice", "aud": "orders-api"}, id="per-call-audience"),
+        pytest.param(
+            {"audience": "orders-api"},
+            {"audience": "billing-api"},
+            {"sub": "alice", "aud": "billing-api"},
+            id="per-call-audience-replaces-configured",
+        ),
+        pytest.param({"issuer": _JWT_ISSUER}, {}, {"sub": "alice", "iss": _JWT_ISSUER}, id="configured-issuer"),
+        pytest.param({}, {"issuer": _JWT_ISSUER}, {"sub": "alice", "iss": _JWT_ISSUER}, id="per-call-issuer"),
+    ],
+)
+def test_jwt_auth_guard_accepts_token_with_expected_issuer_and_audience(
+    guard_kwargs: dict[str, Any], call_kwargs: dict[str, Any], claims: dict[str, Any]
+) -> None:
+    """JWTAuthGuard accepts tokens matching its configured issuer and audience or the per-call ones."""
+    guard = JWTAuthGuard(_JWT_SECRET, **guard_kwargs)
+    assert (guard.issuer, guard.audience) == (guard_kwargs.get("issuer"), guard_kwargs.get("audience"))
+    principal = guard.verify_header(f"Bearer {_hs256_token(claims)}", **call_kwargs)
+    assert principal is not None
+    assert principal.sub == "alice"
+    assert guard.verify_token(_hs256_token(claims), **call_kwargs).sub == "alice"
+
+
+@pytest.mark.parametrize(
+    ("guard_kwargs", "call_kwargs", "claims", "message"),
+    [
+        pytest.param(
+            {}, {}, {"sub": "mallory", "aud": "billing-api"}, "Invalid JWT audience", id="audience-not-expected"
+        ),
+        pytest.param({}, {}, {"sub": "mallory", "aud": 5}, "Invalid JWT audience", id="numeric-audience-not-expected"),
+        pytest.param(
+            {}, {}, {"sub": "mallory", "aud": []}, "Invalid JWT audience", id="empty-audience-list-not-expected"
+        ),
+        pytest.param(
+            {"audience": "orders-api"}, {}, {"sub": "mallory"}, "Invalid JWT audience", id="configured-audience-missing"
+        ),
+        pytest.param(
+            {"audience": "orders-api"},
+            {},
+            {"sub": "mallory", "aud": {"orders-api": True}},
+            "Invalid JWT audience",
+            id="audience-of-another-type",
+        ),
+        pytest.param(
+            {},
+            {"audience": "orders-api"},
+            {"sub": "mallory", "aud": "billing-api"},
+            "Invalid JWT audience",
+            id="per-call-audience-mismatch",
+        ),
+        pytest.param(
+            {"audience": "orders-api"},
+            {"audience": "billing-api"},
+            {"sub": "mallory", "aud": "orders-api"},
+            "Invalid JWT audience",
+            id="configured-audience-replaced-per-call",
+        ),
+        pytest.param(
+            {"issuer": _JWT_ISSUER},
+            {},
+            {"sub": "mallory", "iss": "https://evil.example.test"},
+            "Invalid JWT issuer",
+            id="configured-issuer-mismatch",
+        ),
+        pytest.param(
+            {}, {"issuer": _JWT_ISSUER}, {"sub": "mallory"}, "Invalid JWT issuer", id="per-call-issuer-missing"
+        ),
+    ],
+)
+def test_jwt_auth_guard_rejects_token_with_other_issuer_or_audience(
+    guard_kwargs: dict[str, Any], call_kwargs: dict[str, Any], claims: dict[str, Any], message: str
+) -> None:
+    """JWTAuthGuard rejects a token carrying an audience it does not expect, or lacking the expected claims."""
+    guard = JWTAuthGuard(_JWT_SECRET, **guard_kwargs)
+    with pytest.raises(ValueError, match=message):
+        guard.verify_header(f"Bearer {_hs256_token(claims)}", **call_kwargs)
+    with pytest.raises(ValueError, match=message):
+        guard.verify_token(_hs256_token(claims), **call_kwargs)
+
+
+@pytest.mark.parametrize(
+    ("config_audience", "guard_audience", "token_claims"),
+    [
+        pytest.param("orders-api", None, {"aud": "orders-api"}, id="config-audience-applies-to-bare-guard"),
+        pytest.param("config-api", "guard-api", {"aud": "guard-api"}, id="guard-audience-takes-precedence"),
+        pytest.param(None, "guard-api", {"aud": "guard-api"}, id="guard-audience-only"),
+        pytest.param(None, None, {}, id="no-audience-anywhere"),
+    ],
+)
+@pytest.mark.anyio
+async def test_security_plugin_jwt_auth_accepts_token_for_the_expected_audience(
+    config_audience: str | None, guard_audience: str | None, token_claims: dict[str, Any]
+) -> None:
+    """SecurityConfig.jwt_audience is the expected audience unless the JWTAuthGuard carries its own."""
+    plugin = SecurityPlugin(
+        SecurityConfig(jwt_audience=config_audience),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, audience=guard_audience),
+    )
+    token = _hs256_token({"sub": "alice", **token_claims})
+    request = Request.from_parts("GET", "/whoami", b"", headers=[("authorization", f"Bearer {token}")])
+    assert await _subject_route(plugin).invoker(request) == {"subject": "alice"}
+
+
+@pytest.mark.parametrize(
+    ("config_audience", "guard_audience", "token_claims"),
+    [
+        pytest.param("orders-api", None, {"aud": "billing-api"}, id="config-audience-mismatch"),
+        pytest.param("orders-api", None, {}, id="config-audience-missing-from-token"),
+        pytest.param("config-api", "guard-api", {"aud": "config-api"}, id="guard-audience-not-replaced-by-config"),
+        pytest.param(None, None, {"aud": "billing-api"}, id="audience-carried-but-none-expected"),
+    ],
+)
+@pytest.mark.anyio
+async def test_security_plugin_jwt_auth_rejects_token_for_another_audience(
+    config_audience: str | None, guard_audience: str | None, token_claims: dict[str, Any]
+) -> None:
+    """A token addressed to another audience, or to any audience when none is expected, gets a 401."""
+    plugin = SecurityPlugin(
+        SecurityConfig(jwt_audience=config_audience),
+        jwt_auth=JWTAuthGuard(_JWT_SECRET, audience=guard_audience),
+    )
+    token = _hs256_token({"sub": "mallory", **token_claims})
+    request = Request.from_parts("GET", "/whoami", b"", headers=[("authorization", f"Bearer {token}")])
+    with pytest.raises(NotAuthorizedException) as exc_info:
+        await _subject_route(plugin).invoker(request)
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.headers == {"WWW-Authenticate": "Bearer"}
+
+
+_JWKS_KEY_ID = "sec-ec-1"
+
+
+def _es256_jwks_verifier(
+    issuer: str | None = _JWT_ISSUER, audience: str | None = "orders-api"
+) -> tuple[JWKSVerifier, ec.EllipticCurvePrivateKey]:
+    """Return a JWKSVerifier answering from an in-process key set, with the matching ES256 private key."""
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    jwk_doc = json.loads(pyjwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key()))
+    jwk_doc.update(kid=_JWKS_KEY_ID, alg="ES256", use="sig")
+    requester = StubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk_doc]})))
+    config = JWKSConfig(
+        jwks_url="https://idp.example.test/.well-known/jwks.json",
+        issuer=issuer,
+        audience=audience,
+    )
+    return JWKSVerifier(config, async_client=requester), private_key
+
+
+def _es256_token(claims: dict[str, Any], private_key: ec.EllipticCurvePrivateKey) -> str:
+    """Return an unexpired ES256 token signed by private_key under the stub key id."""
+    payload = {**claims, "exp": int(time.time()) + 300}
+    return pyjwt.encode(payload, private_key, algorithm="ES256", headers={"kid": _JWKS_KEY_ID})
+
+
+def _hmac_token_for_alice(_jwks_key: ec.EllipticCurvePrivateKey) -> str:
+    return _hs256_token(_JWT_CLAIMS)
+
+
+def _jwks_token_for_alice(jwks_key: ec.EllipticCurvePrivateKey) -> str:
+    return _es256_token(_JWT_CLAIMS, jwks_key)
+
+
+def _hmac_token_under_another_secret(_jwks_key: ec.EllipticCurvePrivateKey) -> str:
+    return _hs256_token(_JWT_CLAIMS, _JWT_FORGING_SECRET)
+
+
+def _jwks_token_under_another_key(_jwks_key: ec.EllipticCurvePrivateKey) -> str:
+    return _es256_token(_JWT_CLAIMS, ec.generate_private_key(ec.SECP256R1()))
+
+
+def _jwks_token_for_another_audience(jwks_key: ec.EllipticCurvePrivateKey) -> str:
+    return _es256_token({**_JWT_CLAIMS, "aud": "billing-api"}, jwks_key)
+
+
+def _jwks_and_hmac_plugin(
+    exclude_paths: tuple[str, ...] = (), hmac_scheme: str = "Bearer"
+) -> tuple[SecurityPlugin, ec.EllipticCurvePrivateKey]:
+    """Return a SecurityPlugin verifying both JWKS and HMAC bearer tokens, with the JWKS private key."""
+    verifier, jwks_key = _es256_jwks_verifier()
+    config = SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api", exclude_paths=exclude_paths)
+    hmac_guard = JWTAuthGuard(_JWT_SECRET, scheme=hmac_scheme)
+    return SecurityPlugin(config, jwks=verifier, jwt_auth=hmac_guard), jwks_key
+
+
+@pytest.mark.parametrize(
+    "build_token",
+    [
+        pytest.param(_hmac_token_for_alice, id="hs256-token-verified-by-hmac-guard"),
+        pytest.param(_jwks_token_for_alice, id="es256-token-verified-by-jwks"),
+    ],
+)
+@pytest.mark.anyio
+async def test_security_plugin_jwks_with_hmac_guard_accepts_tokens_from_either_source(build_token: Any) -> None:
+    """With jwks and jwt_auth both configured, a token the JWKS verifier rejects is tried against the HMAC guard."""
+    plugin, jwks_key = _jwks_and_hmac_plugin()
+    headers = [("authorization", f"Bearer {build_token(jwks_key)}")]
+    request = Request.from_parts("GET", "/whoami", b"", headers=headers)
+    assert await _subject_route(plugin).invoker(request) == {"subject": "alice"}
+
+
+@pytest.mark.parametrize(
+    "build_token",
+    [
+        pytest.param(_hmac_token_under_another_secret, id="hs256-token-under-another-secret"),
+        pytest.param(_jwks_token_under_another_key, id="es256-token-under-another-key"),
+        pytest.param(_jwks_token_for_another_audience, id="es256-token-for-another-audience"),
+    ],
+)
+@pytest.mark.anyio
+async def test_security_plugin_jwks_with_hmac_guard_rejects_token_neither_source_verifies(build_token: Any) -> None:
+    """A bearer token rejected by both the JWKS verifier and the HMAC guard gets a 401 with a Bearer challenge."""
+    plugin, jwks_key = _jwks_and_hmac_plugin()
+    headers = [("authorization", f"Bearer {build_token(jwks_key)}")]
+    request = Request.from_parts("GET", "/whoami", b"", headers=headers)
+    with pytest.raises(NotAuthorizedException) as exc_info:
+        await _subject_route(plugin).invoker(request)
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.headers == {"WWW-Authenticate": "Bearer"}
+
+
+@pytest.mark.anyio
+async def test_security_plugin_jwks_rejection_stands_when_hmac_guard_reads_another_scheme() -> None:
+    """A bearer token the JWKS verifier rejects stays a 401 when the HMAC guard only reads another scheme."""
+    plugin, jwks_key = _jwks_and_hmac_plugin(hmac_scheme="Token")
+    headers = [("authorization", f"Bearer {_jwks_token_for_another_audience(jwks_key)}")]
+    request = Request.from_parts("GET", "/whoami", b"", headers=headers)
+    with pytest.raises(NotAuthorizedException) as exc_info:
+        await _subject_route(plugin).invoker(request)
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.headers == {"WWW-Authenticate": "Bearer"}
+
+
+@pytest.mark.anyio
+async def test_security_plugin_jwks_with_hmac_guard_is_anonymous_for_bad_token_on_excluded_path() -> None:
+    """On an excluded path a token neither source verifies downgrades the request to anonymous."""
+    plugin, jwks_key = _jwks_and_hmac_plugin(exclude_paths=("/health",))
+    headers = [("authorization", f"Bearer {_hmac_token_under_another_secret(jwks_key)}")]
+    request = Request.from_parts("GET", "/health", b"", headers=headers)
+    assert await _subject_route(plugin, "/health").invoker(request) == {"subject": None}
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        pytest.param(_JWT_CLAIMS, id="configured-issuer-and-audience"),
+        pytest.param({**_JWT_CLAIMS, "aud": ["reports-api", "orders-api"]}, id="audience-list-with-match"),
+    ],
+)
+@pytest.mark.anyio
+async def test_security_plugin_applies_config_issuer_and_audience_to_caller_supplied_jwks_verifier(
+    claims: dict[str, Any],
+) -> None:
+    """SecurityConfig issuer and audience admit matching tokens from a JWKS verifier that checks neither itself."""
+    verifier, jwks_key = _es256_jwks_verifier(issuer=None, audience=None)
+    plugin = SecurityPlugin(SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api"), jwks=verifier)
+    headers = [("authorization", f"Bearer {_es256_token(claims, jwks_key)}")]
+    request = Request.from_parts("GET", "/whoami", b"", headers=headers)
+    assert await _subject_route(plugin).invoker(request) == {"subject": "alice"}
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        pytest.param({**_JWT_CLAIMS, "aud": "billing-api"}, id="another-audience"),
+        pytest.param({"sub": "alice", "iss": _JWT_ISSUER}, id="missing-audience"),
+        pytest.param({**_JWT_CLAIMS, "iss": "https://evil.example.test"}, id="another-issuer"),
+        pytest.param({"sub": "alice", "aud": "orders-api"}, id="missing-issuer"),
+    ],
+)
+@pytest.mark.anyio
+async def test_security_plugin_rejects_jwks_token_outside_config_issuer_and_audience(claims: dict[str, Any]) -> None:
+    """A validly signed JWKS token for another issuer or audience than SecurityConfig names gets a 401."""
+    verifier, jwks_key = _es256_jwks_verifier(issuer=None, audience=None)
+    plugin = SecurityPlugin(SecurityConfig(jwt_issuer=_JWT_ISSUER, jwt_audience="orders-api"), jwks=verifier)
+    headers = [("authorization", f"Bearer {_es256_token(claims, jwks_key)}")]
+    request = Request.from_parts("GET", "/whoami", b"", headers=headers)
+    with pytest.raises(NotAuthorizedException) as exc_info:
+        await _subject_route(plugin).invoker(request)
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.headers == {"WWW-Authenticate": "Bearer"}
+
+
+@pytest.mark.parametrize(
+    ("plugin_owned", "expected_closes"),
+    [pytest.param(True, 1, id="built-from-jwks-config"), pytest.param(False, 0, id="caller-supplied-verifier")],
+)
+@pytest.mark.anyio
+async def test_security_plugin_closes_only_the_jwks_verifier_it_built(
+    plugin_owned: bool, expected_closes: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown closes a JWKSVerifier built from JWKSConfig and leaves a caller-supplied verifier open."""
+    closed: list[JWKSVerifier] = []
+
+    async def record_aclose(verifier: JWKSVerifier) -> None:
+        closed.append(verifier)
+
+    monkeypatch.setattr(JWKSVerifier, "aclose", record_aclose)
+    jwks_config = JWKSConfig(jwks_url="https://idp.example.test/.well-known/jwks.json")
+    plugin = SecurityPlugin(jwks=jwks_config if plugin_owned else JWKSVerifier(jwks_config))
+    app = Vertebra(plugins=[plugin])
+    await app.shutdown()
+    assert closed == [plugin.jwks_verifier] * expected_closes
+
+
+_CSRF_SECRET = "csrf-secret"
+_CSRF_EXCLUDES = ("/webhook", "/hooks/*")
+
+
+def _csrf_route(path: str = "/submit") -> tuple[CsrfMiddleware, Any]:
+    """Return the CSRF middleware of a SecurityPlugin app and the compiled spec of its POST route at path."""
+    plugin = SecurityPlugin(SecurityConfig(csrf=CsrfConfig(secret=_CSRF_SECRET, exclude_paths=_CSRF_EXCLUDES)))
+    spec = _status_route(Vertebra(plugins=[plugin]), "POST", path)
+    assert plugin.csrf_middleware is not None
+    return plugin.csrf_middleware, spec
+
+
+def _csrf_headers(middleware: CsrfMiddleware, templates: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Fill ``{token}``, ``{other}``, and ``{foreign}`` in header templates.
+
+    ``token`` and ``other`` are two tokens issued by middleware; ``foreign`` is
+    a token signed under another secret.
+    """
+    values = {
+        "token": middleware.generate_token(),
+        "other": middleware.generate_token(),
+        "foreign": CsrfMiddleware(CsrfConfig(secret="another-secret")).generate_token(),
+    }
+    return [(name, template.format(**values)) for name, template in templates]
+
+
+@pytest.mark.parametrize(
+    "templates",
+    [
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "vtb_csrf={token}")], id="matching-pair"),
+        pytest.param([("X-CSRF-Token", "{token}"), ("Cookie", "vtb_csrf={token}")], id="mixed-case-header-names"),
+        pytest.param(
+            [("x-csrf-token", "{token}"), ("cookie", "theme=dark; vtb_csrf={token}; lang=en")],
+            id="cookie-among-others",
+        ),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", 'vtb_csrf="{token}"')], id="quoted-cookie-value"),
+        pytest.param(
+            [("x-csrf-token", "{token}"), ("cookie", "theme=dark"), ("cookie", "vtb_csrf={token}")],
+            id="cookie-on-a-second-field-line",
+        ),
+        pytest.param(
+            [("x-csrf-token", "{token}"), ("cookie", "no-separator; =orphan; vtb_csrf={token}")],
+            id="cookie-after-malformed-pairs",
+        ),
+    ],
+)
+def test_security_plugin_csrf_accepts_signed_matching_header_and_cookie(templates: list[tuple[str, str]]) -> None:
+    """The CSRF guard admits an unsafe request whose header and vtb_csrf cookie carry the same issued token."""
+    middleware, spec = _csrf_route()
+    request = Request.from_parts("POST", "/submit", b"{}", headers=_csrf_headers(middleware, templates))
+    assert spec.invoker(request) == {"status": "ok"}
+
+
+@pytest.mark.parametrize(
+    "templates",
+    [
+        pytest.param([], id="no-tokens"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "vtb_csrf={other}")], id="mismatch"),
+        pytest.param([("x-csrf-token", "{token}")], id="header-without-cookie"),
+        pytest.param([("cookie", "vtb_csrf={token}")], id="cookie-without-header"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "csrf={token}")], id="cookie-under-another-name"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "vtb_csrf_old={token}")], id="cookie-name-with-suffix"),
+        pytest.param([("x-csrf-token", "token-a"), ("cookie", "vtb_csrf=token-a")], id="unsigned-pair"),
+        pytest.param(
+            [("x-csrf-token", "nonce.signature"), ("cookie", "vtb_csrf=nonce.signature")],
+            id="unsigned-pair-with-separator",
+        ),
+        pytest.param(
+            [("x-csrf-token", "{foreign}"), ("cookie", "vtb_csrf={foreign}")], id="signed-under-another-secret"
+        ),
+        pytest.param([("x-csrf-token", "x{token}"), ("cookie", "vtb_csrf=x{token}")], id="altered-nonce"),
+        pytest.param([("x-csrf-token", "{token}0"), ("cookie", "vtb_csrf={token}0")], id="extended-signature"),
+        pytest.param([("x-csrf-token", "té"), ("cookie", "vtb_csrf=té")], id="non-ascii-pair"),
+        pytest.param([("x-csrf-token", "{token}é"), ("cookie", "vtb_csrf={token}é")], id="non-ascii-suffix"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", ";;;")], id="cookie-header-without-pairs"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "vtb_csrf")], id="cookie-name-without-value"),
+        pytest.param([("x-csrf-token", "{token}"), ("cookie", "={token}")], id="cookie-value-without-name"),
+    ],
+)
+def test_security_plugin_csrf_rejects_unpaired_unsigned_or_malformed_tokens(templates: list[tuple[str, str]]) -> None:
+    """The CSRF guard answers 403 unless header and cookie carry the same token signed under the secret."""
+    middleware, spec = _csrf_route()
+    request = Request.from_parts("POST", "/submit", b"{}", headers=_csrf_headers(middleware, templates))
+    with pytest.raises(PermissionDeniedError) as exc_info:
+        spec.invoker(request)
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/webhook", id="exact"),
+        pytest.param("/hooks/github", id="wildcard-child"),
+        pytest.param("/healthz", id="default-probe"),
+    ],
+)
+def test_security_plugin_csrf_skips_excluded_paths(path: str) -> None:
+    """Exact, wildcard, and SecurityConfig default exclusions bypass the CSRF guard."""
+    _, spec = _csrf_route(path)
+    assert spec.invoker(Request.from_parts("POST", path, b"{}")) == {"status": "ok"}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/webhooks", id="sibling-of-exact"),
+        pytest.param("/webhook/admin", id="child-of-exact"),
+        pytest.param("/hooksmith", id="sibling-of-wildcard"),
+        pytest.param("/healthz-admin", id="sibling-of-default-probe"),
+    ],
+)
+def test_security_plugin_csrf_enforces_paths_sharing_a_prefix_with_exclusions(path: str) -> None:
+    """Paths that only share a prefix with an exclusion stay CSRF protected."""
+    _, spec = _csrf_route(path)
+    with pytest.raises(PermissionDeniedError):
+        spec.invoker(Request.from_parts("POST", path, b"{}"))
+
+
+@pytest.mark.parametrize(
+    ("header_token", "cookie_token"),
+    [
+        pytest.param("plain", "plain", id="unsigned-pair"),
+        pytest.param("té", "té", id="non-ascii-pair"),
+        pytest.param("\udc80", "\udc80", id="lone-surrogate-pair"),
+        pytest.param("", "", id="empty-pair"),
+    ],
+)
+def test_csrf_middleware_verify_request_refuses_tokens_it_did_not_issue(header_token: str, cookie_token: str) -> None:
+    """CsrfMiddleware.verify_request returns False for equal header and cookie values that carry no valid signature."""
+    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET))
+    assert csrf.verify_request("POST", {"x-csrf-token": header_token}, {"vtb_csrf": cookie_token}) is False
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(CsrfMiddleware, id="middleware"),
+        pytest.param(lambda csrf: SecurityPlugin(SecurityConfig(csrf=csrf)), id="plugin"),
+    ],
+)
+def test_csrf_config_with_empty_secret_is_rejected(build: Any) -> None:
+    """An empty CsrfConfig.secret cannot sign tokens, so building the middleware or the plugin fails."""
+    with pytest.raises(ValueError, match=r"CsrfConfig\.secret must be a non-empty string"):
+        build(CsrfConfig(secret=""))
+
+
+@pytest.mark.parametrize(
+    ("elapsed_seconds", "expected"),
+    [
+        pytest.param(0.0, [False, False, False], id="no-time-no-refill"),
+        pytest.param(29.0, [False, False, False], id="partial-token"),
+        pytest.param(31.0, [True, False, False], id="one-token"),
+        pytest.param(3600.0, [True, True, False], id="refill-capped-at-capacity"),
+    ],
+)
+def test_rate_limiter_refills_at_configured_rate_up_to_capacity(elapsed_seconds: float, expected: list[bool]) -> None:
+    """RateLimiter refills requests_per_window tokens per window_seconds and never exceeds capacity."""
+    limiter = RateLimiter(RateLimitConfig(requests_per_window=2, window_seconds=60))
+    assert [limiter.allow("client", now=100.0) for _ in range(3)] == [True, True, False]
+    later = 100.0 + elapsed_seconds
+    assert [limiter.allow("client", now=later) for _ in range(3)] == expected
+
+
+def test_rate_limiter_shares_one_overflow_bucket_at_max_keys_and_drops_idle_keys() -> None:
+    """At max_keys, untracked keys draw from one shared bucket until a window passes and idle keys are dropped."""
+    limiter = RateLimiter(RateLimitConfig(requests_per_window=1, window_seconds=60, max_keys=2))
+    assert [limiter.allow(key, now=0.0) for key in ("a", "b")] == [True, True]
+    assert [limiter.allow(key, now=1.0) for key in ("c", "d", "a")] == [True, False, False]
+    assert [limiter.allow(key, now=61.5) for key in ("c", "d")] == [True, True]
+    assert [limiter.allow(key, now=61.5) for key in ("e", "f")] == [True, False]
+    limiter.reset()
+    assert limiter.allow("f", now=61.5) is True
+
+
+@pytest.mark.parametrize("field_name", ["requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"])
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(RateLimiter, id="limiter"),
+        pytest.param(lambda rate_limit: SecurityPlugin(SecurityConfig(rate_limit=rate_limit)), id="plugin"),
+    ],
+)
+def test_rate_limit_config_values_below_one_are_rejected(field_name: str, build: Any) -> None:
+    """Building a limiter, directly or through the plugin, fails for a non-positive limit, window, hop count, or key bound."""
+    config = msgspec.structs.replace(RateLimitConfig(), **{field_name: 0})
+    with pytest.raises(ValueError, match=rf"RateLimitConfig\.{field_name} must be at least 1"):
+        build(config)
+
+
+def _limited_route(rate_limit: RateLimitConfig, path: str = "/limited") -> Any:
+    """Return the compiled spec of a GET route behind a SecurityPlugin rate limit with no plugin-level exclusions."""
+    plugin = SecurityPlugin(SecurityConfig(rate_limit=rate_limit, exclude_paths=()))
+    return _status_route(Vertebra(plugins=[plugin]), "GET", path)
+
+
+def test_security_plugin_rate_limit_reports_seconds_until_next_token_and_keys_by_proxy_hop() -> None:
+    """Exhaustion raises 429 with Retry-After set to the refill time of one token; another client is unaffected."""
+    spec = _limited_route(RateLimitConfig(requests_per_window=2, window_seconds=45))
+    first_client = Request.from_parts("GET", "/limited", b"", headers=[("x-forwarded-for", "203.0.113.7")])
+    second_client = Request.from_parts("GET", "/limited", b"", headers=[("x-forwarded-for", "203.0.113.8")])
+    assert [spec.invoker(first_client) for _ in range(2)] == [{"status": "ok"}] * 2
+    with pytest.raises(TooManyRequestsException) as exc_info:
+        spec.invoker(first_client)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.headers == {"Retry-After": "23"}
+    assert spec.invoker(second_client) == {"status": "ok"}
+
+
+def test_security_plugin_rate_limit_skips_limiter_excluded_paths() -> None:
+    """Paths listed in RateLimitConfig.exclude_paths are never counted against the client."""
+    rate_limit = RateLimitConfig(requests_per_window=1, window_seconds=60, exclude_paths=("/metrics",))
+    spec = _limited_route(rate_limit, "/metrics")
+    request = Request.from_parts("GET", "/metrics", b"", headers=[("x-forwarded-for", "203.0.113.7")])
+    assert [spec.invoker(request) for _ in range(3)] == [{"status": "ok"}] * 3
+
+
+@pytest.mark.parametrize(
+    ("trusted_proxy_hops", "templates"),
+    [
+        pytest.param(1, [("x-forwarded-for", "198.51.100.{n}, 203.0.113.7")], id="leading-hop-rotated"),
+        pytest.param(
+            1,
+            [("x-forwarded-for", "198.51.100.{n}"), ("x-forwarded-for", "203.0.113.7")],
+            id="leading-field-line-rotated",
+        ),
+        pytest.param(2, [("x-forwarded-for", "198.51.100.{n}, 203.0.113.7, 10.0.0.1")], id="two-trusted-hops"),
+        pytest.param(1, [("x-forwarded-for", "198.51.100.{n},, 203.0.113.7, ")], id="empty-hops-dropped"),
+    ],
+)
+def test_security_plugin_rate_limit_ignores_hops_supplied_by_the_client(
+    trusted_proxy_hops: int, templates: list[tuple[str, str]]
+) -> None:
+    """Rotating the forwarded-for entries a client prepends does not move its requests to another bucket."""
+    rate_limit = RateLimitConfig(requests_per_window=2, window_seconds=60, trusted_proxy_hops=trusted_proxy_hops)
+    spec = _limited_route(rate_limit)
+    requests = [
+        Request.from_parts("GET", "/limited", b"", headers=[(name, value.format(n=n)) for name, value in templates])
+        for n in range(3)
+    ]
+    assert [spec.invoker(request) for request in requests[:2]] == [{"status": "ok"}] * 2
+    with pytest.raises(TooManyRequestsException):
+        spec.invoker(requests[2])
+
+
+@pytest.mark.parametrize(
+    ("rate_limit_kwargs", "templates"),
+    [
+        pytest.param({}, [], id="header-absent"),
+        pytest.param({"key_header": None}, [("x-forwarded-for", "203.0.113.{n}")], id="key-header-disabled"),
+        pytest.param({"trusted_proxy_hops": 2}, [("x-forwarded-for", "203.0.113.{n}")], id="fewer-hops-than-trusted"),
+        pytest.param({}, [("x-forwarded-for", " , ")], id="only-empty-hops"),
+    ],
+)
+def test_security_plugin_rate_limit_shares_one_bucket_without_a_usable_client_key(
+    rate_limit_kwargs: dict[str, Any], templates: list[tuple[str, str]]
+) -> None:
+    """Requests with no trusted forwarded-for hop are all counted against a single bucket."""
+    spec = _limited_route(RateLimitConfig(requests_per_window=2, window_seconds=60, **rate_limit_kwargs))
+    requests = [
+        Request.from_parts("GET", "/limited", b"", headers=[(name, value.format(n=n)) for name, value in templates])
+        for n in range(3)
+    ]
+    assert [spec.invoker(request) for request in requests[:2]] == [{"status": "ok"}] * 2
+    with pytest.raises(TooManyRequestsException):
+        spec.invoker(requests[2])
+
+
+def _context_route(plugin: SecurityPlugin) -> Any:
+    """Return the compiled spec of a GET route reporting the request SecurityContext."""
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/context")
+    def read_context(sec_ctx: TypeDependency[SecurityContext]) -> dict[str, Any]:
+        return {
+            "subject": sec_ctx.principal.subject if sec_ctx.principal is not None else None,
+            "client_ip": sec_ctx.client_ip,
+            "headers": sec_ctx.headers,
+        }
+
+    return compile_handler_spec(app._handlers[_make_handler_id("GET", "/context")])
+
+
+def test_security_plugin_without_auth_source_builds_context_without_reading_the_request() -> None:
+    """With no authentication source the SecurityContext carries no request headers and no forwarded address."""
+    headers = [("x-forwarded-for", "203.0.113.7"), ("authorization", "Bearer opaque")]
+    request = Request.from_parts("GET", "/context", b"", headers=headers)
+    assert _context_route(SecurityPlugin()).invoker(request) == {
+        "subject": None,
+        "client_ip": "127.0.0.1",
+        "headers": {},
+    }
+
+
+@pytest.mark.parametrize(
+    ("rate_limit", "forwarded", "expected_ip"),
+    [
+        pytest.param(None, ["198.51.100.9, 203.0.113.7"], "203.0.113.7", id="nearest-proxy-hop-by-default"),
+        pytest.param(None, ["198.51.100.9", "203.0.113.7"], "203.0.113.7", id="hop-on-a-second-field-line"),
+        pytest.param(
+            RateLimitConfig(trusted_proxy_hops=2),
+            ["198.51.100.9, 203.0.113.7, 10.0.0.1"],
+            "203.0.113.7",
+            id="rate-limit-trusted-hops",
+        ),
+        pytest.param(RateLimitConfig(trusted_proxy_hops=2), ["203.0.113.7"], "127.0.0.1", id="fewer-hops-than-trusted"),
+        pytest.param(None, [], "127.0.0.1", id="header-absent"),
+    ],
+)
+def test_security_plugin_with_auth_source_puts_headers_and_trusted_client_address_on_context(
+    rate_limit: RateLimitConfig | None, forwarded: list[str], expected_ip: str
+) -> None:
+    """With an authentication source the SecurityContext holds lowercase headers and the trusted forwarded hop."""
+    plugin = SecurityPlugin(SecurityConfig(rate_limit=rate_limit), jwt_auth=JWTAuthGuard(_JWT_SECRET))
+    authorization = f"Bearer {_hs256_token({'sub': 'alice'})}"
+    headers = [("Authorization", authorization), *(("X-Forwarded-For", value) for value in forwarded)]
+    payload = _context_route(plugin).invoker(Request.from_parts("GET", "/context", b"", headers=headers))
+    assert payload["subject"] == "alice"
+    assert payload["client_ip"] == expected_ip
+    assert payload["headers"]["authorization"] == authorization
+    assert sorted(payload["headers"]) == (["authorization", "x-forwarded-for"] if forwarded else ["authorization"])
+
+
+class _StubIapSource:
+    """IAP identity source accepting exactly one assertion value and recording the threads that call it."""
+
+    def __init__(self) -> None:
+        self.resolve_threads: list[int] = []
+
+    def resolve(self, request: Any) -> CallerIdentity | None:
+        self.resolve_threads.append(threading.get_ident())
+        if request.headers.get("x-goog-iap-jwt-assertion") != "good-assertion":
+            return None
+        return CallerIdentity(user_id="user-1", email="user@example.test", roles=("viewer",), auth_scheme="iap")
+
+
+def _iap_route(plugin: SecurityPlugin) -> Any:
+    """Return the compiled spec of a GET route reporting the IAP-derived Principal."""
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/iap-me")
+    def iap_me(principal: TypeDependency[Principal | None]) -> dict[str, Any]:
+        return {
+            "subject": principal.subject if principal is not None else None,
+            "email": principal.email if principal is not None else None,
+            "roles": sorted(principal.roles) if principal is not None else [],
+        }
+
+    return compile_handler_spec(app._handlers[_make_handler_id("GET", "/iap-me")])
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        pytest.param(
+            [("x-goog-iap-jwt-assertion", "good-assertion")],
+            {"subject": "user-1", "email": "user@example.test", "roles": ["viewer"]},
+            id="valid-assertion",
+        ),
+        pytest.param([], {"subject": None, "email": None, "roles": []}, id="no-assertion-is-anonymous"),
+    ],
+)
+def test_security_plugin_iap_source_populates_principal(
+    headers: list[tuple[str, str]], expected: dict[str, Any]
+) -> None:
+    """A verified IAP assertion becomes the request Principal; a request without the header stays anonymous."""
+    spec = _iap_route(SecurityPlugin(iap_source=_StubIapSource()))
+    assert spec.invoker(Request.from_parts("GET", "/iap-me", b"", headers=headers)) == expected
+
+
+def test_security_plugin_iap_rejects_invalid_assertion_and_requires_audience() -> None:
+    """An unverifiable IAP assertion is a 401, and enable_iap without jwt_audience is a configuration error."""
+    spec = _iap_route(SecurityPlugin(iap_source=_StubIapSource()))
+    forged = Request.from_parts("GET", "/iap-me", b"", headers=[("x-goog-iap-jwt-assertion", "forged")])
+    with pytest.raises(NotAuthorizedException) as exc_info:
+        spec.invoker(forged)
+    assert exc_info.value.status_code == 401
+    with pytest.raises(ValueError, match=r"requires SecurityConfig\.jwt_audience"):
+        SecurityPlugin(SecurityConfig(enable_iap=True))
+
+
+@pytest.mark.anyio
+async def test_security_plugin_async_context_verifies_iap_assertion_on_a_worker_thread() -> None:
+    """With a JWKS verifier configured, the IAP source runs on a worker thread instead of the event loop thread."""
+    source = _StubIapSource()
+    verifier, _ = _es256_jwks_verifier()
+    spec = _subject_route(SecurityPlugin(jwks=verifier, iap_source=source))
+    headers = [("x-goog-iap-jwt-assertion", "good-assertion")]
+    assert await spec.invoker(Request.from_parts("GET", "/whoami", b"", headers=headers)) == {"subject": "user-1"}
+    assert len(source.resolve_threads) == 1
+    assert source.resolve_threads[0] != threading.get_ident()
+
+
+def test_security_plugin_instance_on_two_apps_enforces_one_limiter_and_csrf_middleware() -> None:
+    """A SecurityPlugin registered on two apps exposes and enforces the same RateLimiter and CsrfMiddleware on both."""
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            csrf=CsrfConfig(secret=_CSRF_SECRET),
+            rate_limit=RateLimitConfig(requests_per_window=2, window_seconds=60),
+        )
+    )
+    first_app = Vertebra(plugins=[plugin])
+    second_app = Vertebra(plugins=[plugin])
+    first_spec = _status_route(first_app, "POST", "/submit")
+    second_spec = _status_route(second_app, "POST", "/submit")
+
+    assert plugin.rate_limiter is not None
+    assert plugin.csrf_middleware is not None
+    assert first_app.state["rate_limiter"] is plugin.rate_limiter
+    assert second_app.state["rate_limiter"] is plugin.rate_limiter
+    assert first_app.state["csrf_middleware"] is plugin.csrf_middleware
+    assert second_app.state["csrf_middleware"] is plugin.csrf_middleware
+
+    token = plugin.csrf_middleware.generate_token()
+    headers = [("x-csrf-token", token), ("cookie", f"vtb_csrf={token}"), ("x-forwarded-for", "203.0.113.7")]
+    request = Request.from_parts("POST", "/submit", b"{}", headers=headers)
+    assert first_spec.invoker(request) == {"status": "ok"}
+    assert second_spec.invoker(request) == {"status": "ok"}
+    with pytest.raises(TooManyRequestsException):
+        first_spec.invoker(request)
+
+
+@pytest.mark.parametrize("submodule_name", ["auth", "database", "realtime_auth", "storage", "vite"])
+def test_framework_package_lazy_submodule_exports(submodule_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """vertebra.framework resolves each lazy submodule name to that submodule through its module __getattr__."""
+    monkeypatch.delitem(vars(framework_pkg), submodule_name, raising=False)
+    assert submodule_name in framework_pkg.__all__
+    assert getattr(framework_pkg, submodule_name) is importlib.import_module(f"vertebra.framework.{submodule_name}")
+
+
+def test_htmx_plugin_injects_request_and_materializes_response() -> None:
+    """A handler receives HTMXRequest from DI and its HTMXResponse becomes a native response with HX headers."""
+    app = Vertebra(plugins=[HTMXPlugin()])
+
+    @app.post("/hx-save")
+    def hx_save(hx: TypeDependency[HTMXRequest]) -> HTMXResponse:
+        label = hx.target or "none"
+        return HTMXResponse(
+            html=f"<div>saved:{label}</div>",
+            status_code=201,
+            reswap="outerHTML",
+            trigger={"saved": True},
+        )
+
+    hx_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/hx-save")])
+    hx_raw = hx_spec.invoker(
+        Request.from_parts(
+            "POST",
+            "/hx-save",
+            b"",
+            headers=[("hx-request", "true"), ("hx-target", "card-7")],
+        )
+    )
+    hx_resp = _materialize_response(hx_raw, 1, Response, hx_spec.status_code)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in hx_resp.headers}
+    assert hx_resp.status == 201
+    assert header_map["content-type"] == "text/html; charset=utf-8"
+    assert header_map["hx-reswap"] == "outerHTML"
+    assert header_map["hx-trigger"] == '{"saved":true}'
+    assert bytes(hx_resp.body) == b"<div>saved:card-7</div>"
+
+
+def test_storage_plugin_registers_registries_and_named_object_stores() -> None:
+    """StoragePlugin exposes both registries, the default object stores, and one named key per alias."""
+    app = Vertebra(plugins=[StoragePlugin({"uploads": MemoryConfig(), "avatars": "memory://"}, default_name="uploads")])
+    assert app.app_di_context is not None
+    solve = app.app_di_context.solve_sync
+    async_registry = solve(AsyncStorageRegistry)
+    sync_registry = solve(SyncStorageRegistry)
+    assert async_registry is app.state["storage_registry"]
+    assert sync_registry is app.state["sync_storage_registry"]
+    assert solve(AsyncObjectStore) is async_registry["uploads"]
+    assert solve(SyncObjectStore) is sync_registry["uploads"]
+    assert solve("storage") is async_registry["uploads"]
+    assert solve("sync_storage") is sync_registry["uploads"]
+    assert solve("avatars_storage") is async_registry["avatars"]
+    assert solve("avatars_sync_storage") is sync_registry["avatars"]
+
+
+class _RecordingDriver:
+    """Key-value driver that keeps writes and counts close calls."""
+
+    def __init__(self) -> None:
+        self.data: dict[str, tuple[bytes, int | None]] = {}
+        self.closes = 0
+
+    async def set(self, key: str, value: bytes, *, px: int | None = None) -> None:
+        self.data[key] = (value, px)
+
+    async def get(self, key: str) -> bytes | None:
+        entry = self.data.get(key)
+        return entry[0] if entry is not None else None
+
+    async def close(self) -> None:
+        self.closes += 1
+
+
+@pytest.mark.anyio
+async def test_stores_plugin_injected_store_writes_through_driver_and_closes_once_on_shutdown() -> None:
+    """The DI-resolved store writes to its driver, and application shutdown closes that driver once."""
+    driver = _RecordingDriver()
+    mem_store = MemoryStore(driver=driver, key_prefix="t")
+    app = Vertebra(plugins=[StoresPlugin({"cache": mem_store})])
+    assert app.app_di_context is not None
+    solve = app.app_di_context.solve_sync
+    assert solve(BaseKeyValueStore) is mem_store
+    assert solve(MemoryStore) is mem_store
+    assert solve("store") is mem_store
+    assert app.stores["cache"] is mem_store
+    store = solve("cache_store")
+    await store.set("k1", b"v1", expires_in=5)
+    assert driver.data == {"t:k1": (b"v1", 5000)}
+    assert await store.get("k1") == b"v1"
+    assert driver.closes == 0
+    await app.shutdown()
+    assert driver.closes == 1
+
+
+@pytest.mark.parametrize("storage_first", [True, False], ids=["storage-then-stores", "stores-then-storage"])
+def test_storage_and_stores_plugins_keep_separate_keys_for_one_alias(storage_first: bool) -> None:
+    """An object store and a key-value store sharing the alias `cache` resolve under different names."""
+    mem_store = MemoryStore(driver=_RecordingDriver())
+    storage_plugin = StoragePlugin({"default": MemoryConfig(), "cache": MemoryConfig()})
+    stores_plugin = StoresPlugin({"cache": mem_store})
+    plugins = [storage_plugin, stores_plugin] if storage_first else [stores_plugin, storage_plugin]
+    app = Vertebra(plugins=plugins)
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("cache_store") is mem_store
+    assert app.app_di_context.solve_sync("cache_storage") is storage_plugin.async_registry["cache"]
+
+
+@pytest.mark.anyio
+async def test_channels_plugin_registers_typed_backend_and_bus() -> None:
+    """ChannelsPlugin exposes its backend and bus by type."""
+    app = Vertebra(plugins=[ChannelsPlugin(backend="memory", history=4)])
+    assert app.app_di_context is not None
+    assert isinstance(app.app_di_context.solve_sync(ChannelsBackend), ChannelsBackend)
+    assert isinstance(app.app_di_context.solve_sync(ChannelBus), ChannelBus)
+    await app.shutdown()
+
+
+def _htmx_native_headers(response: HTMXResponse) -> dict[str, str]:
+    """Materialize an HTMXResponse into a native response and return its headers by lowercase name."""
+    native = _materialize_response(response, 1, Response, 200)
+    return {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in native.headers}
+
+
+@pytest.mark.parametrize(
+    ("field", "header"),
+    [
+        pytest.param("trigger", "hx-trigger", id="trigger"),
+        pytest.param("trigger_after_settle", "hx-trigger-after-settle", id="after-settle"),
+        pytest.param("trigger_after_swap", "hx-trigger-after-swap", id="after-swap"),
+    ],
+)
+def test_htmx_response_sends_non_ascii_trigger_payload_as_ascii_json(field: str, header: str) -> None:
+    """A dict trigger payload reaches the native response as JSON with unicode escapes and surrogate pairs."""
+    response = msgspec.structs.replace(HTMXResponse(html="<p>ok</p>"), **{field: {"toast": "saved \u2713 \U0001f600"}})
+    assert _htmx_native_headers(response)[header] == '{"toast":"saved \\u2713 \\ud83d\\ude00"}'
+
+
+@pytest.mark.parametrize(
+    ("field", "header"),
+    [
+        pytest.param("push_url", "hx-push-url", id="push-url"),
+        pytest.param("replace_url", "hx-replace-url", id="replace-url"),
+        pytest.param("redirect", "hx-redirect", id="redirect"),
+    ],
+)
+def test_htmx_response_percent_encodes_non_ascii_url_headers(field: str, header: str) -> None:
+    """URL-valued HX headers percent-encode non-ASCII characters and keep reserved and other ASCII characters."""
+    response = msgspec.structs.replace(HTMXResponse(html=""), **{field: "/caf\u00e9/\u4e2d?q=1&tab=a b#top"})
+    assert _htmx_native_headers(response)[header] == "/caf%C3%A9/%E4%B8%AD?q=1&tab=a b#top"
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        pytest.param("/caf\u00e9", "/caf%C3%A9", id="url"),
+        pytest.param(
+            '{"path": "/caf\u00e9", "target": "#main"}', '{"path": "/caf\\u00e9", "target": "#main"}', id="json-object"
+        ),
+    ],
+)
+def test_htmx_response_encodes_hx_location_from_extra_headers(location: str, expected: str) -> None:
+    """An HX-Location extra header is percent-encoded as a URL or unicode-escaped as a JSON object."""
+    response = HTMXResponse(html="", extra_headers={"HX-Location": location})
+    assert _htmx_native_headers(response)["hx-location"] == expected
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        pytest.param('{"toast": "saved \u2713"}', '{"toast": "saved \\u2713"}', id="json-object"),
+        pytest.param("caf\u00e9-saved", "caf\u00e9-saved", id="latin-1-event-name"),
+        pytest.param("item-saved, list-changed", "item-saved, list-changed", id="ascii-event-names"),
+    ],
+)
+def test_htmx_response_escapes_string_trigger_only_when_it_is_json(trigger: str, expected: str) -> None:
+    """A string trigger is unicode-escaped when it is a JSON object and otherwise sent unchanged."""
+    assert HTMXResponse(html="", trigger=trigger).to_headers()["HX-Trigger"] == expected
+
+
+@pytest.mark.parametrize(
+    ("changes", "header"),
+    [
+        pytest.param({"trigger": "saved \u2713"}, "HX-Trigger", id="non-json-trigger"),
+        pytest.param({"trigger_after_swap": '{"toast": "\u2713'}, "HX-Trigger-After-Swap", id="malformed-json-trigger"),
+        pytest.param({"retarget": "#\u2713"}, "HX-Retarget", id="retarget"),
+        pytest.param({"reselect": "#\u4e2d"}, "HX-Reselect", id="reselect"),
+        pytest.param({"extra_headers": {"X-Note": "\u2713"}}, "X-Note", id="extra-header"),
+    ],
+)
+def test_htmx_response_rejects_header_values_outside_latin_1(changes: dict[str, Any], header: str) -> None:
+    """A header value that cannot be encoded raises ValueError naming the header when headers are built."""
+    response = msgspec.structs.replace(HTMXResponse(html=""), **changes)
+    with pytest.raises(ValueError, match=f"^{header} header value must be latin-1 encodable"):
+        response.to_headers()
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_headers"),
+    [
+        pytest.param(
+            HTMXResponse(html="x"),
+            [(b"content-type", b"text/html; charset=utf-8")],
+            id="default-content-type",
+        ),
+        pytest.param(
+            HTMXResponse(html="x", extra_headers={"Content-Type": "text/plain"}),
+            [(b"Content-Type", b"text/plain")],
+            id="extra-header-replaces-content-type",
+        ),
+        pytest.param(
+            HTMXResponse(html="x", redirect="/typed", extra_headers={"hx-redirect": "/extra"}),
+            [(b"content-type", b"text/html; charset=utf-8"), (b"HX-Redirect", b"/typed")],
+            id="typed-field-replaces-extra-header",
+        ),
+    ],
+)
+def test_htmx_response_merges_headers_by_case_insensitive_name(
+    response: HTMXResponse, expected_headers: list[tuple[bytes, bytes]]
+) -> None:
+    """Headers that differ only in case are sent once: extras replace the default and typed fields replace extras."""
+    assert response.to_fastpath_tuple() == (200, expected_headers, b"x")
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        pytest.param(
+            [
+                ("HX-Request", "true"),
+                ("HX-Target", "card-7"),
+                ("HX-Trigger", "save-btn"),
+                ("HX-Trigger-Name", "save"),
+                ("HX-Current-URL", "https://app.test/items"),
+                ("HX-Prompt", "yes"),
+            ],
+            HTMXRequest(
+                is_htmx=True,
+                current_url="https://app.test/items",
+                prompt="yes",
+                target="card-7",
+                trigger="save-btn",
+                trigger_name="save",
+            ),
+            id="htmx-request",
+        ),
+        pytest.param(
+            [("hx-request", "true"), ("hx-boosted", "true"), ("hx-history-restore-request", "true")],
+            HTMXRequest(is_htmx=True, is_boosted=True, is_history_restore_request=True),
+            id="boosted-request",
+        ),
+        pytest.param(
+            [("hx-boosted", "true"), ("hx-target", "card-7")],
+            HTMXRequest(),
+            id="non-htmx-request",
+        ),
+    ],
+)
+def test_htmx_plugin_provides_request_details_only_for_htmx_requests(
+    headers: list[tuple[str, str]], expected: HTMXRequest
+) -> None:
+    """The injected HTMXRequest carries HX-* details for an HTMX request and is empty for any other request."""
+    app = Vertebra(plugins=[HTMXPlugin()])
+
+    @app.get("/hx-probe")
+    def hx_probe(hx: TypeDependency[HTMXRequest]) -> HTMXRequest:
+        return hx
+
+    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/hx-probe")])
+    assert spec.invoker(Request.from_parts("GET", "/hx-probe", b"", headers=headers)) == expected

@@ -7,6 +7,7 @@ Node/Bun sidecar subprocess fallbacks.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import re
@@ -17,14 +18,19 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import msgspec
 
 from vertebra.build._assets import ResolvedAssetTags, escape_html_json
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.sync_tools import SyncPool
+
+if TYPE_CHECKING:
+    from vertebra.framework._config import AppConfig
 
 __all__ = (
     "AsyncEmbeddedSSRClient",
@@ -32,6 +38,7 @@ __all__ = (
     "AsyncSidecarSSRClient",
     "SSRConfig",
     "SSRFrame",
+    "SSRPlugin",
     "SSRRenderTimeoutError",
     "SSRResult",
     "SyncEmbeddedSSRClient",
@@ -556,3 +563,77 @@ def prerender_routes(
 
     logger.info("Pre-rendered %d pages to %s", len(written), outdir)
     return written
+
+
+class SSRPlugin(InitPlugin):
+    """Init plugin managing native QuickJS or sidecar SSR client lifecycles and DI providers."""
+
+    __slots__ = ("_async_mode", "_client", "_config", "_owns_client", "_state_key")
+
+    def __init__(
+        self,
+        config: SSRConfig | None = None,
+        *,
+        client: AsyncSSRClient | SyncSSRClient | None = None,
+        async_mode: bool = True,
+        state_key: str = "ssr_client",
+    ) -> None:
+        """Initialize the SSR plugin with an SSRConfig or pre-built SSR client."""
+        self._config = config or SSRConfig()
+        self._async_mode = async_mode
+        self._state_key = state_key
+        if client is not None:
+            self._client: AsyncSSRClient | SyncSSRClient | None = client
+            self._owns_client = False
+        else:
+            entry = self._config.entry or self._config.bundle_path
+            if entry:
+                self._client = create_ssr_client(
+                    mode=self._config.mode,
+                    entry=entry,
+                    pool_size=self._config.pool_size,
+                    sidecar_port=self._config.sidecar_port,
+                    async_mode=async_mode,
+                )
+                self._owns_client = self._client is not None
+            else:
+                self._client = None
+                self._owns_client = False
+
+    @property
+    def config(self) -> SSRConfig:
+        """Return the configured SSRConfig."""
+        return self._config
+
+    @property
+    def client(self) -> AsyncSSRClient | SyncSSRClient | None:
+        """Return the active SSR client when initialized."""
+        return self._client
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register SSR configuration, client DI providers, and shutdown hooks."""
+        app_config.state["ssr_config"] = self._config
+        app_config.state["ssr_plugin"] = self
+        app_config.dependencies.setdefault(
+            SSRConfig,
+            Provider.value(self._config, key=SSRConfig, scope="app"),
+        )
+        if self._client is not None:
+            app_config.state[self._state_key] = self._client
+            app_config.dependencies.setdefault(
+                self._state_key,
+                Provider.value(self._client, key=self._state_key, scope="app"),
+            )
+            if inspect.iscoroutinefunction(getattr(self._client, "render", None)):
+                app_config.dependencies.setdefault(
+                    AsyncSSRClient,
+                    Provider.value(self._client, key=AsyncSSRClient, scope="app"),
+                )
+            else:
+                app_config.dependencies.setdefault(
+                    SyncSSRClient,
+                    Provider.value(self._client, key=SyncSSRClient, scope="app"),
+                )
+            if self._owns_client:
+                app_config.on_shutdown.append(self._client.stop)
+        return app_config

@@ -18,6 +18,7 @@ from litestar.testing import create_test_client
 from starlette.requests import Request as StarletteRequest
 
 from vertebra._vertebra import Request as NativeRequest
+from vertebra.agent.a2a.service import A2AConfig, A2AService
 from vertebra.agent.controller import ConfirmationDecisionRequest
 from vertebra.agent.core.context import AgentContext, CallerIdentity, bind_agent_context, reset_agent_context
 from vertebra.agent.core.guards import (
@@ -71,13 +72,15 @@ from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.agent.runtime import ConfirmationGate
+from vertebra.agent.runtime import AgentRuntime, ConfirmationGate
+from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra, get
+from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
-from vertebra.framework.di import DIContext, Provider
+from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.server._dispatch import compile_handler_spec
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -1858,3 +1861,52 @@ def test_agent_plugin_preserves_existing_dependencies_and_direct_vertebra_init()
     indexed = {(info.method, info.path) for info in direct_app.handler_index.values()}
     assert ("POST", "/mcp") in indexed
     assert ("POST", "/agent/chat") in indexed
+
+
+def test_agent_plugin_declarative_tools_and_type_dependency_keys() -> None:
+    """AgentPlugin(tools=[...]) registers declarative MCP callables and exposes TypeDependency providers."""
+
+    @tool(name="sum_pair", description="Add two numbers")
+    def sum_pair(a: int, b: int) -> int:
+        return a + b
+
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=MCPConfig(server_name="typed-mcp"),
+            a2a=A2AConfig(base_url="https://agents.example.test"),
+            skills=SkillCatalog((Skill.build("helper", "Helps", body="Skill body"),)),
+        ),
+        tools=[sum_pair],
+    )
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/agent-types")
+    def agent_types(
+        reg: TypeDependency[ToolRegistry],
+        rt: TypeDependency[AgentRuntime],
+        cat: TypeDependency[SkillCatalog],
+        obs: TypeDependency[AgentTelemetryRecorder],
+        mcp_svc: TypeDependency[MCPCore],
+        a2a_svc: TypeDependency[A2AService],
+    ) -> list[str]:
+        assert reg is plugin.mcp_registry
+        assert rt is plugin.runtime
+        assert cat is plugin.skill_catalog
+        assert obs is plugin.observability
+        assert mcp_svc is plugin.mcp_service
+        assert a2a_svc is plugin.a2a_service
+        return [spec.name for spec in reg.list_tools()]
+
+    registered_tool = plugin.mcp_registry.get_tool("sum_pair")
+    assert registered_tool is not None
+    assert asyncio.run(registered_tool.invoke({"a": 1, "b": 2})) == 3
+    assert isinstance(plugin.skill_catalog, SkillCatalog)
+    types_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/agent-types")])
+    assert types_spec.invoker(NativeRequest.from_parts("GET", "/agent-types", b"")) == ["sum_pair"]
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(ToolRegistry) is plugin.mcp_registry
+    assert app.app_di_context.solve_sync(AgentRuntime) is plugin.runtime
+    assert app.app_di_context.solve_sync(SkillCatalog) is plugin.skill_catalog
+    assert app.app_di_context.solve_sync(AgentTelemetryRecorder) is plugin.observability
+    assert app.app_di_context.solve_sync(MCPCore) is plugin.mcp_service
+    assert app.app_di_context.solve_sync(A2AService) is plugin.a2a_service

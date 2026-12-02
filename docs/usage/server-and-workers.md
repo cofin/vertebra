@@ -31,11 +31,11 @@ To keep CPU-heavy or blocking I/O work from stalling fast routes, Vertebra isola
 | `cpu` | Compute-heavy handlers and background CPU tasks | Bounded CPU worker pool |
 | `blocking` | Sync file or network I/O and WSGI apps | Dedicated thread pool |
 
-For background queue workers, pass a `QueueService` or an app that exposes one on `app.state.vertebra_queue_service`. Workers process configured io, cpu, and agent lanes until shutdown:
+For background queue workers, configure `QueuePlugin` on your `Vertebra` app (or pass a `QueueService` target directly). Workers process configured `io`, `cpu`, and `agent` lanes until shutdown:
 
 ```bash
-vtb workers run app:queue --queues io,cpu,agent --concurrency 8
-vtb run app:queue --worker-only --host 0.0.0.0 --port 8080
+vtb workers run app:app --queues io,cpu,agent --concurrency 8
+vtb run app:app --worker-only --host 0.0.0.0 --port 8080
 ```
 
 With `--worker-only`, Vertebra skips the HTTP ingress server and serves health probes (`/healthz`, `/readyz`, `/startupz`) alongside the queue worker. If an ASGI lifespan or RSGI init hook fails at startup, the worker exits with code 78 instead of serving broken mounts.
@@ -58,20 +58,44 @@ wsgi_adapter = WsgiAdapter(app=my_wsgi_app)
 
 ## Diagnostic Z-Pages & Graceful Drain
 
-`ZPagesRegistry` and `LameDuckController` expose operational endpoints (`/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, `/taskz`) and coordinate graceful connection draining during rollouts:
+Register `ZPagesPlugin` on `Vertebra(plugins=[...])` to configure `ZPagesRegistry` (`/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, `/taskz`) and `LameDuckController` for graceful connection draining during rollouts. HTTP workers and `vtb workers run` automatically adopt the plugin's registry and lame-duck controller from `app.state`, track per-route RPC counts on `/rpcz`, and attach `BrokerPlugin` metrics on `/brokerz` regardless of plugin registration order:
 
 ```python
-from vertebra.server.platform import LameDuckController, ZPagesRegistry
+from vertebra import TypeDependency, Vertebra, get
+from vertebra.server.platform import (
+    LameDuckController,
+    ZPagesConfig,
+    ZPagesPlugin,
+    ZPagesRegistry,
+)
 
-lame_duck = LameDuckController(drain_grace_seconds=10.0)
-zpages = ZPagesRegistry(service_name="orders-api", lame_duck=lame_duck)
-zpages.set_var("version", "1.0.0")
-zpages.record_rpc("GET /orders", ok=True)
 
-status, body = zpages.handle_zpage("/healthz")
+@get("/orders")
+async def list_orders(
+    zpages: TypeDependency[ZPagesRegistry],
+    lame_duck: TypeDependency[LameDuckController],
+) -> dict[str, bool | int]:
+    zpages.set_var("orders_last_batch", 1)
+    return {"draining": lame_duck.is_draining, "count": 1}
+
+
+app = Vertebra(
+    route_handlers=[list_orders],
+    plugins=[
+        ZPagesPlugin(
+            ZPagesConfig(
+                service_name="orders-api",
+                drain_grace_seconds=10.0,
+                vars={"version": "1.0.0"},
+            )
+        ),
+    ],
+)
 ```
 
-Calling `lame_duck.enter_lame_duck()` on SIGTERM makes `/healthz` return 503 immediately so load balancers stop sending new traffic while in-flight requests drain.
+`/rpcz` keys each entry by method and route template, such as `GET /users/{uid:int}`, so every URL of a route counts under one key. Requests that match no route share the `unmatched` key.
+
+Calling `lame_duck.enter_lame_duck()` on `SIGTERM` makes `/healthz` return 503 immediately so load balancers stop sending new traffic while in-flight requests drain. Pass `ZPagesConfig(mount_routes=True)` when embedding diagnostic routes directly onto the application router for in-process testing or ASGI mounts.
 
 ### Enabling HTTP Z-Pages on vtb run
 

@@ -21,7 +21,7 @@ from typing import Annotated, Any, Final, Literal, TypeVar, Union, get_args, get
 
 import msgspec
 
-from vertebra.typing import VertebraError
+from vertebra.typing import Empty, VertebraError
 from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
@@ -467,7 +467,14 @@ def inspect_callable_bindings(
             has_typed_init = getattr(plugin, "has_typed_init", None)
             if callable(has_typed_init) and has_typed_init(fn):
                 sig, hints = plugin.get_typed_init(fn)
-                return _bindings_from_signature(sig, hints, skip_receiver=False)
+                factory_map = _struct_factory_map(fn) if issubclass(fn, msgspec.Struct) else None
+                return _bindings_from_signature(
+                    sig,
+                    hints,
+                    skip_receiver=False,
+                    from_di_plugin=True,
+                    factory_map=factory_map,
+                )
 
         if issubclass(fn, msgspec.Struct) and fn is not msgspec.Struct:
             return _bindings_from_struct(fn)
@@ -646,7 +653,11 @@ def _resolve_binding_dependency(
     base_type: Any,
     marker: Dependency | None,
 ) -> tuple[DependencyKey | None, DependencyKind | None]:
-    """Resolve dependency key and kind from an explicit ``Dependency`` marker."""
+    """Resolve dependency key and kind from an explicit ``Dependency`` marker.
+
+    A parameterized generic class such as ``Client[Session]`` resolves under its origin class, the key its
+    provider is registered with.
+    """
     if marker is None:
         return None, None
     if marker.key is not None:
@@ -654,10 +665,31 @@ def _resolve_binding_dependency(
         return marker.key, kind
     if marker.kind == "type":
         candidate = unwrap_optional_type(base_type)
+        if not isinstance(candidate, type):
+            origin = get_origin(candidate)
+            if isinstance(origin, type):
+                candidate = origin
         if isinstance(candidate, type):
             return candidate, "type"
         return None, "type"
     return name, "named"
+
+
+def _struct_factory_map(struct_cls: type[msgspec.Struct]) -> dict[str, Callable[[], Any]]:
+    """Extract per-field default_factory callables from a msgspec.Struct subclass."""
+    try:
+        rows = [
+            (field.name, field.default_factory)
+            for field in msgspec.structs.fields(struct_cls)
+            if field.default_factory is not msgspec.NODEFAULT
+        ]
+    except (NameError, TypeError):
+        rows = [
+            (name, factory)
+            for name, _ann, _default, factory in _local_struct_fields(struct_cls)
+            if factory is not msgspec.NODEFAULT
+        ]
+    return dict(rows)
 
 
 def _bindings_from_signature(
@@ -665,6 +697,8 @@ def _bindings_from_signature(
     hints: dict[str, Any],
     *,
     skip_receiver: bool,
+    from_di_plugin: bool = False,
+    factory_map: dict[str, Callable[[], Any]] | None = None,
 ) -> tuple[DependencyBinding, ...]:
     """Convert an ``inspect.Signature`` and resolved type hints into ``DependencyBinding`` entries.
 
@@ -681,12 +715,22 @@ def _bindings_from_signature(
             continue
         raw_ann = hints.get(name, param.annotation)
         has_default = param.default is not inspect.Parameter.empty
+        if from_di_plugin and param.default is Empty:
+            default_value = None
+            default_factory: Callable[[], Any] | None = factory_map.get(name) if factory_map is not None else None
+            if default_factory is None:
+                msg = f"DI plugin signature marks parameter {name!r} as factory-defaulted without a default factory"
+                raise DIRegistrationError(msg)
+        else:
+            default_value = param.default if has_default else None
+            default_factory = None
         bindings.append(
             _build_binding(
                 name,
                 Any if raw_ann is inspect.Parameter.empty else raw_ann,
                 has_default=has_default,
-                default=param.default if has_default else None,
+                default=default_value,
+                default_factory=default_factory,
                 is_variadic=param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD),
             )
         )

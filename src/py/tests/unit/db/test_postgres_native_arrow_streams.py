@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import datetime
 import decimal
+import gc
 import inspect
 import json
 import random
@@ -456,7 +457,7 @@ def test_sync_arrow_stream_portal_suspended_barrier_text_fidelity_and_pool_pinni
             channel_binding="disable",
             min_size=0,
             max_size=1,
-            acquire_timeout=0.25,
+            acquire_timeout=1.0,
         )
         cur1: Any = None
         cur2: Any = None
@@ -1075,7 +1076,7 @@ def test_async_arrow_stream_heartbeat_overlapping_anext_and_exhausted_aclose() -
             channel_binding="disable",
             min_size=0,
             max_size=1,
-            acquire_timeout=0.25,
+            acquire_timeout=1.0,
         )
         cur1: Any = None
         cur2: Any = None
@@ -2272,18 +2273,23 @@ def test_arrow_cursor_to_pylist_honors_keyboard_interrupt() -> None:
     def _raise_keyboard_interrupt(_signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt
 
+    gc.collect()
+    gc_was_enabled = gc.isenabled()
     previous_handler = signal.getsignal(signal.SIGALRM)
     signal.signal(signal.SIGALRM, _raise_keyboard_interrupt)
     try:
+        gc.disable()
         started = time.monotonic()
-        signal.setitimer(signal.ITIMER_REAL, 0.01)
         with pytest.raises(KeyboardInterrupt):
+            signal.setitimer(signal.ITIMER_REAL, 0.01)
             cursor.to_pylist()
         elapsed = time.monotonic() - started
         assert elapsed < 2.0
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0.0)
         signal.signal(signal.SIGALRM, previous_handler)
+        if gc_was_enabled:
+            gc.enable()
         cursor.release()
 
 

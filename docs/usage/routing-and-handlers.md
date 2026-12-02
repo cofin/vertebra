@@ -213,7 +213,8 @@ app = Vertebra(
 `after_exception` hooks take `(exc, request)` and run after Vertebra builds the
 error response. `before_send` hooks take `(response, request)` and run on
 success and error responses. A `before_send` hook returns `None` to keep the
-response or returns a replacement. Streaming responses skip `before_send`.
+response or returns a replacement. `HTMXResponse` and Inertia responses pass
+through `before_send`. Streaming responses skip it.
 Set `debug=True` during development to return the traceback of an unhandled
 exception as JSON, or as plain text when the client sends `Accept: text/plain`.
 `HTTPException` responses stay the same in debug mode.
@@ -407,13 +408,20 @@ In tests or internal services, call registered procedures directly with `await a
 
 ## Application setup
 
-Configure OpenAPI after registering routes. Use `app.on_startup` and
-`app.on_shutdown` to manage process-local resources. Use `Vertebra.mount` to add
-an ASGI, RSGI, or WSGI app under a URL prefix.
+Pass plugins to `Vertebra(plugins=[...])` to attach OpenAPI documentation,
+package autowiring, security, and background services before the application
+configuration freezes. Use `on_startup` and `on_shutdown` to manage
+process-local resources, and `Vertebra.mount` to mount an ASGI, RSGI, or WSGI
+app under a URL prefix.
 
 ```python
 from vertebra import Vertebra, get
-from vertebra.framework.openapi import OpenAPIConfig, ScalarDocsConfig
+from vertebra.framework.autowire import AutowireConfig, AutowirePlugin
+from vertebra.framework.openapi import (
+    OpenAPIConfig,
+    OpenAPIPlugin,
+    ScalarDocsConfig,
+)
 
 
 @get("/orders")
@@ -421,16 +429,21 @@ async def list_orders() -> list[dict[str, int]]:
     return [{"id": 101}]
 
 
-app = Vertebra(route_handlers=[list_orders])
-app.enable_docs(
-    OpenAPIConfig(
-        title="Orders Service",
-        version="1.0.0",
-        scalar=ScalarDocsConfig(path="/docs"),
-    )
+app = Vertebra(
+    route_handlers=[list_orders],
+    plugins=[
+        OpenAPIPlugin(
+            OpenAPIConfig(
+                title="Orders Service",
+                version="1.0.0",
+                scalar=ScalarDocsConfig(path="/docs"),
+            )
+        ),
+        AutowirePlugin(AutowireConfig(domain_packages=())),
+    ],
 )
 ```
 
-`AutowireLoader` can discover controllers and routers across domain packages.
-See [DI, Security & OpenAPI](framework-features.md) for provider scopes and
-policy configuration.
+`AutowirePlugin` discovers controllers, routers, and services across configured
+`domain_packages`. See [DI, Security & OpenAPI](framework-features.md) for
+provider scopes and plugin protocols.

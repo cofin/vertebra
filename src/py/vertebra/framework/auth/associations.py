@@ -1,5 +1,7 @@
 """Apple associated domains and Android Digital Asset Links."""
 
+from __future__ import annotations
+
 import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -7,17 +9,20 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra._vertebra import Request
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework import Vertebra
+    from vertebra.framework._config import AppConfig
 
 __all__ = (
     "AndroidAppAssociation",
     "AppAssociations",
+    "AppAssociationsPlugin",
     "AppleAppAssociation",
-    "mount_app_associations",
 )
 
 _TEAM_ID = re.compile(r"[A-Z0-9]{10}")
@@ -118,34 +123,65 @@ class AppAssociations(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return result
 
 
-def mount_app_associations(app: "Vertebra", associations: AppAssociations) -> None:
-    """Publish the configured well-known JSON documents on a Vertebra application.
+class AppAssociationsPlugin(InitPlugin):
+    """Init plugin publishing Apple and Android well-known association documents on a Vertebra app."""
 
-    Each document is registered as a sync route and published on the app, so the ingress serves
-    it with its ETag when it runs.
+    __slots__ = ("_associations", "_state_key")
 
-    Raises:
-        ValueError: If a GET route already serves one of the association paths.
-    """
-    bodies: dict[str, bytes] = {}
-    if associations.apple:
-        bodies["/.well-known/apple-app-site-association"] = encode_json_bytes(associations.apple_document())
-    if associations.android:
-        bodies["/.well-known/assetlinks.json"] = encode_json_bytes(associations.android_document())
-    for route in app.handler_index.values():
-        if route.method in {"GET", "ANY"} and route.path in bodies:
-            raise ValueError(f"Application association path already registered: {route.path}")
-    for path, body in bodies.items():
-        document = DiscoveryDocument(path=path, body=body, headers=_ASSOCIATION_HEADERS)
-        app.get(path)(_document_handler(document))
-        app.publish_discovery_document(document)
+    def __init__(
+        self,
+        associations: AppAssociations,
+        *,
+        state_key: str = "app_associations",
+    ) -> None:
+        """Initialize the plugin with validated Apple and Android association declarations."""
+        self._associations = associations
+        self._state_key = state_key
 
+    @property
+    def associations(self) -> AppAssociations:
+        """Return the configured AppAssociations manifest."""
+        return self._associations
 
-def _document_handler(document: DiscoveryDocument) -> Callable[[Request], tuple[int, dict[str, str], bytes]]:
-    def serve(request: Request) -> tuple[int, dict[str, str], bytes]:
-        return document.response(request.method, request.headers.get("if-none-match") or "")
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register AppAssociations in state and DI and schedule well-known document publication."""
+        app_config.state[self._state_key] = self._associations
+        app_config.dependencies.setdefault(
+            AppAssociations,
+            Provider.value(self._associations, key=AppAssociations, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            self._state_key,
+            Provider.value(self._associations, key=self._state_key, scope="app"),
+        )
+        app_config.on_app_ready.append(self._mount_on_app)
+        return app_config
 
-    return serve
+    def _mount_on_app(self, app: Vertebra) -> None:
+        """Mount sync well-known GET routes and publish ETag-enabled discovery documents on app.
+
+        Raises:
+            ValueError: If a GET route already serves one of the association paths.
+        """
+        bodies: dict[str, bytes] = {}
+        if self._associations.apple:
+            bodies["/.well-known/apple-app-site-association"] = encode_json_bytes(self._associations.apple_document())
+        if self._associations.android:
+            bodies["/.well-known/assetlinks.json"] = encode_json_bytes(self._associations.android_document())
+        for route in app.handler_index.values():
+            if route.method in {"GET", "ANY"} and route.path in bodies:
+                raise ValueError(f"Application association path already registered: {route.path}")
+        for path, body in bodies.items():
+            document = DiscoveryDocument(path=path, body=body, headers=_ASSOCIATION_HEADERS)
+            app.get(path)(self._document_handler(document))
+            app.publish_discovery_document(document)
+
+    @staticmethod
+    def _document_handler(document: DiscoveryDocument) -> Callable[[Request], tuple[int, dict[str, str], bytes]]:
+        def serve(request: Request) -> tuple[int, dict[str, str], bytes]:
+            return document.response(request.method, request.headers.get("if-none-match") or "")
+
+        return serve
 
 
 def _normalize_fingerprint(value: str) -> str:

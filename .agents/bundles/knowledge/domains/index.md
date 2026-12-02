@@ -9,6 +9,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [Distributed Queues, Cron Leader Election & Transactional Email](framework/distributed-queues-and-email.md) — Pluggable queue backends, leader-elected cron scheduling, multi-lane workers, and transactional email transports.
 - [Live State Synchronization](framework/live-state.md) — MessagePack state deltas, hybrid logical clocks, last-write-wins registers, and offline client synchronization.
 - [Framework Extension Limitations](framework/framework-extension-limitations.md) — Operational boundaries for Django backends, Flask caching, Starlette/FastAPI initialization, and SHM queue naming.
+- [Built-In Plugin Limitations](framework/plugin-limitations.md) — Operational boundaries of the security, telemetry, Z-Pages, Inertia, queue, and store plugins.
 - [`vtb` Command-Line Interface](framework/cli.md) — Core `vtb` subcommands, plugin extension groups, entry-point discovery, console formatting, and dev TUI.
 
 ## Agent Protocols & Harness (`agent/`)

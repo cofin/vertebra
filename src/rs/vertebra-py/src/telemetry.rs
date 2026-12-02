@@ -325,10 +325,16 @@ impl JWTGuard {
         }
     }
 
+    /// Verify the signature, `exp`, and `nbf` of `token` and return its claims as JSON.
+    ///
+    /// The `aud` and `iss` claims are returned unchecked; the caller compares them with the
+    /// audience and issuer it expects.
     pub fn validate(&self, token: &str) -> PyResult<String> {
         let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
         validation.leeway = self.leeway_secs;
         validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.validate_aud = false;
         let token_data = jsonwebtoken::decode::<serde_json::Value>(
             token,
             &jsonwebtoken::DecodingKey::from_secret(&self.secret),

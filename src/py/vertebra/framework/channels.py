@@ -192,6 +192,14 @@ class ChannelsPlugin(InitPlugin):
         backend = self._backend
         app_config.state[self._state_key] = backend
         app_config.dependencies.setdefault(
+            ChannelsBackend,
+            Provider.value(backend, key=ChannelsBackend, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            ChannelBus,
+            Provider.value(backend, key=ChannelBus, scope="app"),
+        )
+        app_config.dependencies.setdefault(
             self._dependency_key,
             Provider.value(backend, key=self._dependency_key, scope="app"),
         )

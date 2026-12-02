@@ -107,8 +107,9 @@ class IapIdentitySource:
         key_url: str = IAP_PUBLIC_KEY_URL,
         key_cache_seconds: float = 3600.0,
         jwks: Mapping[str, Any] | None = None,
+        min_refresh_interval_seconds: float = 5.0,
     ) -> None:
-        """Configure IAP audience, JWK endpoint, cache TTL, or static JWK set."""
+        """Configure IAP audience, JWK endpoint, cache TTL, static JWK set, and unknown-key refetch interval."""
         normalized_aud = audience.strip() if isinstance(audience, str) else ""
         parts = [segment for segment in normalized_aud.split("/") if segment]
         if (
@@ -122,13 +123,18 @@ class IapIdentitySource:
         if key_cache_seconds < 0:
             msg = "key_cache_seconds must be non-negative"
             raise ValueError(msg)
+        if min_refresh_interval_seconds < 0:
+            msg = "min_refresh_interval_seconds must be non-negative"
+            raise ValueError(msg)
         self.audience = normalized_aud
         self.key_url = key_url
         self.key_cache_seconds = float(key_cache_seconds)
+        self.min_refresh_interval_seconds = float(min_refresh_interval_seconds)
         self.jwks: dict[str, Any] | None = dict(jwks) if jwks is not None else None
         self._lock = threading.Lock()
         self._cached_jwks: dict[str, dict[str, Any]] = {}
         self._cached_at: float = 0.0
+        self._last_refresh_attempt: float | None = None
         if self.jwks is not None:
             self._cached_jwks = self._index_jwks(self.jwks)
 
@@ -186,14 +192,23 @@ class IapIdentitySource:
         )
 
     def _resolve_jwk(self, kid: str) -> dict[str, Any] | None:
+        """Return the signing key for kid, refetching the key set when it is stale or lacks the key.
+
+        A key id missing from a fresh key set triggers at most one refetch per
+        ``min_refresh_interval_seconds``; lookups inside that interval fail
+        without touching the network.
+        """
         if self.jwks is not None:
             return self._cached_jwks.get(kid)
 
         with self._lock:
             now = time.monotonic()
             is_fresh = bool(self._cached_jwks) and (now - self._cached_at) < self.key_cache_seconds
-            if is_fresh and kid in self._cached_jwks:
-                return self._cached_jwks[kid]
+            if is_fresh:
+                cached = self._cached_jwks.get(kid)
+                if cached is not None or not self._can_refresh(now):
+                    return cached
+            self._last_refresh_attempt = now
             try:
                 fetched = self._fetch_jwks()
             except Exception as exc:
@@ -202,6 +217,11 @@ class IapIdentitySource:
             self._cached_jwks = self._index_jwks(fetched)
             self._cached_at = now
             return self._cached_jwks.get(kid)
+
+    def _can_refresh(self, now: float) -> bool:
+        if self._last_refresh_attempt is None:
+            return True
+        return (now - self._last_refresh_attempt) >= self.min_refresh_interval_seconds
 
     def _fetch_jwks(self) -> dict[str, Any]:
         req = urllib.request.Request(self.key_url, headers={"Accept": "application/json"}, method="GET")

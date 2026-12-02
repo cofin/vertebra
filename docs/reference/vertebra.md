@@ -31,9 +31,12 @@ Top-level application and routing primitives in `vertebra`, base `msgspec.Struct
 appended to `app_config.plugins`), then freezes the deduplicated plugins into
 `PluginRegistry`. Third-party packages can contribute `CLIPlugin` extensions
 through the `vertebra.cli` entry-point group. Built-in plugins include
-`OpenAPIPlugin`, `AsyncAPIPlugin`, `AutowirePlugin`, `ChannelsPlugin`,
-`SecurityPlugin`, `QueuePlugin`, `EmailPlugin`, `DatabasePlugin`,
-`AgentPlugin`, `CodegenPlugin`, and `BrokerPlugin`.
+`OpenAPIPlugin`, `AsyncAPIPlugin`, `ProblemDetailsPlugin`, `AutowirePlugin`,
+`SecurityPlugin`, `PasskeyPlugin`, `OAuthPlugin`, `AppAssociationsPlugin`,
+`DatabasePlugin`, `StoragePlugin`, `StoresPlugin`, `QueuePlugin`,
+`EmailPlugin`, `ChannelsPlugin`, `LiveStatePlugin`, `InertiaPlugin`,
+`SSRPlugin`, `HTMXPlugin`, `VitePlugin`, `ZPagesPlugin`, `TelemetryPlugin`,
+`GrpcPlugin`, `AgentPlugin`, `CodegenPlugin`, and `BrokerPlugin`.
 
 ::: vertebra.framework._config.AppConfig
     options:

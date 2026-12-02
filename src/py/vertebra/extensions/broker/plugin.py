@@ -43,12 +43,17 @@ class BrokerPlugin(InitPlugin):
         self._partition_id: int | None = None
 
         if self.zpages is not None:
-            self._register_zpages(self.zpages)
+            self.register_zpages(self.zpages)
 
     @property
     def transport(self) -> SyncSHMBrokerTransport | AsyncSHMBrokerTransport:
         """Return the active broker transport."""
         return self._transport
+
+    @property
+    def partition_id(self) -> int | None:
+        """Return the partition this plugin registered on the broker, or None before registration."""
+        return self._partition_id
 
     def install_state(self, state_mapping: dict[str, Any]) -> SyncSHMBrokerTransport | AsyncSHMBrokerTransport:
         """Register the broker transport and metrics snapshot in state_mapping."""
@@ -79,6 +84,41 @@ class BrokerPlugin(InitPlugin):
             self.otel_recorder.record_sample(sample)
         return sample
 
+    def register_zpages(self, zpages: ZPagesRegistry) -> None:
+        """Register broker telemetry snapshot provider with ZPagesRegistry."""
+        self.zpages = zpages
+
+        def provider() -> dict[str, object]:
+            m = self._transport.metrics()
+            pf = self._resolve_pool_metrics(m)
+            total_cap = self.config.pool_size + self.config.max_overflow
+            utilization = pf.active_leases / total_cap if total_cap > 0 else 0.0
+            total_lookups = m.statement_cache_hits + m.statement_cache_misses
+            hit_ratio = m.statement_cache_hits / total_lookups if total_lookups > 0 else 0.0
+            return {
+                "pool_size": self.config.pool_size,
+                "max_overflow": self.config.max_overflow,
+                "active_leases": pf.active_leases,
+                "primary_in_use": m.primary_in_use,
+                "overflow_in_use": m.overflow_in_use,
+                "quarantined": pf.quarantined,
+                "utilization_ratio": utilization,
+                "waiting_threads": m.waiting_threads,
+                "total_acquired": pf.total_acquired,
+                "total_released": pf.total_released,
+                "total_expired": m.total_expired,
+                "total_timeouts": m.total_timeouts,
+                "total_reclaimed": pf.total_reclaimed,
+                "total_quarantined": pf.total_quarantined,
+                "total_disposed": pf.total_disposed,
+                "statement_cache_hits": m.statement_cache_hits,
+                "statement_cache_misses": m.statement_cache_misses,
+                "statement_cache_evictions": m.statement_cache_evictions,
+                "statement_cache_hit_ratio": hit_ratio,
+            }
+
+        zpages.register_broker(self.name, provider)
+
     def on_app_init(self, app_config: Any) -> Any:
         """Configure Vertebra AppConfig or host application with broker state and DI providers."""
         BrokerEngineDiscovery.register_installed()
@@ -95,7 +135,7 @@ class BrokerPlugin(InitPlugin):
             if self.zpages is None and "zpages" in target_state:
                 zpages = target_state["zpages"]
                 if zpages is not None and callable(getattr(zpages, "register_broker", None)):
-                    self._register_zpages(zpages)
+                    self.register_zpages(zpages)
         elif target_state is not None:
             setattr(target_state, self.config.state_key, self._transport)
             setattr(target_state, self.config.metrics_state_key, self._transport.metrics())
@@ -104,7 +144,7 @@ class BrokerPlugin(InitPlugin):
             if self.zpages is None and hasattr(target_state, "zpages"):
                 zpages = getattr(target_state, "zpages", None)
                 if zpages is not None:
-                    self._register_zpages(zpages)
+                    self.register_zpages(zpages)
 
         dependencies = getattr(app_config, "dependencies", None)
         if isinstance(dependencies, dict):
@@ -114,6 +154,14 @@ class BrokerPlugin(InitPlugin):
                 return transport.metrics()
 
             if isinstance(app_config, AppConfig):
+                dependencies.setdefault(
+                    BrokerConfig,
+                    Provider.value(self.config, key=BrokerConfig, scope="app"),
+                )
+                dependencies.setdefault(
+                    type(transport),
+                    Provider.value(transport, key=type(transport), scope="app"),
+                )
                 dependencies.setdefault(
                     self.config.state_key,
                     Provider.value(transport, key=self.config.state_key, scope="app"),
@@ -158,37 +206,3 @@ class BrokerPlugin(InitPlugin):
             if has_other_pool_activity:
                 return pool_m
         return m
-
-    def _register_zpages(self, zpages: ZPagesRegistry) -> None:
-        """Register broker telemetry snapshot provider with ZPagesRegistry."""
-
-        def provider() -> dict[str, object]:
-            m = self._transport.metrics()
-            pf = self._resolve_pool_metrics(m)
-            total_cap = self.config.pool_size + self.config.max_overflow
-            utilization = pf.active_leases / total_cap if total_cap > 0 else 0.0
-            total_lookups = m.statement_cache_hits + m.statement_cache_misses
-            hit_ratio = m.statement_cache_hits / total_lookups if total_lookups > 0 else 0.0
-            return {
-                "pool_size": self.config.pool_size,
-                "max_overflow": self.config.max_overflow,
-                "active_leases": pf.active_leases,
-                "primary_in_use": m.primary_in_use,
-                "overflow_in_use": m.overflow_in_use,
-                "quarantined": pf.quarantined,
-                "utilization_ratio": utilization,
-                "waiting_threads": m.waiting_threads,
-                "total_acquired": pf.total_acquired,
-                "total_released": pf.total_released,
-                "total_expired": m.total_expired,
-                "total_timeouts": m.total_timeouts,
-                "total_reclaimed": pf.total_reclaimed,
-                "total_quarantined": pf.total_quarantined,
-                "total_disposed": pf.total_disposed,
-                "statement_cache_hits": m.statement_cache_hits,
-                "statement_cache_misses": m.statement_cache_misses,
-                "statement_cache_evictions": m.statement_cache_evictions,
-                "statement_cache_hit_ratio": hit_ratio,
-            }
-
-        zpages.register_broker(self.name, provider)

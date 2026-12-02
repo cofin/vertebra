@@ -34,8 +34,11 @@ class JWTAuthBackend:
         header_name: str = "authorization",
         scheme: str = "Bearer",
         leeway_secs: int = 60,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
     ) -> None:
-        self._guard = JWTAuthGuard(secret, leeway_secs=leeway_secs, scheme=scheme)
+        """Initialize the backend with an HMAC secret and the issuer and audience tokens must carry."""
+        self._guard = JWTAuthGuard(secret, leeway_secs=leeway_secs, issuer=issuer, audience=audience, scheme=scheme)
         self._header_name = header_name.lower()
 
     async def authenticate(self, conn: Any) -> tuple[tuple[str, ...], AuthenticatedPrincipal] | None:

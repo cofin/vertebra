@@ -751,3 +751,40 @@ def test_vtb_run_worker_only_invalid_loop_telemetry_interval_falls_back(
         thread.join(timeout=1.0)
 
     assert result_box == [0]
+
+
+@pytest.mark.parametrize(
+    ("state_keys", "expected_controller", "expected_healthz"),
+    [
+        pytest.param(("zpages",), "registry", 503, id="registry-without-controller"),
+        pytest.param(("zpages", "lame_duck"), "state", 200, id="registry-and-separate-controller"),
+        pytest.param(("lame_duck",), "state", 503, id="controller-without-registry"),
+    ],
+)
+def test_execute_worker_cli_drains_through_the_controller_its_zpages_registry_reports(
+    state_keys: tuple[str, ...],
+    expected_controller: str,
+    expected_healthz: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker CLI uses the registry's own drain controller unless application state names a separate one."""
+    registry = ZPagesRegistry("orders-worker")
+    controllers = {"registry": registry.lame_duck, "state": LameDuckController()}
+    available: dict[str, Any] = {"zpages": registry, "lame_duck": controllers["state"]}
+    app_state: dict[str, Any] = {QUEUE_SERVICE_STATE_KEY: QueueService(), **{key: available[key] for key in state_keys}}
+    app_double = type("WorkerOnlyApp", (), {"state": app_state})()
+    monkeypatch.setattr(cli_workers_mod, "import_app", lambda _path: app_double)
+
+    exit_code = cli_workers_mod.execute_worker_cli(
+        "worker_only_app:app",
+        queues="io",
+        concurrency="1",
+        drain_timeout_s=1.0,
+    )
+
+    assert exit_code == 0
+    assert app_state["vertebra_lame_duck"] is controllers[expected_controller]
+    assert app_state["vertebra_worker_runner"].lame_duck is controllers[expected_controller]
+    controllers[expected_controller].enter_lame_duck()
+    healthz_status, _healthz_body = app_state["vertebra_zpages"].handle_zpage("/healthz")
+    assert healthz_status == expected_healthz

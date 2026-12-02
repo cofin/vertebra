@@ -1,17 +1,27 @@
 """Tests for SSR execution backends."""
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vertebra._vertebra import Request
+from vertebra.framework import Vertebra
+from vertebra.framework import ssr as ssr_module
+from vertebra.framework._app import _make_handler_id
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.ssr import (
+    SSRConfig,
+    SSRPlugin,
     SSRResult,
     SyncEmbeddedSSRClient,
     SyncSidecarSSRClient,
+    SyncSSRClient,
     create_ssr_client,
     render_page_shell,
 )
+from vertebra.server._dispatch import compile_handler_spec
 
 
 def test_ssr_result_basic() -> None:
@@ -167,3 +177,72 @@ def test_render_page_shell_always_emits_escaped_data_page_once(template: str, ex
     assert "<h1>Rendered</h1>" in html
     if expect_head:
         assert "<title>SSR Title</title>" in html
+
+
+@pytest.mark.anyio
+async def test_ssr_plugin_registers_embedded_client_di_and_stops_on_shutdown(tmp_path: Path) -> None:
+    """SSRPlugin registers SSRConfig and SSR clients in DI and stops owned clients during shutdown."""
+    bundle_file = tmp_path / "ssr-plugin.js"
+    bundle_file.write_text(
+        """
+        globalThis.__ssr_render = function(component, props) {
+            return { head: ["<title>Plugin SSR</title>"], body: "<main>" + component + "</main>" };
+        };
+        """,
+        encoding="utf-8",
+    )
+    cfg = SSRConfig(mode="native", entry=str(bundle_file), pool_size=1)
+    plugin = SSRPlugin(cfg, async_mode=False)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/ssr-check")
+    def ssr_check(ssr_cfg: TypeDependency[SSRConfig], client: TypeDependency[SyncSSRClient]) -> str:
+        assert ssr_cfg is cfg
+        return client.render({"component": "Landing"}).body
+
+    assert app.plugins.get(SSRPlugin) is plugin
+    assert app.state["ssr_config"] is cfg
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(SSRConfig) is cfg
+    sync_client = app.app_di_context.solve_sync("ssr_client")
+    assert sync_client is app.app_di_context.solve_sync(SyncSSRClient)
+    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/ssr-check")])
+    assert spec.invoker(Request.from_parts("GET", "/ssr-check", b"")) == "<main>Landing</main>"
+
+    await app.shutdown()
+
+
+class _RecordingSSRClient(SyncSSRClient):
+    """Synchronous SSR client that renders the component name and counts `stop` calls."""
+
+    def __init__(self) -> None:
+        self.stops = 0
+
+    def render(self, page: dict[str, Any]) -> SSRResult:
+        return SSRResult(body=f"<main>{page['component']}</main>")
+
+    def invalidate(self, paths: list[str] | None = None) -> None:
+        _ = paths
+
+    def stop(self) -> None:
+        self.stops += 1
+
+
+@pytest.mark.parametrize(
+    ("plugin_built", "expected_stops"),
+    [pytest.param(True, 1, id="client-built-from-config"), pytest.param(False, 0, id="caller-supplied-client")],
+)
+@pytest.mark.anyio
+async def test_ssr_plugin_stops_only_the_client_it_built(
+    plugin_built: bool, expected_stops: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown stops an SSR client built from SSRConfig and leaves a caller-supplied client running."""
+    client = _RecordingSSRClient()
+    monkeypatch.setattr(ssr_module, "create_ssr_client", lambda **_options: client)
+    plugin = SSRPlugin(SSRConfig(mode="native", entry="bundle.js")) if plugin_built else SSRPlugin(client=client)
+    app = Vertebra(plugins=[plugin])
+    assert app.app_di_context is not None
+    resolved = app.app_di_context.solve_sync(SyncSSRClient)
+    assert resolved.render({"component": "Landing"}).body == "<main>Landing</main>"
+    await app.shutdown()
+    assert client.stops == expected_stops

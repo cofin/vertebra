@@ -9,8 +9,10 @@ from vertebra.utils.module_loader import lazy_exports
 if TYPE_CHECKING:
     from vertebra.framework import (
         asyncapi,
+        auth,
         autowire,
         channels,
+        database,
         di,
         email,
         htmx,
@@ -21,9 +23,12 @@ if TYPE_CHECKING:
         problem_details,
         procedures,
         queues,
+        realtime_auth,
         security,
         ssr,
+        storage,
         stores,
+        vite,
     )
     from vertebra.framework._app import State, Vertebra
     from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
@@ -191,10 +196,12 @@ __all__ = (
     "WelcomeRouteItem",
     "WelcomeSnapshot",
     "asyncapi",
+    "auth",
     "autowire",
     "channels",
     "create_debug_response",
     "create_exception_response",
+    "database",
     "delete",
     "di",
     "email",
@@ -215,10 +222,13 @@ __all__ = (
     "put",
     "query",
     "queues",
+    "realtime_auth",
     "security",
     "ssr",
+    "storage",
     "stores",
     "subscription",
+    "vite",
 )
 
 __lazy_modules__ = [
@@ -229,8 +239,10 @@ __lazy_modules__ = [
     "vertebra.framework._router",
     "vertebra.framework._welcome",
     "vertebra.framework.asyncapi",
+    "vertebra.framework.auth",
     "vertebra.framework.autowire",
     "vertebra.framework.channels",
+    "vertebra.framework.database",
     "vertebra.framework.di",
     "vertebra.framework.email",
     "vertebra.framework.htmx",
@@ -241,9 +253,12 @@ __lazy_modules__ = [
     "vertebra.framework.problem_details",
     "vertebra.framework.procedures",
     "vertebra.framework.queues",
+    "vertebra.framework.realtime_auth",
     "vertebra.framework.security",
     "vertebra.framework.ssr",
+    "vertebra.framework.storage",
     "vertebra.framework.stores",
+    "vertebra.framework.vite",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
@@ -330,8 +345,10 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "subscription": ("vertebra.framework.procedures", "subscription"),
     "ParamSpec": ("typing", "ParamSpec"),
     "asyncapi": ("vertebra.framework.asyncapi", ""),
+    "auth": ("vertebra.framework.auth", ""),
     "autowire": ("vertebra.framework.autowire", ""),
     "channels": ("vertebra.framework.channels", ""),
+    "database": ("vertebra.framework.database", ""),
     "di": ("vertebra.framework.di", ""),
     "email": ("vertebra.framework.email", ""),
     "htmx": ("vertebra.framework.htmx", ""),
@@ -342,9 +359,12 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "problem_details": ("vertebra.framework.problem_details", ""),
     "procedures": ("vertebra.framework.procedures", ""),
     "queues": ("vertebra.framework.queues", ""),
+    "realtime_auth": ("vertebra.framework.realtime_auth", ""),
     "security": ("vertebra.framework.security", ""),
     "ssr": ("vertebra.framework.ssr", ""),
+    "storage": ("vertebra.framework.storage", ""),
     "stores": ("vertebra.framework.stores", ""),
+    "vite": ("vertebra.framework.vite", ""),
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

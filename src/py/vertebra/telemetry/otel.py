@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import secrets
 import sys
 import threading
@@ -61,10 +62,11 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
 
     @classmethod
     def generate(cls, *, sampled: bool = True) -> TraceContext:
-        """Generate a new root TraceContext."""
+        """Generate a new root TraceContext from one draw of operating-system randomness."""
+        entropy = os.urandom(24).hex()
         return cls(
-            trace_id=secrets.token_hex(16),
-            span_id=secrets.token_hex(8),
+            trace_id=entropy[:32],
+            span_id=entropy[32:],
             trace_flags=1 if sampled else 0,
         )
 
@@ -78,6 +80,11 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
     def set_current(ctx: TraceContext | None) -> Token[TraceContext | None]:
         """Bind ctx as the active W3C trace context for the current execution context."""
         return _ACTIVE_TRACE_CTX.set(ctx)
+
+    @staticmethod
+    def reset_current(token: Token[TraceContext | None]) -> None:
+        """Restore the active W3C trace context to a previously captured token."""
+        _ACTIVE_TRACE_CTX.reset(token)
 
     def new_child(self) -> TraceContext:
         """Create a child span context sharing trace_id."""

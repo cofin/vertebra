@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:docs-okf-specialist
+    at: "2026-12-01T21:59:00Z"
+    commit: ebe14eed
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -80,7 +83,7 @@ sources:
 - `create_event_loop()` attaches `_eager_task_factory` (eager `asyncio.Task` start that defers `anyio` `_run_coro` wrappers) across every resolved `LoopBackend` (`uvloop`, `winloop`, `zuvloop`, `rloop`, `asyncio`); `sync_tools.run_()` delegates blocking loop creation to it.
 - `EventLoopPool` manages 1 inline/background shard on GIL builds and `N` shards on free-threaded Python, names shard tasks `vertebra.loop.shard.{idx}.task.{seq}`, and drains pending tasks plus async generators on `stop()`.
 - `EventLoopMetricSample` and `EventLoopRecorder` (`vertebra.telemetry`) record per-shard scheduling lag, active-task counts, Python 3.14+ `zuvloop` callbacks, and optional OpenTelemetry metrics.
-- `WorkerRunner` names background tasks `vertebra.worker.runner` and `vertebra.worker.lane.{lane}.{seq}`; `ZPagesRegistry` and `HealthProbeServer` serve `/taskz` and `/debug/zpages/tasks` via Python 3.14+ `asyncio.capture_call_graph` (with Python 3.12–3.13 stack fallbacks).
+- `WorkerRunner` names background tasks `vertebra.worker.runner` and `vertebra.worker.lane.{lane}.{seq}`; `ZPagesPlugin`, `ZPagesRegistry`, and `HealthProbeServer` serve `/taskz` and `/debug/zpages/tasks` via Python 3.14+ `asyncio.capture_call_graph` (with Python 3.12–3.13 stack fallbacks) and share `app.state["zpages"]` and `app.state["lame_duck"]` across HTTP and queue workers.
 <!-- truth: end -->
 
 This chapter covers the Python runtime that launches `vertebra-server` and executes inside workers. See [SHM Worker Spawn & Shutdown](shm-supervision-and-recovery.md) and [Runtime Topologies](topologies-and-embedding.md) for Rust supervision and topology selection.
@@ -124,7 +127,7 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 
 - **`CgroupQuota.detect()`**: Reads cgroup v2 `cpu.max` and `memory.max` (falling back to `os.cpu_count()`) to compute `effective_workers` and `memory_max_bytes`; `CgroupQuota.effective_cpu_count()` combines `os.sched_getaffinity(0)` with the cgroup quota [^src-server-platform-py].
 - **`LameDuckController`**: `enter_lame_duck()` flips `readiness_status()` from `(200, {"status": "ok"})` to `(503, {"status": "lame_duck", ...})`.
-- **`ZPagesRegistry` & `HealthProbeServer`**: Serves `/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/taskz` (`/debug/zpages/tasks`) over async HTTP/1.1, and discovers `vertebra.platform_adapters` entry points (`PlatformAdapter`). The Rust `HealthEndpoint` ([`response.rs`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs], [`health.rs`](../../../../../src/rs/vertebra-http/src/health.rs)[^src-vertebra-http-src-health-rs]) intercepts `/healthz`, `/livez`, `/__vertebra/health`, and `/readyz` separately in Rust.
+- **`ZPagesPlugin`, `ZPagesRegistry` & `HealthProbeServer`**: `ZPagesPlugin(ZPagesConfig(...))` registers `ZPagesRegistry` and `LameDuckController` in `app.state` and DI (`TypeDependency`), wires `BrokerPlugin` `/brokerz` metrics, tracks per-route `/rpcz` latencies via `before_send`, and optionally mounts diagnostic routes directly (`mount_routes=True`); `Worker` and `execute_worker_cli` adopt `app.state["zpages"]` and `app.state["lame_duck"]`. `ZPagesRegistry` and `HealthProbeServer` serve `/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/taskz` (`/debug/zpages/tasks`) over async HTTP/1.1, and discover `vertebra.platform_adapters` entry points (`PlatformAdapter`). The Rust `HealthEndpoint` ([`response.rs`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs], [`health.rs`](../../../../../src/rs/vertebra-http/src/health.rs)[^src-vertebra-http-src-health-rs]) intercepts `/healthz`, `/livez`, `/__vertebra/health`, and `/readyz` separately in Rust.
 - **`SHMAllocationPolicy`**: Allocates anonymous SHM FDs via `os.memfd_create` (or duplicated tmpfile fallback) and passes FDs across `AF_UNIX` sockets via `SCM_RIGHTS`.
 
 Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], [^src-server-dispatch-py], [^src-utils-sync-tools-py].

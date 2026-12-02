@@ -1,15 +1,21 @@
 """Tests for the Inertia.js v3 protocol middleware."""
 
-from collections.abc import AsyncIterator
-from typing import Any
+import threading
+from collections.abc import AsyncIterator, Callable
+from typing import Annotated, Any
 
 import pytest
 
+from vertebra._vertebra import Request, Response
+from vertebra.framework import Vertebra
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.inertia import (
     AsyncInertiaMiddleware,
     DeepMergeProp,
     DeferredProp,
     InertiaConfig,
+    InertiaHttpResponse,
+    InertiaPlugin,
     InertiaResponse,
     MergeProp,
     OnceProp,
@@ -18,7 +24,13 @@ from vertebra.framework.inertia import (
     SyncInertiaMiddleware,
     inertia,
 )
-from vertebra.framework.ssr import AsyncSSRClient, SSRConfig, SSRResult, SyncSSRClient
+from vertebra.framework.ssr import AsyncSSRClient, SSRConfig, SSRPlugin, SSRResult, SyncSSRClient
+from vertebra.server._dispatch import (
+    HandlerSpec,
+    _materialize_response,
+    compile_handler_spec,
+    shutdown_worker_executor,
+)
 from vertebra.utils.serializers import decode_json
 
 
@@ -756,3 +768,293 @@ async def test_async_inertia_v3_protocol_props_headers_and_resets() -> None:
     assert "stats" not in except_page["props"]
     assert "deferredProps" not in except_page
     assert "onceProps" not in except_page
+
+
+@pytest.mark.anyio
+async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_vertebra_routes() -> None:
+    """InertiaPlugin automatically negotiates InertiaResponse returns from sync and async Vertebra route handlers."""
+    plugin = InertiaPlugin(InertiaConfig(version="v2", shared_data={"app": "Vertebra"}))
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/dashboard")
+    def dashboard() -> InertiaResponse:
+        return inertia("Pages/Dashboard", {"count": 3})
+
+    @app.get("/async-dashboard")
+    async def async_dashboard(mw: TypeDependency[AsyncInertiaMiddleware]) -> InertiaResponse:
+        assert mw is plugin.async_middleware
+        return inertia("Pages/AsyncDashboard", {"ready": True})
+
+    assert app.plugins.get(InertiaPlugin) is plugin
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(InertiaConfig).version == "v2"
+    assert app.app_di_context.solve_sync(SyncInertiaMiddleware) is plugin.sync_middleware
+    assert app.app_di_context.solve_sync(AsyncInertiaMiddleware) is plugin.async_middleware
+
+    dash_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/dashboard")
+    dash_spec = compile_handler_spec(app._handlers[dash_id])
+
+    html_resp = _materialize_response(
+        dash_spec.invoker(Request.from_parts("GET", "/dashboard", b"")),
+        1,
+        Response,
+        dash_spec.status_code,
+    )
+    html_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in html_resp.headers}
+    assert html_resp.status == 200
+    assert html_header_map["content-type"] == "text/html; charset=utf-8"
+    assert b'data-page="app"' in bytes(html_resp.body)
+    assert b"Pages/Dashboard" in bytes(html_resp.body)
+
+    json_resp = _materialize_response(
+        dash_spec.invoker(
+            Request.from_parts(
+                "GET",
+                "/dashboard",
+                b"",
+                headers=[("x-inertia", "true"), ("x-inertia-version", "v2")],
+            )
+        ),
+        2,
+        Response,
+        dash_spec.status_code,
+    )
+    json_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in json_resp.headers}
+    assert json_resp.status == 200
+    assert json_header_map["x-inertia"] == "true"
+    page_doc = decode_json(bytes(json_resp.body))
+    assert page_doc["component"] == "Pages/Dashboard"
+    assert page_doc["props"] == {"app": "Vertebra", "count": 3}
+
+    conflict_resp = _materialize_response(
+        dash_spec.invoker(
+            Request.from_parts(
+                "GET",
+                "/dashboard",
+                b"",
+                headers=[("x-inertia", "true"), ("x-inertia-version", "v1")],
+            )
+        ),
+        3,
+        Response,
+        dash_spec.status_code,
+    )
+    conflict_header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in conflict_resp.headers}
+    assert conflict_resp.status == 409
+    assert conflict_header_map["x-inertia-location"] == "/dashboard"
+
+    async_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/async-dashboard")
+    async_spec = compile_handler_spec(app._handlers[async_id])
+    async_raw = await async_spec.invoker(
+        Request.from_parts(
+            "GET",
+            "/async-dashboard",
+            b"",
+            headers=[("x-inertia", "true"), ("x-inertia-version", "v2")],
+        )
+    )
+    async_resp = _materialize_response(async_raw, 4, Response, async_spec.status_code)
+    assert async_resp.status == 200
+    assert decode_json(bytes(async_resp.body))["component"] == "Pages/AsyncDashboard"
+
+
+_NO_RETURN_ANNOTATION = object()
+
+
+class _ThreadRecordingAsyncSSRClient:
+    """Asynchronous SSR client double recording the thread that runs each render."""
+
+    def __init__(self) -> None:
+        self.render_threads: list[threading.Thread] = []
+
+    async def render(self, page: dict[str, Any]) -> SSRResult:
+        self.render_threads.append(threading.current_thread())
+        return SSRResult(body=f"<main>async-ssr:{page['component']}</main>")
+
+    def invalidate(self, paths: list[str] | None = None) -> None:
+        _ = paths
+
+    def stop(self) -> None:
+        return None
+
+    @staticmethod
+    def from_config(config: SSRConfig) -> AsyncSSRClient | None:
+        _ = config
+        return None
+
+
+def _route_spec(app: Vertebra, path: str) -> HandlerSpec:
+    handler_id = next(info.handler_id for info in app.handler_index.values() if info.path == path)
+    return compile_handler_spec(app._handlers[handler_id])
+
+
+def _first_visit_html(app: Vertebra, path: str) -> str:
+    """Dispatch a first-visit GET through a synchronous compiled route and return the HTML document."""
+    spec = _route_spec(app, path)
+    response = _materialize_response(
+        spec.invoker(Request.from_parts("GET", path, b"")),
+        1,
+        Response,
+        spec.status_code,
+    )
+    assert response.status == 200
+    return bytes(response.body).decode("utf-8")
+
+
+def _page_handler(return_annotation: object) -> Callable[[], Any]:
+    """Build a page handler whose return annotation is replaced, or removed for the no-annotation sentinel."""
+
+    def page() -> Any:
+        return inertia("Pages/Annotated", {"ok": True})
+
+    if return_annotation is _NO_RETURN_ANNOTATION:
+        del page.__annotations__["return"]
+    else:
+        page.__annotations__["return"] = return_annotation
+    return page
+
+
+@pytest.mark.parametrize("state_key", ["ssr_client", "page_renderer"], ids=["default-state-key", "custom-state-key"])
+@pytest.mark.parametrize("ssr_first", [True, False], ids=["ssr-then-inertia", "inertia-then-ssr"])
+def test_inertia_plugin_renders_first_visit_through_ssr_plugin_client_in_either_order(
+    ssr_first: bool, state_key: str
+) -> None:
+    """InertiaPlugin adopts the SSRPlugin client for first-visit HTML in either order and under any state key."""
+    client = _make_mock_ssr_client()
+    inertia_plugin = InertiaPlugin(InertiaConfig(version="v2", ssr=SSRConfig()))
+    ssr_plugin = SSRPlugin(client=client, async_mode=False, state_key=state_key)
+    app = Vertebra(plugins=[ssr_plugin, inertia_plugin] if ssr_first else [inertia_plugin, ssr_plugin])
+
+    @app.get("/dashboard")
+    def dashboard() -> InertiaResponse:
+        return inertia("Pages/Dashboard", {"count": 3})
+
+    html = _first_visit_html(app, "/dashboard")
+    assert "<title>SSR Page</title>" in html
+    assert "SSR Content" in html
+    assert client.last_page is not None
+    assert client.last_page["component"] == "Pages/Dashboard"
+
+
+def test_inertia_plugin_keeps_its_own_ssr_client_beside_an_ssr_plugin() -> None:
+    """An SSR client passed to InertiaPlugin renders pages even when SSRPlugin registers another client."""
+    own_client = _make_mock_ssr_client()
+    ssr_plugin_client = _make_mock_ssr_client()
+    app = Vertebra(
+        plugins=[
+            InertiaPlugin(InertiaConfig(version="v2", ssr=SSRConfig()), ssr_client=own_client),
+            SSRPlugin(client=ssr_plugin_client, async_mode=False),
+        ]
+    )
+
+    @app.get("/dashboard")
+    def dashboard() -> InertiaResponse:
+        return inertia("Pages/Dashboard", {"count": 3})
+
+    assert "SSR Content" in _first_visit_html(app, "/dashboard")
+    assert own_client.last_page is not None
+    assert ssr_plugin_client.last_page is None
+
+
+@pytest.mark.parametrize("second_app_has_ssr", [True, False], ids=["second-app-with-ssr", "second-app-without-ssr"])
+def test_inertia_plugin_reused_on_second_app_follows_that_apps_ssr_plugin(second_app_has_ssr: bool) -> None:
+    """A reused InertiaPlugin renders through the second app's SSR client, or client-side when it has none."""
+    plugin = InertiaPlugin(InertiaConfig(version="v2", ssr=SSRConfig()))
+    first_client = _make_mock_ssr_client()
+    second_client = _make_mock_ssr_client()
+    Vertebra(plugins=[plugin, SSRPlugin(client=first_client, async_mode=False)])
+    second_app = Vertebra(
+        plugins=[plugin, SSRPlugin(client=second_client, async_mode=False)] if second_app_has_ssr else [plugin]
+    )
+
+    @second_app.get("/dashboard")
+    def dashboard() -> InertiaResponse:
+        return inertia("Pages/Dashboard", {"count": 3})
+
+    html = _first_visit_html(second_app, "/dashboard")
+    assert ("SSR Content" in html) is second_app_has_ssr
+    assert 'data-page="app"' in html
+    assert (second_client.last_page is not None) is second_app_has_ssr
+    assert first_client.last_page is None
+
+
+@pytest.mark.parametrize(
+    ("sync_to_thread", "handler_on_loop_thread"),
+    [pytest.param(True, False, id="sync-to-thread"), pytest.param(False, True, id="inline")],
+)
+@pytest.mark.anyio
+async def test_inertia_plugin_keeps_sync_handler_thread_placement_under_async_ssr(
+    sync_to_thread: bool, handler_on_loop_thread: bool
+) -> None:
+    """With an async SSR client a sync_to_thread handler runs off the event loop and only the render is awaited."""
+    client = _ThreadRecordingAsyncSSRClient()
+    app = Vertebra(plugins=[InertiaPlugin(InertiaConfig(version="v2", ssr=SSRConfig()), ssr_client=client)])
+    handler_threads: list[threading.Thread] = []
+
+    @app.get("/report", sync_to_thread=sync_to_thread)
+    def report() -> InertiaResponse:
+        handler_threads.append(threading.current_thread())
+        return inertia("Pages/Report", {"rows": 2})
+
+    spec = _route_spec(app, "/report")
+    loop_thread = threading.current_thread()
+    try:
+        page = await spec.invoker(Request.from_parts("GET", "/report", b""))
+    finally:
+        shutdown_worker_executor(wait=True)
+
+    assert spec.is_async is True
+    assert [thread is loop_thread for thread in handler_threads] == [handler_on_loop_thread]
+    assert client.render_threads == [loop_thread]
+    assert isinstance(page, InertiaHttpResponse)
+    assert b"<main>async-ssr:Pages/Report</main>" in page.body
+
+
+def test_inertia_plugin_leaves_json_handler_spec_unwrapped_under_async_ssr() -> None:
+    """A handler annotated with a JSON return type keeps its own invoker and thread placement."""
+    app = Vertebra(
+        plugins=[
+            InertiaPlugin(InertiaConfig(version="v2", ssr=SSRConfig()), ssr_client=_ThreadRecordingAsyncSSRClient())
+        ]
+    )
+
+    @app.get("/health", sync_to_thread=True)
+    def health(request: Request) -> dict[str, str]:
+        return {"path": request.path}
+
+    spec = _route_spec(app, "/health")
+    assert spec.invoker is health
+    assert (spec.is_async, spec.sync_to_thread) == (False, True)
+    assert spec.invoker(Request.from_parts("GET", "/health", b"")) == {"path": "/health"}
+
+
+@pytest.mark.parametrize(
+    ("return_annotation", "negotiated"),
+    [
+        pytest.param(_NO_RETURN_ANNOTATION, True, id="no-annotation"),
+        pytest.param(Any, True, id="any"),
+        pytest.param("PageTypeDefinedNowhere", True, id="unresolvable"),
+        pytest.param(InertiaResponse, True, id="page-type"),
+        pytest.param(InertiaResponse | dict[str, str], True, id="union-with-page-type"),
+        pytest.param(Annotated[InertiaResponse, "page"], True, id="annotated-page-type"),
+        pytest.param(dict[str, str], False, id="json-dict"),
+        pytest.param(dict[str, Any] | None, False, id="union-without-page-type"),
+    ],
+)
+def test_inertia_plugin_negotiates_handlers_whose_return_annotation_allows_a_page(
+    return_annotation: object, negotiated: bool
+) -> None:
+    """Handlers are negotiated unless their return annotation rules out InertiaResponse."""
+    app = Vertebra(plugins=[InertiaPlugin(InertiaConfig(version="v2"))])
+    app.get("/page")(_page_handler(return_annotation))
+
+    spec = _route_spec(app, "/page")
+    raw = spec.invoker(
+        Request.from_parts("GET", "/page", b"", headers=[("x-inertia", "true"), ("x-inertia-version", "v2")])
+    )
+
+    assert isinstance(raw, InertiaHttpResponse) is negotiated
+    assert isinstance(raw, InertiaResponse) is not negotiated
+    if negotiated:
+        assert raw.headers["X-Inertia"] == "true"
+        assert decode_json(raw.body)["component"] == "Pages/Annotated"

@@ -23,6 +23,12 @@
       members: false
       summary: false
 
+::: vertebra.framework.queues.plugin.QueuePlugin
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ::: vertebra.db.driver.capabilities.QueueEntry
     options:
       heading_level: 4

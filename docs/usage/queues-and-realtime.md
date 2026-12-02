@@ -22,25 +22,42 @@ Database backends build their queue store automatically from the configured driv
 
 Install the extra for your chosen backend:
 
-```bash
-uv add "vertebra-core[postgres]"
-uv add "vertebra-core[oracle]"
-uv add "vertebra-core[redis]"
-uv add "vertebra-core[valkey]"
-uv add "vertebra-core[spanner]"
-```
+=== "uv"
+
+    ```bash
+    uv add "vertebra-core[postgres]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "vertebra-core[postgres]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "vertebra-core[postgres]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "vertebra-core[postgres]"
+    ```
+
+Replace `postgres` with `oracle`, `redis`, `valkey`, or `spanner` for other backends. Register `QueuePlugin` on `Vertebra(plugins=[...])` to bind `QueueService` to the application DI container, register `@task` definitions, and wire worker shutdown:
 
 ```python
+from vertebra import TypeDependency, Vertebra, post
 from vertebra.framework.queues import (
     CronSchedule,
-    CronScheduler,
     QueueBackendSettings,
+    QueuePlugin,
     QueueService,
     TaskRetryPolicy,
     task,
 )
-
-queue = QueueService(QueueBackendSettings(kind="memory"))
 
 
 @task(
@@ -53,11 +70,27 @@ async def send_welcome_email(user_id: int = 0) -> str:
     return f"sent:{user_id}"
 
 
-queue.register(send_welcome_email)
-scheduler = CronScheduler(queue)
+@post("/users/{user_id:int}/welcome")
+async def enqueue_welcome(
+    user_id: int,
+    queue: TypeDependency[QueueService],
+) -> dict[str, str]:
+    envelope = await queue.enqueue("emails.welcome", user_id=user_id)
+    return {"task_id": envelope.task_id}
+
+
+app = Vertebra(
+    route_handlers=[enqueue_welcome],
+    plugins=[
+        QueuePlugin(
+            QueueBackendSettings(kind="memory"),
+            tasks=[send_welcome_email],
+        ),
+    ],
+)
 ```
 
-Run workers standalone with `vtb workers run app:app`, or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
+One `QueuePlugin` instance serves one application; create a plugin for each app. Run workers standalone with `vtb workers run app:app`, or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
 
 ## LiveState & Pub/Sub Channels
 
@@ -97,35 +130,66 @@ drops idle public topics.
 
 ### Authenticated LiveState for a native webview
 
-Mount `LiveStateTicketMount` on a `Vertebra` app and serve it with
-`vtb run`. Mounted at `/live`, it serves `POST /live/ticket` and the room
-sockets at `wss://api.example.com/live/<topic>`. Its authentication
-callback takes the request headers and returns a `RealtimeSession`
-containing a verified `Principal` and its absolute expiry. The room
-resolver receives the same `SecurityContext` for ticket and cookie
-sessions and authorizes the specific tenant and topic.
+Register `LiveStatePlugin` on a `Vertebra` app and serve it with `vtb run`.
+Mounted at `/live`, it serves `POST /live/ticket` and the room sockets at
+`wss://api.example.com/live/<topic>`, while wiring `LiveStateTicketMount` into
+application state and DI. Its authentication callback takes the request headers
+and returns a `RealtimeSession` containing a verified `Principal` and its
+absolute expiry. The room resolver receives the same `SecurityContext` for
+ticket and cookie sessions and authorizes the specific tenant and topic.
 
 ```python
+from collections.abc import Mapping
+
 from vertebra import Vertebra
-from vertebra.framework.live import LiveStateRoom
+from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.realtime_auth import (
+    LiveStatePlugin,
     LiveStateTicketMount,
+    RealtimeSession,
     WebViewOriginPolicy,
 )
+from vertebra.framework.security import Principal, SecurityContext
 
+
+class Inventory(LiveState):
+    count: int = 0
+
+
+async def verify_api_bearer(headers: Mapping[str, str]) -> RealtimeSession | None:
+    if not headers.get("authorization"):
+        return None
+    return RealtimeSession(principal=Principal(subject="user-1"), expires_at=4e9)
+
+
+inventory_state = Inventory()
 origins = WebViewOriginPolicy(
     tauri=True, browser_origins=("https://app.example.com",)
 )
+live: LiveStateTicketMount
+inventory: LiveStateRoom
+
+
+async def resolve_authorized_room(
+    context: SecurityContext,
+    topic: str,
+) -> LiveStateRoom | None:
+    if topic != "inventory" or context.principal is None:
+        return None
+    return inventory
+
+
 live = LiveStateTicketMount(
     audience="inventory",
     origins=origins,
     authenticate=verify_api_bearer,
     resolve_room=resolve_authorized_room,
 )
-inventory = LiveStateRoom("inventory", Inventory(), publish_fn=live.publish)
+inventory = LiveStateRoom("inventory", inventory_state, publish_fn=live.publish)
 
-app = Vertebra()
-app.mount("/live", live)
+app = Vertebra(
+    plugins=[LiveStatePlugin(live, prefix="/live", rooms=[inventory])],
+)
 ```
 
 The Vertebra ingress and Python split the work:
@@ -140,8 +204,8 @@ The Vertebra ingress and Python split the work:
   private topic. The public `/__vertebra/ws/` and `/__vertebra/sse/`
   endpoints cannot read it.
 
-Pass the mount to `app.mount` as an object; an import-string mount is not
-served by the ingress. The ingress routes sockets by a non-root path prefix,
+`LiveStatePlugin` mounts the `LiveStateTicketMount` object; an import-string
+mount is not served by the ingress. The ingress routes sockets by a non-root path prefix,
 so a mount at `/` serves its tickets and sockets over ASGI. The `Shm` topology and the single-process `Embedded`
 topology serve these sockets. `Embedded` with several worker processes
 refuses to start while a `LiveStateTicketMount` is mounted; use
@@ -228,49 +292,103 @@ expired socket obtains a new ticket.
 
 ## Key-Value Stores & Email
 
-Store cached responses or application state in memory, Redis, or Valkey, and send transactional email through `EmailService` over memory, SMTP, Resend, SendGrid, Mailgun, or SES transports.
+Register `StoresPlugin` and `EmailPlugin` on `Vertebra(plugins=[...])` to wire
+key-value caches (`MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`)
+into `app.stores`, DI, and shutdown cleanup, and to send transactional email
+through `EmailService` over memory, SMTP, Resend, SendGrid, Mailgun, or SES
+transports. When `QueuePlugin` is also registered, `EmailPlugin` attaches
+`QueueService` automatically for background delivery.
 
 `ValkeyStore` and `RedisStore` enable client-side L1 cache invalidation by default and prefix keys with `key_prefix` (default `"vertebra"`). Calling `delete_all()` scans and unlinks only keys under that prefix. Expiries use millisecond precision, and `expires_in()` returns `None` for keys without an expiry.
 
 ```python
-from vertebra.framework.email import EmailConfig, EmailMessage, EmailService
-from vertebra.framework.stores import KeyValueStore, ValkeyStore
+from vertebra import TypeDependency, Vertebra, post
+from vertebra.framework.email import (
+    EmailConfig,
+    EmailMessage,
+    EmailPlugin,
+    EmailService,
+)
+from vertebra.framework.stores import (
+    BaseKeyValueStore,
+    KeyValueStore,
+    StoresPlugin,
+)
 
-cache = KeyValueStore(key_prefix="app-cache")
-valkey_cache = ValkeyStore.from_url(
-    "valkey://localhost:6379/0",
-    key_prefix="app-cache",
-)
-email_service = EmailService(
-    EmailConfig(backend="memory", default_from="noreply@example.com")
-)
-await email_service.send(
-    EmailMessage(
-        to=("user@example.com",),
-        subject="Welcome",
-        text_body="Hello from Vertebra",
+
+@post("/welcome")
+async def send_welcome(
+    store: TypeDependency[BaseKeyValueStore],
+    email: TypeDependency[EmailService],
+) -> dict[str, bool]:
+    await store.set("welcome:sent", b"1", expires_in=300)
+    await email.send(
+        EmailMessage(
+            to=("user@example.com",),
+            subject="Welcome",
+            text_body="Hello from Vertebra",
+        )
     )
+    return {"sent": True}
+
+
+app = Vertebra(
+    route_handlers=[send_welcome],
+    plugins=[
+        StoresPlugin({"default": KeyValueStore(key_prefix="app-cache")}),
+        EmailPlugin(
+            EmailConfig(backend="memory", default_from="noreply@example.com")
+        ),
+    ],
 )
 ```
 
 ## Telemetry & Structured Logging
 
-Configure JSON logging, W3C trace propagation, GenAI token and cost metrics, and database pool telemetry:
+Register `TelemetryPlugin` on `Vertebra(plugins=[...])` to configure structured
+logging, propagate or generate request-scoped W3C `TraceContext` spans, emit
+`traceparent` response headers, and inject `SpanExporter` and `GenAiRecorder`:
 
 ```python
+from vertebra import TypeDependency, Vertebra, post
 from vertebra.telemetry import (
     GenAiRecorder,
     LoggingConfig,
+    TelemetryConfig,
+    TelemetryPlugin,
     TraceContext,
 )
 
-log_config = LoggingConfig(level="INFO", json_format=True)
-trace = TraceContext.generate()
-genai_metrics = GenAiRecorder()
-genai_metrics.record_generation(
-    model="gemini-2.5-flash",
-    input_tokens=120,
-    output_tokens=45,
-    duration_seconds=0.12,
+
+@post("/summarize")
+async def summarize(
+    trace: TypeDependency[TraceContext],
+    genai_metrics: TypeDependency[GenAiRecorder],
+) -> dict[str, str]:
+    genai_metrics.record_generation(
+        model="gemini-2.5-flash",
+        input_tokens=120,
+        output_tokens=45,
+        duration_seconds=0.12,
+    )
+    return {"trace_id": trace.trace_id}
+
+
+app = Vertebra(
+    route_handlers=[summarize],
+    plugins=[
+        TelemetryPlugin(
+            TelemetryConfig(
+                service_name="orders-api",
+                configure_logging=True,
+                logging_config=LoggingConfig(level="INFO", json_format=True),
+            )
+        ),
+    ],
 )
 ```
+
+The plugin installs its logging handler when the application starts and removes
+it at shutdown. Each HTTP span is named by method and route template, such as
+`POST /summarize`, and keeps the requested path in `http.target`. A request
+that matches no route gets a span named by its method.

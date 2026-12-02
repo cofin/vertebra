@@ -14,7 +14,6 @@ from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
 from vertebra.server._routing import RouterTable
-from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -53,6 +52,7 @@ ARROW_STREAM_MEDIA_TYPE: bytes = b"application/vnd.apache.arrow.stream"
 BODYLESS_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
 FASTPATH_ATTR: str = "__vertebra_fastpath__"
 UNSET_DEFAULT: object = object()
+_ARROW_CURSOR_TYPES = (ArrowCursor, RustArrowCursor)
 _BUFFERED_RESPONSE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("starlette.responses", ("Response", "HTMLResponse", "PlainTextResponse", "JSONResponse", "RedirectResponse")),
     ("fastapi.responses", ("ORJSONResponse", "UJSONResponse")),
@@ -136,10 +136,14 @@ def serialize_fastpath_special_result(
     *,
     default_status: int = 200,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
-    """Serialize ``ArrowCursor`` or ``StreamingStorageResponse`` directly without JSON encoding."""
+    """Serialize ``ArrowCursor`` or a ``msgspec.Struct`` response that defines ``to_fastpath_tuple()``.
+
+    ``StreamingStorageResponse`` and the buffered frontend response structs share that method, so this
+    module recognises them by the one attribute instead of importing their modules.
+    """
     if result is None:
         return None
-    if isinstance(result, ArrowCursor | RustArrowCursor):
+    if isinstance(result, _ARROW_CURSOR_TYPES):
         raw_arrow: memoryview = result.buffer_view()
         return (
             default_status,
@@ -149,8 +153,11 @@ def serialize_fastpath_special_result(
             ],
             raw_arrow,
         )
-    if isinstance(result, StreamingStorageResponse):
-        return result.to_fastpath_tuple()
+    if isinstance(result, msgspec.Struct):
+        to_fastpath_tuple = getattr(type(result), "to_fastpath_tuple", None)
+        if to_fastpath_tuple is not None:
+            serialized: tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] = to_fastpath_tuple(result)
+            return serialized
     return None
 
 

@@ -263,32 +263,29 @@ The Chrome fixture produced `42` with an available device and exercised the
 
 ## Inertia v3
 
-Use a native handler to construct an Inertia page and return the negotiated
-HTTP response. For a browser application, build your frontend entry and make
-its assets available to the HTML shell. Map `Dashboard/Index` to your React,
-Vue, or Svelte component in that entry.
+Register `InertiaPlugin` on `Vertebra(plugins=[...])` and return `InertiaResponse`
+(`inertia("Component", props)`) directly from route handlers. Native dispatch
+negotiates initial HTML shell rendering (with embedded or sidecar SSR when
+configured), `X-Inertia: true` JSON visits, partial prop reloads, and `409 Conflict`
+asset version redirects automatically.
 
 ```python
 from vertebra import Vertebra, get
-from vertebra._vertebra import Request
 from vertebra.framework.inertia import (
-    AsyncInertiaMiddleware,
     DeferredProp,
     InertiaConfig,
+    InertiaPlugin,
+    InertiaResponse,
     MergeProp,
     OnceProp,
     ScrollProp,
     inertia,
 )
 
-middleware = AsyncInertiaMiddleware(
-    InertiaConfig(enabled=True, version="1.0")
-)
-
 
 @get("/dashboard")
-async def dashboard(request: Request) -> tuple[int, dict[str, str], bytes]:
-    page = inertia(
+async def dashboard() -> InertiaResponse:
+    return inertia(
         "Dashboard/Index",
         {
             "summary": {"active_users": 42},
@@ -298,11 +295,12 @@ async def dashboard(request: Request) -> tuple[int, dict[str, str], bytes]:
             "metrics": DeferredProp(lambda: {"p99_ms": 1.4}, group="analytics"),
         },
     )
-    response = await middleware.process(request, page)
-    return response.status, response.headers, response.body
 
 
-app = Vertebra(route_handlers=[dashboard])
+app = Vertebra(
+    route_handlers=[dashboard],
+    plugins=[InertiaPlugin(InertiaConfig(version="1.0"))],
+)
 ```
 
 Send `X-Inertia: true` to receive the page as JSON. In a browser, configure
@@ -312,36 +310,78 @@ the page loads, see [Live State & Pub/Sub Channels](queues-and-realtime.md#lives
 
 ## QuickJS Server-Side Rendering
 
-Render JavaScript and TypeScript page components on the server using the embedded QuickJS worker pool, or point `SSRConfig` at an external HTTP rendering service:
+Attach `SSRPlugin` on `Vertebra(plugins=[...])` to manage the embedded QuickJS
+worker pool (or a Node.js or Bun subprocess that Vertebra starts on
+`sidecar_port` with `SSRConfig(mode="sidecar", ...)`), close it on
+`Vertebra.shutdown()`, and share the SSR client with `InertiaPlugin`:
 
 ```python
-from vertebra.framework.ssr import SSRConfig, SyncEmbeddedSSRClient
+from vertebra import TypeDependency, Vertebra, get
+from vertebra.framework.inertia import InertiaConfig, InertiaPlugin
+from vertebra.framework.ssr import AsyncSSRClient, SSRConfig, SSRPlugin
 
-ssr = SyncEmbeddedSSRClient.from_config(
-    SSRConfig(bundle_path="static/ssr/ssr.js", pool_size=4)
-)
-rendered = ssr.render(
-    {
-        "component": "Dashboard/Index",
-        "props": {"title": "Overview"},
-        "url": "/dashboard",
-        "version": "1.0",
-    }
+
+@get("/preview")
+async def preview(ssr: TypeDependency[AsyncSSRClient]) -> dict[str, str]:
+    rendered = await ssr.render(
+        {
+            "component": "Dashboard/Index",
+            "props": {"title": "Overview"},
+            "url": "/preview",
+            "version": "1.0",
+        }
+    )
+    return {"head": "".join(rendered.head), "body": rendered.body}
+
+
+app = Vertebra(
+    route_handlers=[preview],
+    plugins=[
+        SSRPlugin(SSRConfig(bundle_path="static/ssr/ssr.js", pool_size=4)),
+        InertiaPlugin(InertiaConfig(version="1.0", ssr=SSRConfig())),
+    ],
 )
 ```
 
-## HTMX Helpers
+`SSRPlugin` and `InertiaPlugin` share the client in either plugin order.
+`InertiaPlugin` renders first visits through it when `InertiaConfig.ssr` is set;
+`ssr=SSRConfig()` without a bundle path turns that on and leaves the client to
+`SSRPlugin`. If the embedded pool cannot load the bundle, `SSRPlugin` starts the
+subprocess renderer instead.
 
-Inspect incoming `HX-*` headers with `HTMXRequest` and build partial HTML responses with `HTMXResponse`:
+## HTMX & Vite Helpers
+
+Register `HTMXPlugin` to inject `TypeDependency[HTMXRequest]` and return
+`HTMXResponse` directly from native routes, and `VitePlugin` to inject
+`TypeDependency[ViteBridge]` for Vite manifest asset URLs and HMR script tags:
 
 ```python
-from vertebra.framework.htmx import HTMXRequest, HTMXResponse
+from vertebra import TypeDependency, Vertebra, get, post
+from vertebra.framework.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
+from vertebra.framework.vite import ViteBridge, ViteConfig, VitePlugin
 
-hx = HTMXRequest.from_headers({"HX-Request": "true", "HX-Target": "items-list"})
-response = HTMXResponse(
-    html="<li>New item</li>",
-    trigger="itemAdded",
-    retarget="#items-list",
-    reswap="beforeend",
+
+@post("/items")
+def add_item(hx: TypeDependency[HTMXRequest]) -> HTMXResponse:
+    target = f"#{hx.target}" if hx.target else "#items-list"
+    return HTMXResponse(
+        html="<li>New item</li>",
+        trigger="itemAdded",
+        retarget=target,
+        reswap="beforeend",
+    )
+
+
+@get("/assets-head")
+def assets_head(vite: TypeDependency[ViteBridge]) -> dict[str, str]:
+    return {"tags": vite.asset_tags("src/main.tsx")}
+
+
+app = Vertebra(
+    route_handlers=[add_item, assets_head],
+    plugins=[
+        HTMXPlugin(),
+        VitePlugin(ViteConfig(dev_mode=True)),
+    ],
 )
 ```

@@ -1,22 +1,36 @@
-"""HTMX request detection, HX-* response header builders, and HTML fragment responses."""
+"""HTMX request detection, HX-* response header builders, HTML fragment responses, and DI plugin."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import quote
 
 import msgspec
 
-from vertebra.utils.serializers import encode_json
+from vertebra._vertebra import Request
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from vertebra.framework._config import AppConfig
+
 __all__ = (
+    "HTMXPlugin",
     "HTMXRequest",
     "HTMXResponse",
     "HxSwap",
 )
+
+_NON_ASCII = re.compile(r"[^\x00-\x7f]")
+_JSON_VALUED_HEADERS: frozenset[str] = frozenset(
+    {"hx-location", "hx-trigger", "hx-trigger-after-settle", "hx-trigger-after-swap"}
+)
+_URL_VALUED_HEADERS: frozenset[str] = frozenset({"hx-location", "hx-push-url", "hx-redirect", "hx-replace-url"})
 
 type HxSwap = Literal[
     "innerHTML",
@@ -28,29 +42,6 @@ type HxSwap = Literal[
     "delete",
     "none",
 ]
-
-
-def _tristate(value: bool | str) -> str:
-    """Format boolean or string URL into an HTMX header value."""
-    if value is False:
-        return "false"
-    if value is True:
-        return "true"
-    return value
-
-
-def _lookup_header(headers: Mapping[str, str], *names: str) -> str | None:
-    """Case-insensitive header lookup without full dictionary reallocation."""
-    for name in names:
-        val = headers.get(name)
-        if val is not None:
-            return val
-    for key, val in headers.items():
-        key_lower = key.lower()
-        for name in names:
-            if key_lower == name.lower():
-                return val
-    return None
 
 
 class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -70,8 +61,12 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Construct an HTMXRequest from case-insensitive HTTP request headers or raw wire tuples."""
         if not isinstance(headers, Mapping):
             raw_map: dict[str, str] = {}
-            for k_bytes, v_bytes in headers:
-                raw_map[k_bytes.decode("latin1").lower()] = v_bytes.decode("latin1")
+            for item in headers:
+                if isinstance(item, tuple) and len(item) == 2:
+                    k_raw, v_raw = item
+                    k_str = k_raw.decode("latin1") if isinstance(k_raw, bytes | bytearray) else str(k_raw)
+                    v_str = v_raw.decode("latin1") if isinstance(v_raw, bytes | bytearray) else str(v_raw)
+                    raw_map[k_str.lower()] = v_str
             return cls(
                 is_htmx=raw_map.get("hx-request") == "true",
                 is_boosted=raw_map.get("hx-boosted") == "true",
@@ -83,19 +78,32 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 trigger_name=raw_map.get("hx-trigger-name"),
             )
 
+        lookup = cls._lookup_header
         return cls(
-            is_htmx=_lookup_header(headers, "hx-request", "HX-Request") == "true",
-            is_boosted=_lookup_header(headers, "hx-boosted", "HX-Boosted") == "true",
-            is_history_restore_request=_lookup_header(
-                headers, "hx-history-restore-request", "HX-History-Restore-Request"
-            )
+            is_htmx=lookup(headers, "hx-request", "HX-Request") == "true",
+            is_boosted=lookup(headers, "hx-boosted", "HX-Boosted") == "true",
+            is_history_restore_request=lookup(headers, "hx-history-restore-request", "HX-History-Restore-Request")
             == "true",
-            current_url=_lookup_header(headers, "hx-current-url", "HX-Current-URL"),
-            prompt=_lookup_header(headers, "hx-prompt", "HX-Prompt"),
-            target=_lookup_header(headers, "hx-target", "HX-Target"),
-            trigger=_lookup_header(headers, "hx-trigger", "HX-Trigger"),
-            trigger_name=_lookup_header(headers, "hx-trigger-name", "HX-Trigger-Name"),
+            current_url=lookup(headers, "hx-current-url", "HX-Current-URL"),
+            prompt=lookup(headers, "hx-prompt", "HX-Prompt"),
+            target=lookup(headers, "hx-target", "HX-Target"),
+            trigger=lookup(headers, "hx-trigger", "HX-Trigger"),
+            trigger_name=lookup(headers, "hx-trigger-name", "HX-Trigger-Name"),
         )
+
+    @staticmethod
+    def _lookup_header(headers: Mapping[str, str], *names: str) -> str | None:
+        """Case-insensitive header lookup without full dictionary reallocation."""
+        for name in names:
+            val = headers.get(name)
+            if val is not None:
+                return val
+        for key, val in headers.items():
+            key_lower = key.lower()
+            for name in names:
+                if key_lower == name.lower():
+                    return val
+        return None
 
 
 class HTMXResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -116,28 +124,147 @@ class HTMXResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     extra_headers: dict[str, str] = msgspec.field(default_factory=dict)
 
     def to_headers(self) -> dict[str, str]:
-        """Build the HTTP response header dictionary including HX-* directives."""
-        headers: dict[str, str] = {"content-type": "text/html; charset=utf-8"}
-        headers.update(self.extra_headers)
+        """Build the HTTP response header dictionary including HX-* directives.
+
+        Header names merge case-insensitively: an ``extra_headers`` entry replaces the default content type,
+        and a typed HX-* field replaces an ``extra_headers`` entry of the same name. Every returned value is
+        latin-1 encodable: trigger payloads are ASCII JSON and URL-valued headers percent-encode non-ASCII
+        characters.
+
+        Raises:
+            ValueError: If any other header value contains characters outside latin-1.
+        """
+        merged: dict[str, tuple[str, str]] = {"content-type": ("content-type", "text/html; charset=utf-8")}
+        for name, value in self.extra_headers.items():
+            merged[name.lower()] = (name, value)
         if self.push_url is not None:
-            headers["HX-Push-Url"] = _tristate(self.push_url)
+            merged["hx-push-url"] = ("HX-Push-Url", self._tristate(self.push_url))
         if self.replace_url is not None:
-            headers["HX-Replace-Url"] = _tristate(self.replace_url)
+            merged["hx-replace-url"] = ("HX-Replace-Url", self._tristate(self.replace_url))
         if self.reswap is not None:
-            headers["HX-Reswap"] = self.reswap
+            merged["hx-reswap"] = ("HX-Reswap", self.reswap)
         if self.retarget is not None:
-            headers["HX-Retarget"] = self.retarget
+            merged["hx-retarget"] = ("HX-Retarget", self.retarget)
         if self.reselect is not None:
-            headers["HX-Reselect"] = self.reselect
+            merged["hx-reselect"] = ("HX-Reselect", self.reselect)
         if self.redirect is not None:
-            headers["HX-Redirect"] = self.redirect
+            merged["hx-redirect"] = ("HX-Redirect", self.redirect)
         if self.refresh:
-            headers["HX-Refresh"] = "true"
-        for hdr_name, val in (
-            ("HX-Trigger", self.trigger),
-            ("HX-Trigger-After-Settle", self.trigger_after_settle),
-            ("HX-Trigger-After-Swap", self.trigger_after_swap),
+            merged["hx-refresh"] = ("HX-Refresh", "true")
+        for key, name, payload in (
+            ("hx-trigger", "HX-Trigger", self.trigger),
+            ("hx-trigger-after-settle", "HX-Trigger-After-Settle", self.trigger_after_settle),
+            ("hx-trigger-after-swap", "HX-Trigger-After-Swap", self.trigger_after_swap),
         ):
-            if val is not None:
-                headers[hdr_name] = val if isinstance(val, str) else encode_json(val)
-        return headers
+            if payload is not None:
+                merged[key] = (name, payload if isinstance(payload, str) else self._ascii_json(encode_json(payload)))
+        return {name: self._encode_header_value(key, name, value) for key, (name, value) in merged.items()}
+
+    def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview]:
+        """Serialize into the `(status_code, headers, body)` tuple native dispatch submits as a buffered response."""
+        return (
+            self.status_code,
+            [(name.encode("latin-1"), value.encode("latin-1")) for name, value in self.to_headers().items()],
+            self.html.encode("utf-8"),
+        )
+
+    @staticmethod
+    def _tristate(value: bool | str) -> str:
+        """Format boolean or string URL into an HTMX header value."""
+        if value is False:
+            return "false"
+        if value is True:
+            return "true"
+        return value
+
+    @staticmethod
+    def _encode_header_value(key: str, name: str, value: str) -> str:
+        """Return a latin-1 encodable form of a header value, keyed by its lowercase header name.
+
+        Raises:
+            ValueError: If the value has characters outside latin-1 and the header is neither JSON nor URL valued.
+        """
+        if value.isascii():
+            return value
+        try:
+            if key in _JSON_VALUED_HEADERS and HTMXResponse._is_json_object(value):
+                return HTMXResponse._ascii_json(value)
+            if key in _URL_VALUED_HEADERS:
+                return _NON_ASCII.sub(HTMXResponse._percent_escape, value)
+            value.encode("latin-1")
+        except UnicodeEncodeError as exc:
+            msg = f"{name} header value must be latin-1 encodable, got {value!r}"
+            raise ValueError(msg) from exc
+        return value
+
+    @staticmethod
+    def _is_json_object(value: str) -> bool:
+        """Return True when a header value is a well-formed JSON object."""
+        if not value.lstrip().startswith("{"):
+            return False
+        try:
+            decode_json(value)
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _ascii_json(text: str) -> str:
+        """Rewrite non-ASCII characters in JSON text as `\\uXXXX` escapes."""
+        return _NON_ASCII.sub(HTMXResponse._json_escape, text)
+
+    @staticmethod
+    def _json_escape(match: re.Match[str]) -> str:
+        """Return the JSON `\\uXXXX` escape for one character, using a surrogate pair above the BMP."""
+        code = ord(match.group())
+        if code < 0x10000:
+            return f"\\u{code:04x}"
+        code -= 0x10000
+        return f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}"
+
+    @staticmethod
+    def _percent_escape(match: re.Match[str]) -> str:
+        """Return the UTF-8 percent-encoding for one character."""
+        return quote(match.group())
+
+
+class HTMXPlugin(InitPlugin):
+    """Init plugin registering request-scoped HTMXRequest dependency injection."""
+
+    __slots__ = ("_dependency_key",)
+
+    def __init__(self, *, dependency_key: str = "htmx") -> None:
+        """Initialize the HTMX plugin with an optional named dependency key."""
+        self._dependency_key = dependency_key
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register request-scoped HTMXRequest providers by type and named key."""
+        app_config.state["htmx_plugin"] = self
+        app_config.dependencies.setdefault(
+            HTMXRequest,
+            Provider(self._provide_htmx_request, key=HTMXRequest, scope="request"),
+        )
+        app_config.dependencies.setdefault(
+            self._dependency_key,
+            Provider(self._provide_htmx_request, key=self._dependency_key, scope="request"),
+        )
+        return app_config
+
+    @staticmethod
+    def _provide_htmx_request(request: Request | None = None) -> HTMXRequest:
+        """Build the request-scoped HTMXRequest, reading HX-* headers only when the request is from HTMX."""
+        if request is None:
+            return HTMXRequest()
+        get = request.headers.get
+        if get("hx-request") != "true":
+            return HTMXRequest()
+        return HTMXRequest(
+            is_htmx=True,
+            is_boosted=get("hx-boosted") == "true",
+            is_history_restore_request=get("hx-history-restore-request") == "true",
+            current_url=get("hx-current-url"),
+            prompt=get("hx-prompt"),
+            target=get("hx-target"),
+            trigger=get("hx-trigger"),
+            trigger_name=get("hx-trigger-name"),
+        )

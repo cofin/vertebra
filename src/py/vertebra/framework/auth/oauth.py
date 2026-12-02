@@ -10,6 +10,7 @@ import re
 import secrets
 import time
 from contextlib import contextmanager, suppress
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
 
@@ -18,6 +19,8 @@ import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, HttpClientError
 from vertebra.framework._expiry import ExpiringStore
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json
@@ -28,6 +31,7 @@ if TYPE_CHECKING:
     from types import TracebackType
     from urllib.parse import SplitResult
 
+    from vertebra.framework._config import AppConfig
     from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = (
@@ -41,6 +45,7 @@ __all__ = (
     "OAuthError",
     "OAuthIdentity",
     "OAuthNativeRequest",
+    "OAuthPlugin",
     "OAuthProvider",
     "OAuthTransaction",
     "OAuthTransactionBinding",
@@ -528,6 +533,16 @@ class OAuthClient[T]:
             else None
         )
 
+    @property
+    def providers(self) -> Mapping[str, OAuthProvider]:
+        """Return a read-only view of configured OAuth providers."""
+        return MappingProxyType(self._providers)
+
+    @property
+    def store(self) -> OAuthTransactionStore:
+        """Return the backing OAuth transaction store."""
+        return self._store
+
     async def __aenter__(self) -> OAuthClient[T]:
         return self
 
@@ -897,6 +912,69 @@ class OAuthClient[T]:
         if not isinstance(parsed, dict) or "error" in parsed:
             raise OAuthError
         return parsed
+
+
+class OAuthPlugin(InitPlugin):
+    """Init plugin registering OAuthClient in application state, DI, and shutdown hooks."""
+
+    __slots__ = ("_client", "_dependency_key", "_state_key")
+
+    def __init__(
+        self,
+        client_or_providers: OAuthClient[Any] | Mapping[str, OAuthProvider],
+        *,
+        issue_session: Callable[[OAuthIdentity, OAuthContext], Awaitable[Any]] | None = None,
+        store: OAuthTransactionStore | None = None,
+        http_client: AsyncHttpRequester | None = None,
+        state_ttl: float = 300,
+        handoff_ttl: float = 60,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+        dependency_key: str = "oauth",
+        state_key: str = "oauth",
+    ) -> None:
+        """Initialize the OAuth plugin from an OAuthClient or provider mapping and session issuer."""
+        if isinstance(client_or_providers, OAuthClient):
+            if issue_session is not None or store is not None or http_client is not None:
+                msg = "OAuthPlugin accepts either an OAuthClient instance or provider configuration, not both"
+                raise ValueError(msg)
+            self._client: OAuthClient[Any] = client_or_providers
+        else:
+            if issue_session is None:
+                msg = "OAuthPlugin requires issue_session when configured with a provider mapping"
+                raise ValueError(msg)
+            resolved_store = store if store is not None else MemoryOAuthTransactionStore()
+            self._client = OAuthClient(
+                client_or_providers,
+                resolved_store,
+                issue_session,
+                client=http_client,
+                state_ttl=state_ttl,
+                handoff_ttl=handoff_ttl,
+                clock=clock,
+                monotonic=monotonic,
+            )
+        self._dependency_key = dependency_key
+        self._state_key = state_key
+
+    @property
+    def client(self) -> OAuthClient[Any]:
+        """Return the managed OAuthClient instance."""
+        return self._client
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register OAuthClient in application state, DI, and graceful shutdown hooks."""
+        app_config.state[self._state_key] = self._client
+        app_config.dependencies.setdefault(
+            OAuthClient,
+            Provider.value(self._client, key=OAuthClient, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            self._dependency_key,
+            Provider.value(self._client, key=self._dependency_key, scope="app"),
+        )
+        app_config.on_shutdown.append(self._client.aclose)
+        return app_config
 
 
 def _split_uri(uri: str) -> SplitResult:

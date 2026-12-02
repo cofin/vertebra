@@ -38,6 +38,16 @@ Install the optional `opentelemetry` extra to emit GenAI metrics from `AgentTele
 
 ## Tracing & Span Export
 
+::: vertebra.telemetry.plugin.TelemetryConfig
+    options:
+      heading_level: 4
+      members: false
+
+::: vertebra.telemetry.plugin.TelemetryPlugin
+    options:
+      heading_level: 4
+      members: false
+
 ::: vertebra.telemetry.otel.TraceContext
     options:
       heading_level: 4

@@ -15,7 +15,9 @@ import pytest
 
 from vertebra.build._assets import AssetManifest, ManifestEntry
 from vertebra.build._vite import DevServerProcess, run_vite_build
+from vertebra.framework import Vertebra
 from vertebra.framework.channels import ChannelBus, ChannelMessage
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.queues import (
     MemoryQueueBackend,
     QueueConfig,
@@ -28,6 +30,7 @@ from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, SyncS
 from vertebra.framework.vite import (
     ViteBridge,
     ViteConfig,
+    VitePlugin,
     clear_vite_bridges,
     get_active_vite_bridge,
     get_vertebra_client_path,
@@ -309,3 +312,29 @@ async def test_asgi_queue_helpers_and_lifespan_cleanup(raise_on_body: bool) -> N
 def test_vite_subprocess_manager_resolves_at_build_vite() -> None:
     """Resolve the Vite subprocess manager at ``vertebra.build._vite``."""
     assert importlib.util.find_spec("vertebra.build._vite") is not None
+
+
+def test_vite_plugin_registers_bridge_di_and_active_lookup(tmp_path: Path) -> None:
+    """VitePlugin registers ViteBridge and ViteConfig in state, DI, and active bridge lookup."""
+    clear_vite_bridges()
+    try:
+        cfg = ViteConfig(manifest_path=str(tmp_path / "manifest.json"), dev_mode=True)
+        plugin = VitePlugin(cfg)
+        app = Vertebra(plugins=[plugin])
+
+        @app.get("/assets")
+        def asset_tag(bridge: TypeDependency[ViteBridge], vite_cfg: TypeDependency[ViteConfig]) -> str:
+            assert vite_cfg is cfg
+            return bridge.asset_tags("src/main.ts")
+
+        assert app.plugins.get(VitePlugin) is plugin
+        assert app.state["vite_bridge"] is plugin.bridge
+        assert app.state["vite_config"] is cfg
+        assert get_active_vite_bridge() is plugin.bridge
+        assert app.app_di_context is not None
+        assert app.app_di_context.solve_sync(ViteBridge) is plugin.bridge
+        assert app.app_di_context.solve_sync(ViteConfig) is cfg
+        assert app.app_di_context.solve_sync("vite") is plugin.bridge
+        assert "src/main.ts" in vite_asset("src/main.ts")
+    finally:
+        clear_vite_bridges()

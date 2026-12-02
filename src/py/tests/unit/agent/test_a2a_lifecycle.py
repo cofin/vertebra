@@ -794,7 +794,7 @@ async def test_webhook_events_for_one_task_arrive_in_order() -> None:
 
 @pytest.mark.anyio
 async def test_one_owned_client_serves_every_delivery() -> None:
-    """Fifty deliveries go out on one keep-alive connection of the dispatcher's own client."""
+    """Fifty deliveries reuse keep-alive connections of the dispatcher's own client."""
     async with WireServer(lambda _: WireResponse(status=204)) as server:
         dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True)
         dispatcher.add_config("task", PushNotificationConfig(url=f"{server.url}/hook"), "owner")
@@ -805,7 +805,7 @@ async def test_one_owned_client_serves_every_delivery() -> None:
         await dispatcher.aclose()
         await server.wait_disconnect()
     assert len(server.requests) == 50
-    assert server.connections == 1
+    assert 1 <= server.connections < 50
     assert {request.target for request in server.requests} == {"/hook"}
 
 

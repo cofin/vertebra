@@ -62,50 +62,110 @@ a provider with the same key declared on an outer layer.
 
 ## Security, guards, and rate limiting
 
-Use role and scope guards with a verified principal. The inventory application
-shows a request-scoped provider and the behavior of authenticated and
-unauthenticated requests. [Guarded inventory app](../examples/index.md#controllers-routers-guards)
-
-Apply CSRF checks to state-changing requests that use browser cookies.
-The example below checks a request using the parsed cookies supplied by its
-authentication layer. A rate limiter uses the authenticated account ID as the
-bucket key.
+Configure `SecurityPlugin` on `Vertebra(plugins=[...])` to wire Bearer JWT
+verification (`JWTAuthGuard` or asymmetric `JWKSConfig`), Cloud Run IAP header
+verification (`enable_iap=True` with `jwt_audience`), double-submit CSRF
+protection (`CsrfConfig`), token-bucket rate limiting (`RateLimitConfig`), and
+request-scoped `Principal` and `SecurityContext` injection. See the
+[guarded inventory example](../examples/index.md#controllers-routers-guards)
+for a custom bearer-token provider, and
+[Passkeys, OAuth & App Associations](native-webview-identity.md) for WebAuthn
+and OAuth 2.1 ceremonies.
 
 ```python
-from collections.abc import Mapping
-from os import environ
+import os
 
-from vertebra.framework.security import CsrfConfig, CsrfMiddleware, RateLimitGuard
+from vertebra import TypeDependency, Vertebra, get, post
+from vertebra.framework.security import (
+    CsrfConfig,
+    CsrfMiddleware,
+    JWTAuthGuard,
+    Principal,
+    RateLimitConfig,
+    SecurityConfig,
+    SecurityPlugin,
+    requires_role,
+    requires_scope,
+)
 
-csrf = CsrfMiddleware(CsrfConfig(secret=environ["APP_CSRF_SECRET"]))
-rate_limit = RateLimitGuard(capacity=20, refill_rate_per_sec=2)
+
+@get("/csrf-token")
+def issue_csrf_token(csrf: TypeDependency[CsrfMiddleware]) -> dict[str, str]:
+    return {"csrf_token": csrf.generate_token()}
 
 
-def check_write_request(
-    method: str,
-    headers: Mapping[str, str],
-    cookies: Mapping[str, str],
-    account_id: str,
-) -> int:
-    if not csrf.verify_request(method, headers, cookies):
-        return 403
-    if not rate_limit.allow(account_id):
-        return 429
-    return 200
+@post("/orders", guards=[requires_role("staff"), requires_scope("orders:write")])
+async def create_order(
+    principal: TypeDependency[Principal],
+) -> dict[str, str]:
+    return {"created_by": principal.subject}
+
+
+app = Vertebra(
+    route_handlers=[issue_csrf_token, create_order],
+    plugins=[
+        SecurityPlugin(
+            SecurityConfig(
+                csrf=CsrfConfig(
+                    secret=os.environ.get("APP_CSRF_SECRET", "dev-csrf-secret"),
+                    exclude_paths=("/webhooks/*",),
+                ),
+                rate_limit=RateLimitConfig(
+                    requests_per_window=60,
+                    window_seconds=60,
+                    exclude_paths=("/healthz",),
+                ),
+            ),
+            jwt_auth=JWTAuthGuard(
+                os.environ.get("APP_JWT_SECRET", "dev-jwt-secret"),
+                issuer="https://login.example.com",
+                audience="orders-api",
+            ),
+        ),
+    ],
+)
 ```
 
-Call this check from a write handler or its middleware before applying the
-change. Issue a token with `csrf.generate_token()` when opening the browser
-session, then send it in the configured cookie and request header.
+- **Authentication sources**: Pass `jwt_auth=JWTAuthGuard(...)` for HMAC JWTs,
+  `jwks=JWKSConfig(jwks_url=..., issuer=..., audience=...)` for OIDC / JWKS key
+  rotation, `SecurityConfig(enable_iap=True, jwt_audience=...)` for Google Cloud
+  IAP, or `security_context_provider=...` for application-managed sessions.
+  `JWTAuthGuard` and `JWKSVerifier` check `iss` and `aud` against the expected
+  issuer and audience, and reject a token that carries an `aud` claim when no
+  audience is expected. `SecurityConfig.jwt_issuer` and `jwt_audience` supply
+  the expected values where the guard or verifier has none of its own.
+  Without an authentication source, `SecurityContext` keeps its
+  defaults: `headers` is empty and `client_ip` is `127.0.0.1`.
+- **Guards**: Attach `requires_role`, `requires_scope`, `requires_tenant`, or
+  `requires_capability` on routers, controllers, routes, or `SecurityPlugin(..., guards=[...])`.
+  Optional `TypeDependency[Principal | None]` resolves to `None` on public routes.
+- **CSRF**: Issue tokens with `CsrfMiddleware.generate_token()` and send the
+  same token in the `vtb_csrf` cookie and the `x-csrf-token` header. Tokens are
+  signed with `CsrfConfig.secret`. State-changing methods (`POST`, `PUT`,
+  `PATCH`, `DELETE`) outside `exclude_paths` reject a missing, mismatched, or
+  unsigned cookie/header pair with HTTP 403 (`PermissionDeniedError`).
+- **Rate limits**: Each client draws from its own token bucket, keyed on the
+  `x-forwarded-for` entry that the nearest trusted proxy recorded. Set
+  `RateLimitConfig.trusted_proxy_hops` (default 1, counted from the right) to
+  the number of trusted proxies in front of the application. Requests without
+  a usable header share one bucket, and `max_keys` bounds the number of tracked
+  clients. An exhausted bucket returns HTTP 429 (`TooManyRequestsException`)
+  with a `Retry-After` header giving the seconds until the next token.
 
 ## OpenAPI, Scalar UI & AsyncAPI
 
-Call `app.enable_docs()` to serve `/openapi.json` and an interactive Scalar UI, or build OpenAPI 3.1 and AsyncAPI 3.0 schemas directly:
+Attach `OpenAPIPlugin` and `AsyncAPIPlugin` on `Vertebra(plugins=[...])` to serve
+`/openapi.json`, interactive `/docs` (Scalar, Swagger, Redoc, Elements, or
+RapiDoc), and `/asyncapi.json` schemas:
 
 ```python
 from vertebra import Vertebra, get
-from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPISpecBuilder
-from vertebra.framework.openapi import OpenAPIConfig, ScalarDocsConfig
+from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin
+from vertebra.framework.openapi import (
+    OpenAPIConfig,
+    OpenAPIPlugin,
+    ScalarDocsConfig,
+)
 
 
 @get("/orders")
@@ -113,16 +173,20 @@ async def list_orders() -> list[dict[str, int]]:
     return [{"id": 101}]
 
 
-app = Vertebra(route_handlers=[list_orders])
-openapi_config = OpenAPIConfig(
-    title="Orders API",
-    version="1.0.0",
-    scalar=ScalarDocsConfig(path="/docs"),
-)
-app.enable_docs(openapi_config)
-
-asyncapi_builder = AsyncAPISpecBuilder(
-    AsyncAPIConfig(title="Orders Events", version="1.0.0")
+app = Vertebra(
+    route_handlers=[list_orders],
+    plugins=[
+        OpenAPIPlugin(
+            OpenAPIConfig(
+                title="Orders API",
+                version="1.0.0",
+                scalar=ScalarDocsConfig(path="/docs"),
+            )
+        ),
+        AsyncAPIPlugin(
+            AsyncAPIConfig(title="Orders Events", version="1.0.0")
+        ),
+    ],
 )
 ```
 
@@ -176,14 +240,28 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 
 | Plugin | Import Path | Responsibility |
 | --- | --- | --- |
-| `OpenAPIPlugin` | `vertebra.framework.openapi` | Mounts OpenAPI 3.1 schema and Scalar UI routes via `AppConfig`. |
+| `OpenAPIPlugin` | `vertebra.framework.openapi` | Mounts OpenAPI 3.1 schema and Scalar, Swagger, Redoc, Elements, or RapiDoc portals. |
 | `AsyncAPIPlugin` | `vertebra.framework.asyncapi` | Registers AsyncAPI 3.0 schema builder and documentation endpoints. |
-| `AutowirePlugin` | `vertebra.framework.autowire` | Discovers controllers and routers across domain packages during `on_app_init`. |
-| `ChannelsPlugin` | `vertebra.framework.channels` | Wires pub/sub channel backends, dependencies, and shutdown cleanup. |
-| `SecurityPlugin` | `vertebra.framework.security` | Attaches authentication, guards, CSRF, and rate-limiting policies. |
-| `QueuePlugin` | `vertebra.framework.queues` | Configures `QueueService`, task registration, and worker CLI integration. |
-| `EmailPlugin` | `vertebra.framework.email` | Registers `EmailService` dependency and lifecycle hooks. |
-| `DatabasePlugin` | `vertebra.framework.database` | Manages `DatabaseRegistry` connections and clean shutdown hooks. |
-| `AgentPlugin` | `vertebra.agent.plugin` | Mounts MCP, A2A, and SSE agent chat routes and publishes discovery manifests. |
-| `CodegenPlugin` | `vertebra.build.codegen` | Integrates TypeScript, Zod, Valibot, and schema codegen with app routes. |
-| `BrokerPlugin` | `vertebra.extensions.broker` | Configures the shared-memory database connection broker across workers. |
+| `ProblemDetailsPlugin` | `vertebra.framework.problem_details` | Emits RFC 9457 `application/problem+json` error responses. |
+| `AutowirePlugin` | `vertebra.framework.autowire` | Discovers controllers, routers, and services across domain packages. |
+| `SecurityPlugin` | `vertebra.framework.security` | Wires JWT, JWKS, Cloud Run IAP, guards, CSRF, and rate-limiting policies. |
+| `PasskeyPlugin` | `vertebra.framework.auth` | Registers `PasskeyService` WebAuthn ceremonies and DI providers. |
+| `OAuthPlugin` | `vertebra.framework.auth` | Registers `OAuthClient` PKCE / OIDC flows, DI providers, and HTTP client cleanup. |
+| `AppAssociationsPlugin` | `vertebra.framework.auth` | Publishes Apple and Android `/.well-known/*` association documents with ETags. |
+| `DatabasePlugin` | `vertebra.framework.database` | Manages `DatabaseRegistry` aliases, driver DI providers, and shutdown hooks. |
+| `StoragePlugin` | `vertebra.framework.storage` | Registers named sync and async object stores and DI providers. |
+| `StoresPlugin` | `vertebra.framework.stores` | Wires `MemoryStore`, `ValkeyStore`, and `RedisStore` caches into `app.stores` and DI. |
+| `QueuePlugin` | `vertebra.framework.queues` | Configures `QueueService`, `@task` registration, DI binding, and worker CLI discovery. |
+| `EmailPlugin` | `vertebra.framework.email` | Registers `EmailService` (composing `QueueService` when present) and shutdown cleanup. |
+| `ChannelsPlugin` | `vertebra.framework.channels` | Wires pub/sub `ChannelsBackend` and `ChannelBus` dependencies and shutdown cleanup. |
+| `LiveStatePlugin` | `vertebra.framework.realtime_auth` | Mounts `LiveStateTicketMount` WebSocket rooms and registers DI providers. |
+| `InertiaPlugin` | `vertebra.framework.inertia` | Negotiates Inertia v3 HTML / SSR vs `X-Inertia` JSON responses on native routes. |
+| `SSRPlugin` | `vertebra.framework.ssr` | Manages embedded QuickJS or sidecar SSR pools, DI providers, and pool shutdown. |
+| `HTMXPlugin` | `vertebra.framework.htmx` | Provides request-scoped `HTMXRequest` injection alongside native `HTMXResponse` routes. |
+| `VitePlugin` | `vertebra.framework.vite` | Registers `ViteBridge` manifest resolution and HMR tag helpers in DI. |
+| `ZPagesPlugin` | `vertebra.server.platform` | Configures `ZPagesRegistry` (`/taskz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`) and `LameDuckController`. |
+| `TelemetryPlugin` | `vertebra.telemetry` | Configures structured logging, request `TraceContext` spans, `SpanExporter`, and `GenAiRecorder`. |
+| `GrpcPlugin` | `vertebra.extensions.grpc` | Registers `@grpc_method` handlers, native protobuf routes, and optional ASGI mounts. |
+| `AgentPlugin` | `vertebra.agent.plugin` | Mounts MCP, A2A, and SSE agent chat routes, tools, and discovery manifests. |
+| `CodegenPlugin` | `vertebra.build.codegen` | Integrates TypeScript, Zod, Valibot, OpenAPI, and Protobuf codegen with app routes. |
+| `BrokerPlugin` | `vertebra.extensions.broker` | Configures the shared-memory database connection broker and `/brokerz` diagnostics. |

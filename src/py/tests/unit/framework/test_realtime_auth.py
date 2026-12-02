@@ -10,10 +10,14 @@ import anyio
 import httpx2
 import pytest
 
-from vertebra.framework import realtime_auth
+from vertebra._vertebra import Request
+from vertebra.framework import Vertebra, realtime_auth
+from vertebra.framework._app import _make_handler_id
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
+    LiveStatePlugin,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
     RealtimeSession,
@@ -21,6 +25,7 @@ from vertebra.framework.realtime_auth import (
 )
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server._asgi import run_asgi_websocket
+from vertebra.server._dispatch import compile_handler_spec
 from vertebra.utils.serializers import decode_msgpack
 
 ORIGIN = "tauri://localhost"
@@ -527,3 +532,33 @@ def test_ingress_config_and_attach_rules(mount: LiveStateTicketMount) -> None:
     mount.attach_ingress("live")
     with pytest.raises(ValueError, match="one prefix"):
         mount.attach_ingress("/other")
+
+
+@pytest.mark.parametrize("prefix", ["_live", "/_live/", "/_live"])
+def test_live_state_plugin_mounts_at_normalized_prefix_and_registers_rooms_and_di(
+    mount: LiveStateTicketMount, prefix: str
+) -> None:
+    """LiveStatePlugin registers the mount and rooms in state and DI and mounts once at the normalized prefix."""
+    room = LiveStateRoom("team:counter", Counter())
+    plugin = LiveStatePlugin(mount, prefix=prefix, rooms=[room])
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/live-check")
+    def live_check(m: TypeDependency[LiveStateTicketMount]) -> bool:
+        return m is mount
+
+    assert app.plugins.get(LiveStatePlugin) is plugin
+    assert plugin.prefix == "/_live"
+    assert app.state["live_state_mount"] is mount
+    assert app.state["live_state_rooms"]["team:counter"] is room
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("live_state_mount") is mount
+    check_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/live-check")])
+    assert check_spec.invoker(Request.from_parts("GET", "/live-check", b"")) is True
+    assert [(mounted_prefix, target) for mounted_prefix, target, _ in app.mounts] == [("/_live", mount)]
+
+
+def test_live_state_plugin_rejects_the_root_prefix(mount: LiveStateTicketMount) -> None:
+    """A LiveState mount cannot take over the application root."""
+    with pytest.raises(ValueError, match="non-root prefix"):
+        LiveStatePlugin(mount, prefix="/")

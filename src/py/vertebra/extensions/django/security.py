@@ -38,9 +38,19 @@ class SecurityBridge:
         jwks_verifier: JWKSVerifier | None = None,
         rate_limit_capacity: int = 100,
         rate_limit_refill: float = 10.0,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
     ) -> None:
+        """Initialize the bridge with rate limits and optional JWT or JWKS verification.
+
+        ``issuer`` and ``audience`` are the values ``jwt_secret``-verified
+        tokens must carry, so passing them without ``jwt_secret`` is rejected.
+        """
+        if jwt_secret is None and (issuer is not None or audience is not None):
+            msg = "issuer and audience require jwt_secret"
+            raise ValueError(msg)
         self._limiter = RateLimitGuard(capacity=rate_limit_capacity, refill_rate=rate_limit_refill)
-        self._jwt = JWTAuthGuard(jwt_secret) if jwt_secret is not None else None
+        self._jwt = JWTAuthGuard(jwt_secret, issuer=issuer, audience=audience) if jwt_secret is not None else None
         self._jwks = jwks_verifier
 
     @property

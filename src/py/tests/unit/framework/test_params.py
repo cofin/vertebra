@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Annotated, Any
@@ -10,12 +12,15 @@ from uuid import UUID
 import msgspec
 import pytest
 
+from vertebra._vertebra import Request
 from vertebra.build import codegen as codegen_pkg
 from vertebra.build.codegen import markers as codegen_markers
 from vertebra.build.codegen._ir import AnnotatedType, PrimitiveType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
+from vertebra.framework import Vertebra
 from vertebra.framework import di as framework_di
 from vertebra.framework import params as framework_params
+from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import Dependency, NamedDependency, TypeDependency
 from vertebra.framework.params import (
     Body,
@@ -40,6 +45,7 @@ from vertebra.framework.params import (
     compile_request_params,
     extract_param_declaration,
 )
+from vertebra.server._dispatch import compile_handler_spec
 from vertebra.typing import UNSET, VertebraError
 
 
@@ -559,3 +565,32 @@ def test_codegen_marker_identity_removed_legacy_exports_and_unset_filtering() ->
 
     res_dep = resolve_parameter_node("svc", AnnotatedType(PrimitiveType("string"), (Dependency(kind="named"),)))
     assert res_dep.include_in_schema is False
+
+
+def test_handler_with_two_header_parameters_reads_native_request_headers() -> None:
+    """Several header parameters on one handler resolve from the native request header collection."""
+    app = Vertebra()
+
+    @app.get("/ceremony")
+    def ceremony(session_id: FromHeader[str], challenge_id: FromHeader[str]) -> dict[str, str]:
+        return {"session": session_id, "challenge": challenge_id}
+
+    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/ceremony")])
+    request = Request.from_parts("GET", "/ceremony", b"", headers=[("Session-Id", "s1"), ("Challenge-Id", "c1")])
+    assert spec.invoker(request) == {"session": "s1", "challenge": "c1"}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "from vertebra import FromHeader",
+        "from vertebra import JSONBody",
+        "import vertebra.framework.params",
+        "import vertebra.framework.di",
+        "from vertebra.framework.di._registry import DIRegistry",
+    ],
+)
+def test_parameter_markers_import_first_in_a_fresh_interpreter(statement: str) -> None:
+    """Parameter markers and the DI package import in either order without a partially initialised module."""
+    result = subprocess.run([sys.executable, "-c", statement], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr

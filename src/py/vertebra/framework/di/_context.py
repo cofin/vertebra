@@ -10,13 +10,15 @@ import threading
 import weakref
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
 from vertebra.framework.di._core import DependencyKey, DIError, DIRegistrationError, DIScopeError
 from vertebra.framework.di._registry import DIRegistry, ProviderPlan
-from vertebra.framework.params import ParamKey
+
+if TYPE_CHECKING:
+    from vertebra.framework.params import ParamKey
 
 __all__ = ("DIContext",)
 
@@ -292,16 +294,18 @@ class DIContext:
             kwargs: dict[str, Any] = {}
             for param_name, default_val in plan.default_params:
                 kwargs[param_name] = default_val
-            for param_name, seed_key in plan.seed_params:
-                kwargs[param_name] = DIContext.solve_sync_fast(
+            for param_name, seed_key, mode, fallback in plan.seed_specs:
+                include_seed, resolved_seed = _resolve_seed_fast(
                     registry,
                     scope_index,
                     seed_key,
+                    mode,
+                    fallback,
                     parent=parent,
                     seeds=seeds,
-                    request_params=request_params,
-                    local_cache=cache,
                 )
+                if include_seed:
+                    kwargs[param_name] = resolved_seed
             for param_name, dep_key in plan.dep_params:
                 kwargs[param_name] = DIContext.solve_sync_fast(
                     registry,
@@ -511,14 +515,34 @@ class DIContext:
 
         return await cell.get_or_init_async(_factory)
 
+    def _resolve_seed_param(
+        self,
+        seed_key: DependencyKey,
+        registry: DIRegistry,
+        mode: int,
+        fallback: Any,
+    ) -> tuple[bool, Any]:
+        """Resolve one seed parameter against its owning scope or apply its configured fallback."""
+        seed_plan = registry.get_plan(seed_key)
+        owner = self._find_scope_owner(seed_plan.scope_index, seed_key)
+        if seed_key in owner._seeds:
+            return True, owner._seeds[seed_key]
+        if mode == 1:
+            return True, fallback
+        if mode == 2:
+            return False, None
+        msg = f"Seed {_format_key(seed_key)} was not provided for scope {owner._scope!r}"
+        raise DIScopeError(msg)
+
     def _build_kwargs_sync(self, plan: ProviderPlan, registry: DIRegistry) -> dict[str, Any]:
         """Collect resolved dependency, seed, request-param, and default kwargs synchronously."""
         kwargs: dict[str, Any] = {}
         for param_name, default_val in plan.default_params:
             kwargs[param_name] = default_val
-        for param_name, seed_key in plan.seed_params:
-            seed_plan = registry.get_plan(seed_key)
-            kwargs[param_name] = self._resolve_plan_sync(seed_plan, registry)
+        for param_name, seed_key, mode, fallback in plan.seed_specs:
+            include_seed, resolved_seed = self._resolve_seed_param(seed_key, registry, mode, fallback)
+            if include_seed:
+                kwargs[param_name] = resolved_seed
         for param_name, dep_key in plan.dep_params:
             dep_plan = registry.get_plan(dep_key)
             kwargs[param_name] = self._resolve_plan_sync(dep_plan, registry)
@@ -542,9 +566,10 @@ class DIContext:
         kwargs: dict[str, Any] = {}
         for param_name, default_val in plan.default_params:
             kwargs[param_name] = default_val
-        for param_name, seed_key in plan.seed_params:
-            seed_plan = registry.get_plan(seed_key)
-            kwargs[param_name] = await self._resolve_plan_async(seed_plan, registry)
+        for param_name, seed_key, mode, fallback in plan.seed_specs:
+            include_seed, resolved_seed = self._resolve_seed_param(seed_key, registry, mode, fallback)
+            if include_seed:
+                kwargs[param_name] = resolved_seed
         for param_name, dep_key in plan.dep_params:
             dep_plan = registry.get_plan(dep_key)
             kwargs[param_name] = await self._resolve_plan_async(dep_plan, registry)
@@ -683,6 +708,48 @@ class DIContext:
 
         if active_exc is not None and active_exc is not exc:
             raise active_exc
+
+
+def _resolve_seed_fast(
+    registry: DIRegistry,
+    scope_index: int,
+    seed_key: DependencyKey,
+    mode: int,
+    fallback: Any,
+    *,
+    parent: DIContext | None,
+    seeds: Mapping[DependencyKey, Any] | None,
+) -> tuple[bool, Any]:
+    """Resolve one seed parameter on the zero-allocation fast path or apply its configured fallback."""
+    seed_plan = registry.get_plan(seed_key)
+    if seed_plan.scope_index > scope_index:
+        msg = (
+            f"Dependency {_format_key(seed_key)} belongs to narrower scope {seed_plan.provider.scope!r} "
+            f"and cannot be resolved in scope index {scope_index}"
+        )
+        raise DIScopeError(msg)
+    if seed_plan.scope_index < scope_index:
+        if parent is None:
+            msg = (
+                f"Dependency {_format_key(seed_key)} requires outer scope "
+                f"{seed_plan.provider.scope!r} which is not entered"
+            )
+            raise DIScopeError(msg)
+        owner = parent._find_scope_owner(seed_plan.scope_index, seed_key)
+        if seed_key in owner._seeds:
+            return True, owner._seeds[seed_key]
+        target_scope_name = owner._scope
+    else:
+        if seeds is not None and seed_key in seeds:
+            return True, seeds[seed_key]
+        target_scope_name = seed_plan.provider.scope
+
+    if mode == 1:
+        return True, fallback
+    if mode == 2:
+        return False, None
+    msg = f"Seed {_format_key(seed_key)} was not provided for scope {target_scope_name!r}"
+    raise DIScopeError(msg)
 
 
 def _format_key(key: DependencyKey) -> str:

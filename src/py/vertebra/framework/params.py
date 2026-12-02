@@ -18,6 +18,7 @@ from uuid import UUID
 
 import msgspec
 
+from vertebra._vertebra import Headers
 from vertebra.framework.di._core import Dependency
 from vertebra.typing import UNSET, VertebraError
 from vertebra.utils.serializers import TypeAdapterPlan, ZeroCopyCodecRegistry
@@ -1122,6 +1123,8 @@ def _build_header_map(headers: Any) -> dict[str, str]:
         return {}
     if isinstance(headers, Mapping):
         return {str(k).lower(): str(v) for k, v in headers.items()}
+    if isinstance(headers, Headers):
+        return headers.as_dict()
     if isinstance(headers, Sequence):
         out: dict[str, str] = {}
         for item in headers:

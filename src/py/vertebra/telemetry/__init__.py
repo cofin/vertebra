@@ -24,6 +24,8 @@ if TYPE_CHECKING:
         LogSink,
     )
     from vertebra.telemetry.otel import (
+        DbPoolMetricSample,
+        DbPoolRecorder,
         EventLoopMetricSample,
         EventLoopRecorder,
         GenAiMetricSample,
@@ -32,9 +34,12 @@ if TYPE_CHECKING:
         SpanExporter,
         TraceContext,
     )
+    from vertebra.telemetry.plugin import TelemetryConfig, TelemetryPlugin
 
 __all__ = (
     "CostTable",
+    "DbPoolMetricSample",
+    "DbPoolRecorder",
     "EventLoopMetricSample",
     "EventLoopRecorder",
     "GenAiMetricSample",
@@ -50,6 +55,8 @@ __all__ = (
     "SpanData",
     "SpanExporter",
     "SqlTracePropagator",
+    "TelemetryConfig",
+    "TelemetryPlugin",
     "TraceContext",
     "extract_w3c_trace_context",
     "inject_w3c_trace_context",
@@ -60,10 +67,13 @@ __lazy_modules__ = [
     "vertebra.telemetry.genai",
     "vertebra.telemetry.logger",
     "vertebra.telemetry.otel",
+    "vertebra.telemetry.plugin",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "CostTable": ("vertebra.telemetry.genai", "CostTable"),
+    "DbPoolMetricSample": ("vertebra.telemetry.otel", "DbPoolMetricSample"),
+    "DbPoolRecorder": ("vertebra.telemetry.otel", "DbPoolRecorder"),
     "EventLoopMetricSample": ("vertebra.telemetry.otel", "EventLoopMetricSample"),
     "EventLoopRecorder": ("vertebra.telemetry.otel", "EventLoopRecorder"),
     "GenAiMetricSample": ("vertebra.telemetry.otel", "GenAiMetricSample"),
@@ -79,6 +89,8 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "SpanData": ("vertebra.telemetry.otel", "SpanData"),
     "SpanExporter": ("vertebra.telemetry.otel", "SpanExporter"),
     "SqlTracePropagator": ("vertebra.telemetry.db_propagation", "SqlTracePropagator"),
+    "TelemetryConfig": ("vertebra.telemetry.plugin", "TelemetryConfig"),
+    "TelemetryPlugin": ("vertebra.telemetry.plugin", "TelemetryPlugin"),
     "TraceContext": ("vertebra.telemetry.otel", "TraceContext"),
     "extract_w3c_trace_context": ("vertebra.telemetry.genai", "extract_w3c_trace_context"),
     "inject_w3c_trace_context": ("vertebra.telemetry.genai", "inject_w3c_trace_context"),

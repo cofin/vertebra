@@ -16,12 +16,13 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 import vertebra.wasm as wasm_mod
 from tests.unit._wire import StubRequester
-from vertebra._vertebra import HttpResponse
+from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import AgentContext
 from vertebra.extensions.grpc import (
     GrpcContext,
     GrpcError,
     GrpcMethodKind,
+    GrpcPlugin,
     GrpcServiceRegistry,
     GrpcStatus,
     ProtobufSchemaGenerator,
@@ -29,7 +30,12 @@ from vertebra.extensions.grpc import (
     encode_lpm_frame,
     grpc_method,
 )
+from vertebra.extensions.grpc.routes import grpc_unary_route
+from vertebra.framework import Vertebra
+from vertebra.framework._app import _make_handler_id
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
+from vertebra.server._dispatch import compile_handler_spec
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_msgpack, encode_json_bytes, encode_msgpack_bytes
@@ -924,3 +930,65 @@ async def test_grpc_stream_route_deadline_mid_stream_sets_deadline_status(frame_
     await asyncio.wait_for(route.handler(_grpc_request(_string_value("n"), timeout="50m")), 2)
     assert finalized == [True]
     assert frame_capture.trailers == {b"grpc-status": b"4", b"grpc-message": b"deadline%20exceeded"}
+
+
+@pytest.mark.anyio
+async def test_grpc_plugin_registers_methods_routes_di_and_mount(frame_capture: _FrameCapture) -> None:
+    """GrpcPlugin serves @grpc_method handlers over one ASGI mount, registers native routes, and wires DI."""
+
+    async def say_pb(message: Any, _request: Any) -> bytes:
+        payload = _ProtoStringValue._pb_cls(value=f"hi:{message.value}").SerializeToString()
+        assert isinstance(payload, bytes)
+        return payload
+
+    pb_route = grpc_unary_route("/echo.Echo/Say", _ProtoStringValue._pb_cls, say_pb)
+    plugin = GrpcPlugin(handlers=[echo_unary], routes=[pb_route], mount_prefix="/grpc")
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/grpc-services")
+    def list_services(reg: TypeDependency[GrpcServiceRegistry]) -> list[str]:
+        return list(reg.methods.keys())
+
+    assert app.plugins.get(GrpcPlugin) is plugin
+    assert app.state["grpc_registry"] is plugin.registry
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("grpc_registry") is plugin.registry
+    services_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/grpc-services")])
+    assert services_spec.invoker(Request.from_parts("GET", "/grpc-services", b"")) == [
+        "/vertebra.echo.EchoService/EchoUnary"
+    ]
+
+    assert [(prefix, protocol) for prefix, _, protocol in app.mounts] == [("/grpc", "asgi")]
+    assert app.mounts[0][1] == plugin.registry.handle_asgi
+    events = await _invoke_asgi(
+        plugin.registry,
+        path="/vertebra.echo.EchoService/EchoUnary",
+        body=encode_lpm_frame(encode_msgpack_bytes(EchoRequest(message="ping", count=7))),
+    )
+    body_frames = decode_lpm_frames(
+        b"".join(event.get("body", b"") for event in events if event["type"] == "http.response.body")
+    )
+    assert events[0]["status"] == 200
+    assert decode_msgpack(body_frames[0], type=EchoResponse) == EchoResponse(reply="ack:ping", sequence=7)
+
+    (registered,) = [route for route in app.routes if route.path == "/echo.Echo/Say"]
+    assert (registered.method, registered.handler) == ("POST", pb_route.handler)
+    stream = await registered.handler(_grpc_request(_string_value("n")))
+    assert stream.finished
+    assert [_ProtoStringValue._pb_cls.FromString(m).value for m in frame_capture.messages] == ["hi:n"]
+    assert frame_capture.trailers == {b"grpc-status": b"0"}
+    await app.shutdown()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"auth_required": True}, id="auth-required"),
+        pytest.param({"max_message_bytes": 1024}, id="max-message-bytes"),
+        pytest.param({"jwks": JWKSConfig(jwks_url="https://idp.example.test/keys")}, id="jwks"),
+    ],
+)
+def test_grpc_plugin_rejects_registry_options_beside_a_supplied_registry(options: dict[str, Any]) -> None:
+    """Options that configure the plugin's own registry are refused when the caller supplies one."""
+    with pytest.raises(ValueError, match="not both"):
+        GrpcPlugin(GrpcServiceRegistry(), **options)

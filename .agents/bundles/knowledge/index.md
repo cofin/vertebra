@@ -37,6 +37,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Distributed Queues, Cron Leader Election & Transactional Email](domains/framework/distributed-queues-and-email.md)
   - [Live State Synchronization](domains/framework/live-state.md)
   - [Framework Extension Limitations](domains/framework/framework-extension-limitations.md)
+  - [Built-In Plugin Limitations](domains/framework/plugin-limitations.md)
   - [`vtb` Command-Line Interface](domains/framework/cli.md)
 - **Agent Protocols & Harness (`domains/agent/`)**:
   - [Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols](domains/agent/mcp-and-a2a-protocol-harness.md)

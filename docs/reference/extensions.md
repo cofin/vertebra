@@ -134,6 +134,12 @@
 
 ## gRPC Wire Framing & SHM Broker
 
+::: vertebra.extensions.grpc.GrpcPlugin
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ::: vertebra.extensions.grpc.GrpcServiceRegistry
     options:
       heading_level: 3

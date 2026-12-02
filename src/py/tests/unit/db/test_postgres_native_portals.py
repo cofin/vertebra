@@ -347,7 +347,7 @@ def test_early_close_is_idempotent_rolls_back_and_blocks_competing_operations() 
         channel_binding="disable",
         min_size=0,
         max_size=1,
-        acquire_timeout=0.05,
+        acquire_timeout=1.0,
     )
     client = pool.acquire()
     try:

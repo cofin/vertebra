@@ -1,13 +1,15 @@
 """First-party browser and native authorization for LiveState WebSocket sessions."""
 
+from __future__ import annotations
+
 import hashlib
 import logging
 import math
 import re
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping
-from typing import Annotated, Any, Protocol
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from urllib.parse import urlsplit
 
 import anyio
@@ -15,14 +17,21 @@ import msgspec
 
 from vertebra._vertebra import realtime_grant_put
 from vertebra.framework._expiry import ExpiringStore
+from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.di import Provider
 from vertebra.framework.live import LiveStateRoom, StateOpcode
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
 from vertebra.server._channels import pubsub_publish
 from vertebra.server._offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 
+if TYPE_CHECKING:
+    from vertebra.framework._app import Vertebra
+    from vertebra.framework._config import AppConfig
+
 __all__ = (
     "LIVE_STATE_PROTOCOL",
+    "LiveStatePlugin",
     "LiveStateTicketMount",
     "MemoryRealtimeTicketStore",
     "RealtimeSession",
@@ -50,7 +59,7 @@ type _Authenticate = Callable[[Mapping[str, str]], Awaitable["RealtimeSession | 
 type _ResolveRoom = Callable[[SecurityContext, str], Awaitable[LiveStateRoom | None]]
 
 
-class WebViewOriginPolicy(msgspec.Struct, frozen=True, kw_only=True):
+class WebViewOriginPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Exact browser and platform origins shared by CORS and WebSocket admission."""
 
     browser_origins: tuple[str, ...] = ()
@@ -99,7 +108,7 @@ class WebViewOriginPolicy(msgspec.Struct, frozen=True, kw_only=True):
         return CorsOffloadSpec(self.origins, methods, headers, self.allow_credentials, expose_headers, max_age)
 
 
-class RealtimeSession(msgspec.Struct, frozen=True):
+class RealtimeSession(msgspec.Struct, frozen=True, gc=False):
     """A verified principal and the absolute expiry of their session."""
 
     principal: Principal
@@ -110,7 +119,7 @@ class RealtimeSession(msgspec.Struct, frozen=True):
         return "RealtimeSession(<redacted>)"
 
 
-class RealtimeTicket(msgspec.Struct, frozen=True, kw_only=True):
+class RealtimeTicket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """A server-side grant bound to the same application, mount, browser origin, and topic."""
 
     digest: bytes
@@ -178,7 +187,7 @@ class RoomSocket(msgspec.Struct, frozen=True, gc=False):
         return f"RoomSocket(topic={self.topic!r})"
 
 
-class _TicketRequest(msgspec.Struct, forbid_unknown_fields=True):
+class _TicketRequest(msgspec.Struct, frozen=True, gc=False, forbid_unknown_fields=True):
     topic: Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
 
 
@@ -625,6 +634,66 @@ class LiveStateTicketMount:
             return True
         server = scope.get("server")
         return bool(self._allow_insecure_loopback and scheme in {"http", "ws"} and server and server[0] in _LOOPBACK)
+
+
+class LiveStatePlugin(InitPlugin):
+    """Init plugin mounting a LiveStateTicketMount and optional room registry on a Vertebra app."""
+
+    __slots__ = ("_mount", "_prefix", "_rooms", "_state_key")
+
+    def __init__(
+        self,
+        mount: LiveStateTicketMount,
+        *,
+        prefix: str = "/_live",
+        rooms: Mapping[str, LiveStateRoom] | Sequence[LiveStateRoom] = (),
+        state_key: str = "live_state_mount",
+    ) -> None:
+        """Initialize the LiveState plugin with a ticket mount, URL prefix, and optional rooms."""
+        _ingress_prefix(prefix)
+        self._mount = mount
+        self._prefix = "/" + prefix.strip("/")
+        if isinstance(rooms, Mapping):
+            self._rooms: dict[str, LiveStateRoom] = dict(rooms)
+        else:
+            self._rooms = {room.channel: room for room in rooms}
+        self._state_key = state_key
+
+    @property
+    def mount(self) -> LiveStateTicketMount:
+        """Return the configured LiveStateTicketMount."""
+        return self._mount
+
+    @property
+    def prefix(self) -> str:
+        """Return the normalized non-root mount prefix."""
+        return self._prefix
+
+    @property
+    def rooms(self) -> dict[str, LiveStateRoom]:
+        """Return a shallow copy of registered LiveStateRoom instances keyed by channel."""
+        return dict(self._rooms)
+
+    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+        """Register the LiveState mount and rooms in state/DI and schedule sub-app mounting."""
+        app_config.state[self._state_key] = self._mount
+        app_config.state["live_state_plugin"] = self
+        if self._rooms:
+            app_config.state["live_state_rooms"] = dict(self._rooms)
+        app_config.dependencies.setdefault(
+            LiveStateTicketMount,
+            Provider.value(self._mount, key=LiveStateTicketMount, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            self._state_key,
+            Provider.value(self._mount, key=self._state_key, scope="app"),
+        )
+        app_config.on_app_ready.append(self._mount_on_app)
+        return app_config
+
+    def _mount_on_app(self, app: Vertebra) -> None:
+        """Mount the LiveStateTicketMount ASGI/ingress handler at the configured prefix."""
+        app.mount(self._prefix, self._mount)
 
 
 def _validate_web_origin(origin: str, *, allow_loopback: bool) -> None:

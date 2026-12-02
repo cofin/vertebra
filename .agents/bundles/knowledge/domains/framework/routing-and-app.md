@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:docs-okf-specialist
+    at: "2026-12-01T21:59:00Z"
+    commit: ebe14eed
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -93,7 +96,7 @@ sources:
 - `exception_handlers` maps (`int | type[Exception]` to `(request, exc)` callables) merge from `Vertebra` through `Router`, `Controller`, and `Route`, with the inner layer replacing an outer entry on the same key. `get_exception_handler` checks the `HTTPException` status code first, then walks the exception MRO. `Vertebra` also takes `after_exception` hooks `(exc, request)`, `before_send` hooks `(response, request)`, and `debug`, which makes `create_exception_response` return `create_debug_response` tracebacks for non-`HTTPException` errors.
 - `ProblemDetailsPlugin(ProblemDetailsConfig(...))` is an `InitPlugin` that registers `application/problem+json` handlers with `setdefault`, so user handlers win. It covers `ProblemDetailsException`, optionally every `HTTPException` (`enable_for_all_http_exceptions`), and mapped domain exceptions (`exception_to_problem_detail_map`, with `log_traceback_for` opting classes into traceback logging through `log_traceback_opt_in`).
 - `WelcomePageRenderer` loads externalized `src/py/vertebra/framework/assets/welcome.html` and `welcome.css` via `importlib.resources` and binds unclaimed `GET /` only in debug or `VERTEBRA_DEV=1` mode without mutating `app.routes`.
-- `vertebra/__init__.py` and `vertebra/framework/__init__.py` enforce PEP 810 `__lazy_modules__` + PEP 562 `__getattr__` lazy imports (including `di` and `params` marker exports), and all JSON and MessagePack serialization routes through `JSONSerializer` and `MsgPackSerializer` in `vertebra.utils.serializers`.
+- `vertebra/__init__.py` and `vertebra/framework/__init__.py` enforce PEP 810 `__lazy_modules__` + PEP 562 `__getattr__` lazy imports (including `di`, `params`, `auth`, `database`, `realtime_auth`, `storage`, and `vite`), and all JSON and MessagePack serialization routes through `JSONSerializer` and `MsgPackSerializer` in `vertebra.utils.serializers`.
 <!-- truth: end -->
 
 [`vertebra`](../../../../../src/py/vertebra/__init__.py)[^src-init-py], [`vertebra.framework`](../../../../../src/py/vertebra/framework/__init__.py)[^src-framework-init-py], and [`vertebra.utils`](../../../../../src/py/vertebra/utils/__init__.py) define the Python-facing application container, pre-freeze configuration and plugin protocols, declarative router, PEP 810 `__lazy_modules__` exports, Inertia.js v3 protocol middleware, and JSON/MessagePack serialization primitives.
@@ -119,7 +122,7 @@ sources:
 
 | Symbol | Source | Responsibility |
 |---|---|---|
-| [`SyncInertiaMiddleware` / `AsyncInertiaMiddleware`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py] | `vertebra.framework.inertia` | Negotiates full-page HTML shell rendering (with optional `SyncSSRClient` / `AsyncSSRClient`) vs `X-Inertia: true` JSON visits, `409 Conflict` (`X-Inertia-Location` preserving query strings) version mismatches, partial prop filtering (`X-Inertia-Partial-Data` / `Except`), and `X-Inertia-Reset` / `X-Inertia-Except-Once-Props` resolution (`build_page_object` synchronously and `abuild_page_object` / `aresolve_props` asynchronously across sync/async callables and async iterables). |
+| [`InertiaPlugin` / `SyncInertiaMiddleware` / `AsyncInertiaMiddleware`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py] | `vertebra.framework.inertia` | `InertiaPlugin` registers `SyncInertiaMiddleware` and `AsyncInertiaMiddleware` in `app.state` and DI (sharing `SSRPlugin` clients when configured) and activates native route negotiation in `vertebra.server._dispatch`, converting `InertiaResponse` returns into full-page HTML shell / SSR replies, `X-Inertia: true` JSON visits, or `409 Conflict` (`X-Inertia-Location`) redirects while supporting partial prop filtering (`X-Inertia-Partial-Data` / `Except`) and `X-Inertia-Reset` / `X-Inertia-Except-Once-Props` resolution. |
 | [`InertiaConfig`](../../../../../src/py/vertebra/framework/inertia/__init__.py) | `vertebra.framework.inertia` | Frozen `msgspec.Struct(gc=False, kw_only=True)` configuring `enabled`, `root_template`, `version`, `ssr: SSRConfig \| None` (exposed via `ssr_enabled`), `shared_data`, `static_props`, `manifest_path`, `asset_manifest`, `entry`, `asset_url`, `early_hints`, and `csp_nonce_header`. |
 | [`InertiaResponse`](../../../../../src/py/vertebra/framework/inertia/__init__.py) / [`inertia`](../../../../../src/py/vertebra/framework/inertia/__init__.py) | `vertebra.framework.inertia` | Frozen `msgspec.Struct(gc=False)` returned by handlers (`component`, `props`, `encrypt_history`, `clear_history`); `_BaseInertiaMiddleware.build_page_object` / `abuild_page_object` emit the Inertia v3 page dict including `deferredProps`, `mergeProps`, `prependProps`, `deepMergeProps`, `scrollProps`, and `onceProps`. |
 

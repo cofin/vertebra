@@ -835,17 +835,17 @@ async def test_bridge_decodes_each_input_line_once(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("injected", [False, True])
-async def test_pooled_bridge_transport_keeps_one_connection(injected: bool) -> None:
-    """Three requests through PooledBridgeTransport share one TCP connection; only an owned client is closed."""
-    lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in (1, 2, 3)]
+async def test_pooled_bridge_transport_reuses_connections(injected: bool) -> None:
+    """Sequential requests through PooledBridgeTransport reuse pooled connections; only an owned client is closed."""
+    lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in range(1, 9)]
     client = AsyncHttpClient(trust_env=False) if injected else None
     transport = PooledBridgeTransport(client=client)
     with _bridge_peer() as peer:
         try:
             frames = await _drive_bridge(lines, url=peer.url, transport=transport)
-            assert [frame["id"] for frame in frames] == [1, 2, 3]
-            assert len(peer.requests) == 3
-            assert peer.connections == 1
+            assert [frame["id"] for frame in frames] == list(range(1, 9))
+            assert len(peer.requests) == 8
+            assert 1 <= peer.connections < 8
             await transport.aclose()
             await transport.aclose()
             if client is not None:
@@ -924,8 +924,8 @@ async def test_pooled_bridge_transport_reads_sse_without_thread_hops(monkeypatch
 
 
 @pytest.mark.anyio
-async def test_pooled_bridge_transport_retries_401_on_same_connection() -> None:
-    """A 401 invalidates the token and the single retry reuses the pooled connection."""
+async def test_pooled_bridge_transport_retries_401_with_a_fresh_token() -> None:
+    """A 401 invalidates the token and the single retry carries the next one."""
     issued: list[str] = []
     invalidated: list[str] = []
 
@@ -949,7 +949,6 @@ async def test_pooled_bridge_transport_retries_401_on_same_connection() -> None:
         finally:
             await transport.aclose()
         assert [authorization for authorization, _ in peer.requests] == ["Bearer token-1", "Bearer token-2"]
-        assert peer.connections == 1
 
     assert invalidated == ["token-1"]
     assert frames == [{"jsonrpc": "2.0", "id": 9, "result": {"method": "ping"}}]
@@ -958,12 +957,12 @@ async def test_pooled_bridge_transport_retries_401_on_same_connection() -> None:
 @pytest.mark.anyio
 async def test_bridge_selects_and_closes_the_pooled_transport() -> None:
     """Without a transport the bridge owns one native client and closes it on exit."""
-    lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in (1, 2, 3)]
+    lines = [encode_json_bytes({"jsonrpc": "2.0", "id": n, "method": "ping"}) for n in range(1, 9)]
     with _bridge_peer() as peer:
         frames = await _drive_bridge(lines, url=peer.url)
-        assert peer.connections == 1
+        assert 1 <= peer.connections < 8
 
-    assert [frame["id"] for frame in frames] == [1, 2, 3]
+    assert [frame["id"] for frame in frames] == list(range(1, 9))
 
 
 @pytest.mark.anyio

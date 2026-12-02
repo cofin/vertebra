@@ -16,6 +16,10 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
+from vertebra._vertebra import Request
+from vertebra.framework import Vertebra
+from vertebra.framework._app import _make_handler_id
+from vertebra.framework.auth import PasskeyPlugin
 from vertebra.framework.auth.passkeys import (
     PasskeyAssertion,
     PasskeyAssertionResponse,
@@ -26,7 +30,9 @@ from vertebra.framework.auth.passkeys import (
     PasskeyRegistrationResponse,
     PasskeyService,
 )
+from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import Principal
+from vertebra.server._dispatch import compile_handler_spec
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 RP_ID = "signin.example.test"
@@ -277,3 +283,57 @@ async def test_options_match_webauthn_json_encoding() -> None:
     )
     assert request.pop("allowCredentials") == []
     assert decode_json(encode_json_bytes(requested.public_key)) == request
+
+
+class _CountingPasskeyStore(PasskeyMemoryStore):
+    """Passkey store that counts `aclose` calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closes = 0
+
+    async def aclose(self) -> None:
+        self.closes += 1
+
+
+@pytest.mark.anyio
+async def test_passkey_plugin_wires_service_config_di_and_leaves_caller_store_open() -> None:
+    """Handlers receive the plugin service and config, and a caller-supplied store survives app shutdown."""
+    config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,))
+    store = _CountingPasskeyStore()
+    plugin = PasskeyPlugin(config, store)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/passkeys/rp")
+    def read_rp(svc: TypeDependency[PasskeyService], cfg: TypeDependency[PasskeyConfig]) -> dict[str, str]:
+        return {"rp_id": svc.config.rp_id, "rp_name": cfg.rp_name}
+
+    assert app.plugins.get(PasskeyPlugin) is plugin
+    assert app.state["passkeys"] is plugin.service
+    assert plugin.service.config is config
+    assert plugin.service.store is store
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync("passkeys") is plugin.service
+    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/passkeys/rp")])
+    assert spec.invoker(Request.from_parts("GET", "/passkeys/rp", b"")) == {"rp_id": RP_ID, "rp_name": "Inventory"}
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    options = await plugin.service.begin_registration(PRINCIPAL, ORIGIN, binding="session", user_name="alice")
+    saved = await plugin.service.finish_registration(
+        options.challenge_id,
+        _registration(key, options.public_key.challenge),
+        PRINCIPAL,
+        binding="session",
+    )
+    assert saved.subject == "account-42"
+
+    await app.shutdown()
+    assert store.closes == 0
+
+
+def test_passkey_plugin_rejects_service_combined_with_store() -> None:
+    """A prebuilt PasskeyService already has its store, so passing a second one is refused."""
+    config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,))
+    service = PasskeyService(config, PasskeyMemoryStore())
+    with pytest.raises(ValueError, match="not both"):
+        PasskeyPlugin(service, PasskeyMemoryStore())

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from vertebra import Vertebra
-from vertebra.framework.di import DIContext, Provider
+from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.framework.email import EmailConfig, EmailMessage, EmailPlugin, EmailService
 from vertebra.framework.queues import (
     MemoryQueueBackend,
@@ -13,8 +13,10 @@ from vertebra.framework.queues import (
     QueueConfig,
     QueuePlugin,
     QueueService,
+    task,
 )
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
+from vertebra.typing import ImproperConfigurationError
 
 
 class _RecordingMemoryQueueBackend(MemoryQueueBackend):
@@ -117,7 +119,9 @@ async def test_queue_and_email_plugin_composition_enqueues_and_drains() -> None:
     assert email_service.queue_service is queue_service
     assert app.app_di_context is not None
     assert app.app_di_context.solve_sync("queue_service") is queue_service
+    assert app.app_di_context.solve_sync(QueueService) is queue_service
     assert app.app_di_context.solve_sync("email_service") is email_service
+    assert app.app_di_context.solve_sync(EmailService) is email_service
     assert app.plugins.get(QueuePlugin) is queue_plugin
     assert app.plugins.get(EmailPlugin) is email_plugin
 
@@ -138,3 +142,51 @@ async def test_queue_and_email_plugin_composition_enqueues_and_drains() -> None:
     assert email_service.outbox[0].from_email == "noreply@vertebra.test"
 
     await app.shutdown()
+
+
+class _GreetingPrefix:
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+
+@pytest.mark.anyio
+async def test_queue_plugin_declarative_tasks_inject_app_dependencies() -> None:
+    """QueuePlugin(tasks=[...]) registers @task functions and binds app DI for task execution."""
+    observed: list[str] = []
+
+    @task(lane="io")
+    async def format_greeting(user: str, cfg: TypeDependency[_GreetingPrefix]) -> str:
+        rendered = f"{cfg.prefix}:{user}"
+        observed.append(rendered)
+        return rendered
+
+    plugin = QueuePlugin(tasks=[format_greeting])
+    app = Vertebra(
+        dependencies={_GreetingPrefix: Provider.value(_GreetingPrefix("hello"), key=_GreetingPrefix, scope="app")},
+        plugins=[plugin],
+    )
+
+    await plugin.service.enqueue("format_greeting", "alice")
+    results = await plugin.service.drain_once(lanes=("io",))
+    assert results == ["hello:alice"]
+    assert observed == ["hello:alice"]
+    await app.shutdown()
+
+
+def test_queue_plugin_refuses_a_second_application() -> None:
+    """A plugin that bound its service to one application's dependencies cannot be registered on another."""
+    plugin = QueuePlugin()
+    first = Vertebra(plugins=[plugin])
+    assert plugin.service.di_registry is first.di_registry
+    with pytest.raises(ImproperConfigurationError, match="one plugin per application"):
+        Vertebra(plugins=[plugin])
+    assert plugin.service.di_registry is first.di_registry
+
+
+def test_queue_plugin_keeps_a_caller_bound_service() -> None:
+    """A QueueService the caller bound to its own registry keeps that binding."""
+    owner = Vertebra()
+    service = QueueService(config=QueueConfig())
+    service.bind_di(owner.di_registry, owner.app_di_context)
+    Vertebra(plugins=[QueuePlugin(queue_service=service)])
+    assert service.di_registry is owner.di_registry

@@ -17,9 +17,29 @@ Output: `b'hello world'`.
 
 ## Install
 
-```bash
-uv add "vertebra-core[storage]"
-```
+=== "uv"
+
+    ```bash
+    uv add "vertebra-core[storage]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "vertebra-core[storage]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "vertebra-core[storage]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "vertebra-core[storage]"
+    ```
 
 Add the arrow extra (`vertebra-core[storage,arrow]`) if you use the Arrow IPC or Parquet methods.
 
@@ -270,7 +290,42 @@ if __name__ == "__main__":
 
 Threads within one process can safely share a single store.
 
-## Litestar stores, static files, and Range responses
+## Vertebra `StoragePlugin`, Litestar stores, and Range responses
+
+On a `Vertebra` application, attach `StoragePlugin` to register named sync and async object stores in `AsyncStorageRegistry`, `SyncStorageRegistry`, and DI:
+
+```python
+from vertebra import NamedDependency, TypeDependency, Vertebra, post
+from vertebra.framework.storage import AsyncStorageRegistry, StoragePlugin
+from vertebra.storage import AsyncObjectStore, MemoryConfig
+
+
+@post("/uploads/{name:str}")
+async def upload_report(
+    name: str,
+    default_store: TypeDependency[AsyncObjectStore],
+    uploads_storage: NamedDependency[AsyncObjectStore],
+    registry: TypeDependency[AsyncStorageRegistry],
+) -> dict[str, int]:
+    _ = (default_store, registry)
+    result = await uploads_storage.put(f"reports/{name}", b"ok")
+    return {"size": result.size}
+
+
+app = Vertebra(
+    route_handlers=[upload_report],
+    plugins=[
+        StoragePlugin(
+            {
+                "default": MemoryConfig(namespace="app"),
+                "uploads": MemoryConfig(namespace="uploads"),
+            }
+        ),
+    ],
+)
+```
+
+The default alias resolves by type (`AsyncObjectStore`, `SyncObjectStore`) and by the names `storage` and `sync_storage`. Every other alias resolves by name as `<alias>_storage` and `<alias>_sync_storage`. The default alias is the one named `default`, or the name passed as `default_name=`. When no alias has that name, the first registered alias is the default.
 
 `ObjectStoreLitestarStore` implements Litestar's Store interface with persisted TTLs, child namespaces, and scoped deletion.
 

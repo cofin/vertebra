@@ -57,7 +57,7 @@ from vertebra.extensions.broker.dbrpc import (
     encode_dbrpc_response,
 )
 from vertebra.framework.di import DIContext, Provider
-from vertebra.server.platform import ZPagesRegistry
+from vertebra.server.platform import ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolRecorder
 from vertebra.utils.serializers import decode_json
 
@@ -1042,3 +1042,30 @@ async def test_async_shm_broker_transport_offloads_shm_ops_and_pins_sessions(
         await transport.dispose_quarantined(reclaimed[0].slot_index, reclaimed[0].generation)
     finally:
         await transport.close()
+
+
+@pytest.mark.parametrize("broker_first", [True, False], ids=["broker-then-zpages", "zpages-then-broker"])
+@pytest.mark.anyio
+async def test_broker_plugin_and_zpages_plugin_order_independent_composition(broker_first: bool) -> None:
+    """BrokerPlugin and ZPagesPlugin register TypeDependency providers and wire /brokerz in either plugin order."""
+    broker_plugin = BrokerPlugin(BrokerConfig(pool_size=2, max_overflow=1))
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(service_name="broker-svc", discover_platform_adapters=False))
+    plugins = [broker_plugin, zpages_plugin] if broker_first else [zpages_plugin, broker_plugin]
+    app = Vertebra(plugins=plugins)
+
+    assert app.app_di_context is not None
+    assert app.app_di_context.solve_sync(BrokerConfig) is broker_plugin.config
+    assert app.app_di_context.solve_sync(SyncSHMBrokerTransport) is broker_plugin.transport
+    assert app.app_di_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
+
+    lease = broker_plugin.transport.acquire(worker_id=91001, partition=broker_plugin.partition_id)
+    try:
+        brokerz_status, brokerz_raw = zpages_plugin.registry.handle_zpage("/brokerz")
+        assert brokerz_status == 200
+        brokerz_doc = decode_json(brokerz_raw)
+        assert brokerz_doc["status"] == "ok"
+        assert brokerz_doc["brokers"]["default"]["active_leases"] == 1
+        assert broker_plugin.zpages is zpages_plugin.registry
+    finally:
+        lease.release()
+        await app.shutdown()

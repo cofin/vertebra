@@ -701,11 +701,26 @@ mod tests {
         Step, chunk, chunked_head, last_chunk, ok, serve, serve_h2, serve_tls,
     };
 
+    /// Sequential requests sent by the keep-alive tests.
+    const KEEP_ALIVE_REQUESTS: usize = 8;
+
     fn config() -> OutboundClientConfig {
         OutboundClientConfig {
             trust_env: false,
             ..OutboundClientConfig::default()
         }
+    }
+
+    /// Script for [`KEEP_ALIVE_REQUESTS`] sequential requests.
+    ///
+    /// The pool takes a connection back on a task that runs after the body ends, so a request
+    /// sent straight after the previous one can open a second connection. Each accepted
+    /// connection takes one step when it opens and one per request, which is why the script
+    /// holds two steps per request.
+    fn keep_alive_script(body: &[u8]) -> Vec<Step> {
+        (0..KEEP_ALIVE_REQUESTS * 2)
+            .map(|_| Step::Respond(ok(body)))
+            .collect()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -734,29 +749,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn keep_alive_reuses_one_connection() {
-        let server = serve(vec![Step::Respond(ok(b"a")), Step::Respond(ok(b"b"))]).await;
+    async fn keep_alive_reuses_connections() {
+        let server = serve(keep_alive_script(b"a")).await;
         let client = OutboundClient::new(config()).expect("client");
-        for _ in 0..2 {
+        for _ in 0..KEEP_ALIVE_REQUESTS {
             client
                 .request(OutboundRequest::get(server.url("/")))
                 .await
                 .expect("response");
         }
-        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+        assert!((1..KEEP_ALIVE_REQUESTS).contains(&server.accepts.load(Ordering::SeqCst)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn body_chunks_reuses_one_connection_after_eof() {
-        let server = serve(vec![
-            Step::Respond(ok(b"one")),
-            Step::Respond(ok(b"two")),
-            Step::Respond(ok(b"three")),
-        ])
-        .await;
+    async fn body_chunks_reuses_connections_after_eof() {
+        let server = serve(keep_alive_script(b"one")).await;
         let client = OutboundClient::new(config()).expect("client");
         let handle = tokio::runtime::Handle::current();
-        for expected in [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
+        for _ in 0..KEEP_ALIVE_REQUESTS {
             let response = client
                 .open(OutboundRequest::get(server.url("/")))
                 .await
@@ -773,9 +783,9 @@ mod tests {
                 }
             }
             pump.close();
-            assert_eq!(body.as_slice(), expected);
+            assert_eq!(body.as_slice(), b"one");
         }
-        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+        assert!((1..KEEP_ALIVE_REQUESTS).contains(&server.accepts.load(Ordering::SeqCst)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
