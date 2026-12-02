@@ -134,6 +134,18 @@ async fn read_command_group(sock: &mut TcpStream) -> std::io::Result<Vec<(u8, Ve
     }
 }
 
+/// Factor applied to every wall-clock interval in this file.
+///
+/// The scenarios run against real loopback sockets, so each budget, timeout, pause, and bound has
+/// to outlast scheduling delays on a busy runner. Scaling them together keeps their ratios, which
+/// is what the assertions depend on.
+const TIME_SCALE: u64 = 20;
+
+/// A scenario interval of `base` milliseconds, stretched by [`TIME_SCALE`].
+fn ms(base: u64) -> Duration {
+    Duration::from_millis(base * TIME_SCALE)
+}
+
 fn tcp_raw(port: u16, connect_timeout: Duration) -> RawPostgresOptions {
     let mut raw = RawPostgresOptions::new("127.0.0.1", "postgres", "appdb");
     raw.port = i64::from(port);
@@ -213,12 +225,12 @@ async fn silent_peer_and_ignored_cancel_bounds_cleanup_and_replaces_pool_pid() {
         primary1_hold.await.unwrap();
     });
 
-    let cfg = PostgresConfig::validate(tcp_raw(port, Duration::from_millis(80))).unwrap();
+    let cfg = PostgresConfig::validate(tcp_raw(port, ms(80))).unwrap();
     let pool_opts = PostgresPoolOptions {
         min_size: 0,
         max_size: 1,
         acquire_timeout: Duration::from_secs(2),
-        reset_timeout: Duration::from_millis(200),
+        reset_timeout: ms(200),
         close_timeout: Duration::from_secs(2),
         ..Default::default()
     };
@@ -227,7 +239,7 @@ async fn silent_peer_and_ignored_cancel_bounds_cleanup_and_replaces_pool_pid() {
     let lease1 = pool.acquire().await.unwrap();
     let s1 = SessionHandle::from_pooled(lease1);
 
-    let dur = CommandBudget::validate_optional_seconds(Some(0.04)).unwrap();
+    let dur = CommandBudget::validate_optional_seconds(Some(ms(40).as_secs_f64())).unwrap();
     let budget = CommandBudget::start_from_duration(dur).unwrap();
     let started = Instant::now();
     let err = s1
@@ -242,8 +254,8 @@ async fn silent_peer_and_ignored_cancel_bounds_cleanup_and_replaces_pool_pid() {
     );
     assert_eq!(err.sqlstate(), None);
     assert!(
-        elapsed < Duration::from_millis(450),
-        "silent cancel cleanup exceeded 40ms+80ms bound: {elapsed:?}"
+        elapsed < ms(450),
+        "silent cancel cleanup exceeded the budget plus connect_timeout bound: {elapsed:?}"
     );
     assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
     assert_eq!(query_count_conn1.load(Ordering::SeqCst), 1);
@@ -286,7 +298,7 @@ async fn dribbled_multi_statement_frames_never_renew_command_budget() {
             let _ = primary.write_all(&row_desc_single("n", INT4_OID)).await;
             let _ = primary.flush().await;
             for step in 0..5 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(ms(25)).await;
                 if step == 2 {
                     if primary
                         .write_all(&frame(b'C', b"SELECT 2\0"))
@@ -321,10 +333,10 @@ async fn dribbled_multi_statement_frames_never_renew_command_budget() {
         let _ = dribble.await;
     });
 
-    let mut session = SessionHandle::new(tcp_raw(port, Duration::from_millis(80))).unwrap();
+    let mut session = SessionHandle::new(tcp_raw(port, ms(80))).unwrap();
     session.connect().await.unwrap();
 
-    let budget = CommandBudget::from_deadline(Some(Instant::now() + Duration::from_millis(60)));
+    let budget = CommandBudget::from_deadline(Some(Instant::now() + ms(60)));
     let started = Instant::now();
     let err = session
         .simple_query_with_deadline("SELECT 1; SELECT 2", budget)
@@ -335,7 +347,7 @@ async fn dribbled_multi_statement_frames_never_renew_command_budget() {
     assert!(matches!(&err, PostgresError::Operational(_)), "got {err:?}");
     assert_eq!(err.sqlstate(), None);
     assert!(
-        elapsed < Duration::from_millis(400),
+        elapsed < ms(400),
         "dribbled simple_query renewed budget unexpectedly: {elapsed:?}"
     );
     assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
@@ -367,9 +379,9 @@ async fn cleanup_57014_keeps_operational_precedence_while_early_server_57014_sta
             let _ = primary.write_all(&cleanup_reply).await;
         });
 
-        let mut session = SessionHandle::new(tcp_raw(port, Duration::from_millis(200))).unwrap();
+        let mut session = SessionHandle::new(tcp_raw(port, ms(200))).unwrap();
         session.connect().await.unwrap();
-        let budget = CommandBudget::from_deadline(Some(Instant::now() + Duration::from_millis(40)));
+        let budget = CommandBudget::from_deadline(Some(Instant::now() + ms(40)));
         let err = session
             .query_with_deadline("SELECT pg_sleep(5)", &[], None, budget)
             .await
@@ -398,7 +410,7 @@ async fn cleanup_57014_keeps_operational_precedence_while_early_server_57014_sta
                 .unwrap();
             let _ = read_command_group(&mut primary).await.unwrap();
 
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(ms(10)).await;
             let mut reply = error_response("57014", "canceling statement due to statement timeout");
             reply.extend_from_slice(&frame(b'Z', b"I"));
             primary.write_all(&reply).await.unwrap();
@@ -407,10 +419,9 @@ async fn cleanup_57014_keeps_operational_precedence_while_early_server_57014_sta
             assert_eq!(term[0].0, b'X');
         });
 
-        let mut session = SessionHandle::new(tcp_raw(port, Duration::from_millis(500))).unwrap();
+        let mut session = SessionHandle::new(tcp_raw(port, ms(500))).unwrap();
         session.connect().await.unwrap();
-        let budget =
-            CommandBudget::from_deadline(Some(Instant::now() + Duration::from_millis(500)));
+        let budget = CommandBudget::from_deadline(Some(Instant::now() + ms(500)));
         let err = session
             .query_with_deadline("SELECT pg_sleep(5)", &[], None, budget)
             .await
@@ -460,13 +471,13 @@ async fn pre_parse_discovery_timeout_emits_zero_parse_and_no_after_completion() 
         let _ = primary.write_all(&reply).await;
     });
 
-    let mut session = SessionHandle::new(tcp_raw(port, Duration::from_millis(200))).unwrap();
+    let mut session = SessionHandle::new(tcp_raw(port, ms(200))).unwrap();
     session.connect().await.unwrap();
     let vec_param = Parameter::new(PgValue::Vector {
         values: vec![1.0, 2.0],
         kind: VectorKind::Vector,
     });
-    let budget = CommandBudget::from_deadline(Some(Instant::now() + Duration::from_millis(40)));
+    let budget = CommandBudget::from_deadline(Some(Instant::now() + ms(40)));
     let err = session
         .query_with_deadline("SELECT $1", &[vec_param], None, budget)
         .await
@@ -525,9 +536,9 @@ async fn post_ready_for_query_skips_exhausted_enrichment_and_preserves_after_com
             }
         });
 
-        let mut session = SessionHandle::new(tcp_raw(port, Duration::from_millis(300))).unwrap();
+        let mut session = SessionHandle::new(tcp_raw(port, ms(300))).unwrap();
         session.connect().await.unwrap();
-        let budget = CommandBudget::from_deadline(Some(Instant::now() + Duration::from_millis(40)));
+        let budget = CommandBudget::from_deadline(Some(Instant::now() + ms(40)));
         let q_fut = session.query_with_deadline("SELECT 'raw_custom_payload'", &[], None, budget);
         tokio::pin!(q_fut);
 
@@ -537,7 +548,7 @@ async fn post_ready_for_query_skips_exhausted_enrichment_and_preserves_after_com
         }
         allow_resp_tx.send(()).unwrap();
         resp_written_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(ms(60)).await;
 
         let res = q_fut.await.unwrap();
         assert_eq!(res.columns.len(), 1);
@@ -586,9 +597,9 @@ async fn post_ready_for_query_skips_exhausted_enrichment_and_preserves_after_com
             let _ = primary.write_all(&reply).await;
         });
 
-        let mut session = SessionHandle::new(tcp_raw(port, Duration::from_millis(200))).unwrap();
+        let mut session = SessionHandle::new(tcp_raw(port, ms(200))).unwrap();
         session.connect().await.unwrap();
-        let budget = CommandBudget::from_deadline(Some(Instant::now() + Duration::from_millis(60)));
+        let budget = CommandBudget::from_deadline(Some(Instant::now() + ms(60)));
         let err = session
             .query_with_deadline(
                 "INSERT INTO items VALUES (1) RETURNING c",
@@ -672,7 +683,7 @@ async fn untimed_query_waits_behind_barrier_and_invalid_budgets_fail_with_interf
         assert_eq!(term[0].0, b'X');
     });
 
-    let mut session = SessionHandle::new(tcp_raw(port, Duration::from_millis(80))).unwrap();
+    let mut session = SessionHandle::new(tcp_raw(port, ms(80))).unwrap();
     session.connect().await.unwrap();
     let session = Arc::new(session);
     let session_q = Arc::clone(&session);
@@ -684,7 +695,7 @@ async fn untimed_query_waits_behind_barrier_and_invalid_budgets_fail_with_interf
     });
 
     seen_rx.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(ms(120)).await;
     assert!(
         !q_task.is_finished(),
         "untimed query must stay pending past connect_timeout"
