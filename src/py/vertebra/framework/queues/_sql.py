@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import msgspec
 
-from vertebra.db.driver.capabilities import QueueEntry
+from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, QueueEntry
 from vertebra.framework.queues.base import (
     CronLease,
     DeadLetterEntry,
@@ -154,11 +154,17 @@ class _SqlQueueBackendBase:
 
     __slots__ = ()
 
+    _claim_id: str
     _config: QueueConfig | QueueBackendSettings
     _store: Any
     _sync_store: Any
     _executor: Any
     _sync_store_label: str = "SyncQueueStore"
+
+    @property
+    def claim_id(self) -> str:
+        """Return the unique per-instance worker claim identifier used for lease fencing."""
+        return self._claim_id
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Enqueue a task envelope synchronously via the bound `SyncQueueStore`."""
@@ -179,7 +185,7 @@ class _SqlQueueBackendBase:
         entries = await self._store.claim(
             lane_names,
             limit=batch_size,
-            worker_id=self._config.consumer_name,
+            worker_id=self._claim_id,
             lease_seconds=self._config.visibility_timeout_seconds,
         )
         if not entries and timeout_seconds > 0:
@@ -187,10 +193,31 @@ class _SqlQueueBackendBase:
             entries = await self._store.claim(
                 lane_names,
                 limit=batch_size,
-                worker_id=self._config.consumer_name,
+                worker_id=self._claim_id,
                 lease_seconds=self._config.visibility_timeout_seconds,
             )
         return [decode_entry_envelope(entry, receipt_handle=f"{entry.job_id}:{entry.attempt}") for entry in entries]
+
+    async def _store_ack(self, envelope: TaskEnvelope) -> bool:
+        return bool(
+            await self._store.ack(
+                envelope.task_id,
+                attempt=envelope.attempt,
+                worker_id=self._claim_id,
+            )
+        )
+
+    async def _store_release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
+        if isinstance(self._store, AsyncQueueReleaseCapable):
+            return bool(
+                await self._store.release(
+                    envelope.task_id,
+                    attempt=envelope.attempt,
+                    worker_id=self._claim_id,
+                    delay_seconds=delay_seconds,
+                )
+            )
+        return False
 
     async def _store_nack(
         self,
@@ -202,12 +229,15 @@ class _SqlQueueBackendBase:
     ) -> DeadLetterEntry | None:
         err_type, err_msg = error_type_and_message(error)
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
-            await self._store.nack(
+            nacked = await self._store.nack(
                 envelope.task_id,
                 attempt=envelope.attempt,
                 error=f"{err_type}: {err_msg}",
                 retry_delay_s=None,
+                worker_id=self._claim_id,
             )
+            if not nacked:
+                return None
             return DeadLetterEntry(
                 dlq_id=envelope.task_id,
                 envelope=envelope,
@@ -220,6 +250,7 @@ class _SqlQueueBackendBase:
             attempt=envelope.attempt,
             error=f"{err_type}: {err_msg}",
             retry_delay_s=delay_seconds or 1.0,
+            worker_id=self._claim_id,
         )
         return None
 
@@ -274,6 +305,10 @@ class _SqlQueueBackendBase:
         return cast(
             "CronLease | None", await cast("Any", self).acquire_lease(lease_key, owner_id, ttl_seconds, slot=slot)
         )
+
+    async def on_drain(self) -> None:
+        """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
+        return None
 
     async def close(self) -> None:
         """Close backing stores and executor."""

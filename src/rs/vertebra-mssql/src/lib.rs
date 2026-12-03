@@ -271,7 +271,8 @@ fn stmt_cache_stats_to_py(py: Python<'_>, client: &MssqlClient) -> PyResult<Py<P
     name = "SyncMSSQLClient",
     module = "vertebra._mssql",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncMSSQLClient {
     inner: Arc<MssqlClient>,
@@ -694,7 +695,8 @@ impl PySyncMSSQLClient {
     name = "AsyncMSSQLClient",
     module = "vertebra._mssql",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncMSSQLClient {
     inner: Arc<MssqlClient>,

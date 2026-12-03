@@ -11,7 +11,6 @@ from vertebra.cache._sync import (
     _READ_CAPPED_SCRIPT,
     _REDIS_SCHEMES,
     _SHM_MAX_KEY_BYTES,
-    _SHM_MAX_VALUE_BYTES,
     _VALKEY_SCHEMES,
     SyncCacheStore,
     _BaseCacheStore,
@@ -62,21 +61,35 @@ class AsyncCacheStore(_BaseCacheStore):
         capacity: int = 2048,
         default_ttl: float | None = None,
         key_prefix: str = "vtb:cache:",
+        max_value_bytes: int | None = None,
+        arena_bytes: int | None = None,
         _clock: Callable[[], float] | None = None,
     ) -> None:
         """Initialize an asynchronous cache store for the configured backend URL and optional L1 tier.
 
         Args:
             url: Backend URL (``memory://``, ``shm://``, ``valkey(s)://``, ``redis(s)://``,
-                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, or ``file://``).
+                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, or ``file://``). A ``shm://``
+                URL accepts ``capacity``, ``max_value_bytes``, and ``arena_bytes`` query values; a
+                ``capacity`` query value replaces the ``capacity`` argument.
             l1_url: Optional L1 cache URL paired with an L2 backend (including ``memory://``).
-            capacity: Maximum entry capacity (must be at least 1).
+            capacity: Maximum entry capacity (at least 1, at most 1,048,576 for ``shm://``).
             default_ttl: Default TTL in seconds applied when per-call ``ttl`` is omitted.
             key_prefix: Non-empty namespace prefix without glob wildcards.
+            max_value_bytes: Largest value a ``shm://`` store accepts, in bytes (default 65,536, at
+                most 4 MiB). Larger values are not stored. Replaces a ``max_value_bytes`` query
+                value. When the segment already exists its creator's limit applies, and a warning
+                is logged if that limit is smaller than the one requested here.
+            arena_bytes: Size of the ``shm://`` overflow ring that holds values over 856 bytes
+                (default 4 MiB when ``max_value_bytes > 856``). Replaces an ``arena_bytes`` query
+                value. The ring keeps the most recent large values: once it wraps, the oldest are
+                dropped whatever their TTL, so it holds about ``arena_bytes / value size`` large
+                values regardless of ``capacity``. The segment occupies about
+                ``capacity * 1 KiB + arena_bytes`` of shared memory from creation.
             _clock: Optional injectable clock callable returning seconds as ``float``.
 
         Raises:
-            ValueError: When ``url``, ``l1_url``, ``capacity``, or ``key_prefix`` is invalid.
+            ValueError: When ``url``, ``l1_url``, ``capacity``, ``key_prefix``, or SHM size bounds are invalid.
             MissingDependencyError: When required optional native modules are unavailable.
         """
         self._initialize(
@@ -85,6 +98,8 @@ class AsyncCacheStore(_BaseCacheStore):
             capacity=capacity,
             default_ttl=default_ttl,
             key_prefix=key_prefix,
+            max_value_bytes=max_value_bytes,
+            arena_bytes=arena_bytes,
             _clock=_clock,
             shared_state=None,
             l1_store=None,
@@ -106,6 +121,8 @@ class AsyncCacheStore(_BaseCacheStore):
             capacity=sync_store._capacity,
             default_ttl=sync_store._default_ttl,
             key_prefix=sync_store._key_prefix,
+            max_value_bytes=sync_store._max_value_bytes,
+            arena_bytes=sync_store._arena_bytes,
             _clock=sync_store._raw_clock,
             shared_state=sync_store._state,
             l1_store=l1_store,
@@ -129,7 +146,7 @@ class AsyncCacheStore(_BaseCacheStore):
         value, remaining_ttl = hit
         if self._scheme != "memory":
             self._hits += 1
-        if self._l1 is not None and (self._l1._scheme != "shm" or len(value) <= _SHM_MAX_VALUE_BYTES):
+        if self._l1 is not None and (self._l1._scheme != "shm" or len(value) <= self._l1._shm_max_value_bytes):
             await self._l1.set(key, value, ttl=remaining_ttl)
         return value
 
@@ -141,7 +158,7 @@ class AsyncCacheStore(_BaseCacheStore):
             return
 
         if self._l1 is not None:
-            if self._l1._scheme == "shm" and len(value) > _SHM_MAX_VALUE_BYTES:
+            if self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes:
                 await self._l1.delete(key)
             else:
                 await self._l1.set(key, value, ttl=ttl)
@@ -151,7 +168,7 @@ class AsyncCacheStore(_BaseCacheStore):
             return
         if self._shm is not None:
             shm_key = _encode_shm_key(self._key_prefix, key)
-            if len(value) > _SHM_MAX_VALUE_BYTES:
+            if len(value) > self._shm_max_value_bytes:
                 self._shm.delete(shm_key)
             else:
                 self._shm.set(shm_key, value, ttl=effective_ttl)
@@ -175,7 +192,7 @@ class AsyncCacheStore(_BaseCacheStore):
                 effective_ttl is not None
                 and effective_ttl <= 0
                 or self._l1._scheme == "shm"
-                and len(value) > _SHM_MAX_VALUE_BYTES
+                and len(value) > self._l1._shm_max_value_bytes
             ):
                 await self._l1.delete(key)
             else:
@@ -245,7 +262,7 @@ class AsyncCacheStore(_BaseCacheStore):
                 remaining_ttl is not None
                 and remaining_ttl <= 0
                 or self._l1._scheme == "shm"
-                and len(encoded) > _SHM_MAX_VALUE_BYTES
+                and len(encoded) > self._l1._shm_max_value_bytes
             ):
                 await self._l1.delete(key)
             else:
@@ -430,6 +447,8 @@ class AsyncCacheStore(_BaseCacheStore):
         capacity: int,
         default_ttl: float | None,
         key_prefix: str,
+        max_value_bytes: int | None,
+        arena_bytes: int | None,
         _clock: Callable[[], float] | None,
         shared_state: _MemoryState | None,
         l1_store: AsyncCacheStore | None,
@@ -441,6 +460,8 @@ class AsyncCacheStore(_BaseCacheStore):
             default_ttl=default_ttl,
             key_prefix=key_prefix,
             clock=_clock,
+            max_value_bytes=max_value_bytes,
+            arena_bytes=arena_bytes,
             shared_state=shared_state,
             l1_store=l1_store,
         )
@@ -466,6 +487,8 @@ class AsyncCacheStore(_BaseCacheStore):
                 capacity=capacity,
                 default_ttl=default_ttl,
                 key_prefix=validated_prefix,
+                max_value_bytes=max_value_bytes,
+                arena_bytes=arena_bytes,
                 _clock=_clock,
             )
 
@@ -507,7 +530,7 @@ class AsyncCacheStore(_BaseCacheStore):
             shm_key = _encode_shm_key(self._key_prefix, key)
             if effective_ttl is not None and effective_ttl <= 0:
                 return not self._shm.has_key(shm_key)
-            if len(value) > _SHM_MAX_VALUE_BYTES:
+            if len(value) > self._shm_max_value_bytes:
                 return False
             return bool(self._shm.add(shm_key, value, ttl=effective_ttl))
         if self._driver is not None:

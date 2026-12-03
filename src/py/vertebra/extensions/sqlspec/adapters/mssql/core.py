@@ -429,11 +429,21 @@ def build_connection_config(
     if isinstance(overrides, Mapping):
         merged.update(overrides)
 
+    if "extra" in merged:
+        raw_extra = merged.pop("extra")
+        if raw_extra is not None:
+            if not isinstance(raw_extra, Mapping):
+                msg = "MSSQL 'extra' parameter must be a mapping"
+                raise ImproperConfigurationError(msg)
+            for extra_key, extra_val in raw_extra.items():
+                merged.setdefault(str(extra_key), extra_val)
+
     odbc_str = merged.pop("connection_string", None)
     if isinstance(odbc_str, str) and odbc_str.strip():
         odbc_parsed: dict[str, str] = {}
         for raw_key, raw_val in parse_odbc_connection_string(odbc_str):
             odbc_parsed[raw_key.strip().lower()] = raw_val
+        _reject_entra_auth_params(odbc_parsed)
         server_raw = odbc_parsed.get("server") or odbc_parsed.get("address") or odbc_parsed.get("addr")
         if server_raw:
             parsed_host, parsed_port = _parse_server_host_port(server_raw)
@@ -450,21 +460,37 @@ def build_connection_config(
             ("pwd", "password"),
             ("password", "password"),
             ("hostnameincertificate", "server_name"),
+            ("hostname_in_certificate", "server_name"),
             ("encrypt", "encryption"),
+            ("encryption", "encryption"),
+            ("app", "application_name"),
+            ("appname", "application_name"),
+            ("applicationname", "application_name"),
+            ("application name", "application_name"),
         ):
             if odbc_key in odbc_parsed and target not in merged:
                 merged[target] = odbc_parsed[odbc_key]
         trust_val = odbc_parsed.get("trustservercertificate") or odbc_parsed.get("trust")
         if trust_val is not None and "trust_server_certificate" not in merged:
             parsed_trust = _parse_bool_option(trust_val)
-            if parsed_trust is not None:
-                merged["trust_server_certificate"] = parsed_trust
-        intent_val = odbc_parsed.get("applicationintent")
-        if intent_val and intent_val.strip().lower() == "readonly" and "read_only_intent" not in merged:
-            merged["read_only_intent"] = True
+            if parsed_trust is None:
+                msg = f"Unsupported MSSQL trust_server_certificate value: {trust_val!r}"
+                raise ImproperConfigurationError(msg)
+            merged["trust_server_certificate"] = parsed_trust
+        intent_val = odbc_parsed.get("applicationintent") or odbc_parsed.get("application_intent")
+        if intent_val is not None and "read_only_intent" not in merged:
+            merged["read_only_intent"] = _parse_application_intent(intent_val)
 
-    url = merged.pop("url", None) or merged.pop("dsn", None)
-    server_val = merged.pop("server", None) or merged.pop("address", None) or merged.pop("addr", None)
+    _reject_entra_auth_params(merged)
+
+    raw_url = merged.pop("url", None)
+    raw_dsn = merged.pop("dsn", None)
+    url = raw_url or raw_dsn
+
+    raw_server = merged.pop("server", None)
+    raw_address = merged.pop("address", None)
+    raw_addr = merged.pop("addr", None)
+    server_val = raw_server or raw_address or raw_addr
     if isinstance(server_val, str) and server_val.strip() and "host" not in merged:
         parsed_host, parsed_port = _parse_server_host_port(server_val)
         if parsed_host:
@@ -478,11 +504,42 @@ def build_connection_config(
         ("username", "user"),
         ("pwd", "password"),
         ("encrypt", "encryption"),
+        ("hostname_in_certificate", "server_name"),
+        ("hostnameincertificate", "server_name"),
+        ("appname", "application_name"),
+        ("trust", "trust_server_certificate"),
+        ("trustservercertificate", "trust_server_certificate"),
+        ("min_size", "pool_min_size"),
+        ("max_size", "pool_max_size"),
     ):
-        if alias in merged and target not in merged:
-            merged[target] = merged.pop(alias)
-        else:
-            merged.pop(alias, None)
+        if alias in merged:
+            alias_val = merged.pop(alias)
+            if target not in merged:
+                merged[target] = alias_val
+
+    raw_intent_snake = merged.pop("application_intent", None)
+    raw_intent_flat = merged.pop("applicationintent", None)
+    raw_intent = raw_intent_snake if raw_intent_snake is not None else raw_intent_flat
+    if raw_intent is not None and "read_only_intent" not in merged:
+        merged["read_only_intent"] = _parse_application_intent(raw_intent)
+
+    if "encryption" in merged:
+        merged["encryption"] = _normalize_encryption_option(merged["encryption"])
+
+    if "trust_server_certificate" in merged:
+        raw_trust = merged["trust_server_certificate"]
+        parsed_trust = _parse_bool_option(raw_trust)
+        if parsed_trust is None:
+            msg = f"Unsupported MSSQL trust_server_certificate value: {raw_trust!r}"
+            raise ImproperConfigurationError(msg)
+        merged["trust_server_certificate"] = parsed_trust
+
+    for pool_size_key in ("pool_min_size", "pool_max_size"):
+        if pool_size_key in merged:
+            raw_size = merged[pool_size_key]
+            if isinstance(raw_size, bool) or not isinstance(raw_size, int):
+                msg = f"MSSQL {pool_size_key} must be an integer, got {raw_size!r}"
+                raise ImproperConfigurationError(msg)
 
     if "connect_timeout_ms" not in merged:
         for timeout_key in ("connect_timeout", "login_timeout", "connection_timeout"):
@@ -516,22 +573,90 @@ def build_connection_config(
             if retry_key in driver_features and retry_key not in merged:
                 merged[retry_key] = driver_features[retry_key]
 
-    for ignored_key in (
-        "pool_recycle_seconds",
-        "health_check_interval",
-        "connection_validation_sql",
-        "driver_features",
-        "enable_pooling",
-        "json_serializer",
-        "json_deserializer",
-    ):
-        merged.pop(ignored_key, None)
+    merged.pop("driver", None)
+    merged.pop("share_pool", None)
 
     allowed_fields = set(MSSQLConfig.__struct_fields__)
-    cfg_kwargs = {k: v for k, v in merged.items() if k in allowed_fields}
+    unknown_keys = sorted(k for k in merged if k not in allowed_fields)
+    if unknown_keys:
+        joined = ", ".join(unknown_keys)
+        msg = f"Unsupported MSSQL pool/connection parameter(s): {joined}"
+        raise ImproperConfigurationError(msg)
+
+    cfg_kwargs = dict(merged)
     if broker is not None and "broker" not in cfg_kwargs:
         cfg_kwargs["broker"] = broker
 
     if isinstance(url, str) and url.strip():
         return MSSQLConfig.from_url(url.strip(), **cfg_kwargs)
     return MSSQLConfig(**cfg_kwargs)
+
+
+_ENTRA_AUTH_PARAM_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "access_token",
+        "authentication",
+        "authority_host",
+        "client_id",
+        "client_secret",
+        "fedauth",
+        "federated_token_file",
+        "imds_endpoint",
+        "tenant_id",
+        "token_endpoint",
+    }
+)
+
+
+def _reject_entra_auth_params(params: Mapping[str, Any]) -> None:
+    """Raise `ImproperConfigurationError` with `AzureEntraTokenProvider` guidance for raw Entra keys."""
+    lowered_keys = {str(k).strip().lower(): k for k in params}
+    matched = sorted(k for k in lowered_keys if k in _ENTRA_AUTH_PARAM_KEYS)
+    if not matched:
+        return
+    auth_key = lowered_keys.get("authentication")
+    auth_value = params.get(auth_key) if auth_key is not None else None
+    if isinstance(auth_value, str):
+        normalized_auth = auth_value.strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+        if normalized_auth == "activedirectorypassword":
+            msg = (
+                "MSSQL authentication='ActiveDirectoryPassword' (Microsoft Entra ID ROPC username/password "
+                "grant) is unsupported. Pass AzureEntraTokenProvider via token_provider= using client "
+                "credentials, Workload Identity, Managed Identity/IMDS, or a custom fetcher instead."
+            )
+            raise ImproperConfigurationError(msg)
+    joined = ", ".join(matched)
+    msg = (
+        f"Unsupported MSSQL Entra/FEDAUTH parameter(s): {joined}. Configure Microsoft Entra ID "
+        "authentication by passing AzureEntraTokenProvider via token_provider= (Entra ROPC "
+        "ActiveDirectoryPassword is unsupported)."
+    )
+    raise ImproperConfigurationError(msg)
+
+
+def _normalize_encryption_option(value: Any) -> str:
+    """Normalize boolean or string MSSQL `encrypt`/`encryption` values for `MSSQLConfig`."""
+    if isinstance(value, bool):
+        return "required" if value else "off"
+    if isinstance(value, str):
+        stripped = value.strip()
+        lowered = stripped.lower()
+        if lowered == "1":
+            return "required"
+        if lowered == "0":
+            return "off"
+        return stripped
+    msg = f"Unsupported MSSQL encryption value: {value!r}; expected bool or str"
+    raise ImproperConfigurationError(msg)
+
+
+def _parse_application_intent(value: Any) -> bool:
+    """Convert an MSSQL `application_intent` string into `read_only_intent` boolean."""
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"readonly", "read_only"}:
+            return True
+        if lowered in {"readwrite", "read_write"}:
+            return False
+    msg = f"Unsupported MSSQL application_intent value: {value!r}; expected 'ReadOnly' or 'ReadWrite'"
+    raise ImproperConfigurationError(msg)

@@ -730,6 +730,7 @@ pub(crate) fn build_validated_config(
         module = "vertebra._postgres",
         frozen,
         immutable_type,
+        weakref,
         freelist = 128
     )
 )]
@@ -739,7 +740,8 @@ pub(crate) fn build_validated_config(
         name = "SyncPostgresClient",
         module = "vertebra._postgres",
         frozen,
-        immutable_type
+        immutable_type,
+        weakref
     )
 )]
 pub struct PySyncPostgresClient {

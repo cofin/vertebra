@@ -71,6 +71,30 @@ class _BaseFakeSQLQueueExecutor:
         self._lock = asyncio.Lock()
 
     def _execute_common(self, q: str, params: tuple[Any, ...]) -> int | None:
+        if "WITH DEL AS" in q and "INSERT INTO VERTEBRA_QUEUE_DLQ" in q:
+            task_id = params[0]
+            consumer_name = params[1]
+            has_handle = "RECEIPT_HANDLE" in q
+            receipt_handle = params[2] if has_handle else None
+            dlq_offset = 3 if has_handle else 2
+            dlq_id, err_type, err_msg, failed_at = params[dlq_offset : dlq_offset + 4]
+            job = self._jobs.get(task_id)
+            if job is None or job.get("status") != "running" or job.get("consumer_name") != consumer_name:
+                return 0
+            if has_handle and job.get("receipt_handle") != receipt_handle:
+                return 0
+            removed = self._jobs.pop(task_id)
+            self._dlq[dlq_id] = {
+                "dlq_id": dlq_id,
+                "task_id": removed["task_id"],
+                "task_name": removed["task_name"],
+                "lane": removed["lane"],
+                "payload": removed["payload"],
+                "error_type": err_type,
+                "error_message": err_msg,
+                "failed_at": failed_at,
+            }
+            return 1
         if "INSERT INTO VERTEBRA_QUEUE_JOBS" in q:
             row = dict(zip(_JOB_COLUMNS, params, strict=True))
             ikey = row["idempotency_key"]
@@ -79,7 +103,14 @@ class _BaseFakeSQLQueueExecutor:
             self._jobs[row["task_id"]] = row
             return 1
         if "DELETE FROM VERTEBRA_QUEUE_JOBS" in q:
-            return 1 if self._jobs.pop(params[0], None) is not None else 0
+            task_id = params[0]
+            if "CONSUMER_NAME" in q:
+                job = self._jobs.get(task_id)
+                if job is None or job.get("status") != "running" or job.get("consumer_name") != params[1]:
+                    return 0
+                if len(params) >= 3 and job.get("receipt_handle") != params[2]:
+                    return 0
+            return 1 if self._jobs.pop(task_id, None) is not None else 0
         if "DELETE FROM VERTEBRA_QUEUE_DLQ" in q:
             return 1 if self._dlq.pop(params[0], None) is not None else 0
         if "INSERT INTO VERTEBRA_QUEUE_DLQ" in q:
@@ -97,19 +128,25 @@ class _BaseFakeSQLQueueExecutor:
                     job["scheduled_at"] = None
                     promoted += 1
             return promoted
-        if "UPDATE VERTEBRA_QUEUE_JOBS" in q and "CONSUMER_NAME" not in q:
-            status, attempt, sched, locked, handle, task_id = params
-            if task_id not in self._jobs:
+        if "UPDATE VERTEBRA_QUEUE_JOBS" in q and "SCHEDULED_AT" in q:
+            status, attempt, sched, locked, handle, task_id = params[:6]
+            job = self._jobs.get(task_id)
+            if job is None:
                 return 0
-            self._jobs[task_id].update(
-                {
-                    "status": status,
-                    "attempt": attempt,
-                    "scheduled_at": sched,
-                    "locked_until": locked,
-                    "receipt_handle": handle,
-                }
-            )
+            if len(params) >= 7 and (job.get("status") != "running" or job.get("consumer_name") != params[6]):
+                return 0
+            if len(params) >= 8 and job.get("receipt_handle") != params[7]:
+                return 0
+            updates: dict[str, Any] = {
+                "status": status,
+                "attempt": attempt,
+                "scheduled_at": sched,
+                "locked_until": locked,
+                "receipt_handle": handle,
+            }
+            if "CONSUMER_NAME = NULL" in q:
+                updates["consumer_name"] = None
+            job.update(updates)
             return 1
         return None
 
@@ -596,9 +633,11 @@ class StatefulAsyncQueueStore(AsyncQueueStore):
             else None
         )
 
-    async def ack(self, job_id: str, *, attempt: int) -> bool:
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         item = self._rows.get(job_id)
         if item is None or item[1] != "claimed" or item[0].attempt != attempt:
+            return False
+        if worker_id is not None and item[2] != worker_id:
             return False
         comp_ms = item[0].completed_at_ms if item[0].completed_at_ms is not None else self._now_ms()
         self._rows[job_id] = (
@@ -608,9 +647,46 @@ class StatefulAsyncQueueStore(AsyncQueueStore):
         )
         return True
 
-    async def nack(self, job_id: str, *, attempt: int, error: str, retry_delay_s: float | None = None) -> bool:
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
         item = self._rows.get(job_id)
         if item is None or item[1] != "claimed" or item[0].attempt != attempt:
+            return False
+        if worker_id is not None and item[2] != worker_id:
+            return False
+        now_ms = self._now_ms()
+        sched_ms = now_ms + int(delay_seconds * 1000) if delay_seconds is not None and delay_seconds > 0 else None
+        self._rows[job_id] = (
+            msgspec.structs.replace(
+                item[0],
+                lease_until_ms=0,
+                scheduled_at_ms=sched_ms,
+                worker_id=None,
+            ),
+            "ready",
+            None,
+        )
+        return True
+
+    async def nack(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        item = self._rows.get(job_id)
+        if item is None or item[1] != "claimed" or item[0].attempt != attempt:
+            return False
+        if worker_id is not None and item[2] != worker_id:
             return False
         entry, now_ms = item[0], self._now_ms()
         if retry_delay_s is None or entry.attempt >= entry.max_attempts:
@@ -1021,8 +1097,11 @@ class InMemoryRESPQueueStoreDriver:
             int(args[4]),
             str(args[5]),
         )
+        worker_id = str(args[6]) if len(args) > 6 else ""
         data = self._load_job(jobs_key, jid)
         if data is None or data.get("status") != "claimed" or int(data["attempt"]) != attempt:
+            return 0
+        if worker_id and data.get("worker_id") != worker_id:
             return 0
         self.zsets[claimed_key].pop(jid, None)
         data["error"] = error_msg
@@ -1039,6 +1118,40 @@ class InMemoryRESPQueueStoreDriver:
             }
         )
         delay_val = int(delay_ms_s)
+        if delay_val > 0:
+            data["scheduled_at_ms"] = now_ms + delay_val
+            self.zsets[sched_key][jid] = float(now_ms + delay_val)
+        else:
+            data["scheduled_at_ms"] = None
+            self.zsets[f"{tag}:ready:{data['queue']}"][jid] = self._ready_score(data)
+        self._save_job(jobs_key, jid, data)
+        return 1
+
+    def _eval_release(self, keys: Sequence[str], args: Sequence[Any]) -> int:
+        jobs_key, claimed_key, sched_key = keys
+        jid, attempt, delay_ms_s, now_ms, tag = (
+            str(args[0]),
+            int(args[1]),
+            str(args[2]),
+            int(args[3]),
+            str(args[4]),
+        )
+        worker_id = str(args[5]) if len(args) > 5 else ""
+        data = self._load_job(jobs_key, jid)
+        if data is None or data.get("status") != "claimed" or int(data["attempt"]) != attempt:
+            return 0
+        if worker_id and data.get("worker_id") != worker_id:
+            return 0
+        self.zsets[claimed_key].pop(jid, None)
+        data.update(
+            {
+                "status": "ready",
+                "lease_until_ms": 0,
+                "worker_id": None,
+                "updated_at_ms": now_ms,
+            }
+        )
+        delay_val = int(delay_ms_s) if delay_ms_s else 0
         if delay_val > 0:
             data["scheduled_at_ms"] = now_ms + delay_val
             self.zsets[sched_key][jid] = float(now_ms + delay_val)
@@ -1100,14 +1213,19 @@ class InMemoryRESPQueueStoreDriver:
             return self._eval_claim(keys, args)
         if script is resp_queue_mod._STORE_NACK_LUA:
             return self._eval_nack(keys, args)
+        if script is resp_queue_mod._STORE_RELEASE_LUA:
+            return self._eval_release(keys, args)
         if script is resp_queue_mod._STORE_REAP_STALE_LUA:
             return self._eval_reap_stale(keys, args)
         if script is resp_queue_mod._STORE_CLEANUP_TERMINAL_LUA:
             return self._eval_cleanup_terminal(keys, args)
         if script is resp_queue_mod._STORE_ACK_LUA:
             jobs_key, claimed_key, terminal_key, exp_key = keys
+            worker_id = str(args[3]) if len(args) > 3 else ""
             data = self._load_job(jobs_key, str(args[0]))
             if data is None or data.get("status") != "claimed" or int(data["attempt"]) != int(args[1]):
+                return 0
+            if worker_id and data.get("worker_id") != worker_id:
                 return 0
             self._mark_terminal(
                 jobs_key, str(args[0]), data, "completed", int(args[2]), terminal_key, (claimed_key, exp_key)

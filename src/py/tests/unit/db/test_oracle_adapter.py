@@ -9,6 +9,7 @@ import importlib
 import sys
 import time
 import uuid
+import weakref
 from collections.abc import Awaitable, Generator, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
@@ -69,6 +70,7 @@ from vertebra.db.driver.capabilities import (
     AsyncPipelineCapable,
     SyncPipelineCapable,
 )
+from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncConfig, OracleSyncConfig
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -3939,3 +3941,181 @@ async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_ki
         assert arrow_calls[0]["table_name"] == "items"
         assert arrow_calls[0]["columns"] == ["id", "label"]
         assert arrow_calls[0]["direct_path"] is False
+
+
+def test_oracle_config_forwards_seps_wallet_and_session_callback(tmp_path: Path) -> None:
+    """`OracleConfig` forwards `externalauth`, `wallet_password`, `tns_admin`, and handles single-file wallets."""
+    sso_file = tmp_path / "cwallet.sso"
+    sso_file.write_bytes(b"\x30\x00")
+    wallet = OracleWallet.from_path(sso_file)
+    assert wallet.cwallet_sso is not None
+
+    def _on_session(conn: Any) -> None:
+        _ = conn
+
+    cfg = OracleConfig(
+        dsn="oracle://alias_entry",
+        externalauth=True,
+        wallet_password="wallet-secret-placeholder",
+        tns_admin=str(tmp_path),
+        session_callback=_on_session,
+        homogeneous=False,
+        driver_features=OracleDriverFeatures(prefetchrows=20, arraysize=200),
+    )
+    client_kwargs = cfg.to_client_kwargs()
+    assert client_kwargs["externalauth"] is True
+    assert client_kwargs["wallet_password"] == "wallet-secret-placeholder"
+    assert client_kwargs["tns_admin"] == str(tmp_path)
+    assert client_kwargs["prefetchrows"] == 20
+    assert client_kwargs["arraysize"] == 200
+
+
+@pytest.mark.anyio
+async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
+    """Verify 1-arg, 2-arg, sync/async, and PL/SQL `session_callback` plus SQLSpec `on_connection_create`."""
+    events: list[tuple[str, Any]] = []
+
+    class _SyncConn:
+        def __init__(self) -> None:
+            self.executed: list[str] = []
+
+        def execute(self, sql: str, params: Any = None) -> int:
+            _ = params
+            self.executed.append(sql)
+            return 0
+
+        def cursor(self) -> Any:
+            return self
+
+        def callproc(self, name: str, params: Any = None) -> list[Any]:
+            self.executed.append(f"CALLPROC {name} {params!r}")
+            return []
+
+        def close(self) -> None:
+            return None
+
+    sync_conn = _SyncConn()
+    SyncOraclePool.invoke_session_callback(lambda conn: events.append(("1arg", conn)), sync_conn, "tag-a")
+    SyncOraclePool.invoke_session_callback(
+        lambda conn, tag: events.append(("2arg", (conn, tag))),
+        sync_conn,
+        "tag-b",
+    )
+    SyncOraclePool.invoke_session_callback("app.session_pkg.init_ctx", sync_conn, "tag-c")
+    assert events[0] == ("1arg", sync_conn)
+    assert events[1] == ("2arg", (sync_conn, "tag-b"))
+    assert any("app.session_pkg.init_ctx" in stmt for stmt in sync_conn.executed)
+
+    async def _async_cb(conn: Any, tag: str | None) -> None:
+        events.append(("async_2arg", (conn, tag)))
+
+    with pytest.raises(ImproperConfigurationError):
+        SyncOraclePool.invoke_session_callback(_async_cb, sync_conn, "tag-x")
+
+    await AsyncOraclePool.invoke_session_callback(_async_cb, sync_conn, "tag-d")
+    assert events[-1] == ("async_2arg", (sync_conn, "tag-d"))
+
+    hook_calls: list[Any] = []
+    cb_calls: list[Any] = []
+    sync_cfg = OracleSyncConfig(
+        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+        share_pool=False,
+        connection_instance=sync_conn,
+        session_callback=cb_calls.append,
+        driver_features={"on_connection_create": hook_calls.append},
+    )
+    with sync_cfg.provide_connection() as first_conn:
+        assert first_conn is sync_conn
+    with sync_cfg.provide_connection() as second_conn:
+        assert second_conn is sync_conn
+    assert len(hook_calls) == 1
+    assert len(cb_calls) == 1
+
+    async_hook_calls: list[Any] = []
+    async_cb_calls: list[Any] = []
+    async_cfg = OracleAsyncConfig(
+        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+        share_pool=False,
+        connection_instance=sync_conn,
+        session_callback=async_cb_calls.append,
+        driver_features={"on_connection_create": async_hook_calls.append},
+    )
+    async with async_cfg.provide_connection() as first_aconn:
+        assert first_aconn is sync_conn
+    async with async_cfg.provide_connection() as second_aconn:
+        assert second_aconn is sync_conn
+    assert len(async_hook_calls) == 1
+    assert len(async_cb_calls) == 1
+
+
+@pytest.mark.parametrize("config_cls", [OracleSyncConfig, OracleAsyncConfig])
+@pytest.mark.parametrize(
+    ("bad_kwargs", "expected_match"),
+    [
+        ({"thick_mode": True}, "thick"),
+        ({"lib_dir": "/opt/oracle/instantclient"}, "thick"),
+        ({"unknown_pool_option": 123}, "unknown_pool_option"),
+    ],
+)
+def test_oracle_sqlspec_rejects_unsupported_pool_params(
+    config_cls: type[Any],
+    bad_kwargs: dict[str, Any],
+    expected_match: str,
+) -> None:
+    """`OracleSyncConfig` and `OracleAsyncConfig` reject thick-mode and unknown `OraclePoolParams` keys."""
+    with pytest.raises(ImproperConfigurationError, match=expected_match):
+        config_cls(
+            dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+            share_pool=False,
+            connection_config=bad_kwargs,
+        )
+
+
+def test_oracle_native_objects_support_weakref_and_cursor_rowfactory_validation() -> None:
+    """Native Oracle clients, pools, and cursors support weak references and validate `rowfactory`."""
+    refs: weakref.WeakSet[Any] = weakref.WeakSet()
+    sync_client = _oracle.SyncOracleClient(host="nonexistent.invalid", service_name="FREEPDB1")
+    async_client = _oracle.AsyncOracleClient(host="nonexistent.invalid", service_name="FREEPDB1")
+    sync_pool = _oracle.SyncOraclePool(host="nonexistent.invalid", service_name="FREEPDB1", min_size=0, max_size=1)
+    async_pool = _oracle.AsyncOraclePool(host="nonexistent.invalid", service_name="FREEPDB1", min_size=0, max_size=1)
+    sync_cursor = sync_client.cursor()
+    async_cursor = async_client.cursor()
+
+    refs.add(sync_client)
+    refs.add(async_client)
+    refs.add(sync_pool)
+    refs.add(async_pool)
+    refs.add(sync_cursor)
+    refs.add(async_cursor)
+    assert len(refs) == 6
+    assert weakref.ref(sync_client)() is sync_client
+    assert weakref.ref(async_cursor)() is async_cursor
+
+    assert sync_cursor.rowfactory is None
+    assert async_cursor.rowfactory is None
+
+    def _factory(*cols: Any) -> dict[str, Any]:
+        return {"cols": cols}
+
+    sync_cursor.rowfactory = _factory
+    async_cursor.rowfactory = _factory
+    assert sync_cursor.rowfactory is _factory
+    assert async_cursor.rowfactory is _factory
+    sync_cursor.rowfactory = None
+    async_cursor.rowfactory = None
+    assert sync_cursor.rowfactory is None
+    assert async_cursor.rowfactory is None
+
+    with pytest.raises(TypeError):
+        sync_cursor.rowfactory = cast("Any", 42)
+    with pytest.raises(TypeError):
+        async_cursor.rowfactory = cast("Any", "not-callable")
+
+    with pytest.raises((InterfaceError, ProgrammingError, ValueError)):
+        sync_cursor.callproc("bad; DROP TABLE x")
+    with pytest.raises((InterfaceError, ProgrammingError, ValueError)):
+        sync_cursor.callfunc("bad; DROP TABLE x", int)
+
+    sync_cursor.close()
+    sync_client.close()
+    sync_pool.close()

@@ -36,6 +36,7 @@ from vertebra.framework.queues.base import (
     QueueConfig,
     TaskEnvelope,
     TaskLane,
+    make_claim_id,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
@@ -131,7 +132,12 @@ def _to_spangres_params(sql: str) -> str:
 
 @runtime_checkable
 class SpannerQueueExecutor(Protocol):
-    """Transactional executor interface for ``SpannerQueueBackend``."""
+    """Transactional executor interface for ``SpannerQueueBackend``.
+
+    Callers executing multi-statement transitions (such as DLQ moves) through a custom
+    ``SpannerQueueExecutor`` should bind the executor to a read-write transaction or prefer
+    ``AsyncSpannerQueueStore``, which executes ``nack_with_dlq`` in a single read-write transaction.
+    """
 
     async def execute(self, query: str, *params: Any) -> int:
         """Execute a DML statement returning affected row count."""
@@ -154,6 +160,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
     """Google Cloud Spanner queue backend over ``SyncSpannerQueueStore``, ``AsyncSpannerQueueStore``, or an executor."""
 
     __slots__ = (
+        "_claim_id",
         "_cleanup_on_ack",
         "_config",
         "_dialect",
@@ -202,6 +209,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             dialect = "spangres"
 
         self._config = resolved_config
+        self._claim_id = make_claim_id(self._config.consumer_name)
         self._dialect: Literal["googlesql", "spangres"] = dialect
         self._shard_count = max(1, int(shard_count))
         self._cleanup_on_ack = cleanup_on_ack
@@ -380,7 +388,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             entries = await self._store.claim(
                 lane_names,
                 limit=batch_size,
-                worker_id=self._config.consumer_name,
+                worker_id=self._claim_id,
                 lease_seconds=vis_timeout,
             )
             if not entries and timeout_seconds > 0:
@@ -392,7 +400,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
                 entries = await self._store.claim(
                     lane_names,
                     limit=batch_size,
-                    worker_id=self._config.consumer_name,
+                    worker_id=self._claim_id,
                     lease_seconds=vis_timeout,
                 )
             return [_entry_to_envelope(e, self._shard_count) for e in entries]
@@ -412,21 +420,64 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             envelopes.append(msgspec.structs.replace(env, attempt=attempt, receipt_handle=handle))
         return envelopes
 
-    async def ack(self, envelope: TaskEnvelope | str) -> None:
-        """Delete or mark acknowledged a claimed job row with attempt fencing."""
+    async def ack(self, envelope: TaskEnvelope | str) -> bool:
+        """Delete or mark acknowledged a claimed job row with attempt and worker fencing."""
         shard_id, task_id, attempt = self._resolve_target(envelope)
         if not task_id:
-            return
+            return False
         if self._store is not None:
-            await self._store.ack(task_id, attempt=attempt)
-            return
+            return bool(await self._store.ack(task_id, attempt=attempt, worker_id=self._claim_id))
         assert self._executor is not None
         stmt = (
-            "DELETE FROM vertebra_queue_jobs WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt"
+            "DELETE FROM vertebra_queue_jobs "
+            "WHERE shard_id = @shard_id AND task_id = @task_id "
+            "AND status = 'running' AND attempt = @attempt AND consumer_name = @consumer_name"
             if self._cleanup_on_ack
-            else "UPDATE vertebra_queue_jobs SET status = 'acked' WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt"
+            else "UPDATE vertebra_queue_jobs SET status = 'acked' "
+            "WHERE shard_id = @shard_id AND task_id = @task_id "
+            "AND status = 'running' AND attempt = @attempt AND consumer_name = @consumer_name"
         )
-        await self._executor.execute(self._render_sql(stmt), shard_id, task_id, attempt)
+        affected = await self._executor.execute(self._render_sql(stmt), shard_id, task_id, attempt, self._claim_id)
+        return affected > 0
+
+    async def release(self, envelope: TaskEnvelope | str, *, delay_seconds: float | None = None) -> bool:
+        """Return a claimed job to pending status without incrementing attempt on next claim."""
+        shard_id, task_id, attempt = self._resolve_target(envelope)
+        if not task_id:
+            return False
+        if self._store is not None:
+            return bool(
+                await self._store.release(
+                    task_id,
+                    attempt=attempt,
+                    worker_id=self._claim_id,
+                    delay_seconds=delay_seconds,
+                )
+            )
+        assert self._executor is not None
+        sched_at = time.time() + delay_seconds if delay_seconds is not None and delay_seconds > 0 else None
+        upd_sql = self._render_sql(
+            """
+            UPDATE vertebra_queue_jobs
+            SET status = @status, attempt = @attempt, scheduled_at = @scheduled_at,
+                locked_until = @locked_until, receipt_handle = @receipt_handle, consumer_name = NULL
+            WHERE shard_id = @shard_id AND task_id = @task_id
+              AND status = 'running' AND attempt = @expected_attempt AND consumer_name = @consumer_name
+            """
+        )
+        affected = await self._executor.execute(
+            upd_sql,
+            "pending",
+            max(0, attempt - 1),
+            sched_at,
+            None,
+            None,
+            shard_id,
+            task_id,
+            attempt,
+            self._claim_id,
+        )
+        return affected > 0
 
     async def nack(
         self,
@@ -437,7 +488,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
         retry_delay_s: float | None = None,
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
-        """Route a failed job to ``vertebra_queue_dlq`` or reschedule with backoff."""
+        """Route a failed job to ``vertebra_queue_dlq`` or reschedule with backoff, fenced on active owner."""
         err_type, err_msg = error_type_and_message(error)
         delay = delay_seconds if delay_seconds is not None else (retry_delay_s if retry_delay_s is not None else 1.0)
 
@@ -452,6 +503,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
                 error_message=err_msg,
                 retry_delay_s=None if send_to_dlq else delay,
                 force_dlq=send_to_dlq,
+                worker_id=self._claim_id,
             )
             if not ok or dlq_row is None:
                 return None
@@ -471,7 +523,35 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
         shard_id = self.compute_shard_id(resolved.task_id, self._shard_count)
         now = time.time()
 
+        current_row = await self._executor.fetch_one(
+            self._render_sql("SELECT * FROM vertebra_queue_jobs WHERE shard_id = @shard_id AND task_id = @task_id"),
+            shard_id,
+            resolved.task_id,
+        )
+        if (
+            current_row is None
+            or str(current_row.get("status", "")) != "running"
+            or int(current_row.get("attempt", 0)) != resolved.attempt
+            or str(current_row.get("consumer_name") or "") != self._claim_id
+            or (
+                resolved.receipt_handle is not None
+                and current_row.get("receipt_handle") is not None
+                and str(current_row.get("receipt_handle")) != resolved.receipt_handle
+            )
+        ):
+            return None
+
         if send_to_dlq or resolved.attempt >= resolved.max_retries:
+            del_sql = self._render_sql(
+                "DELETE FROM vertebra_queue_jobs "
+                "WHERE shard_id = @shard_id AND task_id = @task_id "
+                "AND status = 'running' AND attempt = @attempt AND consumer_name = @consumer_name"
+            )
+            deleted = await self._executor.execute(
+                del_sql, shard_id, resolved.task_id, resolved.attempt, self._claim_id
+            )
+            if deleted <= 0:
+                return None
             dlq_id = uuid4().hex
             payload_str = encode_json_bytes(resolved).decode("utf-8")
             dlq_sql = self._render_sql(
@@ -493,10 +573,6 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
                 err_msg,
                 now,
             )
-            del_sql = self._render_sql(
-                "DELETE FROM vertebra_queue_jobs WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt"
-            )
-            await self._executor.execute(del_sql, shard_id, resolved.task_id, resolved.attempt)
             return DeadLetterEntry(
                 dlq_id=dlq_id,
                 envelope=resolved,
@@ -510,8 +586,9 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             """
             UPDATE vertebra_queue_jobs
             SET status = @status, attempt = @attempt, scheduled_at = @scheduled_at,
-                locked_until = @locked_until, receipt_handle = @receipt_handle
+                locked_until = @locked_until, receipt_handle = @receipt_handle, consumer_name = NULL
             WHERE shard_id = @shard_id AND task_id = @task_id
+              AND status = 'running' AND attempt = @expected_attempt AND consumer_name = @consumer_name
             """
         )
         await self._executor.execute(
@@ -523,6 +600,8 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
             None,
             shard_id,
             resolved.task_id,
+            resolved.attempt,
+            self._claim_id,
         )
         return None
 
@@ -763,7 +842,7 @@ class SpannerQueueBackend(_SqlQueueBackendBase):
                 self.update_claim_sql(),
                 next_attempt,
                 locked_until,
-                self._config.consumer_name,
+                self._claim_id,
                 handle,
                 shard_id,
                 task_id,

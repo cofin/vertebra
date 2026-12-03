@@ -249,7 +249,7 @@ pub(crate) fn description_tuple<'py>(
 }
 
 /// Synchronous PEP 249 cursor over a native DuckDB worker pool.
-#[pyclass(name = "SyncDuckDBCursor", frozen, immutable_type)]
+#[pyclass(name = "SyncDuckDBCursor", frozen, immutable_type, weakref)]
 pub struct SyncDuckDBCursor {
     inner: Arc<DuckDBInner>,
     state: Mutex<CursorState>,
@@ -485,7 +485,7 @@ impl Drop for ExecutingGuard {
 }
 
 /// Awaitable PEP 249-shaped cursor over a native DuckDB worker pool.
-#[pyclass(name = "AsyncDuckDBCursor", frozen, immutable_type)]
+#[pyclass(name = "AsyncDuckDBCursor", frozen, immutable_type, weakref)]
 pub struct AsyncDuckDBCursor {
     inner: Arc<DuckDBInner>,
     state: Arc<Mutex<CursorState>>,

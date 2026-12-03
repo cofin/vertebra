@@ -194,6 +194,10 @@ impl ArrowAppendPlan {
                             "Arrow IPC stream must start with a Schema message".to_string(),
                         ));
                     }
+                    if header.row_count == 0 {
+                        pos = frame_end;
+                        continue;
+                    }
                     let index = requests.len();
                     let len = frame_bytes.len();
                     if len > MAX_APPEND_ROWS_CHUNK_BYTES {
@@ -643,5 +647,49 @@ mod tests {
         assert_eq!(labels.value(1), "beta");
         assert!(labels.is_null(2));
         assert_eq!(labels.value(3), "alpha");
+    }
+
+    #[test]
+    fn arrow_append_plan_skips_zero_row_ipc_batches() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+        let mut only_empty = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut only_empty, &schema).expect("writer");
+            writer.write(&empty_batch).expect("write empty");
+            writer.finish().expect("finish");
+        }
+        let empty_plan =
+            ArrowAppendPlan::build(&only_empty, BigQueryWriteMode::Committed).expect("plan");
+        assert!(empty_plan.requests.is_empty());
+        assert_eq!(empty_plan.total_rows(), 0);
+
+        let two_rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .expect("two rows");
+        let three_rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![3, 4, 5]))],
+        )
+        .expect("three rows");
+        let mut mixed = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut mixed, &schema).expect("writer");
+            writer.write(&empty_batch).expect("write empty 1");
+            writer.write(&two_rows).expect("write two");
+            writer.write(&empty_batch).expect("write empty 2");
+            writer.write(&three_rows).expect("write three");
+            writer.finish().expect("finish");
+        }
+        let mixed_plan =
+            ArrowAppendPlan::build(&mixed, BigQueryWriteMode::Committed).expect("mixed plan");
+        assert_eq!(mixed_plan.requests.len(), 2);
+        assert_eq!(mixed_plan.requests[0].row_count, 2);
+        assert_eq!(mixed_plan.requests[0].offset, Some(0));
+        assert_eq!(mixed_plan.requests[1].row_count, 3);
+        assert_eq!(mixed_plan.requests[1].offset, Some(2));
+        assert_eq!(mixed_plan.total_rows(), 5);
     }
 }

@@ -104,6 +104,7 @@ def _merge_connection_config(
     maximum_bytes_billed: int | None,
     rest_endpoint: str | None,
     storage_endpoint: str | None,
+    token_cache: Any = None,
 ) -> tuple[BigQueryConfig, dict[str, Any]]:
     resolved = resolve_bigquery_config(
         config if config is not None else connection_config,
@@ -117,6 +118,7 @@ def _merge_connection_config(
         maximum_bytes_billed=maximum_bytes_billed,
         rest_endpoint=rest_endpoint,
         storage_endpoint=storage_endpoint,
+        token_cache=token_cache,
     )
     cfg_dict = dict(connection_config) if connection_config else {}
     if isinstance(config, Mapping):
@@ -146,6 +148,7 @@ def _prepare_bigquery_init(
     maximum_bytes_billed: int | None,
     rest_endpoint: str | None,
     storage_endpoint: str | None,
+    token_cache: Any,
     connection_instance: Any,
     share_pool: bool | None,
     reset_session_on_release: bool | None,
@@ -189,6 +192,7 @@ def _prepare_bigquery_init(
         maximum_bytes_billed=maximum_bytes_billed,
         rest_endpoint=rest_endpoint,
         storage_endpoint=storage_endpoint,
+        token_cache=token_cache,
     )
     return resolved_cfg, merged_conn_cfg, features, resolved_instance, resolved_share_pool, user_hook
 
@@ -258,6 +262,7 @@ def _derive_bigquery_adapter(adapter: Any, overrides: Mapping[str, Any]) -> Any:
         "labels",
         "quota_project_id",
         "access_token",
+        "token_cache",
         "use_gcloud_cli",
         "pool_size",
         "statement_cache_capacity",
@@ -381,6 +386,7 @@ class BigQuerySyncConfig(
         maximum_bytes_billed: int | None = None,
         rest_endpoint: str | None = None,
         storage_endpoint: str | None = None,
+        token_cache: Any = None,
         connection_instance: Any = None,
         bind_key: str = "default",
         broker: Any = None,
@@ -414,6 +420,7 @@ class BigQuerySyncConfig(
                 maximum_bytes_billed=maximum_bytes_billed,
                 rest_endpoint=rest_endpoint,
                 storage_endpoint=storage_endpoint,
+                token_cache=token_cache,
                 connection_instance=connection_instance,
                 share_pool=share_pool,
                 reset_session_on_release=reset_session_on_release,
@@ -586,6 +593,7 @@ class BigQueryAsyncConfig(
         maximum_bytes_billed: int | None = None,
         rest_endpoint: str | None = None,
         storage_endpoint: str | None = None,
+        token_cache: Any = None,
         connection_instance: Any = None,
         bind_key: str = "default",
         broker: Any = None,
@@ -619,6 +627,7 @@ class BigQueryAsyncConfig(
                 maximum_bytes_billed=maximum_bytes_billed,
                 rest_endpoint=rest_endpoint,
                 storage_endpoint=storage_endpoint,
+                token_cache=token_cache,
                 connection_instance=connection_instance,
                 share_pool=share_pool,
                 reset_session_on_release=reset_session_on_release,

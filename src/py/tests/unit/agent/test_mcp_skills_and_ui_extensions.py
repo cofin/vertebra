@@ -14,6 +14,8 @@ from starlette.testclient import TestClient as StarletteTestClient
 
 from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
+from vertebra.agent.a2a.models import PushNotificationConfig, Task, TaskStatus
+from vertebra.agent.a2a.service import CacheA2ATaskStore, PushNotificationDispatcher
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import (
     INVALID_PARAMS,
@@ -58,9 +60,12 @@ from vertebra.agent.mcp.task_binding import MCP_TASKS_EXTENSION, TasksBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.cache._prefix import resolve_relative_key_prefix
+from vertebra.extensions.django.cache import CacheBackend as DjangoCacheBackend
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp
 from vertebra.extensions.fastapi.mcp import mount_mcp_routes as mount_fastapi_mcp
+from vertebra.extensions.flask.cache import FlaskCachingBackend
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework._app import Vertebra
@@ -1319,3 +1324,143 @@ async def test_mcp_distributed_cache_stores_cross_worker_and_aclose() -> None:
     await worker2.aclose()
     await shared_async.aclose()
     shared_sync.close()
+
+
+@pytest.mark.parametrize(
+    ("store_prefix", "requested_prefix", "owns_store", "expected"),
+    [
+        pytest.param("app:mcp:task:", "app:mcp:task:", True, "", id="owned-store-returns-empty"),
+        pytest.param("app:mcp:task:", "app:mcp:task:", False, "", id="matching-injected-prefix-returns-empty"),
+        pytest.param("app:", "app:mcp:task:", False, "mcp:task:", id="partial-injected-prefix-strips-overlap"),
+        pytest.param("vtb:cache:", "app:mcp:task:", False, "app:mcp:task:", id="unrelated-prefix-preserves-isolation"),
+    ],
+)
+def test_resolve_relative_key_prefix_rules(
+    store_prefix: str,
+    requested_prefix: str,
+    owns_store: bool,
+    expected: str,
+) -> None:
+    """Verify resolve_relative_key_prefix avoids double prefixing while isolating unrelated shared stores."""
+    store = SyncCacheStore("memory://", key_prefix=store_prefix)
+    try:
+        assert resolve_relative_key_prefix(store, requested_prefix, owns_store=owns_store) == expected
+    finally:
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_cache_wrappers_store_single_prefixed_keys_and_isolate_shared_stores() -> None:
+    """Verify MCP/A2A/SSE/Flask/Django cache wrappers never double-prefix keys and preserve shared-store isolation."""
+    task_store_owned = CacheMCPTaskStore(cache_url="memory://", key_prefix="app:mcp:task:")
+    created_task = await task_store_owned.create("report", owner_id="alice")
+    assert task_store_owned._store._state is not None
+    owned_driver_keys = {task_store_owned._store._driver_key(k) for k in task_store_owned._store._state.entries}
+    assert f"app:mcp:task:item:{created_task.task_id}" in owned_driver_keys
+    assert not any("app:mcp:task:app:mcp:task:" in k for k in owned_driver_keys)
+    await task_store_owned.aclose()
+
+    matching_async = AsyncCacheStore("memory://", key_prefix="app:mcp:task:")
+    task_store_injected = CacheMCPTaskStore(matching_async, key_prefix="app:mcp:task:")
+    injected_task = await task_store_injected.create("report", owner_id="alice")
+    assert matching_async._state is not None
+    injected_driver_keys = {matching_async._driver_key(k) for k in matching_async._state.entries}
+    assert f"app:mcp:task:item:{injected_task.task_id}" in injected_driver_keys
+    assert not any("app:mcp:task:app:mcp:task:" in k for k in injected_driver_keys)
+    await matching_async.aclose()
+
+    parent_async = AsyncCacheStore("memory://", key_prefix="app:")
+    task_store_partial = CacheMCPTaskStore(parent_async, key_prefix="app:mcp:task:")
+    partial_task = await task_store_partial.create("report", owner_id="alice")
+    assert parent_async._state is not None
+    partial_driver_keys = {parent_async._driver_key(k) for k in parent_async._state.entries}
+    assert f"app:mcp:task:item:{partial_task.task_id}" in partial_driver_keys
+    await parent_async.aclose()
+
+    session_store_owned = CacheMCPSessionStore(cache_url="memory://", key_prefix="app:mcp:session:")
+    session = await session_store_owned.create(protocol_version="2025-11-25", owner_id="alice")
+    assert session_store_owned._store._state is not None
+    session_driver_keys = {session_store_owned._store._driver_key(k) for k in session_store_owned._store._state.entries}
+    assert f"app:mcp:session:item:{session.session_id}" in session_driver_keys
+    assert not any("app:mcp:session:app:mcp:session:" in k for k in session_driver_keys)
+    await session_store_owned.aclose()
+
+    a2a_store = CacheA2ATaskStore(cache_url="memory://", key_prefix="app:a2a:task:")
+    sample_task = Task(
+        task_id="a2a-t1",
+        context_id="ctx-1",
+        status=TaskStatus(state="submitted"),
+    )
+    a2a_store.save(sample_task, owner_id="alice")
+    assert a2a_store._store._state is not None
+    a2a_driver_keys = {a2a_store._store._driver_key(k) for k in a2a_store._store._state.entries}
+    assert "app:a2a:task:item:a2a-t1" in a2a_driver_keys
+    assert not any("app:a2a:task:app:a2a:task:" in k for k in a2a_driver_keys)
+    a2a_store.close()
+
+    push_dispatcher = PushNotificationDispatcher(
+        cache_url="memory://",
+        key_prefix="app:a2a:push:",
+        allow_insecure_webhooks=True,
+    )
+    push_dispatcher.set_config(
+        "a2a-t1",
+        PushNotificationConfig(url="http://127.0.0.1:8080/hook"),
+        owner_id="alice",
+    )
+    assert push_dispatcher._store is not None
+    assert push_dispatcher._store._state is not None
+    push_driver_keys = {push_dispatcher._store._driver_key(k) for k in push_dispatcher._store._state.entries}
+    assert "app:a2a:push:item:a2a-t1" in push_driver_keys
+    assert not any("app:a2a:push:app:a2a:push:" in k for k in push_driver_keys)
+    push_dispatcher.close()
+
+    sse_broker = CacheSseStreamBroker(cache_url="memory://", key_prefix="app:sse:")
+    sse_broker.publish("s1", SseFrame(id="e1", event="message", data='{"ok":1}'))
+    assert sse_broker._store._state is not None
+    sse_driver_keys = {sse_broker._store._driver_key(k) for k in sse_broker._store._state.entries}
+    assert sse_driver_keys
+    assert all(k.startswith("app:sse:") for k in sse_driver_keys)
+    assert not any("app:sse:app:sse:" in k for k in sse_driver_keys)
+    sse_broker.close()
+
+    flask_cache = FlaskCachingBackend.factory(
+        Flask(__name__),
+        {"CACHE_KEY_PREFIX": "app:flask:", "CACHE_DEFAULT_TIMEOUT": 60},
+        [],
+        {},
+    )
+    assert flask_cache.set("k1", {"v": 1}) is True
+    assert flask_cache.get("k1") == {"v": 1}
+    assert flask_cache._store._state is not None
+    flask_driver_keys = {flask_cache._store._driver_key(k) for k in flask_cache._store._state.entries}
+    assert "app:flask:k1" in flask_driver_keys
+    assert not any("app:flask:app:flask:" in k for k in flask_driver_keys)
+    flask_cache.clear()
+    assert flask_cache.get("k1") is None
+
+    django_cache = DjangoCacheBackend("memory://", {"KEY_PREFIX": "appdjango", "TIMEOUT": 60})
+    django_cache.set("k1", {"v": 1})
+    assert django_cache.get("k1") == {"v": 1}
+    assert django_cache._sync_store._state is not None
+    django_driver_keys = {django_cache._sync_store._driver_key(k) for k in django_cache._sync_store._state.entries}
+    assert "appdjango:1:k1" in django_driver_keys
+    assert not any("appdjangoappdjango" in k for k in django_driver_keys)
+    django_cache.close()
+
+    shared_generic = AsyncCacheStore("memory://")
+    shared_tasks = CacheMCPTaskStore(shared_generic, key_prefix="app:mcp:task:")
+    shared_sessions = CacheMCPSessionStore(shared_generic, key_prefix="app:mcp:session:")
+    t_shared = await shared_tasks.create("ping", owner_id="alice")
+    s_shared = await shared_sessions.create(protocol_version="2025-11-25", owner_id="alice")
+    assert shared_generic._state is not None
+    assert f"app:mcp:task:item:{t_shared.task_id}" in shared_generic._state.entries
+    assert f"app:mcp:session:item:{s_shared.session_id}" in shared_generic._state.entries
+    assert (await shared_tasks.get(t_shared.task_id, "alice")).task_id == t_shared.task_id
+    assert (await shared_sessions.get(s_shared.session_id, "alice")) is not None
+    await shared_generic.aclose()
+
+    public_prefix_store = type("PublicPrefixStore", (), {"key_prefix": "svc:mcp:"})()
+    assert resolve_relative_key_prefix(public_prefix_store, "svc:mcp:task:", owns_store=False) == "task:"
+    assert resolve_relative_key_prefix(public_prefix_store, "svc:mcp:", owns_store=False) == ""
+    assert resolve_relative_key_prefix(public_prefix_store, "other:task:", owns_store=False) == "other:task:"

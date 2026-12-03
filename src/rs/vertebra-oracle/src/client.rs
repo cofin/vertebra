@@ -1938,6 +1938,8 @@ pub struct OracleWorkerHandle {
     purity: Mutex<String>,
     connection_tag: Mutex<Option<String>>,
     tag_matched: AtomicBool,
+    was_created: AtomicBool,
+    requested_tag: Mutex<Option<String>>,
     pending_session_attrs: Arc<Mutex<Option<OracleSessionAttrs>>>,
     active_session_attrs: Arc<Mutex<OracleSessionAttrs>>,
     last_piggyback_frame: Arc<Mutex<Option<Vec<u8>>>>,
@@ -2034,6 +2036,8 @@ impl OracleWorkerHandle {
             purity: Mutex::new(initial_purity),
             connection_tag: Mutex::new(initial_tag),
             tag_matched: AtomicBool::new(false),
+            was_created: AtomicBool::new(true),
+            requested_tag: Mutex::new(None),
             pending_session_attrs,
             active_session_attrs,
             last_piggyback_frame,
@@ -2130,6 +2134,32 @@ impl OracleWorkerHandle {
     /// Set whether the most recent pool checkout matched the requested `connection_tag`.
     pub fn set_tag_matched(&self, matched: bool) {
         self.tag_matched.store(matched, Ordering::Release);
+    }
+
+    /// Return `true` if this worker session was newly created on the most recent pool checkout.
+    #[must_use]
+    pub fn was_created(&self) -> bool {
+        self.was_created.load(Ordering::Acquire)
+    }
+
+    /// Record whether this worker session was newly created on the most recent pool checkout.
+    pub fn set_was_created(&self, created: bool) {
+        self.was_created.store(created, Ordering::Release);
+    }
+
+    /// Return the connection tag requested on the most recent pool checkout.
+    #[must_use]
+    pub fn requested_tag(&self) -> Option<String> {
+        self.requested_tag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Record the connection tag requested on the most recent pool checkout.
+    pub fn set_requested_tag(&self, tag: Option<String>) {
+        let mut guard = self.requested_tag.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = tag;
     }
 
     /// Clear prior session tag and active session attributes when checked out with `purity="NEW"`.
@@ -2624,6 +2654,7 @@ pub(crate) fn build_raw_oracle_options(
     pem_cert_data: Option<Vec<u8>>,
     cwallet_sso_data: Option<Vec<u8>>,
     auth_mode: String,
+    externalauth: bool,
     access_token: Option<String>,
     token_auth_options: Option<BTreeMap<String, String>>,
     cclass: Option<String>,
@@ -2658,6 +2689,7 @@ pub(crate) fn build_raw_oracle_options(
         pem_cert_data,
         cwallet_sso_data,
         auth_mode,
+        externalauth,
         access_token,
         token_auth_options,
         cclass,
@@ -2756,6 +2788,7 @@ macro_rules! impl_oracle_client_pymethods {
                 pem_cert_data=None,
                 cwallet_sso_data=None,
                 auth_mode="password",
+                externalauth=false,
                 access_token=None,
                 token_auth_options=None,
                 cclass=None,
@@ -2793,6 +2826,7 @@ macro_rules! impl_oracle_client_pymethods {
                 pem_cert_data: Option<Vec<u8>>,
                 cwallet_sso_data: Option<Vec<u8>>,
                 auth_mode: &str,
+                externalauth: bool,
                 access_token: Option<String>,
                 token_auth_options: Option<BTreeMap<String, String>>,
                 cclass: Option<String>,
@@ -2828,6 +2862,7 @@ macro_rules! impl_oracle_client_pymethods {
                     pem_cert_data,
                     cwallet_sso_data,
                     auth_mode.to_owned(),
+                    externalauth,
                     access_token,
                     token_auth_options,
                     cclass,
@@ -2878,9 +2913,34 @@ macro_rules! impl_oracle_client_pymethods {
                 self.worker.connection_tag()
             }
 
+            #[setter]
+            pub fn set_connection_tag(&self, tag: Option<String>) {
+                self.worker.set_connection_tag(tag);
+            }
+
+            #[getter]
+            pub fn tag(&self) -> Option<String> {
+                self.worker.connection_tag()
+            }
+
+            #[setter]
+            pub fn set_tag(&self, tag: Option<String>) {
+                self.worker.set_connection_tag(tag);
+            }
+
             #[getter]
             pub fn tag_matched(&self) -> bool {
                 self.worker.tag_matched()
+            }
+
+            #[getter]
+            pub fn was_created(&self) -> bool {
+                self.worker.was_created()
+            }
+
+            #[getter]
+            pub fn requested_tag(&self) -> Option<String> {
+                self.worker.requested_tag()
             }
 
             #[getter]
@@ -3073,7 +3133,8 @@ macro_rules! impl_oracle_client_pymethods {
     name = "SyncOracleClient",
     module = "vertebra._oracle",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct SyncOracleClient {
     worker: Arc<OracleWorkerHandle>,
@@ -3398,7 +3459,8 @@ impl_oracle_client_pymethods!(
     name = "AsyncOracleClient",
     module = "vertebra._oracle",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct AsyncOracleClient {
     worker: Arc<OracleWorkerHandle>,

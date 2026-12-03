@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = ("MSSQLAsyncConfig", "MSSQLSyncConfig")
 
-_POOL_ONLY_KEYS: frozenset[str] = frozenset({"pool_recycle", "share_pool", "min_size", "max_size"})
+_POOL_ONLY_KEYS: frozenset[str] = frozenset({"share_pool", "min_size", "max_size"})
 _URL_KEYS: tuple[str, ...] = ("url", "dsn", "conninfo", "connection_string")
 _ENDPOINT_KEYS: frozenset[str] = frozenset(
     {
@@ -105,11 +105,14 @@ def _resolve_mssql_config(
             key in driver_features
             for key in ("connector_retry_count", "connector_retry_delay", "connector_retry_max_delay")
         )
-        if not has_retry_features:
+        has_extra_overrides = bool(kwargs) or bool(connection_config)
+        if not has_retry_features and not has_extra_overrides:
             return config, resolved_broker
         seed_conn: dict[str, Any] = {f: getattr(config, f) for f in MSSQLConfig.__struct_fields__ if f != "dsn"}
         if config.dsn != "mssql://127.0.0.1:1433/master":
             seed_conn["url"] = config.dsn
+        if isinstance(connection_config, Mapping):
+            seed_conn.update(connection_config)
         if isinstance(driver_features, Mapping):
             for retry_key in ("connector_retry_count", "connector_retry_delay", "connector_retry_max_delay"):
                 if retry_key in driver_features:

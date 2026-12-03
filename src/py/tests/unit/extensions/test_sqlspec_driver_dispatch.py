@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import gc
 import importlib
 import io
 import subprocess
@@ -12,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
+import pyarrow as pa
 import pytest
 from sqlspec.builder import QueryBuilder
 from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, Statement, StatementConfig, StatementFilter
@@ -121,6 +124,7 @@ from vertebra.db.adapters.mysql.config import MySQLConfig
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
+from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver, ThreadOffloadAsyncDatabaseDriver
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlspec._driver import (
@@ -129,6 +133,7 @@ from vertebra.extensions.sqlspec._driver import (
     BaseSyncDriver,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterLifecycleMixin,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
 from vertebra.extensions.sqlspec.adapters.duckdb.driver import DuckDBAsyncDriver, DuckDBSyncDriver
@@ -141,6 +146,7 @@ from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver
 from vertebra.extensions.sqlspec.adapters.postgres import PostgresAsyncConfig, PostgresSyncConfig
 from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
 from vertebra.extensions.sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
+from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
 from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventBackend, ChangeFeedSyncEventBackend
 from vertebra.typing import ImproperConfigurationError
@@ -4167,3 +4173,118 @@ for probe, expected_install, expected_pkg in probes:
 """
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.anyio
+async def test_adapter_config_create_connection_is_decoupled_from_provide_pool(tmp_path: Path) -> None:
+    """`create_connection()` returns a fresh standalone driver without mutating `connection_instance` or `_SHARED_POOL_REFS`."""
+    db_file = tmp_path / "decoupled.sqlite"
+    sync_cfg = SQLiteSyncConfig(database=str(db_file), share_pool=True)
+    sync_conn_a = sync_cfg.create_connection()
+    sync_conn_b = sync_cfg.create_connection()
+    try:
+        assert sync_conn_a is not sync_conn_b
+        assert sync_cfg.connection_instance is None
+        assert _AdapterLifecycleMixin._shared_native_refcount(sync_conn_a) == 0
+        assert _AdapterLifecycleMixin._shared_native_refcount(sync_conn_b) == 0
+    finally:
+        sync_conn_a.close()
+        sync_conn_b.close()
+
+    async_cfg = SQLiteAsyncConfig(database=str(db_file), share_pool=True)
+    async_conn_a = await async_cfg.create_connection()
+    async_conn_b = await async_cfg.create_connection()
+    try:
+        assert async_conn_a is not async_conn_b
+        assert async_cfg.connection_instance is None
+        assert _AdapterLifecycleMixin._shared_native_refcount(async_conn_a) == 0
+        assert _AdapterLifecycleMixin._shared_native_refcount(async_conn_b) == 0
+    finally:
+        await async_conn_a.close()
+        await async_conn_b.close()
+
+
+@pytest.mark.anyio
+async def test_adapter_config_shared_pool_gc_finalizer_and_detach(tmp_path: Path) -> None:
+    """GC finalizers release unclosed `share_pool=True` references and detach cleanly on explicit `close_pool()`."""
+    sync_db = tmp_path / "gc_sync.sqlite"
+    sync_cfg_1: Any = SQLiteSyncConfig(database=str(sync_db), share_pool=True)
+    sync_cfg_2: Any = SQLiteSyncConfig(database=str(sync_db), share_pool=True)
+    assert not hasattr(sync_cfg_1, "__dict__")
+    shared_sync = sync_cfg_1.provide_pool()
+    assert sync_cfg_2.provide_pool() is shared_sync
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 2
+
+    del sync_cfg_1
+    gc.collect()
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 1
+
+    sync_cfg_2.close_pool()
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 0
+    del sync_cfg_2
+    gc.collect()
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared_sync) == 0
+
+    async_db = tmp_path / "gc_async.sqlite"
+    async_cfg_1: Any = SQLiteAsyncConfig(database=str(async_db), share_pool=True)
+    async_cfg_2: Any = SQLiteAsyncConfig(database=str(async_db), share_pool=True)
+    assert not hasattr(async_cfg_1, "__dict__")
+    shared_async = await async_cfg_1.provide_pool()
+    assert await async_cfg_2.provide_pool() is shared_async
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 2
+
+    del async_cfg_1
+    gc.collect()
+    await asyncio.sleep(0)
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 1
+
+    await async_cfg_2.close_pool()
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 0
+    del async_cfg_2
+    gc.collect()
+    await asyncio.sleep(0)
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared_async) == 0
+
+
+@pytest.mark.anyio
+async def test_sqlspec_select_to_arrow_batches_returns_list_and_releases_cursor() -> None:
+    """`return_format='batches'` returns a multi-pass `list` and releases raw `ArrowCursor` in `finally:`."""
+    release_events: list[str] = []
+
+    class _TrackingArrowCursor(ArrowCursor):
+        def release(self) -> bool:
+            release_events.append("released")
+            return super().release()
+
+    def _make_cursor() -> _TrackingArrowCursor:
+        tbl = pa.table({"id": [1, 2, 3, 4]})
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, tbl.schema) as writer:
+            writer.write_table(tbl)
+        return _TrackingArrowCursor(sink.getvalue().to_pybytes(), columns=("id",), row_count=4)
+
+    class _SyncArrowConn:
+        def select_to_arrow(self, sql: str, params: Any = None) -> _TrackingArrowCursor:
+            _ = (sql, params)
+            return _make_cursor()
+
+    class _AsyncArrowConn:
+        async def select_to_arrow(self, sql: str, params: Any = None) -> _TrackingArrowCursor:
+            _ = (sql, params)
+            return _make_cursor()
+
+    sync_driver = SQLiteSyncDriver(_SyncArrowConn())
+    sync_res = sync_driver.select_to_arrow("SELECT id FROM t", return_format="batches", batch_size=2)
+    assert isinstance(sync_res.data, list)
+    assert [b.num_rows for b in sync_res.data] == [2, 2]
+    assert sum(b.num_rows for b in sync_res.data) == 4
+    assert sync_res.rows_affected == 4
+    assert len(release_events) == 1
+
+    async_driver = SQLiteAsyncDriver(_AsyncArrowConn())
+    async_res = await async_driver.select_to_arrow("SELECT id FROM t", return_format="batches", batch_size=2)
+    assert isinstance(async_res.data, list)
+    assert [b.num_rows for b in async_res.data] == [2, 2]
+    assert sum(b.num_rows for b in async_res.data) == 4
+    assert async_res.rows_affected == 4
+    assert len(release_events) == 2

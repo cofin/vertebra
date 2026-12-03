@@ -316,7 +316,13 @@ class AwsAuroraDsqlIamTokenProvider(_BaseAwsSigV4TokenProvider, frozen=True, kw_
 
 
 class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=True):
-    """Azure Entra ID database token provider supporting client secret, Workload Identity, MSI, and IMDS."""
+    """Azure Entra ID database token provider supporting client secret, Workload Identity, MSI, and IMDS.
+
+    Microsoft Entra ID Resource Owner Password Credentials (ROPC, corresponding to ODBC
+    ``Authentication=ActiveDirectoryPassword``) is intentionally unsupported. Use client
+    credentials (``tenant_id``, ``client_id``, ``client_secret``), Workload Identity
+    (``federated_token_file``), App Service Managed Identity, Azure IMDS, or a custom ``fetcher``.
+    """
 
     tenant_id: str | None = None
     client_id: str | None = None

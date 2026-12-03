@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect as _inspect
+import os
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
@@ -14,6 +15,7 @@ import msgspec
 
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
+    AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueReservation,
@@ -324,7 +326,7 @@ class StoreQueueBackendConfig(msgspec.Struct, frozen=True):
 class StoreQueueBackend(BaseQueueBackend):
     """Engine-neutral queue backend adapting any AsyncQueueStore and notification source."""
 
-    __slots__ = ("_notification_source", "_store", "_terminal_ttl", "_wakeup_subscribed")
+    __slots__ = ("_claim_id", "_notification_source", "_store", "_terminal_ttl", "_wakeup_subscribed")
 
     def __init__(
         self,
@@ -352,6 +354,12 @@ class StoreQueueBackend(BaseQueueBackend):
         self._notification_source = notification_source
         self._terminal_ttl = terminal_ttl
         self._wakeup_subscribed = False
+        self._claim_id = f"worker:{os.getpid()}:{uuid4().hex[:8]}"
+
+    @property
+    def claim_id(self) -> str:
+        """Return the unique per-instance worker claim identifier used for lease fencing."""
+        return self._claim_id
 
     @property
     def store(self) -> AsyncQueueStore:
@@ -503,7 +511,7 @@ class StoreQueueBackend(BaseQueueBackend):
         entries = await self._store.claim(
             queues=target_queues,
             limit=limit,
-            worker_id="worker",
+            worker_id=self._claim_id,
             lease_seconds=30.0,
         )
         return [_entry_to_record(e, store_status="claimed") for e in entries]
@@ -522,7 +530,7 @@ class StoreQueueBackend(BaseQueueBackend):
         if isinstance(self._store, _ClaimJobStore):
             claimed_entry = await self._store.claim_job(
                 target_id,
-                worker_id="worker",
+                worker_id=self._claim_id,
                 lease_seconds=30.0,
                 expected_attempt=expected_attempt,
             )
@@ -543,13 +551,19 @@ class StoreQueueBackend(BaseQueueBackend):
         claimed_batch = await self._store.claim(
             queues=(existing.queue,),
             limit=target_idx + 1,
-            worker_id="worker",
+            worker_id=self._claim_id,
             lease_seconds=30.0,
         )
         matched: QueueEntry | None = None
         for entry in claimed_batch:
             if entry.job_id == target_id:
                 matched = entry
+            elif isinstance(self._store, AsyncQueueReleaseCapable):
+                await self._store.release(
+                    entry.job_id,
+                    attempt=entry.attempt,
+                    worker_id=self._claim_id,
+                )
             else:
                 await self._store.nack(
                     entry.job_id,
@@ -659,7 +673,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 continue
             touched_ids.add(touch.task_id)
             touched_job_ids.append(target_id)
-            owner = entry.worker_id or worker_id or "worker"
+            owner = entry.worker_id or worker_id or self._claim_id
             by_worker.setdefault(owner, []).append(target_id)
         if touched_job_ids:
             await self._store.touch_heartbeats(touched_job_ids, heartbeat_at_ms=now_ms)
@@ -1009,6 +1023,10 @@ class StoreQueueBackend(BaseQueueBackend):
             return None
         target_queues = tuple(dict.fromkeys(entry.queue for entry in ready))
         return await self._store.next_due_delay(target_queues)
+
+    async def on_drain(self) -> None:
+        """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
+        return None
 
     async def close(self) -> None:
         """Close backing store resources."""

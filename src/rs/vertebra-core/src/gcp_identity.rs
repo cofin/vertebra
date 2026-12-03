@@ -138,11 +138,17 @@ struct OAuthIdTokenResponse {
     id_token: Option<String>,
 }
 
+fn slice_is_empty<T>(values: &[T]) -> bool {
+    values.is_empty()
+}
+
 #[derive(Serialize)]
 struct IamGenerateIdTokenRequest<'a> {
     audience: &'a str,
     #[serde(rename = "includeEmail")]
     include_email: bool,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    delegates: &'a [String],
 }
 
 #[derive(Deserialize)]
@@ -554,15 +560,23 @@ impl GcpIdTokenCache {
                 base,
                 target_service_account,
                 iam_endpoint,
+                impersonation_url,
+                delegates,
                 quota_project_id,
                 ..
             } => {
                 let source_token = self.credentials.fetch_source_access_token(base).await?;
-                let url = format!(
-                    "{}/v1/projects/-/serviceAccounts/{}:generateIdToken",
-                    iam_endpoint.trim_end_matches('/'),
-                    target_service_account
-                );
+                let url = impersonation_url
+                    .as_deref()
+                    .and_then(|raw| raw.strip_suffix(":generateAccessToken"))
+                    .map(|prefix| format!("{prefix}:generateIdToken"))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{}/v1/projects/-/serviceAccounts/{}:generateIdToken",
+                            iam_endpoint.trim_end_matches('/'),
+                            target_service_account
+                        )
+                    });
                 let mut req = self
                     .credentials
                     .http_client()
@@ -571,8 +585,12 @@ impl GcpIdTokenCache {
                     .json(&IamGenerateIdTokenRequest {
                         audience,
                         include_email: self.options.include_email,
+                        delegates,
                     });
-                if let Some(qp) = quota_project_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let effective_qp = quota_project_id
+                    .as_deref()
+                    .or_else(|| self.credentials.quota_project_id());
+                if let Some(qp) = effective_qp.filter(|s| !s.trim().is_empty()) {
                     req = req.header("x-goog-user-project", qp.trim());
                 }
                 let resp = req
@@ -704,6 +722,7 @@ impl GcpIdTokenCache {
                     .json(&IamGenerateIdTokenRequest {
                         audience,
                         include_email: self.options.include_email,
+                        delegates: &[],
                     });
                 if let Some(qp) = quota_project_id.as_deref().filter(|s| !s.trim().is_empty()) {
                     req = req.header("x-goog-user-project", qp.trim());

@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Any, Final, Self, cast
 from urllib.parse import urlparse
 
+import msgspec
 from sqlspec.core import (
     SQL,
     DriverParameterProfile,
@@ -415,15 +416,19 @@ def resolve_bigquery_config(
     maximum_bytes_billed: int | None = None,
     rest_endpoint: str | None = None,
     storage_endpoint: str | None = None,
+    token_cache: Any = None,
     **extra_kwargs: Any,
 ) -> BigQueryConfig:
     """Resolve keyword, DSN, or mapping parameters into a validated ``BigQueryConfig``."""
     _ = session_enabled
     if isinstance(connection_config, BigQueryConfig):
+        if token_cache is not None:
+            return msgspec.structs.replace(connection_config, token_cache=token_cache)
         return connection_config
     effective_dsn = dsn or (connection_config if isinstance(connection_config, str) else None)
     config_map: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
     config_map.update({k: v for k, v in extra_kwargs.items() if v is not None})
+    effective_token_cache = token_cache if token_cache is not None else config_map.get("token_cache")
     if effective_dsn is None:
         raw_dsn = config_map.get("dsn") or config_map.get("url")
         if isinstance(raw_dsn, str) and raw_dsn.strip():
@@ -434,7 +439,10 @@ def resolve_bigquery_config(
         if scheme not in _BIGQUERY_ALLOWED_SCHEMES:
             msg = f"BigQuery DSN must use bigquery:// or bq:// scheme, got {parsed.scheme!r}"
             raise ImproperConfigurationError(msg)
-        return BigQueryConfig.from_dsn(effective_dsn)
+        dsn_overrides: dict[str, Any] = {}
+        if effective_token_cache is not None:
+            dsn_overrides["token_cache"] = effective_token_cache
+        return BigQueryConfig.from_dsn(effective_dsn, **dsn_overrides)
 
     effective_project = str(project_id or config_map.get("project_id") or config_map.get("project") or "")
     effective_dataset = dataset_id or config_map.get("dataset_id") or config_map.get("dataset")
@@ -452,6 +460,8 @@ def resolve_bigquery_config(
         "scopes": effective_scopes,
         "maximum_bytes_billed": effective_max_bytes,
     }
+    if effective_token_cache is not None:
+        kwargs["token_cache"] = effective_token_cache
     for optional_key in (
         "job_timeout_ms",
         "priority",

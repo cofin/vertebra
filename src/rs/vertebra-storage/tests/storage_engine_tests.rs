@@ -5383,6 +5383,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         access_token: Some("tok".to_string()),
         credential_cache: None,
         quota_project_id: None,
+        kms_key_name: None,
         endpoint: Some("http://127.0.0.1:9".to_string()),
         allow_http: true,
         skip_signature: true,

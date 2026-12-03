@@ -71,6 +71,8 @@ class BigQueryConnectionParams(TypedDict):
     """Billing and quota attribution Google Cloud project ID."""
     access_token: NotRequired[str | None]
     """Static or dynamic bearer access token credential."""
+    token_cache: NotRequired[Any]
+    """Shared GCP OAuth2 token cache reused across BigQuery REST and Storage RPCs."""
     use_gcloud_cli: NotRequired[bool]
     """Allow fallback to active ``gcloud`` CLI credentials."""
     pool_size: NotRequired[int]

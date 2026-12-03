@@ -5,10 +5,10 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, cast, overload
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
+from urllib.parse import unquote, urlparse
 
-from vertebra.extensions._storage_common import resolve_object_store_pair
+from vertebra.extensions._storage_common import normalize_storage_uri, resolve_object_store_pair
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,
@@ -82,11 +82,11 @@ class ObjectStoreBackend(ObjectStoreBase):
     """SQLSpec ObjectStoreBase implementation backed by Vertebra's native ObjectStore."""
 
     backend_type: ClassVar[str] = "vertebra"
-    __slots__ = ("_async_store", "_base_path", "_sync_store", "protocol", "store_uri")
+    __slots__ = ("_async_store", "_base_path", "_closed", "_owns_store", "_sync_store", "protocol", "store_uri")
 
     def __init__(
         self,
-        uri: str | SyncObjectStore | AsyncObjectStore | StorageConfig | None = None,
+        uri: str | Path | SyncObjectStore | AsyncObjectStore | StorageConfig | None = None,
         *,
         store: SyncObjectStore | AsyncObjectStore | StorageConfig | None = None,
         base_path: str = "",
@@ -96,10 +96,12 @@ class ObjectStoreBackend(ObjectStoreBase):
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
         **kwargs: Any,
     ) -> None:
-        """Initialize the SQLSpec storage backend from a URI or pre-configured ObjectStore.
+        """Initialize the SQLSpec storage backend from a URI, local path, config, or pre-configured ObjectStore.
 
         Args:
-            uri: Either a storage URI (`memory://`, `file://`, `s3://`, `gs://`, `az://`, `oci://`, `r2://`) or an `ObjectStore`.
+            uri: A storage URI (`memory://`, `file://`, `local://`, `s3://`, `s3a://`, `gs://`, `gcs://`,
+                `az://`, `azure://`, `abfs://`, `abfss://`, `adl://`, `oci://`, `r2://`, `b2://`), a local
+                filesystem path, a `StorageConfig`, or a pre-configured `ObjectStore`.
             store: Optional explicit `ObjectStore` instance taking precedence over `uri`.
             base_path: Base path prefix prepended to relative object paths.
             prefix: Alias for `base_path` when configuring key namespaces directly.
@@ -120,19 +122,33 @@ class ObjectStoreBackend(ObjectStoreBase):
             if isinstance(value, (str, int, float, bool)):
                 merged_options.setdefault(str(key), str(value))
 
-        target = store if store is not None else uri
+        target: str | Path | SyncObjectStore | AsyncObjectStore | StorageConfig | None = (
+            store if store is not None else uri
+        )
+        extracted_prefix = ""
+        resolved_target: str | Path | SyncObjectStore | AsyncObjectStore | StorageConfig | None = target
+        if store is None and (isinstance(uri, Path) or (isinstance(uri, str) and uri.strip())):
+            store_url, extracted_prefix, extracted_options = normalize_storage_uri(uri)
+            resolved_target = store_url
+            merged_options = {**extracted_options, **merged_options}
+
         sync_store, async_store = resolve_object_store_pair(
-            target,
+            resolved_target,
             options=merged_options or None,
             signing=signing,
             token_cache=token_cache,
             missing_message="SQLSpec storage requires an explicit store, configuration, or URI",
+            already_normalized=store is None
+            and (isinstance(uri, Path) or (isinstance(uri, str) and bool(uri.strip()))),
         )
 
-        effective_prefix = (base_path or prefix).strip("/")
+        explicit_prefix = (base_path or prefix).strip("/")
+        combined_prefix = "/".join(part for part in (extracted_prefix.strip("/"), explicit_prefix) if part)
         self._sync_store = sync_store
         self._async_store = async_store
-        self._base_path = effective_prefix
+        self._base_path = combined_prefix
+        self._owns_store = not isinstance(target, (SyncObjectStore, AsyncObjectStore))
+        self._closed = False
         if store is not None and isinstance(uri, str) and uri.strip():
             self.store_uri = uri
             parsed_scheme = urlparse(uri).scheme
@@ -140,6 +156,47 @@ class ObjectStoreBackend(ObjectStoreBase):
         else:
             self.store_uri = sync_store.url
             self.protocol = self._normalize_protocol(sync_store.scheme)
+
+    @property
+    def closed(self) -> bool:
+        """Return True after `close()` or `aclose()` has been called."""
+        return self._closed
+
+    def close(self) -> None:
+        """Close owned underlying object stores; no-op on injected external stores or repeated calls."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_store:
+            self._sync_store.close()
+            self._async_store.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close owned underlying object stores; no-op on injected external stores."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_store:
+            await self._async_store.aclose()
+            self._sync_store.close()
+
+    def __enter__(self) -> Self:
+        """Enter the synchronous context manager and return self."""
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Close owned stores when exiting the synchronous context manager."""
+        _ = (exc_type, exc_val, exc_tb)
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        """Enter the asynchronous context manager and return self."""
+        return self
+
+    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Close owned stores when exiting the asynchronous context manager."""
+        _ = (exc_type, exc_val, exc_tb)
+        await self.aclose()
 
     @property
     def sync_store(self) -> SyncObjectStore:
@@ -166,7 +223,12 @@ class ObjectStoreBackend(ObjectStoreBase):
         resolved = self._qualify(path)
         parsed = urlparse(self.store_uri)
         if self.protocol == "file":
-            root = Path(parsed.netloc + parsed.path if parsed.netloc else parsed.path)
+            raw_root = (
+                unquote(parsed.netloc + parsed.path)
+                if parsed.netloc and parsed.netloc.lower() != "localhost"
+                else unquote(parsed.path)
+            )
+            root = Path(raw_root)
             return str((root / resolved).resolve()) if resolved else str(root.resolve())
         joined = "/".join(part.strip("/") for part in (parsed.path, resolved) if part.strip("/"))
         authority = f"{parsed.scheme}://{parsed.netloc}"
@@ -209,10 +271,11 @@ class ObjectStoreBackend(ObjectStoreBase):
         qualified = self._qualify(path).rstrip("/")
         if recursive:
             items = self._sync_store.list(qualified)
-            for item in items:
-                self._sync_store.delete(item.path)
+            keys = [item.path for item in items]
             if qualified and self._sync_store.exists(qualified):
-                self._sync_store.delete(qualified)
+                keys.append(qualified)
+            if keys:
+                self._sync_store.delete_many(keys)
             return
         is_exact = bool(qualified) and self._sync_store.exists(qualified)
         if not is_exact and self._sync_store.list(qualified):
@@ -438,10 +501,11 @@ class ObjectStoreBackend(ObjectStoreBase):
         qualified = self._qualify(path).rstrip("/")
         if recursive:
             items = await self._async_store.list(qualified)
-            for item in items:
-                await self._async_store.delete(item.path)
+            keys = [item.path for item in items]
             if qualified and await self._async_store.exists(qualified):
-                await self._async_store.delete(qualified)
+                keys.append(qualified)
+            if keys:
+                await self._async_store.delete_many(keys)
             return
         is_exact = bool(qualified) and await self._async_store.exists(qualified)
         if not is_exact and await self._async_store.list(qualified):
@@ -639,7 +703,9 @@ class ObjectStoreBackend(ObjectStoreBase):
             msg = f"URI scheme {parsed_in.scheme!r} does not match store URI {self.store_uri!r}"
             raise ValueError(msg)
         if in_proto == "file":
-            return parsed_in.netloc + parsed_in.path if parsed_in.netloc else parsed_in.path
+            if parsed_in.netloc and parsed_in.netloc.lower() != "localhost":
+                return unquote(parsed_in.netloc + parsed_in.path)
+            return unquote(parsed_in.path)
         if in_proto == "memory":
             if parsed_store.netloc and parsed_in.netloc and parsed_in.netloc != parsed_store.netloc:
                 msg = f"Memory store authority {parsed_in.netloc!r} does not match {self.store_uri!r}"
@@ -676,7 +742,12 @@ class ObjectStoreBackend(ObjectStoreBase):
         raw_str = self._strip_matching_uri_prefix(raw_str)
         if self.protocol == "file":
             parsed = urlparse(self.store_uri)
-            local_root = Path(parsed.netloc + parsed.path if parsed.netloc else parsed.path).resolve()
+            raw_root = (
+                unquote(parsed.netloc + parsed.path)
+                if parsed.netloc and parsed.netloc.lower() != "localhost"
+                else unquote(parsed.path)
+            )
+            local_root = Path(raw_root).resolve()
             candidate = Path(raw_str)
             if candidate.is_absolute():
                 resolved_candidate = candidate.resolve()
@@ -715,7 +786,7 @@ class ObjectStoreBackend(ObjectStoreBase):
     def _write_options(
         kwargs: dict[str, Any], *, overwrite: bool = True, allow_part_size: bool = False
     ) -> dict[str, Any]:
-        """Select supported native conditional, metadata, and integrity write options."""
+        """Select supported native conditional, metadata, encryption, and integrity write options."""
         options: dict[str, Any] = {
             key: kwargs[key]
             for key in (
@@ -728,6 +799,7 @@ class ObjectStoreBackend(ObjectStoreBase):
                 "expected_sha256",
                 "expected_crc32c",
                 "expected_md5",
+                "kms_key_name",
             )
             if key in kwargs
         }
@@ -813,8 +885,12 @@ class ObjectStoreBackend(ObjectStoreBase):
         lowered = scheme.lower()
         if lowered == "gcs":
             return "gs"
-        if lowered == "azure":
+        if lowered in {"azure", "abfs", "abfss", "adl"}:
             return "az"
+        if lowered == "s3a":
+            return "s3"
+        if lowered == "local":
+            return "file"
         return lowered
 
 

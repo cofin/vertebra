@@ -143,6 +143,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
 
     def cursor(self, *, lazy_begin: bool = False) -> SyncDuckDBCursor:
         """Create a native synchronous DBAPI-style cursor on the driver's client."""
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         return self._require_client().cursor(lazy_begin=lazy_begin)
 
     def pipeline(self, *, transaction: bool = True) -> SyncDuckDBPipeline:
@@ -151,6 +153,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
 
     def begin(self) -> None:
         """Begin an explicit DuckDB transaction on the writer session."""
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         client = self._require_client()
         if not client.in_transaction:
             client.begin()
@@ -218,7 +222,7 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
             client.close()
 
     def refresh_secrets(self, *, force: bool = True) -> None:
-        """Evaluate configured `value_provider` secrets and apply `CREATE OR REPLACE SECRET` when due."""
+        """Evaluate configured `value_provider` secrets and apply `CREATE OR REPLACE TEMPORARY SECRET` when due."""
         self._refresh_dynamic_secrets(force=force)
 
     def execute(
@@ -229,6 +233,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> int:
         """Execute a DDL or DML statement and return the affected row count."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         try:
             rowcount: int = self._run_dml(sql, parameters)[0]
         except Exception as exc:
@@ -244,6 +250,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> tuple[int, int | None]:
         """Execute a DML or DDL statement and return `(rowcount, None)`."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         try:
             result: tuple[int, int | None] = self._run_dml(sql, parameters)
         except Exception as exc:
@@ -261,6 +269,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
         _ = kwargs
         if not parameter_sets:
             return 0
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         cur = self._require_client().cursor()
         try:
             cur.executemany(sql, parameter_sets)
@@ -277,6 +287,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute SQL and return `(tuple_rows, column_names)` preserving column names on empty result sets."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         try:
             result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._fetch_rows(sql, parameters)
         except Exception as exc:
@@ -292,6 +304,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> list[tuple[Any, ...]]:
         """Execute a query and return unboxed tuple rows."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         try:
             rows: list[tuple[Any, ...]] = self._fetch_rows(sql, parameters)[0]
         except Exception as exc:
@@ -309,6 +323,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> list[Any]:
         """Execute a `SELECT` query and hydrate rows into dictionaries or `schema_type` instances."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         if schema_type is None or schema_type is dict:
             try:
                 dict_rows: list[Any] = self._fetch_dicts(sql, parameters)
@@ -333,6 +349,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         if schema_type is None or schema_type is dict:
             try:
                 rows = self._fetch_dicts(sql, parameters)
@@ -361,6 +379,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         if schema_type is None or schema_type is dict:
             try:
                 rows = self._fetch_dicts(sql, parameters)
@@ -386,6 +406,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> Any:
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         try:
             val = self._fetch_value(sql, parameters)
         except Exception as exc:
@@ -418,6 +440,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
     ) -> ArrowCursor:
         """Stream analytical query results into an `ArrowCursor`, spilling to `VTBARROW` SHM at `threshold_rows`."""
         _ = kwargs
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         client = self._require_client()
         try:
             native_cursor = client.select_to_arrow(
@@ -453,6 +477,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
         """Stream Arrow record batches from `vertebra._duckdb` shared-memory cursors."""
         _ = kwargs
         chunk = max(1, int(batch_size))
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         client = self._require_client()
         try:
             native_cursors = client.stream_arrow_batches(
@@ -508,6 +534,8 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
                 validate_identifier(col_str, "column", allow_dots=False)
                 col_list.append(col_str)
 
+        if self._dynamic_secrets:
+            self._refresh_dynamic_secrets(force=False)
         client = self._require_client()
         schema = getattr(data, "schema", None)
         if is_arrow_bulk_input(data) or schema is not None:
@@ -566,7 +594,7 @@ class SyncDuckDBDriver(SyncDatabaseDriver[DuckDBConfig]):
             exc.add_note(f"DuckDB secret refresh after credential rejection failed: {refresh_exc}")
 
     def _refresh_dynamic_secrets(self, *, force: bool = False) -> None:
-        if not self._dynamic_secrets or self._closed:
+        if not self._dynamic_secrets or self._closed or self._client is None:
             return
         client = self._require_client()
         now_monotonic = time.monotonic()

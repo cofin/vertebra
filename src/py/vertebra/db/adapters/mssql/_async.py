@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 from vertebra._vertebra import NotFoundError, OperationalError
 from vertebra.db.adapters.mssql.config import MSSQLConfig
@@ -88,9 +88,16 @@ class AsyncMSSQLDriver(AsyncDatabaseDriver[MSSQLConfig]):
         return None
 
     def cursor(self, *, lazy_begin: bool = False) -> AsyncMSSQLCursor:
-        """Return a native `AsyncMSSQLCursor` bound to this driver's client."""
+        """Return an asynchronous cursor bound to this driver's client.
+
+        When `token_provider` is configured, wraps the native cursor so initial Entra ID token
+        resolution (and single-retry refresh on auth rejection) runs before cursor execution even
+        when `connect()` has not yet been awaited.
+        """
         self._ensure_open()
         cur: AsyncMSSQLCursor = self._client.cursor(lazy_begin=lazy_begin)
+        if self.config.token_provider is not None:
+            return cast("AsyncMSSQLCursor", _AsyncMSSQLTokenCursor(self, cur))
         return cur
 
     def pipeline(self) -> AsyncMSSQLPipeline:
@@ -431,3 +438,93 @@ class AsyncMSSQLDriver(AsyncDatabaseDriver[MSSQLConfig]):
                 raise
         msg = "MSSQL authentication retry exhausted"
         raise OperationalError(msg)
+
+
+class _AsyncMSSQLTokenCursor:
+    """Thin async cursor wrapper ensuring Entra tokens are resolved before direct cursor execution."""
+
+    __slots__ = ("__weakref__", "_cursor", "_driver")
+
+    def __init__(self, driver: AsyncMSSQLDriver, cursor: Any) -> None:
+        self._driver = driver
+        self._cursor = cursor
+
+    @property
+    def arraysize(self) -> int:
+        """Return the underlying cursor's `arraysize`."""
+        return int(self._cursor.arraysize)
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        self._cursor.arraysize = value
+
+    @property
+    def description(self) -> Any:
+        """Return DB-API column description metadata from the underlying cursor."""
+        return self._cursor.description
+
+    @property
+    def rowcount(self) -> int:
+        """Return the affected row count from the underlying cursor."""
+        return int(self._cursor.rowcount)
+
+    @property
+    def lastrowid(self) -> Any:
+        """Return the last inserted row identifier from the underlying cursor."""
+        return self._cursor.lastrowid
+
+    async def execute(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Self:
+        """Resolve or refresh the Entra token if needed and execute `sql` on the native cursor."""
+
+        async def _op(_client: Any) -> Any:
+            if params is None:
+                return await self._cursor.execute(sql)
+            return await self._cursor.execute(sql, params)
+
+        await self._driver._run_with_client(_op)
+        return self
+
+    async def executemany(
+        self,
+        sql: str,
+        seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+    ) -> Self:
+        """Resolve or refresh the Entra token if needed and execute `sql` over `seq_of_params`."""
+        await self._driver._run_with_client(lambda _client: self._cursor.executemany(sql, seq_of_params))
+        return self
+
+    async def fetchone(self) -> tuple[Any, ...] | None:
+        """Fetch the next row from the underlying cursor."""
+        return cast("tuple[Any, ...] | None", await self._cursor.fetchone())
+
+    async def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        """Fetch up to `size` rows from the underlying cursor."""
+        if size is None:
+            return cast("list[tuple[Any, ...]]", await self._cursor.fetchmany())
+        return cast("list[tuple[Any, ...]]", await self._cursor.fetchmany(size))
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        """Fetch all remaining rows from the underlying cursor."""
+        return cast("list[tuple[Any, ...]]", await self._cursor.fetchall())
+
+    async def close(self) -> None:
+        """Close the underlying native cursor."""
+        await self._cursor.close()
+
+    async def __aenter__(self) -> Self:
+        """Ensure the initial Entra token is resolved on async context entry."""
+        if self._driver.config.token_provider is not None and not self._driver.in_transaction:
+            await self._driver._refresh_aad_token_async()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close the underlying native cursor on async context exit."""
+        _ = (exc_type, exc_val, exc_tb)
+        await self.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)

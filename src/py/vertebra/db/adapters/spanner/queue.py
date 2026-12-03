@@ -558,8 +558,11 @@ class _BaseSpannerQueueStore:
         error_message: str,
         retry_delay_s: float | None,
         force_dlq: bool,
+        worker_id: str | None = None,
     ) -> tuple[list[tuple[str, Any]], dict[str, Any] | None] | None:
         if row is None or str(row.get("status")) != "running" or int(row.get("attempt", 0)) != attempt:
+            return None
+        if worker_id is not None and str(row.get("consumer_name") or "") != worker_id:
             return None
         now = time.time()
         is_pg = self._is_pg
@@ -590,6 +593,7 @@ class _BaseSpannerQueueStore:
                     attempt=attempt,
                     last_error=combined_error,
                     completed_at_ms=int(now * 1000),
+                    worker_id=worker_id,
                     is_pg=is_pg,
                 ),
             ]
@@ -612,6 +616,7 @@ class _BaseSpannerQueueStore:
                 attempt=attempt,
                 scheduled_at=now + max(0.0, float(retry_delay_s)),
                 last_error=combined_error,
+                worker_id=worker_id,
                 is_pg=is_pg,
             )
         ], None
@@ -835,8 +840,8 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
 
         return cast("QueueEntry | None", self._driver.run_in_transaction(_tx_claim_job))
 
-    def ack(self, job_id: str, *, attempt: int) -> bool:
-        """Acknowledge a fenced ``(job_id, attempt)`` claim."""
+    def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Acknowledge a fenced ``(job_id, attempt, worker_id)`` claim."""
         return bool(
             self._driver.execute(
                 *_build_ack_dml(
@@ -846,6 +851,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                     attempt=attempt,
                     cleanup=self._cleanup_on_ack,
                     completed_at_ms=int(time.time() * 1000),
+                    worker_id=worker_id,
                     is_pg=self._is_pg,
                 )
             )
@@ -859,8 +865,9 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
-        """Record a failed ``(job_id, attempt)`` execution and schedule retry or dead-lettering."""
+        """Record a failed ``(job_id, attempt, worker_id)`` execution and schedule retry or dead-lettering."""
         return self.nack_with_dlq(
             job_id,
             attempt=attempt,
@@ -868,6 +875,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             error_message=error,
             retry_delay_s=retry_delay_s,
             force_dlq=retry_delay_s is None,
+            worker_id=worker_id,
         )[0]
 
     def nack_with_dlq(
@@ -879,8 +887,9 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
         error_message: str,
         retry_delay_s: float | None = None,
         force_dlq: bool = False,
+        worker_id: str | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Execute attempt-fenced retry or DLQ routing inside one ``ReadWrite`` transaction."""
+        """Execute attempt- and worker-fenced retry or DLQ routing inside one ``ReadWrite`` transaction."""
         shard_id = self._shard_for(job_id)
 
         def _tx_nack(tx: SyncSpannerTransaction) -> tuple[bool, dict[str, Any] | None]:
@@ -896,6 +905,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                 error_message=error_message,
                 retry_delay_s=retry_delay_s,
                 force_dlq=force_dlq,
+                worker_id=worker_id,
             )
             if plan is None:
                 return False, None
@@ -905,6 +915,32 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             return True, dlq_record
 
         return cast("tuple[bool, dict[str, Any] | None]", self._driver.run_in_transaction(_tx_nack))
+
+    def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job to pending status without incrementing attempt on next claim."""
+        scheduled_at = time.time() + float(delay_seconds) if delay_seconds is not None and delay_seconds > 0 else None
+        return bool(
+            self._driver.execute(
+                *_build_release_dml(
+                    self._table_name,
+                    shard_id=self._shard_for(job_id),
+                    task_id=job_id,
+                    attempt=attempt,
+                    released_attempt=max(0, attempt - 1),
+                    scheduled_at=scheduled_at,
+                    worker_id=worker_id,
+                    is_pg=self._is_pg,
+                )
+            )
+            > 0
+        )
 
     def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend visibility leases for active ``(job_ids, worker_id)`` claims."""
@@ -1440,8 +1476,8 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
 
         return cast("QueueEntry | None", await self._driver.run_in_transaction(_tx_claim_job))
 
-    async def ack(self, job_id: str, *, attempt: int) -> bool:
-        """Acknowledge a fenced ``(job_id, attempt)`` claim asynchronously."""
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Acknowledge a fenced ``(job_id, attempt, worker_id)`` claim asynchronously."""
         return bool(
             (
                 await self._driver.execute(
@@ -1452,6 +1488,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                         attempt=attempt,
                         cleanup=self._cleanup_on_ack,
                         completed_at_ms=int(time.time() * 1000),
+                        worker_id=worker_id,
                         is_pg=self._is_pg,
                     )
                 )
@@ -1466,8 +1503,9 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
-        """Record a failed ``(job_id, attempt)`` execution and schedule retry or dead-lettering."""
+        """Record a failed ``(job_id, attempt, worker_id)`` execution and schedule retry or dead-lettering."""
         outcome = await self.nack_with_dlq(
             job_id,
             attempt=attempt,
@@ -1475,6 +1513,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             error_message=error,
             retry_delay_s=retry_delay_s,
             force_dlq=retry_delay_s is None,
+            worker_id=worker_id,
         )
         return outcome[0]
 
@@ -1487,8 +1526,9 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
         error_message: str,
         retry_delay_s: float | None = None,
         force_dlq: bool = False,
+        worker_id: str | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Execute attempt-fenced retry or DLQ routing inside one async ``ReadWrite`` transaction."""
+        """Execute attempt- and worker-fenced retry or DLQ routing inside one async ``ReadWrite`` transaction."""
         shard_id = self._shard_for(job_id)
 
         async def _tx_nack(tx: AsyncSpannerTransaction) -> tuple[bool, dict[str, Any] | None]:
@@ -1504,6 +1544,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                 error_message=error_message,
                 retry_delay_s=retry_delay_s,
                 force_dlq=force_dlq,
+                worker_id=worker_id,
             )
             if plan is None:
                 return False, None
@@ -1513,6 +1554,34 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             return True, dlq_record
 
         return cast("tuple[bool, dict[str, Any] | None]", await self._driver.run_in_transaction(_tx_nack))
+
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job asynchronously to pending status without incrementing attempt on next claim."""
+        scheduled_at = time.time() + float(delay_seconds) if delay_seconds is not None and delay_seconds > 0 else None
+        return bool(
+            (
+                await self._driver.execute(
+                    *_build_release_dml(
+                        self._table_name,
+                        shard_id=self._shard_for(job_id),
+                        task_id=job_id,
+                        attempt=attempt,
+                        released_attempt=max(0, attempt - 1),
+                        scheduled_at=scheduled_at,
+                        worker_id=worker_id,
+                        is_pg=self._is_pg,
+                    )
+                )
+            )
+            > 0
+        )
 
     async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend visibility leases asynchronously for active ``(job_ids, worker_id)`` claims."""
@@ -2192,23 +2261,35 @@ def _build_ack_dml(
     attempt: int,
     cleanup: bool,
     completed_at_ms: int,
+    worker_id: str | None = None,
     is_pg: bool,
 ) -> tuple[str, Any]:
+    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
     if cleanup:
+        params: dict[str, Any] = {"shard_id": shard_id, "task_id": task_id, "attempt": attempt}
+        pg_order: tuple[str, ...] = ("shard_id", "task_id", "attempt")
+        if worker_id is not None:
+            params["worker_id"] = worker_id
+            pg_order = ("shard_id", "task_id", "attempt", "worker_id")
         return _render_spanner_sql(
             f"DELETE FROM {table_name} "
-            "WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'",
-            {"shard_id": shard_id, "task_id": task_id, "attempt": attempt},
+            f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
+            params,
             is_pg=is_pg,
-            pg_order=("shard_id", "task_id", "attempt"),
+            pg_order=pg_order,
         )
+    params = {"shard_id": shard_id, "task_id": task_id, "attempt": attempt, "completed_at_ms": completed_at_ms}
+    pg_order = ("shard_id", "task_id", "attempt", "completed_at_ms")
+    if worker_id is not None:
+        params["worker_id"] = worker_id
+        pg_order = ("shard_id", "task_id", "attempt", "completed_at_ms", "worker_id")
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'acked', locked_until = NULL, "
         "worker_id = NULL, consumer_name = NULL, completed_at_ms = @completed_at_ms "
-        "WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'",
-        {"shard_id": shard_id, "task_id": task_id, "attempt": attempt, "completed_at_ms": completed_at_ms},
+        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
+        params,
         is_pg=is_pg,
-        pg_order=("shard_id", "task_id", "attempt", "completed_at_ms"),
+        pg_order=pg_order,
     )
 
 
@@ -2260,22 +2341,29 @@ def _build_mark_dead_letter(
     attempt: int,
     last_error: str,
     completed_at_ms: int,
+    worker_id: str | None = None,
     is_pg: bool,
 ) -> tuple[str, Any]:
+    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
+    params: dict[str, Any] = {
+        "last_error": last_error,
+        "shard_id": shard_id,
+        "task_id": task_id,
+        "attempt": attempt,
+        "completed_at_ms": completed_at_ms,
+    }
+    pg_order: tuple[str, ...] = ("last_error", "shard_id", "task_id", "attempt", "completed_at_ms")
+    if worker_id is not None:
+        params["worker_id"] = worker_id
+        pg_order = ("last_error", "shard_id", "task_id", "attempt", "completed_at_ms", "worker_id")
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'dead_letter', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, receipt_handle = NULL, last_error = @last_error, error = @last_error, "
         "completed_at_ms = @completed_at_ms "
-        "WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt",
-        {
-            "last_error": last_error,
-            "shard_id": shard_id,
-            "task_id": task_id,
-            "attempt": attempt,
-            "completed_at_ms": completed_at_ms,
-        },
+        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt{worker_clause}",
+        params,
         is_pg=is_pg,
-        pg_order=("last_error", "shard_id", "task_id", "attempt", "completed_at_ms"),
+        pg_order=pg_order,
     )
 
 
@@ -2287,20 +2375,55 @@ def _build_reschedule_job(
     attempt: int,
     scheduled_at: float,
     last_error: str,
+    worker_id: str | None = None,
     is_pg: bool,
 ) -> tuple[str, Any]:
+    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
+    params: dict[str, Any] = {
+        "scheduled_at": scheduled_at,
+        "last_error": last_error,
+        "shard_id": shard_id,
+        "task_id": task_id,
+        "attempt": attempt,
+    }
+    if worker_id is not None:
+        params["worker_id"] = worker_id
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'pending', scheduled_at = @scheduled_at, "
         "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL, "
         "last_error = @last_error, error = @last_error "
-        "WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt",
-        {
-            "scheduled_at": scheduled_at,
-            "last_error": last_error,
-            "shard_id": shard_id,
-            "task_id": task_id,
-            "attempt": attempt,
-        },
+        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt{worker_clause}",
+        params,
+        is_pg=is_pg,
+    )
+
+
+def _build_release_dml(
+    table_name: str,
+    *,
+    shard_id: int,
+    task_id: str,
+    attempt: int,
+    released_attempt: int,
+    scheduled_at: float | None,
+    worker_id: str | None = None,
+    is_pg: bool,
+) -> tuple[str, Any]:
+    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
+    params: dict[str, Any] = {
+        "released_attempt": released_attempt,
+        "scheduled_at": scheduled_at,
+        "shard_id": shard_id,
+        "task_id": task_id,
+        "attempt": attempt,
+    }
+    if worker_id is not None:
+        params["worker_id"] = worker_id
+    return _render_spanner_sql(
+        f"UPDATE {table_name} SET status = 'pending', attempt = @released_attempt, scheduled_at = @scheduled_at, "
+        "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL "
+        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
+        params,
         is_pg=is_pg,
     )
 

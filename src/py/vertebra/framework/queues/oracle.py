@@ -35,6 +35,7 @@ from vertebra.framework.queues.base import (
     QueueConfig,
     TaskEnvelope,
     TaskLane,
+    make_claim_id,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
@@ -130,7 +131,7 @@ class OracleQueueExecutor(Protocol):
 class OracleQueueBackend(_SqlQueueBackendBase):
     """Oracle Database queue backend using FOR UPDATE SKIP LOCKED over native stores or an executor."""
 
-    __slots__ = ("_config", "_executor", "_oracle_config", "_store", "_sync_store")
+    __slots__ = ("_claim_id", "_config", "_executor", "_oracle_config", "_store", "_sync_store")
 
     _sync_store_label = "SyncOracleQueueStore"
 
@@ -148,6 +149,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
         """Initialize the Oracle Database queue backend."""
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
         self._config = config or QueueConfig()
+        self._claim_id = make_claim_id(self._config.consumer_name)
         self._oracle_config = oracle_config
         if executor is not None:
             self._executor: OracleQueueExecutor | None = executor
@@ -240,14 +242,63 @@ class OracleQueueBackend(_SqlQueueBackendBase):
             rows = await self._claim_via_executor(lanes, batch_size=batch_size)
         return rows_to_envelopes(rows)
 
-    async def ack(self, envelope: TaskEnvelope) -> None:
-        """Delete acknowledged task and commit transaction."""
+    async def ack(self, envelope: TaskEnvelope) -> bool:
+        """Delete acknowledged task with worker and receipt fencing and commit transaction."""
         if self._store is not None:
-            await self._store.ack(envelope.task_id, attempt=envelope.attempt)
-            return
+            return await self._store_ack(envelope)
         assert self._executor is not None
-        await self._executor.execute("DELETE FROM vertebra_queue_jobs WHERE task_id = :1", envelope.task_id)
+        if envelope.receipt_handle:
+            affected = await self._executor.execute(
+                "DELETE FROM vertebra_queue_jobs "
+                "WHERE task_id = :1 AND status = 'running' AND consumer_name = :2 AND receipt_handle = :3",
+                envelope.task_id,
+                self._claim_id,
+                envelope.receipt_handle,
+            )
+        else:
+            affected = await self._executor.execute(
+                "DELETE FROM vertebra_queue_jobs WHERE task_id = :1 AND status = 'running' AND consumer_name = :2",
+                envelope.task_id,
+                self._claim_id,
+            )
         await self._executor.commit()
+        return affected > 0
+
+    async def release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
+        """Return a claimed job to pending status without incrementing attempt."""
+        if self._store is not None:
+            return await self._store_release(envelope, delay_seconds=delay_seconds)
+        assert self._executor is not None
+        sched_at = time.time() + delay_seconds if delay_seconds is not None and delay_seconds > 0 else None
+        if envelope.receipt_handle:
+            affected = await self._executor.execute(
+                "UPDATE vertebra_queue_jobs SET status = :1, attempt = :2, scheduled_at = :3, "
+                "locked_until = :4, receipt_handle = :5, consumer_name = NULL "
+                "WHERE task_id = :6 AND status = 'running' AND consumer_name = :7 AND receipt_handle = :8",
+                "pending",
+                envelope.attempt,
+                sched_at,
+                None,
+                None,
+                envelope.task_id,
+                self._claim_id,
+                envelope.receipt_handle,
+            )
+        else:
+            affected = await self._executor.execute(
+                "UPDATE vertebra_queue_jobs SET status = :1, attempt = :2, scheduled_at = :3, "
+                "locked_until = :4, receipt_handle = :5, consumer_name = NULL "
+                "WHERE task_id = :6 AND status = 'running' AND consumer_name = :7",
+                "pending",
+                envelope.attempt,
+                sched_at,
+                None,
+                None,
+                envelope.task_id,
+                self._claim_id,
+            )
+        await self._executor.commit()
+        return affected > 0
 
     async def nack(
         self,
@@ -257,13 +308,30 @@ class OracleQueueBackend(_SqlQueueBackendBase):
         delay_seconds: float | None = None,
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
-        """Route to DLQ or reschedule with backoff."""
+        """Route to DLQ or reschedule with backoff, fenced on active consumer ownership."""
         if self._store is not None:
             return await self._store_nack(envelope, error=error, delay_seconds=delay_seconds, send_to_dlq=send_to_dlq)
         assert self._executor is not None
         err_type, err_msg = error_type_and_message(error)
         now = time.time()
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
+            if envelope.receipt_handle:
+                deleted = await self._executor.execute(
+                    "DELETE FROM vertebra_queue_jobs "
+                    "WHERE task_id = :1 AND status = 'running' AND consumer_name = :2 AND receipt_handle = :3",
+                    envelope.task_id,
+                    self._claim_id,
+                    envelope.receipt_handle,
+                )
+            else:
+                deleted = await self._executor.execute(
+                    "DELETE FROM vertebra_queue_jobs WHERE task_id = :1 AND status = 'running' AND consumer_name = :2",
+                    envelope.task_id,
+                    self._claim_id,
+                )
+            if deleted <= 0:
+                await self._executor.commit()
+                return None
             dlq_id = uuid.uuid4().hex
             payload_str = encode_json_bytes(envelope).decode("utf-8")
             await self._executor.execute(
@@ -281,22 +349,38 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 err_msg,
                 now,
             )
-            await self._executor.execute("DELETE FROM vertebra_queue_jobs WHERE task_id = :1", envelope.task_id)
             await self._executor.commit()
             return DeadLetterEntry(
                 dlq_id=dlq_id, envelope=envelope, error_type=err_type, error_message=err_msg, failed_at=now
             )
         sched_at = now + (delay_seconds if delay_seconds is not None else 1.0)
-        await self._executor.execute(
-            "UPDATE vertebra_queue_jobs SET status = :1, attempt = :2, scheduled_at = :3, "
-            "locked_until = :4, receipt_handle = :5 WHERE task_id = :6",
-            "pending",
-            envelope.attempt + 1,
-            sched_at,
-            None,
-            None,
-            envelope.task_id,
-        )
+        if envelope.receipt_handle:
+            await self._executor.execute(
+                "UPDATE vertebra_queue_jobs SET status = :1, attempt = :2, scheduled_at = :3, "
+                "locked_until = :4, receipt_handle = :5, consumer_name = NULL "
+                "WHERE task_id = :6 AND status = 'running' AND consumer_name = :7 AND receipt_handle = :8",
+                "pending",
+                envelope.attempt + 1,
+                sched_at,
+                None,
+                None,
+                envelope.task_id,
+                self._claim_id,
+                envelope.receipt_handle,
+            )
+        else:
+            await self._executor.execute(
+                "UPDATE vertebra_queue_jobs SET status = :1, attempt = :2, scheduled_at = :3, "
+                "locked_until = :4, receipt_handle = :5, consumer_name = NULL "
+                "WHERE task_id = :6 AND status = 'running' AND consumer_name = :7",
+                "pending",
+                envelope.attempt + 1,
+                sched_at,
+                None,
+                None,
+                envelope.task_id,
+                self._claim_id,
+            )
         await self._executor.commit()
         return None
 
@@ -406,7 +490,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 "running",
                 next_attempt,
                 lock_until,
-                self._config.consumer_name,
+                self._claim_id,
                 row_handle,
                 task_id,
             )
@@ -414,7 +498,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 status="running",
                 attempt=next_attempt,
                 locked_until=lock_until,
-                consumer_name=self._config.consumer_name,
+                consumer_name=self._claim_id,
                 receipt_handle=row_handle,
             )
             claimed_rows.append(lowered)

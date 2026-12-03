@@ -34,7 +34,7 @@ if TYPE_CHECKING:
         SpanExporter,
         TraceContext,
     )
-    from vertebra.telemetry.plugin import TelemetryConfig, TelemetryPlugin
+    from vertebra.telemetry.plugin import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
 
 __all__ = (
     "CostTable",
@@ -52,6 +52,7 @@ __all__ = (
     "LogSink",
     "LoggingConfig",
     "ModelPricing",
+    "OpenSpanInfo",
     "SpanData",
     "SpanExporter",
     "SqlTracePropagator",
@@ -86,6 +87,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "LogSink": ("vertebra.telemetry.logger", "LogSink"),
     "LoggingConfig": ("vertebra.telemetry.logger", "LoggingConfig"),
     "ModelPricing": ("vertebra.telemetry.genai", "ModelPricing"),
+    "OpenSpanInfo": ("vertebra.telemetry.plugin", "OpenSpanInfo"),
     "SpanData": ("vertebra.telemetry.otel", "SpanData"),
     "SpanExporter": ("vertebra.telemetry.otel", "SpanExporter"),
     "SqlTracePropagator": ("vertebra.telemetry.db_propagation", "SqlTracePropagator"),

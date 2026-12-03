@@ -17,7 +17,7 @@ import sysconfig
 import textwrap
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Annotated, Any
@@ -32,14 +32,17 @@ import vertebra.telemetry.otel as otel_module
 import vertebra.telemetry.plugin as telemetry_plugin_module
 from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
-from vertebra.framework import Vertebra
+from vertebra.framework import HTTPException, Vertebra
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
 from vertebra.server._dispatch import (
+    _await_async_item,
     _invoke_sync_handler,
     _materialize_response,
     _run_before_send_sync,
     compile_handler_spec,
+    dispatch_batch,
+    partition_batch,
 )
 from vertebra.server._exception_policy import apply_before_send_sync
 from vertebra.server._loops import EventLoopPool, LoopBackend
@@ -63,6 +66,7 @@ from vertebra.telemetry import (
     LoggingConfig,
     LogHandler,
     LogSink,
+    OpenSpanInfo,
     SpanData,
     SpanExporter,
     SqlTracePropagator,
@@ -74,6 +78,7 @@ from vertebra.telemetry.otel import (
     DbPoolMetricSample,
     DbPoolRecorder,
 )
+from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -2355,3 +2360,499 @@ def test_platform_adapter_discovery_scans_entry_points_once_across_plugin_inits(
     adapters = [adapter for adapter, _registry in _RecordingAdapter.configured]
     assert [registry for _adapter, registry in _RecordingAdapter.configured] == [plugin.registry for plugin in plugins]
     assert adapters[0] is not adapters[1]
+
+
+@pytest.mark.parametrize("mode", ["callback", "subclass"])
+def test_open_span_eviction_hook_runs_outside_lock_before_new_span_insert(mode: str) -> None:
+    """Capacity eviction invokes ``on_open_span_evicted`` outside the lock before inserting the new span."""
+    clock = _ManualClock()
+    events: list[tuple[int, OpenSpanInfo, bool, int]] = []
+    plugin_ref: list[TelemetryPlugin] = []
+
+    def record_eviction(key: int, span: OpenSpanInfo) -> None:
+        plugin = plugin_ref[0]
+        events.append((key, span, plugin._open_spans_lock.locked(), len(plugin._open_spans)))
+
+    if mode == "callback":
+        plugin = TelemetryPlugin(
+            TelemetryConfig(span_capacity=8, open_span_capacity=1),
+            clock_ns=clock,
+            on_open_span_evicted=record_eviction,
+        )
+    else:
+
+        class _RecordingPlugin(TelemetryPlugin):
+            def on_open_span_evicted(self, key: int, span: OpenSpanInfo) -> None:
+                record_eviction(key, span)
+
+        plugin = _RecordingPlugin(
+            TelemetryConfig(span_capacity=8, open_span_capacity=1),
+            clock_ns=clock,
+        )
+
+    plugin_ref.append(plugin)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/stream")
+    def stream() -> bytes:
+        return b"chunk"
+
+    req1 = _route_request("GET", "/stream", request_id=101, headers=[("traceparent", _INBOUND_TRACEPARENT)])
+    start1 = clock.now_ns
+    assert _materialize(app, req1).status == 200
+    assert events == []
+
+    clock.advance(2_500)
+    req2 = _route_request("GET", "/stream", request_id=102, headers=[("traceparent", _LATER_TRACEPARENT)])
+    assert _materialize(app, req2).status == 200
+
+    assert len(events) == 1
+    evicted_key, evicted_info, lock_held, open_count_during_hook = events[0]
+    assert evicted_key == id(req1)
+    assert isinstance(evicted_info, OpenSpanInfo)
+    assert evicted_info.request_id == 101
+    assert evicted_info.context.trace_id == _INBOUND_TRACE_ID
+    assert evicted_info.parent_span_id == _INBOUND_SPAN_ID
+    assert evicted_info.start_ns == start1
+    assert lock_held is False
+    assert open_count_during_hook == 0
+    assert list(plugin._open_spans.keys()) == [id(req2)]
+
+
+def test_open_span_eviction_hook_fires_on_same_key_replacement_and_isolates_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same-key replacement invokes the eviction hook before new span activation and isolates hook errors."""
+    clock = _ManualClock()
+    seen: list[tuple[int, int, bool, bool]] = []
+    plugin_ref: list[TelemetryPlugin] = []
+
+    def failing_hook(key: int, span: OpenSpanInfo) -> None:
+        plugin = plugin_ref[0]
+        seen.append((key, span.request_id, plugin._open_spans_lock.locked(), key in plugin._open_spans))
+        raise RuntimeError("eviction hook error")
+
+    plugin = TelemetryPlugin(
+        TelemetryConfig(span_capacity=8, open_span_capacity=4),
+        clock_ns=clock,
+        on_open_span_evicted=failing_hook,
+    )
+    plugin_ref.append(plugin)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/export")
+    def export() -> bytes:
+        return b"chunk"
+
+    later = _route_request("GET", "/export", request_id=9, headers=[("traceparent", _LATER_TRACEPARENT)])
+    _leave_span_open_at(app, later, monkeypatch)
+    clock.advance(4_000)
+
+    sent = _serve(app, later)
+
+    assert sent.status == 200
+    assert seen == [(id(later), 7, False, False)]
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    assert spans[0].trace_id == "b" * 32
+
+
+@pytest.mark.anyio
+async def test_open_span_eviction_hook_flushes_remaining_spans_on_shutdown() -> None:
+    """Application shutdown evicts every remaining open span in FIFO order outside the lock."""
+    clock = _ManualClock()
+    evicted: list[tuple[int, int, bool]] = []
+    plugin_ref: list[TelemetryPlugin] = []
+
+    def on_evicted(key: int, span: OpenSpanInfo) -> None:
+        evicted.append((key, span.request_id, plugin_ref[0]._open_spans_lock.locked()))
+
+    plugin = TelemetryPlugin(
+        TelemetryConfig(span_capacity=8, open_span_capacity=4),
+        clock_ns=clock,
+        on_open_span_evicted=on_evicted,
+    )
+    plugin_ref.append(plugin)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/pending")
+    def pending() -> bytes:
+        return b"ok"
+
+    req1 = _route_request("GET", "/pending", request_id=201)
+    req2 = _route_request("GET", "/pending", request_id=202)
+    assert _materialize(app, req1).status == 200
+    assert _materialize(app, req2).status == 200
+    assert evicted == []
+
+    await app.shutdown()
+
+    assert evicted == [(id(req1), 201, False), (id(req2), 202, False)]
+    assert len(plugin._open_spans) == 0
+
+
+def test_telemetry_plugin_default_does_not_import_opentelemetry() -> None:
+    """Default ``TelemetryPlugin`` construction never imports ``opentelemetry``."""
+    script = (
+        "import sys; "
+        "from vertebra.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin; "
+        "p = TelemetryPlugin(TelemetryConfig()); "
+        "assert 'opentelemetry' not in sys.modules; "
+        "assert 'opentelemetry.trace' not in sys.modules; "
+        "assert p.config.emit_otel is False"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_telemetry_plugin_otel_raises_missing_dependency_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enabling OpenTelemetry without ``opentelemetry-api`` installed raises ``MissingDependencyError``."""
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", None)
+    reset_dependency_cache()
+    try:
+        with pytest.raises(MissingDependencyError) as exc_info:
+            TelemetryPlugin(emit_otel=True)
+        assert exc_info.value.install_package == "vertebra-core[opentelemetry]"
+    finally:
+        monkeypatch.undo()
+        reset_dependency_cache()
+
+
+def _collect_otel_metrics(reader: Any) -> dict[str, list[Any]]:
+    """Extract exported OpenTelemetry metric data points keyed by instrument name."""
+    data = reader.get_metrics_data()
+    if data is None:
+        return {}
+    by_name: dict[str, list[Any]] = {}
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                by_name.setdefault(metric.name, []).extend(metric.data.data_points)
+    return by_name
+
+
+def test_telemetry_plugin_otel_emits_correlated_server_spans_child_spans_and_metrics() -> None:
+    """``TelemetryPlugin`` correlates OTel spans, child spans, ``traceparent``, ``SpanExporter``, and HTTP metrics."""
+    otel_trace = pytest.importorskip("opentelemetry.trace")
+    sdk_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
+    sdk_metrics_export = pytest.importorskip("opentelemetry.sdk.metrics.export")
+    sdk_trace = pytest.importorskip("opentelemetry.sdk.trace")
+    sdk_trace_export = pytest.importorskip("opentelemetry.sdk.trace.export")
+    sdk_trace_in_mem = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+
+    span_sink = sdk_trace_in_mem.InMemorySpanExporter()
+    tracer_provider = sdk_trace.TracerProvider()
+    tracer_provider.add_span_processor(sdk_trace_export.SimpleSpanProcessor(span_sink))
+    metric_reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[metric_reader])
+
+    clock = _ManualClock()
+    plugin = TelemetryPlugin(
+        TelemetryConfig(service_name="orders-api", span_capacity=8),
+        clock_ns=clock,
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+    )
+    app = Vertebra(plugins=[plugin])
+    observed_in_handler: dict[str, str] = {}
+
+    @app.get("/items/{item_id}")
+    def get_item(item_id: str, trace_ctx: TypeDependency[TraceContext]) -> dict[str, str]:
+        current_otel = otel_trace.get_current_span().get_span_context()
+        observed_in_handler["trace_id"] = f"{current_otel.trace_id:032x}"
+        observed_in_handler["span_id"] = f"{current_otel.span_id:016x}"
+        observed_in_handler["di_trace_id"] = trace_ctx.trace_id
+        observed_in_handler["di_span_id"] = trace_ctx.span_id
+        app_tracer = tracer_provider.get_tracer("orders.handler")
+        with app_tracer.start_as_current_span("db.fetch_item"):
+            clock.advance(150_000_000)
+        return {"item_id": item_id}
+
+    started_ns = clock.now_ns
+    request = _route_request(
+        "GET",
+        "/items/42",
+        template="/items/{item_id}",
+        path_params={"item_id": "42"},
+        headers=[("traceparent", _INBOUND_TRACEPARENT)],
+    )
+    response = _serve(app, request)
+
+    assert response.status == 200
+    assert not otel_trace.get_current_span().get_span_context().is_valid
+
+    native_spans = plugin.span_exporter.drain_spans()
+    assert len(native_spans) == 1
+    native_span = native_spans[0]
+    assert native_span.name == "GET /items/{item_id}"
+    assert native_span.trace_id == _INBOUND_TRACE_ID
+    assert native_span.parent_span_id == _INBOUND_SPAN_ID
+    assert native_span.attributes == {
+        "service.name": "orders-api",
+        "http.method": "GET",
+        "http.target": "/items/42",
+        "http.status_code": 200,
+        "http.route": "/items/{item_id}",
+    }
+
+    otel_spans = span_sink.get_finished_spans()
+    assert [span.name for span in otel_spans] == ["db.fetch_item", "GET /items/{item_id}"]
+    child_span, server_span = otel_spans
+    assert server_span.kind == otel_trace.SpanKind.SERVER
+    assert f"{server_span.context.trace_id:032x}" == native_span.trace_id
+    assert f"{server_span.context.span_id:016x}" == native_span.span_id
+    assert server_span.parent is not None
+    assert f"{server_span.parent.span_id:016x}" == _INBOUND_SPAN_ID
+    assert server_span.start_time == started_ns
+    assert server_span.end_time == started_ns + 150_000_000
+    assert dict(server_span.attributes) == {
+        "http.request.method": "GET",
+        "http.response.status_code": 200,
+        "url.path": "/items/42",
+        "http.route": "/items/{item_id}",
+    }
+    assert server_span.status.status_code == otel_trace.StatusCode.UNSET
+
+    assert child_span.parent is not None
+    assert child_span.parent.span_id == server_span.context.span_id
+    assert child_span.context.trace_id == server_span.context.trace_id
+    assert observed_in_handler == {
+        "trace_id": native_span.trace_id,
+        "span_id": native_span.span_id,
+        "di_trace_id": native_span.trace_id,
+        "di_span_id": native_span.span_id,
+    }
+    assert _header_values(response, "traceparent") == [f"00-{native_span.trace_id}-{native_span.span_id}-01"]
+
+    exported_metrics = _collect_otel_metrics(metric_reader)
+    active_points = exported_metrics["http.server.active_requests"]
+    assert len(active_points) == 1
+    assert active_points[0].value == 0
+    assert dict(active_points[0].attributes) == {"http.request.method": "GET"}
+
+    duration_points = exported_metrics["http.server.request.duration"]
+    assert len(duration_points) == 1
+    assert duration_points[0].count == 1
+    assert duration_points[0].sum == pytest.approx(0.15)
+    assert dict(duration_points[0].attributes) == {
+        "http.request.method": "GET",
+        "http.response.status_code": 200,
+        "http.route": "/items/{item_id}",
+    }
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_status", "expected_error_status", "expected_error_type"),
+    [
+        pytest.param(
+            lambda: RuntimeError("database offline"),
+            500,
+            True,
+            "RuntimeError",
+            id="unhandled-500",
+        ),
+        pytest.param(
+            lambda: HTTPException(status_code=404, detail="missing"),
+            404,
+            False,
+            "HTTPException",
+            id="http-404",
+        ),
+    ],
+)
+def test_telemetry_plugin_otel_records_exceptions_and_error_status_for_5xx(
+    exc_factory: Callable[[], Exception],
+    expected_status: int,
+    expected_error_status: bool,
+    expected_error_type: str,
+) -> None:
+    """Unhandled exceptions record OTel exception events and set ``StatusCode.ERROR`` only on 5xx responses."""
+    otel_trace = pytest.importorskip("opentelemetry.trace")
+    sdk_trace = pytest.importorskip("opentelemetry.sdk.trace")
+    sdk_trace_export = pytest.importorskip("opentelemetry.sdk.trace.export")
+    sdk_trace_in_mem = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+
+    span_sink = sdk_trace_in_mem.InMemorySpanExporter()
+    tracer_provider = sdk_trace.TracerProvider()
+    tracer_provider.add_span_processor(sdk_trace_export.SimpleSpanProcessor(span_sink))
+
+    plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8), tracer_provider=tracer_provider)
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/boom")
+    def boom() -> dict[str, str]:
+        raise exc_factory()
+
+    response = _serve(app, _route_request("GET", "/boom"))
+
+    assert response.status == expected_status
+    otel_spans = span_sink.get_finished_spans()
+    assert len(otel_spans) == 1
+    server_span = otel_spans[0]
+    expected_code = otel_trace.StatusCode.ERROR if expected_error_status else otel_trace.StatusCode.UNSET
+    assert server_span.status.status_code == expected_code
+    assert server_span.attributes["error.type"] == expected_error_type
+    assert [event.name for event in server_span.events] == ["exception"]
+
+
+@pytest.mark.anyio
+async def test_telemetry_plugin_otel_eviction_and_shutdown_end_spans_and_decrement_active_requests() -> None:
+    """Eviction and shutdown end OTel spans and decrement ``http.server.active_requests`` before starting the next span."""
+    sdk_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
+    sdk_metrics_export = pytest.importorskip("opentelemetry.sdk.metrics.export")
+    sdk_trace = pytest.importorskip("opentelemetry.sdk.trace")
+    sdk_trace_export = pytest.importorskip("opentelemetry.sdk.trace.export")
+    sdk_trace_in_mem = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+
+    span_sink = sdk_trace_in_mem.InMemorySpanExporter()
+    tracer_provider = sdk_trace.TracerProvider()
+    tracer_provider.add_span_processor(sdk_trace_export.SimpleSpanProcessor(span_sink))
+    metric_reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[metric_reader])
+
+    clock = _ManualClock()
+    eviction_snapshots: list[tuple[int, int, int]] = []
+
+    def on_evicted(_key: int, span: OpenSpanInfo) -> None:
+        metrics_now = _collect_otel_metrics(metric_reader)
+        active_val = metrics_now["http.server.active_requests"][0].value
+        eviction_snapshots.append((span.request_id, len(span_sink.get_finished_spans()), active_val))
+
+    plugin = TelemetryPlugin(
+        TelemetryConfig(span_capacity=8, open_span_capacity=1),
+        clock_ns=clock,
+        on_open_span_evicted=on_evicted,
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+    )
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/sse")
+    def sse() -> bytes:
+        return b"event"
+
+    req1 = _route_request("GET", "/sse", request_id=301)
+    assert _materialize(app, req1).status == 200
+    assert len(span_sink.get_finished_spans()) == 0
+    assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 1
+
+    clock.advance(5_000)
+    evict_time = clock.now_ns
+    req2 = _route_request("GET", "/sse", request_id=302)
+    assert _materialize(app, req2).status == 200
+
+    assert eviction_snapshots == [(301, 1, 0)]
+    assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 1
+    assert span_sink.get_finished_spans()[0].end_time == evict_time
+    assert span_sink.get_finished_spans()[0].attributes.get("vertebra.span.evicted") is True
+
+    clock.advance(3_000)
+    shutdown_time = clock.now_ns
+    await app.shutdown()
+
+    assert eviction_snapshots == [(301, 1, 0), (302, 2, 0)]
+    assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 0
+    assert span_sink.get_finished_spans()[1].end_time == shutdown_time
+    assert span_sink.get_finished_spans()[1].attributes.get("vertebra.span.evicted") is True
+
+
+def test_telemetry_plugin_otel_skips_proxy_tracer_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Placeholder ``ProxyTracerProvider`` is skipped without failing native span recording or propagation."""
+    otel_trace = pytest.importorskip("opentelemetry.trace")
+    monkeypatch.setattr(otel_trace, "_TRACER_PROVIDER", None, raising=False)
+
+    plugin = TelemetryPlugin(
+        TelemetryConfig(span_capacity=8, emit_otel=True),
+        tracer_provider=otel_trace.ProxyTracerProvider(),
+    )
+    assert plugin._otel is not None
+    assert plugin._otel.provider_ready() is False
+
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    response = _serve(app, _route_request("GET", "/health"))
+    assert response.status == 200
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    assert _header_values(response, "traceparent") == [f"00-{spans[0].trace_id}-{spans[0].span_id}-01"]
+
+
+@pytest.mark.anyio
+async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_requests() -> None:
+    """Verify streaming direct-submit responses close open spans and decrement active_requests without eviction."""
+    sdk_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
+    sdk_metrics_export = pytest.importorskip("opentelemetry.sdk.metrics.export")
+    sdk_trace = pytest.importorskip("opentelemetry.sdk.trace")
+    sdk_trace_export = pytest.importorskip("opentelemetry.sdk.trace.export")
+    sdk_trace_in_mem = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+
+    span_sink = sdk_trace_in_mem.InMemorySpanExporter()
+    tracer_provider = sdk_trace.TracerProvider()
+    tracer_provider.add_span_processor(sdk_trace_export.SimpleSpanProcessor(span_sink))
+    metric_reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[metric_reader])
+
+    evictions: list[int] = []
+    plugin = TelemetryPlugin(
+        TelemetryConfig(span_capacity=16, open_span_capacity=4),
+        on_open_span_evicted=lambda _k, info: evictions.append(info.request_id),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+    )
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/stream-sync")
+    def stream_sync() -> tuple[int, list[tuple[str, str]], bytes]:
+        return (201, [("content-type", "text/plain")], b"sync-tuple")
+
+    @app.get("/stream-async")
+    async def stream_async() -> AsyncIterator[bytes]:
+        async def _gen() -> AsyncIterator[bytes]:
+            yield b"a"
+            yield b"b"
+
+        return _gen()
+
+    compiled = {hid: compile_handler_spec(handler) for hid, handler in app._handlers.items()}
+    submitted: list[Any] = []
+    stream_frames: list[Any] = []
+
+    req_sync = _route_request("GET", "/stream-sync", request_id=401)
+    dispatch_batch(
+        partition_batch([req_sync], compiled, []),
+        compiled,
+        [],
+        submit=submitted.append,
+    )
+    assert evictions == []
+    assert len(plugin._open_spans) == 0
+    assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 0
+
+    req_async = _route_request("GET", "/stream-async", request_id=402)
+    spec_async = compiled[req_async.handler_id]
+    coro = spec_async.invoker(req_async)
+
+    await _await_async_item(
+        coro,
+        req_async.request_id,
+        req_async,
+        None,
+        NativeResponse,
+        submitted.append,
+        None,
+        spec_async.status_code,
+        stream_submitter=lambda *args: stream_frames.append(args),
+        exception_context=spec_async.exception_context,
+    )
+
+    assert evictions == []
+    assert len(plugin._open_spans) == 0
+    assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 0
+    finished = span_sink.get_finished_spans()
+    assert len(finished) == 2
+    assert finished[0].attributes.get("vertebra.span.evicted") is None
+    assert finished[1].attributes.get("vertebra.span.evicted") is None

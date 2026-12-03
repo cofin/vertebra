@@ -834,7 +834,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
                             schema=table.schema,
                         )
             elif return_format == "batches":
-                arrow_data = iter(batches)
+                arrow_data = list(batches)
             elif return_format == "reader":
                 arrow_data = table.to_reader(max_chunksize=batch_size)
         return ArrowResult(statement=prepared, data=arrow_data, rows_affected=num_rows)

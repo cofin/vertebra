@@ -314,18 +314,70 @@ class SHMQueueBackend:
                 return True
         return False
 
-    async def ack(self, envelope: TaskEnvelope) -> None:
+    async def ack(self, envelope: TaskEnvelope) -> bool:
         """Acknowledge completed task by fenced CAS deletion of in-flight SHM record."""
         if not envelope.receipt_handle:
-            return
+            return False
         ring = self.ring
         rec_key = f"task:{envelope.task_id}"
         raw = ring.get_record(rec_key)
         if raw is None:
-            return
+            return False
         data = decode_json(raw)
         if isinstance(data, dict) and data.get("receipt_handle") == envelope.receipt_handle:
-            ring.cas_record(rec_key, raw, None)
+            return bool(ring.cas_record(rec_key, raw, None))
+        return False
+
+    async def release(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Release a claimed SHM task back to ready or scheduled status without incrementing attempt."""
+        if not envelope.receipt_handle:
+            return False
+        ring = self.ring
+        rec_key = f"task:{envelope.task_id}"
+        raw = ring.get_record(rec_key)
+        if raw is None:
+            return False
+        data = decode_json(raw)
+        if (
+            not isinstance(data, dict)
+            or data.get("status") != "in_flight"
+            or data.get("receipt_handle") != envelope.receipt_handle
+        ):
+            return False
+        now = time.time()
+        has_delay = delay_seconds is not None and delay_seconds > 0.0
+        sched_at = now + delay_seconds if has_delay and delay_seconds is not None else None
+        released_env = TaskEnvelope(
+            task_id=envelope.task_id,
+            task_name=envelope.task_name,
+            lane=envelope.lane,
+            args=envelope.args,
+            kwargs=envelope.kwargs,
+            attempt=envelope.attempt,
+            max_retries=envelope.max_retries,
+            enqueued_at=envelope.enqueued_at,
+            scheduled_at=sched_at,
+            idempotency_key=envelope.idempotency_key,
+            traceparent=envelope.traceparent,
+            receipt_handle=None,
+        )
+        new_status = "scheduled" if has_delay else "ready"
+        new_payload = _envelope_to_dict(
+            released_env,
+            status=new_status,
+            seq=int(data.get("seq") or time.time_ns()),
+            expires_at=data.get("expires_at"),
+        )
+        if not ring.cas_record(rec_key, raw, encode_json_bytes(new_payload)):
+            return False
+        if not has_delay:
+            self._emit_wakeup()
+        return True
 
     async def nack(
         self,
@@ -339,14 +391,11 @@ class SHMQueueBackend:
         ring = self.ring
         rec_key = f"task:{envelope.task_id}"
         raw = ring.get_record(rec_key)
-        if raw is not None:
-            data = decode_json(raw)
-            if (
-                isinstance(data, dict)
-                and envelope.receipt_handle
-                and data.get("receipt_handle") != envelope.receipt_handle
-            ):
-                return None
+        if raw is None:
+            return None
+        data = decode_json(raw)
+        if isinstance(data, dict) and envelope.receipt_handle and data.get("receipt_handle") != envelope.receipt_handle:
+            return None
 
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
         err_msg = str(error)
@@ -655,6 +704,11 @@ class SHMQueueBackend:
     def unlink(self) -> None:
         """Unlink the underlying named POSIX SHM segment."""
         ShmQueueRing.unlink(self._ring_name)
+
+    async def on_drain(self) -> None:
+        """Wake blocked SHM dequeue waiters when a worker enters lame-duck shutdown."""
+        if self._ring is not None:
+            self._ring.wake(True)
 
     async def close(self) -> None:
         """Close the local ShmQueueRing mapping without unlinking the shared segment."""

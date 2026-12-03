@@ -25,6 +25,7 @@ import msgspec
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from vertebra.cache import SyncCacheStore
+from vertebra.cache._prefix import resolve_relative_key_prefix
 
 if TYPE_CHECKING:
     from vertebra.agent.core.sse_hub import StreamBody
@@ -1314,6 +1315,7 @@ class CacheSseStreamBroker(SseStreamBroker):
                 capacity=store_capacity if store_capacity is not None else max(2048, replay_capacity * 16),
             )
         )
+        self._relative_prefix = resolve_relative_key_prefix(self._store, key_prefix, owns_store=self._owns_store)
         self._write_behind = self._store.scheme not in _INLINE_SCHEMES
         self._origin = secrets.token_hex(4)
         self._origin_seq = 0
@@ -1673,13 +1675,13 @@ class CacheSseStreamBroker(SseStreamBroker):
         return seq
 
     def _head_key(self, session_id: str) -> str:
-        return f"{self.key_prefix}h:{session_id}"
+        return f"{self._relative_prefix}h:{session_id}"
 
     def _slot_key(self, session_id: str, epoch: str, seq: int) -> str:
-        return f"{self.key_prefix}f:{session_id}:{epoch}:{seq}"
+        return f"{self._relative_prefix}f:{session_id}:{epoch}:{seq}"
 
     def _index_key(self, session_id: str, epoch: str, event_id: str) -> str:
-        return f"{self.key_prefix}i:{session_id}:{epoch}:{event_id}"
+        return f"{self._relative_prefix}i:{session_id}:{epoch}:{event_id}"
 
     def _read_head(self, session_id: str) -> tuple[str, int] | None:
         raw = self._store.get(self._head_key(session_id))

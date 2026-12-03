@@ -1692,7 +1692,7 @@ macro_rules! impl_mysql_client_pymethods {
 }
 
 /// Synchronous MySQL 8.4/9 and MariaDB client backed by `mysql_async` on the shared Tokio runtime.
-#[pyclass(module = "vertebra._mysql", frozen, immutable_type)]
+#[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
 pub struct SyncMySQLClient {
     pub(crate) core: Arc<MySQLClientCore>,
     lease: StdMutex<Option<LeaseGuard>>,
@@ -1906,7 +1906,7 @@ impl_mysql_client_pymethods!(
 
 /// Asynchronous MySQL 8.4/9 and MariaDB client backed by `mysql_async` and `vertebra_db::py_async`
 /// (`_vertebra_mysql_completion_drainer`).
-#[pyclass(module = "vertebra._mysql", frozen, immutable_type)]
+#[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
 pub struct AsyncMySQLClient {
     pub(crate) core: Arc<MySQLClientCore>,
     lease: Arc<StdMutex<Option<LeaseGuard>>>,

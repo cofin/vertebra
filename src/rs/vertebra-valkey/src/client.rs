@@ -128,11 +128,17 @@ fn resolve_engine_config(
 /// Synchronous native Valkey client releasing the Python GIL across blocking network calls.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(frozen, immutable_type, freelist = 128, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        weakref,
+        freelist = 128,
+        module = "vertebra._valkey"
+    )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, module = "vertebra._valkey")
+    pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
 )]
 pub struct SyncValkeyClient {
     engine: Arc<ValkeyEngine>,
@@ -948,11 +954,17 @@ impl SyncValkeyClient {
 /// Asynchronous native Valkey client resolving Python `asyncio.Future`s via Tokio completion queue.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(frozen, immutable_type, freelist = 128, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        weakref,
+        freelist = 128,
+        module = "vertebra._valkey"
+    )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, module = "vertebra._valkey")
+    pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
 )]
 pub struct AsyncValkeyClient {
     engine: Arc<ValkeyEngine>,
@@ -1998,11 +2010,17 @@ macro_rules! define_valkey_pipeline {
     ($name:ident, { $($tail:tt)* }) => {
         #[cfg_attr(
             not(Py_GIL_DISABLED),
-            pyclass(frozen, immutable_type, freelist = 128, module = "vertebra._valkey")
+            pyclass(
+                frozen,
+                immutable_type,
+                weakref,
+                freelist = 128,
+                module = "vertebra._valkey"
+            )
         )]
         #[cfg_attr(
             Py_GIL_DISABLED,
-            pyclass(frozen, immutable_type, module = "vertebra._valkey")
+            pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
         )]
         pub struct $name {
             inner: PipelineBuilder,

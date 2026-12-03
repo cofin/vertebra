@@ -425,15 +425,14 @@ class ToolRegistry:
                 or getattr(fn, "__doc__", "")
                 or ""
             )
-            resolved_confirmation = bool(
-                options.get(
-                    "mcp_requires_confirmation",
-                    opt_tool_dict.get(
-                        "requires_confirmation",
-                        meta_dict.get("requires_confirmation", False),
-                    ),
-                )
+            raw_confirmation = options.get(
+                "mcp_requires_confirmation",
+                opt_tool_dict.get(
+                    "requires_confirmation",
+                    meta_dict.get("requires_confirmation", False),
+                ),
             )
+            resolved_confirmation: Any = False if raw_confirmation is None else raw_confirmation
             resolved_timeout = options.get(
                 "mcp_timeout_seconds",
                 opt_tool_dict.get("timeout_seconds", meta_dict.get("timeout_seconds")),

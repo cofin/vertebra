@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 import msgspec
 
+from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.db.driver._common import BIGQUERY_DIALECT_TAG, BaseDatabaseConfig
 from vertebra.typing import (
     FrozenBaseStruct,
@@ -96,6 +97,9 @@ class BigQueryConfig(BaseDatabaseConfig, frozen=True, gc=False):
 
     access_token: str | None = None
     """Optional static OAuth2 bearer access token override."""
+
+    token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None
+    """Optional shared GCP OAuth2 token cache reused across BigQuery REST and Storage RPCs."""
 
     use_gcloud_cli: bool = False
     """Whether to force token minting via the local `gcloud` CLI subprocess."""
@@ -195,14 +199,28 @@ class BigQueryConfig(BaseDatabaseConfig, frozen=True, gc=False):
         return cls.from_dsn(url, **overrides)
 
     def pool_key(self) -> tuple[Any, ...]:
-        """Return the canonical shared-pool fingerprint tuple."""
-        return (
+        """Return the canonical shared-pool fingerprint tuple.
+
+        Includes the identity of any attached ``token_cache`` so configurations backed by
+        distinct credentials never share one pooled driver.
+        """
+        base_key: tuple[Any, ...] = (
             "bigquery",
             self.effective_project_id(),
             self.effective_dataset_id() or "",
             self.location,
             self.rest_endpoint,
             self.storage_endpoint,
+        )
+        if self.token_cache is None:
+            return base_key
+        return (
+            *base_key,
+            (
+                getattr(self.token_cache, "principal", None),
+                getattr(self.token_cache, "target_service_account", None),
+                id(self.token_cache),
+            ),
         )
 
     def effective_project_id(self) -> str:

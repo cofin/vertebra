@@ -313,7 +313,8 @@ class _ConformingSyncQueueStore:
                 claimed.append(leased)
         return claimed
 
-    def ack(self, job_id: str, *, attempt: int) -> bool:
+    def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        _ = worker_id
         job = self._jobs.get(job_id)
         if job is None or job.attempt != attempt:
             return False
@@ -327,8 +328,9 @@ class _ConformingSyncQueueStore:
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
-        _ = (attempt, error, retry_delay_s)
+        _ = (attempt, error, retry_delay_s, worker_id)
         self._jobs.pop(job_id, None)
         return True
 
@@ -493,8 +495,8 @@ class _ConformingAsyncQueueStore:
     ) -> list[QueueEntry]:
         return self._sync.claim(queues, limit=limit, worker_id=worker_id, lease_seconds=lease_seconds)
 
-    async def ack(self, job_id: str, *, attempt: int) -> bool:
-        return self._sync.ack(job_id, attempt=attempt)
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        return self._sync.ack(job_id, attempt=attempt, worker_id=worker_id)
 
     async def nack(
         self,
@@ -503,8 +505,15 @@ class _ConformingAsyncQueueStore:
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
-        return self._sync.nack(job_id, attempt=attempt, error=error, retry_delay_s=retry_delay_s)
+        return self._sync.nack(
+            job_id,
+            attempt=attempt,
+            error=error,
+            retry_delay_s=retry_delay_s,
+            worker_id=worker_id,
+        )
 
     async def heartbeat(
         self,

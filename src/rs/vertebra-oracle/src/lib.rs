@@ -8,6 +8,7 @@ pub mod dialer;
 pub mod errors;
 pub mod notify;
 pub mod pool;
+pub mod seps;
 pub mod types;
 
 use std::sync::Arc;
@@ -71,6 +72,7 @@ fn parse_oracle_broker_dsn(dsn: &str) -> Result<NativeOracleConfig, String> {
         pem_cert_data: None,
         cwallet_sso_data: None,
         auth_mode: "password".to_string(),
+        externalauth: false,
         access_token: None,
         token_auth_options: None,
         cclass: None,
@@ -122,6 +124,9 @@ fn parse_oracle_broker_dsn(dsn: &str) -> Result<NativeOracleConfig, String> {
                 "protocol" if !v.is_empty() => raw.protocol = v.into_owned(),
                 "purity" if !v.is_empty() => raw.purity = v.into_owned(),
                 "auth_mode" if !v.is_empty() => raw.auth_mode = v.into_owned(),
+                "externalauth" if !v.is_empty() => {
+                    raw.externalauth = v.eq_ignore_ascii_case("true") || v == "1";
+                }
                 _ => {}
             }
         }

@@ -172,6 +172,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Explicit UI MIME policy. None enables Apps for registered UI resources, and an empty tuple disables it."""
     extensions: tuple["ExtensionBinding", ...] = ()
     """Explicitly installed MCP protocol extension bindings."""
+    confirmation_timeout_seconds: float = 120.0
+    """Timeout in seconds for client responses to stateful tool confirmation elicitations."""
     continuation: "MRTRManager | None" = None
     """Continuation manager for stateless multi-round-trip tool, prompt, and resource operations."""
     task_promoter: "Callable[[ToolSpec, Mapping[str, Any], AgentContext], MCPTaskPromotion | Awaitable[MCPTaskPromotion]] | None" = None

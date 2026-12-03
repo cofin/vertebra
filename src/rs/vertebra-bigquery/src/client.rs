@@ -15,7 +15,7 @@ use google_cloud_bigquery::write::stream_type::{BufferedStream, CommittedStream,
 use google_cloud_gax::retry_policy::RetryPolicyExt as _;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use vertebra_core::gcp_auth::GcpTokenCache;
+use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_core::id::uuid4_str;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
@@ -79,6 +79,7 @@ pub struct BigQueryClientConfig {
     pub priority: Option<String>,
     pub labels: HashMap<String, String>,
     pub auth_options: HashMap<String, String>,
+    pub token_cache: Option<SharedGcpTokenCacheHandle>,
     pub pool_size: usize,
     /// PEM roots added to the REST (`jobs.query`/`jobs.insert`) client. The Storage Read/Write gRPC clients use the system trust store plus bundled roots and ignore this value.
     pub ca_pem: Option<Vec<u8>>,
@@ -98,6 +99,7 @@ impl BigQueryClientConfig {
             priority: None,
             labels: HashMap::new(),
             auth_options: HashMap::new(),
+            token_cache: None,
             pool_size: 4,
             ca_pem: None,
         }
@@ -144,7 +146,7 @@ pub struct BigQueryClient {
     routing_header: Option<reqwest::header::HeaderValue>,
     quota_project_header: Option<reqwest::header::HeaderValue>,
     http_client: reqwest::Client,
-    token_cache: Option<Arc<GcpTokenCache>>,
+    token_cache: Option<SharedGcpTokenCacheHandle>,
     injected_read: Option<Arc<Read>>,
     read_client: tokio::sync::RwLock<Option<Arc<Read>>>,
     write_client: tokio::sync::RwLock<Option<Arc<Write>>>,
@@ -192,7 +194,10 @@ impl BigQueryClient {
                 .entry("allow_ambient_adc".to_string())
                 .or_insert_with(|| "false".to_string());
         }
-        let token_cache = GcpTokenCache::from_options(&auth_opts, BIGQUERY_OAUTH_SCOPES);
+        let token_cache = config.token_cache.clone().or_else(|| {
+            GcpTokenCache::from_options(&auth_opts, BIGQUERY_OAUTH_SCOPES)
+                .map(SharedGcpTokenCacheHandle::from_arc)
+        });
 
         let queries_url = format!(
             "{rest_endpoint}/bigquery/v2/projects/{}/queries",
@@ -242,7 +247,15 @@ impl BigQueryClient {
             .get("quota_project_id")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .and_then(|qp| reqwest::header::HeaderValue::from_str(qp).ok());
+            .map(str::to_owned)
+            .or_else(|| {
+                token_cache
+                    .as_ref()
+                    .and_then(SharedGcpTokenCacheHandle::quota_project_id)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .and_then(|qp| reqwest::header::HeaderValue::from_str(&qp).ok());
 
         Ok(Self {
             config,
@@ -1444,5 +1457,75 @@ mod tests {
         assert!(
             matches!(append_err, BigQueryError::InvalidArgument(ref msg) if msg == "BigQuery client is closed")
         );
+    }
+
+    #[tokio::test]
+    async fn shared_token_cache_and_zero_row_ipc_append_noop() {
+        use arrow_array::RecordBatch;
+        use arrow_ipc::writer::StreamWriter;
+        use arrow_schema::{DataType, Field, Schema};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vertebra_core::gcp_auth::GcpAuthSource;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                *captured_srv.lock().expect("lock") =
+                    String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = r#"{"jobComplete":true,"schema":{"fields":[{"name":"v","type":"INT64"}]},"rows":[{"f":[{"v":"1"}]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let cache = SharedGcpTokenCacheHandle::from_arc(Arc::new(GcpTokenCache::new(
+            GcpAuthSource::Static {
+                access_token: "shared-bq-token".to_string(),
+                expires_at_unix_ms: None,
+                quota_project_id: Some("shared-quota-proj".to_string()),
+            },
+            60_000,
+        )));
+        let mut config = BigQueryClientConfig::new("test-proj");
+        config.rest_endpoint = format!("http://{addr}");
+        config.storage_endpoint = "http://127.0.0.1:9".to_string();
+        config.token_cache = Some(cache);
+        let client = BigQueryClient::new(config).expect("client");
+
+        let res = client.query("SELECT 1", &[], None).await.expect("query");
+        assert_eq!(res.rows.len(), 1);
+        let raw_req = captured.lock().expect("lock").to_ascii_lowercase();
+        assert!(raw_req.contains("authorization: bearer shared-bq-token"));
+        assert!(raw_req.contains("x-goog-user-project: shared-quota-proj"));
+        server.abort();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+        let mut ipc_bytes = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc_bytes, &schema).expect("writer");
+            writer.write(&empty_batch).expect("write");
+            writer.finish().expect("finish");
+        }
+        let append_res = client
+            .append_arrow_stream(
+                "projects/test-proj/datasets/ds/tables/tbl",
+                &ipc_bytes,
+                "COMMITTED",
+            )
+            .await
+            .expect("zero-row append must be a no-op without Storage Write RPC");
+        assert_eq!(append_res.appended_rows, 0);
     }
 }

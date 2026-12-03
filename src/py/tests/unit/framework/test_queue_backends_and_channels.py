@@ -9,6 +9,8 @@ import inspect
 import sys
 import time
 import types
+import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
@@ -39,6 +41,8 @@ from vertebra.db.adapters.redis.queue import (
     SyncRedisQueueStore as DirectSyncRedisQueueStore,
 )
 from vertebra.db.driver import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
+from vertebra.db.driver._resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
+from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, SyncQueueReleaseCapable
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend, StoreQueueBackendConfig
 from vertebra.extensions.litestar.queues.shm_backend import SHMQueueBackendConfig
 from vertebra.framework.queues import (
@@ -52,6 +56,8 @@ from vertebra.framework.queues import (
     QueueConfig,
     QueueService,
     RedisQueueBackend,
+    SHMQueueBackend,
+    SpannerQueueBackend,
     TaskEnvelope,
     ValkeyQueueBackend,
     task,
@@ -365,7 +371,8 @@ async def test_oracle_executor_multilane_binds_update_commit_and_merge_lease() -
     claimed = await backend.dequeue(["cpu", "agent"], batch_size=5)
     assert [c.task_id for c in claimed] == ["ora-cpu", "ora-agent"]
     assert fake._jobs["ora-cpu"]["status"] == "running"
-    assert fake._jobs["ora-cpu"]["consumer_name"] == "ora-worker-1"
+    assert fake._jobs["ora-cpu"]["consumer_name"] == backend.claim_id
+    assert backend.claim_id.startswith("ora-worker-1:")
     assert fake._jobs["ora-cpu"]["receipt_handle"] is not None
     assert fake.commit_count > commits_before
 
@@ -924,3 +931,305 @@ def test_queue_backend_settings_default_kind_by_platform(
     if platform_name == "win32":
         service = QueueService()
         assert isinstance(service.backend, MemoryQueueBackend)
+
+
+class _DeadLetterReportingQueueStore(StatefulAsyncQueueStore):
+    """Stateful queue store that also reports dead-letter rows through ``nack_with_dlq``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dead_letter_rows: list[dict[str, Any]] = []
+
+    async def list_dlq_rows(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        return self.dead_letter_rows[:limit]
+
+    async def nack_with_dlq(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error_type: str,
+        error_message: str,
+        retry_delay_s: float | None = None,
+        force_dlq: bool = False,
+        worker_id: str | None = None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        entry = await self.get_entry(job_id)
+        settled = await self.nack(
+            job_id,
+            attempt=attempt,
+            error=f"{error_type}: {error_message}",
+            retry_delay_s=None if force_dlq else retry_delay_s,
+            worker_id=worker_id,
+        )
+        if not settled or entry is None:
+            return False, None
+        if force_dlq or retry_delay_s is None:
+            row = {
+                "dlq_id": f"dlq-{job_id}",
+                "task_id": job_id,
+                "payload": entry.payload,
+                "error_type": error_type,
+                "error_message": error_message,
+                "failed_at": 0.0,
+            }
+            self.dead_letter_rows.append(row)
+            return True, row
+        return True, None
+
+
+def _postgres_executor_consumer_pair() -> tuple[Any, Any]:
+    executor = FakePostgreSQLQueueExecutor()
+    return (
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-1"), executor=executor),
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-2"), executor=executor),
+    )
+
+
+def _oracle_executor_consumer_pair() -> tuple[Any, Any]:
+    executor = FakeOracleQueueExecutor()
+    return (
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-1"), executor=executor),
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-2"), executor=executor),
+    )
+
+
+def _postgres_store_consumer_pair() -> tuple[Any, Any]:
+    store = cast("Any", StatefulAsyncQueueStore())
+    return (
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-1"), store=store),
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-2"), store=store),
+    )
+
+
+def _spanner_store_consumer_pair() -> tuple[Any, Any]:
+    store = cast("Any", _DeadLetterReportingQueueStore())
+    return (
+        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake", consumer_name="w-1"), store=store),
+        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake", consumer_name="w-2"), store=store),
+    )
+
+
+def test_sync_resp_queue_store_fences_ack_nack_and_release_on_worker_id() -> None:
+    """Verify SyncRESPQueueStore rejects settlement from a non-owning worker and release keeps the attempt."""
+    store = SyncRESPQueueStore(InMemoryRESPQueueStoreDriver())
+    assert isinstance(store, SyncQueueReleaseCapable)
+
+    job_id = store.enqueue(QueueEntry(job_id="rj-1", queue="default", task_name="job", payload=b"{}", max_attempts=3))
+    claimed = store.claim(["default"], limit=1, worker_id="w-owner", lease_seconds=30.0)
+    assert [entry.attempt for entry in claimed] == [1]
+
+    assert store.ack(job_id, attempt=1, worker_id="w-stale") is False
+    assert store.nack(job_id, attempt=1, error="stale", retry_delay_s=None, worker_id="w-stale") is False
+    assert store.release(job_id, attempt=1, worker_id="w-stale") is False
+
+    assert store.release(job_id, attempt=1, worker_id="w-owner") is True
+    reclaimed = store.claim(["default"], limit=1, worker_id="w-next", lease_seconds=30.0)
+    assert [entry.attempt for entry in reclaimed] == [1]
+    assert store.ack(job_id, attempt=1, worker_id="w-next") is True
+
+
+@pytest.mark.anyio
+async def test_async_resp_queue_store_fences_release_on_worker_id() -> None:
+    """Verify AsyncRESPQueueStore rejects release from a non-owning worker and release keeps the attempt."""
+    store = AsyncRESPQueueStore(InMemoryAsyncRESPQueueStoreDriver())
+    assert isinstance(store, AsyncQueueReleaseCapable)
+
+    job_id = await store.enqueue(
+        QueueEntry(job_id="arj-1", queue="default", task_name="job", payload=b"{}", max_attempts=3)
+    )
+    claimed = await store.claim(["default"], limit=1, worker_id="aw-1", lease_seconds=30.0)
+    assert len(claimed) == 1
+
+    assert await store.release(job_id, attempt=1, worker_id="aw-wrong") is False
+    assert await store.release(job_id, attempt=1, worker_id="aw-1") is True
+    reclaimed = await store.claim(["default"], limit=1, worker_id="aw-2", lease_seconds=30.0)
+    assert [entry.attempt for entry in reclaimed] == [1]
+    assert await store.ack(job_id, attempt=1, worker_id="aw-2") is True
+
+
+@pytest.mark.anyio
+async def test_memory_queue_backend_release_keeps_attempt_and_stale_settlement_skips_dlq() -> None:
+    """Verify MemoryQueueBackend releases without burning an attempt and ignores settlement of a lost claim."""
+    backend = MemoryQueueBackend(QueueConfig(consumer_name="w-1"))
+    await backend.enqueue(TaskEnvelope(task_id="m-1", task_name="work", lane="io", max_retries=1))
+    claimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+
+    assert await backend.release(claimed[0]) is True
+    assert await backend.nack(claimed[0], error="stale", send_to_dlq=True) is None
+    assert await backend.list_dlq() == []
+
+    reclaimed = await backend.dequeue(["io"], batch_size=1)
+    assert [envelope.attempt for envelope in reclaimed] == [1]
+    assert await backend.ack(reclaimed[0]) is True
+    assert await backend.ack(reclaimed[0]) is False
+    assert await backend.nack(reclaimed[0], error="late", send_to_dlq=True) is None
+    assert await backend.list_dlq() == []
+
+
+@pytest.mark.anyio
+async def test_shm_queue_backend_release_keeps_attempt_and_stale_settlement_skips_dlq() -> None:
+    """Verify SHMQueueBackend releases without burning an attempt and ignores settlement of a lost claim."""
+    backend = SHMQueueBackend(QueueConfig(backend_url=f"shm://vtb-test-q-{uuid.uuid4().hex[:8]}", consumer_name="w-1"))
+    try:
+        await backend.enqueue(TaskEnvelope(task_id="shm-1", task_name="work", lane="io", max_retries=1))
+        claimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(claimed) == 1
+
+        assert await backend.release(claimed[0]) is True
+        reclaimed = await backend.dequeue(["io"], batch_size=1)
+        assert [envelope.attempt for envelope in reclaimed] == [1]
+        assert await backend.ack(reclaimed[0]) is True
+        assert await backend.ack(reclaimed[0]) is False
+        assert await backend.nack(reclaimed[0], error="stale", send_to_dlq=True) is None
+        assert await backend.list_dlq() == []
+        await backend.on_drain()
+    finally:
+        await backend.close()
+
+
+@pytest.mark.anyio
+async def test_redis_queue_backend_repeated_ack_and_stale_nack_skip_dlq() -> None:
+    """Verify RedisQueueBackend reports a repeated ack as False and a stale nack never reaches the DLQ."""
+    backend = RedisQueueBackend(
+        QueueConfig(backend_url="redis://localhost", consumer_name="w-1"), client=FakeRedisStreamClient()
+    )
+    await backend.enqueue(TaskEnvelope(task_id="r-1", task_name="work", lane="io", max_retries=1))
+    claimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+
+    assert await backend.ack(claimed[0]) is True
+    assert await backend.ack(claimed[0]) is False
+    assert await backend.nack(claimed[0], error="stale", send_to_dlq=True) is None
+    assert await backend.list_dlq() == []
+    await backend.on_drain()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "consumer_pair_factory",
+    [
+        pytest.param(_postgres_executor_consumer_pair, id="postgres-executor"),
+        pytest.param(_oracle_executor_consumer_pair, id="oracle-executor"),
+        pytest.param(_postgres_store_consumer_pair, id="postgres-store"),
+        pytest.param(_spanner_store_consumer_pair, id="spanner-store"),
+    ],
+)
+async def test_sql_queue_backends_fence_other_consumers_and_release_keeps_attempt(
+    consumer_pair_factory: Callable[[], tuple[Any, Any]],
+) -> None:
+    """Verify a second consumer cannot settle a claim it does not own and a released task is redelivered intact."""
+    owner, other = consumer_pair_factory()
+    await owner.enqueue(TaskEnvelope(task_id="sql-1", task_name="work", lane="io", max_retries=1))
+    claimed = await owner.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+
+    assert await other.ack(claimed[0]) is False
+    assert await other.nack(claimed[0], error="fenced", send_to_dlq=True) is None
+    assert await owner.list_dlq() == []
+
+    assert await owner.release(claimed[0]) is True
+    reclaimed = await other.dequeue(["io"], batch_size=1)
+    assert [envelope.attempt for envelope in reclaimed] == [1]
+    assert await other.ack(reclaimed[0]) is True
+
+
+def _default_postgres_executor_pair() -> tuple[Any, Any]:
+    executor = FakePostgreSQLQueueExecutor()
+    return (
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor),
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor),
+    )
+
+
+def _default_oracle_executor_pair() -> tuple[Any, Any]:
+    executor = FakeOracleQueueExecutor()
+    return (
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), executor=executor),
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), executor=executor),
+    )
+
+
+def _default_postgres_store_pair() -> tuple[Any, Any]:
+    store = cast("Any", StatefulAsyncQueueStore())
+    return (
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
+    )
+
+
+def _default_spanner_store_pair() -> tuple[Any, Any]:
+    store = cast("Any", _DeadLetterReportingQueueStore())
+    return (
+        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake"), store=store),
+        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake"), store=store),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "pair_factory",
+    [
+        pytest.param(_default_postgres_executor_pair, id="postgres-executor"),
+        pytest.param(_default_oracle_executor_pair, id="oracle-executor"),
+        pytest.param(_default_postgres_store_pair, id="postgres-store"),
+        pytest.param(_default_spanner_store_pair, id="spanner-store"),
+    ],
+)
+async def test_default_config_backends_get_distinct_claim_ids_and_fence_after_release(
+    pair_factory: Callable[[], tuple[Any, Any]],
+) -> None:
+    """Verify two default-config worker backends still fence each other after release preserves attempt."""
+    worker_a, worker_b = pair_factory()
+    assert worker_a.claim_id != worker_b.claim_id
+
+    await worker_a.enqueue(TaskEnvelope(task_id="def-1", task_name="work", lane="io", max_retries=1))
+    claimed_a = await worker_a.dequeue(["io"], batch_size=1)
+    assert len(claimed_a) == 1
+
+    assert await worker_a.release(claimed_a[0]) is True
+    claimed_b = await worker_b.dequeue(["io"], batch_size=1)
+    assert len(claimed_b) == 1
+    assert claimed_b[0].attempt == claimed_a[0].attempt
+
+    assert await worker_a.ack(claimed_a[0]) is False
+    assert await worker_a.nack(claimed_a[0], error="stale", send_to_dlq=True) is None
+    assert await worker_a.release(claimed_a[0]) is False
+    assert await worker_b.list_dlq() == []
+    assert await worker_b.ack(claimed_b[0]) is True
+
+
+@pytest.mark.anyio
+async def test_postgres_executor_nack_dlq_uses_single_atomic_cte_statement() -> None:
+    """Verify PostgreSQLQueueBackend moves exhausted jobs to DLQ in one fenced CTE statement."""
+
+    class _RecordingPostgresExecutor(FakePostgreSQLQueueExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.executed_sql: list[str] = []
+
+        async def execute(self, query: str, *params: Any) -> int:
+            self.executed_sql.append(query)
+            return await super().execute(query, *params)
+
+    executor = _RecordingPostgresExecutor()
+    owner = PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor)
+    other = PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor)
+
+    await owner.enqueue(TaskEnvelope(task_id="pg-cte-1", task_name="work", lane="io", max_retries=1))
+    claimed = (await owner.dequeue(["io"], batch_size=1))[0]
+    executor.executed_sql.clear()
+
+    assert await other.nack(claimed, error="fenced", send_to_dlq=True) is None
+    assert len(executor.executed_sql) == 1
+    assert "WITH del AS" in executor.executed_sql[0]
+    assert "INSERT INTO vertebra_queue_dlq" in executor.executed_sql[0]
+    assert await owner.list_dlq() == []
+
+    executor.executed_sql.clear()
+    dlq_entry = await owner.nack(claimed, error="fatal", send_to_dlq=True)
+    assert dlq_entry is not None
+    assert len(executor.executed_sql) == 1
+    assert "WITH del AS" in executor.executed_sql[0]
+    assert len(await owner.list_dlq()) == 1

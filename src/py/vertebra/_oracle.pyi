@@ -143,10 +143,14 @@ class SyncOracleClient:
     def cclass(self) -> str | None: ...
     @property
     def purity(self) -> str: ...
-    @property
-    def connection_tag(self) -> str | None: ...
+    connection_tag: str | None
+    tag: str | None
     @property
     def tag_matched(self) -> bool: ...
+    @property
+    def was_created(self) -> bool: ...
+    @property
+    def requested_tag(self) -> str | None: ...
     @property
     def pending_session_attrs(self) -> dict[str, str | None] | None: ...
     @property
@@ -173,6 +177,7 @@ class SyncOracleClient:
         pem_cert_data: bytes | None = None,
         cwallet_sso_data: bytes | None = None,
         auth_mode: str = "password",
+        externalauth: bool = False,
         access_token: str | None = None,
         token_auth_options: Mapping[str, str] | None = None,
         cclass: str | None = None,
@@ -343,6 +348,7 @@ class OracleOutBindVar:
 @final
 class SyncOracleCursor:
     arraysize: int
+    rowfactory: Callable[..., Any] | None
     @property
     def description(self) -> tuple[tuple[str, str, None, None, None, None, None], ...] | None: ...
     @property
@@ -365,9 +371,22 @@ class SyncOracleCursor:
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
     ) -> SyncOracleCursor: ...
-    def fetchone(self) -> tuple[Any, ...] | None: ...
-    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]: ...
-    def fetchall(self) -> list[tuple[Any, ...]]: ...
+    def callproc(
+        self,
+        name: str,
+        parameters: Sequence[Any] | None = None,
+        keyword_parameters: Mapping[str, Any] | None = None,
+    ) -> list[Any]: ...
+    def callfunc(
+        self,
+        name: str,
+        return_type: Any,
+        parameters: Sequence[Any] | None = None,
+        keyword_parameters: Mapping[str, Any] | None = None,
+    ) -> Any: ...
+    def fetchone(self) -> Any: ...
+    def fetchmany(self, size: int | None = None) -> list[Any]: ...
+    def fetchall(self) -> list[Any]: ...
     def var(
         self,
         type_code: Any,
@@ -391,10 +410,14 @@ class AsyncOracleClient:
     def cclass(self) -> str | None: ...
     @property
     def purity(self) -> str: ...
-    @property
-    def connection_tag(self) -> str | None: ...
+    connection_tag: str | None
+    tag: str | None
     @property
     def tag_matched(self) -> bool: ...
+    @property
+    def was_created(self) -> bool: ...
+    @property
+    def requested_tag(self) -> str | None: ...
     @property
     def pending_session_attrs(self) -> dict[str, str | None] | None: ...
     @property
@@ -421,6 +444,7 @@ class AsyncOracleClient:
         pem_cert_data: bytes | None = None,
         cwallet_sso_data: bytes | None = None,
         auth_mode: str = "password",
+        externalauth: bool = False,
         access_token: str | None = None,
         token_auth_options: Mapping[str, str] | None = None,
         cclass: str | None = None,
@@ -574,6 +598,7 @@ class AsyncOracleClient:
 @final
 class AsyncOracleCursor:
     arraysize: int
+    rowfactory: Callable[..., Any] | None
     @property
     def description(self) -> tuple[tuple[str, str, None, None, None, None, None], ...] | None: ...
     @property
@@ -596,9 +621,22 @@ class AsyncOracleCursor:
         sql: str,
         seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
     ) -> Awaitable[AsyncOracleCursor]: ...
-    def fetchone(self) -> Awaitable[tuple[Any, ...] | None]: ...
-    def fetchmany(self, size: int | None = None) -> Awaitable[list[tuple[Any, ...]]]: ...
-    def fetchall(self) -> Awaitable[list[tuple[Any, ...]]]: ...
+    def callproc(
+        self,
+        name: str,
+        parameters: Sequence[Any] | None = None,
+        keyword_parameters: Mapping[str, Any] | None = None,
+    ) -> Awaitable[list[Any]]: ...
+    def callfunc(
+        self,
+        name: str,
+        return_type: Any,
+        parameters: Sequence[Any] | None = None,
+        keyword_parameters: Mapping[str, Any] | None = None,
+    ) -> Awaitable[Any]: ...
+    def fetchone(self) -> Awaitable[Any]: ...
+    def fetchmany(self, size: int | None = None) -> Awaitable[list[Any]]: ...
+    def fetchall(self) -> Awaitable[list[Any]]: ...
     def var(
         self,
         type_code: Any,
@@ -644,6 +682,7 @@ class SyncOraclePool:
         pem_cert_data: bytes | None = None,
         cwallet_sso_data: bytes | None = None,
         auth_mode: str = "password",
+        externalauth: bool = False,
         access_token: str | None = None,
         token_auth_options: Mapping[str, str] | None = None,
         cclass: str | None = None,
@@ -787,6 +826,7 @@ class AsyncOraclePool:
         pem_cert_data: bytes | None = None,
         cwallet_sso_data: bytes | None = None,
         auth_mode: str = "password",
+        externalauth: bool = False,
         access_token: str | None = None,
         token_auth_options: Mapping[str, str] | None = None,
         cclass: str | None = None,

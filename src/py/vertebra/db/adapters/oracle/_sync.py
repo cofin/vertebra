@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -25,6 +26,7 @@ from vertebra.db.arrow import (
 )
 from vertebra.db.driver import InterfaceError, NotificationEvent, SyncDatabaseDriver
 from vertebra.db.rls import TenantScopeConfig
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
@@ -111,6 +113,34 @@ class SyncOraclePool:
         """Return `True` when the pool has been closed."""
         return bool(self._pool.closed)
 
+    @classmethod
+    def invoke_session_callback(
+        cls,
+        callback: Callable[..., Any] | str | None,
+        conn: Any,
+        requested_tag: str | None = None,
+    ) -> None:
+        """Invoke an Oracle `session_callback` callable or PL/SQL procedure synchronously."""
+        if callback is None:
+            return
+        if isinstance(callback, str):
+            validate_identifier(callback, "session_callback", allow_dots=True)
+            sql = f"BEGIN {callback}(:requested_tag, :actual_tag); END;"
+            params = {
+                "requested_tag": requested_tag or "",
+                "actual_tag": getattr(conn, "connection_tag", None) or "",
+            }
+            conn.execute(sql, params)
+            return
+        result = callback(conn, requested_tag) if cls._callback_accepts_requested_tag(callback) else callback(conn)
+        if inspect.isawaitable(result):
+            close_coro = getattr(result, "close", None)
+            if callable(close_coro):
+                close_coro()
+            raise ImproperConfigurationError(
+                "Synchronous Oracle pool or driver cannot execute an async session_callback."
+            )
+
     def acquire(
         self,
         *,
@@ -123,7 +153,7 @@ class SyncOraclePool:
         ecid: str | None = None,
     ) -> Any:
         """Acquire a `SyncOracleClient` lease from the pool."""
-        return self._pool.acquire(
+        client = self._pool.acquire(
             timeout=timeout,
             connection_tag=connection_tag,
             purity=purity,
@@ -132,12 +162,17 @@ class SyncOraclePool:
             action=action,
             ecid=ecid,
         )
+        self._run_checkout_session_callback(client, connection_tag)
+        return client
 
     def acquire_from_pool(self, **kwargs: Any) -> Any:
         """Acquire a `SyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
         if hasattr(self._pool, "acquire_from_pool"):
-            return self._pool.acquire_from_pool(**kwargs)
-        return self._pool.acquire(**kwargs)
+            client = self._pool.acquire_from_pool(**kwargs)
+        else:
+            client = self._pool.acquire(**kwargs)
+        self._run_checkout_session_callback(client, kwargs.get("connection_tag"))
+        return client
 
     def release(
         self,
@@ -187,6 +222,7 @@ class SyncOraclePool:
             ecid=ecid,
         )
         drv = SyncOracleDriver(self._config, client=client)
+        drv._session_callback_ran = self._config.session_callback is not None
         if any((client_identifier, module, action, ecid)):
             drv._pending_session_attrs = None
         discard = False
@@ -214,6 +250,39 @@ class SyncOraclePool:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Close the synchronous pool on context exit."""
         self.close()
+
+    @staticmethod
+    def _callback_accepts_requested_tag(callback: Callable[..., Any]) -> bool:
+        try:
+            sig = inspect.signature(callback)
+        except (TypeError, ValueError):
+            return True
+        positional = 0
+        for param in sig.parameters.values():
+            if param.kind is inspect.Parameter.VAR_POSITIONAL:
+                return True
+            if param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                positional += 1
+        return positional >= 2
+
+    def _run_checkout_session_callback(self, client: Any, connection_tag: str | None) -> None:
+        callback = self._config.session_callback
+        if callback is None:
+            return
+        was_created = bool(getattr(client, "was_created", False))
+        eff_req_tag = connection_tag if connection_tag is not None else getattr(client, "requested_tag", None)
+        tag_matched = bool(getattr(client, "tag_matched", False))
+        if not was_created and (eff_req_tag is None or tag_matched):
+            return
+        try:
+            self.invoke_session_callback(callback, client, eff_req_tag)
+        except BaseException:
+            with suppress(Exception):
+                self._pool.release(client, discard=True)
+            raise
 
 
 class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
@@ -261,7 +330,10 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         }
         self._lease_at_checkout: bool = self._broker is not None
         self._native_pool: Any = pool.native_pool if isinstance(pool, SyncOraclePool) else pool
-        self._pool_target: Any = None if self._lease_at_checkout else self._native_pool
+        self._pool_target: Any = (
+            None if (self._lease_at_checkout or self.config.session_callback is not None) else self._native_pool
+        )
+        self._session_callback_ran: bool = False
 
     def _cursor_options(self) -> dict[str, Any]:
         return self._cursor_opts
@@ -379,6 +451,13 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
                     with suppress(Exception):
                         self._client.close()
                     raise
+            if self.config.session_callback is not None and not self._session_callback_ran:
+                SyncOraclePool.invoke_session_callback(
+                    self.config.session_callback,
+                    self._client,
+                    self.config.drcp.connection_tag,
+                )
+                self._session_callback_ran = True
         self._closed = False
         return self
 
@@ -904,10 +983,11 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         if self._lease_at_checkout:
             with suppress(Exception):
                 lease.release_lease()
+        effective_tag = getattr(lease, "connection_tag", None)
         if hasattr(self._pool, "release_to_pool"):
-            self._pool.release_to_pool(lease, discard=discard)
+            self._pool.release_to_pool(lease, connection_tag=effective_tag, discard=discard)
         else:
-            self._pool.release(lease, discard=discard)
+            self._pool.release(lease, connection_tag=effective_tag, discard=discard)
 
     @contextmanager
     def _checkout_client(self) -> Iterator[Any]:

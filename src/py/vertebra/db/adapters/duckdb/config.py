@@ -124,7 +124,7 @@ class DuckDBSecretConfig(FrozenBaseStruct, frozen=True, gc=True):
         return 1800.0
 
     def to_create_secret_sql(self, dynamic_values: Mapping[str, Any] | None = None) -> str:
-        """Render a DuckDB `CREATE [OR REPLACE] [PERSISTENT] SECRET` DDL statement."""
+        """Render a DuckDB `CREATE [OR REPLACE] {PERSISTENT|TEMPORARY} SECRET` DDL statement."""
         secret_name = self._validate_identifier(self.name, "secret.name")
         secret_type = self._validate_identifier(self.secret_type, "secret.secret_type")
         parts = [f"TYPE {secret_type}"]
@@ -154,7 +154,7 @@ class DuckDBSecretConfig(FrozenBaseStruct, frozen=True, gc=True):
             if formatted_scope is not None:
                 parts.append(f"SCOPE {formatted_scope}")
 
-        kind = "PERSISTENT SECRET" if self.persistent else "SECRET"
+        kind = "PERSISTENT SECRET" if self.persistent else "TEMPORARY SECRET"
         should_replace = self.replace or self.value_provider is not None
         header = (
             f"CREATE OR REPLACE {kind} {secret_name}"

@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 from litestar_queues import QueueConfig as LitestarQueueConfig
@@ -37,13 +37,16 @@ from vertebra.framework.di import (
     TypeDependency,
 )
 from vertebra.framework.queues import (
+    TASK_RELEASED,
     CronSchedule,
     MemoryQueueBackend,
     PostgreSQLQueueBackend,
+    QueueBackend,
     QueueBackendSettings,
     QueueConfig,
     QueueService,
     TaskEnvelope,
+    TaskReleasedError,
     TaskRetryPolicy,
     attach_queue_service,
     queue_lifespan,
@@ -902,3 +905,340 @@ async def test_store_queue_backend_stateful_store_worker_and_reservations() -> N
     assert isinstance(retained, TaskReservation)
     assert retained.task_id == forever_id
     await backend.close()
+
+
+class _MinimalQueueBackend:
+    """Custom queue backend that implements the required protocol only and omits ``on_drain``."""
+
+    def __init__(self) -> None:
+        self.items: list[TaskEnvelope] = []
+        self.acked: list[str] = []
+        self.nacked: list[str] = []
+        self.closed = False
+
+    async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
+        self.items.append(envelope)
+        return envelope
+
+    async def dequeue(
+        self,
+        lanes: Sequence[Any],
+        *,
+        batch_size: int = 1,
+        timeout_seconds: float = 0.0,
+    ) -> list[TaskEnvelope]:
+        _ = (lanes, timeout_seconds)
+        batch = self.items[:batch_size]
+        del self.items[:batch_size]
+        return batch
+
+    async def ack(self, envelope: TaskEnvelope) -> bool:
+        self.acked.append(envelope.task_id)
+        return True
+
+    async def nack(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> Any:
+        _ = (error, delay_seconds, send_to_dlq)
+        self.nacked.append(envelope.task_id)
+
+    async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
+        _ = (now, batch_size)
+        return 0
+
+    async def list_dlq(self, *, limit: int = 100) -> list[Any]:
+        _ = limit
+        return []
+
+    async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
+        _ = dlq_id
+        return None
+
+    async def acquire_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        ttl_seconds: float,
+        *,
+        slot: str | None = None,
+    ) -> Any:
+        _ = (lease_key, owner_id, ttl_seconds, slot)
+
+    async def renew_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        ttl_seconds: float,
+        *,
+        slot: str | None = None,
+    ) -> Any:
+        _ = (lease_key, owner_id, ttl_seconds, slot)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FencedQueueBackend(_MinimalQueueBackend):
+    """Queue backend whose ack and nack always report that the claim was lost."""
+
+    async def ack(self, envelope: TaskEnvelope) -> bool:
+        _ = envelope
+        return False
+
+    async def nack(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> Any:
+        _ = (envelope, error, delay_seconds, send_to_dlq)
+
+
+class _DrainRecordingQueueBackend(_MinimalQueueBackend):
+    """Queue backend that appends ``on_drain`` and ``close`` calls to a shared event list."""
+
+    def __init__(self, events: list[str], *, fail_on_drain: bool = False) -> None:
+        super().__init__()
+        self.events = events
+        self.fail_on_drain = fail_on_drain
+
+    async def on_drain(self) -> None:
+        self.events.append("backend_on_drain")
+        if self.fail_on_drain:
+            msg = "backend drain failed"
+            raise RuntimeError(msg)
+
+    async def close(self) -> None:
+        self.events.append("backend_close")
+        await super().close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "release_mode",
+    [
+        pytest.param("raise", id="raise-task-released-error"),
+        pytest.param("sentinel", id="return-task-released-sentinel"),
+    ],
+)
+async def test_released_tasks_skip_ack_and_nack_and_count_as_released(release_mode: str) -> None:
+    """Verify TaskReleasedError and TASK_RELEASED leave the claim unsettled and only bump released_total."""
+    backend = _MinimalQueueBackend()
+    queue_service = QueueService(backend=backend)
+
+    @task(lane="io")
+    async def release_job() -> Any:
+        if release_mode == "raise":
+            msg = "draining"
+            raise TaskReleasedError(msg)
+        return TASK_RELEASED
+
+    queue_service.register(release_job)
+    await queue_service.enqueue("release_job")
+    envelope = (await backend.dequeue(["io"], batch_size=1))[0]
+
+    runner = WorkerRunner(lanes=(LaneConfig(queue_name="io", concurrency=1),), queue_service=queue_service)
+    assert await runner._process_envelope_guarded(envelope, lane_key="io") == 0
+
+    assert backend.acked == []
+    assert backend.nacked == []
+    metrics = runner.metrics["io"]
+    assert metrics.released_total == 1
+    assert metrics.processed_total == 0
+    assert metrics.failed_total == 0
+    assert metrics.dlq_total == 0
+
+
+@pytest.mark.anyio
+async def test_worker_runner_fenced_ack_and_nack_skip_processed_and_dlq_counters() -> None:
+    """Verify a lost claim does not count as processed on ack or as dead-lettered on nack."""
+    queue_service = QueueService(backend=_FencedQueueBackend())
+
+    @task(lane="io")
+    async def ok_job() -> str:
+        return "ok"
+
+    @task(lane="io")
+    async def fail_job() -> str:
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    queue_service.register(ok_job)
+    queue_service.register(fail_job)
+    ok_envelope = TaskEnvelope(task_id="f-ok", task_name="ok_job", lane="io", attempt=1, max_retries=1)
+    fail_envelope = TaskEnvelope(task_id="f-fail", task_name="fail_job", lane="io", attempt=1, max_retries=1)
+
+    runner = WorkerRunner(lanes=(LaneConfig(queue_name="io", concurrency=1),), queue_service=queue_service)
+    assert await runner._process_envelope_guarded(ok_envelope, lane_key="io") == 0
+    assert runner.metrics["io"].processed_total == 0
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await runner._process_envelope_guarded(fail_envelope, lane_key="io")
+    assert runner.metrics["io"].failed_total == 1
+    assert runner.metrics["io"].dlq_total == 0
+
+
+@pytest.mark.anyio
+async def test_worker_runner_stop_accepts_backend_without_on_drain() -> None:
+    """Verify a custom backend that omits on_drain still satisfies QueueBackend and stops cleanly."""
+    backend = _MinimalQueueBackend()
+    assert isinstance(backend, QueueBackend)
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),), queue_service=QueueService(backend=backend)
+    )
+
+    await runner.stop()
+
+    assert runner.lame_duck.is_lame_duck is True
+
+
+@pytest.mark.anyio
+async def test_worker_runner_runs_backend_then_config_on_drain_once_before_close() -> None:
+    """Verify repeated stop() calls run the backend hook, then QueueConfig.on_drain, exactly once each."""
+    events: list[str] = []
+    backend = _DrainRecordingQueueBackend(events)
+
+    async def config_on_drain() -> None:
+        events.append("config_on_drain")
+
+    queue_service = QueueService(backend=backend, config=QueueConfig(on_drain=config_on_drain))
+    runner = WorkerRunner(lanes=(LaneConfig(queue_name="io", concurrency=1),), queue_service=queue_service)
+
+    await runner.stop()
+    await runner.stop()
+    await backend.close()
+
+    assert events == ["backend_on_drain", "config_on_drain", "backend_close"]
+
+
+@pytest.mark.anyio
+async def test_worker_runner_runs_backend_on_drain_once_when_also_passed_as_runner_hook() -> None:
+    """Verify the backend hook is not repeated when the same callable is passed as WorkerRunner(on_drain=...)."""
+    events: list[str] = []
+    backend = _DrainRecordingQueueBackend(events)
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=QueueService(backend=backend),
+        on_drain=backend.on_drain,
+    )
+
+    await runner.stop()
+
+    assert events == ["backend_on_drain"]
+
+
+@pytest.mark.anyio
+async def test_worker_runner_on_drain_failure_still_runs_later_hooks_and_waits_for_in_flight_jobs() -> None:
+    """Verify a failing backend hook does not stop the runner hook or the wait for in-flight jobs."""
+    events: list[str] = []
+
+    def runner_on_drain() -> None:
+        events.append("runner_on_drain")
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=QueueService(backend=_DrainRecordingQueueBackend(events, fail_on_drain=True)),
+        on_drain=runner_on_drain,
+    )
+    gate = asyncio.Event()
+
+    async def in_flight_job() -> None:
+        events.append("job_waiting")
+        await gate.wait()
+        events.append("job_done")
+
+    job = asyncio.create_task(in_flight_job())
+    runner._in_flight.add(job)
+    job.add_done_callback(runner._in_flight.discard)
+    await asyncio.sleep(0)
+    gate.set()
+
+    await runner.stop()
+
+    assert events[:3] == ["job_waiting", "backend_on_drain", "runner_on_drain"]
+    assert "job_done" in events
+
+
+@pytest.mark.anyio
+async def test_worker_runner_concurrent_stop_waits_for_running_on_drain_hook() -> None:
+    """Verify a second concurrent stop() call awaits the in-flight drain hook instead of returning early."""
+    hook_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+    events: list[str] = []
+
+    async def slow_on_drain() -> None:
+        events.append("hook_start")
+        hook_started.set()
+        await allow_finish.wait()
+        events.append("hook_done")
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1, drain_timeout_s=2.0),),
+        queue_service=QueueService(backend=_MinimalQueueBackend(), config=QueueConfig(on_drain=slow_on_drain)),
+    )
+
+    stop_first = asyncio.create_task(runner.stop())
+    await hook_started.wait()
+    stop_second = asyncio.create_task(runner.stop())
+    await asyncio.sleep(0.02)
+    assert not stop_second.done()
+
+    allow_finish.set()
+    await asyncio.gather(stop_first, stop_second)
+    assert events == ["hook_start", "hook_done"]
+
+
+@pytest.mark.anyio
+async def test_worker_runner_stop_times_out_hanging_on_drain_hook() -> None:
+    """Verify stop() bounds a hung on_drain hook to the lane drain timeout."""
+    never = asyncio.Event()
+
+    async def hanging_on_drain() -> None:
+        await never.wait()
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1, drain_timeout_s=0.05),),
+        queue_service=QueueService(backend=_MinimalQueueBackend(), config=QueueConfig(on_drain=hanging_on_drain)),
+    )
+
+    started = time.monotonic()
+    await asyncio.wait_for(runner.stop(), timeout=1.0)
+    assert (time.monotonic() - started) < 0.8
+
+
+@pytest.mark.anyio
+async def test_queue_service_cancellation_releases_claim_and_marks_outcome_cancelled() -> None:
+    """Verify cancelling an executing task releases the backend claim and records cancelled status."""
+    backend = MemoryQueueBackend()
+    queue_service = QueueService(backend=backend)
+    started = asyncio.Event()
+
+    @task(lane="io")
+    async def blocking_job() -> str:
+        started.set()
+        await asyncio.sleep(10.0)
+        return "done"
+
+    queue_service.register(blocking_job)
+    await queue_service.enqueue("blocking_job")
+    claimed = (await backend.dequeue(["io"], batch_size=1))[0]
+
+    outcome = queue_service.new_envelope_outcome()
+    exec_task = asyncio.create_task(queue_service.process_envelope_with_outcome(claimed, outcome=outcome))
+    await started.wait()
+    exec_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await exec_task
+
+    assert outcome.status == "cancelled"
+    reclaimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(reclaimed) == 1
+    assert reclaimed[0].task_id == claimed.task_id
+    assert reclaimed[0].attempt == 1

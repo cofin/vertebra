@@ -15,7 +15,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+use vertebra_db::gcp::extract_token_cache_handle;
 use vertebra_db::py_async::{
     TaskAwaitable, block_on_db, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
 };
@@ -173,6 +175,7 @@ fn build_bigquery_config(
     auth_options: Option<HashMap<String, String>>,
     pool_size: usize,
     ca_pem: Option<Vec<u8>>,
+    token_cache: Option<SharedGcpTokenCacheHandle>,
 ) -> BigQueryClientConfig {
     let mut cfg = BigQueryClientConfig::new(project_id);
     cfg.dataset_id = dataset_id.filter(|s| !s.trim().is_empty());
@@ -192,6 +195,7 @@ fn build_bigquery_config(
     if let Some(auth) = auth_options {
         cfg.auth_options = auth;
     }
+    cfg.token_cache = token_cache;
     cfg.pool_size = pool_size.max(1);
     cfg.ca_pem = ca_pem;
     cfg
@@ -202,7 +206,8 @@ fn build_bigquery_config(
     name = "SyncBigQueryClient",
     module = "vertebra._bigquery",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
@@ -229,7 +234,8 @@ impl PySyncBigQueryClient {
         labels=None,
         auth_options=None,
         pool_size=4,
-        ca_pem=None
+        ca_pem=None,
+        token_cache=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -246,7 +252,11 @@ impl PySyncBigQueryClient {
         auth_options: Option<HashMap<String, String>>,
         pool_size: usize,
         ca_pem: Option<Vec<u8>>,
+        token_cache: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let resolved_cache = token_cache
+            .map(|obj| extract_token_cache_handle(py, obj))
+            .transpose()?;
         let cfg = build_bigquery_config(
             project_id,
             dataset_id,
@@ -260,6 +270,7 @@ impl PySyncBigQueryClient {
             auth_options,
             pool_size,
             ca_pem,
+            resolved_cache,
         );
         let client = py
             .detach(|| NativeBigQueryClient::new(cfg))
@@ -511,7 +522,8 @@ impl PySyncBigQueryClient {
     name = "AsyncBigQueryClient",
     module = "vertebra._bigquery",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
@@ -538,7 +550,8 @@ impl PyAsyncBigQueryClient {
         labels=None,
         auth_options=None,
         pool_size=4,
-        ca_pem=None
+        ca_pem=None,
+        token_cache=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -555,7 +568,11 @@ impl PyAsyncBigQueryClient {
         auth_options: Option<HashMap<String, String>>,
         pool_size: usize,
         ca_pem: Option<Vec<u8>>,
+        token_cache: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let resolved_cache = token_cache
+            .map(|obj| extract_token_cache_handle(py, obj))
+            .transpose()?;
         let cfg = build_bigquery_config(
             project_id,
             dataset_id,
@@ -569,6 +586,7 @@ impl PyAsyncBigQueryClient {
             auth_options,
             pool_size,
             ca_pem,
+            resolved_cache,
         );
         let client = py
             .detach(|| NativeBigQueryClient::new(cfg))

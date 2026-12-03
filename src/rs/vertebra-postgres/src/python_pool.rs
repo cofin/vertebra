@@ -181,7 +181,8 @@ impl ArmedPooledLease {
     name = "SyncPostgresPool",
     module = "vertebra._postgres",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncPostgresPool {
     pool: Arc<PostgresPool>,
@@ -596,7 +597,8 @@ impl PySyncPostgresPool {
     name = "AsyncPostgresPool",
     module = "vertebra._postgres",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncPostgresPool {
     pool: Arc<PostgresPool>,

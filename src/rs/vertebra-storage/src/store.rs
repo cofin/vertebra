@@ -56,6 +56,120 @@ const GCS_COMPOSE_MAX_SOURCES: usize = 32;
 
 const DEFAULT_GCS_BASE_URL: &str = "https://storage.googleapis.com";
 
+const GCS_KMS_KEY_HEADER: &str = "x-goog-encryption-kms-key-name";
+
+#[derive(Clone, Debug)]
+struct GcsKmsKeyOverride(http::HeaderValue);
+
+fn validate_kms_key_name(raw: &str) -> Result<http::HeaderValue, StorageError> {
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+    {
+        return Err(StorageError::InvalidInput(
+            "invalid GCS kms_key_name: must be ASCII without whitespace, control, '?' or '#' characters"
+                .to_string(),
+        ));
+    }
+    let parts: Vec<&str> = raw.split('/').collect();
+    let valid_shape = match parts.as_slice() {
+        [
+            "projects",
+            p,
+            "locations",
+            l,
+            "keyRings",
+            kr,
+            "cryptoKeys",
+            ck,
+        ] => !p.is_empty() && !l.is_empty() && !kr.is_empty() && !ck.is_empty(),
+        [
+            "projects",
+            p,
+            "locations",
+            l,
+            "keyRings",
+            kr,
+            "cryptoKeys",
+            ck,
+            "cryptoKeyVersions",
+            ver,
+        ] => !p.is_empty() && !l.is_empty() && !kr.is_empty() && !ck.is_empty() && !ver.is_empty(),
+        _ => false,
+    };
+    if !valid_shape {
+        return Err(StorageError::InvalidInput(
+            "invalid GCS kms_key_name: expected projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>"
+                .to_string(),
+        ));
+    }
+    http::HeaderValue::from_str(raw).map_err(|e| {
+        StorageError::InvalidInput(format!("invalid GCS kms_key_name header value: {e}"))
+    })
+}
+
+fn is_gcs_xml_object_creation_request(req: &object_store::client::HttpRequest) -> bool {
+    let query = req.uri().query().unwrap_or("");
+    match *req.method() {
+        http::Method::PUT => !query
+            .split('&')
+            .any(|pair| pair.split_once('=').map_or(pair, |(k, _)| k) == "uploadId"),
+        http::Method::POST => query
+            .split('&')
+            .any(|pair| pair.split_once('=').map_or(pair, |(k, _)| k) == "uploads"),
+        _ => false,
+    }
+}
+
+#[derive(Debug)]
+struct GcsKmsHttpService {
+    inner: object_store::client::HttpClient,
+    default_kms_key: Option<http::HeaderValue>,
+}
+
+#[async_trait::async_trait]
+impl object_store::client::HttpService for GcsKmsHttpService {
+    async fn call(
+        &self,
+        mut req: object_store::client::HttpRequest,
+    ) -> Result<object_store::client::HttpResponse, object_store::client::HttpError> {
+        if is_gcs_xml_object_creation_request(&req) {
+            let effective = req
+                .extensions()
+                .get::<GcsKmsKeyOverride>()
+                .map(|ov| ov.0.clone())
+                .or_else(|| self.default_kms_key.clone());
+            if let Some(value) = effective {
+                req.headers_mut().insert(
+                    http::header::HeaderName::from_static(GCS_KMS_KEY_HEADER),
+                    value,
+                );
+            }
+        }
+        self.inner.execute(req).await
+    }
+}
+
+#[derive(Debug)]
+struct GcsKmsHttpConnector {
+    default_kms_key: Option<http::HeaderValue>,
+}
+
+impl object_store::client::HttpConnector for GcsKmsHttpConnector {
+    fn connect(
+        &self,
+        options: &ClientOptions,
+    ) -> object_store::Result<object_store::client::HttpClient> {
+        let inner = object_store::client::ReqwestConnector::default().connect(options)?;
+        Ok(object_store::client::HttpClient::new(GcsKmsHttpService {
+            inner,
+            default_kms_key: self.default_kms_key.clone(),
+        }))
+    }
+}
+
 static PART_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide sequence that makes GCS compose temporary names unique per call.
@@ -523,6 +637,7 @@ pub struct PutConditionalOptions {
     pub expected_sha256: Option<String>,
     pub expected_crc32c: Option<String>,
     pub expected_md5: Option<String>,
+    pub kms_key_name: Option<String>,
 }
 
 impl PutConditionalOptions {
@@ -1193,6 +1308,7 @@ pub enum BackendConfig {
         access_token: Option<String>,
         credential_cache: Option<SharedGcpTokenCacheHandle>,
         quota_project_id: Option<String>,
+        kms_key_name: Option<String>,
         endpoint: Option<String>,
         allow_http: bool,
         skip_signature: bool,
@@ -1314,6 +1430,7 @@ struct GcsComposeContext {
     credential_cache: Option<SharedGcpTokenCacheHandle>,
     credentials: Option<GcpCredentialProvider>,
     quota_project_id: Option<String>,
+    kms_key_name: Option<String>,
     skip_signature: bool,
 }
 
@@ -1433,11 +1550,16 @@ impl ObjectStoreEngine {
                 access_token,
                 credential_cache,
                 quota_project_id,
+                kms_key_name,
                 endpoint,
                 allow_http,
                 skip_signature,
                 allow_ambient_adc,
             } => {
+                let default_kms_key = kms_key_name
+                    .as_deref()
+                    .map(validate_kms_key_name)
+                    .transpose()?;
                 let has_explicit_creds = service_account_path.is_some()
                     || service_account_key.is_some()
                     || application_credentials_path.is_some()
@@ -1503,12 +1625,14 @@ impl ObjectStoreEngine {
                 if let Some(ref ep) = endpoint {
                     builder = builder.with_base_url(ep);
                 }
-                builder = builder.with_client_options(build_http_client_options(
-                    allow_http,
-                    endpoint.as_deref(),
-                    Some(default_headers),
-                    None,
-                ));
+                builder = builder
+                    .with_client_options(build_http_client_options(
+                        allow_http,
+                        endpoint.as_deref(),
+                        Some(default_headers),
+                        None,
+                    ))
+                    .with_http_connector(GcsKmsHttpConnector { default_kms_key });
                 if skip_signature {
                     builder = builder.with_skip_signature(true);
                 }
@@ -1527,6 +1651,7 @@ impl ObjectStoreEngine {
                     quota_project_id: effective_quota_project
                         .map(|qp| qp.trim().to_string())
                         .filter(|qp| !qp.is_empty()),
+                    kms_key_name,
                     skip_signature,
                 };
                 Ok(Self {
@@ -1715,11 +1840,24 @@ impl ObjectStoreEngine {
         let parsed = Url::parse(url_str)
             .map_err(|e| StorageError::InvalidUrl(url_str.to_string(), e.to_string()))?;
         let opts = options.unwrap_or_default();
+        if opts.contains_key("kms_key_name") && !matches!(parsed.scheme(), "gs" | "gcs") {
+            return Err(StorageError::InvalidInput(format!(
+                "kms_key_name is only supported for GCS stores, not '{}'",
+                parsed.scheme()
+            )));
+        }
 
         match parsed.scheme() {
             "memory" => Self::new(BackendConfig::Memory),
-            "file" => {
-                let path = parsed.to_file_path().map_err(|()| {
+            "file" | "local" => {
+                let file_url = if parsed.scheme() == "local" {
+                    let rest = &url_str[parsed.scheme().len()..];
+                    Url::parse(&format!("file{rest}"))
+                        .map_err(|e| StorageError::InvalidUrl(url_str.to_string(), e.to_string()))?
+                } else {
+                    parsed
+                };
+                let path = file_url.to_file_path().map_err(|()| {
                     StorageError::InvalidUrl(
                         url_str.to_string(),
                         "cannot convert file:// URL to local path".to_string(),
@@ -1729,7 +1867,7 @@ impl ObjectStoreEngine {
                     root: path.to_string_lossy().into_owned(),
                 })
             }
-            "s3" | "b2" => {
+            "s3" | "s3a" | "b2" => {
                 let bucket = parsed.host_str().unwrap_or_default().to_string();
                 let endpoint = if parsed.scheme() == "b2" {
                     let region = opts
@@ -1765,8 +1903,27 @@ impl ObjectStoreEngine {
                 })
             }
             "r2" => {
-                let bucket = parsed.host_str().unwrap_or_default().to_string();
-                let account_id = opts.get("account_id").cloned().unwrap_or_default();
+                let raw_host = parsed.host_str().unwrap_or_default();
+                let (bucket, host_account) = if !parsed.username().is_empty() {
+                    let decoded_bucket = crate::signing::percent_decode_utf8(parsed.username())
+                        .unwrap_or_else(|_| parsed.username().to_string());
+                    (
+                        decoded_bucket,
+                        (!raw_host.is_empty()).then(|| raw_host.to_string()),
+                    )
+                } else {
+                    match raw_host.split_once('@') {
+                        Some((b, acct)) => {
+                            (b.to_string(), (!acct.is_empty()).then(|| acct.to_string()))
+                        }
+                        None => (raw_host.to_string(), None),
+                    }
+                };
+                let account_id = opts
+                    .get("account_id")
+                    .cloned()
+                    .or(host_account)
+                    .unwrap_or_default();
                 Self::new(BackendConfig::R2 {
                     bucket,
                     account_id,
@@ -1864,6 +2021,7 @@ impl ObjectStoreEngine {
                         .cloned(),
                     credential_cache,
                     quota_project_id: opts.get("quota_project_id").cloned(),
+                    kms_key_name: opts.get("kms_key_name").cloned(),
                     endpoint: opts
                         .get("endpoint")
                         .or_else(|| opts.get("base_url"))
@@ -1873,8 +2031,20 @@ impl ObjectStoreEngine {
                     allow_ambient_adc,
                 })
             }
-            "az" | "azure" | "abfs" => {
-                let container = parsed.host_str().unwrap_or_default().to_string();
+            "az" | "azure" | "abfs" | "abfss" => {
+                let raw_host = parsed.host_str().unwrap_or_default();
+                let (container, host_account) = if !parsed.username().is_empty() {
+                    let decoded_container = crate::signing::percent_decode_utf8(parsed.username())
+                        .unwrap_or_else(|_| parsed.username().to_string());
+                    let acct = raw_host
+                        .split('.')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    (decoded_container, acct)
+                } else {
+                    (raw_host.to_string(), None)
+                };
                 let endpoint = opts.get("endpoint").cloned();
                 let allow_http = opts.get("allow_http").is_some_and(|v| v == "true")
                     || endpoint
@@ -1882,7 +2052,49 @@ impl ObjectStoreEngine {
                         .is_some_and(|ep| ep.starts_with("http://"));
                 Self::new(BackendConfig::Azure {
                     container,
-                    account: opts.get("account").cloned(),
+                    account: opts.get("account").cloned().or(host_account),
+                    access_key: opts.get("access_key").cloned(),
+                    sas_token: opts.get("sas_token").cloned(),
+                    tenant_id: opts.get("tenant_id").cloned(),
+                    client_id: opts.get("client_id").cloned(),
+                    client_secret: opts.get("client_secret").cloned(),
+                    endpoint,
+                    allow_http,
+                })
+            }
+            "adl" => {
+                let raw_host = parsed.host_str().unwrap_or_default();
+                let host_account = raw_host
+                    .split('.')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let container = if !parsed.username().is_empty() {
+                    crate::signing::percent_decode_utf8(parsed.username())
+                        .unwrap_or_else(|_| parsed.username().to_string())
+                } else {
+                    let first_segment = parsed
+                        .path()
+                        .split('/')
+                        .find(|seg| !seg.is_empty())
+                        .ok_or_else(|| {
+                            StorageError::InvalidUrl(
+                                url_str.to_string(),
+                                "adl:// URL must include a container as the first path segment"
+                                    .to_string(),
+                            )
+                        })?;
+                    crate::signing::percent_decode_utf8(first_segment)
+                        .unwrap_or_else(|_| first_segment.to_string())
+                };
+                let endpoint = opts.get("endpoint").cloned();
+                let allow_http = opts.get("allow_http").is_some_and(|v| v == "true")
+                    || endpoint
+                        .as_deref()
+                        .is_some_and(|ep| ep.starts_with("http://"));
+                Self::new(BackendConfig::Azure {
+                    container,
+                    account: opts.get("account").cloned().or(host_account),
                     access_key: opts.get("access_key").cloned(),
                     sas_token: opts.get("sas_token").cloned(),
                     tenant_id: opts.get("tenant_id").cloned(),
@@ -2038,6 +2250,22 @@ impl ObjectStoreEngine {
         }
     }
 
+    fn resolve_kms_override(
+        &self,
+        kms_key_name: Option<&str>,
+    ) -> Result<Option<GcsKmsKeyOverride>, StorageError> {
+        let Some(raw) = kms_key_name else {
+            return Ok(None);
+        };
+        if self.scheme != "gs" {
+            return Err(StorageError::InvalidInput(format!(
+                "kms_key_name is only supported for GCS stores, not '{}'",
+                self.scheme
+            )));
+        }
+        Ok(Some(GcsKmsKeyOverride(validate_kms_key_name(raw)?)))
+    }
+
     pub async fn put_opts(
         &self,
         path: &str,
@@ -2045,6 +2273,7 @@ impl ObjectStoreEngine {
         opts: PutConditionalOptions,
     ) -> Result<StoredObjectMeta, ObjectStoreError> {
         let location = validate_object_path(path)?;
+        let kms_override = self.resolve_kms_override(opts.kms_key_name.as_deref())?;
         let mut digests = DigestAccumulator::from_options(&opts)?;
         let create_only = opts.if_not_exists || opts.if_none_match.as_deref() == Some("*");
         if create_only && opts.if_match.is_some() {
@@ -2120,11 +2349,14 @@ impl ObjectStoreEngine {
 
         let size = data.len() as u64;
         let store_attrs = build_store_attributes(opts.content_type.as_deref(), &opts.attributes);
-        let put_options = PutOptions {
+        let mut put_options = PutOptions {
             mode: mode.clone(),
             attributes: store_attrs,
             ..Default::default()
         };
+        if let Some(ov) = kms_override {
+            put_options.extensions.insert(ov);
+        }
 
         let result = match self
             .inner
@@ -2226,6 +2458,7 @@ impl ObjectStoreEngine {
     ) -> Result<StoredObjectMeta, StorageError> {
         let _ = validate_object_path(path)?;
         opts.validate_expected_digests()?;
+        let _ = self.resolve_kms_override(opts.kms_key_name.as_deref())?;
         let size = tokio::fs::metadata(file_path).await?.len();
         if size <= FILE_TRANSFER_CHUNK_SIZE as u64 {
             let raw = tokio::fs::read(file_path).await?;
@@ -2395,6 +2628,7 @@ impl ObjectStoreEngine {
         opts: PutConditionalOptions,
     ) -> Result<MultipartUploadSession, ObjectStoreError> {
         let location = validate_object_path(path)?;
+        let kms_override = self.resolve_kms_override(opts.kms_key_name.as_deref())?;
         let digests = DigestAccumulator::from_options(&opts)?;
         let create_only = opts.if_not_exists || opts.if_none_match.as_deref() == Some("*");
         if create_only && opts.if_match.is_some() {
@@ -2457,10 +2691,13 @@ impl ObjectStoreEngine {
                 store_attributes,
             ))
         } else {
-            let mp_opts = PutMultipartOptions {
+            let mut mp_opts = PutMultipartOptions {
                 attributes: build_store_attributes(opts.content_type.as_deref(), &opts.attributes),
                 ..Default::default()
             };
+            if let Some(ov) = kms_override {
+                mp_opts.extensions.insert(ov);
+            }
             match self.inner.put_multipart_opts(&location, mp_opts).await {
                 Ok(up) => up,
                 Err(object_store::Error::NotImplemented { .. }) if self.scheme == "file" => {
@@ -2613,6 +2850,76 @@ impl ObjectStoreEngine {
                 .remove(location.as_ref());
         }
         Ok(())
+    }
+
+    pub async fn delete_many(
+        &self,
+        paths: Vec<String>,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        if batch_size == 0 {
+            return Err(StorageError::InvalidInput(
+                "batch_size must be >= 1".to_string(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(paths.len());
+        let mut unique_locations = Vec::with_capacity(paths.len());
+        for raw in &paths {
+            let location = validate_object_path(raw)?;
+            if seen.insert(location.clone()) {
+                unique_locations.push(location);
+            }
+        }
+        if unique_locations.is_empty() {
+            return Ok(0);
+        }
+        let mut processed = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for chunk in unique_locations.chunks(batch_size) {
+            let owned_chunk: Vec<StorePath> = chunk.to_vec();
+            let locations_stream: BoxStream<'static, object_store::Result<StorePath>> =
+                futures::stream::iter(owned_chunk.into_iter().map(Ok)).boxed();
+            let mut results = self.inner.delete_stream(locations_stream);
+            while let Some(res) = results.next().await {
+                match res {
+                    Ok(loc) => {
+                        processed += 1;
+                        if let Some(ref registry) = self.local_metadata {
+                            registry
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(loc.as_ref());
+                        }
+                    }
+                    Err(object_store::Error::NotFound { .. }) => {
+                        processed += 1;
+                    }
+                    Err(err) => {
+                        failures.push(err.to_string());
+                    }
+                }
+            }
+            if failures.is_empty()
+                && let Some(ref registry) = self.local_metadata
+            {
+                let mut guard = registry.write().unwrap_or_else(|e| e.into_inner());
+                for loc in chunk {
+                    guard.remove(loc.as_ref());
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(StorageError::ObjectStore(object_store::Error::Generic {
+                store: "delete_many",
+                source: Box::new(std::io::Error::other(format!(
+                    "delete_many failed for {} item(s) after processing {} key(s) (retrying is safe because missing keys are ignored): {}",
+                    failures.len(),
+                    processed,
+                    failures.join("; ")
+                ))),
+            }));
+        }
+        Ok(processed)
     }
 
     /// Copy `src` to `dst`; with `if_not_exists`, fail with `AlreadyExists` when `dst` exists.
@@ -3063,12 +3370,16 @@ impl ObjectStoreEngine {
         dst: &str,
         content_type: Option<&str>,
     ) -> Result<StoredObjectMeta, StorageError> {
-        let url = format!(
+        let mut url = format!(
             "{}/storage/v1/b/{}/o/{}/compose",
             ctx.base_url,
             crate::signing::rfc3986_encode(&ctx.bucket, true),
             crate::signing::rfc3986_encode(dst, true)
         );
+        if let Some(ref key) = ctx.kms_key_name {
+            url.push_str("?kmsKeyName=");
+            url.push_str(&crate::signing::rfc3986_encode(key, true));
+        }
         let mut destination = serde_json::Map::new();
         if let Some(ct) = content_type {
             destination.insert(
@@ -3746,5 +4057,355 @@ mod tests {
             !engine.exists("aborted.bin").await.expect("exists check"),
             "aborted key should not exist"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_many_dedups_batches_suppresses_not_found_and_validates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = ObjectStoreEngine::new(BackendConfig::Local {
+            root: dir.path().to_string_lossy().into_owned(),
+        })
+        .expect("local engine");
+
+        assert!(matches!(
+            engine.delete_many(vec!["a.txt".to_string()], 0).await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert_eq!(engine.delete_many(Vec::new(), 10).await.expect("empty"), 0);
+
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            engine
+                .put_opts(
+                    name,
+                    Bytes::from_static(b"payload"),
+                    PutConditionalOptions {
+                        content_type: Some("text/plain".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put object");
+        }
+
+        assert!(matches!(
+            engine
+                .delete_many(vec!["a.txt".to_string(), "../escape".to_string()], 2)
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(engine.exists("a.txt").await.expect("exists after reject"));
+
+        let deleted = engine
+            .delete_many(
+                vec![
+                    "a.txt".to_string(),
+                    "/a.txt".to_string(),
+                    "b.txt".to_string(),
+                    "missing.txt".to_string(),
+                    "c.txt".to_string(),
+                ],
+                2,
+            )
+            .await
+            .expect("delete_many");
+        assert_eq!(deleted, 4);
+
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert!(!engine.exists(name).await.expect("exists check"));
+        }
+        let meta_registry = engine.local_metadata.as_ref().expect("local metadata");
+        assert!(meta_registry.read().expect("read").is_empty());
+    }
+
+    #[tokio::test]
+    async fn gcs_cmek_headers_and_compose_query_parameter() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        type RecordedRequest = (String, String, Option<String>);
+        let recorded: Arc<std::sync::Mutex<Vec<RecordedRequest>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut tmp = [0u8; 1024];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = head_text.split("\r\n");
+                    let request_line = lines.next().unwrap_or_default();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let target = parts.next().unwrap_or_default().to_string();
+                    let mut content_length: usize = 0;
+                    let mut kms_header: Option<String> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case(GCS_KMS_KEY_HEADER) {
+                                kms_header = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    rec.lock().expect("lock recorded").push((
+                        method.clone(),
+                        target.clone(),
+                        kms_header,
+                    ));
+
+                    let response = if method == "POST" && target.contains("/compose") {
+                        let body = r#"{"name":"out.bin","size":"4","etag":"\"etag-c\"","generation":"2","updated":"2026-01-01T00:00:00Z"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if method == "POST" && target.contains("uploads") {
+                        let body = r#"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if method == "POST" && target.contains("uploadId=") {
+                        let body = r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><ETag>"mp-etag"</ETag></CompleteMultipartUploadResult>"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nx-goog-generation: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if method == "PUT" {
+                        "HTTP/1.1 200 OK\r\nETag: \"put-etag\"\r\nx-goog-generation: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else if method == "HEAD" {
+                        "HTTP/1.1 200 OK\r\nETag: \"put-etag\"\r\nx-goog-generation: 1\r\nLast-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else if method == "GET" {
+                        "HTTP/1.1 200 OK\r\nETag: \"put-etag\"\r\nx-goog-generation: 1\r\nLast-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let default_key = "projects/p/locations/us/keyRings/kr/cryptoKeys/default-key";
+        let override_key = "projects/p/locations/us/keyRings/kr/cryptoKeys/override-key";
+        let mut opts = HashMap::new();
+        opts.insert("endpoint".to_string(), format!("http://{addr}"));
+        opts.insert("allow_http".to_string(), "true".to_string());
+        opts.insert("skip_signature".to_string(), "true".to_string());
+        opts.insert("allow_ambient_adc".to_string(), "false".to_string());
+        opts.insert("kms_key_name".to_string(), default_key.to_string());
+
+        let engine = ObjectStoreEngine::from_url("gs://cmek-bucket", Some(&opts))
+            .expect("gcs engine with kms_key_name");
+
+        engine
+            .put("objbin", Bytes::from_static(b"data"))
+            .await
+            .expect("default put");
+        engine
+            .put_opts(
+                "overridebin",
+                Bytes::from_static(b"data"),
+                PutConditionalOptions {
+                    kms_key_name: Some(override_key.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("override put");
+
+        let mut mp = engine
+            .create_multipart(
+                "mpbin",
+                PutConditionalOptions {
+                    kms_key_name: Some(override_key.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create_multipart");
+        mp.write_chunk(Bytes::from_static(b"part-body"))
+            .await
+            .expect("write_chunk");
+        mp.complete_with_meta().await.expect("complete multipart");
+
+        engine.copy("objbin", "copybin", false).await.expect("copy");
+        let _ = engine.get("objbin").await.expect("get");
+        let _ = engine.head("objbin").await.expect("head");
+        engine.delete("objbin").await.expect("delete");
+
+        let sources: Vec<String> = (0..33).map(|i| format!("src-{i}.bin")).collect();
+        engine
+            .compose(
+                sources,
+                "composed.bin",
+                Some("application/octet-stream".to_string()),
+            )
+            .await
+            .expect("compose multi-level");
+
+        server.abort();
+
+        let requests = recorded.lock().expect("lock recorded").clone();
+        let find_kms = |method: &str, needle: &str| -> Option<String> {
+            requests
+                .iter()
+                .find(|(m, t, _)| m == method && t.contains(needle))
+                .and_then(|(_, _, k)| k.clone())
+        };
+        assert_eq!(find_kms("PUT", "objbin"), Some(default_key.to_string()));
+        assert_eq!(find_kms("PUT", "copybin"), Some(default_key.to_string()));
+        assert_eq!(
+            find_kms("PUT", "overridebin"),
+            Some(override_key.to_string())
+        );
+        assert_eq!(
+            find_kms("POST", "mpbin?uploads"),
+            Some(override_key.to_string())
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(m, t, k)| m == "PUT" && t.contains("uploadId=up-1") && k.is_none()),
+            "put_part must not carry KMS header"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(m, t, k)| m == "POST" && t.contains("uploadId=up-1") && k.is_none()),
+            "multipart complete must not carry KMS header"
+        );
+        for (method, target, kms) in &requests {
+            if matches!(method.as_str(), "GET" | "HEAD" | "DELETE") {
+                assert!(
+                    kms.is_none(),
+                    "{method} {target} unexpectedly carried KMS header {kms:?}"
+                );
+            }
+        }
+        let encoded_key = crate::signing::rfc3986_encode(default_key, true);
+        let compose_targets: Vec<&str> = requests
+            .iter()
+            .filter(|(m, t, _)| m == "POST" && t.contains("/compose"))
+            .map(|(_, t, _)| t.as_str())
+            .collect();
+        assert_eq!(compose_targets.len(), 2);
+        for target in compose_targets {
+            assert!(
+                target.contains(&format!("?kmsKeyName={encoded_key}")),
+                "compose URL missing kmsKeyName: {target}"
+            );
+        }
+
+        for bad_key in [
+            "projects/p bad key",
+            "not-a-kms-resource",
+            "projects/p/locations/us/keyRings/r",
+        ] {
+            let mut bad_opts = opts.clone();
+            bad_opts.insert("kms_key_name".to_string(), bad_key.to_string());
+            assert!(matches!(
+                ObjectStoreEngine::from_url("gs://cmek-bucket", Some(&bad_opts)),
+                Err(StorageError::InvalidInput(_))
+            ));
+        }
+
+        let mut s3_kms_opts = HashMap::new();
+        s3_kms_opts.insert("kms_key_name".to_string(), default_key.to_string());
+        assert!(matches!(
+            ObjectStoreEngine::from_url("s3://cmek-bucket", Some(&s3_kms_opts)),
+            Err(StorageError::InvalidInput(_))
+        ));
+
+        let mem = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory");
+        assert!(matches!(
+            mem.put_opts(
+                "k",
+                Bytes::from_static(b"v"),
+                PutConditionalOptions {
+                    kms_key_name: Some(default_key.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn from_url_supports_new_schemes_and_embedded_coordinates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spaced = dir.path().join("dir with spaces");
+        std::fs::create_dir_all(&spaced).expect("mkdir");
+        let encoded_path = spaced.to_string_lossy().replace(' ', "%20");
+
+        let local_engine = ObjectStoreEngine::from_url(&format!("local://{encoded_path}"), None)
+            .expect("local://");
+        assert_eq!(local_engine.scheme(), "file");
+
+        let localhost_engine =
+            ObjectStoreEngine::from_url(&format!("file://localhost{encoded_path}"), None)
+                .expect("file://localhost");
+        assert_eq!(localhost_engine.scheme(), "file");
+
+        let mut s3_opts = HashMap::new();
+        s3_opts.insert("access_key_id".to_string(), "ak".to_string());
+        s3_opts.insert("secret_access_key".to_string(), "sk".to_string());
+        let s3a =
+            ObjectStoreEngine::from_url("s3a://my-bucket/prefix", Some(&s3_opts)).expect("s3a://");
+        assert_eq!(s3a.scheme(), "s3");
+
+        let mut az_opts = HashMap::new();
+        az_opts.insert(
+            "access_key".to_string(),
+            "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+                .to_string(),
+        );
+        for uri in [
+            "abfss://cnt@acct.dfs.core.windows.net/prefix",
+            "abfs://cnt@acct.blob.core.windows.net/prefix",
+            "az://cnt@acct.blob.core.windows.net/prefix",
+            "adl://acct.azuredatalakestore.net/cnt/prefix",
+        ] {
+            let az = ObjectStoreEngine::from_url(uri, Some(&az_opts))
+                .unwrap_or_else(|e| panic!("failed parsing {uri}: {e}"));
+            assert_eq!(az.scheme(), "az");
+        }
+        assert!(matches!(
+            ObjectStoreEngine::from_url("adl://acct.azuredatalakestore.net/", Some(&az_opts)),
+            Err(StorageError::InvalidUrl(_, _))
+        ));
+
+        let r2 = ObjectStoreEngine::from_url("r2://my-bucket@my-acct-id/prefix", Some(&s3_opts))
+            .expect("r2://bucket@account_id");
+        assert_eq!(r2.scheme(), "r2");
     }
 }

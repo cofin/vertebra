@@ -1122,6 +1122,34 @@ def _coerce_response(raw: Any, request_id: int, vr_cls: Any, *, status_code: int
     return vr_cls(status=status_code, body=body, request_id=request_id)
 
 
+def _direct_submit_status(raw: Any, default_status: int) -> int:
+    """Resolve the HTTP status code for a streaming, Arrow, storage, or tuple direct-submit response."""
+    if isinstance(raw, tuple) and len(raw) >= 2 and isinstance(raw[0], int):
+        return raw[0]
+    for attr in ("status_code", "status"):
+        val = getattr(raw, attr, None)
+        if isinstance(val, int):
+            return val
+    return default_status
+
+
+def _notify_direct_submit(ctx: ExceptionDispatchContext, request: Any, status_code: int) -> None:
+    """Notify before_send hooks that opt into direct-submit completion cleanup."""
+    for hook in ctx.before_send:
+        on_direct = getattr(hook, "on_direct_submit", None)
+        if on_direct is not None:
+            with contextlib.suppress(Exception):
+                on_direct(request, status_code)
+
+
+async def _await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Callable[[], None]) -> None:
+    """Await a streaming response coroutine and invoke ``on_complete`` when it finishes."""
+    try:
+        await coro
+    finally:
+        on_complete()
+
+
 def _submit_coerced(
     raw: Any,
     request_id: int,
@@ -1132,19 +1160,26 @@ def _submit_coerced(
     status_code: int = 200,
     scheduler: Any = None,
     stream_submitter: Callable[..., None] | None = None,
+    on_complete: Callable[[], None] | None = None,
 ) -> None:
     """Submit a handler response using raw fastpath, progressive stream frames, or Py<Response> fallback."""
     if submit_raw is not None:
         if isinstance(raw, _RAW_BUFFER_TYPES):
             submit_raw(request_id, status_code, raw)
+            if on_complete is not None:
+                on_complete()
             return
         if isinstance(raw, str):
             submit_raw(request_id, status_code, raw.encode("utf-8"))
+            if on_complete is not None:
+                on_complete()
             return
     if isinstance(raw, vr_cls):
         if getattr(raw, "request_id", 0) == 0:
             raw.request_id = request_id
         submit(raw)
+        if on_complete is not None:
+            on_complete()
         return
 
     special_outcome = _dispatch_special_return(
@@ -1156,24 +1191,33 @@ def _submit_coerced(
         stream_submitter=stream_submitter,
     )
     if special_outcome is True:
+        if on_complete is not None:
+            on_complete()
         return
     if inspect.iscoroutine(special_outcome):
+        target_coro = (
+            _await_with_completion(special_outcome, on_complete) if on_complete is not None else special_outcome
+        )
         if scheduler is not None:
-            _schedule_coros(scheduler, [special_outcome])
+            _schedule_coros(scheduler, [target_coro])
             return
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
-            asyncio.run(special_outcome)
+            asyncio.run(target_coro)
             return
-        _spawn_tracked_task(running_loop, special_outcome)
+        _spawn_tracked_task(running_loop, target_coro)
         return
 
     if submit_raw is not None:
         submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
+        if on_complete is not None:
+            on_complete()
         return
 
     submit(_coerce_response(raw, request_id, vr_cls, status_code=status_code))
+    if on_complete is not None:
+        on_complete()
 
 
 def _invoke_sync_handler(
@@ -1288,14 +1332,24 @@ async def _await_async_item(
             stream_submitter=stream_submitter,
         )
         if special_outcome is True:
+            if ctx.before_send:
+                _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
             return
         if inspect.iscoroutine(special_outcome):
-            await special_outcome
+            try:
+                await special_outcome
+            finally:
+                if ctx.before_send:
+                    _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
             return
         if active_submit_raw is not None:
             active_submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
+            if ctx.before_send:
+                _notify_direct_submit(ctx, err_target, status_code)
             return
         active_submit(_coerce_response(raw, request_id, vr_cls, status_code=status_code))
+        if ctx.before_send:
+            _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
     except Exception as exc:
         active_submit(
             await handle_exception_async(exc, err_target, ctx, vr_cls=vr_cls, coerce_response=_coerce_response)
@@ -1674,6 +1728,16 @@ def dispatch_batch(
                         if raw_batch:
                             submit_batch_raw(raw_batch)
                             raw_batch.clear()
+                        direct_complete = (
+                            functools.partial(
+                                _notify_direct_submit,
+                                effective_ctx,
+                                request,
+                                _direct_submit_status(raw, status),
+                            )
+                            if effective_ctx.before_send
+                            else None
+                        )
                         _submit_coerced(
                             raw,
                             req_id,
@@ -1682,6 +1746,7 @@ def dispatch_batch(
                             active_submit_raw,
                             status_code=status,
                             scheduler=active_scheduler,
+                            on_complete=direct_complete,
                         )
                     else:
                         append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
@@ -1710,6 +1775,16 @@ def dispatch_batch(
                             active_scheduler,
                         )
                     else:
+                        direct_complete = (
+                            functools.partial(
+                                _notify_direct_submit,
+                                effective_ctx,
+                                request,
+                                _direct_submit_status(raw, spec.status_code),
+                            )
+                            if effective_ctx.before_send
+                            else None
+                        )
                         _submit_coerced(
                             raw,
                             req_id,
@@ -1718,6 +1793,7 @@ def dispatch_batch(
                             active_submit_raw,
                             status_code=spec.status_code,
                             scheduler=active_scheduler,
+                            on_complete=direct_complete,
                         )
                 except Exception as exc:
                     _submit_exception(exc, request, effective_ctx, vr_cls, active_submit, active_scheduler)
@@ -1745,6 +1821,16 @@ def dispatch_batch(
                             raw, req, req_id, s.status_code, ctx, vr_cls, active_submit, active_scheduler
                         )
                     else:
+                        direct_complete = (
+                            functools.partial(
+                                _notify_direct_submit,
+                                ctx,
+                                req,
+                                _direct_submit_status(raw, s.status_code),
+                            )
+                            if ctx.before_send
+                            else None
+                        )
                         _submit_coerced(
                             raw,
                             req_id,
@@ -1753,6 +1839,7 @@ def dispatch_batch(
                             active_submit_raw,
                             status_code=s.status_code,
                             scheduler=active_scheduler,
+                            on_complete=direct_complete,
                         )
                 except Exception as exc:
                     _submit_exception(exc, req, ctx, vr_cls, active_submit, active_scheduler)

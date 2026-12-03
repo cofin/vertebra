@@ -92,6 +92,7 @@ where
         module = "vertebra._postgres",
         frozen,
         immutable_type,
+        weakref,
         freelist = 128
     )
 )]
@@ -101,7 +102,8 @@ where
         name = "AsyncPostgresClient",
         module = "vertebra._postgres",
         frozen,
-        immutable_type
+        immutable_type,
+        weakref
     )
 )]
 pub struct PyAsyncPostgresClient {
@@ -1447,7 +1449,8 @@ fn frame_to_py_tuple(py: Python<'_>, frame: &NotificationFrame) -> PyResult<Py<P
     name = "AsyncPostgresListener",
     module = "vertebra._postgres",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncPostgresListener {
     listener: Arc<PostgresListener>,
@@ -1677,7 +1680,8 @@ impl PyAsyncPostgresListener {
     name = "SyncPostgresListener",
     module = "vertebra._postgres",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncPostgresListener {
     listener: Arc<PostgresListener>,

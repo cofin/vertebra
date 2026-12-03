@@ -50,7 +50,7 @@ vtb run [OPTIONS] [APP]
 | `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--drain-timeout` | `integer` | `5000` | Drain timeout in milliseconds |
-| `--shutdown-timeout` | `integer` | `30000` | Shutdown timeout in milliseconds |
+| `--shutdown-timeout` | `integer` | - | Shutdown timeout in milliseconds (default: max(30000, drain_timeout + 5000)) |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
 | `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
 | `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |

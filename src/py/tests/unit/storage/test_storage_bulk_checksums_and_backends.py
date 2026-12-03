@@ -24,6 +24,7 @@ from sqlspec.storage.registry import StorageRegistry
 
 import vertebra._storage as native_st
 from vertebra.db.arrow import ArrowCursor
+from vertebra.extensions._storage_common import normalize_storage_uri
 from vertebra.extensions.sqlspec.storage import (
     ObjectStoreBackend,
     ObjectStoreRegistry,
@@ -1500,3 +1501,199 @@ def test_sqlspec_object_store_backend_signing_and_registry_alias() -> None:
     direct_backend.write_bytes_sync("run-1/out.bin", b"ok-alias")
     assert direct_backend.read_bytes_sync("run-1/out.bin") == b"ok-alias"
     assert direct_backend.resolve_uri("run-1/out.bin").startswith("memory://tenant-a/run-1/out.bin")
+
+
+@pytest.mark.parametrize("scheme", ["memory", "file"])
+def test_object_store_delete_many_sync_and_async_and_recursive_backend(scheme: str, tmp_path: Path) -> None:
+    """Verify delete_many deduplication, batching, NotFound suppression, validation, and recursive backend deletes."""
+    uri = "memory://" if scheme == "memory" else f"file://{tmp_path}"
+    sync_store = SyncObjectStore(uri)
+    sync_store.put("a.txt", b"1")
+    sync_store.put("b.txt", b"2")
+    sync_store.put("c.txt", b"3")
+
+    assert sync_store.delete_many([]) == 0
+    with pytest.raises(ValueError, match="batch_size"):
+        sync_store.delete_many(["a.txt"], batch_size=0)
+    with pytest.raises(ValueError):
+        sync_store.delete_many(["a.txt", "../escape"])
+    assert sync_store.exists("a.txt") is True
+
+    deleted = sync_store.delete_many(["a.txt", "/a.txt", "b.txt", "missing.txt", "c.txt"], batch_size=2)
+    assert deleted == 4
+    assert sync_store.exists("a.txt") is False
+    assert sync_store.exists("b.txt") is False
+    assert sync_store.exists("c.txt") is False
+
+    async def _run_async() -> None:
+        async_store = sync_store.to_async()
+        await async_store.put("x.txt", b"x")
+        await async_store.put("y.txt", b"y")
+        assert await async_store.delete_many([]) == 0
+        assert await async_store.delete_many(["x.txt", "/x.txt", "missing.txt", "y.txt"], batch_size=2) == 3
+        assert await async_store.exists("x.txt") is False
+        assert await async_store.exists("y.txt") is False
+
+        backend = ObjectStoreBackend(store=sync_store, base_path="tree")
+        backend.write_bytes_sync("dir/1.bin", b"1")
+        backend.write_bytes_sync("dir/sub/2.bin", b"2")
+        backend.delete_sync("dir", recursive=True)
+        assert backend.list_objects_sync("dir") == []
+
+        await backend.write_bytes_async("adir/1.bin", b"1")
+        await backend.write_bytes_async("adir/sub/2.bin", b"2")
+        await backend.delete_async("adir", recursive=True)
+        assert await backend.list_objects_async("adir") == []
+
+    asyncio.run(_run_async())
+
+
+def test_async_object_store_aclose_and_sqlspec_backend_lifecycle(tmp_path: Path) -> None:
+    """Verify AsyncObjectStore.aclose and ObjectStoreBackend owned vs injected store lifecycle."""
+    owned_sync = ObjectStoreBackend(f"file://{tmp_path}/owned")
+    with owned_sync:
+        owned_sync.write_bytes_sync("k.txt", b"v")
+    assert owned_sync.closed is True
+    owned_sync.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        owned_sync.read_bytes_sync("k.txt")
+
+    external_store = SyncObjectStore("memory://")
+    external_store.put("stay.txt", b"alive")
+    injected = ObjectStoreBackend(store=external_store)
+    with injected:
+        assert injected.read_bytes_sync("stay.txt") == b"alive"
+    assert injected.closed is True
+    assert external_store.get("stay.txt") == b"alive"
+
+    async def _run_async() -> None:
+        async_store = AsyncObjectStore("memory://")
+        await async_store.put("ping.txt", b"pong")
+        await async_store.aclose()
+        with pytest.raises(RuntimeError, match="closed"):
+            await async_store.get("ping.txt")
+
+        async with ObjectStoreBackend("memory://bucket/nested/prefix") as owned_async:
+            assert owned_async.base_path == "nested/prefix"
+            await owned_async.write_bytes_async("item.bin", b"123")
+            assert await owned_async.read_bytes_async("item.bin") == b"123"
+        assert owned_async.closed is True
+        await owned_async.aclose()
+        with pytest.raises(RuntimeError, match="closed"):
+            await owned_async.read_bytes_async("item.bin")
+
+        async with ObjectStoreBackend(store=external_store) as injected_async:
+            assert await injected_async.read_bytes_async("stay.txt") == b"alive"
+        assert external_store.get("stay.txt") == b"alive"
+
+    asyncio.run(_run_async())
+
+
+@pytest.mark.parametrize(
+    ("raw_uri", "expected_url", "expected_prefix", "expected_opts"),
+    [
+        ("s3://my-bucket/warehouse/raw", "s3://my-bucket", "warehouse/raw", {}),
+        ("s3a://my-bucket/warehouse/raw", "s3://my-bucket", "warehouse/raw", {}),
+        ("gs://my-bucket/lake/bronze", "gs://my-bucket", "lake/bronze", {}),
+        ("gcs://my-bucket/lake/silver", "gs://my-bucket", "lake/silver", {}),
+        (
+            "abfss://cnt@acct.dfs.core.windows.net/dir/sub",
+            "abfss://cnt@acct.dfs.core.windows.net",
+            "dir/sub",
+            {"account": "acct"},
+        ),
+        (
+            "abfs://cnt@acct.blob.core.windows.net/dir",
+            "abfs://cnt@acct.blob.core.windows.net",
+            "dir",
+            {"account": "acct"},
+        ),
+        (
+            "az://cnt@acct.blob.core.windows.net/dir",
+            "az://cnt@acct.blob.core.windows.net",
+            "dir",
+            {"account": "acct"},
+        ),
+        (
+            "adl://acct.azuredatalakestore.net/cnt/dir/sub",
+            "adl://acct.azuredatalakestore.net/cnt",
+            "dir/sub",
+            {"account": "acct"},
+        ),
+        (
+            "r2://my-bucket@my-account/prefix/a",
+            "r2://my-bucket@my-account",
+            "prefix/a",
+            {"account_id": "my-account"},
+        ),
+        (
+            "oci://my-bucket@my-ns/prefix/b",
+            "oci://my-bucket@my-ns",
+            "prefix/b",
+            {"namespace": "my-ns"},
+        ),
+        ("memory://ns/p1/p2", "memory://ns", "p1/p2", {}),
+        ("file://localhost/tmp/test%20dir", "file:///tmp/test%20dir", "", {}),
+        ("local:///tmp/local-dir", "file:///tmp/local-dir", "", {}),
+    ],
+)
+def test_normalize_storage_uri_schemes_and_coordinates(
+    raw_uri: str,
+    expected_url: str,
+    expected_prefix: str,
+    expected_opts: dict[str, str],
+) -> None:
+    """Verify cloud URI coordinate, scheme, and prefix normalization."""
+    store_url, extracted_prefix, extracted_opts = normalize_storage_uri(raw_uri)
+    assert store_url == expected_url
+    assert extracted_prefix == expected_prefix
+    assert extracted_opts == expected_opts
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "s3://bucket/a/../secret",
+        "gs://bucket/a/%2e%2e/secret",
+        "file:///tmp/../etc/passwd",
+        "local:///tmp/a/../b",
+    ],
+)
+def test_normalize_storage_uri_rejects_traversal(bad_uri: str) -> None:
+    """Verify URI normalization rejects parent-directory traversal including percent-encoded segments."""
+    with pytest.raises(ValueError, match="Path traversal rejected"):
+        normalize_storage_uri(bad_uri)
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "gs://bucket/prefix?x=1",
+        "gs://bucket/prefix#frag",
+        "s3://ak:secret@bucket/prefix",
+        "r2://bkt:pw@account/prefix",
+        "local://rel_host/path",
+        "file://remote-host/path",
+    ],
+)
+def test_normalize_storage_uri_rejects_query_fragment_credentials_and_local_host(bad_uri: str) -> None:
+    """Verify URI normalization rejects query strings, fragments, embedded passwords, and local hosts."""
+    with pytest.raises(ImproperConfigurationError):
+        normalize_storage_uri(bad_uri)
+
+
+@pytest.mark.parametrize("dirname", ["dir#hash", "dir?query", "dir%41pct", "dir with space"])
+def test_sqlspec_object_store_backend_preserves_special_local_path_characters(
+    tmp_path: Path,
+    dirname: str,
+) -> None:
+    """Verify local paths with '#', '?', '%XX', or spaces survive URI normalization without double decoding."""
+    root = tmp_path / dirname
+    root.mkdir(parents=True)
+    backend = ObjectStoreBackend(root)
+    try:
+        backend.write_bytes_sync("item.bin", b"hello")
+        assert backend.read_bytes_sync("item.bin") == b"hello"
+        assert (root / "item.bin").read_bytes() == b"hello"
+    finally:
+        backend.close()

@@ -1306,11 +1306,108 @@ fn is_read_only_sql(sql: &str) -> bool {
 }
 
 #[must_use]
+fn has_multiple_statements(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut saw_semicolon = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if saw_semicolon {
+            return true;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b';' {
+            saw_semicolon = true;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[must_use]
+fn is_temporary_secret_ddl(sql: &str, tokens: &[String]) -> bool {
+    if has_multiple_statements(sql) {
+        return false;
+    }
+    match tokens {
+        [a, b, c, ..] if a == "CREATE" && (b == "TEMPORARY" || b == "TEMP") && c == "SECRET" => {
+            true
+        }
+        [a, b, c, d, e, ..]
+            if a == "CREATE"
+                && b == "OR"
+                && c == "REPLACE"
+                && (d == "TEMPORARY" || d == "TEMP")
+                && e == "SECRET" =>
+        {
+            true
+        }
+        [a, b, c, ..] if a == "DROP" && (b == "TEMPORARY" || b == "TEMP") && c == "SECRET" => true,
+        _ => false,
+    }
+}
+
+#[must_use]
 fn is_mutating_sql(sql: &str) -> bool {
     let tokens = scan_sql_keywords_outside_literals(sql);
     let Some(first) = tokens.first().map(String::as_str) else {
         return false;
     };
+    if is_temporary_secret_ddl(sql, &tokens) {
+        return false;
+    }
     if is_mutating_verb(first) {
         return true;
     }
@@ -2858,7 +2955,7 @@ macro_rules! impl_duckdb_client_pymethods {
 }
 
 /// Native synchronous DuckDB 2.0 client executed on the calling thread.
-#[pyclass(frozen, immutable_type)]
+#[pyclass(frozen, immutable_type, weakref)]
 pub struct SyncDuckDBClient {
     inner: Arc<DuckDBInner>,
 }
@@ -3097,7 +3194,7 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, "SyncDuckDBClient", SyncDuckDBCu
 });
 
 /// Native asynchronous DuckDB 2.0 client bridged via [`AsyncCompletionQueue`] + [`Notifier`].
-#[pyclass(frozen, immutable_type)]
+#[pyclass(frozen, immutable_type, weakref)]
 pub struct AsyncDuckDBClient {
     inner: Arc<DuckDBInner>,
 }
@@ -3795,6 +3892,12 @@ pub fn _duckdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
+    m.add(
+        "DatabaseError",
+        vertebra_db::py_errors::resolve_db_exceptions(m.py())?
+            .database
+            .bind(m.py()),
+    )?;
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;
     m.add_class::<SyncDuckDBClient>()?;
     m.add_class::<AsyncDuckDBClient>()?;
@@ -3807,6 +3910,7 @@ pub fn _duckdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "GIL_USED",
             "AsyncDuckDBClient",
             "AsyncDuckDBCursor",
+            "DatabaseError",
             "SyncDuckDBClient",
             "SyncDuckDBCursor",
             "__version__",
@@ -4261,6 +4365,76 @@ mod tests {
         assert!(matches!(many_err, DuckDBClientError::Programming(_)));
         let rows = run(&reader, "SELECT COUNT(*) FROM ro_tbl", BoundParams::Empty);
         assert_eq!(rows.rows[0][0], DuckValue::BigInt(0));
+    }
+
+    #[test]
+    fn test_temporary_secret_ddl_allowed_on_read_only_database() {
+        assert!(!is_mutating_sql(
+            "CREATE TEMPORARY SECRET s1 (TYPE http, BEARER_TOKEN 'tok')"
+        ));
+        assert!(!is_mutating_sql(
+            "CREATE OR REPLACE TEMPORARY SECRET s1 (TYPE http, BEARER_TOKEN 'tok');"
+        ));
+        assert!(!is_mutating_sql(
+            "CREATE OR REPLACE TEMP SECRET s1 (TYPE http, BEARER_TOKEN 'tok')"
+        ));
+        assert!(!is_mutating_sql("DROP TEMPORARY SECRET IF EXISTS s1"));
+        assert!(!is_mutating_sql("DROP TEMP SECRET IF EXISTS s1"));
+        assert!(is_mutating_sql(
+            "CREATE SECRET s1 (TYPE http, BEARER_TOKEN 'tok')"
+        ));
+        assert!(is_mutating_sql(
+            "CREATE PERSISTENT SECRET s1 (TYPE http, BEARER_TOKEN 'tok')"
+        ));
+        assert!(is_mutating_sql("DROP SECRET s1"));
+        assert!(is_mutating_sql("CREATE TEMPORARY TABLE tmp_t (id INTEGER)"));
+        assert!(is_mutating_sql(
+            "CREATE TEMPORARY SECRET s1 (TYPE http); INSERT INTO t VALUES (1)"
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir should be created");
+        let path = dir.path().join("ro_secret.duckdb");
+        let path_str = path.to_str().expect("tempdir path should be UTF-8");
+        let writer = DuckDBInner::open(
+            path_str, false, 1, None, None, None, true, true, true, None, None, None,
+        )
+        .expect("writer pool should open");
+        run(
+            &writer,
+            "CREATE TABLE ro_sec_tbl (id INTEGER)",
+            BoundParams::Empty,
+        );
+        writer.close_all();
+        drop(writer);
+
+        let reader = DuckDBInner::open(
+            path_str, true, 1, None, None, None, true, true, true, None, None, None,
+        )
+        .expect("read-only pool should open");
+        let flag = reader.register_cancel_flag();
+        reader
+            .execute_sql(
+                "CREATE OR REPLACE TEMPORARY SECRET ro_http (TYPE http, BEARER_TOKEN 'tok1')"
+                    .to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("temporary secret creation should succeed on read-only connection");
+        let visible = reader
+            .query_sql(
+                "SELECT name FROM duckdb_secrets() WHERE name = 'ro_http'".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("duckdb_secrets query should succeed");
+        assert_eq!(visible.rows.len(), 1);
+        reader
+            .execute_sql(
+                "DROP TEMPORARY SECRET ro_http".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("temporary secret drop should succeed on read-only connection");
     }
 
     #[test]

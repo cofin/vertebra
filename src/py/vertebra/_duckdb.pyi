@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import Any, final
 
-from vertebra._vertebra import ArrowCursor
+from vertebra._vertebra import ArrowCursor, DatabaseError
 
 __version__: str
 FREE_THREADED: bool
@@ -14,6 +14,7 @@ __all__ = [
     "GIL_USED",
     "AsyncDuckDBClient",
     "AsyncDuckDBCursor",
+    "DatabaseError",
     "SyncDuckDBClient",
     "SyncDuckDBCursor",
     "__version__",

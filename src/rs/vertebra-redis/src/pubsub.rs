@@ -50,6 +50,7 @@ fn next_msg<'py>(
         module = "vertebra._redis",
         frozen,
         immutable_type,
+        weakref,
         freelist = 128
     )
 )]
@@ -59,7 +60,8 @@ fn next_msg<'py>(
         name = "SyncRedisListener",
         module = "vertebra._redis",
         frozen,
-        immutable_type
+        immutable_type,
+        weakref
     )
 )]
 pub struct SyncRedisListener {
@@ -142,6 +144,7 @@ impl SyncRedisListener {
         module = "vertebra._redis",
         frozen,
         immutable_type,
+        weakref,
         freelist = 128
     )
 )]
@@ -151,7 +154,8 @@ impl SyncRedisListener {
         name = "AsyncRedisListener",
         module = "vertebra._redis",
         frozen,
-        immutable_type
+        immutable_type,
+        weakref
     )
 )]
 pub struct AsyncRedisListener {

@@ -105,6 +105,7 @@ class SyncBigQueryClient:
         auth_options: dict[str, str] | None = None,
         pool_size: int = 4,
         ca_pem: bytes | None = None,
+        token_cache: object | None = None,
     ) -> SyncBigQueryClient:
         """Initialize a synchronous BigQuery client handle."""
         ...
@@ -186,7 +187,12 @@ class SyncBigQueryClient:
         *,
         columns: Sequence[str] | None = None,
     ) -> BigQueryAppendResult:
-        """Append an Arrow C Data Interface stream, array, capsule, or IPC buffer via the Storage Write API."""
+        """Append an Arrow C Data Interface stream, array, capsule, or IPC buffer via the Storage Write API.
+
+        Storage Write API streams (`_default`, `COMMITTED`, `PENDING`, `BUFFERED`) are strictly append-only;
+        they never truncate or replace existing table data. Empty buffers and zero-row Arrow batches return
+        `appended_rows=0` without opening a write stream.
+        """
         ...
     def close(self) -> None:
         """Close the client handle."""
@@ -289,6 +295,7 @@ class AsyncBigQueryClient:
         auth_options: dict[str, str] | None = None,
         pool_size: int = 4,
         ca_pem: bytes | None = None,
+        token_cache: object | None = None,
     ) -> AsyncBigQueryClient:
         """Initialize an asynchronous BigQuery client handle."""
         ...
@@ -370,7 +377,12 @@ class AsyncBigQueryClient:
         *,
         columns: Sequence[str] | None = None,
     ) -> Awaitable[BigQueryAppendResult]:
-        """Append an Arrow C Data Interface stream, array, capsule, or IPC buffer asynchronously via the Storage Write API."""
+        """Append an Arrow C Data Interface stream, array, capsule, or IPC buffer asynchronously via the Storage Write API.
+
+        Storage Write API streams (`_default`, `COMMITTED`, `PENDING`, `BUFFERED`) are strictly append-only;
+        they never truncate or replace existing table data. Empty buffers and zero-row Arrow batches return
+        `appended_rows=0` without opening a write stream.
+        """
         ...
     def close(self) -> None:
         """Close the client handle."""

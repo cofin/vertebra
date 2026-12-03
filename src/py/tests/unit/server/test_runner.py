@@ -2406,3 +2406,93 @@ def test_dispatch_finishes_unfinished_grpc_response_stream(
     flags, trailers, _body = grpc_frames[-1]
     assert flags & STREAM_FLAG_TRAILERS
     assert trailers == {b"grpc-status": b"13", b"grpc-message": b"handler%20returned%20an%20unfinished%20stream"}
+
+
+def test_request_state_mutability_and_isolation() -> None:
+    """``Request.state`` lazily allocates a mutable dict isolated per request."""
+    first = Request.from_parts("GET", "/first")
+    second = Request.from_parts("GET", "/second")
+
+    first_state = first.state
+    assert first_state == {}
+    first_state["user_id"] = "alice"
+    first.state["roles"] = ["admin"]
+
+    assert first.state is first_state
+    assert first.state == {"user_id": "alice", "roles": ["admin"]}
+    assert second.state == {}
+    assert second.state is not first_state
+
+
+def test_request_weakref_and_weak_key_dictionary() -> None:
+    """``Request`` supports weak references and ``WeakKeyDictionary`` entries."""
+    req = Request.from_parts("GET", "/weak")
+    ref = weakref.ref(req)
+    mapping: weakref.WeakKeyDictionary[Request, str] = weakref.WeakKeyDictionary()
+    mapping[req] = "tracked"
+
+    assert ref() is req
+    assert mapping[req] == "tracked"
+
+    del req
+    gc.collect()
+
+    assert ref() is None
+    assert len(mapping) == 0
+
+
+@pytest.mark.parametrize("warm_freelist", [False, True])
+def test_request_state_cyclic_gc_collection(warm_freelist: bool) -> None:
+    """Reference cycles through ``Request.state`` collect cleanly, even on freelist reuse."""
+    if warm_freelist:
+        seed_a = Request.from_parts("GET", "/seed-a")
+        seed_b = Request.from_parts("GET", "/seed-b")
+        del seed_a, seed_b
+
+    req = Request.from_parts("GET", "/cycle")
+    ref = weakref.ref(req)
+    req.state["self"] = req
+    req.state["nested"] = [req]
+
+    del req
+    gc.collect()
+
+    assert ref() is None
+
+
+def test_request_from_parts_generates_unique_monotonic_request_ids() -> None:
+    """``Request.from_parts`` assigns unique positive monotonic IDs when omitted."""
+    first = Request.from_parts("GET", "/one")
+    second = Request.from_parts("GET", "/two")
+    third = Request.from_parts("GET", "/three")
+
+    assert first.request_id > 0
+    assert second.request_id > first.request_id
+    assert third.request_id > second.request_id
+
+
+@pytest.mark.parametrize("explicit_id", [0, 1, 42, 2**63 - 1])
+def test_request_from_parts_preserves_explicit_request_id(explicit_id: int) -> None:
+    """Explicit ``request_id`` values, including ``0``, are preserved verbatim."""
+    req = Request.from_parts("GET", "/explicit", request_id=explicit_id)
+    assert req.request_id == explicit_id
+
+
+def test_request_state_preserved_when_request_collected_in_external_cycle() -> None:
+    """Collecting a Request held by an external cycle must not wipe a caller-held state dictionary."""
+
+    class _CycleHolder:
+        def __init__(self, request: Request) -> None:
+            self.request = request
+            self.self_ref: _CycleHolder | None = self
+
+    req = Request.from_parts("GET", "/external-cycle")
+    state = req.state
+    state["token"] = "keep-me"
+    ref = weakref.ref(req)
+    holder = _CycleHolder(req)
+    del req, holder
+    gc.collect()
+
+    assert ref() is None
+    assert state == {"token": "keep-me"}

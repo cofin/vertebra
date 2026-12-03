@@ -31,6 +31,7 @@ from vertebra._spanner import (
     SyncSpannerCursor,
 )
 from vertebra._vertebra import (
+    AsyncGcpTokenCache,
     BigQueryError,
     BigQueryRowError,
     GoogleCloudAuthError,
@@ -40,6 +41,7 @@ from vertebra._vertebra import (
     ProgrammingError,
     SpannerAbortedError,
     SpannerError,
+    SyncGcpTokenCache,
 )
 from vertebra.db import DatabaseRegistry, NotSupportedError
 from vertebra.db.adapters.datafusion import DataFusionEngine
@@ -3623,3 +3625,86 @@ async def test_spanner_load_from_arrow_routes_c_data_interface_and_wire_commit(s
             assert list(mutations[0].insert_or_update.columns) == ["metric_id", "label"]
         finally:
             wire_driver.close()
+
+
+@pytest.mark.parametrize("cache_kind", ["sync", "async", "capsule"])
+def test_spanner_shared_token_cache_accepted_and_invalid_rejected(cache_kind: str) -> None:
+    """Verify SyncSpannerClient, AsyncSpannerClient, and SpannerConfig accept shared GcpTokenCache handles."""
+    sync_cache = SyncGcpTokenCache(
+        {"access_token": "sp-shared-tok", "quota_project_id": "sp-quota-proj"},
+        ["https://www.googleapis.com/auth/spanner.data"],
+        allow_ambient_adc=False,
+    )
+    async_cache = AsyncGcpTokenCache(
+        {"access_token": "sp-shared-tok", "quota_project_id": "sp-quota-proj"},
+        ["https://www.googleapis.com/auth/spanner.data"],
+        allow_ambient_adc=False,
+    )
+    cache_arg: Any = (
+        sync_cache if cache_kind == "sync" else async_cache if cache_kind == "async" else sync_cache._capsule()
+    )
+    sync_client = SyncSpannerClient(
+        "projects/p/instances/i/databases/d",
+        endpoint="http://127.0.0.1:9",
+        token_cache=cache_arg,
+    )
+    async_client = AsyncSpannerClient(
+        "projects/p/instances/i/databases/d",
+        endpoint="http://127.0.0.1:9",
+        token_cache=cache_arg,
+    )
+    sync_client.close()
+    async_client.close()
+
+    if cache_kind in {"sync", "async"}:
+        cfg = SpannerConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            endpoint="http://127.0.0.1:9",
+            token_cache=cache_arg,
+        )
+        cfg_sync = SpannerCore.create_sync_rust_client(cfg)
+        cfg_async = SpannerCore.create_async_rust_client(cfg)
+        cfg_sync.close()
+        cfg_async.close()
+
+    with pytest.raises(TypeError, match="token_cache"):
+        SyncSpannerClient("projects/p/instances/i/databases/d", endpoint="http://127.0.0.1:9", token_cache="bad")
+
+
+@pytest.mark.parametrize("kind", ["sync_client", "async_client", "sync_cursor", "async_cursor"])
+def test_spanner_native_weakref_support(kind: str) -> None:
+    """Verify native Spanner clients and cursors support weak references."""
+    db_uri = "projects/p/instances/i/databases/d"
+    if kind == "sync_client":
+        target: Any = SyncSpannerClient(db_uri, endpoint="http://127.0.0.1:9")
+    elif kind == "async_client":
+        target = AsyncSpannerClient(db_uri, endpoint="http://127.0.0.1:9")
+    elif kind == "sync_cursor":
+        client: Any = SyncSpannerClient(db_uri, endpoint="http://127.0.0.1:9")
+        target = client.cursor()
+        del client
+    else:
+        client = AsyncSpannerClient(db_uri, endpoint="http://127.0.0.1:9")
+        target = client.cursor()
+        del client
+    ref = weakref.ref(target)
+    assert ref() is target
+    del target
+    gc.collect()
+    assert ref() is None
+
+
+def test_spanner_config_pool_key_isolates_distinct_token_caches() -> None:
+    """Verify distinct token_cache objects produce distinct SpannerConfig.pool_key() fingerprints."""
+    cache_a = SyncGcpTokenCache({"access_token": "tok-a"})
+    cache_b = SyncGcpTokenCache({"access_token": "tok-b"})
+    cfg_a1 = SpannerConfig(project_id="p", instance_id="i", database_id="d", token_cache=cache_a)
+    cfg_a2 = SpannerConfig(project_id="p", instance_id="i", database_id="d", token_cache=cache_a)
+    cfg_b = SpannerConfig(project_id="p", instance_id="i", database_id="d", token_cache=cache_b)
+    cfg_none = SpannerConfig(project_id="p", instance_id="i", database_id="d")
+
+    assert cfg_a1.pool_key() == cfg_a2.pool_key()
+    assert cfg_a1.pool_key() != cfg_b.pool_key()
+    assert cfg_a1.pool_key() != cfg_none.pool_key()

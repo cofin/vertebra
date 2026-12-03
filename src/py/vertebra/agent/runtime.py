@@ -1230,7 +1230,7 @@ class AgentRuntime:
                 ):
                     stop_reason = "The previous approval is no longer available."
                 if stop_reason is None:
-                    ticket, retained_approvals = self._confirm_step_calls(
+                    ticket, retained_approvals = await self._confirm_step_calls(
                         active_agent,
                         step_calls,
                         confirmation_token=request.confirmation_token,
@@ -1238,6 +1238,7 @@ class AgentRuntime:
                         pending_ticket=pending_ticket,
                         owner_id=owner_id,
                         session_id=session_id,
+                        context=context,
                     )
                     if ticket is not None:
                         messages[-1] = msgspec.structs.replace(
@@ -1559,7 +1560,7 @@ class AgentRuntime:
             return default
         return self.agent.list_agents()[0]
 
-    def _confirm_step_calls(
+    async def _confirm_step_calls(
         self,
         active_agent: Agent,
         step_tool_calls: Sequence[ToolCall],
@@ -1569,6 +1570,7 @@ class AgentRuntime:
         pending_ticket: ConfirmationTicket | None,
         owner_id: str | None,
         session_id: str,
+        context: AgentContext | None = None,
     ) -> tuple[ConfirmationTicket | None, tuple[str, ...]]:
         candidates = dict.fromkeys(retained_approvals)
         if confirmation_token is not None:
@@ -1577,7 +1579,7 @@ class AgentRuntime:
         missing: ToolCall | None = None
         for call in step_tool_calls:
             target_tool = active_agent.get_tool(call.name)
-            if target_tool is None or not target_tool.requires_confirmation:
+            if target_tool is None or not await target_tool.should_confirm(call.arguments, context):
                 continue
             for token in candidates:
                 if token not in matched and self.confirmation_gate.can_consume_call_approval(

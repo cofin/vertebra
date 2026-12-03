@@ -18,6 +18,7 @@ __all__ = (
     "AsyncNotificationSource",
     "AsyncPipeline",
     "AsyncPipelineCapable",
+    "AsyncQueueReleaseCapable",
     "AsyncQueueStore",
     "EmbeddingPushdown",
     "NotificationEvent",
@@ -27,6 +28,7 @@ __all__ = (
     "SyncNotificationSource",
     "SyncPipeline",
     "SyncPipelineCapable",
+    "SyncQueueReleaseCapable",
     "SyncQueueStore",
 )
 
@@ -232,8 +234,8 @@ class SyncQueueStore(Protocol):
         """Atomically claim up to limit ready jobs under a visibility lease."""
         ...
 
-    def ack(self, job_id: str, *, attempt: int) -> bool:
-        """Mark a fenced (job_id, attempt) claim as completed."""
+    def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
         ...
 
     def nack(
@@ -243,8 +245,9 @@ class SyncQueueStore(Protocol):
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
-        """Record a failed (job_id, attempt) execution and schedule retry or dead-lettering."""
+        """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
         ...
 
     def heartbeat(
@@ -382,8 +385,8 @@ class AsyncQueueStore(Protocol):
         """Atomically claim up to limit ready jobs under a visibility lease."""
         ...
 
-    async def ack(self, job_id: str, *, attempt: int) -> bool:
-        """Mark a fenced (job_id, attempt) claim as completed."""
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
         ...
 
     async def nack(
@@ -393,8 +396,9 @@ class AsyncQueueStore(Protocol):
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
-        """Record a failed (job_id, attempt) execution and schedule retry or dead-lettering."""
+        """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
         ...
 
     async def heartbeat(
@@ -502,6 +506,38 @@ class AsyncQueueStore(Protocol):
 
     async def aclose(self) -> None:
         """Close backing store connections and release resources."""
+        ...
+
+
+@runtime_checkable
+class SyncQueueReleaseCapable(Protocol):
+    """Optional capability protocol for synchronous queue stores supporting non-failing claim release."""
+
+    def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job to ready status without incrementing attempt."""
+        ...
+
+
+@runtime_checkable
+class AsyncQueueReleaseCapable(Protocol):
+    """Optional capability protocol for asynchronous queue stores supporting non-failing claim release."""
+
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job to ready status without incrementing attempt."""
         ...
 
 

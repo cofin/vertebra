@@ -526,7 +526,8 @@ async fn run_executemany_rpc(
     name = "SyncSpannerCursor",
     module = "vertebra._spanner",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncSpannerCursor {
     source: CursorSource,
@@ -743,7 +744,8 @@ impl Drop for ExecutingGuard {
     name = "AsyncSpannerCursor",
     module = "vertebra._spanner",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncSpannerCursor {
     source: CursorSource,

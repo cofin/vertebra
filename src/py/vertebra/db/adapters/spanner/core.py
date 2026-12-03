@@ -54,6 +54,7 @@ class SpannerCore:
             auth_options=config.build_auth_options() or None,
             admin_endpoint=config.admin_endpoint,
             ca_pem=config.ca_pem,
+            token_cache=config.token_cache,
         )
         return client
 
@@ -72,6 +73,7 @@ class SpannerCore:
             auth_options=config.build_auth_options() or None,
             admin_endpoint=config.admin_endpoint,
             ca_pem=config.ca_pem,
+            token_cache=config.token_cache,
         )
         return client
 

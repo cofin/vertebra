@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import importlib.util
+import inspect
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,22 +28,92 @@ __all__ = (
     "import_optional",
     "import_optional_attr",
     "import_string",
+    "is_app_factory",
     "lazy_exports",
     "module_available",
     "module_to_os_path",
     "reset_dependency_cache",
+    "resolve_app",
     "resolve_optional_attr",
 )
 
+_NON_FACTORY_ATTRS: tuple[str, ...] = ("handler_index", "__rsgi__", "__asgi__", "asgi_app", "wsgi_app")
 
-def import_app(app_path: str) -> Any:
-    """Import an application object from a ``module:attr`` target string."""
-    if ":" not in app_path:
-        msg = f"VERTEBRA_APP must be in 'module:attr' format, got: {app_path!r}"
-        raise ValueError(msg)
-    module_path, attr = app_path.rsplit(":", 1)
+
+def is_app_factory(target: Any) -> bool:
+    """Return True when ``target`` is a safe zero-parameter synchronous application factory.
+
+    Rejects application instances (including ``Vertebra`` and protocol callables exposing
+    ``handler_index``, ``__rsgi__``, ``__asgi__``, ``asgi_app``, or ``wsgi_app``), classes,
+    callable object instances, coroutine functions, generator or async-generator functions,
+    and any callable that declares parameters (including defaulted parameters, ``*args``, or
+    ``**kwargs``). Callables with optional parameters must be invoked explicitly using
+    ``module:factory()`` syntax. Accepts synchronous zero-parameter functions, bound methods,
+    and ``functools.partial`` wrappers with zero remaining unbound parameters.
+    """
+    if target is None or isinstance(target, type):
+        return False
+    if any(hasattr(target, attr) for attr in _NON_FACTORY_ATTRS):
+        return False
+
+    base: Any = target
+    while isinstance(base, functools.partial):
+        base = base.func
+    if base is None or isinstance(base, type):
+        return False
+    if any(hasattr(base, attr) for attr in _NON_FACTORY_ATTRS):
+        return False
+    if not (inspect.isfunction(base) or inspect.ismethod(base)):
+        return False
+
+    unwrapped = inspect.unwrap(base)
+    if (
+        inspect.iscoroutinefunction(target)
+        or inspect.iscoroutinefunction(base)
+        or inspect.iscoroutinefunction(unwrapped)
+        or inspect.isgeneratorfunction(base)
+        or inspect.isgeneratorfunction(unwrapped)
+        or inspect.isasyncgenfunction(base)
+        or inspect.isasyncgenfunction(unwrapped)
+    ):
+        return False
+
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+
+    return len(sig.parameters) == 0
+
+
+def resolve_app(app_path: str) -> tuple[Any, bool]:
+    """Import an application target and invoke it when it is an explicit or safe zero-argument factory.
+
+    Returns:
+        A ``(app, is_factory)`` tuple where ``is_factory`` is ``True`` when the resolved attribute
+        was invoked as a factory.
+    """
+    module_path, attr_name, explicit_call = _split_app_path(app_path)
     module = importlib.import_module(module_path)
-    return getattr(module, attr)
+    target = getattr(module, attr_name)
+    if explicit_call:
+        if not callable(target):
+            msg = f"Application factory target is not callable: {app_path!r}"
+            raise ValueError(msg)
+        return target(), True
+    if is_app_factory(target):
+        return target(), True
+    return target, False
+
+
+def import_app(app_path: str, *, call_factory: bool = True) -> Any:
+    """Import an application object from a ``module:attr`` or ``module:factory()`` target string."""
+    if call_factory:
+        app, _is_factory = resolve_app(app_path)
+        return app
+    module_path, attr_name, _explicit_call = _split_app_path(app_path)
+    module = importlib.import_module(module_path)
+    return getattr(module, attr_name)
 
 
 def import_optional(module_name: str) -> Any | None:
@@ -223,6 +295,21 @@ def lazy_exports(
         return sorted(set(exports) | set(export_map.keys()) | mod_keys)
 
     return getattr_fn, dir_fn
+
+
+def _split_app_path(app_path: str) -> tuple[str, str, bool]:
+    """Split ``module:attr`` or ``module:factory()`` into module path, attribute name, and explicit-call flag."""
+    cleaned = app_path.strip()
+    if ":" not in cleaned:
+        msg = f"VERTEBRA_APP must be in 'module:attr' format, got: {app_path!r}"
+        raise ValueError(msg)
+    module_path, raw_attr = cleaned.rsplit(":", 1)
+    explicit_call = raw_attr.endswith("()")
+    attr_name = raw_attr[:-2] if explicit_call else raw_attr
+    if not module_path.strip() or not attr_name.strip():
+        msg = f"VERTEBRA_APP must be in 'module:attr' format, got: {app_path!r}"
+        raise ValueError(msg)
+    return module_path.strip(), attr_name.strip(), explicit_call
 
 
 def _raise_import_error(msg: str, exc: Exception | None = None) -> None:

@@ -15,7 +15,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+use vertebra_db::gcp::extract_token_cache_handle;
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
 
 use crate::arrow_ipc::decode_arrow_ipc_to_ffi_input;
@@ -174,6 +176,7 @@ fn build_spanner_config(
     auth_options: Option<HashMap<String, String>>,
     admin_endpoint: Option<String>,
     ca_pem: Option<Vec<u8>>,
+    token_cache: Option<SharedGcpTokenCacheHandle>,
 ) -> SpannerClientConfig {
     let mut cfg = SpannerClientConfig::new(database);
     cfg.database_role = database_role.filter(|s| !s.trim().is_empty());
@@ -187,6 +190,7 @@ fn build_spanner_config(
     if let Some(auth) = auth_options {
         cfg.auth_options = auth;
     }
+    cfg.token_cache = token_cache;
     cfg.admin_endpoint = admin_endpoint.filter(|s| !s.trim().is_empty());
     cfg.ca_pem = ca_pem;
     cfg
@@ -197,7 +201,8 @@ fn build_spanner_config(
     name = "SyncSpannerClient",
     module = "vertebra._spanner",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncSpannerClient {
     inner: Arc<NativeSpannerClient>,
@@ -222,7 +227,8 @@ impl PySyncSpannerClient {
         max_commit_delay_ms=None,
         auth_options=None,
         admin_endpoint=None,
-        ca_pem=None
+        ca_pem=None,
+        token_cache=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -237,7 +243,11 @@ impl PySyncSpannerClient {
         auth_options: Option<HashMap<String, String>>,
         admin_endpoint: Option<String>,
         ca_pem: Option<Vec<u8>>,
+        token_cache: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let resolved_cache = token_cache
+            .map(|obj| extract_token_cache_handle(py, obj))
+            .transpose()?;
         let cfg = build_spanner_config(
             database,
             database_role,
@@ -249,6 +259,7 @@ impl PySyncSpannerClient {
             auth_options,
             admin_endpoint,
             ca_pem,
+            resolved_cache,
         );
         let client = py
             .detach(|| NativeSpannerClient::new(cfg))
@@ -609,7 +620,8 @@ impl PySyncSpannerClient {
     name = "AsyncSpannerClient",
     module = "vertebra._spanner",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncSpannerClient {
     inner: Arc<NativeSpannerClient>,
@@ -634,7 +646,8 @@ impl PyAsyncSpannerClient {
         max_commit_delay_ms=None,
         auth_options=None,
         admin_endpoint=None,
-        ca_pem=None
+        ca_pem=None,
+        token_cache=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -649,7 +662,11 @@ impl PyAsyncSpannerClient {
         auth_options: Option<HashMap<String, String>>,
         admin_endpoint: Option<String>,
         ca_pem: Option<Vec<u8>>,
+        token_cache: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let resolved_cache = token_cache
+            .map(|obj| extract_token_cache_handle(py, obj))
+            .transpose()?;
         let cfg = build_spanner_config(
             database,
             database_role,
@@ -661,6 +678,7 @@ impl PyAsyncSpannerClient {
             auth_options,
             admin_endpoint,
             ca_pem,
+            resolved_cache,
         );
         let client = py
             .detach(|| NativeSpannerClient::new(cfg))

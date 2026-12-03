@@ -12,6 +12,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.cache._prefix import resolve_relative_key_prefix
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 
@@ -336,6 +337,7 @@ class _FlaskCachingBackendImpl:
             ignore_delete_many_errors=ignore_delete_many_errors,
         )
         self._key_prefix = str(key_prefix)
+        owns_store = store is None
         store_prefix = self._key_prefix if self._key_prefix.strip() else "vtb:flask:"
         self._store = (
             store
@@ -347,6 +349,7 @@ class _FlaskCachingBackendImpl:
                 key_prefix=store_prefix,
             )
         )
+        self._relative_prefix = resolve_relative_key_prefix(self._store, self._key_prefix, owns_store=owns_store)
         self._async_store = AsyncCacheStore.from_sync(self._store)
 
     @classmethod
@@ -382,7 +385,7 @@ class _FlaskCachingBackendImpl:
         )
 
     def _prefixed(self, key: str) -> str:
-        return f"{self._key_prefix}{key}"
+        return f"{self._relative_prefix}{key}"
 
     def _resolve_ttl(self, timeout: int | float | timedelta | None) -> tuple[bool, float | None]:
         """Resolve Flask-Caching timeout into ``(should_store, ttl_seconds)``.
@@ -509,12 +512,12 @@ class _FlaskCachingBackendImpl:
 
     def clear(self) -> bool:
         """Clear all entries matching ``key_prefix`` via ``SyncCacheStore.delete_prefix``."""
-        self._store.delete_prefix(self._key_prefix)
+        self._store.delete_prefix(self._relative_prefix)
         return True
 
     async def aclear(self) -> bool:
         """Asynchronously clear all entries matching ``key_prefix``."""
-        await self._async_store.delete_prefix(self._key_prefix)
+        await self._async_store.delete_prefix(self._relative_prefix)
         return True
 
     def inc(self, key: str, delta: int = 1) -> int | None:

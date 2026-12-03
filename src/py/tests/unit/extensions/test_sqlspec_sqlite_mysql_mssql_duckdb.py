@@ -92,6 +92,9 @@ from vertebra.extensions.sqlspec.adapters.duckdb.adk import (
     DuckDBSyncADKStore,
 )
 from vertebra.extensions.sqlspec.adapters.mssql import (
+    AzureEntraTokenProvider as SQLSpecMSSQLAzureEntraTokenProvider,
+)
+from vertebra.extensions.sqlspec.adapters.mssql import (
     MSSQLAsyncConfig,
     MSSQLAsyncConnectionContext,
     MSSQLAsyncDataDictionary,
@@ -5013,7 +5016,7 @@ async def test_duckdb_reset_session_on_release_and_hooks() -> None:
     assert sync_conn.in_transaction is False
     assert "rollback" in sync_conn.tx_events
     assert ("execute", 'LOAD "json"', None) in sync_conn.calls
-    assert any("CREATE OR REPLACE SECRET s3_test" in sql for _, sql, _ in sync_conn.calls)
+    assert any("CREATE OR REPLACE TEMPORARY SECRET s3_test" in sql for _, sql, _ in sync_conn.calls)
     assert ("execute", "RESET search_path", None) in sync_conn.calls
 
     with sync_cfg.provide_connection() as conn:
@@ -5042,7 +5045,7 @@ async def test_duckdb_reset_session_on_release_and_hooks() -> None:
     assert async_conn.in_transaction is False
     assert "rollback" in async_conn.tx_events
     assert ("execute", 'LOAD "json"', None) in async_conn.calls
-    assert any("CREATE OR REPLACE SECRET s3_async_test" in sql for _, sql, _ in async_conn.calls)
+    assert any("CREATE OR REPLACE TEMPORARY SECRET s3_async_test" in sql for _, sql, _ in async_conn.calls)
     assert ("execute", "RESET search_path", None) in async_conn.calls
 
     async with async_cfg.provide_connection() as aconn:
@@ -6257,3 +6260,78 @@ def test_sqlspec_0722_nested_msgspec_schema_and_builder_pushdown() -> None:
     outer_filter = parse_one("SELECT x FROM (SELECT x + 1 AS x FROM (SELECT 1 AS x)) WHERE x = 1")
     inner_filter = parse_one("SELECT x FROM (SELECT x + 1 AS x FROM (SELECT 1 AS x) WHERE x = 1)")
     assert hash_optimized_expression(outer_filter, "duckdb") != hash_optimized_expression(inner_filter, "duckdb")
+
+
+@pytest.mark.parametrize(
+    ("raw_encrypt", "expected_encryption"),
+    [
+        (True, "required"),
+        (False, "off"),
+        ("1", "required"),
+        ("0", "off"),
+        ("strict", "strict"),
+        ("optional", "optional"),
+    ],
+)
+def test_mssql_build_connection_config_coerces_encrypt_and_maps_dict_kwargs(
+    raw_encrypt: bool | str,
+    expected_encryption: str,
+) -> None:
+    """`build_connection_config` coerces boolean/string `encrypt` and maps `MSSQLConnectionParams` dict kwargs."""
+    cfg = build_mssql_connection_config(
+        connection_config={
+            "server": "sql.corp.example,14331",
+            "db": "analytics",
+            "uid": "svc_reader",
+            "pwd": "secret-placeholder",
+            "encrypt": raw_encrypt,
+            "hostname_in_certificate": "cert.corp.example",
+            "appname": "reporting-svc",
+            "application_intent": "ReadOnly",
+            "trust": "yes",
+            "min_size": 2,
+            "max_size": 8,
+        }
+    )
+    assert cfg.host == "sql.corp.example"
+    assert cfg.port == 14331
+    assert cfg.database == "analytics"
+    assert cfg.user == "svc_reader"
+    assert cfg.encryption == expected_encryption
+    assert cfg.server_name == "cert.corp.example"
+    assert cfg.application_name == "reporting-svc"
+    assert cfg.read_only_intent is True
+    assert cfg.trust_server_certificate is True
+    assert cfg.pool_min_size == 2
+    assert cfg.pool_max_size == 8
+    assert SQLSpecMSSQLAzureEntraTokenProvider.__name__ == "AzureEntraTokenProvider"
+
+
+@pytest.mark.parametrize("config_cls", [MSSQLSyncConfig, MSSQLAsyncConfig])
+@pytest.mark.parametrize(
+    ("bad_params", "expected_match"),
+    [
+        ({"authentication": "ActiveDirectoryPassword"}, "ActiveDirectoryPassword"),
+        ({"authentication": "ActiveDirectoryServicePrincipal"}, "AzureEntraTokenProvider"),
+        ({"fedauth": "ActiveDirectoryDefault"}, "AzureEntraTokenProvider"),
+        ({"client_id": "cid", "client_secret": "csec"}, "AzureEntraTokenProvider"),
+        (
+            {"connection_string": "Server=db.internal;Authentication=ActiveDirectoryPassword;"},
+            "AzureEntraTokenProvider",
+        ),
+        ({"pool_recycle": 300}, "pool_recycle"),
+        ({"unknown_mssql_opt": True}, "unknown_mssql_opt"),
+        ({"extra": {"unsupported_nested": 1}}, "unsupported_nested"),
+    ],
+)
+def test_mssql_sqlspec_rejects_unsupported_and_entra_params(
+    config_cls: type[Any],
+    bad_params: dict[str, Any],
+    expected_match: str,
+) -> None:
+    """`MSSQLSyncConfig` and `MSSQLAsyncConfig` fail loudly on unsupported and raw Entra/ROPC keys."""
+    with pytest.raises(ImproperConfigurationError, match=expected_match):
+        config_cls(
+            connection_config={"host": "127.0.0.1", "database": "master", **bad_params},
+            share_pool=False,
+        )

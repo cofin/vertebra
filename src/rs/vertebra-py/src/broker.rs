@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyCapsule, PyString};
 use vertebra_core::broker::{
     BrokerError, LeaseGrant as RsLeaseGrant, LeaseTableStats, PartitionStats as RsPartitionStats,
-    PoolPartitionSpec, SHM_CACHE_MAX_KEY_BYTES, SHM_CACHE_MAX_VALUE_BYTES, ShmCache as RsShmCache,
+    PoolPartitionSpec, SHM_CACHE_MAX_KEY_BYTES, ShmCache as RsShmCache,
     ShmCacheStats as RsShmCacheStats, ShmLeaseTable, ShmStatementCache,
     StatementCacheStats as RsStatementCacheStats, StatementPlanEntry,
 };
@@ -1443,6 +1443,10 @@ pub struct ShmCacheStats {
     pub evictions: u64,
     #[pyo3(get)]
     pub expirations: u64,
+    #[pyo3(get)]
+    pub max_value_bytes: u32,
+    #[pyo3(get)]
+    pub arena_bytes: u64,
 }
 
 impl From<RsShmCacheStats> for ShmCacheStats {
@@ -1456,6 +1460,8 @@ impl From<RsShmCacheStats> for ShmCacheStats {
             sets: s.sets,
             evictions: s.evictions,
             expirations: s.expirations,
+            max_value_bytes: s.max_value_bytes,
+            arena_bytes: s.arena_bytes,
         }
     }
 }
@@ -1493,17 +1499,27 @@ pub struct ShmCache {
 #[pymethods]
 impl ShmCache {
     #[new]
-    #[pyo3(signature = (name, capacity_bytes=1_048_576, max_entries=1024))]
+    #[pyo3(signature = (name, capacity_bytes=1_048_576, max_entries=1024, max_value_bytes=856, arena_bytes=0))]
     pub fn new(
         py: Python<'_>,
         name: &str,
         capacity_bytes: usize,
         max_entries: u32,
+        max_value_bytes: usize,
+        arena_bytes: usize,
     ) -> PyResult<Self> {
         #[cfg(unix)]
         {
             let (cache, _created) = py
-                .detach(|| RsShmCache::open_or_create_named(name, capacity_bytes, max_entries))
+                .detach(|| {
+                    RsShmCache::open_or_create_named_with_value_limit(
+                        name,
+                        capacity_bytes,
+                        max_entries,
+                        max_value_bytes,
+                        arena_bytes,
+                    )
+                })
                 .map_err(broker_err_to_py)?;
             Ok(Self {
                 cache: Arc::new(cache),
@@ -1511,7 +1527,14 @@ impl ShmCache {
         }
         #[cfg(not(unix))]
         {
-            let _ = (py, name, capacity_bytes, max_entries);
+            let _ = (
+                py,
+                name,
+                capacity_bytes,
+                max_entries,
+                max_value_bytes,
+                arena_bytes,
+            );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
                 "ShmCache requires POSIX shared memory",
             ))
@@ -1548,7 +1571,7 @@ impl ShmCache {
             ParsedTtl::ExpireNow => {
                 if key_bytes.is_empty()
                     || key_bytes.len() > SHM_CACHE_MAX_KEY_BYTES
-                    || val_bytes.len() > SHM_CACHE_MAX_VALUE_BYTES
+                    || val_bytes.len() > self.cache.max_value_bytes()
                 {
                     false
                 } else {
@@ -1588,7 +1611,7 @@ impl ShmCache {
             ParsedTtl::ExpireNow => {
                 if key_bytes.is_empty()
                     || key_bytes.len() > SHM_CACHE_MAX_KEY_BYTES
-                    || val_bytes.len() > SHM_CACHE_MAX_VALUE_BYTES
+                    || val_bytes.len() > self.cache.max_value_bytes()
                 {
                     false
                 } else {
@@ -1682,6 +1705,16 @@ impl ShmCache {
     #[getter]
     pub fn capacity(&self) -> u32 {
         self.cache.capacity()
+    }
+
+    #[getter]
+    pub fn max_value_bytes(&self) -> usize {
+        self.cache.max_value_bytes()
+    }
+
+    #[getter]
+    pub fn arena_bytes(&self) -> usize {
+        self.cache.arena_bytes()
     }
 }
 

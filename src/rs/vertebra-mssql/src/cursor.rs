@@ -260,7 +260,8 @@ impl Drop for InFlightGuard {
     name = "SyncMSSQLCursor",
     module = "vertebra._mssql",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncMSSQLCursor {
     client: Arc<MssqlClient>,
@@ -518,7 +519,8 @@ impl PySyncMSSQLCursor {
     name = "AsyncMSSQLCursor",
     module = "vertebra._mssql",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncMSSQLCursor {
     client: Arc<MssqlClient>,

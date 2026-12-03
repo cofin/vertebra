@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import inspect
+import os
 import random
 import sys
 import threading
@@ -12,8 +14,21 @@ import time
 import types
 import urllib.parse
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, Protocol, Union, cast, get_args, get_origin, overload, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    overload,
+    runtime_checkable,
+)
 
 import msgspec
 
@@ -25,15 +40,17 @@ from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from vertebra.framework.di import DependencyKey
     from vertebra.framework.queues.scheduler import CronScheduler
 
 __all__ = (
+    "TASK_RELEASED",
     "CronLease",
     "CronSchedule",
     "DeadLetterEntry",
+    "EnvelopeOutcome",
     "MemoryQueueBackend",
     "QueueBackend",
     "QueueBackendSettings",
@@ -42,12 +59,57 @@ __all__ = (
     "TaskDef",
     "TaskEnvelope",
     "TaskLane",
+    "TaskReleasedError",
     "TaskResultRecord",
     "TaskRetryPolicy",
+    "make_claim_id",
     "task",
 )
 
 type TaskLane = Literal["cpu", "io", "agent"]
+
+
+def make_claim_id(consumer_name: str) -> str:
+    """Build a unique per-instance worker claim identifier bounded to 128 characters."""
+    suffix = f":{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    prefix = (consumer_name or "worker")[: 128 - len(suffix)]
+    return f"{prefix}{suffix}"
+
+
+class TaskReleasedError(Exception):
+    """Raised by a task handler that has already released or handed off its queue claim.
+
+    Raising this error tells ``QueueService`` to skip ``ack`` and ``nack``. The handler must
+    have already released or handed off the claim on the backend; otherwise the lease remains
+    held until its visibility timeout expires and burns an attempt.
+    """
+
+
+class _TaskReleasedSentinel:
+    """Sentinel returned by a task handler that has already released its queue claim.
+
+    Returning ``TASK_RELEASED`` tells ``QueueService`` to skip ``ack`` and ``nack``. The handler
+    must have already released or handed off the claim on the backend; otherwise the lease
+    remains held until its visibility timeout expires and burns an attempt.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "TASK_RELEASED"
+
+
+TASK_RELEASED: Final[_TaskReleasedSentinel] = _TaskReleasedSentinel()
+
+
+class EnvelopeOutcome:
+    """Mutable settlement outcome captured while processing a single task envelope."""
+
+    __slots__ = ("dead_lettered", "status")
+
+    def __init__(self) -> None:
+        self.status: Literal["acked", "fenced", "released", "failed", "cancelled"] = "acked"
+        self.dead_lettered: bool = False
 
 
 class TaskRetryPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=True):
@@ -175,6 +237,9 @@ class QueueBackendSettings(msgspec.Struct, frozen=True):
     sync_store: Any = None
     """Optional pre-constructed SyncQueueStore."""
 
+    on_drain: Callable[[], Awaitable[None] | None] | None = None
+    """Optional sync or async callback invoked once when a worker begins lame-duck drain."""
+
     @property
     def backend_url(self) -> str:
         """Return the equivalent connection URL string."""
@@ -192,7 +257,7 @@ class CronLease(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     last_slot: str | None = None
 
 
-class QueueConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class QueueConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration for QueueService across memory, Redis, Valkey, PostgreSQL, Oracle, and Spanner backends."""
 
     backend_url: str = "memory://"
@@ -205,6 +270,8 @@ class QueueConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     stream_prefix: str = "vtb:queue"
     dlq_max_len: int = 10_000
     lease_ttl_seconds: float = 30.0
+    on_drain: Callable[[], Awaitable[None] | None] | None = None
+    """Optional sync or async callback invoked once when a worker begins lame-duck drain."""
 
 
 @runtime_checkable
@@ -225,7 +292,7 @@ class QueueBackend(Protocol):
         """Claim a batch of ready task envelopes across the specified lanes."""
         ...
 
-    async def ack(self, envelope: TaskEnvelope) -> None:
+    async def ack(self, envelope: TaskEnvelope) -> bool | None:
         """Acknowledge successful completion of a task envelope."""
         ...
 
@@ -401,10 +468,44 @@ class MemoryQueueBackend:
 
         return claimed
 
-    async def ack(self, envelope: TaskEnvelope) -> None:
+    async def ack(self, envelope: TaskEnvelope) -> bool | None:
         """Acknowledge completed task by removing receipt handle from in-flight registry."""
-        if envelope.receipt_handle:
-            self._in_flight.pop(envelope.receipt_handle, None)
+        if not envelope.receipt_handle:
+            return False
+        return self._in_flight.pop(envelope.receipt_handle, None) is not None
+
+    async def release(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Release an in-flight task back to ready or scheduled status without incrementing attempt."""
+        if not envelope.receipt_handle or self._in_flight.pop(envelope.receipt_handle, None) is None:
+            return False
+        now = time.time()
+        has_delay = delay_seconds is not None and delay_seconds > 0
+        released_env = TaskEnvelope(
+            task_id=envelope.task_id,
+            task_name=envelope.task_name,
+            lane=envelope.lane,
+            args=envelope.args,
+            kwargs=envelope.kwargs,
+            attempt=envelope.attempt,
+            max_retries=envelope.max_retries,
+            enqueued_at=envelope.enqueued_at,
+            scheduled_at=(now + delay_seconds) if has_delay and delay_seconds is not None else None,
+            idempotency_key=envelope.idempotency_key,
+            traceparent=envelope.traceparent,
+            receipt_handle=None,
+        )
+        if has_delay:
+            self._scheduled.append(released_env)
+            self._scheduled.sort(key=lambda env: env.scheduled_at or 0.0)
+        else:
+            lane = released_env.lane if released_env.lane in self._lanes else self._config.default_lane
+            self._lanes[lane].append(released_env)
+        return True
 
     async def nack(
         self,
@@ -415,8 +516,8 @@ class MemoryQueueBackend:
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
         """Negatively acknowledge task, routing to DLQ when exhausted or re-enqueuing for retry."""
-        if envelope.receipt_handle:
-            self._in_flight.pop(envelope.receipt_handle, None)
+        if not envelope.receipt_handle or self._in_flight.pop(envelope.receipt_handle, None) is None:
+            return None
 
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
         err_msg = str(error)
@@ -541,6 +642,10 @@ class MemoryQueueBackend:
             )
             self._leases[lease_key] = lease
             return lease
+        return None
+
+    async def on_drain(self) -> None:
+        """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
         return None
 
     async def close(self) -> None:
@@ -827,7 +932,28 @@ class QueueService:
         di_registry: DIRegistry | None = None,
         app_di_context: DIContext | None = None,
     ) -> Any:
-        """Execute callable bound to envelope, settling with ack or nack upon completion."""
+        """Execute callable bound to envelope, settling with ack or nack unless released."""
+        return await self.process_envelope_with_outcome(
+            envelope,
+            di_registry=di_registry,
+            app_di_context=app_di_context,
+            outcome=None,
+        )
+
+    @staticmethod
+    def new_envelope_outcome() -> EnvelopeOutcome:
+        """Create a fresh EnvelopeOutcome holder for tracking envelope settlement."""
+        return EnvelopeOutcome()
+
+    async def process_envelope_with_outcome(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        di_registry: DIRegistry | None = None,
+        app_di_context: DIContext | None = None,
+        outcome: EnvelopeOutcome | None = None,
+    ) -> Any:
+        """Execute callable bound to envelope while recording settlement outcome metadata."""
         tdef = self._tasks[envelope.task_name]
         eff_app_ctx = app_di_context if app_di_context is not None else self._app_di_context
         eff_registry = di_registry if di_registry is not None else self._di_registry
@@ -906,17 +1032,40 @@ class QueueService:
                 result = tdef.fn(*envelope.args, **envelope.kwargs)
                 if inspect.isawaitable(result):
                     result = await result
-            await self._backend.ack(envelope)
+            if result is TASK_RELEASED:
+                if outcome is not None:
+                    outcome.status = "released"
+                return TASK_RELEASED
+            ack_res = await self._backend.ack(envelope)
+            if outcome is not None:
+                outcome.status = "fenced" if ack_res is False else "acked"
             return result
+        except TaskReleasedError:
+            if outcome is not None:
+                outcome.status = "released"
+            return TASK_RELEASED
+        except asyncio.CancelledError:
+            release_fn = getattr(self._backend, "release", None)
+            if callable(release_fn):
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    rel_res = release_fn(envelope)
+                    if inspect.isawaitable(rel_res):
+                        await asyncio.shield(rel_res)
+            if outcome is not None:
+                outcome.status = "cancelled"
+            raise
         except Exception as exc:
             delay = tdef.retry_policy.compute_delay(envelope.attempt)
             send_dlq = envelope.attempt >= envelope.max_retries
-            await self._backend.nack(
+            dlq_entry = await self._backend.nack(
                 envelope,
                 error=exc,
                 delay_seconds=delay,
                 send_to_dlq=send_dlq,
             )
+            if outcome is not None:
+                outcome.status = "failed"
+                outcome.dead_lettered = dlq_entry is not None
             raise
 
     async def drain_once(
@@ -950,8 +1099,20 @@ class QueueService:
                 result = tdef.fn(*envelope.args, **envelope.kwargs)
                 if inspect.isawaitable(result):
                     result = await result
+                if result is TASK_RELEASED:
+                    return TASK_RELEASED
                 await self._backend.ack(envelope)
                 return result
+            except TaskReleasedError:
+                return TASK_RELEASED
+            except asyncio.CancelledError:
+                release_fn = getattr(self._backend, "release", None)
+                if callable(release_fn):
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        rel_res = release_fn(envelope)
+                        if inspect.isawaitable(rel_res):
+                            await asyncio.shield(rel_res)
+                raise
             except Exception as exc:
                 if attempt > tdef.retry_policy.max_retries:
                     await self._backend.nack(envelope, error=exc, send_to_dlq=True)

@@ -89,6 +89,7 @@ from vertebra.agent.core.sse import (
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import SyncCacheStore
+from vertebra.cache._prefix import resolve_relative_key_prefix
 from vertebra.cache._sync import _parse_url_scheme
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
@@ -200,6 +201,7 @@ class CacheA2ATaskStore(A2ATaskStore):
             if store is not None
             else SyncCacheStore(cache_url, key_prefix=key_prefix, default_ttl=float(ttl_seconds))
         )
+        self._relative_prefix = resolve_relative_key_prefix(self._store, key_prefix, owns_store=self._owns_store)
         self.blocking_io = self._store.scheme != "memory"
         self._indexed: set[tuple[str, str]] = set()
 
@@ -277,10 +279,10 @@ class CacheA2ATaskStore(A2ATaskStore):
             self._store.close()
 
     def _item_key(self, task_id: str) -> str:
-        return f"{self.key_prefix}item:{task_id}"
+        return f"{self._relative_prefix}item:{task_id}"
 
     def _owner_key(self, owner_id: str) -> str:
-        return f"{self.key_prefix}owner:{owner_id}"
+        return f"{self._relative_prefix}owner:{owner_id}"
 
     def _load_entry(self, task_id: str) -> tuple[Task, str] | None:
         raw = self._store.get(self._item_key(task_id))
@@ -365,6 +367,11 @@ class PushNotificationDispatcher:
             self._store = SyncCacheStore(cache_url, key_prefix=key_prefix, default_ttl=ttl_seconds)
         else:
             self._store = None
+        self._relative_prefix = (
+            resolve_relative_key_prefix(self._store, key_prefix, owns_store=self._owns_store)
+            if self._store is not None
+            else key_prefix
+        )
         self._configs: dict[str, tuple[PushNotificationConfig, str]] = {}
         self._named_configs: dict[str, tuple[float | None, dict[str, PushNotificationConfig]]] = {}
         self._config_lock = RLock()
@@ -473,7 +480,7 @@ class PushNotificationDispatcher:
         return scheme, hostname, port, path, validated_ips[0]
 
     def _config_key(self, task_id: str) -> str:
-        return f"{self.key_prefix}item:{task_id}"
+        return f"{self._relative_prefix}item:{task_id}"
 
     def _load_config_entry(self, task_id: str) -> tuple[PushNotificationConfig, str] | None:
         if self._store is None:
@@ -614,7 +621,7 @@ class PushNotificationDispatcher:
 
     def _named_key(self, task_id: str, owner_id: str) -> str:
         digest = hashlib.sha256(encode_json_bytes([owner_id, task_id])).hexdigest()
-        return f"{self.key_prefix}configs:{digest}"
+        return f"{self._relative_prefix}configs:{digest}"
 
     def _load_named_configs(self, task_id: str, owner_id: str) -> dict[str, PushNotificationConfig]:
         key = self._named_key(task_id, owner_id)
@@ -1093,7 +1100,7 @@ class A2AService:
     def _ensure_owned_sync_cache(self) -> SyncCacheStore:
         if self._owned_sync_cache is None:
             assert self.config.cache_url is not None
-            self._owned_sync_cache = SyncCacheStore(self.config.cache_url)
+            self._owned_sync_cache = SyncCacheStore(self.config.cache_url, key_prefix="vtb:a2a:")
         return self._owned_sync_cache
 
     def close(self) -> None:

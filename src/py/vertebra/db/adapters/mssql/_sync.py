@@ -87,6 +87,8 @@ class SyncMSSQLDriver(SyncDatabaseDriver[MSSQLConfig]):
     def cursor(self, *, lazy_begin: bool = False) -> SyncMSSQLCursor:
         """Return a native `SyncMSSQLCursor` bound to this driver's client."""
         self._ensure_open()
+        if self.config.token_provider is not None and not self.in_transaction:
+            self._refresh_aad_token_sync()
         cur: SyncMSSQLCursor = self._client.cursor(lazy_begin=lazy_begin)
         return cur
 
