@@ -436,7 +436,7 @@ def test_ci_workflow_lint_macos_and_thirteen_wheel_checks() -> None:
     assert "pyright src/py/vertebra" in lint_py_runs
     assert jobs["lint-python"]["runs-on"] == "ubuntu-slim"
     assert jobs["lint-ts"]["runs-on"] == "ubuntu-slim"
-    assert jobs["build-ts"]["runs-on"] == "ubuntu-slim"
+    assert jobs["build-ts"]["runs-on"] == "ubuntu-latest"
 
     build_native_runs = "\n".join(str(step.get("run", "")) for step in jobs["build-native"]["steps"])
     assert "build_ci_wheels.py build" in build_native_runs
