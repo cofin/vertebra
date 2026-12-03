@@ -3,17 +3,20 @@
 //! `COPY FROM STDIN` chunked transmission with `CopyFail` abort recovery (`CopyFromStream`).
 
 use std::future::poll_fn;
+use std::io::IoSlice;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use postgres_protocol::message::backend::{Message, NotificationResponseBody, ParameterStatusBody};
 use postgres_protocol::message::frontend;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
+use vertebra_db::arrow_ffi::ArrowFfiInput;
 
 use crate::codecs::{CodecContext, TEXT_OID, encode_value_with_catalog};
 use crate::errors::PostgresError;
@@ -667,6 +670,22 @@ impl BinaryCopyEncoder {
         out.put_i16(-1);
         self.finished = true;
         Ok(())
+    }
+
+    pub(crate) const fn expected_columns(&self) -> usize {
+        self.expected_columns
+    }
+
+    pub(crate) const fn max_row_bytes(&self) -> usize {
+        self.max_row_bytes
+    }
+
+    pub(crate) const fn max_field_bytes(&self) -> usize {
+        self.max_field_bytes
+    }
+
+    pub(crate) const fn is_finished(&self) -> bool {
+        self.finished
     }
 
     pub(crate) const fn is_header_written(&self) -> bool {
@@ -1354,11 +1373,137 @@ async fn write_frame_duplex(
     res
 }
 
+/// Write a PostgreSQL `CopyData` frame (`header` + `payload`) using vectored I/O (`writev` /
+/// TLS scatter-gather) without copying `payload` into a staging frame buffer, while concurrently
+/// polling `conn.stream` for inbound `ErrorResponse` / async frames.
+async fn write_vectored_frame_duplex(
+    conn: &mut PostgresConnection,
+    header: &[u8; 5],
+    payload: &[u8],
+    flush_after: bool,
+) -> Result<DuplexWriteOutcome, PostgresError> {
+    let mut deferred: Vec<DeferredAsyncFrame> = Vec::new();
+    if let Some(srv_err) = parse_buffered_copy_in_message(&mut conn.read_buf, &mut deferred)? {
+        apply_deferred_frames(conn, deferred);
+        return Ok(DuplexWriteOutcome::BackendError {
+            err: srv_err,
+            frame_torn: false,
+        });
+    }
+
+    let total_len = header.len() + payload.len();
+    let mut written = 0usize;
+    let mut flushed = !flush_after;
+    let mut scratch = [0u8; 8192];
+
+    let res = poll_fn(|cx| {
+        loop {
+            let mut rbuf = ReadBuf::new(&mut scratch);
+            match Pin::new(&mut conn.stream).poll_read(cx, &mut rbuf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        match parse_buffered_copy_in_message(&mut conn.read_buf, &mut deferred) {
+                            Ok(Some(srv_err)) => {
+                                return Poll::Ready(Ok(DuplexWriteOutcome::BackendError {
+                                    err: srv_err,
+                                    frame_torn: written > 0 && written < total_len,
+                                }));
+                            }
+                            Ok(None) => {
+                                return Poll::Ready(Err(PostgresError::Transport(
+                                    "unexpected EOF from PostgreSQL backend during COPY FROM"
+                                        .to_string(),
+                                )));
+                            }
+                            Err(e) => return Poll::Ready(Err(e)),
+                        }
+                    }
+                    conn.read_buf.extend_from_slice(filled);
+                    match parse_buffered_copy_in_message(&mut conn.read_buf, &mut deferred) {
+                        Ok(Some(srv_err)) => {
+                            return Poll::Ready(Ok(DuplexWriteOutcome::BackendError {
+                                err: srv_err,
+                                frame_torn: written > 0 && written < total_len,
+                            }));
+                        }
+                        Ok(None) => {}
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
+                }
+                Poll::Ready(Err(io_err)) => {
+                    return Poll::Ready(Err(PostgresError::Transport(format!(
+                        "socket read error during COPY FROM: {io_err}"
+                    ))));
+                }
+                Poll::Pending => break,
+            }
+        }
+
+        while written < total_len {
+            let write_poll = if written < header.len() {
+                if conn.stream.is_write_vectored() {
+                    let slices = [IoSlice::new(&header[written..]), IoSlice::new(payload)];
+                    Pin::new(&mut conn.stream).poll_write_vectored(cx, &slices)
+                } else {
+                    Pin::new(&mut conn.stream).poll_write(cx, &header[written..])
+                }
+            } else {
+                Pin::new(&mut conn.stream).poll_write(cx, &payload[written - header.len()..])
+            };
+            match write_poll {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(PostgresError::Transport(
+                        "socket write returned 0 bytes during COPY FROM".to_string(),
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    written += n;
+                }
+                Poll::Ready(Err(io_err)) => {
+                    match parse_buffered_copy_in_message(&mut conn.read_buf, &mut deferred) {
+                        Ok(Some(srv_err)) => {
+                            return Poll::Ready(Ok(DuplexWriteOutcome::BackendError {
+                                err: srv_err,
+                                frame_torn: true,
+                            }));
+                        }
+                        _ => {
+                            return Poll::Ready(Err(PostgresError::Transport(format!(
+                                "socket write error during COPY FROM: {io_err}"
+                            ))));
+                        }
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+
+        if !flushed {
+            match Pin::new(&mut conn.stream).poll_flush(cx) {
+                Poll::Ready(Ok(())) => flushed = true,
+                Poll::Ready(Err(io_err)) => {
+                    return Poll::Ready(Err(PostgresError::Transport(format!(
+                        "socket flush error during COPY FROM: {io_err}"
+                    ))));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+
+        Poll::Ready(Ok(DuplexWriteOutcome::Completed))
+    })
+    .await;
+
+    apply_deferred_frames(conn, deferred);
+    res
+}
+
 /// Exclusive duplex streaming handle over `COPY ... FROM STDIN (FORMAT binary)`.
 pub struct CopyFromStream {
     lease: Option<CopySessionLease>,
     encoder: BinaryCopyEncoder,
-    arrow_plan: Option<crate::arrow::PostgresArrowImportPlan>,
+    arrow_plan: Option<Arc<crate::arrow::PostgresArrowImportPlan>>,
     column_count: usize,
     owns_transaction: bool,
     codec_context: CodecContext,
@@ -1407,7 +1552,7 @@ impl CopyFromStream {
         codec_context: CodecContext,
         type_catalog: TypeCatalog,
         encoder: BinaryCopyEncoder,
-        arrow_plan: Option<crate::arrow::PostgresArrowImportPlan>,
+        arrow_plan: Option<Arc<crate::arrow::PostgresArrowImportPlan>>,
     ) -> Self {
         if !owns_transaction {
             lease.mark_ambient_failed_on_retire();
@@ -1420,8 +1565,8 @@ impl CopyFromStream {
             owns_transaction,
             codec_context,
             type_catalog,
-            row_buf: BytesMut::new(),
-            chunk_frame_buf: BytesMut::with_capacity(5 + COPY_DATA_CHUNK_BYTES),
+            row_buf: BytesMut::with_capacity(COPY_DATA_CHUNK_BYTES),
+            chunk_frame_buf: BytesMut::with_capacity(64),
             closed: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
         }
@@ -1576,11 +1721,12 @@ impl CopyFromStream {
             }
         };
 
-        let mut payload = BytesMut::new();
+        let mut payload = std::mem::take(&mut self.row_buf);
+        payload.clear();
         let encode_res: Result<(), PostgresError> = {
             let plan = self.arrow_plan.as_ref().expect("checked arrow_plan");
             if batches.is_empty() {
-                let empty = arrow_array::RecordBatch::new_empty(schema);
+                let empty = RecordBatch::new_empty(schema);
                 plan.encode_batch(
                     &empty,
                     &mut self.encoder,
@@ -1608,6 +1754,7 @@ impl CopyFromStream {
 
         if let Err(err) = encode_res {
             payload.clear();
+            self.row_buf = payload;
             let _ = self
                 .abort_internal("COPY FROM Arrow batch encoding failed")
                 .await;
@@ -1615,8 +1762,191 @@ impl CopyFromStream {
         }
 
         if !payload.is_empty() {
-            self.flush_encoded_slice_internal(&payload, false).await?;
+            let flush_res = self.flush_encoded_slice_internal(&payload, false).await;
+            payload.clear();
+            self.row_buf = payload;
+            flush_res?;
+        } else {
+            self.row_buf = payload;
         }
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(CopySessionLease::cancel_claimed)
+        {
+            let _ = self.abort_internal("COPY FROM Arrow cancelled").await;
+            return Err(PostgresError::Operational(
+                "COPY FROM Arrow write was cancelled".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode a single Arrow [`RecordBatch`] directly into binary `COPY` frames using
+    /// pre-downcast per-column encoders and stream in cache-resident `CopyData` chunks.
+    pub async fn write_arrow_batch(&mut self, batch: &RecordBatch) -> Result<(), PostgresError> {
+        let _busy = self.enter_busy()?;
+        self.write_arrow_batch_unlocked(batch).await
+    }
+
+    /// Stream every [`RecordBatch`] from an [`ArrowFfiInput`] through [`Self::write_arrow_batch`].
+    pub async fn write_arrow_input(&mut self, input: ArrowFfiInput) -> Result<(), PostgresError> {
+        let _busy = self.enter_busy()?;
+        if matches!(input, ArrowFfiInput::Stream(_)) {
+            let (tx, mut rx) =
+                tokio::sync::mpsc::channel::<Result<RecordBatch, arrow_schema::ArrowError>>(2);
+            let producer = tokio::task::spawn_blocking(move || {
+                for item in input {
+                    if tx.blocking_send(item).is_err() {
+                        break;
+                    }
+                }
+            });
+            while let Some(item) = rx.recv().await {
+                let batch = match item {
+                    Ok(b) => b,
+                    Err(err) => {
+                        drop(rx);
+                        let _ = self
+                            .abort_internal("COPY FROM Arrow stream producer error")
+                            .await;
+                        let _ = producer.await;
+                        return Err(PostgresError::StreamProducer(format!(
+                            "Arrow C stream batch error: {err}"
+                        )));
+                    }
+                };
+                if let Err(err) = self.write_arrow_batch_unlocked(&batch).await {
+                    drop(rx);
+                    let _ = producer.await;
+                    return Err(err);
+                }
+            }
+            if let Err(join_err) = producer.await {
+                let _ = self
+                    .abort_internal("COPY FROM Arrow stream task panicked")
+                    .await;
+                return Err(PostgresError::Operational(format!(
+                    "Arrow C stream producer task failed: {join_err}"
+                )));
+            }
+            return Ok(());
+        }
+
+        for item in input {
+            let batch = match item {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = self
+                        .abort_internal("COPY FROM Arrow batch iterator error")
+                        .await;
+                    return Err(PostgresError::StreamProducer(format!(
+                        "Arrow batch error: {err}"
+                    )));
+                }
+            };
+            self.write_arrow_batch_unlocked(&batch).await?;
+        }
+        Ok(())
+    }
+
+    async fn write_arrow_batch_unlocked(
+        &mut self,
+        batch: &RecordBatch,
+    ) -> Result<(), PostgresError> {
+        if self.is_closed() || self.lease.is_none() {
+            return Err(PostgresError::Interface(
+                "cannot call write_arrow on a closed COPY FROM stream".to_string(),
+            ));
+        }
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(CopySessionLease::cancel_claimed)
+        {
+            let _ = self.abort_internal("COPY FROM Arrow cancelled").await;
+            return Err(PostgresError::Operational(
+                "COPY FROM Arrow write was cancelled".to_string(),
+            ));
+        }
+        let Some(plan) = self.arrow_plan.as_ref().map(Arc::clone) else {
+            let _ = self
+                .abort_internal("write_arrow called on non-Arrow COPY stream")
+                .await;
+            return Err(PostgresError::Interface(
+                "write_arrow requires a CopyFromStream opened via copy_from_arrow".to_string(),
+            ));
+        };
+
+        let bound = match plan.bind_batch(batch, &self.type_catalog) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = self
+                    .abort_internal("COPY FROM Arrow batch schema bind failed")
+                    .await;
+                return Err(err);
+            }
+        };
+        let num_rows = bound.num_rows();
+        if num_rows == 0 {
+            return Ok(());
+        }
+        if self.encoder.is_finished() || bound.num_columns() != self.encoder.expected_columns() {
+            let _ = self
+                .abort_internal("COPY FROM Arrow encoder state mismatch")
+                .await;
+            return Err(PostgresError::Data(
+                "COPY FROM Arrow encoder state mismatch".to_string(),
+            ));
+        }
+
+        let max_field_bytes = self.encoder.max_field_bytes();
+        let max_row_bytes = self.encoder.max_row_bytes();
+        let mut field_ctx = self.codec_context.clone();
+        field_ctx.max_field_bytes = field_ctx.max_field_bytes.min(max_field_bytes);
+
+        let mut buf = std::mem::take(&mut self.row_buf);
+        buf.clear();
+        if buf.capacity() < COPY_DATA_CHUNK_BYTES {
+            buf.reserve(COPY_DATA_CHUNK_BYTES);
+        }
+
+        for row_idx in 0..num_rows {
+            self.encoder.write_header(&mut buf);
+            if let Err(err) = bound.encode_row_into(
+                row_idx,
+                max_field_bytes,
+                max_row_bytes,
+                &field_ctx,
+                &self.type_catalog,
+                &mut buf,
+            ) {
+                buf.clear();
+                self.row_buf = buf;
+                let _ = self
+                    .abort_internal("COPY FROM Arrow batch encoding failed")
+                    .await;
+                return Err(err);
+            }
+            if buf.len() >= COPY_DATA_CHUNK_BYTES {
+                let flush_res = self.flush_encoded_slice_internal(&buf, false).await;
+                buf.clear();
+                if let Err(err) = flush_res {
+                    self.row_buf = buf;
+                    return Err(err);
+                }
+            }
+        }
+
+        if !buf.is_empty() {
+            let flush_res = self.flush_encoded_slice_internal(&buf, false).await;
+            buf.clear();
+            self.row_buf = buf;
+            flush_res?;
+        } else {
+            self.row_buf = buf;
+        }
+
         if self
             .lease
             .as_ref()
@@ -1642,10 +1972,12 @@ impl CopyFromStream {
             let is_last = end == payload.len();
             offset = end;
 
-            self.chunk_frame_buf.clear();
-            frontend::CopyData::new(chunk)
-                .map_err(|e| PostgresError::Protocol(format!("failed to encode CopyData: {e}")))?
-                .write(&mut self.chunk_frame_buf);
+            let frame_len = i32::try_from(chunk.len().saturating_add(4)).map_err(|_| {
+                PostgresError::Protocol("CopyData chunk length overflows i32".to_string())
+            })?;
+            let mut hdr = [0u8; 5];
+            hdr[0] = b'd';
+            hdr[1..5].copy_from_slice(&frame_len.to_be_bytes());
 
             let outcome = {
                 let lease = self.lease.as_mut().expect("checked lease active");
@@ -1655,7 +1987,7 @@ impl CopyFromStream {
                 let flush_now = flush_end && is_last;
                 let conn = lease.connection_mut();
                 let timed = {
-                    let write_fut = write_frame_duplex(conn, &self.chunk_frame_buf, flush_now);
+                    let write_fut = write_vectored_frame_duplex(conn, &hdr, chunk, flush_now);
                     tokio::pin!(write_fut);
                     let cancel_timeout = async move {
                         if !already_cancelled {
@@ -1681,7 +2013,6 @@ impl CopyFromStream {
                     }
                 }
             };
-            self.chunk_frame_buf.clear();
 
             match outcome {
                 Ok(DuplexWriteOutcome::Completed) => {}
@@ -2610,7 +2941,7 @@ impl SessionHandle {
                     ctx,
                     catalog,
                     encoder,
-                    Some(plan),
+                    Some(Arc::new(plan)),
                 )
             }
             Err(err) => {
@@ -2639,5 +2970,195 @@ impl SessionHandle {
             }
         }
         Ok(stream)
+    }
+
+    async fn open_arrow_copy_stream_from_schema(
+        self: &Arc<Self>,
+        op_gen: OperationGeneration,
+        table_name: &str,
+        schema_name: Option<&str>,
+        arrow_schema: Arc<arrow_schema::Schema>,
+        columns: Option<&[String]>,
+        owner: Option<TransactionOwner>,
+    ) -> Result<CopyFromStream, PostgresError> {
+        if let Err(err) = self.ensure_not_in_pipeline_for_copy() {
+            self.unreserve_operation_generation(op_gen);
+            return Err(err);
+        }
+        let (parsed_schema, parsed_table) =
+            match crate::arrow::parse_postgres_qualified_table(table_name, schema_name) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.unreserve_operation_generation(op_gen);
+                    return Err(err);
+                }
+            };
+        let requested_cols = match validate_requested_copy_columns(columns) {
+            Ok(cols) => cols,
+            Err(err) => {
+                self.unreserve_operation_generation(op_gen);
+                return Err(err);
+            }
+        };
+
+        let (copy_sql, expected_cols, plan, encoder) = self
+            .run_cancellable_operation(op_gen, SessionAccess::Ordinary, owner, move |conn, meta| {
+                Box::pin(async move {
+                    if conn.transaction_status() == TransactionStatus::Failed {
+                        return Err(PostgresError::Interface(
+                            "cannot start COPY FROM Arrow while transaction is aborted ('E')"
+                                .to_string(),
+                        ));
+                    }
+                    let (sql, target_cols) = resolve_arrow_copy_target_columns(
+                        conn,
+                        parsed_schema.as_deref(),
+                        &parsed_table,
+                        requested_cols.as_deref(),
+                    )
+                    .await?;
+                    let plan = crate::arrow::PostgresArrowImportPlan::from_schema(
+                        &arrow_schema,
+                        &target_cols,
+                        &conn.type_catalog,
+                    )?;
+                    let encoder = BinaryCopyEncoder::new(target_cols.len())?;
+                    meta.rereserve_op_gen_on_ok = true;
+                    Ok((sql, target_cols.len(), Arc::new(plan), encoder))
+                })
+            })
+            .await?;
+
+        let mut lease = self.checkout_for_copy(op_gen, owner).await?;
+        let start_res = {
+            let already_cancelled = lease.cancel_claimed();
+            let cancel_notify = lease.cancel_notify();
+            let timeout = lease.connect_timeout();
+            let conn = lease.connection_mut();
+            let timed = {
+                let start_fut = conn.start_copy_in(&copy_sql);
+                tokio::pin!(start_fut);
+                let cancel_timeout = async move {
+                    if !already_cancelled {
+                        cancel_notify.notified().await;
+                    }
+                    tokio::time::sleep(timeout).await;
+                };
+                tokio::pin!(cancel_timeout);
+                tokio::select! {
+                    biased;
+                    res = &mut start_fut => Some(res),
+                    () = &mut cancel_timeout => None,
+                }
+            };
+            match timed {
+                Some(res) => res,
+                None => {
+                    conn.mark_closed();
+                    Err(PostgresError::Operational(
+                        "cancelled COPY FROM Arrow start timed out while draining wire response"
+                            .to_string(),
+                    ))
+                }
+            }
+        };
+
+        match start_res {
+            Ok(wire_cols) => {
+                let (owns_tx, ctx, catalog) = {
+                    let conn = lease.connection_mut();
+                    let owns = conn.copy_in_owned_tx;
+                    conn.copy_in_owned_tx = false;
+                    let ctx = CodecContext::from_parameters(&conn.parameters);
+                    let cat = conn.type_catalog.clone();
+                    (owns, ctx, cat)
+                };
+                if lease.cancel_claimed() {
+                    abort_copy_in_lease(lease, owns_tx, "COPY FROM cancelled").await;
+                    return Err(PostgresError::Operational(
+                        "COPY FROM Arrow was cancelled during start".to_string(),
+                    ));
+                }
+                if wire_cols != expected_cols {
+                    abort_copy_in_lease(lease, owns_tx, "COPY FROM column count mismatch").await;
+                    return Err(PostgresError::Protocol(format!(
+                        "CopyInResponse column count {wire_cols} does not match expected {expected_cols}"
+                    )));
+                }
+                Ok(CopyFromStream::new_with_encoder_and_plan(
+                    lease,
+                    wire_cols,
+                    owns_tx,
+                    ctx,
+                    catalog,
+                    encoder,
+                    Some(plan),
+                ))
+            }
+            Err(err) => {
+                if lease.connection_mut().is_closed() || lease.cancel_claimed() {
+                    lease.finish_retired().await;
+                } else {
+                    lease.finish_clean().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Open a binary `COPY FROM STDIN` stream directly from an [`ArrowFfiInput`] (zero IPC
+    /// serialization) and flush its initial batch(es) while leaving the stream open for subsequent
+    /// [`CopyFromStream::write_arrow_batch`] / [`CopyFromStream::write_arrow_input`] calls.
+    pub async fn copy_from_arrow_input_with_generation_as(
+        self: &Arc<Self>,
+        op_gen: OperationGeneration,
+        table_name: &str,
+        schema_name: Option<&str>,
+        input: ArrowFfiInput,
+        columns: Option<&[String]>,
+        owner: Option<TransactionOwner>,
+    ) -> Result<CopyFromStream, PostgresError> {
+        let arrow_schema = input.schema();
+        let mut stream = self
+            .open_arrow_copy_stream_from_schema(
+                op_gen,
+                table_name,
+                schema_name,
+                arrow_schema,
+                columns,
+                owner,
+            )
+            .await?;
+        stream.write_arrow_input(input).await?;
+        Ok(stream)
+    }
+
+    /// Stream an entire [`ArrowFfiInput`] through binary `COPY FROM STDIN` and finish with the
+    /// inserted row count reported by PostgreSQL `CommandComplete("COPY <n>")`.
+    pub async fn load_from_arrow_stream_with_generation_as(
+        self: &Arc<Self>,
+        op_gen: OperationGeneration,
+        table_name: &str,
+        schema_name: Option<&str>,
+        input: ArrowFfiInput,
+        columns: Option<&[String]>,
+        owner: Option<TransactionOwner>,
+    ) -> Result<u64, PostgresError> {
+        let arrow_schema = input.schema();
+        let mut stream = self
+            .open_arrow_copy_stream_from_schema(
+                op_gen,
+                table_name,
+                schema_name,
+                arrow_schema,
+                columns,
+                owner,
+            )
+            .await?;
+        if let Err(err) = stream.write_arrow_input(input).await {
+            let _ = stream.abort("COPY FROM Arrow stream failed").await;
+            return Err(err);
+        }
+        stream.finish().await
     }
 }

@@ -10,9 +10,15 @@ pub mod rw_tx;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
+
+use crate::arrow_ipc::decode_arrow_ipc_to_ffi_input;
 
 use crate::client::{
     SpannerBeginTransactionOptions, SpannerClient as NativeSpannerClient, SpannerClientConfig,
@@ -32,6 +38,26 @@ use crate::errors::spanner_error_to_py;
 pub(crate) const SPANNER_COMPLETION_DRAINER_ATTR: &str = "_vertebra_spanner_completion_drainer";
 
 pub use vertebra_db::py_broker::FREE_THREADED;
+
+fn extract_spanner_arrow_input(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+) -> PyResult<ArrowFfiInput> {
+    if let Some(ffi) = try_extract_arrow_ffi(py, source)? {
+        return Ok(ffi);
+    }
+    if let Ok(backed) = source.extract::<PyBackedBytes>() {
+        return decode_arrow_ipc_to_ffi_input(&backed).map_err(|e| spanner_error_to_py(py, e));
+    }
+    let buf = PyBuffer::<u8>::get(source)?;
+    if !buf.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "Arrow IPC buffer must be C-contiguous",
+        ));
+    }
+    let bytes = buf.to_vec(py)?;
+    decode_arrow_ipc_to_ffi_input(&bytes).map_err(|e| spanner_error_to_py(py, e))
+}
 
 fn parse_staleness(mode: &str, ms_or_micros: i64) -> SpannerStaleness {
     match mode.trim().to_ascii_lowercase().as_str() {
@@ -398,6 +424,46 @@ impl PySyncSpannerClient {
             })
             .map_err(|e| spanner_error_to_py(py, e))?;
         commit_result_to_py(py, res)
+    }
+
+    #[pyo3(signature = (
+        table,
+        source,
+        *,
+        columns=None,
+        mutation_mode="insert_or_update",
+        transaction_tag=None,
+        exclude_txn_from_change_streams=false,
+        max_commit_delay_ms=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn load_from_arrow(
+        &self,
+        py: Python<'_>,
+        table: &str,
+        source: &Bound<'_, PyAny>,
+        columns: Option<Vec<String>>,
+        mutation_mode: &str,
+        transaction_tag: Option<String>,
+        exclude_txn_from_change_streams: bool,
+        max_commit_delay_ms: Option<u64>,
+    ) -> PyResult<u64> {
+        self.inner
+            .ensure_open()
+            .map_err(|e| spanner_error_to_py(py, e))?;
+        let input = extract_spanner_arrow_input(py, source)?;
+        py.detach(|| {
+            block_on_db(self.inner.load_from_arrow(
+                table,
+                input,
+                columns,
+                mutation_mode,
+                transaction_tag.as_deref(),
+                exclude_txn_from_change_streams,
+                max_commit_delay_ms,
+            ))
+        })
+        .map_err(|e| spanner_error_to_py(py, e))
     }
 
     #[pyo3(signature = (mutation_groups_json, exclude_txn_from_change_streams=false))]
@@ -797,6 +863,55 @@ impl PyAsyncSpannerClient {
                     .await
             },
             commit_result_to_py,
+            spanner_error_to_py,
+            SPANNER_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    #[pyo3(signature = (
+        table,
+        source,
+        *,
+        columns=None,
+        mutation_mode="insert_or_update",
+        transaction_tag=None,
+        exclude_txn_from_change_streams=false,
+        max_commit_delay_ms=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn load_from_arrow(
+        &self,
+        py: Python<'_>,
+        table: String,
+        source: &Bound<'_, PyAny>,
+        columns: Option<Vec<String>>,
+        mutation_mode: &str,
+        transaction_tag: Option<String>,
+        exclude_txn_from_change_streams: bool,
+        max_commit_delay_ms: Option<u64>,
+    ) -> PyResult<TaskAwaitable> {
+        self.inner
+            .ensure_open()
+            .map_err(|e| spanner_error_to_py(py, e))?;
+        let input = extract_spanner_arrow_input(py, source)?;
+        let client = Arc::clone(&self.inner);
+        let mutation_mode = mutation_mode.to_string();
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                client
+                    .load_from_arrow(
+                        &table,
+                        input,
+                        columns,
+                        &mutation_mode,
+                        transaction_tag.as_deref(),
+                        exclude_txn_from_change_streams,
+                        max_commit_delay_ms,
+                    )
+                    .await
+            },
+            |py, rows| Ok(rows.into_pyobject(py)?.into_any().unbind()),
             spanner_error_to_py,
             SPANNER_COMPLETION_DRAINER_ATTR,
         )

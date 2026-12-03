@@ -117,6 +117,15 @@ async def aiter_arrow_ipc_batches(
             yield chunk
 
 
+def _supports_arrow_c_interface(source: Any) -> bool:
+    """Return True when source exposes the Arrow C Data / C Stream Interface or raw capsules."""
+    if hasattr(source, "__arrow_c_stream__") or hasattr(source, "__arrow_c_array__"):
+        return True
+    if type(source).__name__ == "PyCapsule":
+        return True
+    return isinstance(source, tuple) and len(source) == 2 and all(type(item).__name__ == "PyCapsule" for item in source)
+
+
 def load_arrow_sync(
     client: SyncPostgresClient,
     table_name: str,
@@ -128,16 +137,26 @@ def load_arrow_sync(
     """Stream an Arrow source into PostgreSQL binary `COPY ... FROM STDIN` synchronously.
 
     Args:
-        client: Synchronous native PostgreSQL client exposing `copy_from_arrow`.
+        client: Synchronous native PostgreSQL client exposing `load_from_arrow` and `copy_from_arrow`.
         table_name: Target PostgreSQL table identifier (literal when `schema_name` is supplied,
             otherwise validated `table` or `schema.table`).
-        source: Arrow table, batch, reader, `ArrowCursor`, IPC buffer, or C-stream provider.
+        source: Arrow table, batch, reader, `ArrowCursor`, IPC buffer, or C-stream/C-array provider.
         columns: Optional explicit ordered sequence of target column names.
         schema_name: Optional literal target PostgreSQL schema name.
 
     Returns:
         Number of copied rows reported by PostgreSQL `CommandComplete`.
     """
+    if _supports_arrow_c_interface(source):
+        return int(
+            client.load_from_arrow(
+                table_name,
+                source,
+                columns=columns,
+                schema_name=schema_name,
+            )
+        )
+
     batches = iter_arrow_ipc_batches(source)
     try:
         try:
@@ -168,6 +187,103 @@ def load_arrow_sync(
                 close_fn()
 
 
+async def _load_async_iterable_arrow(
+    client: AsyncPostgresClient,
+    table_name: str,
+    source: Any,
+    *,
+    columns: Sequence[str] | None = None,
+    schema_name: str | None = None,
+) -> int:
+    """Stream an asynchronous iterable of Arrow batches directly via C Data Interface when possible."""
+    ait = source.__aiter__()
+    inferred_schema: Any = getattr(source, "schema", None)
+    copy_in: Any = None
+    first_empty: Any = None
+    try:
+        async for item in ait:
+            item_schema = getattr(item, "schema", None)
+            if inferred_schema is None and item_schema is not None:
+                inferred_schema = item_schema
+            if _supports_arrow_c_interface(item):
+                num_rows = getattr(item, "num_rows", None)
+                if num_rows == 0:
+                    if first_empty is None:
+                        first_empty = item
+                    continue
+                if copy_in is None:
+                    copy_in = await client.copy_from_arrow(
+                        table_name,
+                        item,
+                        columns=columns,
+                        schema_name=schema_name,
+                    )
+                else:
+                    await copy_in.write_arrow(item)
+                continue
+
+            pa = ensure_pyarrow()
+            with contextlib.closing(
+                _iter_sync_chunks(
+                    pa,
+                    item,
+                    max_rows=DEFAULT_ARROW_COPY_MAX_ROWS,
+                    max_bytes=DEFAULT_ARROW_COPY_MAX_BYTES,
+                )
+            ) as sub_chunks:
+                for chunk in sub_chunks:
+                    if copy_in is None:
+                        copy_in = await client.copy_from_arrow(
+                            table_name,
+                            chunk,
+                            columns=columns,
+                            schema_name=schema_name,
+                        )
+                    else:
+                        await copy_in.write_arrow_ipc(chunk)
+
+        if copy_in is None:
+            if first_empty is not None:
+                copy_in = await client.copy_from_arrow(
+                    table_name,
+                    first_empty,
+                    columns=columns,
+                    schema_name=schema_name,
+                )
+            else:
+                pa = ensure_pyarrow()
+                if isinstance(inferred_schema, pa.Schema):
+                    empty_ipc = _serialize_empty_schema_ipc(
+                        pa,
+                        inferred_schema,
+                        max_bytes=DEFAULT_ARROW_COPY_MAX_BYTES,
+                    )
+                    copy_in = await client.copy_from_arrow(
+                        table_name,
+                        empty_ipc,
+                        columns=columns,
+                        schema_name=schema_name,
+                    )
+                else:
+                    msg = "empty asynchronous Arrow source does not expose a pyarrow.Schema"
+                    raise DataError(msg)
+
+        row_count = await copy_in.finish()
+        return int(row_count)
+    except BaseException:
+        if copy_in is not None:
+            with contextlib.suppress(Exception):
+                await copy_in.aclose()
+        raise
+    finally:
+        aclose_fn = getattr(ait, "aclose", None)
+        if callable(aclose_fn):
+            with contextlib.suppress(Exception):
+                maybe_awaitable = aclose_fn()
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
+
+
 async def load_arrow_async(
     client: AsyncPostgresClient,
     table_name: str,
@@ -179,10 +295,10 @@ async def load_arrow_async(
     """Stream an Arrow source into PostgreSQL binary `COPY ... FROM STDIN` asynchronously.
 
     Args:
-        client: Asynchronous native PostgreSQL client exposing `copy_from_arrow`.
+        client: Asynchronous native PostgreSQL client exposing `load_from_arrow` and `copy_from_arrow`.
         table_name: Target PostgreSQL table identifier (literal when `schema_name` is supplied,
             otherwise validated `table` or `schema.table`).
-        source: Arrow table, batch, reader, `ArrowCursor`, IPC buffer, C-stream provider, or
+        source: Arrow table, batch, reader, `ArrowCursor`, IPC buffer, C-stream/C-array provider, or
             async batch iterable.
         columns: Optional explicit ordered sequence of target column names.
         schema_name: Optional literal target PostgreSQL schema name.
@@ -190,6 +306,25 @@ async def load_arrow_async(
     Returns:
         Number of copied rows reported by PostgreSQL `CommandComplete`.
     """
+    if hasattr(source, "__aiter__"):
+        return await _load_async_iterable_arrow(
+            client,
+            table_name,
+            source,
+            columns=columns,
+            schema_name=schema_name,
+        )
+
+    if _supports_arrow_c_interface(source):
+        return int(
+            await client.load_from_arrow(
+                table_name,
+                source,
+                columns=columns,
+                schema_name=schema_name,
+            )
+        )
+
     batches = aiter_arrow_ipc_batches(source)
     try:
         try:

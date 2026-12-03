@@ -13,12 +13,13 @@ use tiberius::error::Error as TiberiusError;
 use tiberius::{Client as TiberiusClient, Command, CommandItem, ToSql};
 use tokio::sync::Notify;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::{
     BoxFuture, CancelHandle, Connection, TransportError, TransportStream,
     install_rustls_ring_provider,
 };
 
-use crate::bulk_load::record_batch_to_token_rows;
+use crate::bulk_load::MssqlBatchReader;
 use crate::codecs::MssqlQueryResult;
 use crate::config::{MssqlClientConfig, MssqlIsolationLevel};
 use crate::errors::{MssqlError, MssqlErrorKind};
@@ -462,22 +463,47 @@ impl MssqlSession {
         batches: &[RecordBatch],
         columns: Option<&[String]>,
     ) -> Result<u64, MssqlError> {
+        let Some(first) = batches.first() else {
+            return Ok(0);
+        };
+        let input = ArrowFfiInput::from_batches(first.schema(), batches.to_vec());
+        self.bulk_load_stream(table, input, columns).await
+    }
+
+    /// Stream an [`ArrowFfiInput`] directly into `table` via TDS `0x07` `BulkLoadRequest`
+    /// one [`RecordBatch`] and row at a time with bounded memory.
+    pub async fn bulk_load_stream(
+        &mut self,
+        table: &str,
+        input: ArrowFfiInput,
+        columns: Option<&[String]>,
+    ) -> Result<u64, MssqlError> {
         if table.trim().is_empty() {
             return Err(MssqlError::programming(
                 "bulk load target table name must not be empty",
             ));
         }
-        let mut token_rows = Vec::new();
-        for batch in batches {
-            let mut batch_rows = record_batch_to_token_rows(batch)?;
-            token_rows.append(&mut batch_rows);
-        }
-        if token_rows.is_empty() {
-            return Ok(0);
-        }
+
+        let schema = input.schema();
+        let projected_indices: Option<Vec<usize>> = if let Some(cols) = columns {
+            let by_name: Option<Vec<usize>> =
+                cols.iter().map(|c| schema.index_of(c).ok()).collect();
+            if let Some(indices) = by_name {
+                Some(indices)
+            } else if cols.len() == schema.fields().len() {
+                None
+            } else {
+                return Err(MssqlError::programming(format!(
+                    "requested bulk load columns {cols:?} do not match Arrow schema"
+                )));
+            }
+        } else {
+            None
+        };
 
         let table_owned = table.to_string();
         let cols_owned: Option<Vec<String>> = columns.map(<[String]>::to_vec);
+
         self.run_cancellable(|client| {
             Box::pin(async move {
                 let col_refs: Vec<&str> = cols_owned
@@ -486,16 +512,75 @@ impl MssqlSession {
                     .iter()
                     .map(String::as_str)
                     .collect();
-                let mut req = if cols_owned.is_some() {
-                    client.bulk_insert_columns(&table_owned, &col_refs).await?
-                } else {
-                    client.bulk_insert(&table_owned).await?
-                };
-                for row in token_rows {
-                    req.send(row).await?;
+
+                let mut req_opt = None;
+
+                match input {
+                    ArrowFfiInput::Stream(_) => {
+                        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+                        let producer = tokio::task::spawn_blocking(move || {
+                            for batch_res in input {
+                                if tx.blocking_send(batch_res).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        while let Some(batch_res) = rx.recv().await {
+                            let batch = batch_res.map_err(|e| {
+                                MssqlError::data(format!("Arrow C stream batch failed: {e}"))
+                            })?;
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            let reader =
+                                MssqlBatchReader::bind(&batch, projected_indices.as_deref())?;
+                            if req_opt.is_none() {
+                                req_opt = Some(if cols_owned.is_some() {
+                                    client.bulk_insert_columns(&table_owned, &col_refs).await?
+                                } else {
+                                    client.bulk_insert(&table_owned).await?
+                                });
+                            }
+                            let req = req_opt.as_mut().expect("bulk request initialized");
+                            for row_idx in 0..reader.num_rows() {
+                                let row = reader.build_row(row_idx)?;
+                                req.send(row).await?;
+                            }
+                        }
+                        let _ = producer.await;
+                    }
+                    other => {
+                        for batch_res in other {
+                            let batch = batch_res.map_err(|e| {
+                                MssqlError::data(format!("Arrow batch failed: {e}"))
+                            })?;
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            let reader =
+                                MssqlBatchReader::bind(&batch, projected_indices.as_deref())?;
+                            if req_opt.is_none() {
+                                req_opt = Some(if cols_owned.is_some() {
+                                    client.bulk_insert_columns(&table_owned, &col_refs).await?
+                                } else {
+                                    client.bulk_insert(&table_owned).await?
+                                });
+                            }
+                            let req = req_opt.as_mut().expect("bulk request initialized");
+                            for row_idx in 0..reader.num_rows() {
+                                let row = reader.build_row(row_idx)?;
+                                req.send(row).await?;
+                            }
+                        }
+                    }
                 }
-                let res = req.finalize().await?;
-                Ok(res.rows_affected().iter().sum())
+
+                if let Some(req) = req_opt {
+                    let res = req.finalize().await?;
+                    Ok(res.rows_affected().iter().sum())
+                } else {
+                    Ok(0)
+                }
             })
         })
         .await

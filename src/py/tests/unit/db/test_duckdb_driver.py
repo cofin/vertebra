@@ -2697,3 +2697,63 @@ async def test_duckdb_async_driver_failed_startup_binds_closed_callables() -> No
         await driver.select("SELECT 1")
     with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
         await driver.execute_dml("SELECT 1")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "source_kind",
+    ["table", "record_batch", "reader", "stream_capsule", "array_capsule", "arrow_cursor"],
+)
+async def test_duckdb_load_from_arrow_accepts_c_data_interface_and_savepoint_rollback(
+    source_kind: str,
+) -> None:
+    """Verify sync and async DuckDB load_from_arrow accept Arrow C Data Interface inputs and honor savepoint rollback."""
+    base_table = pa.table(
+        {
+            "id": pa.array([1, 2, 3], type=pa.int64()),
+            "label": pa.array(["alpha", "beta", "gamma"], type=pa.string()),
+        }
+    )
+
+    def _make_source() -> Any:
+        if source_kind == "table":
+            return base_table
+        if source_kind == "record_batch":
+            return base_table.to_batches()[0]
+        if source_kind == "reader":
+            return pa.RecordBatchReader.from_batches(base_table.schema, base_table.to_batches())
+        if source_kind == "stream_capsule":
+            return base_table.__arrow_c_stream__()
+        if source_kind == "array_capsule":
+            return base_table.to_batches()[0].__arrow_c_array__()
+        return ArrowCursor.from_rows([(1, "alpha"), (2, "beta"), (3, "gamma")], columns=("id", "label"))
+
+    sync_driver = SyncDuckDBDriver()
+    try:
+        sync_driver.execute("CREATE TABLE items (id BIGINT, label VARCHAR)")
+        assert sync_driver.load_from_arrow("items", _make_source()) == 3
+        assert sync_driver.select("SELECT id, label FROM items ORDER BY id") == [
+            {"id": 1, "label": "alpha"},
+            {"id": 2, "label": "beta"},
+            {"id": 3, "label": "gamma"},
+        ]
+        with sync_driver.transaction():
+            sync_driver.savepoint("sp_arrow")
+            assert sync_driver.load_from_arrow("items", _make_source()) == 3
+            assert sync_driver.select_value("SELECT count(*) FROM items") == 6
+            sync_driver.rollback_to_savepoint("sp_arrow")
+            assert sync_driver.select_value("SELECT count(*) FROM items") == 3
+    finally:
+        sync_driver.close()
+
+    async_driver = AsyncDuckDBDriver()
+    try:
+        await async_driver.execute("CREATE TABLE items (id BIGINT, label VARCHAR)")
+        assert await async_driver.load_from_arrow("items", _make_source()) == 3
+        assert await async_driver.select("SELECT id, label FROM items ORDER BY id") == [
+            {"id": 1, "label": "alpha"},
+            {"id": 2, "label": "beta"},
+            {"id": 3, "label": "gamma"},
+        ]
+    finally:
+        await async_driver.close()

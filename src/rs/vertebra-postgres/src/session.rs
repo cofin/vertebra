@@ -348,6 +348,24 @@ impl tokio::io::AsyncWrite for ConnectionStream {
         }
     }
 
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Transport(s) => std::pin::Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Custom(s) => std::pin::Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Transport(s) => s.is_write_vectored(),
+            Self::Custom(s) => s.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -7357,6 +7375,7 @@ fn redact_session_error(
         PostgresError::Config(m) => PostgresError::Config(sanitize(m)),
         PostgresError::Interface(m) => PostgresError::Interface(sanitize(m)),
         PostgresError::Data(m) => PostgresError::Data(sanitize(m)),
+        PostgresError::StreamProducer(m) => PostgresError::StreamProducer(sanitize(m)),
         PostgresError::Operational(m) => PostgresError::Operational(sanitize(m)),
         PostgresError::PoolExhausted(m) => PostgresError::PoolExhausted(sanitize(m)),
         PostgresError::Auth(m) => PostgresError::Auth(sanitize(m)),

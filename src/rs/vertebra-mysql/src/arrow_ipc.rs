@@ -1,5 +1,6 @@
 //! Zero-copy `VTBARROW` POSIX shared-memory Arrow IPC serialization and bulk-load decoding for `vertebra-mysql`.
 
+use std::fmt::Write as _;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -9,17 +10,27 @@ use arrow_array::builder::{
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, Time64MicrosecondType, TimestampMicrosecondType, UInt8Type, UInt16Type, UInt32Type,
-    UInt64Type,
+    Date32Type, Date64Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_ipc::reader::StreamReader;
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
+    Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
+};
+use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use mysql_async::Value;
 use mysql_async::consts::ColumnType;
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::arrow_shm::{
     SHM_ARROW_MAGIC, ShmArrowFrameHeader, ShmArrowStreamWriter, write_shm_arrow_region_unregistered,
 };
@@ -242,23 +253,36 @@ fn parse_decimal128_scaled(text: &str, scale: u32) -> Option<i128> {
     Some(if is_neg { -combined } else { combined })
 }
 
-fn format_decimal128_scaled(val: i128, scale: i8) -> String {
+fn format_decimal128_scaled_bytes(val: i128, scale: i8) -> Vec<u8> {
     if scale <= 0 {
-        return val.to_string();
+        let mut s = String::with_capacity(40);
+        let _ = write!(s, "{val}");
+        if scale < 0 {
+            for _ in 0..scale.unsigned_abs() {
+                s.push('0');
+            }
+        }
+        return s.into_bytes();
     }
     let scale_u = scale as u32;
-    let factor = 10_i128.pow(scale_u);
-    let sign = if val < 0 { "-" } else { "" };
+    let factor = 10_u128.pow(scale_u);
     let abs = val.unsigned_abs();
-    let int_part = abs / (factor as u128);
-    let frac_part = abs % (factor as u128);
-    if frac_part == 0 {
-        format!("{sign}{int_part}")
-    } else {
-        let frac_formatted = format!("{frac_part:0width$}", width = scale_u as usize);
-        let trimmed_frac = frac_formatted.trim_end_matches('0');
-        format!("{sign}{int_part}.{trimmed_frac}")
+    let int_part = abs / factor;
+    let frac_part = abs % factor;
+    let mut s = String::with_capacity(42);
+    if val < 0 {
+        s.push('-');
     }
+    let _ = write!(s, "{int_part}");
+    if frac_part != 0 {
+        s.push('.');
+        let start = s.len();
+        let _ = write!(s, "{frac_part:0width$}", width = scale_u as usize);
+        while s.len() > start && s.as_bytes()[s.len() - 1] == b'0' {
+            s.pop();
+        }
+    }
+    s.into_bytes()
 }
 
 fn build_record_batch(
@@ -559,85 +583,378 @@ pub fn encode_result_set_to_shm_batches(
     Ok(batches)
 }
 
-fn extract_cell_from_arrow_array(col: &dyn Array, row_idx: usize) -> Value {
-    if col.is_null(row_idx) {
-        return Value::NULL;
-    }
-    match col.data_type() {
-        DataType::Boolean => {
-            let b = col.as_boolean().value(row_idx);
-            Value::Int(if b { 1 } else { 0 })
-        }
-        DataType::Int8 => Value::Int(col.as_primitive::<Int8Type>().value(row_idx) as i64),
-        DataType::Int16 => Value::Int(col.as_primitive::<Int16Type>().value(row_idx) as i64),
-        DataType::Int32 => Value::Int(col.as_primitive::<Int32Type>().value(row_idx) as i64),
-        DataType::Int64 => Value::Int(col.as_primitive::<Int64Type>().value(row_idx)),
-        DataType::UInt8 => Value::UInt(col.as_primitive::<UInt8Type>().value(row_idx) as u64),
-        DataType::UInt16 => Value::UInt(col.as_primitive::<UInt16Type>().value(row_idx) as u64),
-        DataType::UInt32 => Value::UInt(col.as_primitive::<UInt32Type>().value(row_idx) as u64),
-        DataType::UInt64 => Value::UInt(col.as_primitive::<UInt64Type>().value(row_idx)),
-        DataType::Float32 => Value::Double(col.as_primitive::<Float32Type>().value(row_idx) as f64),
-        DataType::Float64 => Value::Double(col.as_primitive::<Float64Type>().value(row_idx)),
-        DataType::Decimal128(_, scale) => {
-            let raw = col.as_primitive::<Decimal128Type>().value(row_idx);
-            let s = format_decimal128_scaled(raw, *scale);
-            Value::Bytes(s.into_bytes())
-        }
-        DataType::Date32 => {
-            let days = col.as_primitive::<Date32Type>().value(row_idx);
-            let (y, m, d) = civil_from_days(days);
-            Value::Date(y.max(0) as u16, m as u8, d as u8, 0, 0, 0, 0)
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            let total_us = col
-                .as_primitive::<TimestampMicrosecondType>()
-                .value(row_idx);
-            let secs = total_us.div_euclid(1_000_000);
-            let us = total_us.rem_euclid(1_000_000) as u32;
-            let days = secs.div_euclid(86_400) as i32;
-            let rem_secs = secs.rem_euclid(86_400) as u32;
-            let hh = (rem_secs / 3_600) as u8;
-            let mm = ((rem_secs % 3_600) / 60) as u8;
-            let ss = (rem_secs % 60) as u8;
-            let (y, m, d) = civil_from_days(days);
-            Value::Date(y.max(0) as u16, m as u8, d as u8, hh, mm, ss, us)
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            let signed_us = col.as_primitive::<Time64MicrosecondType>().value(row_idx);
-            let is_neg = signed_us < 0;
-            let abs_us = signed_us.unsigned_abs();
-            let us = (abs_us % 1_000_000) as u32;
-            let total_secs = abs_us / 1_000_000;
-            let days = (total_secs / 86_400) as u32;
-            let rem = total_secs % 86_400;
-            let hh = (rem / 3_600) as u8;
-            let mm = ((rem % 3_600) / 60) as u8;
-            let ss = (rem % 60) as u8;
-            Value::Time(is_neg, days, hh, mm, ss, micros_clamp(us))
-        }
-        DataType::Binary => Value::Bytes(col.as_binary::<i32>().value(row_idx).to_vec()),
-        DataType::LargeBinary => Value::Bytes(col.as_binary::<i64>().value(row_idx).to_vec()),
-        DataType::Utf8 => Value::Bytes(col.as_string::<i32>().value(row_idx).as_bytes().to_vec()),
-        DataType::LargeUtf8 => {
-            Value::Bytes(col.as_string::<i64>().value(row_idx).as_bytes().to_vec())
-        }
-        _ => Value::NULL,
-    }
-}
-
 #[inline]
 fn micros_clamp(us: u32) -> u32 {
     us.min(999_999)
 }
 
-/// Decode an Arrow IPC stream (or `VTBARROW`-prefixed shared-memory frame) into column names and
-/// rows of `mysql_async::Value`.
-pub fn decode_arrow_ipc_to_mysql_rows(
-    ipc_or_vtbarrow: &[u8],
-    requested_columns: Option<&[String]>,
-) -> Result<(Vec<String>, Vec<Vec<Value>>), MySQLError> {
+#[inline]
+fn timestamp_micros_to_mysql_date(total_us: i64) -> Value {
+    let secs = total_us.div_euclid(1_000_000);
+    let us = total_us.rem_euclid(1_000_000) as u32;
+    let days = secs.div_euclid(86_400) as i32;
+    let rem_secs = secs.rem_euclid(86_400) as u32;
+    let hh = (rem_secs / 3_600) as u8;
+    let mm = ((rem_secs % 3_600) / 60) as u8;
+    let ss = (rem_secs % 60) as u8;
+    let (y, m, d) = civil_from_days(days);
+    Value::Date(y.max(0) as u16, m as u8, d as u8, hh, mm, ss, us)
+}
+
+#[inline]
+fn time_micros_to_mysql_time(signed_us: i64) -> Value {
+    let is_neg = signed_us < 0;
+    let abs_us = signed_us.unsigned_abs();
+    let us = (abs_us % 1_000_000) as u32;
+    let total_secs = abs_us / 1_000_000;
+    let days = (total_secs / 86_400) as u32;
+    let rem = total_secs % 86_400;
+    let hh = (rem / 3_600) as u8;
+    let mm = ((rem % 3_600) / 60) as u8;
+    let ss = (rem % 60) as u8;
+    Value::Time(is_neg, days, hh, mm, ss, micros_clamp(us))
+}
+
+/// Per-column typed Arrow array reader bound once per [`RecordBatch`] so row encoding avoids
+/// per-cell `DataType` branching and dynamic downcasting.
+pub enum MysqlColumnReader<'a> {
+    Null,
+    Boolean(&'a BooleanArray),
+    Int8(&'a Int8Array),
+    Int16(&'a Int16Array),
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    UInt8(&'a UInt8Array),
+    UInt16(&'a UInt16Array),
+    UInt32(&'a UInt32Array),
+    UInt64(&'a UInt64Array),
+    Float32(&'a Float32Array),
+    Float64(&'a Float64Array),
+    Decimal128(&'a Decimal128Array, i8),
+    Date32(&'a Date32Array),
+    Date64(&'a Date64Array),
+    TimestampSecond(&'a TimestampSecondArray),
+    TimestampMillisecond(&'a TimestampMillisecondArray),
+    TimestampMicrosecond(&'a TimestampMicrosecondArray),
+    TimestampNanosecond(&'a TimestampNanosecondArray),
+    Time32Second(&'a Time32SecondArray),
+    Time32Millisecond(&'a Time32MillisecondArray),
+    Time64Microsecond(&'a Time64MicrosecondArray),
+    Time64Nanosecond(&'a Time64NanosecondArray),
+    Binary(&'a BinaryArray),
+    LargeBinary(&'a LargeBinaryArray),
+    BinaryView(&'a BinaryViewArray),
+    FixedSizeBinary(&'a FixedSizeBinaryArray),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+}
+
+impl<'a> MysqlColumnReader<'a> {
+    /// Bind an Arrow column array once for fast row-indexed extraction.
+    #[must_use]
+    pub fn bind(col: &'a dyn Array) -> Self {
+        match col.data_type() {
+            DataType::Boolean => Self::Boolean(col.as_boolean()),
+            DataType::Int8 => Self::Int8(col.as_primitive::<Int8Type>()),
+            DataType::Int16 => Self::Int16(col.as_primitive::<Int16Type>()),
+            DataType::Int32 => Self::Int32(col.as_primitive::<Int32Type>()),
+            DataType::Int64 => Self::Int64(col.as_primitive::<Int64Type>()),
+            DataType::UInt8 => Self::UInt8(col.as_primitive::<UInt8Type>()),
+            DataType::UInt16 => Self::UInt16(col.as_primitive::<UInt16Type>()),
+            DataType::UInt32 => Self::UInt32(col.as_primitive::<UInt32Type>()),
+            DataType::UInt64 => Self::UInt64(col.as_primitive::<UInt64Type>()),
+            DataType::Float32 => Self::Float32(col.as_primitive::<Float32Type>()),
+            DataType::Float64 => Self::Float64(col.as_primitive::<Float64Type>()),
+            DataType::Decimal128(_, scale) => {
+                Self::Decimal128(col.as_primitive::<Decimal128Type>(), *scale)
+            }
+            DataType::Date32 => Self::Date32(col.as_primitive::<Date32Type>()),
+            DataType::Date64 => Self::Date64(col.as_primitive::<Date64Type>()),
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                Self::TimestampSecond(col.as_primitive::<TimestampSecondType>())
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                Self::TimestampMillisecond(col.as_primitive::<TimestampMillisecondType>())
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                Self::TimestampMicrosecond(col.as_primitive::<TimestampMicrosecondType>())
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                Self::TimestampNanosecond(col.as_primitive::<TimestampNanosecondType>())
+            }
+            DataType::Time32(TimeUnit::Second) => {
+                Self::Time32Second(col.as_primitive::<Time32SecondType>())
+            }
+            DataType::Time32(TimeUnit::Millisecond) => {
+                Self::Time32Millisecond(col.as_primitive::<Time32MillisecondType>())
+            }
+            DataType::Time64(TimeUnit::Microsecond) => {
+                Self::Time64Microsecond(col.as_primitive::<Time64MicrosecondType>())
+            }
+            DataType::Time64(TimeUnit::Nanosecond) => {
+                Self::Time64Nanosecond(col.as_primitive::<Time64NanosecondType>())
+            }
+            DataType::Binary => Self::Binary(col.as_binary::<i32>()),
+            DataType::LargeBinary => Self::LargeBinary(col.as_binary::<i64>()),
+            DataType::BinaryView => Self::BinaryView(col.as_binary_view()),
+            DataType::FixedSizeBinary(_) => Self::FixedSizeBinary(col.as_fixed_size_binary()),
+            DataType::Utf8 => Self::Utf8(col.as_string::<i32>()),
+            DataType::LargeUtf8 => Self::LargeUtf8(col.as_string::<i64>()),
+            DataType::Utf8View => Self::Utf8View(col.as_string_view()),
+            _ => Self::Null,
+        }
+    }
+
+    #[inline]
+    pub fn read_value(&self, row_idx: usize) -> Value {
+        match self {
+            Self::Null => Value::NULL,
+            Self::Boolean(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Int(i64::from(a.value(row_idx)))
+                }
+            }
+            Self::Int8(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Int(i64::from(a.value(row_idx)))
+                }
+            }
+            Self::Int16(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Int(i64::from(a.value(row_idx)))
+                }
+            }
+            Self::Int32(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Int(i64::from(a.value(row_idx)))
+                }
+            }
+            Self::Int64(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Int(a.value(row_idx))
+                }
+            }
+            Self::UInt8(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::UInt(u64::from(a.value(row_idx)))
+                }
+            }
+            Self::UInt16(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::UInt(u64::from(a.value(row_idx)))
+                }
+            }
+            Self::UInt32(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::UInt(u64::from(a.value(row_idx)))
+                }
+            }
+            Self::UInt64(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::UInt(a.value(row_idx))
+                }
+            }
+            Self::Float32(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Double(f64::from(a.value(row_idx)))
+                }
+            }
+            Self::Float64(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Double(a.value(row_idx))
+                }
+            }
+            Self::Decimal128(a, scale) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Bytes(format_decimal128_scaled_bytes(a.value(row_idx), *scale))
+                }
+            }
+            Self::Date32(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    let (y, m, d) = civil_from_days(a.value(row_idx));
+                    Value::Date(y.max(0) as u16, m as u8, d as u8, 0, 0, 0, 0)
+                }
+            }
+            Self::Date64(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    let days = a.value(row_idx).div_euclid(86_400_000) as i32;
+                    let (y, m, d) = civil_from_days(days);
+                    Value::Date(y.max(0) as u16, m as u8, d as u8, 0, 0, 0, 0)
+                }
+            }
+            Self::TimestampSecond(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    timestamp_micros_to_mysql_date(a.value(row_idx).saturating_mul(1_000_000))
+                }
+            }
+            Self::TimestampMillisecond(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    timestamp_micros_to_mysql_date(a.value(row_idx).saturating_mul(1_000))
+                }
+            }
+            Self::TimestampMicrosecond(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    timestamp_micros_to_mysql_date(a.value(row_idx))
+                }
+            }
+            Self::TimestampNanosecond(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    timestamp_micros_to_mysql_date(a.value(row_idx).div_euclid(1_000))
+                }
+            }
+            Self::Time32Second(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    time_micros_to_mysql_time(i64::from(a.value(row_idx)) * 1_000_000)
+                }
+            }
+            Self::Time32Millisecond(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    time_micros_to_mysql_time(i64::from(a.value(row_idx)) * 1_000)
+                }
+            }
+            Self::Time64Microsecond(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    time_micros_to_mysql_time(a.value(row_idx))
+                }
+            }
+            Self::Time64Nanosecond(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    time_micros_to_mysql_time(a.value(row_idx).div_euclid(1_000))
+                }
+            }
+            Self::Binary(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Bytes(a.value(row_idx).to_vec())
+                }
+            }
+            Self::LargeBinary(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Bytes(a.value(row_idx).to_vec())
+                }
+            }
+            Self::BinaryView(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Bytes(a.value(row_idx).to_vec())
+                }
+            }
+            Self::FixedSizeBinary(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Bytes(a.value(row_idx).to_vec())
+                }
+            }
+            Self::Utf8(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Bytes(a.value(row_idx).as_bytes().to_vec())
+                }
+            }
+            Self::LargeUtf8(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Bytes(a.value(row_idx).as_bytes().to_vec())
+                }
+            }
+            Self::Utf8View(a) => {
+                if a.is_null(row_idx) {
+                    Value::NULL
+                } else {
+                    Value::Bytes(a.value(row_idx).as_bytes().to_vec())
+                }
+            }
+        }
+    }
+}
+
+/// Bound per-batch reader that pushes flat `mysql_async::Value` parameters directly into a buffer.
+pub struct MysqlBatchReader<'a> {
+    columns: Vec<MysqlColumnReader<'a>>,
+}
+
+impl<'a> MysqlBatchReader<'a> {
+    /// Bind `batch` once against resolved `col_positions`.
+    #[must_use]
+    pub fn bind(batch: &'a RecordBatch, col_positions: &[Option<usize>]) -> Self {
+        let columns = col_positions
+            .iter()
+            .map(|pos_opt| match pos_opt {
+                Some(idx) => MysqlColumnReader::bind(batch.column(*idx).as_ref()),
+                None => MysqlColumnReader::Null,
+            })
+            .collect();
+        Self { columns }
+    }
+
+    /// Append one row's bound `mysql_async::Value` cells directly onto `out`.
+    #[inline]
+    pub fn push_row_values(&self, row_idx: usize, out: &mut Vec<Value>) {
+        for reader in &self.columns {
+            out.push(reader.read_value(row_idx));
+        }
+    }
+}
+
+/// Decode an Arrow IPC stream/file (or `VTBARROW`-prefixed shared-memory frame) into an [`ArrowFfiInput`].
+pub fn decode_arrow_ipc_to_ffi_input(ipc_or_vtbarrow: &[u8]) -> Result<ArrowFfiInput, MySQLError> {
     if ipc_or_vtbarrow.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ArrowFfiInput::from_batches(
+            Arc::new(Schema::empty()),
+            Vec::new(),
+        ));
     }
     let payload = if ipc_or_vtbarrow.starts_with(SHM_ARROW_MAGIC) {
         let header =
@@ -653,39 +970,74 @@ pub fn decode_arrow_ipc_to_mysql_rows(
         ipc_or_vtbarrow
     };
 
-    let reader = StreamReader::try_new(Cursor::new(payload), None)
-        .map_err(|e| MySQLError::protocol(format!("Invalid Arrow IPC stream: {e}")))?;
-    let schema = reader.schema();
-    let schema_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    if payload.starts_with(b"ARROW1") {
+        let reader = FileReader::try_new(Cursor::new(payload), None)
+            .map_err(|e| MySQLError::protocol(format!("Invalid Arrow IPC file: {e}")))?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| {
+                MySQLError::protocol(format!("Failed to decode Arrow RecordBatch: {e}"))
+            })?;
+            batches.push(batch);
+        }
+        Ok(ArrowFfiInput::from_batches(schema, batches))
+    } else {
+        let reader = StreamReader::try_new(Cursor::new(payload), None)
+            .map_err(|e| MySQLError::protocol(format!("Invalid Arrow IPC stream: {e}")))?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| {
+                MySQLError::protocol(format!("Failed to decode Arrow RecordBatch: {e}"))
+            })?;
+            batches.push(batch);
+        }
+        Ok(ArrowFfiInput::from_batches(schema, batches))
+    }
+}
 
-    let (target_cols, col_positions): (Vec<String>, Vec<Option<usize>>) =
-        if let Some(req) = requested_columns {
-            let positions = req
-                .iter()
-                .map(|c| schema_names.iter().position(|s| s == c))
-                .collect();
-            (req.to_vec(), positions)
-        } else {
-            let positions = (0..schema_names.len()).map(Some).collect();
-            (schema_names, positions)
-        };
+/// Resolve target MySQL column names and their positions in an Arrow `schema`.
+#[must_use]
+pub fn resolve_mysql_column_positions(
+    schema: &Schema,
+    requested_columns: Option<&[String]>,
+) -> (Vec<String>, Vec<Option<usize>>) {
+    let schema_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    if let Some(req) = requested_columns {
+        let positions = req
+            .iter()
+            .map(|c| schema_names.iter().position(|s| s == c))
+            .collect();
+        (req.to_vec(), positions)
+    } else {
+        let positions = (0..schema_names.len()).map(Some).collect();
+        (schema_names, positions)
+    }
+}
+
+/// Decode an Arrow IPC stream (or `VTBARROW`-prefixed shared-memory frame) into column names and
+/// rows of `mysql_async::Value`.
+pub fn decode_arrow_ipc_to_mysql_rows(
+    ipc_or_vtbarrow: &[u8],
+    requested_columns: Option<&[String]>,
+) -> Result<(Vec<String>, Vec<Vec<Value>>), MySQLError> {
+    if ipc_or_vtbarrow.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let input = decode_arrow_ipc_to_ffi_input(ipc_or_vtbarrow)?;
+    let schema = input.schema();
+    let (target_cols, col_positions) = resolve_mysql_column_positions(&schema, requested_columns);
 
     let mut out_rows = Vec::new();
-    for batch_res in reader {
+    for batch_res in input {
         let batch = batch_res.map_err(|e| {
             MySQLError::protocol(format!("Failed to decode Arrow RecordBatch: {e}"))
         })?;
-        let num_rows = batch.num_rows();
-        for row_idx in 0..num_rows {
+        let reader = MysqlBatchReader::bind(&batch, &col_positions);
+        for row_idx in 0..batch.num_rows() {
             let mut row = Vec::with_capacity(col_positions.len());
-            for pos_opt in &col_positions {
-                if let Some(col_idx) = pos_opt {
-                    let array = batch.column(*col_idx);
-                    row.push(extract_cell_from_arrow_array(array.as_ref(), row_idx));
-                } else {
-                    row.push(Value::NULL);
-                }
-            }
+            reader.push_row_values(row_idx, &mut row);
             out_rows.push(row);
         }
     }

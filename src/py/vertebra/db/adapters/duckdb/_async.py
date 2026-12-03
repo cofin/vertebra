@@ -20,6 +20,7 @@ from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
     _table_to_rows_and_cols,
+    is_arrow_bulk_input,
 )
 from vertebra.db.driver import AsyncDatabaseDriver
 from vertebra.utils.module_loader import ensure_module
@@ -532,7 +533,7 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
             await self._refresh_dynamic_secrets_async(force=True)
         client = self._require_client()
         schema = getattr(data, "schema", None)
-        if isinstance(data, ArrowCursor) or schema is not None or isinstance(data, (bytes, bytearray, memoryview)):
+        if is_arrow_bulk_input(data) or schema is not None:
             if schema is not None and col_list is None:
                 for field_name in getattr(schema, "names", ()):
                     validate_identifier(str(field_name), "column", allow_dots=False)

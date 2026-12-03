@@ -378,6 +378,19 @@ class SyncSpannerClient:
     ) -> SpannerCommitResult:
         """Commit a JSON-encoded list of Spanner mutations and return commit statistics."""
         ...
+    def load_from_arrow(
+        self,
+        table: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        mutation_mode: str = "insert_or_update",
+        transaction_tag: str | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> int:
+        """Stream an Arrow C Data Interface producer, capsule, or IPC buffer directly into Spanner mutations."""
+        ...
     def batch_write(
         self,
         mutation_groups_json: str,
@@ -526,6 +539,19 @@ class AsyncSpannerClient:
         max_commit_delay_ms: int | None = None,
     ) -> Awaitable[SpannerCommitResult]:
         """Commit a JSON-encoded list of Spanner mutations asynchronously."""
+        ...
+    def load_from_arrow(
+        self,
+        table: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        mutation_mode: str = "insert_or_update",
+        transaction_tag: str | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> Awaitable[int]:
+        """Asynchronously stream an Arrow C Data Interface producer, capsule, or IPC buffer into Spanner mutations."""
         ...
     def batch_write(
         self,

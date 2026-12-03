@@ -38,7 +38,7 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-shm", "broker", "codecs-pg", "dialer", "pyo3", "transport"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-pg", "dialer", "pyo3", "transport"] }
 x509-parser = { version = "=0.18.1", default-features = false }
 
 [build-dependencies]

@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 
 import vertebra.db.adapters.spanner as sp_pkg
@@ -53,6 +54,7 @@ from vertebra.db.adapters.spanner import (
     SyncSpannerDriver,
     SyncSpannerTransaction,
 )
+from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import DatabaseError, DataError, OperationalError
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, VertebraError, reset_dependency_cache
@@ -645,6 +647,40 @@ class FakeSpannerClient:
                 "retry_count": 0,
             }
 
+    def load_from_arrow(
+        self,
+        table: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        mutation_mode: str = "insert_or_update",
+        transaction_tag: str | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> int:
+        """Stream Arrow inputs into the in-memory test double via mutations."""
+        rows = SpannerCore.coerce_arrow_to_dicts(source)
+        if not rows:
+            return 0
+        cols = [str(c) for c in columns] if columns is not None else list(rows[0].keys())
+        values = [[r.get(c) for c in cols] for r in rows]
+        op = mutation_mode.strip().lower()
+        if op == "insert":
+            mut = Mutation.insert(table, cols, values)
+        elif op == "update":
+            mut = Mutation.update(table, cols, values)
+        elif op == "replace":
+            mut = Mutation.replace(table, cols, values)
+        else:
+            mut = Mutation.insert_or_update(table, cols, values)
+        self.apply_mutations(
+            encode_json([mut.to_dict()]),
+            transaction_tag=transaction_tag,
+            exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            max_commit_delay_ms=max_commit_delay_ms,
+        )
+        return len(rows)
+
     def batch_write(
         self,
         mutation_groups_json: str,
@@ -1099,6 +1135,28 @@ class FakeAsyncSpannerClient:
             transaction_tag,
             exclude_txn_from_change_streams,
             max_commit_delay_ms,
+        )
+
+    async def load_from_arrow(
+        self,
+        table: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        mutation_mode: str = "insert_or_update",
+        transaction_tag: str | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> int:
+        """Stream Arrow inputs asynchronously against the backing sync client."""
+        return self._sync_client.load_from_arrow(
+            table,
+            source,
+            columns=columns,
+            mutation_mode=mutation_mode,
+            transaction_tag=transaction_tag,
+            exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            max_commit_delay_ms=max_commit_delay_ms,
         )
 
     async def batch_write(
@@ -2261,6 +2319,28 @@ def test_sync_spanner_driver_close_invokes_client_close_and_clears_state(
             _ = (mutations_json, transaction_tag, exclude_txn_from_change_streams, max_commit_delay_ms)
             return {}
 
+        def load_from_arrow(
+            self,
+            table: str,
+            source: Any,
+            *,
+            columns: Sequence[str] | None = None,
+            mutation_mode: str = "insert_or_update",
+            transaction_tag: str | None = None,
+            exclude_txn_from_change_streams: bool = False,
+            max_commit_delay_ms: int | None = None,
+        ) -> int:
+            _ = (
+                table,
+                source,
+                columns,
+                mutation_mode,
+                transaction_tag,
+                exclude_txn_from_change_streams,
+                max_commit_delay_ms,
+            )
+            return 0
+
         def batch_write(
             self,
             mutation_groups_json: str,
@@ -2428,6 +2508,28 @@ async def test_async_spanner_driver_close_invokes_and_awaits_client_close(
         ) -> dict[str, Any]:
             _ = (mutations_json, transaction_tag, exclude_txn_from_change_streams, max_commit_delay_ms)
             return {}
+
+        async def load_from_arrow(
+            self,
+            table: str,
+            source: Any,
+            *,
+            columns: Sequence[str] | None = None,
+            mutation_mode: str = "insert_or_update",
+            transaction_tag: str | None = None,
+            exclude_txn_from_change_streams: bool = False,
+            max_commit_delay_ms: int | None = None,
+        ) -> int:
+            _ = (
+                table,
+                source,
+                columns,
+                mutation_mode,
+                transaction_tag,
+                exclude_txn_from_change_streams,
+                max_commit_delay_ms,
+            )
+            return 0
 
         async def batch_write(
             self,
@@ -2601,6 +2703,7 @@ class _SpannerWireState:
         self.lock = threading.Lock()
         self.sql_requests: list[Any] = []
         self.batch_dml_requests: list[Any] = []
+        self.commit_requests: list[Any] = []
         self.ddl_requests: list[list[str]] = []
         self.rpc_count: int = 0
         self.delay_event: threading.Event | None = None
@@ -2637,9 +2740,12 @@ class _SpannerWireState:
         return bytes(pb.Transaction.serialize(pb.Transaction(id=b"tx-wire-1")))
 
     def _commit(self, request_bytes: bytes, context: Any) -> bytes:
-        _ = (request_bytes, context)
+        _ = context
         self._record_rpc()
         pb = self._spanner_pb
+        req = pb.CommitRequest.deserialize(request_bytes)
+        with self.lock:
+            self.commit_requests.append(req)
         resp = pb.CommitResponse(commit_timestamp=self._timestamp_pb2.Timestamp(seconds=1_700_000_000))
         return bytes(pb.CommitResponse.serialize(resp))
 
@@ -3452,3 +3558,68 @@ async def test_async_spanner_driver_on_native_cursor_matrix() -> None:
             assert cache_stats.hits == 0
         finally:
             await driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("source_kind", ["table", "reader", "stream_capsule", "arrow_cursor"])
+async def test_spanner_load_from_arrow_routes_c_data_interface_and_wire_commit(source_kind: str) -> None:
+    """Verify sync and async Spanner load_from_arrow stream Arrow C Data Interface inputs natively."""
+    base_table = pa.table(
+        {
+            "metric_id": pa.array([101, 102], type=pa.int64()),
+            "label": pa.array(["cpu", "mem"], type=pa.string()),
+        }
+    )
+
+    def _make_source() -> Any:
+        if source_kind == "table":
+            return base_table
+        if source_kind == "reader":
+            return pa.RecordBatchReader.from_batches(base_table.schema, base_table.to_batches())
+        if source_kind == "stream_capsule":
+            return base_table.__arrow_c_stream__()
+        return ArrowCursor.from_rows([(101, "cpu"), (102, "mem")], columns=("metric_id", "label"))
+
+    cfg = SpannerConfig(project_id="p", instance_id="i", database_id="d")
+    fake_sync = FakeSpannerClient()
+    sync_driver = SyncSpannerDriver(cfg, client=fake_sync)
+    sync_driver.update_ddl(
+        ["CREATE TABLE metrics (metric_id INT64 NOT NULL, label STRING(64)) PRIMARY KEY (metric_id)"]
+    )
+    assert sync_driver.load_from_arrow("metrics", _make_source(), columns=("metric_id", "label"), upsert=True) == 2
+    assert sync_driver.select("SELECT metric_id, label FROM metrics ORDER BY metric_id") == [
+        {"metric_id": 101, "label": "cpu"},
+        {"metric_id": 102, "label": "mem"},
+    ]
+
+    fake_async = FakeAsyncSpannerClient()
+    async_driver = AsyncSpannerDriver(cfg, client=fake_async)
+    await async_driver.update_ddl(
+        ["CREATE TABLE metrics (metric_id INT64 NOT NULL, label STRING(64)) PRIMARY KEY (metric_id)"]
+    )
+    assert (
+        await async_driver.load_from_arrow("metrics", _make_source(), columns=("metric_id", "label"), upsert=False) == 2
+    )
+    assert await async_driver.select("SELECT metric_id, label FROM metrics ORDER BY metric_id") == [
+        {"metric_id": 101, "label": "cpu"},
+        {"metric_id": 102, "label": "mem"},
+    ]
+
+    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
+        wire_cfg = SpannerConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        wire_driver = SyncSpannerDriver(wire_cfg)
+        try:
+            assert wire_driver.load_from_arrow("metrics", _make_source(), columns=("metric_id", "label")) == 2
+            assert len(handler.commit_requests) == 1
+            mutations = handler.commit_requests[0].mutations
+            assert len(mutations) == 2
+            assert mutations[0].insert_or_update.table == "metrics"
+            assert list(mutations[0].insert_or_update.columns) == ["metric_id", "label"]
+        finally:
+            wire_driver.close()

@@ -332,9 +332,11 @@ class ObjectStoreStaging:
     def _coerce_arrow_result(cls, res: Any, *, format: str) -> ArrowCursor:
         if isinstance(res, ArrowCursor):
             return res
+        if hasattr(res, "shm_name") and hasattr(res, "byte_len") and hasattr(res, "buffer_view"):
+            return ArrowCursor(res)
         if isinstance(res, (bytes, bytearray, memoryview)):
             return cls._deserialize_bytes(bytes(res), format=format)
-        return ArrowCursor(bytes(write_arrow_shm(res)))
+        return ArrowCursor(write_arrow_shm(res), used_shm=True)
 
     @classmethod
     def _serialize_cursor(
@@ -384,7 +386,7 @@ class ObjectStoreStaging:
             if pa is not None and pq is not None:
                 tbl = pq.read_table(pa.py_buffer(payload))
                 ipc_view = write_arrow_shm(tbl)
-                return ArrowCursor(bytes(ipc_view))
+                return ArrowCursor(ipc_view, used_shm=True)
         if fmt in {"json", "jsonl", "ndjson"}:
             lines = [ln.strip() for ln in payload.decode("utf-8", errors="replace").splitlines() if ln.strip()]
             dicts = [decode_json(ln) for ln in lines]

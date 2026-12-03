@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple, cast
 
 import msgspec
+import pyarrow as pa
 import pytest
 
 import vertebra.db.dbapi as dbapi_pkg
@@ -28,6 +29,7 @@ from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQL
 from vertebra.db.adapters.sqlite import _async as sqlite_async_mod
 from vertebra.db.adapters.sqlite import _sync as sqlite_sync_mod
 from vertebra.db.adapters.sqlite import driver as sqlite_driver_mod
+from vertebra.db.arrow import ArrowCursor
 
 
 def test_execute_returning_commits_affected_rows(tmp_path: Path) -> None:
@@ -2080,3 +2082,70 @@ async def test_lazy_begin_raw_sql_transaction_control_syncs_in_transaction() -> 
         assert await driver.execute_tuples("SELECT id, val FROM items ORDER BY id") == [(1, 100)]
     finally:
         await driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "source_kind",
+    ["table", "record_batch", "reader", "stream_capsule", "array_capsule", "arrow_cursor", "ipc_bytes"],
+)
+async def test_sqlite_load_from_arrow_streams_c_data_interface_and_nested_savepoints(
+    source_kind: str,
+) -> None:
+    """Verify sync and async SQLite load_from_arrow stream Arrow C Data Interface inputs with projection and savepoints."""
+    base_table = pa.table(
+        {
+            "id": pa.array([10, 20, 30], type=pa.int64()),
+            "label": pa.array(["one", None, "three"], type=pa.string()),
+            "ignored": pa.array([99, 98, 97], type=pa.int64()),
+        }
+    )
+
+    def _make_source() -> Any:
+        if source_kind == "table":
+            return base_table
+        if source_kind == "record_batch":
+            return base_table.to_batches()[0]
+        if source_kind == "reader":
+            return pa.RecordBatchReader.from_batches(base_table.schema, base_table.to_batches())
+        if source_kind == "stream_capsule":
+            return base_table.__arrow_c_stream__()
+        if source_kind == "array_capsule":
+            return base_table.to_batches()[0].__arrow_c_array__()
+        if source_kind == "arrow_cursor":
+            return ArrowCursor.from_rows(
+                [(10, "one", 99), (20, None, 98), (30, "three", 97)],
+                columns=("id", "label", "ignored"),
+            )
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, base_table.schema) as writer:
+            writer.write_table(base_table)
+        return sink.getvalue().to_pybytes()
+
+    sync_driver = SyncSQLiteDriver()
+    try:
+        sync_driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        assert sync_driver.load_from_arrow("items", _make_source(), columns=("id", "label")) == 3
+        assert sync_driver.execute_tuples("SELECT id, label FROM items ORDER BY id") == [
+            (10, "one"),
+            (20, None),
+            (30, "three"),
+        ]
+        with sync_driver.transaction():
+            sync_driver.execute("CREATE TEMP TABLE temp_items (id INTEGER, label TEXT)")
+            assert sync_driver.load_from_arrow("temp_items", _make_source(), columns=("id", "label")) == 3
+            assert sync_driver.select_value("SELECT count(*) FROM temp_items") == 3
+    finally:
+        sync_driver.close()
+
+    async_driver = AsyncSQLiteDriver()
+    try:
+        await async_driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        assert await async_driver.load_from_arrow("items", _make_source(), columns=("id", "label")) == 3
+        assert await async_driver.execute_tuples("SELECT id, label FROM items ORDER BY id") == [
+            (10, "one"),
+            (20, None),
+            (30, "three"),
+        ]
+    finally:
+        await async_driver.close()

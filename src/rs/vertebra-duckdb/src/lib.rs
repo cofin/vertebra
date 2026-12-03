@@ -31,6 +31,9 @@ use vertebra_core::broker::DIALECT_TAG_DUCKDB;
 use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
 use vertebra_core::text::classify_sql_statement;
+use vertebra_db::arrow_ffi::{
+    ArrowFfiInput, project_record_batch, resolve_column_indices, try_extract_arrow_ffi,
+};
 use vertebra_db::arrow_shm::{
     ACTIVE_ARROW_SHM_REGIONS, ShmArrowFrameHeader, ShmArrowStreamWriter, release_shm_arrow_frame,
 };
@@ -157,11 +160,28 @@ pub struct ShmArrowPayload {
 }
 
 /// Bulk ingestion payload accepted by `load_from_arrow`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum BulkLoadSource {
+    /// Streaming Arrow C Data / C Stream Interface input.
+    ArrowStream(ArrowFfiInput),
     /// Encapsulated Arrow IPC stream or file bytes.
     ArrowIpc(Vec<u8>),
     /// Row-oriented fallback values (`(column_names, rows)`).
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<DuckValue>>,
+    },
+}
+
+/// Cloneable transaction-journal representation of a completed `load_from_arrow` operation
+/// used solely for savepoint rollback replay.
+#[derive(Clone, Debug)]
+enum TxBulkLoadSource {
+    ArrowBatches {
+        schema: Arc<Schema>,
+        batches: Arc<Vec<RecordBatch>>,
+    },
+    ArrowIpc(Vec<u8>),
     Rows {
         columns: Vec<String>,
         rows: Vec<Vec<DuckValue>>,
@@ -273,7 +293,7 @@ enum TxLogOp {
     },
     LoadArrow {
         table: String,
-        source: BulkLoadSource,
+        source: TxBulkLoadSource,
         columns: Option<Vec<String>>,
         create_if_missing: bool,
     },
@@ -962,26 +982,29 @@ impl DuckDBInner {
                 "Cannot bulk load in read-only mode".to_string(),
             ));
         }
-        let log_table = table.clone();
-        let log_source = source.clone();
-        let log_cols = columns.clone();
+        let record_tx = self.in_transaction.load(Ordering::Acquire);
+        let log_table = if record_tx { Some(table.clone()) } else { None };
+        let log_cols = if record_tx { columns.clone() } else { None };
         let flag_for_worker = Arc::clone(cancel_flag);
-        let loaded = self.run_on_pool(false, cancel_flag, move |conn| {
+        let (loaded, tx_source) = self.run_on_pool(false, cancel_flag, move |conn| {
             load_arrow_on_conn(
                 conn,
                 &table,
                 source,
                 columns.as_deref(),
                 create_if_missing,
+                record_tx,
                 &flag_for_worker,
             )
         })?;
-        self.record_tx_op(TxLogOp::LoadArrow {
-            table: log_table,
-            source: log_source,
-            columns: log_cols,
-            create_if_missing,
-        });
+        if let (Some(table_for_log), Some(source_for_log)) = (log_table, tx_source) {
+            self.record_tx_op(TxLogOp::LoadArrow {
+                table: table_for_log,
+                source: source_for_log,
+                columns: log_cols,
+                create_if_missing,
+            });
+        }
         Ok(loaded)
     }
 
@@ -1150,12 +1173,29 @@ impl DuckDBInner {
                         columns,
                         create_if_missing,
                     } => {
-                        load_arrow_on_conn(
+                        let replay_source = match source {
+                            TxBulkLoadSource::ArrowBatches { schema, batches } => {
+                                BulkLoadSource::ArrowStream(ArrowFfiInput::from_batches(
+                                    schema,
+                                    (*batches).clone(),
+                                ))
+                            }
+                            TxBulkLoadSource::ArrowIpc(bytes) => BulkLoadSource::ArrowIpc(bytes),
+                            TxBulkLoadSource::Rows {
+                                columns: cols,
+                                rows,
+                            } => BulkLoadSource::Rows {
+                                columns: cols,
+                                rows,
+                            },
+                        };
+                        let _ = load_arrow_on_conn(
                             conn,
                             &table,
-                            source,
+                            replay_source,
                             columns.as_deref(),
                             create_if_missing,
+                            false,
                             &flag_for_worker,
                         )?;
                     }
@@ -1924,23 +1964,89 @@ fn parse_arrow_ipc_batches(
     }
 }
 
-fn project_batch_columns(
-    batch: &RecordBatch,
-    target_columns: &[String],
-) -> Result<RecordBatch, DuckDBClientError> {
-    let schema = batch.schema();
-    let mut indices = Vec::with_capacity(target_columns.len());
-    for col in target_columns {
-        let idx = schema.index_of(col).map_err(|_| {
-            DuckDBClientError::Programming(format!(
-                "Arrow RecordBatch does not contain requested column {col:?}"
-            ))
-        })?;
-        indices.push(idx);
+#[allow(clippy::too_many_arguments)]
+fn load_arrow_stream_on_conn(
+    conn: &mut Connection,
+    catalog_opt: Option<&str>,
+    schema_opt: Option<&str>,
+    table_name: &str,
+    quoted_table: &str,
+    input: ArrowFfiInput,
+    columns: Option<&[String]>,
+    create_if_missing: bool,
+    capture_batches: bool,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(i64, Option<TxBulkLoadSource>), DuckDBClientError> {
+    let schema = input.schema();
+    let (effective_col_names, col_indices) =
+        resolve_column_indices(&schema, columns).map_err(DuckDBClientError::Programming)?;
+    let effective_fields: Vec<Field> = col_indices
+        .iter()
+        .map(|&idx| schema.field(idx).clone())
+        .collect();
+
+    if create_if_missing && !effective_fields.is_empty() {
+        let col_defs = effective_fields
+            .iter()
+            .map(|f| {
+                let clean_col = f.name().replace('"', "\"\"");
+                let sql_ty = arrow_type_to_duckdb_ddl(f.data_type());
+                format!("\"{clean_col}\" {sql_ty}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ddl = format!("CREATE TABLE IF NOT EXISTS {quoted_table} ({col_defs})");
+        conn.execute_batch(&ddl)
+            .map_err(DuckDBClientError::from_duckdb)?;
     }
-    batch
-        .project(&indices)
-        .map_err(|e| DuckDBClientError::Data(format!("Failed to project Arrow batch: {e}")))
+
+    let col_refs: Vec<&str> = effective_col_names.iter().map(String::as_str).collect();
+    let mut appender = open_table_appender(
+        conn,
+        catalog_opt,
+        schema_opt,
+        table_name,
+        if columns.is_some() {
+            Some(col_refs.as_slice())
+        } else {
+            None
+        },
+    )?;
+
+    let mut total_rows: i64 = 0;
+    let mut captured: Option<Vec<RecordBatch>> = capture_batches.then(Vec::new);
+    for batch_res in input {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB bulk load interrupted".to_string(),
+            ));
+        }
+        let batch = batch_res
+            .map_err(|e| DuckDBClientError::Data(format!("Invalid Arrow stream batch: {e}")))?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        if let Some(ref mut replay) = captured {
+            replay.push(batch.clone());
+        }
+        let projected = if columns.is_some() {
+            project_record_batch(&batch, &col_indices).map_err(|e| {
+                DuckDBClientError::Data(format!("Failed to project Arrow batch: {e}"))
+            })?
+        } else {
+            batch
+        };
+        total_rows += i64::try_from(projected.num_rows()).unwrap_or(0);
+        appender
+            .append_record_batch(projected)
+            .map_err(DuckDBClientError::from_duckdb)?;
+    }
+    appender.flush().map_err(DuckDBClientError::from_duckdb)?;
+    let tx_source = captured.map(|batches| TxBulkLoadSource::ArrowBatches {
+        schema,
+        batches: Arc::new(batches),
+    });
+    Ok((total_rows, tx_source))
 }
 
 fn load_arrow_on_conn(
@@ -1949,78 +2055,41 @@ fn load_arrow_on_conn(
     source: BulkLoadSource,
     columns: Option<&[String]>,
     create_if_missing: bool,
+    capture_for_tx: bool,
     cancel_flag: &Arc<AtomicBool>,
-) -> Result<i64, DuckDBClientError> {
+) -> Result<(i64, Option<TxBulkLoadSource>), DuckDBClientError> {
     let (catalog_opt, schema_opt, table_name, quoted_table) = quote_qualified_table(table)?;
 
     match source {
+        BulkLoadSource::ArrowStream(input) => load_arrow_stream_on_conn(
+            conn,
+            catalog_opt.as_deref(),
+            schema_opt.as_deref(),
+            &table_name,
+            &quoted_table,
+            input,
+            columns,
+            create_if_missing,
+            capture_for_tx,
+            cancel_flag,
+        ),
         BulkLoadSource::ArrowIpc(ipc_bytes) => {
             let (schema, batches) = parse_arrow_ipc_batches(&ipc_bytes)?;
-            let effective_fields: Vec<Field> = if let Some(cols) = columns {
-                let mut fields = Vec::with_capacity(cols.len());
-                for col in cols {
-                    let f = schema.field_with_name(col).map_err(|_| {
-                        DuckDBClientError::Programming(format!(
-                            "Arrow schema does not contain column {col:?}"
-                        ))
-                    })?;
-                    fields.push(f.clone());
-                }
-                fields
-            } else {
-                schema.fields().iter().map(|f| (**f).clone()).collect()
-            };
-
-            if create_if_missing && !effective_fields.is_empty() {
-                let col_defs = effective_fields
-                    .iter()
-                    .map(|f| {
-                        let clean_col = f.name().replace('"', "\"\"");
-                        let sql_ty = arrow_type_to_duckdb_ddl(f.data_type());
-                        format!("\"{clean_col}\" {sql_ty}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let ddl = format!("CREATE TABLE IF NOT EXISTS {quoted_table} ({col_defs})");
-                conn.execute_batch(&ddl)
-                    .map_err(DuckDBClientError::from_duckdb)?;
-            }
-
-            let col_names: Vec<&str> = effective_fields.iter().map(|f| f.name().as_str()).collect();
-            let mut appender = open_table_appender(
+            let input = ArrowFfiInput::from_batches(schema, batches);
+            let (total_rows, _) = load_arrow_stream_on_conn(
                 conn,
                 catalog_opt.as_deref(),
                 schema_opt.as_deref(),
                 &table_name,
-                if columns.is_some() {
-                    Some(col_names.as_slice())
-                } else {
-                    None
-                },
+                &quoted_table,
+                input,
+                columns,
+                create_if_missing,
+                false,
+                cancel_flag,
             )?;
-
-            let mut total_rows: i64 = 0;
-            for batch in batches {
-                if cancel_flag.load(Ordering::Acquire) {
-                    return Err(DuckDBClientError::QueryTimeout(
-                        "DuckDB bulk load interrupted".to_string(),
-                    ));
-                }
-                if batch.num_rows() == 0 {
-                    continue;
-                }
-                let projected = if let Some(cols) = columns {
-                    project_batch_columns(&batch, cols)?
-                } else {
-                    batch
-                };
-                total_rows += i64::try_from(projected.num_rows()).unwrap_or(0);
-                appender
-                    .append_record_batch(projected)
-                    .map_err(DuckDBClientError::from_duckdb)?;
-            }
-            appender.flush().map_err(DuckDBClientError::from_duckdb)?;
-            Ok(total_rows)
+            let tx_source = capture_for_tx.then_some(TxBulkLoadSource::ArrowIpc(ipc_bytes));
+            Ok((total_rows, tx_source))
         }
         BulkLoadSource::Rows {
             columns: row_cols,
@@ -2029,7 +2098,7 @@ fn load_arrow_on_conn(
             let active_cols: Vec<String> = if let Some(cols) = columns {
                 cols.to_vec()
             } else {
-                row_cols
+                row_cols.clone()
             };
             if create_if_missing && !active_cols.is_empty() {
                 let col_defs = active_cols
@@ -2050,7 +2119,11 @@ fn load_arrow_on_conn(
                     .map_err(DuckDBClientError::from_duckdb)?;
             }
             if rows.is_empty() || active_cols.is_empty() {
-                return Ok(0);
+                let tx_source = capture_for_tx.then_some(TxBulkLoadSource::Rows {
+                    columns: row_cols,
+                    rows,
+                });
+                return Ok((0, tx_source));
             }
             let quoted_cols = active_cols
                 .iter()
@@ -2074,7 +2147,11 @@ fn load_arrow_on_conn(
                     .map_err(DuckDBClientError::from_duckdb)?;
                 count += 1;
             }
-            Ok(count)
+            let tx_source = capture_for_tx.then_some(TxBulkLoadSource::Rows {
+                columns: row_cols,
+                rows,
+            });
+            Ok((count, tx_source))
         }
     }
 }
@@ -2355,6 +2432,11 @@ fn extract_bulk_load_source(
     source: &Bound<'_, PyAny>,
     columns: Option<&[String]>,
 ) -> Result<BulkLoadSource, DuckDBClientError> {
+    if let Some(ffi_input) =
+        try_extract_arrow_ffi(py, source).map_err(|e| DuckDBClientError::Data(e.to_string()))?
+    {
+        return Ok(BulkLoadSource::ArrowStream(ffi_input));
+    }
     if let Ok(b) = source.cast::<PyBytes>() {
         return Ok(BulkLoadSource::ArrowIpc(b.as_bytes().to_vec()));
     }
@@ -4394,5 +4476,101 @@ empty_proxy = types.MappingProxyType({})
                 other => panic!("expected InvalidInput for integer 5, got {other:?}"),
             }
         });
+    }
+
+    #[test]
+    fn test_load_arrow_ffi_stream_and_savepoint_replay() {
+        use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
+        use arrow_array::{Int64Array, RecordBatchIterator, RecordBatchReader, StringArray};
+
+        let inner = DuckDBInner::open(
+            ":memory:",
+            false,
+            1,
+            None,
+            Some(1),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("open duckdb");
+        let cancel = Arc::new(AtomicBool::new(false));
+        inner
+            .execute_sql(
+                "CREATE TABLE ffi_items (id BIGINT, label VARCHAR)".to_string(),
+                BoundParams::Empty,
+                &cancel,
+            )
+            .expect("create table");
+
+        let make_stream = |ids: Vec<i64>, labels: Vec<&str>| -> ArrowFfiInput {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("label", DataType::Utf8, false),
+                Field::new("id", DataType::Int64, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(labels)),
+                    Arc::new(Int64Array::from(ids)),
+                ],
+            )
+            .expect("batch");
+            let reader: Box<dyn RecordBatchReader + Send> =
+                Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+            let mut ffi_stream = FFI_ArrowArrayStream::new(reader);
+            // SAFETY: freshly constructed FFI_ArrowArrayStream.
+            let stream_reader = unsafe { RecordBatchStreamReader::from_raw(&raw mut ffi_stream) }
+                .expect("stream reader");
+            ArrowFfiInput::from_stream(stream_reader)
+        };
+
+        inner.begin_tx(&cancel).expect("begin");
+        let n1 = inner
+            .load_arrow_bulk(
+                "ffi_items".to_string(),
+                BulkLoadSource::ArrowStream(make_stream(vec![1, 2], vec!["a", "b"])),
+                Some(vec!["id".to_string(), "label".to_string()]),
+                false,
+                &cancel,
+            )
+            .expect("first ffi load");
+        assert_eq!(n1, 2);
+
+        inner.savepoint_tx("sp1").expect("savepoint");
+        let n2 = inner
+            .load_arrow_bulk(
+                "ffi_items".to_string(),
+                BulkLoadSource::ArrowStream(make_stream(vec![3], vec!["c"])),
+                Some(vec!["id".to_string(), "label".to_string()]),
+                false,
+                &cancel,
+            )
+            .expect("second ffi load");
+        assert_eq!(n2, 1);
+
+        inner
+            .rollback_to_savepoint_tx("sp1", &cancel)
+            .expect("rollback savepoint");
+        inner.commit_tx(&cancel).expect("commit");
+
+        let res = inner
+            .query_sql(
+                "SELECT id, label FROM ffi_items ORDER BY id".to_string(),
+                BoundParams::Empty,
+                &cancel,
+            )
+            .expect("query");
+        assert_eq!(
+            res.rows,
+            vec![
+                vec![DuckValue::BigInt(1), DuckValue::Text("a".to_string())],
+                vec![DuckValue::BigInt(2), DuckValue::Text("b".to_string())],
+            ]
+        );
     }
 }

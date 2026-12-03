@@ -107,8 +107,14 @@ class SyncSQLiteClient:
         """Stream query results into an ArrowCursor backed by VTBARROW shared memory."""
         ...
 
-    def load_from_arrow(self, table_name: str, arrow_ipc_bytes: bytes) -> int:
-        """Ingest Arrow IPC stream bytes into a database table."""
+    def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> int:
+        """Ingest an Arrow C Data Interface source, PyCapsule, or IPC/VTBARROW bytes into a database table."""
         ...
 
     def backup_to(
@@ -319,8 +325,14 @@ class AsyncSQLiteClient:
         """Stream query results asynchronously into an ArrowCursor."""
         ...
 
-    def load_from_arrow(self, table_name: str, arrow_ipc_bytes: bytes) -> Awaitable[int]:
-        """Ingest Arrow IPC stream bytes into a database table asynchronously."""
+    def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> Awaitable[int]:
+        """Ingest an Arrow C Data Interface source, PyCapsule, or IPC/VTBARROW bytes asynchronously."""
         ...
 
     def backup_to(

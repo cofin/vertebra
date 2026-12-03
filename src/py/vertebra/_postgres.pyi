@@ -202,12 +202,23 @@ class SyncPostgresClient:
     def copy_from_arrow(
         self,
         table_name: str,
-        first_batch_ipc: Buffer,
+        first_batch_ipc: Any,
         *,
         columns: Sequence[str] | None = None,
         schema_name: str | None = None,
     ) -> SyncPostgresCopyIn:
-        """Validate schema against pg_catalog and open a binary COPY ... FROM STDIN stream seeded with first_batch_ipc."""
+        """Validate schema against pg_catalog and open a binary COPY ... FROM STDIN stream seeded with an Arrow C array/stream or IPC buffer."""
+        ...
+
+    def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        schema_name: str | None = None,
+    ) -> int:
+        """Stream an Arrow C Data Interface source or IPC buffer directly into PostgreSQL binary COPY and return the inserted row count."""
         ...
 
     def pipeline_begin(self) -> int:
@@ -526,12 +537,23 @@ class AsyncPostgresClient:
     def copy_from_arrow(
         self,
         table_name: str,
-        first_batch_ipc: Buffer,
+        first_batch_ipc: Any,
         *,
         columns: Sequence[str] | None = None,
         schema_name: str | None = None,
     ) -> Awaitable[AsyncPostgresCopyIn]:
-        """Validate schema against pg_catalog and open an async binary COPY ... FROM STDIN stream seeded with first_batch_ipc."""
+        """Validate schema against pg_catalog and open an async binary COPY ... FROM STDIN stream seeded with an Arrow C array/stream or IPC buffer."""
+        ...
+
+    def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        schema_name: str | None = None,
+    ) -> Awaitable[int]:
+        """Asynchronously stream an Arrow C Data Interface source or IPC buffer directly into PostgreSQL binary COPY and resolve the inserted row count."""
         ...
 
     def pipeline_begin(self) -> Awaitable[int]:
@@ -1119,6 +1141,10 @@ class SyncPostgresCopyIn:
         """Encode and flush a bounded (<= 16 MiB) Arrow IPC stream chunk."""
         ...
 
+    def write_arrow(self, batch: Any) -> None:
+        """Encode and flush an Arrow C Data Interface array/stream or IPC buffer directly."""
+        ...
+
     def finish(self) -> int:
         """Emit the binary trailer and CopyDone and return the inserted row count."""
         ...
@@ -1183,6 +1209,10 @@ class AsyncPostgresCopyIn:
 
     def write_arrow_ipc(self, batch_ipc: Buffer) -> Awaitable[None]:
         """Asynchronously encode and flush a bounded (<= 16 MiB) Arrow IPC stream chunk."""
+        ...
+
+    def write_arrow(self, batch: Any) -> Awaitable[None]:
+        """Asynchronously encode and flush an Arrow C Data Interface array/stream or IPC buffer directly."""
         ...
 
     def finish(self) -> Awaitable[int]:

@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
 use futures::future::try_join_all;
 use google_cloud_longrunning::model::operation::Result as OperationResult;
 use google_cloud_spanner::batch::BatchDml;
 use google_cloud_spanner::channel_pool::StaticChannelPoolConfig;
 use google_cloud_spanner::client::{DatabaseAdmin, DatabaseClient, Spanner, SpannerBuilderExt};
 use google_cloud_spanner::model as spanner_model;
-use google_cloud_spanner::mutation::MutationGroup;
+use google_cloud_spanner::mutation::{Mutation as OfficialMutation, MutationGroup};
 use google_cloud_spanner::omni::TlsConfig;
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::Statement;
@@ -22,6 +23,9 @@ use tokio::sync::{OnceCell, RwLock};
 use tonic::transport::Channel;
 use url::Url;
 use vertebra_core::gcp_auth::GcpTokenCache;
+use vertebra_db::arrow_ffi::{
+    ArrowFfiInput, project_record_batch, resolve_column_indices, unpack_dictionary_batch,
+};
 use vertebra_db::gcp::{GcpErrorInfo, install_rustls_ring_provider, official_credentials};
 
 pub use crate::arrow_ipc::*;
@@ -923,6 +927,167 @@ impl SpannerClient {
         }
         let resp = tx_builder.build().write(official_mutations).await?;
         commit_result(&resp)
+    }
+
+    /// Stream Arrow record batches directly from an [`ArrowFfiInput`] into chunked write-only
+    /// Cloud Spanner mutation commits without Python dict or JSON intermediates.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_from_arrow(
+        &self,
+        table: &str,
+        input: ArrowFfiInput,
+        columns: Option<Vec<String>>,
+        mutation_mode: &str,
+        transaction_tag: Option<&str>,
+        exclude_txn_from_change_streams: bool,
+        max_commit_delay_ms: Option<u64>,
+    ) -> Result<u64, SpannerError> {
+        self.ensure_open()?;
+        let table = table.trim();
+        if table.is_empty() {
+            return Err(SpannerError::InvalidArgument(
+                "table name must not be empty".to_string(),
+            ));
+        }
+        let mode = SpannerMutationMode::from_str_mode(mutation_mode)?;
+
+        let mut col_indices: Option<Vec<usize>> = None;
+        let mut target_cols: Vec<String> = Vec::new();
+        let mut pending: Vec<OfficialMutation> = Vec::new();
+        let mut rows_per_commit: usize = DEFAULT_SPANNER_ARROW_MAX_CELLS_PER_COMMIT;
+        let mut total_rows = 0u64;
+
+        let process_batch = |raw_batch: RecordBatch,
+                             col_indices: &mut Option<Vec<usize>>,
+                             target_cols: &mut Vec<String>,
+                             rows_per_commit: &mut usize|
+         -> Result<Vec<OfficialMutation>, SpannerError> {
+            if target_cols.is_empty() {
+                if let Some(ref cols) = columns {
+                    let (names, indices) =
+                        resolve_column_indices(raw_batch.schema_ref(), Some(cols))
+                            .map_err(SpannerError::InvalidArgument)?;
+                    *target_cols = names;
+                    *col_indices = Some(indices);
+                } else {
+                    *target_cols = raw_batch
+                        .schema_ref()
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().clone())
+                        .collect();
+                }
+                if target_cols.is_empty() {
+                    return Err(SpannerError::InvalidArgument(
+                        "Arrow input has no columns to load".to_string(),
+                    ));
+                }
+                *rows_per_commit =
+                    (DEFAULT_SPANNER_ARROW_MAX_CELLS_PER_COMMIT / target_cols.len()).max(1);
+            }
+            if raw_batch.num_rows() == 0 {
+                return Ok(Vec::new());
+            }
+            let projected = match col_indices.as_deref() {
+                Some(indices) => project_record_batch(&raw_batch, indices)
+                    .map_err(|e| SpannerError::InvalidArgument(e.to_string()))?,
+                None => raw_batch,
+            };
+            let batch = unpack_dictionary_batch(&projected)
+                .map_err(|e| SpannerError::InvalidArgument(e.to_string()))?;
+            let encoders = bind_spanner_batch_encoders(&batch, target_cols)?;
+            let mut batch_muts = Vec::with_capacity(batch.num_rows());
+            for row_idx in 0..batch.num_rows() {
+                batch_muts.push(build_spanner_mutation_row(
+                    mode,
+                    table,
+                    target_cols,
+                    &encoders,
+                    row_idx,
+                )?);
+            }
+            Ok(batch_muts)
+        };
+
+        if matches!(input, ArrowFfiInput::Stream(_)) {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, String>>(2);
+            let producer = tokio::task::spawn_blocking(move || {
+                for item in input {
+                    let msg = item.map_err(|e| format!("Arrow C Data Interface stream error: {e}"));
+                    if tx.blocking_send(msg).is_err() {
+                        break;
+                    }
+                }
+            });
+            while let Some(item) = rx.recv().await {
+                let raw_batch = item.map_err(SpannerError::InvalidArgument)?;
+                let mut batch_muts = process_batch(
+                    raw_batch,
+                    &mut col_indices,
+                    &mut target_cols,
+                    &mut rows_per_commit,
+                )?;
+                for mut_item in batch_muts.drain(..) {
+                    pending.push(mut_item);
+                    if pending.len() >= rows_per_commit {
+                        let chunk = std::mem::take(&mut pending);
+                        let chunk_rows = chunk.len() as u64;
+                        self.commit_official_mutations(
+                            chunk,
+                            transaction_tag,
+                            exclude_txn_from_change_streams,
+                            max_commit_delay_ms,
+                        )
+                        .await?;
+                        total_rows += chunk_rows;
+                    }
+                }
+            }
+            let _ = producer.await;
+        } else {
+            for item in input {
+                let raw_batch = item.map_err(|e| {
+                    SpannerError::InvalidArgument(format!(
+                        "Arrow C Data Interface batch error: {e}"
+                    ))
+                })?;
+                let mut batch_muts = process_batch(
+                    raw_batch,
+                    &mut col_indices,
+                    &mut target_cols,
+                    &mut rows_per_commit,
+                )?;
+                for mut_item in batch_muts.drain(..) {
+                    pending.push(mut_item);
+                    if pending.len() >= rows_per_commit {
+                        let chunk = std::mem::take(&mut pending);
+                        let chunk_rows = chunk.len() as u64;
+                        self.commit_official_mutations(
+                            chunk,
+                            transaction_tag,
+                            exclude_txn_from_change_streams,
+                            max_commit_delay_ms,
+                        )
+                        .await?;
+                        total_rows += chunk_rows;
+                    }
+                }
+            }
+        }
+
+        if !pending.is_empty() {
+            let chunk_rows = pending.len() as u64;
+            self.commit_official_mutations(
+                pending,
+                transaction_tag,
+                exclude_txn_from_change_streams,
+                max_commit_delay_ms,
+            )
+            .await?;
+            total_rows += chunk_rows;
+        }
+
+        Ok(total_rows)
     }
 
     /// Execute `BatchWrite` across `mutation_groups`, chunking batches so each RPC stays at or below

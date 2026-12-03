@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use parking_lot::Mutex;
+use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyCapsule, PyDict, PyList, PySequence, PyString, PyTuple};
 use vertebra_core::broker::DIALECT_TAG_SQLITE;
 use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::arrow_shm::{
     ACTIVE_ARROW_SHM_REGIONS, normalize_shm_name, release_shm_arrow_frame,
     write_shm_arrow_region_unregistered,
@@ -25,13 +27,63 @@ use vertebra_db::{
     encode_dbrpc_response_frame, new_broker_engine_pycapsule, normalize_placeholders,
 };
 
-use crate::arrow_bridge::ArrowResultPayload;
+use crate::arrow_bridge::{ArrowResultPayload, decode_arrow_ipc_or_vtbarrow};
 use crate::config::{SqliteClientConfig, SqliteSynchronous};
 use crate::errors::SqliteClientError;
 use crate::value::{BoundParams, SqliteValue, StatementOutcome};
 use crate::worker::SqlitePool;
 
 const SQLITE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sqlite_completion_drainer";
+
+fn extract_sqlite_arrow_input(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+) -> Result<ArrowFfiInput, SqliteClientError> {
+    if let Some(ffi_input) =
+        try_extract_arrow_ffi(py, source).map_err(|e| SqliteClientError::Data {
+            message: e.to_string(),
+            code: None,
+            sqlstate: Some("22000"),
+        })?
+    {
+        return Ok(ffi_input);
+    }
+    if let Ok(b) = source.cast::<PyBytes>() {
+        return decode_arrow_ipc_or_vtbarrow(b.as_bytes());
+    }
+    if let Ok(ba) = source.cast::<PyByteArray>() {
+        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
+            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
+            // hold the GIL on standard builds while copying the buffer synchronously.
+            unsafe { ba.as_bytes() }.to_vec()
+        });
+        return decode_arrow_ipc_or_vtbarrow(&bytes);
+    }
+    if source.hasattr("read_bytes").unwrap_or(false) {
+        let raw: Vec<u8> = source
+            .call_method0("read_bytes")
+            .and_then(|b| b.extract::<Vec<u8>>())
+            .map_err(|e: PyErr| SqliteClientError::Data {
+                message: e.to_string(),
+                code: None,
+                sqlstate: Some("22000"),
+            })?;
+        return decode_arrow_ipc_or_vtbarrow(&raw);
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(source) {
+        let bytes = buf.to_vec(py).map_err(|e| SqliteClientError::Data {
+            message: e.to_string(),
+            code: None,
+            sqlstate: Some("22000"),
+        })?;
+        return decode_arrow_ipc_or_vtbarrow(&bytes);
+    }
+    Err(SqliteClientError::Programming {
+        message: "SQLite load_from_arrow source must implement __arrow_c_stream__ / __arrow_c_array__, be a PyCapsule, or provide Arrow IPC / VTBARROW bytes".to_string(),
+        code: None,
+        sqlstate: Some("42000"),
+    })
+}
 
 fn scalar_to_sqlite_value(scalar: &DbRpcScalar) -> SqliteValue {
     match scalar {
@@ -1379,16 +1431,18 @@ impl SyncSQLiteClient {
         arrow_payload_to_py_cursor(py, payload)
     }
 
+    #[pyo3(signature = (table_name, source, *, columns = None))]
     pub fn load_from_arrow(
         &self,
         py: Python<'_>,
         table_name: &str,
-        arrow_ipc_bytes: &Bound<'_, PyAny>,
+        source: &Bound<'_, PyAny>,
+        columns: Option<Vec<String>>,
     ) -> PyResult<usize> {
-        let bytes: Vec<u8> = arrow_ipc_bytes.extract()?;
+        let input = extract_sqlite_arrow_input(py, source).map_err(|e| e.into_py_err(py))?;
         let pool = Arc::clone(&self.pool);
         let tbl_owned = table_name.to_string();
-        py.detach(move || pool.load_from_arrow(tbl_owned, bytes))
+        py.detach(move || pool.load_from_arrow_input(tbl_owned, input, columns))
             .map_err(|e| e.into_py_err(py))
     }
 
@@ -1820,13 +1874,15 @@ impl AsyncSQLiteClient {
         )
     }
 
+    #[pyo3(signature = (table_name, source, *, columns = None))]
     pub fn load_from_arrow<'py>(
         &self,
         py: Python<'py>,
         table_name: &str,
-        arrow_ipc_bytes: &Bound<'_, PyAny>,
+        source: &Bound<'_, PyAny>,
+        columns: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let bytes: Vec<u8> = arrow_ipc_bytes.extract()?;
+        let input = extract_sqlite_arrow_input(py, source).map_err(|e| e.into_py_err(py))?;
         let pool = Arc::clone(&self.pool);
         let tbl_owned = table_name.to_string();
         let op_id = pool.next_op_id();
@@ -1836,7 +1892,7 @@ impl AsyncSQLiteClient {
             py,
             async move {
                 tokio::task::spawn_blocking(move || {
-                    pool.load_from_arrow_with_op_id(op_id, tbl_owned, bytes)
+                    pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns)
                 })
                 .await
                 .map_err(|e| SqliteClientError::Operational {

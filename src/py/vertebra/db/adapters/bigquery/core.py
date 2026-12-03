@@ -326,8 +326,24 @@ class BigQueryCore:
         if isinstance(data, (bytearray, memoryview)):
             return bytes(data)
         pa = import_optional("pyarrow")
-        if pa is not None and hasattr(data, "schema"):
-            return cls._serialize_pyarrow_for_append(pa, data)
+        if pa is not None:
+            if type(data).__name__ == "PyCapsule":
+                return cls._serialize_pyarrow_for_append(
+                    pa, pa.RecordBatchReader.from_stream(_BqArrowStreamCapsuleProxy(data)).read_all()
+                )
+            if (
+                isinstance(data, tuple)
+                and len(data) == 2
+                and type(data[0]).__name__ == "PyCapsule"
+                and type(data[1]).__name__ == "PyCapsule"
+            ):
+                return cls._serialize_pyarrow_for_append(pa, pa.table(_BqArrowArrayCapsuleProxy(data)))
+            if hasattr(data, "schema") and (hasattr(data, "to_batches") or isinstance(data, pa.RecordBatch)):
+                return cls._serialize_pyarrow_for_append(pa, data)
+            if hasattr(data, "__arrow_c_stream__"):
+                return cls._serialize_pyarrow_for_append(pa, pa.RecordBatchReader.from_stream(data).read_all())
+            if hasattr(data, "__arrow_c_array__"):
+                return cls._serialize_pyarrow_for_append(pa, pa.table(data))
         return bytes(write_arrow_shm(data))
 
     @staticmethod
@@ -688,3 +704,29 @@ class BigQueryTableIdentifier:
                     raise ValueError(msg)
                 idx = dot + 1
         return segments
+
+
+class _BqArrowStreamCapsuleProxy:
+    """Thin adapter exposing a raw `arrow_array_stream` `PyCapsule` via `__arrow_c_stream__`."""
+
+    __slots__ = ("_capsule",)
+
+    def __init__(self, capsule: Any) -> None:
+        self._capsule = capsule
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        _ = requested_schema
+        return self._capsule
+
+
+class _BqArrowArrayCapsuleProxy:
+    """Thin adapter exposing a raw `(arrow_schema, arrow_array)` capsule pair via `__arrow_c_array__`."""
+
+    __slots__ = ("_capsules",)
+
+    def __init__(self, capsules: tuple[Any, Any]) -> None:
+        self._capsules = capsules
+
+    def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]:
+        _ = requested_schema
+        return self._capsules

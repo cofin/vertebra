@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arrow_array::RecordBatch;
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::Connection;
+use vertebra_db::arrow_ffi::ArrowFfiInput;
 
 use crate::arrow_export::{
     ShmArrowBatchPart, query_result_to_shm_arrow, query_result_to_shm_arrow_batches,
 };
 use crate::broker::MssqlBrokerBackend;
-use crate::bulk_load::{decode_arrow_ipc_batches, decode_shm_arrow_batches};
+use crate::bulk_load::{decode_arrow_ipc_input, decode_shm_arrow_input};
 use crate::codecs::{MssqlCellValue, MssqlQueryResult};
 use crate::config::{MssqlClientConfig, MssqlIsolationLevel};
 use crate::errors::{MssqlError, MssqlErrorKind};
@@ -348,6 +349,22 @@ impl MssqlClient {
         .await
     }
 
+    /// Stream an [`ArrowFfiInput`] directly into `table` via TDS `0x07` `BulkLoadRequest`.
+    pub async fn load_from_arrow_stream(
+        &self,
+        table: String,
+        input: ArrowFfiInput,
+        columns: Option<Vec<String>>,
+    ) -> Result<u64, MssqlError> {
+        self.with_session(|sess| {
+            Box::pin(async move {
+                sess.bulk_load_stream(&table, input, columns.as_deref())
+                    .await
+            })
+        })
+        .await
+    }
+
     /// Decode an Arrow IPC stream byte vector and bulk-load all batches into `table`.
     pub async fn load_from_arrow_ipc(
         &self,
@@ -355,8 +372,8 @@ impl MssqlClient {
         ipc_bytes: Vec<u8>,
         columns: Option<Vec<String>>,
     ) -> Result<u64, MssqlError> {
-        let batches = decode_arrow_ipc_batches(&ipc_bytes)?;
-        self.load_from_arrow_batches(table, batches, columns).await
+        let input = decode_arrow_ipc_input(&ipc_bytes)?;
+        self.load_from_arrow_stream(table, input, columns).await
     }
 
     /// Read a `VTBARROW` shared-memory segment (`shm_name`) and bulk-load all batches into `table`.
@@ -366,8 +383,8 @@ impl MssqlClient {
         shm_name: String,
         columns: Option<Vec<String>>,
     ) -> Result<u64, MssqlError> {
-        let batches = decode_shm_arrow_batches(&shm_name)?;
-        self.load_from_arrow_batches(table, batches, columns).await
+        let input = decode_shm_arrow_input(&shm_name)?;
+        self.load_from_arrow_stream(table, input, columns).await
     }
 }
 

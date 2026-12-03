@@ -7,18 +7,20 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use mysql_async::prelude::*;
-use mysql_async::{Conn, IsolationLevel, Opts, Params, Pool, Row, TxOpts, Value};
+use mysql_async::{Conn, IsolationLevel, Opts, Params, Pool, Row, Statement, TxOpts, Value};
+use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple};
 use tokio::sync::Mutex as AsyncMutex;
+use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::py_async::{
     TaskAwaitable, block_on_db, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
 };
 
 use crate::arrow_ipc::{
-    ShmArrowBatchHandle, decode_arrow_ipc_to_mysql_rows, encode_result_set_to_shm,
-    encode_result_set_to_shm_batches,
+    MysqlBatchReader, ShmArrowBatchHandle, decode_arrow_ipc_to_ffi_input, encode_result_set_to_shm,
+    encode_result_set_to_shm_batches, resolve_mysql_column_positions,
 };
 use crate::config::MySQLConnectConfig;
 use crate::cursor::{AsyncMySQLCursor, SyncMySQLCursor};
@@ -1031,31 +1033,236 @@ impl MySQLClientCore {
             let valid_col = validate_mysql_identifier(col)?;
             quoted_cols.push(format!("`{valid_col}`"));
         }
+        let ncols = columns.len();
         let cols_clause = quoted_cols.join(", ");
-        let single_row_placeholders = format!("({})", vec!["?"; columns.len()].join(", "));
-        let chunk_len = batch_size.max(1);
+        let single_row_placeholders = format!("({})", vec!["?"; ncols].join(", "));
+        let max_rows_per_stmt = (65_535 / ncols).max(1);
+        let chunk_len = batch_size.max(1).min(max_rows_per_stmt);
 
-        let mut total_inserted = 0u64;
-        for chunk in rows.chunks(chunk_len) {
-            let values_clause = vec![single_row_placeholders.as_str(); chunk.len()].join(", ");
-            let sql = format!("INSERT INTO `{valid_table}` ({cols_clause}) VALUES {values_clause}");
-            let mut flat_params = Vec::with_capacity(chunk.len() * columns.len());
-            for row in chunk {
-                for idx in 0..columns.len() {
-                    flat_params.push(row.get(idx).cloned().unwrap_or(Value::NULL));
+        self.run_on_conn(move |conn| {
+            Box::pin(async move {
+                let mut total_inserted = 0u64;
+                let mut full_stmt: Option<Statement> = None;
+                let mut flat_params = Vec::with_capacity(chunk_len * ncols);
+                let mut row_iter = rows.into_iter().peekable();
+
+                while row_iter.peek().is_some() {
+                    flat_params.clear();
+                    let mut rows_in_chunk = 0usize;
+                    while rows_in_chunk < chunk_len {
+                        let Some(mut row) = row_iter.next() else {
+                            break;
+                        };
+                        if row.len() >= ncols {
+                            row.truncate(ncols);
+                            flat_params.extend(row);
+                        } else {
+                            let missing = ncols - row.len();
+                            flat_params.extend(row);
+                            flat_params.extend(std::iter::repeat_n(Value::NULL, missing));
+                        }
+                        rows_in_chunk += 1;
+                    }
+                    let params = Params::Positional(std::mem::take(&mut flat_params));
+                    let affected = if rows_in_chunk == chunk_len {
+                        if full_stmt.is_none() {
+                            let values_clause =
+                                vec![single_row_placeholders.as_str(); chunk_len].join(", ");
+                            let sql = format!(
+                                "INSERT INTO `{valid_table}` ({cols_clause}) VALUES {values_clause}"
+                            );
+                            full_stmt =
+                                Some(conn.prep(sql.as_str()).await.map_err(MySQLError::from)?);
+                        }
+                        let stmt = full_stmt.as_ref().expect("full_stmt initialized");
+                        conn.exec_drop(stmt, params)
+                            .await
+                            .map_err(MySQLError::from)?;
+                        conn.affected_rows()
+                    } else {
+                        let values_clause =
+                            vec![single_row_placeholders.as_str(); rows_in_chunk].join(", ");
+                        let sql = format!(
+                            "INSERT INTO `{valid_table}` ({cols_clause}) VALUES {values_clause}"
+                        );
+                        let stmt = conn.prep(sql.as_str()).await.map_err(MySQLError::from)?;
+                        conn.exec_drop(&stmt, params)
+                            .await
+                            .map_err(MySQLError::from)?;
+                        conn.affected_rows()
+                    };
+                    total_inserted += if affected > 0 {
+                        affected
+                    } else {
+                        rows_in_chunk as u64
+                    };
                 }
-            }
-            let rs = self
-                .execute_result_set(sql, Params::Positional(flat_params))
-                .await?;
-            total_inserted += if rs.affected_rows > 0 {
-                rs.affected_rows
-            } else {
-                chunk.len() as u64
-            };
-        }
-        Ok(total_inserted)
+                Ok(total_inserted)
+            })
+        })
+        .await
     }
+
+    pub async fn load_arrow_streaming(
+        &self,
+        table_name: String,
+        input: ArrowFfiInput,
+        requested_columns: Option<Vec<String>>,
+        batch_size: usize,
+    ) -> Result<u64, MySQLError> {
+        let valid_table = validate_mysql_identifier(&table_name)?;
+        let schema = input.schema();
+        let (target_cols, col_positions) =
+            resolve_mysql_column_positions(&schema, requested_columns.as_deref());
+        if target_cols.is_empty() {
+            return Ok(0);
+        }
+        let mut quoted_cols = Vec::with_capacity(target_cols.len());
+        for col in &target_cols {
+            let valid_col = validate_mysql_identifier(col)?;
+            quoted_cols.push(format!("`{valid_col}`"));
+        }
+        let ncols = target_cols.len();
+        let cols_clause = quoted_cols.join(", ");
+        let single_row_placeholders = format!("({})", vec!["?"; ncols].join(", "));
+        let max_rows_per_stmt = (65_535 / ncols).max(1);
+        let chunk_len = batch_size.max(1).min(max_rows_per_stmt);
+
+        self.run_on_conn(move |conn| {
+            Box::pin(async move {
+                let mut total_inserted = 0u64;
+                let mut full_stmt: Option<Statement> = None;
+                let mut flat_params: Vec<Value> = Vec::with_capacity(chunk_len * ncols);
+                let mut rows_in_chunk = 0usize;
+
+                let flush_chunk = async |conn: &mut Conn,
+                                         full_stmt: &mut Option<Statement>,
+                                         flat_params: &mut Vec<Value>,
+                                         rows_in_chunk: &mut usize|
+                       -> Result<u64, MySQLError> {
+                    if *rows_in_chunk == 0 {
+                        return Ok(0);
+                    }
+                    let count = *rows_in_chunk;
+                    *rows_in_chunk = 0;
+                    let params = Params::Positional(std::mem::replace(
+                        flat_params,
+                        Vec::with_capacity(chunk_len * ncols),
+                    ));
+                    let affected = if count == chunk_len {
+                        if full_stmt.is_none() {
+                            let values_clause =
+                                vec![single_row_placeholders.as_str(); chunk_len].join(", ");
+                            let sql = format!(
+                                "INSERT INTO `{valid_table}` ({cols_clause}) VALUES {values_clause}"
+                            );
+                            *full_stmt =
+                                Some(conn.prep(sql.as_str()).await.map_err(MySQLError::from)?);
+                        }
+                        let stmt = full_stmt.as_ref().expect("full_stmt initialized");
+                        conn.exec_drop(stmt, params)
+                            .await
+                            .map_err(MySQLError::from)?;
+                        conn.affected_rows()
+                    } else {
+                        let values_clause =
+                            vec![single_row_placeholders.as_str(); count].join(", ");
+                        let sql = format!(
+                            "INSERT INTO `{valid_table}` ({cols_clause}) VALUES {values_clause}"
+                        );
+                        let stmt = conn.prep(sql.as_str()).await.map_err(MySQLError::from)?;
+                        conn.exec_drop(&stmt, params)
+                            .await
+                            .map_err(MySQLError::from)?;
+                        conn.affected_rows()
+                    };
+                    Ok(if affected > 0 { affected } else { count as u64 })
+                };
+
+                match input {
+                    ArrowFfiInput::Stream(_) => {
+                        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+                        let producer = tokio::task::spawn_blocking(move || {
+                            for batch_res in input {
+                                if tx.blocking_send(batch_res).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        while let Some(batch_res) = rx.recv().await {
+                            let batch = batch_res.map_err(|e| {
+                                MySQLError::protocol(format!(
+                                    "Failed to read Arrow C stream batch: {e}"
+                                ))
+                            })?;
+                            let num_rows = batch.num_rows();
+                            if num_rows == 0 {
+                                continue;
+                            }
+                            let reader = MysqlBatchReader::bind(&batch, &col_positions);
+                            for row_idx in 0..num_rows {
+                                reader.push_row_values(row_idx, &mut flat_params);
+                                rows_in_chunk += 1;
+                                if rows_in_chunk == chunk_len {
+                                    total_inserted += flush_chunk(
+                                        conn,
+                                        &mut full_stmt,
+                                        &mut flat_params,
+                                        &mut rows_in_chunk,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                        let _ = producer.await;
+                    }
+                    other => {
+                        for batch_res in other {
+                            let batch = batch_res.map_err(|e| {
+                                MySQLError::protocol(format!(
+                                    "Failed to decode Arrow RecordBatch: {e}"
+                                ))
+                            })?;
+                            let num_rows = batch.num_rows();
+                            if num_rows == 0 {
+                                continue;
+                            }
+                            let reader = MysqlBatchReader::bind(&batch, &col_positions);
+                            for row_idx in 0..num_rows {
+                                reader.push_row_values(row_idx, &mut flat_params);
+                                rows_in_chunk += 1;
+                                if rows_in_chunk == chunk_len {
+                                    total_inserted += flush_chunk(
+                                        conn,
+                                        &mut full_stmt,
+                                        &mut flat_params,
+                                        &mut rows_in_chunk,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                total_inserted +=
+                    flush_chunk(conn, &mut full_stmt, &mut flat_params, &mut rows_in_chunk).await?;
+                Ok(total_inserted)
+            })
+        })
+        .await
+    }
+}
+
+enum MysqlBulkInput {
+    Arrow {
+        input: ArrowFfiInput,
+        columns: Option<Vec<String>>,
+    },
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+    },
 }
 
 fn validate_mysql_identifier(ident: &str) -> Result<String, MySQLError> {
@@ -1072,19 +1279,45 @@ fn validate_mysql_identifier(ident: &str) -> Result<String, MySQLError> {
     Ok(trimmed.replace('.', "`.`"))
 }
 
-fn extract_arrow_load_payload(
+fn extract_mysql_bulk_input(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     columns: Option<Vec<String>>,
-) -> Result<(Vec<String>, Vec<Vec<Value>>), MySQLError> {
-    if let Ok(raw_bytes) = source.extract::<Vec<u8>>() {
-        return decode_arrow_ipc_to_mysql_rows(&raw_bytes, columns.as_deref());
+) -> Result<MysqlBulkInput, MySQLError> {
+    if let Some(ffi_input) =
+        try_extract_arrow_ffi(py, source).map_err(|e| MySQLError::protocol(e.to_string()))?
+    {
+        return Ok(MysqlBulkInput::Arrow {
+            input: ffi_input,
+            columns,
+        });
+    }
+    if let Ok(b) = source.cast::<PyBytes>() {
+        let input = decode_arrow_ipc_to_ffi_input(b.as_bytes())?;
+        return Ok(MysqlBulkInput::Arrow { input, columns });
+    }
+    if let Ok(ba) = source.cast::<PyByteArray>() {
+        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
+            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
+            // hold the GIL on standard builds while copying the buffer synchronously.
+            unsafe { ba.as_bytes() }.to_vec()
+        });
+        let input = decode_arrow_ipc_to_ffi_input(&bytes)?;
+        return Ok(MysqlBulkInput::Arrow { input, columns });
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(source) {
+        let bytes = buf
+            .to_vec(py)
+            .map_err(|e| MySQLError::protocol(e.to_string()))?;
+        let input = decode_arrow_ipc_to_ffi_input(&bytes)?;
+        return Ok(MysqlBulkInput::Arrow { input, columns });
     }
     if let Ok(view_fn) = source.getattr("buffer_view")
         && let Ok(view) = view_fn.call0()
         && let Ok(raw_bytes) = view.extract::<Vec<u8>>()
     {
-        return decode_arrow_ipc_to_mysql_rows(&raw_bytes, columns.as_deref());
+        let input = decode_arrow_ipc_to_ffi_input(&raw_bytes)?;
+        return Ok(MysqlBulkInput::Arrow { input, columns });
     }
     if let Ok(inner_shm) = source.getattr("_shm_cursor")
         && !inner_shm.is_none()
@@ -1092,30 +1325,8 @@ fn extract_arrow_load_payload(
         && let Ok(view) = view_fn.call0()
         && let Ok(raw_bytes) = view.extract::<Vec<u8>>()
     {
-        return decode_arrow_ipc_to_mysql_rows(&raw_bytes, columns.as_deref());
-    }
-
-    if source.hasattr("schema").unwrap_or(false)
-        && source.hasattr("num_rows").unwrap_or(false)
-        && let Ok(pa_ipc) = py.import("pyarrow.ipc")
-        && let Ok(pa) = py.import("pyarrow")
-        && let Ok(sink) = pa.call_method0("BufferOutputStream")
-        && let Ok(schema) = source.getattr("schema")
-        && let Ok(writer) = pa_ipc.call_method1("new_stream", (&sink, schema))
-    {
-        let write_ok = writer
-            .call_method1("write", (source,))
-            .or_else(|_| writer.call_method1("write_table", (source,)))
-            .or_else(|_| writer.call_method1("write_batch", (source,)))
-            .is_ok();
-        let _ = writer.call_method0("close");
-        if write_ok
-            && let Ok(buf) = sink.call_method0("getvalue")
-            && let Ok(py_bytes) = buf.call_method0("to_pybytes")
-            && let Ok(raw_bytes) = py_bytes.extract::<Vec<u8>>()
-        {
-            return decode_arrow_ipc_to_mysql_rows(&raw_bytes, columns.as_deref());
-        }
+        let input = decode_arrow_ipc_to_ffi_input(&raw_bytes)?;
+        return Ok(MysqlBulkInput::Arrow { input, columns });
     }
 
     let items: Vec<Bound<'_, PyAny>> = if let Ok(to_pylist) = source.getattr("to_pylist")
@@ -1128,12 +1339,15 @@ fn extract_arrow_load_payload(
         seq
     } else {
         return Err(MySQLError::programming(
-            "load_from_arrow expects Arrow IPC bytes, ArrowCursor, pyarrow Table/RecordBatch, or a sequence of row dicts/tuples",
+            "load_from_arrow expects Arrow C Data Interface input, Arrow IPC bytes, ArrowCursor, pyarrow Table/RecordBatch, or a sequence of row dicts/tuples",
         ));
     };
 
     if items.is_empty() {
-        return Ok((columns.unwrap_or_default(), Vec::new()));
+        return Ok(MysqlBulkInput::Rows {
+            columns: columns.unwrap_or_default(),
+            rows: Vec::new(),
+        });
     }
     if let Ok(first_dict) = items[0].cast::<PyDict>() {
         let resolved_cols = if let Some(cols) = columns {
@@ -1161,7 +1375,10 @@ fn extract_arrow_load_payload(
             }
             out_rows.push(row);
         }
-        return Ok((resolved_cols, out_rows));
+        return Ok(MysqlBulkInput::Rows {
+            columns: resolved_cols,
+            rows: out_rows,
+        });
     }
 
     let resolved_cols = columns.ok_or_else(|| {
@@ -1181,7 +1398,10 @@ fn extract_arrow_load_payload(
         }
         out_rows.push(row);
     }
-    Ok((resolved_cols, out_rows))
+    Ok(MysqlBulkInput::Rows {
+        columns: resolved_cols,
+        rows: out_rows,
+    })
 }
 
 fn validate_savepoint_identifier(name: &str) -> Result<String, MySQLError> {
@@ -1662,13 +1882,21 @@ impl_mysql_client_pymethods!(
             columns: Option<Vec<String>>,
             batch_size: usize,
         ) -> PyResult<u64> {
-            let (resolved_cols, rows) = extract_arrow_load_payload(py, source, columns)?;
+            let payload = extract_mysql_bulk_input(py, source, columns)?;
             let table = table_name.to_string();
             let core = Arc::clone(&self.core);
             let inserted = py.detach(|| {
                 block_on_db(async move {
-                    core.load_rows_batched(table, resolved_cols, rows, batch_size)
-                        .await
+                    match payload {
+                        MysqlBulkInput::Arrow { input, columns } => {
+                            core.load_arrow_streaming(table, input, columns, batch_size)
+                                .await
+                        }
+                        MysqlBulkInput::Rows { columns, rows } => {
+                            core.load_rows_batched(table, columns, rows, batch_size)
+                                .await
+                        }
+                    }
                 })
             })?;
             Ok(inserted)
@@ -1905,14 +2133,22 @@ impl_mysql_client_pymethods!(
             columns: Option<Vec<String>>,
             batch_size: usize,
         ) -> PyResult<TaskAwaitable> {
-            let (resolved_cols, rows) = extract_arrow_load_payload(py, source, columns)?;
+            let payload = extract_mysql_bulk_input(py, source, columns)?;
             let table = table_name.to_string();
             let core = Arc::clone(&self.core);
             spawn_mysql_task(
                 py,
                 async move {
-                    core.load_rows_batched(table, resolved_cols, rows, batch_size)
-                        .await
+                    match payload {
+                        MysqlBulkInput::Arrow { input, columns } => {
+                            core.load_arrow_streaming(table, input, columns, batch_size)
+                                .await
+                        }
+                        MysqlBulkInput::Rows { columns, rows } => {
+                            core.load_rows_batched(table, columns, rows, batch_size)
+                                .await
+                        }
+                    }
                 },
                 |py, n: u64| Ok(n.into_pyobject(py)?.into_any().unbind()),
             )
@@ -1923,6 +2159,7 @@ impl_mysql_client_pymethods!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow_ipc::decode_arrow_ipc_to_mysql_rows;
     use crate::errors::MySQLErrorKind;
     use crate::loopback::MySQLWireTestServer;
 

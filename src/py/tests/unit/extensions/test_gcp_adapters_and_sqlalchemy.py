@@ -516,11 +516,13 @@ class _BigQueryToolClient:
     def append_arrow(
         self,
         parent_table: str,
-        arrow_ipc_bytes: bytes,
+        arrow_ipc_bytes: Any,
         mode: str = "_default",
+        *,
+        columns: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Unsupported stub satisfying SyncBigQueryClientProtocol."""
-        _ = (parent_table, arrow_ipc_bytes, mode)
+        _ = (parent_table, arrow_ipc_bytes, mode, columns)
         raise NotImplementedError
 
     def cursor(
@@ -754,11 +756,13 @@ class _AsyncBigQueryToolClient:
     async def append_arrow(
         self,
         parent_table: str,
-        arrow_ipc_bytes: bytes,
+        arrow_ipc_bytes: Any,
         mode: str = "_default",
+        *,
+        columns: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Unsupported stub satisfying AsyncBigQueryClientProtocol."""
-        return self.client.append_arrow(parent_table, arrow_ipc_bytes, mode)
+        return self.client.append_arrow(parent_table, arrow_ipc_bytes, mode, columns=columns)
 
     def cursor(
         self,
@@ -883,6 +887,28 @@ class _AsyncSpannerToolClient:
             transaction_tag,
             exclude_txn_from_change_streams,
             max_commit_delay_ms,
+        )
+
+    async def load_from_arrow(
+        self,
+        table: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        mutation_mode: str = "insert_or_update",
+        transaction_tag: str | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> int:
+        """Stream Arrow inputs into the backing sync tool client."""
+        return self.client.load_from_arrow(
+            table,
+            source,
+            columns=columns,
+            mutation_mode=mutation_mode,
+            transaction_tag=transaction_tag,
+            exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            max_commit_delay_ms=max_commit_delay_ms,
         )
 
     async def batch_write(

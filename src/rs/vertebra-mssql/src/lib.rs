@@ -21,9 +21,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyCapsule, PyDict, PyList, PyString};
+use pyo3::types::{PyByteArray, PyBytes, PyCapsule, PyDict, PyList, PyString};
 use vertebra_core::notify::SyncCompletionQueue;
+use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::py_async::{
     TaskAwaitable, construct_py_arrow_cursor, db_runtime_handle, spawn_rust_db_task_with_attr,
 };
@@ -65,17 +67,40 @@ where
 }
 
 enum ArrowIngestSource {
+    FfiStream(ArrowFfiInput),
     IpcBytes(Vec<u8>),
     ShmName(String),
 }
 
-fn extract_arrow_ingest_source(source: &Bound<'_, PyAny>) -> Result<ArrowIngestSource, MssqlError> {
+fn extract_arrow_ingest_source(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+) -> Result<ArrowIngestSource, MssqlError> {
+    if let Some(ffi_input) =
+        try_extract_arrow_ffi(py, source).map_err(|e| MssqlError::data(e.to_string()))?
+    {
+        return Ok(ArrowIngestSource::FfiStream(ffi_input));
+    }
     if let Ok(b) = source.cast::<PyBytes>() {
         return Ok(ArrowIngestSource::IpcBytes(b.as_bytes().to_vec()));
+    }
+    if let Ok(ba) = source.cast::<PyByteArray>() {
+        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
+            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
+            // hold the GIL on standard builds while copying the buffer synchronously.
+            unsafe { ba.as_bytes() }.to_vec()
+        });
+        return Ok(ArrowIngestSource::IpcBytes(bytes));
     }
     if let Ok(s) = source.cast::<PyString>() {
         let name = s.to_str().map_err(|e| MssqlError::data(e.to_string()))?;
         return Ok(ArrowIngestSource::ShmName(name.to_string()));
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(source) {
+        let bytes = buf
+            .to_vec(py)
+            .map_err(|e| MssqlError::data(e.to_string()))?;
+        return Ok(ArrowIngestSource::IpcBytes(bytes));
     }
     if let Ok(ipc_obj) = source.call_method0("to_ipc_bytes")
         && let Ok(b) = ipc_obj.cast::<PyBytes>()
@@ -89,7 +114,7 @@ fn extract_arrow_ingest_source(source: &Bound<'_, PyAny>) -> Result<ArrowIngestS
         return Ok(ArrowIngestSource::ShmName(shm_str));
     }
     Err(MssqlError::programming(
-        "load_from_arrow source must be an ArrowCursor, Arrow IPC bytes, or a VTBARROW shared-memory segment name",
+        "load_from_arrow source must implement __arrow_c_stream__ / __arrow_c_array__, be an ArrowCursor, Arrow IPC bytes, or a VTBARROW shared-memory segment name",
     ))
 }
 
@@ -637,10 +662,13 @@ impl PySyncMSSQLClient {
         columns: Option<Vec<String>>,
     ) -> PyResult<u64> {
         let ingest_source =
-            extract_arrow_ingest_source(source).map_err(|e| mssql_error_to_py(py, e))?;
+            extract_arrow_ingest_source(py, source).map_err(|e| mssql_error_to_py(py, e))?;
         let client = Arc::clone(&self.inner);
         run_sync_with_completion_queue(py, async move {
             match ingest_source {
+                ArrowIngestSource::FfiStream(input) => {
+                    client.load_from_arrow_stream(table, input, columns).await
+                }
                 ArrowIngestSource::IpcBytes(bytes) => {
                     client.load_from_arrow_ipc(table, bytes, columns).await
                 }
@@ -1131,12 +1159,15 @@ impl PyAsyncMSSQLClient {
         columns: Option<Vec<String>>,
     ) -> PyResult<TaskAwaitable> {
         let ingest_source =
-            extract_arrow_ingest_source(source).map_err(|e| mssql_error_to_py(py, e))?;
+            extract_arrow_ingest_source(py, source).map_err(|e| mssql_error_to_py(py, e))?;
         let client = Arc::clone(&self.inner);
         spawn_rust_db_task_with_attr(
             py,
             async move {
                 match ingest_source {
+                    ArrowIngestSource::FfiStream(input) => {
+                        client.load_from_arrow_stream(table, input, columns).await
+                    }
                     ArrowIngestSource::IpcBytes(bytes) => {
                         client.load_from_arrow_ipc(table, bytes, columns).await
                     }

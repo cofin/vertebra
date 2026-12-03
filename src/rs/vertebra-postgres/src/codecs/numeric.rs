@@ -22,6 +22,232 @@ pub const MAX_NUMERIC_DIGITS: usize = 32_768;
 
 const POW10: [i16; 4] = [1, 10, 100, 1000];
 
+const POW10_U128: [u128; 39] = {
+    let mut table = [1u128; 39];
+    let mut i = 1;
+    while i < 39 {
+        table[i] = table[i - 1] * 10;
+        i += 1;
+    }
+    table
+};
+
+const POW10_U256: [[u64; 4]; 78] = {
+    let mut table = [[0u64; 4]; 78];
+    table[0] = [1, 0, 0, 0];
+    let mut i = 1;
+    while i < 78 {
+        let prev = table[i - 1];
+        let mut next = [0u64; 4];
+        let mut carry: u128 = 0;
+        let mut limb = 0;
+        while limb < 4 {
+            let prod = (prev[limb] as u128) * 10 + carry;
+            next[limb] = prod as u64;
+            carry = prod >> 64;
+            limb += 1;
+        }
+        table[i] = next;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn u256_ge(lhs: &[u64; 4], rhs: &[u64; 4]) -> bool {
+    let mut i = 4;
+    while i > 0 {
+        i -= 1;
+        if lhs[i] != rhs[i] {
+            return lhs[i] > rhs[i];
+        }
+    }
+    true
+}
+
+#[inline]
+fn div_rem_u256_by_u64(limbs: &mut [u64; 4], divisor: u64) -> u64 {
+    let mut rem: u128 = 0;
+    let div = u128::from(divisor);
+    for i in (0..4).rev() {
+        let cur = (rem << 64) | u128::from(limbs[i]);
+        limbs[i] = (cur / div) as u64;
+        rem = cur % div;
+    }
+    rem as u64
+}
+
+/// Encode an Arrow `Decimal128` unscaled `i128` directly into PostgreSQL binary `numeric_recv`
+/// wire format using a stack-allocated base-10000 buffer with zero heap allocations.
+#[inline]
+pub fn encode_decimal128_binary(
+    raw: i128,
+    precision: u8,
+    scale: i8,
+    out: &mut BytesMut,
+) -> Result<(), PostgresError> {
+    let mag = raw.unsigned_abs();
+    if precision <= 38 && mag != 0 && mag >= POW10_U128[usize::from(precision)] {
+        return Err(PostgresError::Data(format!(
+            "Arrow Decimal128 value {raw} exceeds declared precision {precision}"
+        )));
+    }
+    encode_u128_scaled_binary(raw < 0, mag, scale, out)
+}
+
+/// Encode a signed 128-bit integer directly into PostgreSQL binary `numeric_recv` wire format
+/// with `scale = 0` and zero heap allocations.
+#[inline]
+pub fn encode_i128_as_numeric_binary(raw: i128, out: &mut BytesMut) -> Result<(), PostgresError> {
+    encode_u128_scaled_binary(raw < 0, raw.unsigned_abs(), 0, out)
+}
+
+#[inline]
+fn encode_u128_scaled_binary(
+    negative: bool,
+    mag: u128,
+    scale: i8,
+    out: &mut BytesMut,
+) -> Result<(), PostgresError> {
+    let exp = -i32::from(scale);
+    let dscale = i32::from(scale).max(0) as u16;
+    if mag == 0 {
+        out.reserve(8);
+        out.put_i16(0);
+        out.put_i16(0);
+        out.put_u16(NUMERIC_POS);
+        out.put_u16(dscale);
+        return Ok(());
+    }
+
+    let g_min = exp.div_euclid(4);
+    let rem = exp.rem_euclid(4) as usize;
+    let shift = POW10_U128[rem];
+    let inv_shift = POW10_U128[4 - rem];
+
+    let mut rev_digits = [0i16; 11];
+    rev_digits[0] = ((mag % inv_shift) * shift) as i16;
+    let mut len = 1usize;
+    let mut q = mag / inv_shift;
+    while q > 0 {
+        rev_digits[len] = (q % 10_000) as i16;
+        q /= 10_000;
+        len += 1;
+    }
+
+    let mut low = 0usize;
+    while low < len && rev_digits[low] == 0 {
+        low += 1;
+    }
+
+    let weight_i32 = g_min + (len as i32) - 1;
+    let weight = i16::try_from(weight_i32).map_err(|_| {
+        PostgresError::Data(format!(
+            "NUMERIC base-10000 weight {weight_i32} overflows signed 16-bit integer"
+        ))
+    })?;
+    let ndigits = (len - low) as i16;
+    let sign = if negative { NUMERIC_NEG } else { NUMERIC_POS };
+
+    out.reserve(8 + (len - low) * 2);
+    out.put_i16(ndigits);
+    out.put_i16(weight);
+    out.put_u16(sign);
+    out.put_u16(dscale);
+    for idx in (low..len).rev() {
+        out.put_i16(rev_digits[idx]);
+    }
+    Ok(())
+}
+
+/// Encode an Arrow `Decimal256` unscaled [`arrow_buffer::i256`] directly into PostgreSQL binary
+/// `numeric_recv` wire format using a stack-allocated base-10000 buffer with zero heap allocations.
+#[inline]
+pub fn encode_decimal256_binary(
+    raw: arrow_buffer::i256,
+    precision: u8,
+    scale: i8,
+    out: &mut BytesMut,
+) -> Result<(), PostgresError> {
+    let le = raw.to_le_bytes();
+    let mut limbs = [
+        u64::from_le_bytes([le[0], le[1], le[2], le[3], le[4], le[5], le[6], le[7]]),
+        u64::from_le_bytes([le[8], le[9], le[10], le[11], le[12], le[13], le[14], le[15]]),
+        u64::from_le_bytes([
+            le[16], le[17], le[18], le[19], le[20], le[21], le[22], le[23],
+        ]),
+        u64::from_le_bytes([
+            le[24], le[25], le[26], le[27], le[28], le[29], le[30], le[31],
+        ]),
+    ];
+    let negative = raw.is_negative();
+    if negative {
+        let mut carry = true;
+        for limb in &mut limbs {
+            let inv = !*limb;
+            let (sum, overflow) = inv.overflowing_add(u64::from(carry));
+            *limb = sum;
+            carry = overflow;
+        }
+    }
+
+    let is_zero = limbs == [0, 0, 0, 0];
+    if !is_zero && precision <= 77 && u256_ge(&limbs, &POW10_U256[usize::from(precision)]) {
+        return Err(PostgresError::Data(format!(
+            "Arrow Decimal256 value {raw} exceeds declared precision {precision}"
+        )));
+    }
+
+    let exp = -i32::from(scale);
+    let dscale = i32::from(scale).max(0) as u16;
+    if is_zero {
+        out.reserve(8);
+        out.put_i16(0);
+        out.put_i16(0);
+        out.put_u16(NUMERIC_POS);
+        out.put_u16(dscale);
+        return Ok(());
+    }
+
+    let g_min = exp.div_euclid(4);
+    let rem = exp.rem_euclid(4) as usize;
+    let shift = POW10_U128[rem] as u64;
+    let inv_shift = POW10_U128[4 - rem] as u64;
+
+    let mut rev_digits = [0i16; 21];
+    let low_rem = div_rem_u256_by_u64(&mut limbs, inv_shift);
+    rev_digits[0] = (low_rem * shift) as i16;
+    let mut len = 1usize;
+    while limbs != [0, 0, 0, 0] {
+        rev_digits[len] = div_rem_u256_by_u64(&mut limbs, 10_000) as i16;
+        len += 1;
+    }
+
+    let mut low = 0usize;
+    while low < len && rev_digits[low] == 0 {
+        low += 1;
+    }
+
+    let weight_i32 = g_min + (len as i32) - 1;
+    let weight = i16::try_from(weight_i32).map_err(|_| {
+        PostgresError::Data(format!(
+            "NUMERIC base-10000 weight {weight_i32} overflows signed 16-bit integer"
+        ))
+    })?;
+    let ndigits = (len - low) as i16;
+    let sign = if negative { NUMERIC_NEG } else { NUMERIC_POS };
+
+    out.reserve(8 + (len - low) * 2);
+    out.put_i16(ndigits);
+    out.put_i16(weight);
+    out.put_u16(sign);
+    out.put_u16(dscale);
+    for idx in (low..len).rev() {
+        out.put_i16(rev_digits[idx]);
+    }
+    Ok(())
+}
+
 /// Normalize leading and trailing zero base-10000 digit groups while preserving `dscale`.
 pub fn normalize_finite_parts(
     negative: bool,

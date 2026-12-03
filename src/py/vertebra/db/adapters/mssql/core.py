@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from vertebra.db.arrow import ArrowCursor, _table_to_rows_and_cols
+from vertebra.db.arrow import ArrowCursor, _table_to_rows_and_cols, is_arrow_bulk_input
 from vertebra.db.driver._common import MSSQL_DIALECT_TAG
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.text import validate_identifier
@@ -156,6 +156,15 @@ class MSSQLCore:
             )
             return bytes(cur.buffer_view()), col_list
         if hasattr(data, "shm_name") or hasattr(data, "to_ipc_bytes"):
+            return data, col_list
+        if is_arrow_bulk_input(data):
+            schema = getattr(data, "schema", None)
+            if schema is not None and col_list is None:
+                for field_name in getattr(schema, "names", ()):
+                    validate_identifier(str(field_name), "column", allow_dots=False)
+            num_rows = getattr(data, "num_rows", None)
+            if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
+                return None, col_list
             return data, col_list
 
         rows, inferred_cols = _table_to_rows_and_cols(data, columns)

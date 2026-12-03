@@ -15,6 +15,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::py_async::{
     TaskAwaitable, block_on_db, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
 };
@@ -126,6 +127,23 @@ fn append_result_to_py(py: Python<'_>, res: BigQueryAppendResult) -> PyResult<Py
     dict.set_item("appended_rows", res.appended_rows)?;
     dict.set_item("write_stream", res.write_stream)?;
     Ok(dict.into_any().unbind())
+}
+
+enum BigQueryArrowSource {
+    Ffi(ArrowFfiInput),
+    IpcBytes(Bytes),
+}
+
+fn extract_arrow_append_source(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+) -> PyResult<BigQueryArrowSource> {
+    if let Some(ffi) = try_extract_arrow_ffi(py, source)? {
+        return Ok(BigQueryArrowSource::Ffi(ffi));
+    }
+    Ok(BigQueryArrowSource::IpcBytes(extract_arrow_ipc_bytes(
+        source,
+    )?))
 }
 
 fn extract_arrow_ipc_bytes(arrow_ipc_bytes: &Bound<'_, PyAny>) -> PyResult<Bytes> {
@@ -453,24 +471,35 @@ impl PySyncBigQueryClient {
         construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
     }
 
-    #[pyo3(signature = (parent_table, arrow_ipc_bytes, mode="_default"))]
+    #[pyo3(signature = (parent_table, arrow_ipc_bytes, mode="_default", *, columns=None))]
     fn append_arrow(
         &self,
         py: Python<'_>,
         parent_table: &str,
         arrow_ipc_bytes: &Bound<'_, PyAny>,
         mode: &str,
+        columns: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
         self.inner
             .ensure_open()
             .map_err(|e| bigquery_error_to_py(py, e))?;
-        let payload = extract_arrow_ipc_bytes(arrow_ipc_bytes)?;
+        let source = extract_arrow_append_source(py, arrow_ipc_bytes)?;
         let res = py
-            .detach(|| {
-                block_on_db(
-                    self.inner
-                        .append_arrow_stream_bytes(parent_table, payload, mode),
-                )
+            .detach(|| match source {
+                BigQueryArrowSource::Ffi(ffi) => {
+                    block_on_db(
+                        self.inner
+                            .append_arrow_ffi(parent_table, ffi, columns, mode),
+                    )
+                }
+                BigQueryArrowSource::IpcBytes(payload) => {
+                    block_on_db(self.inner.append_arrow_stream_bytes_with_columns(
+                        parent_table,
+                        payload,
+                        columns.as_deref(),
+                        mode,
+                    ))
+                }
             })
             .map_err(|e| bigquery_error_to_py(py, e))?;
         append_result_to_py(py, res)
@@ -772,26 +801,41 @@ impl PyAsyncBigQueryClient {
         )
     }
 
-    #[pyo3(signature = (parent_table, arrow_ipc_bytes, mode="_default"))]
+    #[pyo3(signature = (parent_table, arrow_ipc_bytes, mode="_default", *, columns=None))]
     fn append_arrow(
         &self,
         py: Python<'_>,
         parent_table: String,
         arrow_ipc_bytes: &Bound<'_, PyAny>,
         mode: &str,
+        columns: Option<Vec<String>>,
     ) -> PyResult<TaskAwaitable> {
         self.inner
             .ensure_open()
             .map_err(|e| bigquery_error_to_py(py, e))?;
-        let payload = extract_arrow_ipc_bytes(arrow_ipc_bytes)?;
+        let source = extract_arrow_append_source(py, arrow_ipc_bytes)?;
         let client = Arc::clone(&self.inner);
         let mode_owned = mode.to_string();
         spawn_rust_db_task_with_attr(
             py,
             async move {
-                client
-                    .append_arrow_stream_bytes(&parent_table, payload, &mode_owned)
-                    .await
+                match source {
+                    BigQueryArrowSource::Ffi(ffi) => {
+                        client
+                            .append_arrow_ffi(&parent_table, ffi, columns, &mode_owned)
+                            .await
+                    }
+                    BigQueryArrowSource::IpcBytes(payload) => {
+                        client
+                            .append_arrow_stream_bytes_with_columns(
+                                &parent_table,
+                                payload,
+                                columns.as_deref(),
+                                &mode_owned,
+                            )
+                            .await
+                    }
+                }
             },
             append_result_to_py,
             bigquery_error_to_py,

@@ -16,6 +16,9 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
@@ -34,7 +37,7 @@ tokio = { workspace = true }
 tonic = { workspace = true }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-shm", "gcp", "pyo3"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "gcp", "pyo3"] }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }

@@ -21,6 +21,7 @@ from vertebra.db.arrow import (
     ArrowCursor,
     _hydrate_rows_with_schema,
     _table_to_rows_and_cols,
+    is_arrow_bulk_input,
 )
 from vertebra.db.driver import InterfaceError, NotificationEvent, SyncDatabaseDriver
 from vertebra.db.rls import TenantScopeConfig
@@ -754,26 +755,51 @@ class SyncOracleDriver(SyncDatabaseDriver[OracleConfig]):
         *,
         columns: Sequence[str] | None = None,
         direct_path: bool | None = None,
+        batch_size: int = 16_384,
         **kwargs: Any,
     ) -> int:
-        """Bulk-ingest an Arrow Table, `ArrowCursor`, or row sequence into `table_name`."""
+        """Bulk-ingest an Arrow C stream/array, `ArrowCursor`, IPC bytes, or row sequence into `table_name`."""
         _ = kwargs
         validate_identifier(table_name, "table_name", allow_dots=True)
+        col_list: list[str] | None = None
         if columns is not None:
+            col_list = []
             for col in columns:
-                validate_identifier(str(col), "column_name", allow_dots=False)
+                col_str = str(col)
+                validate_identifier(col_str, "column_name", allow_dots=False)
+                col_list.append(col_str)
+        use_direct_path = (
+            self.config.driver_features.enable_direct_path_load if direct_path is None else bool(direct_path)
+        )
+        if is_arrow_bulk_input(data):
+            schema = getattr(data, "schema", None)
+            if schema is not None and col_list is None:
+                for field_name in getattr(schema, "names", ()):
+                    validate_identifier(str(field_name), "column_name", allow_dots=False)
+            num_rows = getattr(data, "num_rows", None)
+            if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
+                return 0
+            payload = data.buffer_view() if isinstance(data, ArrowCursor) else data
+            with self._checkout_client() as active_client:
+                return int(
+                    active_client.load_from_arrow(
+                        table_name,
+                        payload,
+                        columns=col_list,
+                        direct_path=use_direct_path,
+                        batch_size=max(1, int(batch_size)),
+                    )
+                )
+
         rows, cols = _table_to_rows_and_cols(data, columns)
         for col in cols:
             validate_identifier(str(col), "column_name", allow_dots=False)
         if not rows or not cols:
             return 0
-        use_direct_path = (
-            self.config.driver_features.enable_direct_path_load if direct_path is None else bool(direct_path)
-        )
         hint = "/*+ APPEND_VALUES */ " if use_direct_path else ""
         placeholders = ", ".join(f":{i + 1}" for i in range(len(cols)))
-        col_list = ", ".join(str(col) for col in cols)
-        sql = f"INSERT {hint}INTO {table_name} ({col_list}) VALUES ({placeholders})"
+        col_sql = ", ".join(str(col) for col in cols)
+        sql = f"INSERT {hint}INTO {table_name} ({col_sql}) VALUES ({placeholders})"
         return self.execute_many(sql, rows)
 
     def publish_notification(

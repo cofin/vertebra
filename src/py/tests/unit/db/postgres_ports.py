@@ -567,6 +567,24 @@ class FakeSyncPostgresCopyIn:
         if self.closed or self.finished:
             raise InterfaceError("CopyIn stream is closed")
         table = pa.ipc.open_stream(pa.py_buffer(batch_ipc)).read_all()
+        self._append_table(table)
+
+    def write_arrow(self, batch: Any) -> None:
+        if self.closed or self.finished:
+            raise InterfaceError("CopyIn stream is closed")
+        if isinstance(batch, pa.Table):
+            table = batch
+        elif isinstance(batch, pa.RecordBatch):
+            table = pa.Table.from_batches([batch])
+        elif hasattr(batch, "__arrow_c_stream__"):
+            table = pa.RecordBatchReader.from_stream(batch).read_all()
+        elif hasattr(batch, "__arrow_c_array__"):
+            table = pa.Table.from_batches([pa.record_batch(batch)])
+        else:
+            table = pa.ipc.open_stream(pa.py_buffer(batch)).read_all()
+        self._append_table(table)
+
+    def _append_table(self, table: pa.Table) -> None:
         if self._inferred_columns is None:
             self._inferred_columns = tuple(table.column_names)
         col_data = [table.column(idx).to_pylist() for idx in range(table.num_columns)]
@@ -989,7 +1007,7 @@ class FakeSyncPostgresClient(_BaseFakeSession):
     def copy_from_arrow(
         self,
         table_name: str,
-        first_batch_ipc: Buffer,
+        first_batch_ipc: Any,
         *,
         columns: Sequence[str] | None = None,
         schema_name: str | None = None,
@@ -997,8 +1015,23 @@ class FakeSyncPostgresClient(_BaseFakeSession):
         self._ensure_not_closed()
         target = f"{schema_name}.{table_name}" if schema_name else table_name
         copy_in = FakeSyncPostgresCopyIn(self, "", table_name=target, columns=columns)
-        copy_in.write_arrow_ipc(first_batch_ipc)
+        copy_in.write_arrow(first_batch_ipc)
         return copy_in
+
+    def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        schema_name: str | None = None,
+    ) -> int:
+        copy_in = self.copy_from_arrow(table_name, source, columns=columns, schema_name=schema_name)
+        try:
+            return copy_in.finish()
+        except BaseException:
+            copy_in.close()
+            raise
 
     def pipeline_begin(self) -> int:
         return self._pipeline_begin_sync()
@@ -1220,6 +1253,9 @@ class FakeAsyncPostgresCopyIn:
 
     async def write_arrow_ipc(self, batch_ipc: Buffer) -> None:
         self._inner.write_arrow_ipc(batch_ipc)
+
+    async def write_arrow(self, batch: Any) -> None:
+        self._inner.write_arrow(batch)
 
     async def finish(self) -> int:
         return self._inner.finish()
@@ -1631,7 +1667,7 @@ class FakeAsyncPostgresClient(_BaseFakeSession):
     async def copy_from_arrow(
         self,
         table_name: str,
-        first_batch_ipc: Buffer,
+        first_batch_ipc: Any,
         *,
         columns: Sequence[str] | None = None,
         schema_name: str | None = None,
@@ -1639,8 +1675,23 @@ class FakeAsyncPostgresClient(_BaseFakeSession):
         self._ensure_not_closed()
         target = f"{schema_name}.{table_name}" if schema_name else table_name
         copy_in = FakeAsyncPostgresCopyIn(self, "", table_name=target, columns=columns)
-        await copy_in.write_arrow_ipc(first_batch_ipc)
+        await copy_in.write_arrow(first_batch_ipc)
         return copy_in
+
+    async def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        schema_name: str | None = None,
+    ) -> int:
+        copy_in = await self.copy_from_arrow(table_name, source, columns=columns, schema_name=schema_name)
+        try:
+            return await copy_in.finish()
+        except BaseException:
+            await copy_in.aclose()
+            raise
 
     async def pipeline_begin(self) -> int:
         return self._pipeline_begin_sync()

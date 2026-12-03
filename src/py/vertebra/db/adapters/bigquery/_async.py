@@ -30,7 +30,7 @@ from vertebra.db.adapters.bigquery.object_tables import (
     ObjectRef,
     ObjectTableConfig,
 )
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
+from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input
 from vertebra.db.driver import DatabaseError
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.telemetry.db_propagation import SqlTracePropagator
@@ -148,10 +148,12 @@ class AsyncBigQueryClientProtocol(Protocol):
     def append_arrow(
         self,
         parent_table: str,
-        arrow_ipc_bytes: bytes,
+        arrow_ipc_bytes: Any,
         mode: str = "_default",
+        *,
+        columns: Sequence[str] | None = None,
     ) -> Awaitable[Mapping[str, Any]]:
-        """Append an Arrow IPC stream asynchronously via the Storage Write API."""
+        """Append an Arrow C Data Interface producer or IPC stream asynchronously via the Storage Write API."""
         ...
 
     def cursor(
@@ -528,18 +530,45 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         mode: Literal["_default", "COMMITTED", "PENDING", "BUFFERED"] = "_default",
         **kwargs: Any,
     ) -> int:
-        """Asynchronously bulk-load an Arrow IPC stream, `ArrowCursor`, or `pyarrow` table."""
+        """Asynchronously bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or IPC buffer."""
         _ = kwargs
         BigQueryCore.validate_and_quote_table(table_name)
+        col_list: list[str] | None = None
         if columns is not None:
-            for col in columns:
-                validate_identifier(str(col), "column", allow_dots=False)
+            col_list = [str(col) for col in columns]
+            for col in col_list:
+                validate_identifier(col, "column", allow_dots=False)
         client = self._ensure_client()
+        if hasattr(client, "append_arrow") and is_arrow_bulk_input(data):
+            if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
+                return 0
+            parent_table = BigQueryCore.qualify_table_resource(
+                table_name,
+                default_project=self.project_id,
+                default_dataset=self.dataset_id,
+            )
+            lease = await self._acquire_pid_lease_async()
+            try:
+                res = await (
+                    client.append_arrow(parent_table, data, mode, columns=col_list)
+                    if col_list is not None
+                    else client.append_arrow(parent_table, data, mode)
+                )
+                return int(res.get("appended_rows", 0))
+            except Exception as exc:
+                if BigQueryCore.is_storage_api_fallback_error(exc):
+                    ipc_bytes = BigQueryCore.coerce_arrow_ipc_bytes(data)
+                    if not ipc_bytes:
+                        return 0
+                    return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
+                raise
+            finally:
+                self._release_pid_lease(lease)
         ipc_bytes = BigQueryCore.coerce_arrow_ipc_bytes(data)
         if not ipc_bytes:
             return 0
         if not hasattr(client, "append_arrow"):
-            return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes)
+            return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
         parent_table = BigQueryCore.qualify_table_resource(
             table_name,
             default_project=self.project_id,
@@ -547,11 +576,15 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         )
         lease = await self._acquire_pid_lease_async()
         try:
-            res = await client.append_arrow(parent_table, ipc_bytes, mode)
+            res = await (
+                client.append_arrow(parent_table, ipc_bytes, mode, columns=col_list)
+                if col_list is not None
+                else client.append_arrow(parent_table, ipc_bytes, mode)
+            )
             return int(res.get("appended_rows", 0))
         except Exception as exc:
             if BigQueryCore.is_storage_api_fallback_error(exc):
-                return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes)
+                return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
             raise
         finally:
             self._release_pid_lease(lease)
@@ -807,12 +840,14 @@ class AsyncBigQueryDriver(AsyncDatabaseDriver[BigQueryConfig]):
         self,
         table: str,
         ipc_bytes: bytes,
+        *,
+        columns: Sequence[str] | None = None,
     ) -> int:
         quoted_table = BigQueryCore.validate_and_quote_table(table)
         rows = BigQueryCore.arrow_ipc_bytes_to_dicts(ipc_bytes)
         if not rows:
             return 0
-        cols = list(rows[0].keys())
+        cols = list(columns) if columns is not None else list(rows[0].keys())
         for col in cols:
             validate_identifier(str(col), "column", allow_dots=False)
         col_list = ", ".join(quote_dialect_identifier(str(c), "bigquery") for c in cols)

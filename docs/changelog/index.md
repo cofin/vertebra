@@ -2,6 +2,28 @@
 
 All notable changes to Vertebra are documented on this page.
 
+## 0.9.0
+
+### Added
+
+- Shared Arrow C Data Interface ingestion primitives in `vertebra-db` (`ArrowFfiInput`, `record_batch_logical_memory_size`, `resolve_column_indices`, `project_record_batch`, `unpack_dictionary_batch`, `try_extract_arrow_ffi`) and `is_arrow_bulk_input()` in `vertebra.db.arrow`.
+- Direct Arrow C Data Interface (`__arrow_c_stream__`, `__arrow_c_array__`, and raw `PyCapsule`) streaming across `load_from_arrow` on PostgreSQL, Oracle, DuckDB, MySQL, MSSQL, SQLite, BigQuery, and Spanner drivers without requiring `pyarrow` IPC serialization.
+- PostgreSQL `CopyIn.write_arrow`, `AsyncPostgresCopyIn.write_arrow`, `load_from_arrow`, `SyncPostgreSQLDriver.copy_from_arrow`, and `AsyncPostgreSQLDriver.copy_from_arrow` accept Arrow C Data Interface producers directly alongside IPC buffers, with optional column projection and per-batch streaming ([#186](https://github.com/cofin/vertebra/issues/186)).
+- Native Oracle `SyncOracleClient.load_from_arrow` and `AsyncOracleClient.load_from_arrow` streaming via `BindParameters::Arrow`, plus chunked single-round-trip `execute_batch` array binds in `execute_many`.
+- Native Spanner `SyncSpannerClient.load_from_arrow` and `AsyncSpannerClient.load_from_arrow` streaming Arrow batches directly into chunked 20,000-cell write-only mutations without Python dict or JSON intermediates.
+- BigQuery `SyncBigQueryClient.append_arrow` and `AsyncBigQueryClient.append_arrow` accept Arrow C Data Interface streams directly with optional `columns` projection and automatic splitting of batches larger than 9 MiB.
+- SQLite `load_from_arrow` supports optional `columns` projection, temporary tables (`sqlite_temp_master`), and nested `SAVEPOINT` semantics when called inside an active transaction.
+
+### Changed
+
+- PostgreSQL binary `COPY` encoding uses pre-resolved once-per-batch columnar readers, direct stack encoding for `Decimal128`/`Decimal256` into PostgreSQL base-10000 `NUMERIC`, and vectored `CopyData` wire framing (`write_vectored` / `write_all_vectored`) instead of per-row temporary allocations ([#185](https://github.com/cofin/vertebra/issues/185)).
+- MySQL, MSSQL, and SQLite bulk Arrow loaders use once-per-batch columnar readers, with single-connection prepared-statement reuse and 65,535-placeholder chunk clamping in MySQL, native TDS binary `Numeric` encoding for `Decimal128` in MSSQL, and streaming `Appender::append_record_batch` outside transactions in DuckDB.
+- `ArrowCursor.__arrow_c_stream__` streams inline IPC buffers lazily without upfront `pyarrow` deserialization, `write_arrow_shm` avoids an extra buffer copy, and `ObjectStoreStaging` passes native shared-memory cursors through without copying.
+
+### Fixed
+
+- Arrow batch memory-limit checks in `vertebra-postgres` (`record_batch_logical_memory_size`) measure each batch's own slice footprint rather than summing backing IPC buffer lengths across shared batches, preventing false `max_batch_bytes` rejections on multi-batch Arrow tables ([#184](https://github.com/cofin/vertebra/issues/184)).
+
 ## 0.8.0
 
 ### Added

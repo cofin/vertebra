@@ -18,7 +18,7 @@ from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.arrow import ArrowCursor, write_arrow_shm
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.serializers import encode_json
 from vertebra.utils.type_converters import time_iso_convert
@@ -176,17 +176,32 @@ class SpannerCore:
 
     @staticmethod
     def coerce_arrow_to_dicts(data: ArrowCursor | bytes | Any) -> list[dict[str, Any]]:
-        """Convert an `ArrowCursor`, Arrow IPC buffer, or table into a list of row dictionaries."""
+        """Convert an `ArrowCursor`, Arrow C Data Interface producer, IPC buffer, or table into row dictionaries."""
         if isinstance(data, ArrowCursor):
             return data.to_pylist()
         if isinstance(data, (bytes, bytearray, memoryview)):
             return ArrowCursor(bytes(data)).to_pylist()
         if hasattr(data, "to_pylist"):
             return list(data.to_pylist())
+        pa = import_optional("pyarrow")
+        if pa is not None:
+            if type(data).__name__ == "PyCapsule":
+                return list(pa.RecordBatchReader.from_stream(_ArrowStreamCapsuleProxy(data)).read_all().to_pylist())
+            if (
+                isinstance(data, tuple)
+                and len(data) == 2
+                and type(data[0]).__name__ == "PyCapsule"
+                and type(data[1]).__name__ == "PyCapsule"
+            ):
+                return list(pa.table(_ArrowArrayCapsuleProxy(data)).to_pylist())
+            if hasattr(data, "__arrow_c_stream__"):
+                return list(pa.RecordBatchReader.from_stream(data).read_all().to_pylist())
+            if hasattr(data, "__arrow_c_array__"):
+                return list(pa.table(data).to_pylist())
         if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
             return [dict(item) for item in data if isinstance(item, Mapping)]
         ipc_view = write_arrow_shm(data)
-        return ArrowCursor(bytes(ipc_view)).to_pylist()
+        return ArrowCursor(ipc_view, used_shm=True).to_pylist()
 
     @classmethod
     def _encode_parameters_payload(
@@ -235,3 +250,29 @@ class SpannerCore:
                 return dict(val)
             return {"type": "JSON", "value": encode_json(val)}
         return str(val)
+
+
+class _ArrowStreamCapsuleProxy:
+    """Thin adapter exposing a raw `arrow_array_stream` `PyCapsule` via `__arrow_c_stream__`."""
+
+    __slots__ = ("_capsule",)
+
+    def __init__(self, capsule: Any) -> None:
+        self._capsule = capsule
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        _ = requested_schema
+        return self._capsule
+
+
+class _ArrowArrayCapsuleProxy:
+    """Thin adapter exposing a raw `(arrow_schema, arrow_array)` capsule pair via `__arrow_c_array__`."""
+
+    __slots__ = ("_capsules",)
+
+    def __init__(self, capsules: tuple[Any, Any]) -> None:
+        self._capsules = capsules
+
+    def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]:
+        _ = requested_schema
+        return self._capsules

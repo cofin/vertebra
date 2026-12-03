@@ -1368,10 +1368,12 @@ def test_sync_bigquery_driver_close_invokes_client_close_and_clears_state(
         def append_arrow(
             self,
             parent_table: str,
-            arrow_ipc_bytes: bytes,
+            arrow_ipc_bytes: Any,
             mode: str = "_default",
+            *,
+            columns: Sequence[str] | None = None,
         ) -> dict[str, Any]:
-            _ = (parent_table, arrow_ipc_bytes, mode)
+            _ = (parent_table, arrow_ipc_bytes, mode, columns)
             return {}
 
         def cursor(self, **kwargs: Any) -> Any:
@@ -1507,10 +1509,12 @@ async def test_async_bigquery_driver_close_invokes_and_awaits_client_close(
         async def append_arrow(
             self,
             parent_table: str,
-            arrow_ipc_bytes: bytes,
+            arrow_ipc_bytes: Any,
             mode: str = "_default",
+            *,
+            columns: Sequence[str] | None = None,
         ) -> dict[str, Any]:
-            _ = (parent_table, arrow_ipc_bytes, mode)
+            _ = (parent_table, arrow_ipc_bytes, mode, columns)
             return {}
 
         def cursor(self, **kwargs: Any) -> Any:
@@ -2469,3 +2473,112 @@ async def test_async_bigquery_driver_native_cursor_matrix() -> None:
             assert excinfo.value.code == 3
     finally:
         server.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("source_kind", ["table", "reader", "stream_capsule", "arrow_cursor"])
+async def test_bigquery_load_from_arrow_passes_c_data_interface_and_columns(source_kind: str) -> None:
+    """Verify sync and async BigQuery load_from_arrow pass Arrow C Data Interface producers directly to append_arrow."""
+    base_table = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "label": pa.array(["x", "y"], type=pa.string()),
+        }
+    )
+
+    def _make_source() -> Any:
+        if source_kind == "table":
+            return base_table
+        if source_kind == "reader":
+            return pa.RecordBatchReader.from_batches(base_table.schema, base_table.to_batches())
+        if source_kind == "stream_capsule":
+            return base_table.__arrow_c_stream__()
+        return ArrowCursor.from_rows([(1, "x"), (2, "y")], columns=("id", "label"))
+
+    recorded: list[tuple[str, Any, str, Sequence[str] | None]] = []
+
+    class _RecordingBqClient:
+        def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        def dry_run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            _ = (args, kwargs)
+            raise NotImplementedError
+
+        def append_arrow(
+            self,
+            parent_table: str,
+            arrow_ipc_bytes: Any,
+            mode: str = "_default",
+            *,
+            columns: Sequence[str] | None = None,
+        ) -> dict[str, Any]:
+            recorded.append((parent_table, arrow_ipc_bytes, mode, columns))
+            return {"appended_rows": 2, "write_stream": f"{parent_table}/streams/_default"}
+
+        def cursor(self, **kwargs: Any) -> Any:
+            _ = kwargs
+            raise NotImplementedError
+
+        def close(self) -> None:
+            return None
+
+    class _RecordingAsyncBqClient:
+        async def query(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def dry_run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
+            _ = (args, kwargs)
+            raise NotImplementedError
+
+        async def append_arrow(
+            self,
+            parent_table: str,
+            arrow_ipc_bytes: Any,
+            mode: str = "_default",
+            *,
+            columns: Sequence[str] | None = None,
+        ) -> dict[str, Any]:
+            recorded.append((parent_table, arrow_ipc_bytes, mode, columns))
+            return {"appended_rows": 2, "write_stream": f"{parent_table}/streams/_default"}
+
+        def cursor(self, **kwargs: Any) -> Any:
+            _ = kwargs
+            raise NotImplementedError
+
+        def close(self) -> None:
+            return None
+
+    cfg = BigQueryConfig(project_id="proj-a", dataset_id="ds_a")
+    src_sync = _make_source()
+    sync_driver = SyncBigQueryDriver(cfg, client=_RecordingBqClient())
+    assert sync_driver.load_from_arrow("events", src_sync, columns=("id", "label"), mode="COMMITTED") == 2
+    assert recorded[-1][0] == "projects/proj-a/datasets/ds_a/tables/events"
+    assert recorded[-1][1] is src_sync
+    assert recorded[-1][2] == "COMMITTED"
+    assert recorded[-1][3] == ["id", "label"]
+
+    src_async = _make_source()
+    async_driver = AsyncBigQueryDriver(cfg, client=_RecordingAsyncBqClient())
+    assert await async_driver.load_from_arrow("events", src_async, columns=("id", "label"), mode="PENDING") == 2
+    assert recorded[-1][0] == "projects/proj-a/datasets/ds_a/tables/events"
+    assert recorded[-1][1] is src_async
+    assert recorded[-1][2] == "PENDING"
+    assert recorded[-1][3] == ["id", "label"]
+
+    native_client = SyncBigQueryClient(project_id="proj-a", dataset_id="ds_a", rest_endpoint="http://127.0.0.1:9")
+    try:
+        with pytest.raises(BigQueryError, match="not found"):
+            native_client.append_arrow("events", base_table, columns=["missing_col"])
+    finally:
+        native_client.close()

@@ -33,7 +33,12 @@ from vertebra._postgres import (
     SyncPostgresClient,
     SyncPostgresPool,
 )
-from vertebra.db.adapters.postgres.arrow import load_arrow_async, load_arrow_sync
+from vertebra.db.adapters.postgres.arrow import (
+    aiter_arrow_ipc_batches,
+    iter_arrow_ipc_batches,
+    load_arrow_async,
+    load_arrow_sync,
+)
 from vertebra.db.adapters.postgres.core import PGCOPY_BINARY_SIGNATURE, PostgreSQLCore
 from vertebra.db.driver import DataError, InterfaceError, OperationalError
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
@@ -258,11 +263,11 @@ def test_load_arrow_empty_schema_columns_schema_name_and_ambient_transaction(is_
 
 
 @pytest.mark.parametrize("is_async", (False, True))
-def test_load_arrow_missing_pyarrow_fails_before_socket_traffic(
+def test_load_arrow_missing_pyarrow_c_stream_succeeds_and_ipc_chunker_fails_fast(
     is_async: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify blocked pyarrow raises MissingDependencyError before any PostgreSQL wire traffic."""
+    """Verify C-stream loading works with pyarrow blocked while IPC chunkers still raise MissingDependencyError."""
     schema, batches = _three_arrow_batches()
     tbl = pa.Table.from_batches(batches[:1], schema=schema)
 
@@ -278,18 +283,15 @@ def test_load_arrow_missing_pyarrow_fails_before_socket_traffic(
             )
             client.connect()
             try:
-                with state.lock:
-                    baseline = state.post_ready_frames
                 monkeypatch.setitem(sys.modules, "pyarrow", None)
                 reset_dependency_cache("pyarrow")
                 try:
                     with pytest.raises(MissingDependencyError):
-                        load_arrow_sync(client, "items", tbl)
+                        list(iter_arrow_ipc_batches(tbl))
+                    assert load_arrow_sync(client, "items", tbl) == 2
                 finally:
                     monkeypatch.undo()
                     reset_dependency_cache("pyarrow")
-                with state.lock:
-                    assert state.post_ready_frames == baseline
             finally:
                 client.close()
         else:
@@ -305,25 +307,99 @@ def test_load_arrow_missing_pyarrow_fails_before_socket_traffic(
                 )
                 await aclient.connect()
                 try:
-                    with state.lock:
-                        baseline = state.post_ready_frames
                     monkeypatch.setitem(sys.modules, "pyarrow", None)
                     reset_dependency_cache("pyarrow")
                     try:
                         with pytest.raises(MissingDependencyError):
-                            await load_arrow_async(aclient, "items", tbl)
+                            _ = [chunk async for chunk in aiter_arrow_ipc_batches(tbl)]
+                        assert await load_arrow_async(aclient, "items", tbl) == 2
                     finally:
                         monkeypatch.undo()
                         reset_dependency_cache("pyarrow")
-                    with state.lock:
-                        assert state.post_ready_frames == baseline
                 finally:
                     await aclient.close()
 
             asyncio.run(_run_async())
 
-    assert state.catalog_binds == []
-    assert state.completed_copies == []
+    assert len(state.completed_copies) == 1
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ("table", "record_batch", "reader", "c_stream", "capsule", "async_batches"),
+)
+def test_load_arrow_c_data_interface_skips_pyarrow_ipc_serialization(
+    shape: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Arrow C Data Interface sources never invoke pa.ipc.new_stream during sync or async COPY."""
+    schema, batches = _three_arrow_batches()
+
+    def _forbid_new_stream(*args: object, **kwargs: object) -> object:
+        msg = "pa.ipc.new_stream must not be invoked for Arrow C Data Interface sources"
+        raise AssertionError(msg)
+
+    def _make_source() -> object:
+        if shape == "capsule":
+            return pa.Table.from_batches(batches, schema=schema).__arrow_c_stream__()
+        return _build_arrow_source(shape)
+
+    monkeypatch.setattr(pa.ipc, "new_stream", _forbid_new_stream)
+    with _running_copy_peer() as (port, state):
+        if shape == "async_batches":
+
+            async def _run_async_only() -> int:
+                aclient = AsyncPostgresClient(
+                    host="127.0.0.1",
+                    port=port,
+                    user="postgres",
+                    database="appdb",
+                    sslmode="disable",
+                    channel_binding="disable",
+                )
+                await aclient.connect()
+                try:
+                    return await load_arrow_async(aclient, "items", _make_source())
+                finally:
+                    await aclient.close()
+
+            assert asyncio.run(_run_async_only()) == 6
+        else:
+            client = SyncPostgresClient(
+                host="127.0.0.1",
+                port=port,
+                user="postgres",
+                database="appdb",
+                sslmode="disable",
+                channel_binding="disable",
+            )
+            client.connect()
+            try:
+                assert load_arrow_sync(client, "items", _make_source()) == 6
+            finally:
+                client.close()
+
+            async def _run_async() -> int:
+                aclient = AsyncPostgresClient(
+                    host="127.0.0.1",
+                    port=port,
+                    user="postgres",
+                    database="appdb",
+                    sslmode="disable",
+                    channel_binding="disable",
+                )
+                await aclient.connect()
+                try:
+                    return await load_arrow_async(aclient, "items", _make_source())
+                finally:
+                    await aclient.close()
+
+            assert asyncio.run(_run_async()) == 6
+
+    expected_copies = 1 if shape == "async_batches" else 2
+    assert len(state.completed_copies) == expected_copies
+    for _, wire_bytes, _ in state.completed_copies:
+        assert PostgreSQLCore.decode_pgcopy_rows(wire_bytes) == _expected_six_binary_tuples()
 
 
 @pytest.mark.parametrize("is_async", (False, True))
