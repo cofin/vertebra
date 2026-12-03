@@ -32,8 +32,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyString};
 use vertebra_core::shm::{ShmCapsule, ShmRegion};
 use vertebra_db::arrow_shm::{
-    ShmArrowFrameHeader, open_shm_arrow_region, read_shm_arrow_frame, release_shm_arrow_frame,
-    write_shm_arrow_region, write_shm_arrow_region_unregistered,
+    ShmArrowFrameHeader, open_shm_arrow_region, read_shm_arrow_frame,
+    release_owned_shm_arrow_region, release_shm_arrow_frame, write_shm_arrow_region,
+    write_shm_arrow_region_unregistered,
 };
 use vertebra_db::dialer::{
     AlloyDbDialer as RsAlloyDbDialer, AuthType, AwsAuroraDsqlDialer as RsAwsAuroraDsqlDialer,
@@ -1865,19 +1866,36 @@ impl ArrowBacking {
     }
 }
 
+/// Releases the segment behind an `ArrowCursor` once, on `release()` or when the last clone drops.
+///
+/// A guard either owns the segment it wrote or received, or is attached by name to a segment
+/// some other cursor or process produced. Owners release their own region on drop. Attached
+/// handles release only on an explicit `release()`, so dropping one never removes a segment
+/// its producer still serves.
 #[derive(Debug)]
 struct ArrowCursorReleaseGuard {
     shm_name: String,
     backing: Option<ArrowBacking>,
     released: AtomicBool,
+    attached_by_name: bool,
 }
 
 impl ArrowCursorReleaseGuard {
-    fn new(shm_name: String, backing: Option<ArrowBacking>) -> Self {
+    fn owned(shm_name: String, backing: ArrowBacking) -> Self {
+        Self {
+            shm_name,
+            backing: Some(backing),
+            released: AtomicBool::new(false),
+            attached_by_name: false,
+        }
+    }
+
+    fn attached(shm_name: String, backing: Option<ArrowBacking>) -> Self {
         Self {
             shm_name,
             backing,
             released: AtomicBool::new(false),
+            attached_by_name: true,
         }
     }
 
@@ -1886,15 +1904,19 @@ impl ArrowCursorReleaseGuard {
         self.released.load(Ordering::Acquire)
     }
 
-    fn release_inner(&self) -> bool {
-        let was_released = self.released.swap(true, Ordering::AcqRel);
-        let removed = if self.shm_name.is_empty() {
-            false
-        } else {
-            release_shm_arrow_frame(&self.shm_name)
-        };
+    /// Release the segment at most once and report whether this call removed anything.
+    fn release(&self) -> bool {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let release_by_name =
+            || !self.shm_name.is_empty() && release_shm_arrow_frame(&self.shm_name);
         match &self.backing {
+            Some(ArrowBacking::Region(region)) if !self.attached_by_name => {
+                release_owned_shm_arrow_region(&self.shm_name, region)
+            }
             Some(ArrowBacking::Region(region)) => {
+                let removed = release_by_name();
                 #[cfg(unix)]
                 let unlinked = region.unlink_now();
                 #[cfg(not(unix))]
@@ -1905,18 +1927,31 @@ impl ArrowCursorReleaseGuard {
                 removed || unlinked
             }
             Some(ArrowBacking::Capsule(cap)) => {
+                let removed = release_by_name();
                 let unlinked = cap.unlink_now();
                 removed || unlinked
             }
-            Some(ArrowBacking::Bytes(_)) => !was_released,
-            None => removed,
+            Some(ArrowBacking::Bytes(_)) => true,
+            None => release_by_name(),
         }
     }
 }
 
 impl Drop for ArrowCursorReleaseGuard {
     fn drop(&mut self) {
-        let _ = self.release_inner();
+        if self.attached_by_name || self.is_released() {
+            return;
+        }
+        self.released.store(true, Ordering::Release);
+        match &self.backing {
+            Some(ArrowBacking::Region(region)) => {
+                let _ = release_owned_shm_arrow_region(&self.shm_name, region);
+            }
+            Some(ArrowBacking::Capsule(cap)) => {
+                let _ = cap.unlink_now();
+            }
+            Some(ArrowBacking::Bytes(_)) | None => {}
+        }
     }
 }
 
@@ -1942,9 +1977,9 @@ impl ArrowCursor {
         row_count: usize,
         region: Arc<ShmRegion>,
     ) -> Self {
-        let cleanup = Arc::new(ArrowCursorReleaseGuard::new(
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
             shm_name.clone(),
-            Some(ArrowBacking::Region(region)),
+            ArrowBacking::Region(region),
         ));
         Self {
             shm_name,
@@ -2011,7 +2046,10 @@ impl ArrowCursor {
                 .filter(|(r, _)| r.len() >= required)
                 .map(|(r, _)| ArrowBacking::Region(r))
         };
-        let cleanup = Arc::new(ArrowCursorReleaseGuard::new(norm_name.clone(), backing));
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::attached(
+            norm_name.clone(),
+            backing,
+        ));
         Ok(Self {
             shm_name: norm_name,
             byte_len,
@@ -2033,9 +2071,9 @@ impl ArrowCursor {
         let (row_count, columns) = py
             .detach(move || validate_and_summarize_ipc_bytes(bytes_for_scan))
             .map_err(PyValueError::new_err)?;
-        let cleanup = Arc::new(ArrowCursorReleaseGuard::new(
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
             String::new(),
-            Some(ArrowBacking::Bytes(bytes)),
+            ArrowBacking::Bytes(bytes),
         ));
         Ok(Self {
             shm_name: String::new(),
@@ -2078,9 +2116,9 @@ impl ArrowCursor {
         let (norm_name, len, region) = py
             .detach(|| write_shm_arrow_region(shm_name, payload))
             .map_err(PyRuntimeError::new_err)?;
-        let cleanup = Arc::new(ArrowCursorReleaseGuard::new(
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
             norm_name.clone(),
-            Some(ArrowBacking::Region(region)),
+            ArrowBacking::Region(region),
         ));
         Ok(Self {
             shm_name: norm_name,
@@ -2147,16 +2185,16 @@ impl ArrowCursor {
         }
 
         let norm_name = normalize_optional_shm_name(shm_name);
-        let cleanup = Arc::new(ArrowCursorReleaseGuard::new(
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
             norm_name.clone(),
-            Some(ArrowBacking::Capsule(Arc::new(CapsuleBacking {
+            ArrowBacking::Capsule(Arc::new(CapsuleBacking {
                 ptr: cap_ref.ptr,
                 len: cap_ref.len,
                 ctx,
                 drop_fn: cap_ref.drop_fn,
                 unlink_fn: cap_ref.unlink_fn,
                 unlinked: AtomicBool::new(false),
-            }))),
+            })),
         ));
         Ok(Self {
             shm_name: norm_name,
@@ -2396,7 +2434,7 @@ impl ArrowCursor {
 
     pub fn release(&self, py: Python<'_>) -> bool {
         let cleanup = Arc::clone(&self.cleanup);
-        py.detach(move || cleanup.release_inner())
+        py.detach(move || cleanup.release())
     }
 
     pub fn close(&self, py: Python<'_>) -> bool {
@@ -3880,6 +3918,71 @@ mod tests {
                 );
                 assert!(cursor.release(py));
             }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arrow_cursor_drop_leaves_segments_it_does_not_own() {
+        use std::sync::Arc;
+
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        use arrow_ipc::writer::StreamWriter;
+        use vertebra_db::arrow_shm::ACTIVE_ARROW_SHM_REGIONS;
+
+        let batch = RecordBatch::try_from_iter(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut ipc_buf = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc_buf, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        let linked = |name: &str| std::path::Path::new(&format!("/dev/shm{name}")).exists();
+
+        Python::initialize();
+        Python::attach(|py| {
+            let pid = std::process::id();
+
+            // A released cursor that outlives a new segment under the same name.
+            let reuse_name = format!("vtb-py-own-reuse-{pid}");
+            let first = ArrowCursor::write_ipc_to_shm(py, &reuse_name, &ipc_buf, 3).unwrap();
+            let norm_reuse = first.shm_name.clone();
+            assert!(first.release(py));
+            assert!(!first.release(py));
+            let second = ArrowCursor::write_ipc_to_shm(py, &reuse_name, &ipc_buf, 3).unwrap();
+            drop(first);
+            assert!(ACTIVE_ARROW_SHM_REGIONS.contains_key(&norm_reuse));
+            assert!(linked(&norm_reuse));
+            assert_eq!(second.to_pylist(py).unwrap().len(), 3);
+            assert!(second.release(py));
+            assert!(!linked(&norm_reuse));
+
+            // A handle attached by name is dropped while the producer still serves the segment.
+            let attach_name = format!("vtb-py-own-attach-{pid}");
+            let producer = ArrowCursor::write_ipc_to_shm(py, &attach_name, &ipc_buf, 3).unwrap();
+            let norm_attach = producer.shm_name.clone();
+            let attached = ArrowCursor::new(norm_attach.clone(), producer.byte_len, 3).unwrap();
+            assert_eq!(attached.to_pylist(py).unwrap().len(), 3);
+            drop(attached);
+            assert!(ACTIVE_ARROW_SHM_REGIONS.contains_key(&norm_attach));
+            assert!(linked(&norm_attach));
+
+            // An attached handle whose declared length does not fit holds no mapping at all.
+            let unbacked = ArrowCursor::new(norm_attach.clone(), 1 << 30, 0).unwrap();
+            drop(unbacked);
+            assert!(ACTIVE_ARROW_SHM_REGIONS.contains_key(&norm_attach));
+            assert!(linked(&norm_attach));
+
+            // An explicit release through an attached handle still releases by name.
+            let consumer = ArrowCursor::new(norm_attach.clone(), producer.byte_len, 3).unwrap();
+            assert!(consumer.release(py));
+            assert!(!ACTIVE_ARROW_SHM_REGIONS.contains_key(&norm_attach));
+            assert!(!linked(&norm_attach));
+            assert!(!producer.release(py));
         });
     }
 

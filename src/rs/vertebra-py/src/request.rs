@@ -341,7 +341,9 @@ impl Request {
         // SAFETY: `slf` is a live GC-capable `Request` instance attached to `py`. Instances
         // recycled through PyO3's freelist start untracked (`PyObject_Init`), so re-tracking
         // before exposing the mutable dictionary guarantees CPython's cyclic GC discovers
-        // reference cycles stored in `request.state`.
+        // reference cycles stored in `request.state`. Free-threaded builds have no freelist,
+        // so every instance is already tracked there and the check-then-track is not compiled.
+        #[cfg(not(Py_GIL_DISABLED))]
         unsafe {
             if ffi::PyObject_GC_IsTracked(slf.as_ptr()) == 0 {
                 ffi::PyObject_GC_Track(slf.as_ptr().cast());
@@ -354,14 +356,13 @@ impl Request {
             .clone()
     }
 
+    /// Report the lazily created state dictionary to the cyclic GC.
+    ///
+    /// There is deliberately no `__clear__`: the only outgoing reference is an exact `dict`,
+    /// whose own `tp_clear` breaks every cycle through this request, and emptying the
+    /// dictionary here would wipe state that callers still hold a reference to.
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(self.state.get())
-    }
-
-    fn __clear__(&self, py: Python<'_>) {
-        if let Some(dict) = self.state.get() {
-            dict.bind(py).clear();
-        }
     }
 
     #[getter]

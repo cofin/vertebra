@@ -249,6 +249,20 @@ pub fn release_shm_arrow_frame(shm_name: &str) -> bool {
     }
 }
 
+/// Release the Arrow segment backed by `region`, leaving any other region that was later
+/// published under the same name registered and linked.
+pub fn release_owned_shm_arrow_region(shm_name: &str, region: &Arc<ShmRegion>) -> bool {
+    let name = normalize_shm_name(shm_name);
+    let removed = ACTIVE_ARROW_SHM_REGIONS
+        .remove_if(&name, |_, registered| Arc::ptr_eq(registered, region))
+        .is_some();
+    #[cfg(unix)]
+    let unlinked = region.unlink_now();
+    #[cfg(not(unix))]
+    let unlinked = false;
+    removed || unlinked
+}
+
 /// Single-owner incremental stream writer that concatenates Arrow IPC frames into a
 /// page-aligned `VTBARROW` shared-memory segment with 8-byte frame padding and EOS termination.
 pub struct ShmArrowStreamWriter {

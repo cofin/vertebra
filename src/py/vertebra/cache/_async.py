@@ -69,14 +69,23 @@ class AsyncCacheStore(_BaseCacheStore):
 
         Args:
             url: Backend URL (``memory://``, ``shm://``, ``valkey(s)://``, ``redis(s)://``,
-                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, or ``file://``).
+                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, or ``file://``). A ``shm://``
+                URL accepts ``capacity``, ``max_value_bytes``, and ``arena_bytes`` query values; a
+                ``capacity`` query value replaces the ``capacity`` argument.
             l1_url: Optional L1 cache URL paired with an L2 backend (including ``memory://``).
-            capacity: Maximum entry capacity (must be at least 1).
+            capacity: Maximum entry capacity (at least 1, at most 1,048,576 for ``shm://``).
             default_ttl: Default TTL in seconds applied when per-call ``ttl`` is omitted.
             key_prefix: Non-empty namespace prefix without glob wildcards.
-            max_value_bytes: Optional maximum SHM value size in bytes (default 65,536 for ``shm://``).
-            arena_bytes: Optional SHM overflow ring arena size in bytes (default 4 MiB when
-                ``max_value_bytes > 856``).
+            max_value_bytes: Largest value a ``shm://`` store accepts, in bytes (default 65,536, at
+                most 4 MiB). Larger values are not stored. Replaces a ``max_value_bytes`` query
+                value. When the segment already exists its creator's limit applies, and a warning
+                is logged if that limit is smaller than the one requested here.
+            arena_bytes: Size of the ``shm://`` overflow ring that holds values over 856 bytes
+                (default 4 MiB when ``max_value_bytes > 856``). Replaces an ``arena_bytes`` query
+                value. The ring keeps the most recent large values: once it wraps, the oldest are
+                dropped whatever their TTL, so it holds about ``arena_bytes / value size`` large
+                values regardless of ``capacity``. The segment occupies about
+                ``capacity * 1 KiB + arena_bytes`` of shared memory from creation.
             _clock: Optional injectable clock callable returning seconds as ``float``.
 
         Raises:

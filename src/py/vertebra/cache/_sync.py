@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import logging
 import math
 import threading
 import time
@@ -30,6 +31,7 @@ _SHM_DEFAULT_MAX_VALUE_BYTES = 65_536
 _SHM_MAX_CONFIGURABLE_VALUE_BYTES = 4 * 1024 * 1024
 _SHM_DEFAULT_ARENA_BYTES = 4 * 1024 * 1024
 _SHM_MAX_ARENA_BYTES = 256 * 1024 * 1024
+_SHM_MAX_CAPACITY = 1 << 20
 _SHM_ALLOWED_QUERY_PARAMS = frozenset({"max_value_bytes", "arena_bytes", "capacity"})
 _SHM_MAX_RAW_PREFIX_BYTES = 64
 _SHM_DIGEST_BYTES = 16
@@ -59,6 +61,9 @@ return seq
 _READ_CAPPED_SCRIPT = "return {redis.call('GET', KEYS[2]) or '0', redis.call('LRANGE', KEYS[1], 0, -1)}"
 
 
+_logger = logging.getLogger(__name__)
+
+
 def _parse_url_scheme(url: str) -> str:
     """Validate and return the lowercase scheme from a cache URL."""
     if "://" not in url:
@@ -85,6 +90,9 @@ def _validate_key_prefix(key_prefix: str) -> str:
 def _parse_shm_url(url: str) -> tuple[str, dict[str, int]]:
     """Extract a clean POSIX segment name and validated integer query parameters from a ``shm://`` URL."""
     parsed = urlsplit(url)
+    if parsed.fragment:
+        msg = f"shm:// URLs do not accept a fragment: {url!r}"
+        raise ValueError(msg)
     segment = f"{parsed.netloc}{parsed.path}".strip("/").replace("/", "-") or "vertebra-cache"
     params: dict[str, int] = {}
     if parsed.query:
@@ -644,6 +652,9 @@ class _BaseCacheStore:
                 arena_bytes=req_arena,
                 capacity=effective_capacity,
             )
+            if effective_capacity > _SHM_MAX_CAPACITY:
+                msg = f"capacity must be between 1 and {_SHM_MAX_CAPACITY} for shm:// stores"
+                raise ValueError(msg)
             self._capacity = effective_capacity
             self._shm_name = segment
             self._shm = ShmCache(
@@ -655,6 +666,14 @@ class _BaseCacheStore:
             )
             self._shm_max_value_bytes = self._shm.max_value_bytes
             self._shm_arena_bytes = self._shm.arena_bytes
+            if req_max_value is not None and self._shm_max_value_bytes < resolved_max_value:
+                _logger.warning(
+                    "shm cache segment %r already exists with max_value_bytes=%d; the requested %d "
+                    "does not apply and larger values are not stored",
+                    segment,
+                    self._shm_max_value_bytes,
+                    resolved_max_value,
+                )
         return scheme, validated_prefix
 
     @property
@@ -740,7 +759,33 @@ class SyncCacheStore(_BaseCacheStore):
         arena_bytes: int | None = None,
         _clock: Callable[[], float] | None = None,
     ) -> None:
-        """Initialize a synchronous cache store for the configured backend URL and optional L1 tier."""
+        """Initialize a synchronous cache store for the configured backend URL and optional L1 tier.
+
+        Args:
+            url: Backend URL (``memory://``, ``shm://``, ``valkey(s)://``, ``redis(s)://``,
+                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, or ``file://``). A ``shm://``
+                URL accepts ``capacity``, ``max_value_bytes``, and ``arena_bytes`` query values; a
+                ``capacity`` query value replaces the ``capacity`` argument.
+            l1_url: Optional L1 cache URL paired with an L2 backend (including ``memory://``).
+            capacity: Maximum entry capacity (at least 1, at most 1,048,576 for ``shm://``).
+            default_ttl: Default TTL in seconds applied when per-call ``ttl`` is omitted.
+            key_prefix: Non-empty namespace prefix without glob wildcards.
+            max_value_bytes: Largest value a ``shm://`` store accepts, in bytes (default 65,536, at
+                most 4 MiB). Larger values are not stored. Replaces a ``max_value_bytes`` query
+                value. When the segment already exists its creator's limit applies, and a warning
+                is logged if that limit is smaller than the one requested here.
+            arena_bytes: Size of the ``shm://`` overflow ring that holds values over 856 bytes
+                (default 4 MiB when ``max_value_bytes > 856``). Replaces an ``arena_bytes`` query
+                value. The ring keeps the most recent large values: once it wraps, the oldest are
+                dropped whatever their TTL, so it holds about ``arena_bytes / value size`` large
+                values regardless of ``capacity``. The segment occupies about
+                ``capacity * 1 KiB + arena_bytes`` of shared memory from creation.
+            _clock: Optional injectable clock callable returning seconds as ``float``.
+
+        Raises:
+            ValueError: When ``url``, ``l1_url``, ``capacity``, ``key_prefix``, or SHM size bounds are invalid.
+            MissingDependencyError: When required optional native modules are unavailable.
+        """
         scheme, validated_prefix = self._init_common(
             url=url,
             l1_url=l1_url,
