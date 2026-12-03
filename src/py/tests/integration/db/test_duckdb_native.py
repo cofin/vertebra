@@ -547,6 +547,10 @@ def test_duckdb_live_httpfs_gcs_bearer_rotation(
         provider.invalidate(1)
         assert provider.needs_refresh() is True
         assert driver.select_value("SELECT 1", value_type=int) == 1
-        assert provider.generation == 1
+        assert provider.generation == 2
+        assert provider.needs_refresh() is False
         driver.refresh_secrets(force=False)
         assert provider.generation == 2
+        provider.invalidate(2)
+        driver.refresh_secrets(force=False)
+        assert provider.generation == 3
