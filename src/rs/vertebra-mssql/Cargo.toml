@@ -30,7 +30,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-shm", "broker", "codecs-mssql", "pyo3", "transport"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-mssql", "pyo3", "transport"] }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }

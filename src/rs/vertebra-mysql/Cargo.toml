@@ -35,7 +35,7 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-shm", "broker", "dialer", "pyo3", "rustls-ring"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "dialer", "pyo3", "rustls-ring"] }
 webpki-root-certs = { workspace = true }
 
 [build-dependencies]

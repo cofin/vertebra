@@ -13,6 +13,10 @@ crate-type = ["rlib"]
 
 [dependencies]
 vertebra-core = { path = "../vertebra-core", default-features = false }
+arrow-array = { workspace = true, features = ["ffi"], optional = true }
+arrow-buffer = { workspace = true, optional = true }
+arrow-data = { workspace = true, optional = true }
+arrow-schema = { workspace = true, features = ["ffi"], optional = true }
 bytes = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
@@ -40,11 +44,13 @@ webpki-root-certs = { workspace = true, optional = true }
 pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
+arrow-ipc = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
 
 [features]
 default = []
+arrow-ffi = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-data", "dep:arrow-schema"]
 arrow-shm = ["dep:dashmap"]
 broker = []
 codecs-duckdb = ["arrow-shm", "dep:serde"]
@@ -89,6 +95,10 @@ transport = [
     "dep:tokio-rustls",
     "dep:webpki-root-certs",
 ]
+
+[[test]]
+name = "arrow_ffi_tests"
+required-features = ["arrow-ffi"]
 
 [[test]]
 name = "arrow_shm_stream_tests"

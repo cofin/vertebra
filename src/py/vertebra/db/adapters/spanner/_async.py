@@ -34,7 +34,7 @@ from vertebra.db.adapters.spanner.transactions import (
     AsyncSpannerTransaction,
     compute_abort_backoff_seconds,
 )
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
+from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.utils.schema import to_value_type
@@ -206,6 +206,20 @@ class AsyncSpannerClientProtocol(Protocol):
         max_commit_delay_ms: int | None = None,
     ) -> Awaitable[Mapping[str, Any]]:
         """Commit a JSON-encoded list of Spanner mutations asynchronously."""
+        ...
+
+    def load_from_arrow(
+        self,
+        table: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        mutation_mode: str = "insert_or_update",
+        transaction_tag: str | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> Awaitable[int]:
+        """Asynchronously stream an Arrow C Data Interface producer, capsule, or IPC buffer into Spanner mutations."""
         ...
 
     def batch_write(
@@ -927,25 +941,58 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         *,
         columns: Sequence[str] | None = None,
         upsert: bool = True,
+        transaction_tag: str | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
         **kwargs: Any,
     ) -> int:
-        """Asynchronously bulk-load an `ArrowCursor`, Arrow IPC buffer, or `pyarrow` table into `table_name`."""
+        """Asynchronously bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or row sequence."""
         _ = kwargs
         validate_identifier(table_name, "table_name", allow_dots=True)
+        col_list: list[str] | None = None
         if columns is not None:
-            for col in columns:
-                validate_identifier(str(col), "column", allow_dots=False)
+            col_list = [str(col) for col in columns]
+            for col in col_list:
+                validate_identifier(col, "column", allow_dots=False)
+        if self._active_transaction is None and is_arrow_bulk_input(data):
+            if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
+                return 0
+            client = self._ensure_client()
+            effective_delay = (
+                max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
+            )
+            loaded = await client.load_from_arrow(
+                table_name,
+                data,
+                columns=col_list,
+                mutation_mode="insert_or_update" if upsert else "insert",
+                transaction_tag=transaction_tag,
+                exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+                max_commit_delay_ms=effective_delay,
+            )
+            return int(loaded)
         rows = SpannerCore.coerce_arrow_to_dicts(data)
         if not rows:
             return 0
-        cols = list(columns) if columns is not None else list(rows[0].keys())
+        cols = col_list if col_list is not None else list(rows[0].keys())
         for col in cols:
             validate_identifier(str(col), "column", allow_dots=False)
         values = [[r.get(c) for c in cols] for r in rows]
-        mutation = (
-            Mutation.insert_or_update(table_name, cols, values) if upsert else Mutation.insert(table_name, cols, values)
+        rows_per_chunk = max(1, 20_000 // max(1, len(cols)))
+        mutations = [
+            (
+                Mutation.insert_or_update(table_name, cols, values[idx : idx + rows_per_chunk])
+                if upsert
+                else Mutation.insert(table_name, cols, values[idx : idx + rows_per_chunk])
+            )
+            for idx in range(0, len(values), rows_per_chunk)
+        ]
+        await self.apply_mutations(
+            mutations,
+            transaction_tag=transaction_tag,
+            exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+            max_commit_delay_ms=max_commit_delay_ms,
         )
-        await self.apply_mutations([mutation])
         return len(rows)
 
     async def export_to_object_store(

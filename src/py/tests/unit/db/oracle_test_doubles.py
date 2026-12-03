@@ -24,6 +24,7 @@ from vertebra.db.driver import (
     PoolExhaustedError,
 )
 from vertebra.db.rls import TenantScopeConfig
+from vertebra.utils.module_loader import import_optional
 
 _MOCK_OAUTH_TOKEN: Final[str] = "mock-oauth-bearer-token"
 
@@ -54,6 +55,19 @@ def _build_wallet_zip_bytes() -> bytes:
             b"-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----\n",
         )
     return buf.getvalue()
+
+
+class _OracleStreamCapsuleProxy:
+    """Thin adapter exposing a raw `arrow_array_stream` `PyCapsule` via `__arrow_c_stream__`."""
+
+    __slots__ = ("_capsule",)
+
+    def __init__(self, capsule: Any) -> None:
+        self._capsule = capsule
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        _ = requested_schema
+        return self._capsule
 
 
 def _reserve_closed_local_port() -> int:
@@ -824,6 +838,73 @@ class _StubSyncOracleClient:
         cols = [c.lower() if lowercase else c.upper() for c in raw_cols]
         return _make_arrow_cursor(rows, cols, force_shm=force_shm)
 
+    def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        direct_path: bool = False,
+        batch_size: int = 16_384,
+    ) -> int:
+        """Record a native Arrow bulk load call and return the ingested row count."""
+        self._ensure_open()
+        self._flush_piggyback()
+        col_names: list[str]
+        if columns is not None:
+            col_names = [str(c) for c in columns]
+        elif getattr(source, "schema", None) is not None:
+            col_names = [str(name) for name in source.schema.names]
+        else:
+            col_names = []
+        row_count = 0
+        if getattr(source, "num_rows", None) is not None:
+            row_count = int(source.num_rows)
+        elif type(source).__name__ == "PyCapsule":
+            pa = import_optional("pyarrow")
+            if pa is not None:
+                tbl = pa.RecordBatchReader.from_stream(_OracleStreamCapsuleProxy(source)).read_all()
+                if not col_names:
+                    col_names = list(tbl.column_names)
+                row_count = int(tbl.num_rows)
+        elif hasattr(source, "__arrow_c_stream__"):
+            pa = import_optional("pyarrow")
+            if pa is not None:
+                reader = pa.RecordBatchReader.from_stream(source)
+                tbl = reader.read_all()
+                if not col_names:
+                    col_names = list(tbl.column_names)
+                row_count = int(tbl.num_rows)
+        elif isinstance(source, (bytes, bytearray, memoryview)):
+            pa = import_optional("pyarrow")
+            if pa is not None:
+                tbl = pa.ipc.open_stream(pa.py_buffer(source)).read_all()
+                if not col_names:
+                    col_names = list(tbl.column_names)
+                row_count = int(tbl.num_rows)
+        if row_count == 0:
+            return 0
+        hint = "/*+ APPEND_VALUES */ " if direct_path else ""
+        placeholders = ", ".join(f":{i + 1}" for i in range(len(col_names)))
+        col_sql = ", ".join(col_names)
+        sql = f"INSERT {hint}INTO {table_name} ({col_sql}) VALUES ({placeholders})"
+        self.calls.append(
+            (
+                "load_from_arrow",
+                {
+                    "table_name": table_name,
+                    "sql": sql,
+                    "columns": col_names,
+                    "direct_path": direct_path,
+                    "batch_size": batch_size,
+                    "row_count": row_count,
+                },
+            )
+        )
+        if self.queued_many_counts:
+            return self.queued_many_counts.popleft()
+        return row_count
+
     def execute_pipeline_batch(
         self,
         operations: Sequence[tuple[Any, ...]],
@@ -1033,6 +1114,7 @@ class _StubAsyncOracleClient:
     execute: Any = _proxy_async("execute")
     execute_many: Any = _proxy_async("execute_many")
     query_arrow: Any = _proxy_async("query_arrow")
+    load_from_arrow: Any = _proxy_async("load_from_arrow")
     execute_pipeline_batch: Any = _proxy_async("execute_pipeline_batch")
     enqueue_notification: Any = _proxy_async("enqueue_notification")
 

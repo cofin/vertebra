@@ -18,6 +18,7 @@ from vertebra.utils.serializers import ZeroCopyCodecRegistry
 __all__ = (
     "ARROW_SHM_THRESHOLD_ROWS",
     "ArrowCursor",
+    "is_arrow_bulk_input",
     "read_arrow_shm",
     "write_arrow_shm",
 )
@@ -227,6 +228,17 @@ class ArrowCursor:
             return self._shm_cursor.__arrow_c_stream__(requested_schema=requested_schema)
         pa = import_optional("pyarrow")
         if pa is not None:
+            if self._ipc_table_cache is not None and hasattr(self._ipc_table_cache, "__arrow_c_stream__"):
+                return self._ipc_table_cache.__arrow_c_stream__(requested_schema=requested_schema)
+            view = self._validated_buffer_view()
+            if len(view) > 0:
+                try:
+                    reader = pa.ipc.open_stream(pa.py_buffer(view))
+                except (pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
+                    msg = f"ArrowCursor buffer does not contain a valid Arrow IPC stream: {exc}"
+                    raise DataError(msg) from exc
+                if hasattr(reader, "__arrow_c_stream__"):
+                    return reader.__arrow_c_stream__(requested_schema=requested_schema)
             tbl = self.to_arrow_table()
             if tbl is not self and hasattr(tbl, "__arrow_c_stream__"):
                 return tbl.__arrow_c_stream__(requested_schema=requested_schema)
@@ -558,7 +570,11 @@ def write_arrow_shm(table: Any) -> memoryview:
         except (pa.ArrowException, TypeError, ValueError, OSError) as exc:
             msg = f"Failed to serialize Arrow object to IPC stream: {exc}"
             raise DataError(msg) from exc
-        payload = sink.getvalue().to_pybytes()
+        buf = sink.getvalue()
+        view = memoryview(buf)
+        region = mmap.mmap(-1, max(4096, len(view)))
+        region[: len(view)] = view
+        return memoryview(region)[: len(view)]
     elif isinstance(table, ArrowCursor):
         view = table.buffer_view()
         if len(view) > 0:
@@ -646,6 +662,22 @@ def read_arrow_shm(region: Any, length: int | None = None) -> ArrowCursor:
     )
     cursor._native_ipc_cursor = native_cur
     return cursor
+
+
+def is_arrow_bulk_input(data: Any) -> bool:
+    """Return `True` when `data` is an Arrow C Data Interface producer, `ArrowCursor`, or IPC buffer."""
+    if isinstance(data, (ArrowCursor, bytes, bytearray, memoryview)):
+        return True
+    if hasattr(data, "__arrow_c_stream__") or hasattr(data, "__arrow_c_array__"):
+        return True
+    if type(data).__name__ == "PyCapsule":
+        return True
+    return (
+        isinstance(data, tuple)
+        and len(data) == 2
+        and type(data[0]).__name__ == "PyCapsule"
+        and type(data[1]).__name__ == "PyCapsule"
+    )
 
 
 def _hydrate_rows_with_schema(

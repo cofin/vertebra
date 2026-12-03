@@ -36,7 +36,8 @@ use crate::session::{
     ClientBeginConnect, CloseAction, CommandBudget, CopyTaskCleanupGuard, SessionHandle,
 };
 use crate::sync_client::{
-    OwnedBusyGuard, build_validated_config, copy_out_row_to_python, extract_arrow_batch_size,
+    ExtractedArrowPayload, OwnedBusyGuard, build_validated_config, copy_out_row_to_python,
+    decode_ipc_payload_to_ffi_input, extract_arrow_batch_size, extract_arrow_payload,
     extract_batch_size, extract_cloud_auth_options, extract_copy_rows_and_oids,
     extract_iam_auth_options, extract_ipc_buffer_bytes, extract_listener_channels,
     extract_max_result_bytes, extract_max_rows, extract_opt_copy_columns, extract_queue_capacity,
@@ -622,6 +623,85 @@ impl PyAsyncPostgresCopyIn {
                         ))
                     } else {
                         let wres = guard.write_arrow_ipc(&ipc_bytes).await;
+                        if wres.is_ok()
+                            && (step_guard.was_cancelled()
+                                || session.did_op_claim_cancel(lease_op_gen))
+                            && !guard.is_closed()
+                        {
+                            let _ = guard.abort("COPY FROM Arrow cancelled").await;
+                            Err(PostgresError::Operational(
+                                "COPY FROM Arrow write was cancelled".to_string(),
+                            ))
+                        } else {
+                            wres
+                        }
+                    }
+                };
+                step_guard.finish().await;
+                res
+            },
+            |py, ()| Ok(py.None()),
+            postgres_error_to_py,
+            move || {
+                cancel_ctl.request_cancel();
+            },
+            POSTGRES_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    /// Asynchronously encode and flush an Arrow C Data Interface array/stream or IPC buffer directly without Python IPC serialization.
+    pub fn write_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        batch: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let busy_guard = OwnedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
+        if self.closed_flag.load(Ordering::Acquire) {
+            return Err(postgres_error_to_py(
+                py,
+                PostgresError::Interface(
+                    "cannot call write_arrow() on a closed COPY FROM stream".to_string(),
+                ),
+            ));
+        }
+        let payload = match extract_arrow_payload(py, batch, "batch") {
+            Ok(p) => p,
+            Err(err) => {
+                return self.spawn_abort_with_py_err(
+                    py,
+                    busy_guard,
+                    "COPY FROM Arrow aborted due to invalid Arrow batch",
+                    err,
+                );
+            }
+        };
+        let (cancel_ctl, step_guard) =
+            ActiveCopyStepCancel::new_pair(&self.session, self.lease_op_gen);
+        let stream = Arc::clone(&self.stream);
+        let session = Arc::clone(&self.session);
+        let lease_op_gen = self.lease_op_gen;
+        spawn_rust_db_task_with_attr_and_cancel(
+            py,
+            async move {
+                let _keep_busy = busy_guard;
+                let res = {
+                    let mut guard = stream.lock().await;
+                    if (step_guard.was_cancelled() || session.did_op_claim_cancel(lease_op_gen))
+                        && !guard.is_closed()
+                    {
+                        let _ = guard.abort("COPY FROM Arrow cancelled").await;
+                        Err(PostgresError::Operational(
+                            "COPY FROM Arrow write was cancelled".to_string(),
+                        ))
+                    } else {
+                        let wres = match payload {
+                            ExtractedArrowPayload::Ffi(input) => {
+                                guard.write_arrow_input(input).await
+                            }
+                            ExtractedArrowPayload::Ipc(ipc_bytes) => {
+                                guard.write_arrow_ipc(&ipc_bytes).await
+                            }
+                        };
                         if wres.is_ok()
                             && (step_guard.was_cancelled()
                                 || session.did_op_claim_cancel(lease_op_gen))
@@ -2293,7 +2373,7 @@ impl PyAsyncPostgresClient {
         )
     }
 
-    /// Validate schema against `pg_catalog`, open an async binary `COPY ... FROM STDIN` stream, and flush `first_batch_ipc`.
+    /// Validate schema against `pg_catalog`, open an async binary `COPY ... FROM STDIN` stream, and flush `first_batch_ipc` (IPC buffer or Arrow C Data Interface array/stream).
     #[pyo3(signature = (table_name, first_batch_ipc, *, columns = None, schema_name = None))]
     pub fn copy_from_arrow<'py>(
         &self,
@@ -2304,7 +2384,7 @@ impl PyAsyncPostgresClient {
         schema_name: Option<&str>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let cols_owned = extract_opt_copy_columns(columns)?;
-        let ipc_owned = extract_ipc_buffer_bytes(py, first_batch_ipc, "first_batch_ipc")?;
+        let payload = extract_arrow_payload(py, first_batch_ipc, "first_batch_ipc")?;
         let session = Arc::clone(&self.session);
         let wrapper_session = Arc::clone(&self.session);
         let op_gen = session.reserve_operation_generation();
@@ -2315,16 +2395,32 @@ impl PyAsyncPostgresClient {
             &self.session,
             op_gen,
             async move {
-                session
-                    .copy_from_arrow_with_generation_as(
-                        op_gen,
-                        &table_owned,
-                        schema_owned.as_deref(),
-                        &ipc_owned,
-                        cols_owned.as_deref(),
-                        None,
-                    )
-                    .await
+                match payload {
+                    ExtractedArrowPayload::Ffi(input) => {
+                        session
+                            .copy_from_arrow_input_with_generation_as(
+                                op_gen,
+                                &table_owned,
+                                schema_owned.as_deref(),
+                                input,
+                                cols_owned.as_deref(),
+                                None,
+                            )
+                            .await
+                    }
+                    ExtractedArrowPayload::Ipc(ipc_owned) => {
+                        session
+                            .copy_from_arrow_with_generation_as(
+                                op_gen,
+                                &table_owned,
+                                schema_owned.as_deref(),
+                                &ipc_owned,
+                                cols_owned.as_deref(),
+                                None,
+                            )
+                            .await
+                    }
+                }
             },
             move |py, stream| {
                 Ok(Py::new(
@@ -2333,6 +2429,55 @@ impl PyAsyncPostgresClient {
                 )?
                 .into_any())
             },
+            postgres_error_to_py,
+        )
+    }
+
+    /// Asynchronously stream an Arrow C Data Interface source (`__arrow_c_stream__`, `__arrow_c_array__`, `PyCapsule`) or IPC buffer directly into PostgreSQL binary `COPY` and resolve the inserted row count.
+    #[pyo3(signature = (table_name, source, *, columns = None, schema_name = None))]
+    pub fn load_from_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        table_name: &str,
+        source: &Bound<'py, PyAny>,
+        columns: Option<&Bound<'py, PyAny>>,
+        schema_name: Option<&str>,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let cols_owned = extract_opt_copy_columns(columns)?;
+        let payload = extract_arrow_payload(py, source, "source")?;
+        let session = Arc::clone(&self.session);
+        let op_gen = session.reserve_operation_generation();
+        let table_owned = table_name.to_owned();
+        let schema_owned = schema_name.map(str::to_owned);
+        spawn_cancellable_op(
+            py,
+            &self.session,
+            op_gen,
+            async move {
+                let input = match payload {
+                    ExtractedArrowPayload::Ffi(input) => input,
+                    ExtractedArrowPayload::Ipc(ipc_bytes) => {
+                        match decode_ipc_payload_to_ffi_input(&ipc_bytes) {
+                            Ok(inp) => inp,
+                            Err(err) => {
+                                session.unreserve_operation_generation(op_gen);
+                                return Err(err);
+                            }
+                        }
+                    }
+                };
+                session
+                    .load_from_arrow_stream_with_generation_as(
+                        op_gen,
+                        &table_owned,
+                        schema_owned.as_deref(),
+                        input,
+                        cols_owned.as_deref(),
+                        None,
+                    )
+                    .await
+            },
+            |py, rows| Ok(rows.into_pyobject(py)?.into_any().unbind()),
             postgres_error_to_py,
         )
     }

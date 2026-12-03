@@ -1266,10 +1266,12 @@ class _ArrowOptionsBigQueryClient:
     def append_arrow(
         self,
         parent_table: str,
-        arrow_ipc_bytes: bytes,
+        arrow_ipc_bytes: Any,
         mode: str = "_default",
+        *,
+        columns: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        _ = (parent_table, arrow_ipc_bytes, mode)
+        _ = (parent_table, arrow_ipc_bytes, mode, columns)
         raise NotImplementedError
 
     def cursor(
@@ -1362,10 +1364,12 @@ class _AsyncArrowOptionsBigQueryClient:
     async def append_arrow(
         self,
         parent_table: str,
-        arrow_ipc_bytes: bytes,
+        arrow_ipc_bytes: Any,
         mode: str = "_default",
+        *,
+        columns: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        return self.sync.append_arrow(parent_table, arrow_ipc_bytes, mode)
+        return self.sync.append_arrow(parent_table, arrow_ipc_bytes, mode, columns=columns)
 
     def cursor(
         self,

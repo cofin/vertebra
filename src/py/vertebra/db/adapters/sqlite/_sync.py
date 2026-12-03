@@ -14,6 +14,7 @@ from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
     _table_to_rows_and_cols,
+    is_arrow_bulk_input,
 )
 from vertebra.db.driver import (
     SQLITE_DIALECT_TAG,
@@ -327,16 +328,26 @@ class SyncSQLiteDriver(SyncDatabaseDriver[SQLiteConfig]):
         columns: Sequence[str] | None = None,
         **kwargs: Any,
     ) -> int:
-        """Bulk-ingest an Arrow Table, ArrowCursor, or row sequence into table_name."""
+        """Bulk-ingest an Arrow C stream/array, `ArrowCursor`, IPC bytes, or row sequence into `table_name`."""
         _ = kwargs
         validate_identifier(table_name, "table_name", allow_dots=True)
+        col_list: list[str] | None = None
         if columns is not None:
+            col_list = []
             for col in columns:
-                validate_identifier(str(col), "column", allow_dots=False)
-        if isinstance(data, (bytes, bytearray, memoryview)):
-            return self._require_client().load_from_arrow(table_name, bytes(data))
-        if isinstance(data, ArrowCursor):
-            return self._require_client().load_from_arrow(table_name, bytes(data.buffer_view()))
+                col_str = str(col)
+                validate_identifier(col_str, "column", allow_dots=False)
+                col_list.append(col_str)
+        if is_arrow_bulk_input(data):
+            schema = getattr(data, "schema", None)
+            if schema is not None and col_list is None:
+                for field_name in getattr(schema, "names", ()):
+                    validate_identifier(str(field_name), "column", allow_dots=False)
+            num_rows = getattr(data, "num_rows", None)
+            if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
+                return 0
+            payload = data.buffer_view() if isinstance(data, ArrowCursor) else data
+            return self._require_client().load_from_arrow(table_name, payload, columns=col_list)
         rows, cols = _table_to_rows_and_cols(data, columns)
         for col in cols:
             validate_identifier(str(col), "column", allow_dots=False)
@@ -344,8 +355,8 @@ class SyncSQLiteDriver(SyncDatabaseDriver[SQLiteConfig]):
             return 0
         placeholders = ", ".join("?" for _ in cols)
         quoted_table = quote_dialect_identifier(table_name, self.dialect)
-        col_list = ", ".join(quote_dialect_identifier(str(col), self.dialect) for col in cols)
-        sql = f"INSERT INTO {quoted_table} ({col_list}) VALUES ({placeholders})"
+        col_sql = ", ".join(quote_dialect_identifier(str(col), self.dialect) for col in cols)
+        sql = f"INSERT INTO {quoted_table} ({col_sql}) VALUES ({placeholders})"
         return self.execute_many(sql, rows)
 
     def execute_script(self, sql_script: str) -> None:

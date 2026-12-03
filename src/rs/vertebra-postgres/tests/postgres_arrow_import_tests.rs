@@ -13,8 +13,9 @@ use std::time::Duration;
 use arrow_array::{
     ArrayRef, BinaryArray, Date32Array, Date64Array, Decimal128Array, Decimal256Array,
     DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array,
-    Int8Array, Int32Array, ListArray, RecordBatch, StringArray, StructArray, Time32SecondArray,
-    Time64NanosecondArray, TimestampNanosecondArray, UInt16Array, UInt64Array,
+    Int8Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+    Time32SecondArray, Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray,
+    UInt16Array, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_ipc::writer::StreamWriter;
@@ -2007,16 +2008,29 @@ try:
         def __arrow_c_stream__(self, requested_schema=None):
             return self._tbl.__arrow_c_stream__(requested_schema)
 
+    def _count_rows(src):
+        if isinstance(src, pa.Table):
+            return src.num_rows
+        if isinstance(src, pa.RecordBatch):
+            return src.num_rows
+        if hasattr(src, "__arrow_c_stream__"):
+            return pa.RecordBatchReader.from_stream(src).read_all().num_rows
+        if hasattr(src, "__arrow_c_array__"):
+            return pa.record_batch(src).num_rows
+        return pa.ipc.open_stream(src).read_all().num_rows
+
     class FakeSyncCopyIn:
         def __init__(self):
-            self.batches = []
+            self.row_counts = []
             self.closed = False
             self.finished = False
         def write_arrow_ipc(self, b):
-            self.batches.append(bytes(b))
+            self.row_counts.append(_count_rows(bytes(b)))
+        def write_arrow(self, b):
+            self.row_counts.append(_count_rows(b))
         def finish(self):
             self.finished = True
-            return sum(pa.ipc.open_stream(c).read_all().num_rows for c in self.batches)
+            return sum(self.row_counts)
         def close(self):
             self.closed = True
 
@@ -2026,10 +2040,15 @@ try:
             self.last_copy = None
         def copy_from_arrow(self, table_name, first_batch_ipc, *, columns=None, schema_name=None):
             copy_in = FakeSyncCopyIn()
-            copy_in.batches.append(bytes(first_batch_ipc))
+            copy_in.write_arrow(first_batch_ipc)
             self.calls.append((table_name, columns, schema_name))
             self.last_copy = copy_in
             return copy_in
+        def load_from_arrow(self, table_name, source, *, columns=None, schema_name=None):
+            copy_in = self.copy_from_arrow(
+                table_name, source, columns=columns, schema_name=schema_name
+            )
+            return copy_in.finish()
 
     sync_client = FakeSyncClient()
     tbl2 = pa.Table.from_batches([batch, batch])
@@ -2046,9 +2065,11 @@ try:
 
     class FailingAsyncCopyIn:
         def __init__(self, first):
-            self.batches = [bytes(first)]
+            self.row_counts = [_count_rows(first)]
             self.aclosed = False
         async def write_arrow_ipc(self, b):
+            raise RuntimeError("boom on batch 2")
+        async def write_arrow(self, b):
             raise RuntimeError("boom on batch 2")
         async def finish(self):
             return 0
@@ -2067,17 +2088,24 @@ try:
             else:
                 class OkAsyncCopyIn:
                     def __init__(self, first):
-                        self.batches = [bytes(first)]
+                        self.row_counts = [_count_rows(first)]
                         self.aclosed = False
                     async def write_arrow_ipc(self, b):
-                        self.batches.append(bytes(b))
+                        self.row_counts.append(_count_rows(bytes(b)))
+                    async def write_arrow(self, b):
+                        self.row_counts.append(_count_rows(b))
                     async def finish(self):
-                        return sum(pa.ipc.open_stream(x).read_all().num_rows for x in self.batches)
+                        return sum(self.row_counts)
                     async def aclose(self):
                         self.aclosed = True
                 c = OkAsyncCopyIn(first_batch_ipc)
             self.last_copy = c
             return c
+        async def load_from_arrow(self, table_name, source, *, columns=None, schema_name=None):
+            copy_in = await self.copy_from_arrow(
+                table_name, source, columns=columns, schema_name=schema_name
+            )
+            return await copy_in.finish()
 
     async def _run_async():
         ok_client = FakeAsyncClient(fail=False)
@@ -2094,12 +2122,16 @@ try:
         achunks = [c async for c in aiter_arrow_ipc_batches(empty_tbl)]
         assert len(achunks) == 1
 
+        async def _async_batches():
+            yield batch
+            yield batch
+
         bad_client = FakeAsyncClient(fail=True)
         try:
             await load_arrow_async(
                 bad_client,
                 "events",
-                pa.RecordBatchReader.from_batches(schema, [batch, batch]),
+                _async_batches(),
                 schema_name="reporting",
             )
             raise AssertionError("expected RuntimeError")
@@ -2265,4 +2297,108 @@ async fn pooled_copy_from_dropped_finish_retains_pool_slot_and_marks_ambient_fai
     pool.close(Duration::from_millis(300)).await.unwrap();
     server.await.unwrap();
     assert_eq!(startups.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn multi_column_shared_ipc_batch_under_8mib_decodes_and_encodes() {
+    let catalog = TypeCatalog::new_with_builtins();
+    let ctx = CodecContext::default();
+    let num_rows = 2_000usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        ),
+        Field::new("t1", DataType::Utf8, false),
+        Field::new("t2", DataType::Utf8, false),
+        Field::new("t3", DataType::Utf8, false),
+        Field::new("t4", DataType::Utf8, false),
+        Field::new("t5", DataType::Utf8, false),
+        Field::new("t6", DataType::Utf8, false),
+        Field::new("t7", DataType::Utf8, false),
+        Field::new("n1", DataType::Decimal128(18, 4), false),
+        Field::new("n2", DataType::Decimal128(18, 4), false),
+        Field::new("n3", DataType::Decimal128(18, 4), false),
+    ]));
+    let wide = "a".repeat(380);
+    let make_str = || {
+        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+            wide.as_str(),
+            num_rows,
+        ))) as ArrayRef
+    };
+    let make_dec = || {
+        Arc::new(
+            Decimal128Array::from_iter_values((0..num_rows as i128).map(|i| i * 10_000 + 2500))
+                .with_precision_and_scale(18, 4)
+                .unwrap(),
+        ) as ArrayRef
+    };
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..num_rows as i64)),
+            Arc::new(TimestampMicrosecondArray::from_iter_values(
+                (0..num_rows as i64).map(|i| 1_700_000_000_000_000 + i),
+            )),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_dec(),
+            make_dec(),
+            make_dec(),
+        ],
+    )
+    .unwrap();
+
+    let ipc = serialize_ipc_batches(&schema, &[batch]);
+    assert!(
+        ipc.len() > 5 * 1024 * 1024 && ipc.len() < MAX_ARROW_COPY_BATCH_BYTES,
+        "expected 5-8 MiB IPC payload, got {} bytes",
+        ipc.len()
+    );
+
+    let (decoded_schema, decoded_batches) = decode_bounded_ipc_batches(&ipc).unwrap();
+    assert_eq!(decoded_batches.len(), 1);
+    assert!(
+        decoded_batches[0].get_array_memory_size() > MAX_ARROW_COPY_BATCH_BYTES * 8,
+        "test must exercise shared IPC buffer capacity inflation"
+    );
+
+    let target_cols = vec![
+        col("id", INT8_OID, -1),
+        col("ts", TIMESTAMP_OID, -1),
+        col("t1", TEXT_OID, -1),
+        col("t2", TEXT_OID, -1),
+        col("t3", TEXT_OID, -1),
+        col("t4", TEXT_OID, -1),
+        col("t5", TEXT_OID, -1),
+        col("t6", TEXT_OID, -1),
+        col("t7", TEXT_OID, -1),
+        col("n1", NUMERIC_OID, -1),
+        col("n2", NUMERIC_OID, -1),
+        col("n3", NUMERIC_OID, -1),
+    ];
+    let plan =
+        PostgresArrowImportPlan::from_schema(&decoded_schema, &target_cols, &catalog).unwrap();
+    let mut encoder = BinaryCopyEncoder::new(target_cols.len()).unwrap();
+    let mut out = BytesMut::new();
+    plan.encode_batch(&decoded_batches[0], &mut encoder, &ctx, &catalog, &mut out)
+        .unwrap();
+    encoder.finish_trailer(&mut out).unwrap();
+
+    let mut decoder = BinaryCopyDecoder::new(target_cols.len());
+    decoder.push(&out).unwrap();
+    let mut rows = 0usize;
+    while decoder.next_row().unwrap().is_some() {
+        rows += 1;
+    }
+    assert_eq!(rows, num_rows);
+    assert_eq!(decoder.finish().unwrap(), num_rows as u64);
 }

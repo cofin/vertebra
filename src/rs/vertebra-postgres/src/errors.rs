@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyTuple, PyType};
 use vertebra_db::py_errors::{
@@ -42,6 +42,8 @@ pub enum PostgresError {
     Interface(String),
     #[error("PostgreSQL data error: {0}")]
     Data(String),
+    #[error("Arrow stream producer error: {0}")]
+    StreamProducer(String),
     #[error("PostgreSQL operational error: {0}")]
     Operational(String),
     #[error("PostgreSQL connection pool exhausted: {0}")]
@@ -187,6 +189,7 @@ pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
             instantiate_exc(py, &types.interface, &msg, None, transient)
         }
         PostgresError::Data(msg) => instantiate_exc(py, &types.data, &msg, None, transient),
+        PostgresError::StreamProducer(msg) => PyOSError::new_err(msg),
         PostgresError::Operational(msg) => {
             instantiate_exc(py, &types.operational, &msg, None, transient)
         }

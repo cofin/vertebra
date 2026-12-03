@@ -1,16 +1,24 @@
 use std::hint::black_box;
+use std::sync::Arc;
 
+use arrow_array::{
+    ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use bytes::{BufMut, BytesMut};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
+use _postgres::arrow::PostgresArrowImportPlan;
+use _postgres::codecs::numeric::{encode_decimal128_binary, encode_decimal256_binary};
 use _postgres::codecs::{
-    CodecContext, INT4_OID, INT8_OID, JSONB_OID, NUMERIC_OID, TEXT_OID, TypeCatalog, TypeInfo,
-    TypeKind, decode_value, decode_value_with_catalog, encode_value, encode_value_with_catalog,
+    CodecContext, INT4_OID, INT8_OID, JSONB_OID, NUMERIC_OID, TEXT_OID, TIMESTAMP_OID, TypeCatalog,
+    TypeInfo, TypeKind, decode_value, decode_value_with_catalog, encode_value,
+    encode_value_with_catalog,
 };
 use _postgres::copy::{BinaryCopyDecoder, BinaryCopyEncoder};
 use _postgres::extended::{Parameter, encode_bind};
 use _postgres::replication::pgoutput::PgOutputDecoder;
-use _postgres::result::{Format, PgNumeric, PgValue};
+use _postgres::result::{Column, Format, PgNumeric, PgValue};
 
 fn build_vector_value() -> PgValue {
     PgValue::Vector {
@@ -242,11 +250,119 @@ fn bench_postgres_pgoutput_decode(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_postgres_arrow_pgcopy_12col(c: &mut Criterion) {
+    let ctx = CodecContext::default();
+    let catalog = TypeCatalog::new_with_builtins();
+    let num_rows = 2_000usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        ),
+        Field::new("t1", DataType::Utf8, false),
+        Field::new("t2", DataType::Utf8, false),
+        Field::new("t3", DataType::Utf8, false),
+        Field::new("t4", DataType::Utf8, false),
+        Field::new("t5", DataType::Utf8, false),
+        Field::new("t6", DataType::Utf8, false),
+        Field::new("t7", DataType::Utf8, false),
+        Field::new("n1", DataType::Decimal128(18, 4), false),
+        Field::new("n2", DataType::Decimal128(18, 4), false),
+        Field::new("n3", DataType::Decimal128(18, 4), false),
+    ]));
+    let wide = "x".repeat(128);
+    let make_str = || {
+        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+            wide.as_str(),
+            num_rows,
+        ))) as ArrayRef
+    };
+    let make_dec = || {
+        Arc::new(
+            Decimal128Array::from_iter_values((0..num_rows as i128).map(|i| i * 10_000 + 4321))
+                .with_precision_and_scale(18, 4)
+                .unwrap(),
+        ) as ArrayRef
+    };
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..num_rows as i64)),
+            Arc::new(TimestampMicrosecondArray::from_iter_values(
+                (0..num_rows as i64).map(|i| 1_700_000_000_000_000 + i),
+            )),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_str(),
+            make_dec(),
+            make_dec(),
+            make_dec(),
+        ],
+    )
+    .unwrap();
+    let target_cols = vec![
+        Column::try_new("id", INT8_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("ts", TIMESTAMP_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("t1", TEXT_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("t2", TEXT_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("t3", TEXT_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("t4", TEXT_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("t5", TEXT_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("t6", TEXT_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("t7", TEXT_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("n1", NUMERIC_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("n2", NUMERIC_OID, Format::Binary, -1, 0, 0).unwrap(),
+        Column::try_new("n3", NUMERIC_OID, Format::Binary, -1, 0, 0).unwrap(),
+    ];
+    let plan = PostgresArrowImportPlan::from_schema(&schema, &target_cols, &catalog).unwrap();
+    let mut wire = BytesMut::with_capacity(4 * 1024 * 1024);
+
+    let mut group = c.benchmark_group("postgres/pgcopy_arrow");
+    group.throughput(Throughput::Elements(num_rows as u64));
+    group.bench_function("encode_batch_12col_2000_rows", |b| {
+        b.iter(|| {
+            let mut encoder = BinaryCopyEncoder::new(target_cols.len()).unwrap();
+            wire.clear();
+            plan.encode_batch(black_box(&batch), &mut encoder, &ctx, &catalog, &mut wire)
+                .unwrap();
+            black_box(wire.len())
+        });
+    });
+
+    let mut num_buf = BytesMut::with_capacity(64);
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("encode_decimal128_direct", |b| {
+        b.iter(|| {
+            num_buf.clear();
+            encode_decimal128_binary(black_box(123_456_789_012_345_678), 18, 4, &mut num_buf)
+                .unwrap();
+            black_box(num_buf.len())
+        });
+    });
+    let dec256_val =
+        arrow_buffer::i256::from_string("1234567890123456789012345678901234567890").unwrap();
+    group.bench_function("encode_decimal256_direct", |b| {
+        b.iter(|| {
+            num_buf.clear();
+            encode_decimal256_binary(black_box(dec256_val), 50, 10, &mut num_buf).unwrap();
+            black_box(num_buf.len())
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_postgres_codecs,
     bench_postgres_wire_bind,
     bench_postgres_pgcopy_100_rows,
+    bench_postgres_arrow_pgcopy_12col,
     bench_postgres_pgoutput_decode,
 );
 criterion_main!(benches);

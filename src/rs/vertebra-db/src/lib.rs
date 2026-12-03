@@ -15,6 +15,8 @@
 //! - DuckDB 2.0-safe `SET` bootstrap statements and `ShmRegion` Arrow IPC frame re-exports (`duckdb`).
 //! - Shared credential and TLS wiring for the official Google Cloud Rust clients (`gcp`).
 
+#[cfg(feature = "arrow-ffi")]
+pub mod arrow_ffi;
 #[cfg(feature = "arrow-shm")]
 pub mod arrow_shm;
 #[cfg(feature = "broker")]
@@ -50,6 +52,14 @@ pub fn install_rustls_ring_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+#[cfg(all(feature = "arrow-ffi", feature = "pyo3"))]
+pub use arrow_ffi::try_extract_arrow_ffi;
+#[cfg(feature = "arrow-ffi")]
+pub use arrow_ffi::{
+    ARROW_ARRAY_CAPSULE_NAME, ARROW_ARRAY_STREAM_CAPSULE_NAME, ARROW_SCHEMA_CAPSULE_NAME,
+    ArrowFfiInput, project_record_batch, record_batch_logical_memory_size, resolve_column_indices,
+    unpack_dictionary_batch,
+};
 #[cfg(feature = "arrow-shm")]
 pub use arrow_shm::{
     ACTIVE_ARROW_SHM_REGIONS, ARROW_IPC_EOS_MARKER, SHM_ARROW_MAGIC, ShmArrowFrameHeader,

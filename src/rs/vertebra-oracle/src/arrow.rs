@@ -4,6 +4,7 @@
 //! `RecordBatch` streams into Arrow IPC stream bytes (`(Vec<u8>, usize)`), which are then framed
 //! into 16-byte `VTBARROW` shared-memory segments via `vertebra-db`.
 
+use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -12,8 +13,11 @@ use arrow_array::builder::{
 use arrow_array::{
     Array, ArrayRef, Decimal128Array, Float64Array, Int8Array, Int16Array, Int32Array, RecordBatch,
 };
+use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
+use vertebra_db::arrow_ffi::{ArrowFfiInput, project_record_batch, unpack_dictionary_batch};
+use vertebra_db::arrow_shm::ShmArrowFrameHeader;
 
 use crate::errors::OracleError;
 use crate::types::{OracleCellValue, OracleColumn};
@@ -473,8 +477,155 @@ pub fn oracledb_batch_to_arrow_ipc_chunked(
     batches_to_arrow_ipc(&slices, lowercase_column_names)
 }
 
+fn validate_oracle_ident_part(part: &str, label: &str) -> Result<(), OracleError> {
+    let bytes = part.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return Err(OracleError::Interface(format!(
+            "Invalid Oracle {label} identifier `{part}`"
+        )));
+    }
+    if !matches!(bytes[0], b'A'..=b'Z' | b'a'..=b'z' | b'_') {
+        return Err(OracleError::Interface(format!(
+            "Invalid Oracle {label} identifier `{part}`"
+        )));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$' | b'#'))
+    {
+        return Err(OracleError::Interface(format!(
+            "Invalid Oracle {label} identifier `{part}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a possibly schema-qualified Oracle table name (`table` or `schema.table`).
+pub fn validate_oracle_table_name(table_name: &str) -> Result<(), OracleError> {
+    if table_name.is_empty() || table_name.contains('\0') {
+        return Err(OracleError::Interface(format!(
+            "Invalid Oracle table_name `{table_name}`"
+        )));
+    }
+    let parts: Vec<&str> = table_name.split('.').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err(OracleError::Interface(format!(
+            "Invalid Oracle table_name `{table_name}`"
+        )));
+    }
+    for part in parts {
+        validate_oracle_ident_part(part, "table_name")?;
+    }
+    Ok(())
+}
+
+/// Validate an Oracle column identifier.
+pub fn validate_oracle_column_name(column_name: &str) -> Result<(), OracleError> {
+    validate_oracle_ident_part(column_name, "column_name")
+}
+
+/// Build an Oracle `INSERT [/*+ APPEND_VALUES */ ]INTO <table> (<cols>) VALUES (:1, ...)` statement.
+pub fn build_oracle_insert_sql(
+    table_name: &str,
+    columns: &[String],
+    direct_path: bool,
+) -> Result<String, OracleError> {
+    validate_oracle_table_name(table_name)?;
+    if columns.is_empty() {
+        return Err(OracleError::Interface(
+            "Oracle load_from_arrow requires at least one column".to_owned(),
+        ));
+    }
+    for col in columns {
+        validate_oracle_column_name(col)?;
+    }
+    let hint = if direct_path {
+        "/*+ APPEND_VALUES */ "
+    } else {
+        ""
+    };
+    let col_list = columns.join(", ");
+    let mut placeholders = String::with_capacity(columns.len() * 4);
+    for idx in 0..columns.len() {
+        if idx > 0 {
+            placeholders.push_str(", ");
+        }
+        use std::fmt::Write as _;
+        let _ = write!(placeholders, ":{}", idx + 1);
+    }
+    Ok(format!(
+        "INSERT {hint}INTO {table_name} ({col_list}) VALUES ({placeholders})"
+    ))
+}
+
+/// Decode raw Arrow IPC stream/file bytes or a `VTBARROW` framed buffer into an [`ArrowFfiInput`].
+pub fn decode_arrow_ipc_or_vtbarrow(bytes: &[u8]) -> Result<ArrowFfiInput, OracleError> {
+    let payload = if bytes.len() >= 8 && &bytes[..8] == b"VTBARROW" {
+        let header = ShmArrowFrameHeader::from_slice(bytes).map_err(OracleError::data_error)?;
+        let byte_len = usize::try_from(header.byte_len).map_err(|_| {
+            OracleError::data_error("VTBARROW frame byte_len overflows usize".to_owned())
+        })?;
+        let frame_end = ShmArrowFrameHeader::SIZE
+            .checked_add(byte_len)
+            .ok_or_else(|| OracleError::data_error("VTBARROW frame size overflow".to_owned()))?;
+        bytes
+            .get(ShmArrowFrameHeader::SIZE..frame_end)
+            .ok_or_else(|| {
+                OracleError::data_error(format!(
+                    "VTBARROW frame declares {frame_end} bytes but buffer holds {}",
+                    bytes.len()
+                ))
+            })?
+    } else {
+        bytes
+    };
+    if payload.is_empty() {
+        return Err(OracleError::data_error(
+            "Arrow IPC payload is empty".to_owned(),
+        ));
+    }
+    if payload.starts_with(b"ARROW1") {
+        let reader = FileReader::try_new(Cursor::new(payload), None)
+            .map_err(|e| OracleError::data_error(format!("Invalid Arrow IPC file: {e}")))?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res
+                .map_err(|e| OracleError::data_error(format!("Invalid Arrow IPC batch: {e}")))?;
+            batches.push(batch);
+        }
+        Ok(ArrowFfiInput::from_batches(schema, batches))
+    } else {
+        let reader = StreamReader::try_new(Cursor::new(payload), None)
+            .map_err(|e| OracleError::data_error(format!("Invalid Arrow IPC stream: {e}")))?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res
+                .map_err(|e| OracleError::data_error(format!("Invalid Arrow IPC batch: {e}")))?;
+            batches.push(batch);
+        }
+        Ok(ArrowFfiInput::from_batches(schema, batches))
+    }
+}
+
+/// Project `batch` to `column_indices` and unpack dictionary-encoded columns so `oracledb` can bind
+/// the resulting [`RecordBatch`] directly via `BindParameters::Arrow`.
+pub fn prepare_batch_for_oracledb(
+    batch: &RecordBatch,
+    column_indices: &[usize],
+) -> Result<RecordBatch, OracleError> {
+    let projected = project_record_batch(batch, column_indices)
+        .map_err(|e| OracleError::data_error(format!("Arrow column projection failed: {e}")))?;
+    unpack_dictionary_batch(&projected)
+        .map_err(|e| OracleError::data_error(format!("Arrow dictionary unpack failed: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
+    use arrow_array::types::Int32Type;
+    use arrow_array::{DictionaryArray, Int64Array, StringArray};
+
     use super::*;
 
     #[test]
@@ -512,5 +663,55 @@ mod tests {
         let (ipc_bytes, row_count) = rows_to_arrow_ipc(&cols, &rows, true).expect("arrow ipc");
         assert_eq!(row_count, 2);
         assert!(!ipc_bytes.is_empty());
+    }
+
+    #[test]
+    fn test_build_oracle_insert_sql_and_identifier_validation() {
+        let cols = vec!["id".to_owned(), "name".to_owned()];
+        assert_eq!(
+            build_oracle_insert_sql("hr.items", &cols, true).expect("direct path sql"),
+            "INSERT /*+ APPEND_VALUES */ INTO hr.items (id, name) VALUES (:1, :2)"
+        );
+        assert_eq!(
+            build_oracle_insert_sql("items", &cols, false).expect("standard sql"),
+            "INSERT INTO items (id, name) VALUES (:1, :2)"
+        );
+        assert!(build_oracle_insert_sql("bad;table", &cols, false).is_err());
+        assert!(build_oracle_insert_sql("items", &["bad;col".to_owned()], false).is_err());
+    }
+
+    #[test]
+    fn test_decode_ipc_and_prepare_dictionary_batch_for_oracledb() {
+        let dict: DictionaryArray<Int32Type> =
+            vec![Some("alpha"), None, Some("beta"), Some("alpha")]
+                .into_iter()
+                .collect();
+        let ids = Int64Array::from(vec![10, 20, 30, 40]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tag", dict.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(dict)])
+            .expect("record batch");
+
+        let prepared = prepare_batch_for_oracledb(&batch, &[1, 0]).expect("prepared");
+        assert_eq!(prepared.schema().field(0).name(), "tag");
+        assert_eq!(prepared.schema().field(0).data_type(), &DataType::Utf8);
+        assert_eq!(prepared.schema().field(1).name(), "id");
+        let tags = prepared
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("unpacked utf8");
+        assert_eq!(tags.value(0), "alpha");
+        assert!(tags.is_null(1));
+        assert_eq!(tags.value(2), "beta");
+        assert_eq!(tags.value(3), "alpha");
+
+        let (ipc_bytes, _) = batches_to_arrow_ipc(&[prepared], false).expect("ipc");
+        let mut decoded = decode_arrow_ipc_or_vtbarrow(&ipc_bytes).expect("decode ipc");
+        let decoded_batch = decoded.next().expect("batch").expect("ok");
+        assert_eq!(decoded_batch.num_rows(), 4);
+        assert_eq!(decoded_batch.num_columns(), 2);
     }
 }

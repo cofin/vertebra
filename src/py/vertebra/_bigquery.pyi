@@ -181,10 +181,12 @@ class SyncBigQueryClient:
     def append_arrow(
         self,
         parent_table: str,
-        arrow_ipc_bytes: bytes,
+        arrow_ipc_bytes: Any,
         mode: str = "_default",
+        *,
+        columns: Sequence[str] | None = None,
     ) -> BigQueryAppendResult:
-        """Append an Arrow IPC stream to `parent_table` via the Storage Write API."""
+        """Append an Arrow C Data Interface stream, array, capsule, or IPC buffer via the Storage Write API."""
         ...
     def close(self) -> None:
         """Close the client handle."""
@@ -363,10 +365,12 @@ class AsyncBigQueryClient:
     def append_arrow(
         self,
         parent_table: str,
-        arrow_ipc_bytes: bytes,
+        arrow_ipc_bytes: Any,
         mode: str = "_default",
+        *,
+        columns: Sequence[str] | None = None,
     ) -> Awaitable[BigQueryAppendResult]:
-        """Append an Arrow IPC stream asynchronously via the Storage Write API."""
+        """Append an Arrow C Data Interface stream, array, capsule, or IPC buffer asynchronously via the Storage Write API."""
         ...
     def close(self) -> None:
         """Close the client handle."""

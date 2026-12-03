@@ -230,6 +230,15 @@ class SyncOracleClient:
         force_shm: bool | None = None,
         enable_lowercase_column_names: bool | None = None,
     ) -> ArrowCursor: ...
+    def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        direct_path: bool = False,
+        batch_size: int = 16384,
+    ) -> int: ...
     def execute_pipeline_batch(
         self,
         operations: Sequence[tuple[Any, ...]],
@@ -469,6 +478,15 @@ class AsyncOracleClient:
         force_shm: bool | None = None,
         enable_lowercase_column_names: bool | None = None,
     ) -> Awaitable[ArrowCursor]: ...
+    def load_from_arrow(
+        self,
+        table_name: str,
+        source: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        direct_path: bool = False,
+        batch_size: int = 16384,
+    ) -> Awaitable[int]: ...
     def execute_pipeline_batch(
         self,
         operations: Sequence[tuple[Any, ...]],

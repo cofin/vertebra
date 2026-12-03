@@ -561,6 +561,58 @@ def test_arrow_cursor_empty_buffer_constructs_from_rows_and_polars_roundtrip() -
             ipc_cursor.to_polars()
 
 
+def test_arrow_cursor_inline_c_stream_exports_lazily_without_decoding_table() -> None:
+    """Exporting __arrow_c_stream__ from an inline IPC buffer avoids eagerly decoding _ipc_table_cache."""
+    table = pa.table({"id": [1, 2, 3], "label": ["a", "b", "c"]})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    cursor = ArrowCursor(sink.getvalue().to_pybytes())
+
+    assert cursor._ipc_table_cache is None
+    reader = pa.RecordBatchReader.from_stream(cursor)
+    assert cursor._ipc_table_cache is None
+    assert reader.read_all().equals(table)
+    assert cursor._ipc_table_cache is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("bytes", True),
+        ("bytearray", True),
+        ("memoryview", True),
+        ("table", True),
+        ("record_batch", True),
+        ("reader", True),
+        ("stream_capsule", True),
+        ("array_capsule", True),
+        ("arrow_cursor", True),
+        ("dict_list", False),
+        ("tuple_list", False),
+        ("plain_str", False),
+    ],
+)
+def test_is_arrow_bulk_input_classification(kind: str, expected: bool) -> None:
+    """Verify is_arrow_bulk_input accurately distinguishes Arrow producers and buffers from Python row sequences."""
+    table = pa.table({"id": [1]})
+    samples: dict[str, Any] = {
+        "bytes": b"",
+        "bytearray": bytearray(),
+        "memoryview": memoryview(b""),
+        "table": table,
+        "record_batch": table.to_batches()[0],
+        "reader": pa.RecordBatchReader.from_batches(table.schema, table.to_batches()),
+        "stream_capsule": table.__arrow_c_stream__(),
+        "array_capsule": table.to_batches()[0].__arrow_c_array__(),
+        "arrow_cursor": ArrowCursor.from_rows([(1,)], columns=("id",)),
+        "dict_list": [{"id": 1}],
+        "tuple_list": [(1,)],
+        "plain_str": "not-arrow",
+    }
+    assert arrow_module.is_arrow_bulk_input(samples[kind]) is expected
+
+
 class _DeterministicDataFrame:
     """In-memory Arrow DataFrame stand-in for SessionContext contract tests."""
 

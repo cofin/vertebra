@@ -18,6 +18,7 @@ use thiserror::Error;
 use vertebra_core::gcp_auth::GcpTokenCache;
 use vertebra_core::id::uuid4_str;
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::gcp::{install_rustls_ring_provider, official_credentials};
 
 use crate::arrow_ipc::{build_arrow_record_batch, write_read_rows_batches_to_shm};
@@ -640,17 +641,63 @@ impl BigQueryClient {
             .await
     }
 
-    /// Append an owned [`Bytes`] Arrow IPC stream to `parent_table` with zero-copy frame slicing.
+    /// Append an owned [`Bytes`] Arrow IPC stream (or `VTBARROW` frame) to `parent_table` with
+    /// zero-copy frame slicing and optional column projection.
     pub async fn append_arrow_stream_bytes(
         &self,
         parent_table: &str,
         arrow_ipc_bytes: Bytes,
         mode: &str,
     ) -> Result<BigQueryAppendResult, BigQueryError> {
+        self.append_arrow_stream_bytes_with_columns(parent_table, arrow_ipc_bytes, None, mode)
+            .await
+    }
+
+    /// Append an owned [`Bytes`] Arrow IPC stream (or `VTBARROW` frame) with optional column projection.
+    pub async fn append_arrow_stream_bytes_with_columns(
+        &self,
+        parent_table: &str,
+        arrow_ipc_bytes: Bytes,
+        columns: Option<&[String]>,
+        mode: &str,
+    ) -> Result<BigQueryAppendResult, BigQueryError> {
         self.ensure_open()?;
         let write_mode = BigQueryWriteMode::from_str_mode(mode)?;
         let table = self.normalize_table_resource(parent_table)?;
-        let plan = ArrowAppendPlan::build_bytes(arrow_ipc_bytes, write_mode)?;
+        let plan =
+            ArrowAppendPlan::build_from_ipc_with_columns(arrow_ipc_bytes, columns, write_mode)?;
+        self.append_arrow_plan(&table, plan, write_mode).await
+    }
+
+    /// Append record batches from an Arrow C Data Interface [`ArrowFfiInput`] directly over Storage Write.
+    pub async fn append_arrow_ffi(
+        &self,
+        parent_table: &str,
+        input: ArrowFfiInput,
+        columns: Option<Vec<String>>,
+        mode: &str,
+    ) -> Result<BigQueryAppendResult, BigQueryError> {
+        self.ensure_open()?;
+        let write_mode = BigQueryWriteMode::from_str_mode(mode)?;
+        let table = self.normalize_table_resource(parent_table)?;
+        let plan = if matches!(input, ArrowFfiInput::Stream(_)) {
+            tokio::task::spawn_blocking(move || {
+                ArrowAppendPlan::build_from_ffi(input, columns.as_deref(), write_mode)
+            })
+            .await
+            .map_err(|e| BigQueryError::Http(format!("Arrow FFI stream task failed: {e}")))??
+        } else {
+            ArrowAppendPlan::build_from_ffi(input, columns.as_deref(), write_mode)?
+        };
+        self.append_arrow_plan(&table, plan, write_mode).await
+    }
+
+    async fn append_arrow_plan(
+        &self,
+        table: &str,
+        plan: ArrowAppendPlan,
+        write_mode: BigQueryWriteMode,
+    ) -> Result<BigQueryAppendResult, BigQueryError> {
         if plan.requests.is_empty() {
             return Ok(BigQueryAppendResult {
                 appended_rows: 0,
@@ -664,7 +711,7 @@ impl BigQueryClient {
         match write_mode {
             BigQueryWriteMode::Default => {
                 let writer = write
-                    .open_default_stream(&table)
+                    .open_default_stream(table)
                     .with_retry_policy(WriteRetryableErrors.with_attempt_limit(3))
                     .build_arrow(schema)
                     .await
@@ -686,7 +733,7 @@ impl BigQueryClient {
             }
             BigQueryWriteMode::Committed => {
                 let writer = write
-                    .create_stream::<CommittedStream>(&table)
+                    .create_stream::<CommittedStream>(table)
                     .build_arrow(schema)
                     .await
                     .map_err(map_writer_builder_error)?;
@@ -713,7 +760,7 @@ impl BigQueryClient {
             }
             BigQueryWriteMode::Pending => {
                 let writer = write
-                    .create_stream::<PendingStream>(&table)
+                    .create_stream::<PendingStream>(table)
                     .build_arrow(schema)
                     .await
                     .map_err(map_writer_builder_error)?;
@@ -742,7 +789,7 @@ impl BigQueryClient {
             }
             BigQueryWriteMode::Buffered => {
                 let writer = write
-                    .create_stream::<BufferedStream>(&table)
+                    .create_stream::<BufferedStream>(table)
                     .build_arrow(schema)
                     .await
                     .map_err(map_writer_builder_error)?;

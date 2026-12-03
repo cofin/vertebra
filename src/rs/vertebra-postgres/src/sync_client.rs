@@ -12,6 +12,8 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyString, PyTuple};
 use vertebra_db::LeaseGuard;
+use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+use vertebra_db::arrow_shm::SHM_ARROW_MAGIC;
 use vertebra_db::py_async::block_on_db;
 
 use crate::arrow::{
@@ -415,6 +417,58 @@ pub(crate) fn extract_ipc_buffer_bytes(
     };
     drop(guard);
     Ok(owned)
+}
+
+/// Extracted Arrow input accepted by PostgreSQL binary `COPY` entry points.
+pub(crate) enum ExtractedArrowPayload {
+    Ffi(ArrowFfiInput),
+    Ipc(Vec<u8>),
+}
+
+/// Extract an Arrow C Data Interface input (`__arrow_c_stream__`, `__arrow_c_array__`, or
+/// Arrow `PyCapsule`) when exposed, otherwise fall back to a bounded Arrow IPC buffer.
+pub(crate) fn extract_arrow_payload(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    field_name: &str,
+) -> PyResult<ExtractedArrowPayload> {
+    if let Some(ffi_input) = try_extract_arrow_ffi(py, obj)? {
+        return Ok(ExtractedArrowPayload::Ffi(ffi_input));
+    }
+    extract_ipc_buffer_bytes(py, obj, field_name).map(ExtractedArrowPayload::Ipc)
+}
+
+/// Decode a raw Arrow IPC or `VTBARROW`-framed IPC byte payload into an [`ArrowFfiInput`].
+pub(crate) fn decode_ipc_payload_to_ffi_input(
+    ipc_bytes: &[u8],
+) -> Result<ArrowFfiInput, PostgresError> {
+    let payload = if ipc_bytes.starts_with(SHM_ARROW_MAGIC) {
+        if ipc_bytes.len() < 16 {
+            return Err(PostgresError::Data(format!(
+                "VTBARROW buffer of {} bytes is truncated (expected >= 16 bytes)",
+                ipc_bytes.len()
+            )));
+        }
+        let declared = u64::from_le_bytes(
+            ipc_bytes[8..16]
+                .try_into()
+                .expect("8-byte VTBARROW length slice"),
+        ) as usize;
+        let end = 16usize.checked_add(declared).ok_or_else(|| {
+            PostgresError::Data("VTBARROW declared frame length overflow".to_string())
+        })?;
+        if end > ipc_bytes.len() {
+            return Err(PostgresError::Data(format!(
+                "VTBARROW buffer declares {end} bytes but holds only {} bytes",
+                ipc_bytes.len()
+            )));
+        }
+        &ipc_bytes[16..end]
+    } else {
+        ipc_bytes
+    };
+    let (schema, batches) = crate::arrow::decode_bounded_ipc_batches(payload)?;
+    Ok(ArrowFfiInput::from_batches(schema, batches))
 }
 
 fn ensure_python_sequence(obj: &Bound<'_, PyAny>, field_name: &str) -> PyResult<()> {
@@ -897,6 +951,45 @@ impl PySyncPostgresCopyIn {
             block_on_db(async {
                 let mut guard = self.stream.lock().await;
                 guard.write_arrow_ipc(&ipc_bytes).await
+            })
+        })
+        .map_err(|e| postgres_error_to_py(py, e))
+    }
+
+    /// Encode and flush an Arrow C Data Interface array/stream (`__arrow_c_array__` / `__arrow_c_stream__` / `PyCapsule`) or IPC buffer directly without Python IPC serialization.
+    pub fn write_arrow(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<()> {
+        let _busy = BorrowedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
+        if self.closed_flag.load(Ordering::Acquire) {
+            return Err(postgres_error_to_py(
+                py,
+                PostgresError::Interface(
+                    "cannot call write_arrow() on a closed COPY FROM stream".to_string(),
+                ),
+            ));
+        }
+        let payload = match extract_arrow_payload(py, batch, "batch") {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = py.detach(|| {
+                    block_on_db(async {
+                        let mut guard = self.stream.lock().await;
+                        guard
+                            .abort("COPY FROM Arrow aborted due to invalid Arrow batch")
+                            .await
+                    })
+                });
+                return Err(err);
+            }
+        };
+        py.detach(|| {
+            block_on_db(async {
+                let mut guard = self.stream.lock().await;
+                match payload {
+                    ExtractedArrowPayload::Ffi(input) => guard.write_arrow_input(input).await,
+                    ExtractedArrowPayload::Ipc(ipc_bytes) => {
+                        guard.write_arrow_ipc(&ipc_bytes).await
+                    }
+                }
             })
         })
         .map_err(|e| postgres_error_to_py(py, e))
@@ -1703,7 +1796,7 @@ impl PySyncPostgresClient {
         Ok(PySyncPostgresCopyIn::from_stream(stream))
     }
 
-    /// Validate schema against `pg_catalog`, open a binary `COPY ... FROM STDIN` stream, and flush `first_batch_ipc`.
+    /// Validate schema against `pg_catalog`, open a binary `COPY ... FROM STDIN` stream, and flush `first_batch_ipc` (IPC buffer or Arrow C Data Interface array/stream).
     #[pyo3(signature = (table_name, first_batch_ipc, *, columns = None, schema_name = None))]
     pub fn copy_from_arrow(
         &self,
@@ -1714,7 +1807,7 @@ impl PySyncPostgresClient {
         schema_name: Option<&str>,
     ) -> PyResult<PySyncPostgresCopyIn> {
         let cols_owned = extract_opt_copy_columns(columns)?;
-        let ipc_owned = extract_ipc_buffer_bytes(py, first_batch_ipc, "first_batch_ipc")?;
+        let payload = extract_arrow_payload(py, first_batch_ipc, "first_batch_ipc")?;
         let session = Arc::clone(&self.session);
         let op_gen = session.reserve_operation_generation();
         let table_owned = table_name.to_owned();
@@ -1722,20 +1815,81 @@ impl PySyncPostgresClient {
         let stream = py
             .detach(move || {
                 block_on_db(async move {
-                    session
-                        .copy_from_arrow_with_generation_as(
-                            op_gen,
-                            &table_owned,
-                            schema_owned.as_deref(),
-                            &ipc_owned,
-                            cols_owned.as_deref(),
-                            None,
-                        )
-                        .await
+                    match payload {
+                        ExtractedArrowPayload::Ffi(input) => {
+                            session
+                                .copy_from_arrow_input_with_generation_as(
+                                    op_gen,
+                                    &table_owned,
+                                    schema_owned.as_deref(),
+                                    input,
+                                    cols_owned.as_deref(),
+                                    None,
+                                )
+                                .await
+                        }
+                        ExtractedArrowPayload::Ipc(ipc_owned) => {
+                            session
+                                .copy_from_arrow_with_generation_as(
+                                    op_gen,
+                                    &table_owned,
+                                    schema_owned.as_deref(),
+                                    &ipc_owned,
+                                    cols_owned.as_deref(),
+                                    None,
+                                )
+                                .await
+                        }
+                    }
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
         Ok(PySyncPostgresCopyIn::from_stream(stream))
+    }
+
+    /// Stream an Arrow C Data Interface source (`__arrow_c_stream__`, `__arrow_c_array__`, `PyCapsule`) or IPC buffer directly into PostgreSQL binary `COPY` and return the inserted row count.
+    #[pyo3(signature = (table_name, source, *, columns = None, schema_name = None))]
+    pub fn load_from_arrow(
+        &self,
+        py: Python<'_>,
+        table_name: &str,
+        source: &Bound<'_, PyAny>,
+        columns: Option<&Bound<'_, PyAny>>,
+        schema_name: Option<&str>,
+    ) -> PyResult<u64> {
+        let cols_owned = extract_opt_copy_columns(columns)?;
+        let payload = extract_arrow_payload(py, source, "source")?;
+        let session = Arc::clone(&self.session);
+        let op_gen = session.reserve_operation_generation();
+        let table_owned = table_name.to_owned();
+        let schema_owned = schema_name.map(str::to_owned);
+        py.detach(move || {
+            block_on_db(async move {
+                let input = match payload {
+                    ExtractedArrowPayload::Ffi(input) => input,
+                    ExtractedArrowPayload::Ipc(ipc_bytes) => {
+                        match decode_ipc_payload_to_ffi_input(&ipc_bytes) {
+                            Ok(inp) => inp,
+                            Err(err) => {
+                                session.unreserve_operation_generation(op_gen);
+                                return Err(err);
+                            }
+                        }
+                    }
+                };
+                session
+                    .load_from_arrow_stream_with_generation_as(
+                        op_gen,
+                        &table_owned,
+                        schema_owned.as_deref(),
+                        input,
+                        cols_owned.as_deref(),
+                        None,
+                    )
+                    .await
+            })
+        })
+        .map_err(|e| postgres_error_to_py(py, e))
     }
 
     /// Open a retained pipeline transaction (`BEGIN` at `'I'`) or savepoint (`SAVEPOINT` at `'T'`) and return its integer scope identifier.

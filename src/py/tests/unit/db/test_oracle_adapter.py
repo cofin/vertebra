@@ -52,6 +52,7 @@ from vertebra.db.adapters.oracle.config import (
     OracleWallet,
 )
 from vertebra.db.adapters.oracle.core import OracleCore
+from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import (
     ConnectionFailure,
     DataError,
@@ -3895,3 +3896,46 @@ def test_async_oracle_driver_pooled_broker_autocommit_cancel_and_fatal_discard(
         await pool.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("source_kind", ["table", "reader", "stream_capsule", "arrow_cursor"])
+async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_kind: str) -> None:
+    """Verify sync and async Oracle load_from_arrow pass Arrow C Data Interface sources straight to native client."""
+    base_table = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "label": pa.array(["a", "b"], type=pa.string()),
+        }
+    )
+
+    def _make_source() -> Any:
+        if source_kind == "table":
+            return base_table
+        if source_kind == "reader":
+            return pa.RecordBatchReader.from_batches(base_table.schema, base_table.to_batches())
+        if source_kind == "stream_capsule":
+            return base_table.__arrow_c_stream__()
+        return ArrowCursor.from_rows([(1, "a"), (2, "b")], columns=("id", "label"))
+
+    sync_stub = _StubSyncOracleClient()
+    with SyncOracleDriver(client=sync_stub) as sync_driver:
+        loaded = sync_driver.load_from_arrow("items", _make_source(), columns=("id", "label"), direct_path=True)
+        assert loaded == 2
+        assert not any(call[0] == "execute_many" for call in sync_stub.calls)
+        arrow_calls = [payload for name, payload in sync_stub.calls if name == "load_from_arrow"]
+        assert len(arrow_calls) == 1
+        assert arrow_calls[0]["table_name"] == "items"
+        assert arrow_calls[0]["columns"] == ["id", "label"]
+        assert arrow_calls[0]["direct_path"] is True
+
+    async_stub = _StubAsyncOracleClient()
+    async with AsyncOracleDriver(client=async_stub) as async_driver:
+        loaded = await async_driver.load_from_arrow("items", _make_source(), columns=("id", "label"), direct_path=False)
+        assert loaded == 2
+        assert not any(call[0] == "execute_many" for call in async_stub.calls)
+        arrow_calls = [payload for name, payload in async_stub.calls if name == "load_from_arrow"]
+        assert len(arrow_calls) == 1
+        assert arrow_calls[0]["table_name"] == "items"
+        assert arrow_calls[0]["columns"] == ["id", "label"]
+        assert arrow_calls[0]["direct_path"] is False

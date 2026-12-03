@@ -9,7 +9,12 @@ use parking_lot::{Mutex, RwLock};
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 
-use crate::arrow_bridge::{ArrowResultPayload, execute_load_from_arrow, execute_select_to_arrow};
+use vertebra_db::arrow_ffi::ArrowFfiInput;
+
+use crate::arrow_bridge::{
+    ArrowResultPayload, execute_load_from_arrow, execute_load_from_arrow_input,
+    execute_select_to_arrow,
+};
 use crate::config::SqliteClientConfig;
 use crate::errors::SqliteClientError;
 use crate::value::{BoundParams, PipelineResultItem, QueryResult, SqliteValue, StatementOutcome};
@@ -1066,6 +1071,31 @@ impl SqlitePool {
         self.dispatch_write(op_id, |slot| {
             slot.with_conn(op_id, |conn, _| {
                 execute_load_from_arrow(conn, &table_name, &arrow_ipc_bytes)
+            })
+        })
+    }
+
+    /// Bulk ingest an [`ArrowFfiInput`] stream directly into `table_name`.
+    pub fn load_from_arrow_input(
+        &self,
+        table_name: String,
+        input: ArrowFfiInput,
+        columns: Option<Vec<String>>,
+    ) -> Result<usize, SqliteClientError> {
+        self.load_from_arrow_input_with_op_id(self.next_op_id(), table_name, input, columns)
+    }
+
+    /// Bulk ingest an [`ArrowFfiInput`] stream using a caller-allocated `op_id`.
+    pub fn load_from_arrow_input_with_op_id(
+        &self,
+        op_id: u64,
+        table_name: String,
+        input: ArrowFfiInput,
+        columns: Option<Vec<String>>,
+    ) -> Result<usize, SqliteClientError> {
+        self.dispatch_write(op_id, |slot| {
+            slot.with_conn(op_id, |conn, _| {
+                execute_load_from_arrow_input(conn, &table_name, input, columns.as_deref())
             })
         })
     }

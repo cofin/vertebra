@@ -7,10 +7,12 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use tokio::sync::oneshot;
 use vertebra_core::notify::SyncCompletionQueue;
+use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices, try_extract_arrow_ffi};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::oracle::OracleSessionAttrs;
@@ -43,6 +45,8 @@ pub const ORACLE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_oracle_completion_dr
 pub const ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED: bool = false;
 
 const ARROW_SHM_THRESHOLD_ROWS: usize = 256;
+const ORACLE_BATCH_CHUNK_ROWS: usize = 16_384;
+const ORACLE_MAX_ARROW_BATCH_ROWS: usize = 65_536;
 static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Validate an Oracle savepoint identifier against ASCII `[A-Za-z_][A-Za-z0-9_$#]*`.
@@ -608,6 +612,101 @@ pub(crate) fn extract_bind_seq(
     Ok(out)
 }
 
+pub(crate) fn extract_oracle_arrow_input(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+) -> Result<ArrowFfiInput, OracleError> {
+    if let Some(ffi_input) =
+        try_extract_arrow_ffi(py, source).map_err(|e| OracleError::data_error(e.to_string()))?
+    {
+        return Ok(ffi_input);
+    }
+    if let Ok(b) = source.cast::<PyBytes>() {
+        return crate::arrow::decode_arrow_ipc_or_vtbarrow(b.as_bytes());
+    }
+    if let Ok(ba) = source.cast::<PyByteArray>() {
+        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
+            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
+            // hold the GIL on standard builds while copying the buffer synchronously.
+            unsafe { ba.as_bytes() }.to_vec()
+        });
+        return crate::arrow::decode_arrow_ipc_or_vtbarrow(&bytes);
+    }
+    if source.hasattr("read_bytes").unwrap_or(false) {
+        let raw: Vec<u8> = source
+            .call_method0("read_bytes")
+            .and_then(|b| b.extract::<Vec<u8>>())
+            .map_err(|e: PyErr| OracleError::data_error(e.to_string()))?;
+        return crate::arrow::decode_arrow_ipc_or_vtbarrow(&raw);
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(source) {
+        let bytes = buf
+            .to_vec(py)
+            .map_err(|e| OracleError::data_error(e.to_string()))?;
+        return crate::arrow::decode_arrow_ipc_or_vtbarrow(&bytes);
+    }
+    Err(OracleError::Interface(
+        "Oracle load_from_arrow source must implement __arrow_c_stream__ / __arrow_c_array__, be a PyCapsule, or provide Arrow IPC / VTBARROW bytes".to_owned(),
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn try_build_uniform_batch_binds(
+    chunk: &[BindArgs],
+) -> Result<Option<Vec<Vec<Box<dyn oracledb::ToDbValue + Send + Sync>>>>, OracleError> {
+    let Some(BindArgs::Positional(first_vals)) = chunk.first() else {
+        return Ok(None);
+    };
+    let ncols = first_vals.len();
+    if ncols == 0 {
+        return Ok(None);
+    }
+    let mut raw_rows: Vec<Vec<Option<Box<dyn oracledb::ToDbValue + Send + Sync>>>> =
+        Vec::with_capacity(chunk.len());
+    let mut col_types: Vec<Option<&'static oracledb::DbType>> = vec![None; ncols];
+
+    for item in chunk {
+        let BindArgs::Positional(vals) = item else {
+            return Ok(None);
+        };
+        if vals.len() != ncols {
+            return Ok(None);
+        }
+        let mut row = Vec::with_capacity(ncols);
+        for (col_idx, cell) in vals.iter().enumerate() {
+            if matches!(cell, OracleCellValue::Null) {
+                row.push(None);
+                continue;
+            }
+            let bound = cell_to_oracledb_bind(cell)?;
+            let dt = bound.db_type();
+            if let Some(prev_dt) = col_types[col_idx] {
+                if prev_dt != dt {
+                    return Ok(None);
+                }
+            } else {
+                col_types[col_idx] = Some(dt);
+            }
+            row.push(Some(bound));
+        }
+        raw_rows.push(row);
+    }
+
+    let mut bound_rows = Vec::with_capacity(raw_rows.len());
+    for raw_row in raw_rows {
+        let mut row = Vec::with_capacity(ncols);
+        for (col_idx, maybe_val) in raw_row.into_iter().enumerate() {
+            let val: Box<dyn oracledb::ToDbValue + Send + Sync> = match maybe_val {
+                Some(v) => v,
+                None => Box::new(col_types[col_idx].unwrap_or(oracledb::DB_TYPE_VARCHAR)),
+            };
+            row.push(val);
+        }
+        bound_rows.push(row);
+    }
+    Ok(Some(bound_rows))
+}
+
 fn build_py_arrow_cursor(
     py: Python<'_>,
     ipc_bytes: Vec<u8>,
@@ -672,6 +771,13 @@ pub(crate) enum WorkerCommand {
         params: BindArgs,
         batch_size: usize,
         lowercase_column_names: bool,
+    },
+    LoadArrow {
+        table_name: String,
+        input: ArrowFfiInput,
+        columns: Option<Vec<String>>,
+        direct_path: bool,
+        batch_size: usize,
     },
     PipelineBatch {
         ops: Vec<PipelineOpSpec>,
@@ -925,6 +1031,7 @@ fn command_may_open_txn(cmd: &WorkerCommand) -> bool {
         | WorkerCommand::Execute { .. }
         | WorkerCommand::ExecuteMany { .. }
         | WorkerCommand::QueryArrow { .. }
+        | WorkerCommand::LoadArrow { .. }
         | WorkerCommand::PipelineBatch { .. } => true,
     }
 }
@@ -1222,6 +1329,58 @@ impl WorkerSession {
                 if params_seq.is_empty() {
                     return Ok(WorkerReply::RowCount(0));
                 }
+                let clean = strip_leading_sql_comments(&sql);
+                let can_try_batch = params_seq.len() > 1
+                    && !is_plsql_block(clean)
+                    && parse_returning_clause(clean).is_none();
+                if can_try_batch
+                    && let Some(bound_all) = try_build_uniform_batch_binds(&params_seq)?
+                {
+                    let auto_commit = !self.in_transaction.load(Ordering::Acquire);
+                    let mut total = 0usize;
+                    for chunk in bound_all.chunks(ORACLE_BATCH_CHUNK_ROWS) {
+                        self.break_handle.check_cancelled()?;
+                        let row_refs: Vec<Vec<&dyn oracledb::ToDbValue>> = chunk
+                            .iter()
+                            .map(|row| {
+                                row.iter()
+                                    .map(|b| &**b as &dyn oracledb::ToDbValue)
+                                    .collect()
+                            })
+                            .collect();
+                        let row_slices: Vec<&[&dyn oracledb::ToDbValue]> =
+                            row_refs.iter().map(Vec::as_slice).collect();
+                        let exec_res = {
+                            let conn = self.ensure_connected_and_flush_attrs()?;
+                            conn.execute_batch(&sql, row_slices.as_slice())
+                        };
+                        match exec_res {
+                            Ok(res) => {
+                                total = total.saturating_add(res.rows_affected() as usize);
+                            }
+                            Err(e) => {
+                                if auto_commit {
+                                    self.note_autocommit(false, false);
+                                }
+                                return Err(self.map_call_err(&e));
+                            }
+                        }
+                    }
+                    self.may_have_open_txn = true;
+                    if auto_commit {
+                        let commit_res = self.conn.as_ref().map(|conn| conn.commit());
+                        match commit_res {
+                            Some(Ok(())) => self.note_autocommit(true, true),
+                            Some(Err(e)) => {
+                                self.note_autocommit(true, false);
+                                return Err(self.map_call_err(&e));
+                            }
+                            None => {}
+                        }
+                    }
+                    return Ok(WorkerReply::RowCount(total));
+                }
+
                 let mut total = 0usize;
                 for item_params in &params_seq {
                     let outcome = self.run_query_or_execute(
@@ -1236,6 +1395,83 @@ impl WorkerSession {
                     total = total.saturating_add(outcome.rowcount);
                 }
                 self.may_have_open_txn = true;
+                Ok(WorkerReply::RowCount(total))
+            }
+            WorkerCommand::LoadArrow {
+                table_name,
+                input,
+                columns,
+                direct_path,
+                batch_size,
+            } => {
+                crate::arrow::validate_oracle_table_name(&table_name)?;
+                if let Some(ref cols) = columns {
+                    for col in cols {
+                        crate::arrow::validate_oracle_column_name(col)?;
+                    }
+                }
+                let schema = input.schema();
+                let (col_names, col_indices) = resolve_column_indices(&schema, columns.as_deref())
+                    .map_err(OracleError::Interface)?;
+                let insert_sql =
+                    crate::arrow::build_oracle_insert_sql(&table_name, &col_names, direct_path)?;
+                let chunk_rows = batch_size.clamp(1, ORACLE_MAX_ARROW_BATCH_ROWS);
+                let auto_commit = !self.in_transaction.load(Ordering::Acquire);
+                let mut total = 0usize;
+                let mut executed_any = false;
+
+                for batch_res in input {
+                    self.break_handle.check_cancelled()?;
+                    let batch = batch_res
+                        .map_err(|e| OracleError::data_error(format!("Arrow stream error: {e}")))?;
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    let prepared = crate::arrow::prepare_batch_for_oracledb(&batch, &col_indices)?;
+                    let num_rows = prepared.num_rows();
+                    let mut offset = 0usize;
+                    while offset < num_rows {
+                        self.break_handle.check_cancelled()?;
+                        let len = (num_rows - offset).min(chunk_rows);
+                        let sub_batch = if offset == 0 && len == num_rows {
+                            prepared.clone()
+                        } else {
+                            prepared.slice(offset, len)
+                        };
+                        let exec_res = {
+                            let conn = self.ensure_connected_and_flush_attrs()?;
+                            conn.execute_batch(&insert_sql, sub_batch)
+                        };
+                        match exec_res {
+                            Ok(res) => {
+                                executed_any = true;
+                                total = total.saturating_add(res.rows_affected() as usize);
+                            }
+                            Err(e) => {
+                                if auto_commit {
+                                    self.note_autocommit(false, false);
+                                }
+                                return Err(self.map_call_err(&e));
+                            }
+                        }
+                        offset += len;
+                    }
+                }
+
+                if executed_any {
+                    self.may_have_open_txn = true;
+                    if auto_commit {
+                        let commit_res = self.conn.as_ref().map(|conn| conn.commit());
+                        match commit_res {
+                            Some(Ok(())) => self.note_autocommit(true, true),
+                            Some(Err(e)) => {
+                                self.note_autocommit(true, false);
+                                return Err(self.map_call_err(&e));
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 Ok(WorkerReply::RowCount(total))
             }
             WorkerCommand::QueryArrow {
@@ -3008,6 +3244,50 @@ impl_oracle_client_pymethods!(
             }
         }
 
+        #[pyo3(signature = (
+            table_name,
+            source,
+            *,
+            columns=None,
+            direct_path=false,
+            batch_size=16384,
+        ))]
+        pub fn load_from_arrow(
+            &self,
+            py: Python<'_>,
+            table_name: String,
+            source: &Bound<'_, PyAny>,
+            columns: Option<Vec<String>>,
+            direct_path: bool,
+            batch_size: usize,
+        ) -> PyResult<usize> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            crate::arrow::validate_oracle_table_name(&table_name).map_err(|e| e.to_py_err(py))?;
+            if let Some(ref cols) = columns {
+                for col in cols {
+                    crate::arrow::validate_oracle_column_name(col)
+                        .map_err(|e| e.to_py_err(py))?;
+                }
+            }
+            let input = extract_oracle_arrow_input(py, source).map_err(|e| e.to_py_err(py))?;
+            let worker = Arc::clone(&self.worker);
+            let reply = py
+                .detach(|| {
+                    worker.dispatch_sync(WorkerCommand::LoadArrow {
+                        table_name,
+                        input,
+                        columns,
+                        direct_path,
+                        batch_size: batch_size.max(1),
+                    })
+                })
+                .map_err(|e| e.to_py_err(py))?;
+            match reply {
+                WorkerReply::RowCount(n) => Ok(n),
+                _ => Ok(0),
+            }
+        }
+
         #[pyo3(signature = (operations, *, continue_on_error=false))]
         pub fn execute_pipeline_batch(
             &self,
@@ -3290,6 +3570,48 @@ impl_oracle_client_pymethods!(
                         row_count,
                     } => build_py_arrow_cursor(py, ipc_bytes, row_count, force_shm),
                     _ => build_py_arrow_cursor(py, Vec::new(), 0, force_shm),
+                },
+            )
+        }
+
+        #[pyo3(signature = (
+            table_name,
+            source,
+            *,
+            columns=None,
+            direct_path=false,
+            batch_size=16384,
+        ))]
+        pub fn load_from_arrow(
+            &self,
+            py: Python<'_>,
+            table_name: String,
+            source: &Bound<'_, PyAny>,
+            columns: Option<Vec<String>>,
+            direct_path: bool,
+            batch_size: usize,
+        ) -> PyResult<TaskAwaitable> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            crate::arrow::validate_oracle_table_name(&table_name).map_err(|e| e.to_py_err(py))?;
+            if let Some(ref cols) = columns {
+                for col in cols {
+                    crate::arrow::validate_oracle_column_name(col)
+                        .map_err(|e| e.to_py_err(py))?;
+                }
+            }
+            let input = extract_oracle_arrow_input(py, source).map_err(|e| e.to_py_err(py))?;
+            self.worker.dispatch_async(
+                py,
+                WorkerCommand::LoadArrow {
+                    table_name,
+                    input,
+                    columns,
+                    direct_path,
+                    batch_size: batch_size.max(1),
+                },
+                |py, reply| match reply {
+                    WorkerReply::RowCount(n) => Ok(n.into_pyobject(py)?.into_any().unbind()),
+                    _ => Ok(0usize.into_pyobject(py)?.into_any().unbind()),
                 },
             )
         }
