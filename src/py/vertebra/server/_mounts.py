@@ -99,16 +99,14 @@ def resolve_mount_target(target: Any, *, prefix: str = "") -> Any:
     if not isinstance(target, str):
         return target
     cleaned = validate_mount_target_spec(target, prefix=prefix)
-    is_factory = cleaned.endswith("()")
-    import_path = cleaned[:-2] if is_factory else cleaned
-    resolved = import_app(import_path)
-    if is_factory:
-        if not callable(resolved):
+    if cleaned.endswith("()"):
+        raw = import_app(cleaned[:-2], call_factory=False)
+        if not callable(raw):
             location = f" for prefix {prefix!r}" if prefix else ""
             msg = f"Mount factory target{location} is not callable: {target!r}"
             raise ValueError(msg)
-        return resolved()
-    return resolved
+        return raw()
+    return import_app(cleaned)
 
 
 def parse_mount_spec(raw: str) -> MountSpec:

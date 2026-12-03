@@ -15,6 +15,7 @@ from vertebra.framework.queues.backends import (
     SHMQueueBackend,
 )
 from vertebra.framework.queues.base import (
+    TASK_RELEASED,
     CronLease,
     CronSchedule,
     DeadLetterEntry,
@@ -26,6 +27,7 @@ from vertebra.framework.queues.base import (
     TaskDef,
     TaskEnvelope,
     TaskLane,
+    TaskReleasedError,
     TaskResultRecord,
     TaskRetryPolicy,
     task,
@@ -62,6 +64,7 @@ from vertebra.server.lanes import (
 )
 
 __all__ = (
+    "TASK_RELEASED",
     "AsyncRESPStreamClient",
     "CronExpression",
     "CronLease",
@@ -88,6 +91,7 @@ __all__ = (
     "TaskDef",
     "TaskEnvelope",
     "TaskLane",
+    "TaskReleasedError",
     "TaskResultRecord",
     "TaskRetryPolicy",
     "ValkeyQueueBackend",

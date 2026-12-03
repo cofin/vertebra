@@ -49,9 +49,11 @@ from vertebra.db.driver import (
 )
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
+    AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueReservation,
+    SyncQueueReleaseCapable,
     SyncQueueStore,
 )
 from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantPredicate, TenantScopeConfig
@@ -879,3 +881,118 @@ async def test_async_oracle_queue_store_extended_capabilities_and_dlq_replay() -
     assert replayed is not None
     assert replayed.task_name == "tasks.fail"
     assert replayed.attempt == 1
+
+
+@pytest.mark.parametrize(
+    ("table_name", "expected_lease", "expected_unique", "expected_idx"),
+    [
+        pytest.param(
+            "vertebra_queue_jobs",
+            "vertebra_queue_leases",
+            "vertebra_queue_unique_keys",
+            "idx_vertebra_queue_jobs_claim",
+            id="unqualified",
+        ),
+        pytest.param(
+            "app_schema.custom_jobs",
+            "app_schema.vertebra_queue_leases",
+            "app_schema.vertebra_queue_unique_keys",
+            "app_schema.idx_custom_jobs_claim",
+            id="schema-qualified",
+        ),
+    ],
+)
+def test_oracle_queue_store_qualifies_companion_tables_and_indexes(
+    table_name: str,
+    expected_lease: str,
+    expected_unique: str,
+    expected_idx: str,
+) -> None:
+    """Verify Oracle queue stores place companion tables and index names under the job table schema."""
+    drv = _FakeSyncOracleDriver()
+    store = SyncOracleQueueStore(cast("Any", drv), table_name=table_name)
+    assert store.table_name == table_name
+    assert store.lease_table_name == expected_lease
+    assert store.unique_keys_table_name == expected_unique
+
+    store.ensure_schema()
+    ddl_sql = "\n".join(call[0] for call in drv.executed)
+    assert f"CREATE TABLE {table_name}" in ddl_sql
+    assert f"CREATE TABLE {expected_lease}" in ddl_sql
+    assert f"CREATE TABLE {expected_unique}" in ddl_sql
+    assert f"CREATE INDEX {expected_idx} ON {table_name}" in ddl_sql
+
+
+def test_oracle_queue_store_companion_table_overrides_and_three_part_name_rejection() -> None:
+    """Verify explicit companion table names win over the derived schema and three-part names are rejected."""
+    drv = _FakeSyncOracleDriver()
+    store = SyncOracleQueueStore(
+        cast("Any", drv),
+        table_name="app_schema.custom_jobs",
+        lease_table_name="ops.my_leases",
+        unique_keys_table_name="ops.my_unique_keys",
+    )
+    assert store.lease_table_name == "ops.my_leases"
+    assert store.unique_keys_table_name == "ops.my_unique_keys"
+
+    with pytest.raises(ValueError):
+        SyncOracleQueueStore(cast("Any", drv), table_name="a.b.c")
+
+
+def test_sync_oracle_queue_store_fences_ack_nack_and_release_on_worker_id() -> None:
+    """Verify SyncOracleQueueStore binds worker_id on ack, nack, and release, and release keeps the attempt."""
+    drv = _FakeSyncOracleDriver()
+    store = SyncOracleQueueStore(cast("Any", drv), table_name="billing.jobs")
+    assert isinstance(store, SyncQueueReleaseCapable)
+
+    assert store.ack("j1", attempt=2, worker_id="w-1") is True
+    ack_sql, ack_params = drv.executed[-1]
+    assert "AND worker_id = :worker_id" in ack_sql
+    assert ack_params["worker_id"] == "w-1"
+
+    drv.select_rows = [
+        {
+            "job_id": "j1",
+            "queue": "default",
+            "task_name": "work",
+            "payload": b"{}",
+            "attempt": 2,
+            "max_attempts": 5,
+            "lease_until_ms": 9999999999,
+            "worker_id": "w-1",
+        }
+    ]
+    assert store.nack("j1", attempt=2, error="stale", retry_delay_s=5.0, worker_id="w-other") is False
+    assert "UPDATE" not in drv.executed[-1][0]
+
+    assert store.nack("j1", attempt=2, error="boom", retry_delay_s=5.0, worker_id="w-1") is True
+    nack_sql, nack_params = drv.executed[-1]
+    assert "AND worker_id = :worker_id" in nack_sql
+    assert nack_params["worker_id"] == "w-1"
+
+    assert store.release("j1", attempt=2, worker_id="w-1", delay_seconds=3.0) is True
+    release_sql, release_params = drv.executed[-1]
+    assert "SET status = 'ready'" in release_sql
+    assert "attempt = attempt + 1" not in release_sql
+    assert "AND worker_id = :worker_id" in release_sql
+    assert release_params["worker_id"] == "w-1"
+    assert release_params["scheduled_at_ms"] is not None
+
+    drv.affected_rows = 0
+    assert store.release("j1", attempt=2, worker_id="w-other") is False
+
+
+@pytest.mark.anyio
+async def test_async_oracle_queue_store_release_fences_on_worker_id() -> None:
+    """Verify AsyncOracleQueueStore.release binds worker_id and reports a fenced release as False."""
+    drv = _FakeAsyncOracleDriver()
+    store = AsyncOracleQueueStore(cast("Any", drv), table_name="billing.jobs")
+    assert isinstance(store, AsyncQueueReleaseCapable)
+
+    assert await store.release("j2", attempt=1, worker_id="w-2") is True
+    release_sql, release_params = drv.executed[-1]
+    assert "AND worker_id = :worker_id" in release_sql
+    assert release_params["worker_id"] == "w-2"
+
+    drv.affected_rows = 0
+    assert await store.release("j2", attempt=1, worker_id="w-other") is False

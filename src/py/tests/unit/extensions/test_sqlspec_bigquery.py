@@ -26,7 +26,7 @@ from sqlspec.migrations.runner import SyncMigrationRunner
 
 from tests.unit.db.test_bigquery import _MockBigQueryRestServer
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
-from vertebra._vertebra import BigQueryError
+from vertebra._vertebra import BigQueryError, SyncGcpTokenCache
 from vertebra.db import ArrowCursor, NotFoundError, NotSupportedError
 from vertebra.db.adapters.bigquery import (
     AsyncBigQueryDriver as CoreAsyncBigQueryDriver,
@@ -60,6 +60,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
 from vertebra.extensions.sqlspec.adapters.bigquery import adk as bq_adk_mod
 from vertebra.extensions.sqlspec.adapters.bigquery import config as bq_config_mod
 from vertebra.extensions.sqlspec.adapters.bigquery import reconcile as bigquery_reconcile
+from vertebra.extensions.sqlspec.adapters.bigquery.core import resolve_bigquery_config
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig
 from vertebra.storage import SigningConfig, SyncObjectStore
 
@@ -2361,3 +2362,32 @@ def test_bigquery_add_extension_migrations_runner_discovery_and_errors(tmp_path:
             bigquery_reconcile.reconcile(bad_ctx)
         with pytest.raises(MigrationError):
             bigquery_reconcile.downgrade(bad_ctx)
+
+
+@pytest.mark.parametrize("source_kind", ["kwargs", "mapping", "dsn", "config", "sync_adapter", "async_adapter"])
+def test_resolve_bigquery_config_forwards_token_cache(source_kind: str) -> None:
+    """Verify resolve_bigquery_config and BigQuery SQLSpec configs preserve shared token_cache instances."""
+    cache = SyncGcpTokenCache(
+        {"access_token": "sqlspec-bq-tok"},
+        ["https://www.googleapis.com/auth/bigquery"],
+        allow_ambient_adc=False,
+    )
+    if source_kind == "kwargs":
+        resolved = resolve_bigquery_config(project_id="proj-a", dataset_id="ds_a", token_cache=cache)
+        assert resolved.token_cache is cache
+    elif source_kind == "mapping":
+        resolved = resolve_bigquery_config({"project_id": "proj-a", "token_cache": cache})
+        assert resolved.token_cache is cache
+    elif source_kind == "dsn":
+        resolved = resolve_bigquery_config("bigquery://proj-a/ds_a", token_cache=cache)
+        assert resolved.token_cache is cache
+    elif source_kind == "config":
+        base_cfg = BigQueryConfig(project_id="proj-a", dataset_id="ds_a")
+        resolved = resolve_bigquery_config(base_cfg, token_cache=cache)
+        assert resolved.token_cache is cache
+    elif source_kind == "sync_adapter":
+        adapter_sync = BigQuerySyncConfig(project_id="proj-a", dataset_id="ds_a", token_cache=cache)
+        assert adapter_sync.driver_config.token_cache is cache
+    else:
+        adapter_async = BigQueryAsyncConfig(project_id="proj-a", dataset_id="ds_a", token_cache=cache)
+        assert adapter_async.driver_config.token_cache is cache

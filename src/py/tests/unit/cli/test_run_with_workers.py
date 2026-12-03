@@ -18,7 +18,7 @@ from vertebra.cli import run as cli_run_mod
 from vertebra.cli import workers as cli_workers_mod
 from vertebra.cli._launch import ServerLaunchEnv, load_workers_pyproject_config
 from vertebra.cli.errors import EXIT_CONFIG_ERROR
-from vertebra.framework.queues import QueueService, task
+from vertebra.framework.queues import QueueConfig, QueueService, task
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
 from vertebra.server.worker import Worker
@@ -788,3 +788,76 @@ def test_execute_worker_cli_drains_through_the_controller_its_zpages_registry_re
     controllers[expected_controller].enter_lame_duck()
     healthz_status, _healthz_body = app_state["vertebra_zpages"].handle_zpage("/healthz")
     assert healthz_status == expected_healthz
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected_drain_s"),
+    [
+        pytest.param("12500", 12.5, id="configured-drain-timeout-ms"),
+        pytest.param("0", 0.0, id="zero-drain-timeout-ms"),
+        pytest.param("invalid", 5.0, id="invalid-falls-back-to-default"),
+        pytest.param(None, 5.0, id="unset-falls-back-to-default"),
+    ],
+)
+def test_colocated_worker_runner_honors_vertebra_drain_timeout_ms(
+    env_value: str | None,
+    expected_drain_s: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Worker.run configures co-located WorkerRunner lane drain_timeout_s from VERTEBRA_DRAIN_TIMEOUT_MS."""
+    observed_timeouts: list[float] = []
+
+    async def fake_run(self: WorkerRunner, **_kwargs: Any) -> None:
+        observed_timeouts.extend(lane.drain_timeout_s for lane in self.lanes.values())
+
+    async def fake_stop(self: WorkerRunner) -> None:
+        return None
+
+    monkeypatch.setattr(WorkerRunner, "run", fake_run)
+    monkeypatch.setattr(WorkerRunner, "stop", fake_stop)
+    monkeypatch.setenv("VERTEBRA_WITH_WORKERS", "1")
+    monkeypatch.setenv("VERTEBRA_WORKER_QUEUES", "default")
+    if env_value is None:
+        monkeypatch.delenv("VERTEBRA_DRAIN_TIMEOUT_MS", raising=False)
+    else:
+        monkeypatch.setenv("VERTEBRA_DRAIN_TIMEOUT_MS", env_value)
+    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [object()])
+    monkeypatch.setattr(Worker, "_process_batch", lambda *_args, **_kwargs: None)
+
+    Worker({}, max_batches=1).run()
+    assert observed_timeouts == [expected_drain_s]
+
+
+def test_execute_worker_cli_and_colocated_worker_wire_queue_config_on_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify QueueConfig.on_drain is forwarded into WorkerRunner by both worker CLI and co-located Worker."""
+    drain_calls: list[str] = []
+
+    async def on_drain_cb() -> None:
+        drain_calls.append("drained")
+
+    qs = QueueService(config=QueueConfig(on_drain=on_drain_cb))
+    app_state: dict[str, Any] = {QUEUE_SERVICE_STATE_KEY: qs}
+    app_double = type("DrainApp", (), {"state": app_state})()
+    monkeypatch.setattr(cli_workers_mod, "import_app", lambda _path: app_double)
+
+    exit_code = cli_workers_mod.execute_worker_cli(
+        "drain_app:app",
+        queues="io",
+        concurrency="1",
+        drain_timeout_s=1.0,
+    )
+    assert exit_code == 0
+    assert app_state["vertebra_worker_runner"].on_drain is on_drain_cb
+    assert drain_calls == ["drained"]
+
+    monkeypatch.setenv("VERTEBRA_WITH_WORKERS", "1")
+    monkeypatch.setenv("VERTEBRA_WORKER_QUEUES", "io")
+    monkeypatch.setattr("vertebra.server.worker.get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr("vertebra.server.worker.get_batch", lambda _timeout: [object()])
+    monkeypatch.setattr(Worker, "_process_batch", lambda *_args, **_kwargs: None)
+
+    Worker({}, app_obj=app_double, max_batches=1).run()
+    assert drain_calls == ["drained", "drained"]

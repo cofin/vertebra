@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from anyio import CancelScope
 
+from vertebra.db.adapters.oracle._async import AsyncOraclePool
+from vertebra.db.adapters.oracle._sync import SyncOraclePool
 from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
@@ -439,12 +441,31 @@ class OracleSyncConnectionContext(_AdapterSyncConnectionContext):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "Oracle"
-    _run_on_connection_create: ClassVar[bool] = False
+    _run_on_connection_create: ClassVar[bool] = True
 
     def __init__(self, config: OracleSyncConfig, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
 
+    def _on_first_acquire(self, conn: Any) -> None:
+        session_cb = getattr(self._config.driver_config, "session_callback", None)
+        if session_cb is not None and not getattr(conn, "_session_callback_ran", False):
+            requested_tag = (
+                self._kwargs.get("tag")
+                or self._kwargs.get("connection_tag")
+                or self._config.driver_config.drcp.connection_tag
+            )
+            SyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
+
     def _on_acquire(self, conn: Any) -> Any:
+        initialized_ids: set[int] | None = getattr(self._config, "_initialized_conn_ids", None)
+        was_initialized = initialized_ids is not None and id(conn) in initialized_ids
+        conn = super()._on_acquire(conn)
+        session_cb = getattr(self._config.driver_config, "session_callback", None)
+        if session_cb is not None and was_initialized:
+            requested_tag = self._kwargs.get("tag") or self._kwargs.get("connection_tag")
+            current_tag = getattr(conn, "connection_tag", None)
+            if requested_tag is not None and current_tag != requested_tag:
+                SyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
         _apply_checkout_sync(conn, self._config, self._kwargs)
         return conn
 
@@ -470,12 +491,31 @@ class OracleAsyncConnectionContext(_AdapterAsyncConnectionContext):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "Oracle"
-    _run_on_connection_create: ClassVar[bool] = False
+    _run_on_connection_create: ClassVar[bool] = True
 
     def __init__(self, config: OracleAsyncConfig, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
 
+    async def _on_first_acquire(self, conn: Any) -> None:
+        session_cb = getattr(self._config.driver_config, "session_callback", None)
+        if session_cb is not None and not getattr(conn, "_session_callback_ran", False):
+            requested_tag = (
+                self._kwargs.get("tag")
+                or self._kwargs.get("connection_tag")
+                or self._config.driver_config.drcp.connection_tag
+            )
+            await AsyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
+
     async def _on_acquire(self, conn: Any) -> Any:
+        initialized_ids: set[int] | None = getattr(self._config, "_initialized_conn_ids", None)
+        was_initialized = initialized_ids is not None and id(conn) in initialized_ids
+        conn = await super()._on_acquire(conn)
+        session_cb = getattr(self._config.driver_config, "session_callback", None)
+        if session_cb is not None and was_initialized:
+            requested_tag = self._kwargs.get("tag") or self._kwargs.get("connection_tag")
+            current_tag = getattr(conn, "connection_tag", None)
+            if requested_tag is not None and current_tag != requested_tag:
+                await AsyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
         await _apply_checkout_async(conn, self._config, self._kwargs)
         return conn
 

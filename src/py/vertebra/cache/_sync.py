@@ -8,6 +8,7 @@ import math
 import threading
 import time
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import parse_qs, urlsplit
 
 from vertebra.cache._types import CacheStats
 from vertebra.typing import PreconditionError
@@ -24,7 +25,12 @@ if TYPE_CHECKING:
 __all__ = ("SyncCacheStore",)
 
 _SHM_MAX_KEY_BYTES = 128
-_SHM_MAX_VALUE_BYTES = 856
+_SHM_INLINE_MAX_VALUE_BYTES = 856
+_SHM_DEFAULT_MAX_VALUE_BYTES = 65_536
+_SHM_MAX_CONFIGURABLE_VALUE_BYTES = 4 * 1024 * 1024
+_SHM_DEFAULT_ARENA_BYTES = 4 * 1024 * 1024
+_SHM_MAX_ARENA_BYTES = 256 * 1024 * 1024
+_SHM_ALLOWED_QUERY_PARAMS = frozenset({"max_value_bytes", "arena_bytes", "capacity"})
 _SHM_MAX_RAW_PREFIX_BYTES = 64
 _SHM_DIGEST_BYTES = 16
 _SHM_NS_DIGEST_BYTES = 12
@@ -76,10 +82,68 @@ def _validate_key_prefix(key_prefix: str) -> str:
     return key_prefix
 
 
-def _shm_segment_name(url: str) -> str:
-    """Extract a POSIX shared-memory segment name from a ``shm://`` URL."""
-    segment = url.removeprefix("shm://").strip("/").replace("/", "-")
-    return segment or "vertebra-cache"
+def _parse_shm_url(url: str) -> tuple[str, dict[str, int]]:
+    """Extract a clean POSIX segment name and validated integer query parameters from a ``shm://`` URL."""
+    parsed = urlsplit(url)
+    segment = f"{parsed.netloc}{parsed.path}".strip("/").replace("/", "-") or "vertebra-cache"
+    params: dict[str, int] = {}
+    if parsed.query:
+        raw_params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+        for key, values in raw_params.items():
+            if key not in _SHM_ALLOWED_QUERY_PARAMS:
+                msg = f"Unsupported shm:// query parameter: {key!r}"
+                raise ValueError(msg)
+            if len(values) != 1:
+                msg = f"Duplicate shm:// query parameter: {key!r}"
+                raise ValueError(msg)
+            raw_val = values[0].strip()
+            if not raw_val or "_" in raw_val or not raw_val.isascii():
+                msg = f"Invalid integer value for shm:// query parameter {key!r}: {values[0]!r}"
+                raise ValueError(msg)
+            try:
+                params[key] = int(raw_val, 10)
+            except ValueError as exc:
+                msg = f"Invalid integer value for shm:// query parameter {key!r}: {values[0]!r}"
+                raise ValueError(msg) from exc
+    return segment, params
+
+
+def _validate_shm_config(
+    *,
+    max_value_bytes: int | None,
+    arena_bytes: int | None,
+    capacity: int,
+) -> tuple[int, int]:
+    """Validate and resolve SHM ``(max_value_bytes, arena_bytes)`` bounds."""
+    if isinstance(capacity, bool) or capacity < 1:
+        msg = "capacity must be >= 1"
+        raise ValueError(msg)
+    if max_value_bytes is not None and (
+        isinstance(max_value_bytes, bool) or max_value_bytes < 1 or max_value_bytes > _SHM_MAX_CONFIGURABLE_VALUE_BYTES
+    ):
+        msg = f"max_value_bytes must be between 1 and {_SHM_MAX_CONFIGURABLE_VALUE_BYTES}"
+        raise ValueError(msg)
+    if arena_bytes is not None and (
+        isinstance(arena_bytes, bool) or arena_bytes < 0 or arena_bytes > _SHM_MAX_ARENA_BYTES
+    ):
+        msg = f"arena_bytes must be between 0 and {_SHM_MAX_ARENA_BYTES}"
+        raise ValueError(msg)
+
+    effective_max_value = _SHM_DEFAULT_MAX_VALUE_BYTES if max_value_bytes is None else max_value_bytes
+    if effective_max_value <= _SHM_INLINE_MAX_VALUE_BYTES:
+        return effective_max_value, 0
+
+    aligned_max = (effective_max_value + 7) & ~7
+    if arena_bytes is None:
+        effective_arena = _SHM_DEFAULT_ARENA_BYTES if aligned_max * 8 <= _SHM_DEFAULT_ARENA_BYTES else 0
+    elif arena_bytes == 0:
+        effective_arena = 0
+    else:
+        if arena_bytes <= aligned_max:
+            msg = f"arena_bytes ({arena_bytes}) must exceed aligned max_value_bytes ({aligned_max})"
+            raise ValueError(msg)
+        effective_arena = arena_bytes
+    return effective_max_value, effective_arena
 
 
 def _utf8_prefix_slice(data: bytes, max_bytes: int) -> bytes:
@@ -473,6 +537,7 @@ class _BaseCacheStore:
     """Shared cache metadata, stats snapshot, SHM counter, and initialization logic."""
 
     __slots__ = (
+        "_arena_bytes",
         "_capacity",
         "_clock",
         "_default_ttl",
@@ -482,11 +547,14 @@ class _BaseCacheStore:
         "_key_prefix",
         "_l1",
         "_l1_url",
+        "_max_value_bytes",
         "_misses",
         "_ns_dir",
         "_raw_clock",
         "_scheme",
         "_shm",
+        "_shm_arena_bytes",
+        "_shm_max_value_bytes",
         "_shm_name",
         "_shm_ns_prefix",
         "_state",
@@ -507,14 +575,34 @@ class _BaseCacheStore:
         default_ttl: float | None,
         key_prefix: str,
         clock: Callable[[], float] | None,
+        max_value_bytes: int | None = None,
+        arena_bytes: int | None = None,
         shared_state: _MemoryState | None = None,
         l1_store: Any = None,
     ) -> tuple[str, str]:
-        if capacity < 1:
+        if isinstance(capacity, bool) or capacity < 1:
             raise ValueError("capacity must be >= 1")
         scheme = _parse_url_scheme(url)
-        if l1_url is not None:
-            _parse_url_scheme(l1_url)
+        if l1_url is not None and _parse_url_scheme(l1_url) == "shm":
+            _, l1_params = _parse_shm_url(l1_url)
+            _validate_shm_config(
+                max_value_bytes=max_value_bytes if max_value_bytes is not None else l1_params.get("max_value_bytes"),
+                arena_bytes=arena_bytes if arena_bytes is not None else l1_params.get("arena_bytes"),
+                capacity=l1_params.get("capacity", capacity),
+            )
+        if scheme != "shm" and (max_value_bytes is not None or arena_bytes is not None):
+            if max_value_bytes is not None and arena_bytes is not None:
+                _validate_shm_config(max_value_bytes=max_value_bytes, arena_bytes=arena_bytes, capacity=capacity)
+            elif max_value_bytes is not None:
+                _validate_shm_config(max_value_bytes=max_value_bytes, arena_bytes=None, capacity=capacity)
+            elif (
+                isinstance(arena_bytes, bool)
+                or arena_bytes is None
+                or arena_bytes < 0
+                or arena_bytes > _SHM_MAX_ARENA_BYTES
+            ):
+                msg = f"arena_bytes must be between 0 and {_SHM_MAX_ARENA_BYTES}"
+                raise ValueError(msg)
         validated_prefix = _validate_key_prefix(key_prefix)
         self._url = url
         self._l1_url = l1_url
@@ -522,6 +610,8 @@ class _BaseCacheStore:
         self._capacity = capacity
         self._default_ttl = default_ttl
         self._key_prefix = validated_prefix
+        self._max_value_bytes = max_value_bytes
+        self._arena_bytes = arena_bytes
         self._raw_clock = clock
         default_clock = time.time if scheme in _OBJECT_SCHEMES else time.monotonic
         self._clock: Callable[[], float] = clock if clock is not None else default_clock
@@ -531,6 +621,8 @@ class _BaseCacheStore:
         self._state: _MemoryState | None = None
         self._shm: ShmCache | None = None
         self._shm_name: str | None = None
+        self._shm_max_value_bytes = _SHM_DEFAULT_MAX_VALUE_BYTES
+        self._shm_arena_bytes = 0
         self._shm_ns_prefix = _shm_namespace_prefix(validated_prefix)
         self._driver = None
         self._store = None
@@ -543,9 +635,26 @@ class _BaseCacheStore:
         elif scheme == "shm":
             from vertebra._vertebra import ShmCache
 
-            segment = _shm_segment_name(url)
+            segment, shm_params = _parse_shm_url(url)
+            effective_capacity = shm_params.get("capacity", capacity)
+            req_max_value = max_value_bytes if max_value_bytes is not None else shm_params.get("max_value_bytes")
+            req_arena = arena_bytes if arena_bytes is not None else shm_params.get("arena_bytes")
+            resolved_max_value, resolved_arena = _validate_shm_config(
+                max_value_bytes=req_max_value,
+                arena_bytes=req_arena,
+                capacity=effective_capacity,
+            )
+            self._capacity = effective_capacity
             self._shm_name = segment
-            self._shm = ShmCache(segment, capacity_bytes=max(65536, capacity * 1024), max_entries=capacity)
+            self._shm = ShmCache(
+                segment,
+                capacity_bytes=max(65536, effective_capacity * 1024),
+                max_entries=effective_capacity,
+                max_value_bytes=resolved_max_value,
+                arena_bytes=resolved_arena,
+            )
+            self._shm_max_value_bytes = self._shm.max_value_bytes
+            self._shm_arena_bytes = self._shm.arena_bytes
         return scheme, validated_prefix
 
     @property
@@ -627,6 +736,8 @@ class SyncCacheStore(_BaseCacheStore):
         capacity: int = 2048,
         default_ttl: float | None = None,
         key_prefix: str = "vtb:cache:",
+        max_value_bytes: int | None = None,
+        arena_bytes: int | None = None,
         _clock: Callable[[], float] | None = None,
     ) -> None:
         """Initialize a synchronous cache store for the configured backend URL and optional L1 tier."""
@@ -637,6 +748,8 @@ class SyncCacheStore(_BaseCacheStore):
             default_ttl=default_ttl,
             key_prefix=key_prefix,
             clock=_clock,
+            max_value_bytes=max_value_bytes,
+            arena_bytes=arena_bytes,
         )
         if scheme in _VALKEY_SCHEMES:
             ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
@@ -660,6 +773,8 @@ class SyncCacheStore(_BaseCacheStore):
                 capacity=capacity,
                 default_ttl=default_ttl,
                 key_prefix=validated_prefix,
+                max_value_bytes=max_value_bytes,
+                arena_bytes=arena_bytes,
                 _clock=_clock,
             )
 
@@ -680,7 +795,7 @@ class SyncCacheStore(_BaseCacheStore):
         value, remaining_ttl = hit
         if self._scheme != "memory":
             self._hits += 1
-        if self._l1 is not None and (self._l1._scheme != "shm" or len(value) <= _SHM_MAX_VALUE_BYTES):
+        if self._l1 is not None and (self._l1._scheme != "shm" or len(value) <= self._l1._shm_max_value_bytes):
             self._l1.set(key, value, ttl=remaining_ttl)
         return value
 
@@ -692,7 +807,7 @@ class SyncCacheStore(_BaseCacheStore):
             return
 
         if self._l1 is not None:
-            if self._l1._scheme == "shm" and len(value) > _SHM_MAX_VALUE_BYTES:
+            if self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes:
                 self._l1.delete(key)
             else:
                 self._l1.set(key, value, ttl=ttl)
@@ -702,7 +817,7 @@ class SyncCacheStore(_BaseCacheStore):
             return
         if self._shm is not None:
             shm_key = _encode_shm_key(self._key_prefix, key)
-            if len(value) > _SHM_MAX_VALUE_BYTES:
+            if len(value) > self._shm_max_value_bytes:
                 self._shm.delete(shm_key)
             else:
                 self._shm.set(shm_key, value, ttl=effective_ttl)
@@ -726,7 +841,7 @@ class SyncCacheStore(_BaseCacheStore):
                 effective_ttl is not None
                 and effective_ttl <= 0
                 or self._l1._scheme == "shm"
-                and len(value) > _SHM_MAX_VALUE_BYTES
+                and len(value) > self._l1._shm_max_value_bytes
             ):
                 self._l1.delete(key)
             else:
@@ -796,7 +911,7 @@ class SyncCacheStore(_BaseCacheStore):
                 remaining_ttl is not None
                 and remaining_ttl <= 0
                 or self._l1._scheme == "shm"
-                and len(encoded) > _SHM_MAX_VALUE_BYTES
+                and len(encoded) > self._l1._shm_max_value_bytes
             ):
                 self._l1.delete(key)
             else:
@@ -1021,7 +1136,7 @@ class SyncCacheStore(_BaseCacheStore):
             shm_key = _encode_shm_key(self._key_prefix, key)
             if effective_ttl is not None and effective_ttl <= 0:
                 return not self._shm.has_key(shm_key)
-            if len(value) > _SHM_MAX_VALUE_BYTES:
+            if len(value) > self._shm_max_value_bytes:
                 return False
             return bool(self._shm.add(shm_key, value, ttl=effective_ttl))
         if self._driver is not None:

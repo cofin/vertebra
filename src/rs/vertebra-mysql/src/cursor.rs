@@ -532,7 +532,7 @@ pub fn compile_binds(
 }
 
 /// Synchronous PEP 249 cursor backed by [`MySQLClientCore`].
-#[pyclass(module = "vertebra._mysql", frozen, immutable_type)]
+#[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
 pub struct SyncMySQLCursor {
     core: Arc<MySQLClientCore>,
     state: Mutex<BufferedCursorState>,
@@ -790,7 +790,7 @@ impl Drop for ExecutingGuard {
 }
 
 /// Asynchronous PEP 249 cursor backed by [`MySQLClientCore`] and `vertebra_db::py_async`.
-#[pyclass(module = "vertebra._mysql", frozen, immutable_type)]
+#[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
 pub struct AsyncMySQLCursor {
     core: Arc<MySQLClientCore>,
     state: Arc<Mutex<BufferedCursorState>>,

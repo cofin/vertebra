@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
@@ -113,6 +114,31 @@ class AsyncOraclePool:
         """Return `True` when the pool has been closed."""
         return bool(self._pool.closed)
 
+    @classmethod
+    async def invoke_session_callback(
+        cls,
+        callback: Callable[..., Any] | str | None,
+        conn: Any,
+        requested_tag: str | None = None,
+    ) -> None:
+        """Invoke an Oracle `session_callback` callable or PL/SQL procedure asynchronously."""
+        if callback is None:
+            return
+        if isinstance(callback, str):
+            validate_identifier(callback, "session_callback", allow_dots=True)
+            sql = f"BEGIN {callback}(:requested_tag, :actual_tag); END;"
+            params = {
+                "requested_tag": requested_tag or "",
+                "actual_tag": getattr(conn, "connection_tag", None) or "",
+            }
+            res = conn.execute(sql, params)
+            if inspect.isawaitable(res):
+                await res
+            return
+        result = callback(conn, requested_tag) if cls._callback_accepts_requested_tag(callback) else callback(conn)
+        if inspect.isawaitable(result):
+            await result
+
     async def acquire(
         self,
         *,
@@ -125,7 +151,7 @@ class AsyncOraclePool:
         ecid: str | None = None,
     ) -> Any:
         """Acquire an `AsyncOracleClient` lease from the pool asynchronously."""
-        return await self._pool.acquire(
+        client = await self._pool.acquire(
             timeout=timeout,
             connection_tag=connection_tag,
             purity=purity,
@@ -134,12 +160,17 @@ class AsyncOraclePool:
             action=action,
             ecid=ecid,
         )
+        await self._run_checkout_session_callback(client, connection_tag)
+        return client
 
     async def acquire_from_pool(self, **kwargs: Any) -> Any:
         """Acquire an `AsyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
         if hasattr(self._pool, "acquire_from_pool"):
-            return await self._pool.acquire_from_pool(**kwargs)
-        return await self._pool.acquire(**kwargs)
+            client = await self._pool.acquire_from_pool(**kwargs)
+        else:
+            client = await self._pool.acquire(**kwargs)
+        await self._run_checkout_session_callback(client, kwargs.get("connection_tag"))
+        return client
 
     async def release(
         self,
@@ -189,6 +220,7 @@ class AsyncOraclePool:
             ecid=ecid,
         )
         drv = AsyncOracleDriver(self._config, client=client)
+        drv._session_callback_ran = self._config.session_callback is not None
         if any((client_identifier, module, action, ecid)):
             drv._pending_session_attrs = None
         discard = False
@@ -216,6 +248,39 @@ class AsyncOraclePool:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Close the asynchronous pool on context exit."""
         await self.close()
+
+    @staticmethod
+    def _callback_accepts_requested_tag(callback: Callable[..., Any]) -> bool:
+        try:
+            sig = inspect.signature(callback)
+        except (TypeError, ValueError):
+            return True
+        positional = 0
+        for param in sig.parameters.values():
+            if param.kind is inspect.Parameter.VAR_POSITIONAL:
+                return True
+            if param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                positional += 1
+        return positional >= 2
+
+    async def _run_checkout_session_callback(self, client: Any, connection_tag: str | None) -> None:
+        callback = self._config.session_callback
+        if callback is None:
+            return
+        was_created = bool(getattr(client, "was_created", False))
+        eff_req_tag = connection_tag if connection_tag is not None else getattr(client, "requested_tag", None)
+        tag_matched = bool(getattr(client, "tag_matched", False))
+        if not was_created and (eff_req_tag is None or tag_matched):
+            return
+        try:
+            await self.invoke_session_callback(callback, client, eff_req_tag)
+        except BaseException:
+            with CancelScope(shield=True), suppress(Exception):
+                await self._pool.release(client, discard=True)
+            raise
 
 
 class AsyncOracleDriver(AsyncDatabaseDriver[OracleConfig]):
@@ -263,7 +328,10 @@ class AsyncOracleDriver(AsyncDatabaseDriver[OracleConfig]):
         }
         self._lease_at_checkout: bool = self._broker is not None
         self._native_pool: Any = pool.native_pool if isinstance(pool, AsyncOraclePool) else pool
-        self._pool_target: Any = None if self._lease_at_checkout else self._native_pool
+        self._pool_target: Any = (
+            None if (self._lease_at_checkout or self.config.session_callback is not None) else self._native_pool
+        )
+        self._session_callback_ran: bool = False
 
     def _cursor_options(self) -> dict[str, Any]:
         return self._cursor_opts
@@ -381,6 +449,13 @@ class AsyncOracleDriver(AsyncDatabaseDriver[OracleConfig]):
                     with suppress(Exception):
                         await self._client.close()
                     raise
+            if self.config.session_callback is not None and not self._session_callback_ran:
+                await AsyncOraclePool.invoke_session_callback(
+                    self.config.session_callback,
+                    self._client,
+                    self.config.drcp.connection_tag,
+                )
+                self._session_callback_ran = True
         self._closed = False
         return self
 
@@ -924,10 +999,11 @@ class AsyncOracleDriver(AsyncDatabaseDriver[OracleConfig]):
             if self._lease_at_checkout:
                 with suppress(Exception):
                     lease.release_lease()
+            effective_tag = getattr(lease, "connection_tag", None)
             if hasattr(self._pool, "release_to_pool"):
-                await self._pool.release_to_pool(lease, discard=discard)
+                await self._pool.release_to_pool(lease, connection_tag=effective_tag, discard=discard)
             else:
-                await self._pool.release(lease, discard=discard)
+                await self._pool.release(lease, connection_tag=effective_tag, discard=discard)
 
     @asynccontextmanager
     async def _checkout_client(self) -> AsyncIterator[Any]:

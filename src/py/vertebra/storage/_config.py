@@ -7,6 +7,7 @@ from collections.abc import Buffer, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
+from urllib.parse import unquote, urlsplit
 
 import msgspec
 
@@ -108,7 +109,7 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     service_account_key: str | None = None
     """Optional inline JSON string containing a Google Cloud service account key."""
     application_credentials: str | None = None
-    """Optional path to an Application Default Credentials JSON file (`authorized_user`, `external_account`, or `service_account`)."""
+    """Optional path to an Application Default Credentials JSON file (`authorized_user`, `external_account`, `impersonated_service_account`, or `service_account`)."""
     service_account_email: str | None = None
     """Optional service account email used for IAM `signBlob` V4 URL signing."""
     target_service_account: str | None = None
@@ -127,6 +128,8 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Proactive OAuth2 token refresh skew window in seconds before expiration."""
     quota_project_id: str | None = None
     """Optional Google Cloud quota project ID forwarded as `x-goog-user-project`."""
+    kms_key_name: str | None = None
+    """Optional Cloud KMS key resource name for customer-managed encryption (CMEK) on GCS writes."""
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
         """Convert configuration into a canonical URL and options dictionary."""
@@ -146,6 +149,8 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             opts["target_service_account"] = self.target_service_account
         if self.quota_project_id:
             opts["quota_project_id"] = self.quota_project_id
+        if self.kms_key_name is not None:
+            opts["kms_key_name"] = self.kms_key_name
         if self.access_token:
             opts["access_token"] = self.access_token
 
@@ -174,7 +179,7 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return f"gs://{self.bucket}", opts
 
     def extract_service_account_identity(self, *, allow_ambient: bool = True) -> tuple[str | None, str | None]:
-        """Extract `(client_email, private_key_pem)` when service account JSON material is configured."""
+        """Extract `(service_account_email, private_key_pem)` from service account or impersonated ADC JSON."""
         raw_json: str | bytes | None = None
         if self.service_account_key:
             raw_json = self.service_account_key
@@ -203,6 +208,12 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 )
                 resolved_pem = None if self.target_service_account else (str(pem) if pem else None)
                 return resolved_email, resolved_pem
+            if isinstance(payload, dict) and payload.get("type") == "impersonated_service_account":
+                extracted_email = self._extract_impersonation_url_email(
+                    payload.get("service_account_impersonation_url")
+                )
+                resolved_email = self.target_service_account or self.service_account_email or extracted_email
+                return resolved_email, None
 
         return self.target_service_account or self.service_account_email, None
 
@@ -304,6 +315,26 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             if candidate.is_file():
                 return candidate
         return None
+
+    @staticmethod
+    def _extract_impersonation_url_email(raw_url: object) -> str | None:
+        """Extract the target service account email from a Google IAM impersonation URL."""
+        if not isinstance(raw_url, str):
+            return None
+        trimmed = raw_url.strip()
+        if not trimmed:
+            return None
+        path = urlsplit(trimmed).path
+        marker = "/serviceAccounts/"
+        idx = path.find(marker)
+        if idx == -1:
+            return None
+        remainder = path[idx + len(marker) :]
+        email_part = remainder.split(":", 1)[0]
+        decoded = unquote(email_part).strip()
+        if not decoded or "/" in decoded:
+            return None
+        return decoded
 
 
 class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):

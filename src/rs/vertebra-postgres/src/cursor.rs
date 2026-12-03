@@ -543,7 +543,8 @@ async fn run_executemany_cancellable(
     name = "SyncPostgresCursor",
     module = "vertebra._postgres",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncPostgresCursor {
     source: CursorSource,
@@ -1484,7 +1485,8 @@ impl Drop for ExecReleaseGuard {
     name = "AsyncPostgresCursor",
     module = "vertebra._postgres",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncPostgresCursor {
     source: CursorSource,

@@ -188,6 +188,24 @@ impl OracleWalletMaterial {
                     path.display()
                 ))
             })?;
+            if bytes.starts_with(b"PK") {
+                return Self::from_zip_bytes(&bytes);
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "pem" {
+                return Self::from_raw_buffers(None, None, Some(&bytes), None);
+            }
+            if ext == "sso"
+                || ext == "p12"
+                || bytes.starts_with(&[0xA1, 0xF8, 0x4E, 0x37])
+                || bytes.starts_with(&[0x37, 0x4E, 0xF8, 0xA1])
+            {
+                return Self::from_raw_buffers(None, None, None, Some(&bytes));
+            }
             return Self::from_zip_bytes(&bytes);
         }
 
@@ -326,7 +344,7 @@ fn lookup_alias_in_sources(
 }
 
 fn resolve_bearer_token(cfg: &NativeOracleConfig) -> Result<Option<String>, OracleError> {
-    if cfg.auth_mode == OracleAuthMode::Password {
+    if cfg.auth_mode != OracleAuthMode::Token {
         return Ok(None);
     }
     if let Some(tok) = cfg
@@ -470,7 +488,10 @@ pub fn resolve_endpoint(cfg: &NativeOracleConfig) -> Result<ResolvedOracleEndpoi
             ),
         });
     } else {
-        if wallet.is_some() || effective_cert_dn.is_some() || cfg.port == 1522 {
+        let wallet_has_tls = wallet
+            .as_ref()
+            .is_some_and(|w| w.cert_der_count > 0 || w.has_private_key);
+        if wallet_has_tls || effective_cert_dn.is_some() || cfg.port == 1522 {
             effective_protocol = OracleProtocol::Tcps;
         }
         let desc = OracleConnectDescriptor {
@@ -908,12 +929,22 @@ fn dial_oracledb_inner(
     enable_reset_relay: bool,
 ) -> Result<DialedOracleSession, OracleError> {
     let resolved = resolve_endpoint(cfg)?;
-    let user = cfg.user.as_deref().unwrap_or("system");
-    let password = resolved
-        .bearer_token
-        .as_deref()
-        .or(cfg.password.as_deref())
-        .unwrap_or("");
+    let (user_owned, password_owned) =
+        if cfg.externalauth || cfg.auth_mode == OracleAuthMode::External {
+            let cred = crate::seps::resolve_seps_credentials(cfg, &resolved.connect_string)?;
+            (cred.user, cred.password)
+        } else {
+            let user = cfg.user.as_deref().unwrap_or("system").to_owned();
+            let password = resolved
+                .bearer_token
+                .as_deref()
+                .or(cfg.password.as_deref())
+                .unwrap_or("")
+                .to_owned();
+            (user, password)
+        };
+    let user = user_owned.as_str();
+    let password = password_owned.as_str();
 
     let mut ora_cfg = oracledb::Config::default()
         .set_user(user)
@@ -927,11 +958,18 @@ fn dial_oracledb_inner(
     if let Some(ref cclass) = cfg.cclass {
         ora_cfg = ora_cfg.set_cclass(cclass.clone());
     }
-    if let Some(ref wallet_loc) = cfg.wallet_location {
-        ora_cfg = ora_cfg.set_wallet_location(wallet_loc.clone());
-    }
-    if let Some(ref wallet_pw) = cfg.wallet_password {
-        ora_cfg = ora_cfg.set_wallet_password(wallet_pw);
+    let use_tls_wallet = resolved.protocol == OracleProtocol::Tcps
+        || resolved
+            .wallet
+            .as_ref()
+            .is_some_and(|w| w.cert_der_count > 0 || w.has_private_key);
+    if use_tls_wallet {
+        if let Some(ref wallet_loc) = cfg.wallet_location {
+            ora_cfg = ora_cfg.set_wallet_location(wallet_loc.clone());
+        }
+        if let Some(ref wallet_pw) = cfg.wallet_password {
+            ora_cfg = ora_cfg.set_wallet_password(wallet_pw);
+        }
     }
 
     let mut relay_bundle = None;

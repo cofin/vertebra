@@ -391,7 +391,8 @@ async fn run_executemany_jobs(
     name = "SyncBigQueryCursor",
     module = "vertebra._bigquery",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncBigQueryCursor {
     client: Arc<NativeBigQueryClient>,
@@ -608,7 +609,8 @@ impl Drop for ExecutingGuard {
     name = "AsyncBigQueryCursor",
     module = "vertebra._bigquery",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncBigQueryCursor {
     client: Arc<NativeBigQueryClient>,

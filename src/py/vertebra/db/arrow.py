@@ -419,21 +419,31 @@ class ArrowCursor:
         self._released = True
         self._ipc_table_cache = None
         released = False
+        has_native_backing = (
+            self._shm_cursor is not None or self._mmap is not None or self._native_ipc_cursor is not None
+        )
         if self._native_ipc_cursor is not None and hasattr(self._native_ipc_cursor, "release"):
             with contextlib.suppress(Exception):
-                self._native_ipc_cursor.release()
+                released = bool(self._native_ipc_cursor.release()) or released
         if self._shm_cursor is not None and hasattr(self._shm_cursor, "release"):
             with contextlib.suppress(Exception):
-                released = bool(self._shm_cursor.release())
+                released = bool(self._shm_cursor.release()) or released
         if self._mmap is not None:
             self._mmap.close()
             self._mmap = None
             released = True
+        if not has_native_backing and (self._shm_anchor is not None or self._buffer is not None or self._rows):
+            released = True
+        self._shm_anchor = None
+        self._buffer = None
+        self._rows = []
+        self._native_ipc_cursor = None
+        self._shm_cursor = None
         return False if was_released else released
 
-    def close(self) -> None:
+    def close(self) -> bool:
         """Release any underlying native shared-memory region or anonymous mmap."""
-        self.release()
+        return self.release()
 
     @classmethod
     def from_rows(

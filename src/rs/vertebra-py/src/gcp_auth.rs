@@ -108,8 +108,12 @@ fn build_token_cache(
     let effective_scopes: &[&str] = scopes_vec
         .as_deref()
         .unwrap_or(vertebra_core::gcp_auth::DEFAULT_GCP_SCOPES);
-    py.detach(|| NativeGcpTokenCache::from_options(&opts, effective_scopes))
-        .ok_or_else(|| PyValueError::new_err("unable to configure GcpTokenCache from options"))
+    py.detach(|| NativeGcpTokenCache::from_options_result(&opts, effective_scopes))
+        .map_err(|err| {
+            PyValueError::new_err(format!(
+                "unable to configure GcpTokenCache from options: {err}"
+            ))
+        })
 }
 
 /// Synchronous lock-free Google Cloud OAuth2 token cache with single-flight refresh.
@@ -166,8 +170,28 @@ impl PySyncGcpTokenCache {
     #[getter]
     fn service_account_email(&self) -> Option<String> {
         self.inner
-            .service_account_key()
-            .map(|k| k.client_email.clone())
+            .effective_service_account_email()
+            .map(ToOwned::to_owned)
+    }
+
+    #[getter]
+    fn project_id(&self) -> Option<String> {
+        self.inner.project_id().map(ToOwned::to_owned)
+    }
+
+    #[getter]
+    fn quota_project_id(&self) -> Option<String> {
+        self.inner.quota_project_id().map(ToOwned::to_owned)
+    }
+
+    #[getter]
+    fn target_service_account(&self) -> Option<String> {
+        self.inner.target_service_account().map(ToOwned::to_owned)
+    }
+
+    #[getter]
+    fn principal(&self) -> Option<String> {
+        self.inner.principal().map(ToOwned::to_owned)
     }
 
     #[pyo3(signature = (*, now_unix_ms=None))]
@@ -254,8 +278,28 @@ impl PyAsyncGcpTokenCache {
     #[getter]
     fn service_account_email(&self) -> Option<String> {
         self.inner
-            .service_account_key()
-            .map(|k| k.client_email.clone())
+            .effective_service_account_email()
+            .map(ToOwned::to_owned)
+    }
+
+    #[getter]
+    fn project_id(&self) -> Option<String> {
+        self.inner.project_id().map(ToOwned::to_owned)
+    }
+
+    #[getter]
+    fn quota_project_id(&self) -> Option<String> {
+        self.inner.quota_project_id().map(ToOwned::to_owned)
+    }
+
+    #[getter]
+    fn target_service_account(&self) -> Option<String> {
+        self.inner.target_service_account().map(ToOwned::to_owned)
+    }
+
+    #[getter]
+    fn principal(&self) -> Option<String> {
+        self.inner.principal().map(ToOwned::to_owned)
     }
 
     #[pyo3(signature = (*, now_unix_ms=None))]

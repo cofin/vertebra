@@ -498,6 +498,7 @@ class _WritableFileMixin:
     _if_none_match: str | None
     _if_not_exists: bool
     _key: str
+    _kms_key_name: str | None
     _part_size: int
     _result: PutResult | None
     _store: Any
@@ -519,6 +520,7 @@ class _WritableFileMixin:
         expected_sha256: str | None,
         expected_crc32c: str | None,
         expected_md5: str | None,
+        kms_key_name: str | None = None,
     ) -> None:
         self._closed = True
         self._upload = None
@@ -541,6 +543,7 @@ class _WritableFileMixin:
         self._expected_sha256 = expected_sha256
         self._expected_crc32c = expected_crc32c
         self._expected_md5 = expected_md5
+        self._kms_key_name = kms_key_name
         self._buffer = bytearray()
         self._written = 0
         self._result = None
@@ -596,6 +599,7 @@ class _WritableFileMixin:
             "expected_sha256": self._expected_sha256,
             "expected_crc32c": self._expected_crc32c,
             "expected_md5": self._expected_md5,
+            "kms_key_name": self._kms_key_name,
         }
 
     def _finalize_result(self, native_meta: Any) -> None:
@@ -621,6 +625,7 @@ class SyncWritableFile(_WritableFileMixin, io.RawIOBase):
         "_if_none_match",
         "_if_not_exists",
         "_key",
+        "_kms_key_name",
         "_part_size",
         "_result",
         "_store",
@@ -645,6 +650,7 @@ class SyncWritableFile(_WritableFileMixin, io.RawIOBase):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> None:
         super().__init__()
         self._init_writable(
@@ -660,6 +666,7 @@ class SyncWritableFile(_WritableFileMixin, io.RawIOBase):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
 
     def __enter__(self) -> Self:
@@ -740,6 +747,7 @@ class AsyncWritableFile(_WritableFileMixin):
         "_if_none_match",
         "_if_not_exists",
         "_key",
+        "_kms_key_name",
         "_part_size",
         "_result",
         "_store",
@@ -764,6 +772,7 @@ class AsyncWritableFile(_WritableFileMixin):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> None:
         self._init_writable(
             store,
@@ -778,6 +787,7 @@ class AsyncWritableFile(_WritableFileMixin):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
 
     async def __aenter__(self) -> Self:

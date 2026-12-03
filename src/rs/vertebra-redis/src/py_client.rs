@@ -120,6 +120,7 @@ fn scan_result_to_py(
         module = "vertebra._redis",
         frozen,
         immutable_type,
+        weakref,
         freelist = 128
     )
 )]
@@ -129,7 +130,8 @@ fn scan_result_to_py(
         name = "SyncRedisPipeline",
         module = "vertebra._redis",
         frozen,
-        immutable_type
+        immutable_type,
+        weakref
     )
 )]
 pub struct SyncRedisPipeline {
@@ -164,6 +166,7 @@ impl SyncRedisPipeline {
         module = "vertebra._redis",
         frozen,
         immutable_type,
+        weakref,
         freelist = 128
     )
 )]
@@ -173,7 +176,8 @@ impl SyncRedisPipeline {
         name = "AsyncRedisPipeline",
         module = "vertebra._redis",
         frozen,
-        immutable_type
+        immutable_type,
+        weakref
     )
 )]
 pub struct AsyncRedisPipeline {
@@ -217,6 +221,7 @@ impl AsyncRedisPipeline {
         module = "vertebra._redis",
         frozen,
         immutable_type,
+        weakref,
         freelist = 128
     )
 )]
@@ -226,7 +231,8 @@ impl AsyncRedisPipeline {
         name = "SyncRedisClient",
         module = "vertebra._redis",
         frozen,
-        immutable_type
+        immutable_type,
+        weakref
     )
 )]
 pub struct SyncRedisClient {
@@ -706,6 +712,7 @@ impl SyncRedisClient {
         module = "vertebra._redis",
         frozen,
         immutable_type,
+        weakref,
         freelist = 128
     )
 )]
@@ -715,7 +722,8 @@ impl SyncRedisClient {
         name = "AsyncRedisClient",
         module = "vertebra._redis",
         frozen,
-        immutable_type
+        immutable_type,
+        weakref
     )
 )]
 pub struct AsyncRedisClient {

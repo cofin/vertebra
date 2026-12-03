@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import threading
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Self, cast
@@ -555,7 +557,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
                 else pa.RecordBatch.from_pydict({name: [] for name in table.column_names}, schema=table.schema)
             )
         if return_format == "batches":
-            return iter(batches)
+            return list(batches)
         if return_format == "reader":
             return pa.RecordBatchReader.from_batches(table.schema, batches)
         return table
@@ -797,13 +799,21 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             sql, compiled_params = self._compiled_sql(sql_statement, effective_config)
             params = compiled_params or None
             raw = arrow_fn(sql, params) if params is not None else arrow_fn(sql)
-            arrow_data = self._coerce_arrow_payload(
-                raw,
-                return_format=return_format,
-                batch_size=batch_size,
-                arrow_schema=arrow_schema,
-            )
-            rows_affected = raw.row_count if isinstance(raw, ArrowCursor) else self._table_row_count(arrow_data)
+            arrow_data: Any = None
+            try:
+                arrow_data = self._coerce_arrow_payload(
+                    raw,
+                    return_format=return_format,
+                    batch_size=batch_size,
+                    arrow_schema=arrow_schema,
+                )
+                rows_affected = raw.row_count if isinstance(raw, ArrowCursor) else self._table_row_count(arrow_data)
+            finally:
+                if raw is not arrow_data:
+                    release_fn = getattr(raw, "release", None)
+                    if callable(release_fn):
+                        with contextlib.suppress(Exception):
+                            release_fn()
             return create_arrow_result(
                 statement=sql_statement,
                 data=arrow_data,
@@ -1276,15 +1286,23 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
             sql, compiled_params = self._compiled_sql(sql_statement, effective_config)
             params = compiled_params or None
             raw = await cast("Awaitable[Any]", arrow_fn(sql, params) if params is not None else arrow_fn(sql))
-            arrow_data = BaseSyncDriver._coerce_arrow_payload(
-                raw,
-                return_format=return_format,
-                batch_size=batch_size,
-                arrow_schema=arrow_schema,
-            )
-            rows_affected = (
-                raw.row_count if isinstance(raw, ArrowCursor) else BaseSyncDriver._table_row_count(arrow_data)
-            )
+            arrow_data: Any = None
+            try:
+                arrow_data = BaseSyncDriver._coerce_arrow_payload(
+                    raw,
+                    return_format=return_format,
+                    batch_size=batch_size,
+                    arrow_schema=arrow_schema,
+                )
+                rows_affected = (
+                    raw.row_count if isinstance(raw, ArrowCursor) else BaseSyncDriver._table_row_count(arrow_data)
+                )
+            finally:
+                if raw is not arrow_data:
+                    release_fn = getattr(raw, "release", None)
+                    if callable(release_fn):
+                        with contextlib.suppress(Exception):
+                            release_fn()
             return create_arrow_result(
                 statement=sql_statement,
                 data=arrow_data,
@@ -2273,6 +2291,7 @@ class _AdapterLifecycleMixin:
 
     _SHARED_POOL_LOCK: ClassVar[threading.Lock] = threading.Lock()
     _SHARED_POOL_REFS: ClassVar[dict[int, tuple[Any, int]]] = {}
+    _PENDING_FINALIZER_CLOSES: ClassVar[set[asyncio.Task[None]]] = set()
     _ADAPTER_META_KEYS: ClassVar[frozenset[str]] = frozenset(
         {
             "bind_key",
@@ -2385,6 +2404,57 @@ class _AdapterLifecycleMixin:
                 await result
         cls._evict_closed_from_default_registry(native_driver)
         return True
+
+    @staticmethod
+    def _build_standalone_driver_config(driver_config: Any) -> Any:
+        """Return `driver_config` with any shared `broker` cleared for standalone connection creation."""
+        if (
+            isinstance(driver_config, msgspec.Struct)
+            and "broker" in driver_config.__struct_fields__
+            and getattr(driver_config, "broker", None) is not None
+        ):
+            return msgspec.structs.replace(driver_config, broker=None)
+        return driver_config
+
+    @staticmethod
+    async def _await_and_suppress(awaitable: Awaitable[Any]) -> None:
+        """Await a deferred cleanup coroutine while suppressing teardown errors."""
+        with contextlib.suppress(Exception):
+            await awaitable
+
+    @classmethod
+    def _finalize_shared_sync_driver(cls, native_driver: Any) -> None:
+        """GC finalizer decrementing a shared sync driver's refcount and closing it when unreferenced."""
+        with contextlib.suppress(Exception):
+            cls._release_shared_native_driver(native_driver, close_when_unshared=True)
+
+    @classmethod
+    def _finalize_shared_async_driver(cls, native_driver: Any) -> None:
+        """GC finalizer decrementing a shared async driver's refcount and closing it when unreferenced.
+
+        The finalizer never starts an event loop. On a thread with a running loop the close is
+        scheduled there and kept alive until it completes. Otherwise the driver is evicted from the
+        registry and its native connections are released when the last reference to it drops.
+        """
+        with contextlib.suppress(Exception):
+            should_close = cls._decrement_shared_native_refcount(native_driver)
+            if not should_close or native_driver is None:
+                return
+            cls._evict_closed_from_default_registry(native_driver)
+            close_fn = getattr(native_driver, "close", None)
+            if not callable(close_fn):
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            if loop.is_closed():
+                return
+            result = close_fn()
+            if isinstance(result, Awaitable):
+                task = loop.create_task(cls._await_and_suppress(result))
+                cls._PENDING_FINALIZER_CLOSES.add(task)
+                task.add_done_callback(cls._PENDING_FINALIZER_CLOSES.discard)
 
     @classmethod
     def _resolve_adapter_driver_config(
@@ -2549,7 +2619,15 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
 ):
     """Synchronous SQLSpec database configuration backed by a Vertebra native driver."""
 
-    __slots__ = ("_pool_is_shared", "arrow_threshold_rows", "broker", "driver_config", "share_pool")
+    __slots__ = (
+        "__weakref__",
+        "_pool_finalizer",
+        "_pool_is_shared",
+        "arrow_threshold_rows",
+        "broker",
+        "driver_config",
+        "share_pool",
+    )
 
     adapter_name: ClassVar[str | None] = None
     dialect: ClassVar[str] = "generic"
@@ -2593,6 +2671,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
             self.broker = None
         self.arrow_threshold_rows = arrow_threshold_rows
         self._pool_is_shared: bool = False
+        self._pool_finalizer: weakref.finalize[Any, Any] | None = None
 
         self.driver_config: ConfigT = cast(
             "ConfigT",
@@ -2638,8 +2717,9 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         return self._prepare_driver(self._build_adapter_driver(native, shared_pool=self._pool_is_shared))
 
     def create_connection(self) -> Any:
-        """Create or return the underlying native synchronous Vertebra driver pool."""
-        return self.provide_pool()
+        """Construct and return a fresh standalone native synchronous Vertebra driver."""
+        standalone_cfg = self._build_standalone_driver_config(self.driver_config)
+        return self._driver_cls(standalone_cfg, broker=None)
 
     def _provide_session_impl(
         self,
@@ -2747,6 +2827,10 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
 
     def _create_pool(self) -> Any:
         """Acquire or instantiate the synchronous native pool."""
+        stale_fin = self._pool_finalizer
+        self._pool_finalizer = None
+        if stale_fin is not None:
+            stale_fin.detach()
         native, is_shared = self._acquire_shared_native_driver(
             self.driver_config,
             self._driver_cls,
@@ -2755,10 +2839,16 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
             is_async=False,
         )
         self._pool_is_shared = is_shared
+        if is_shared:
+            self._pool_finalizer = weakref.finalize(self, _AdapterLifecycleMixin._finalize_shared_sync_driver, native)
         return native
 
     def _close_pool(self) -> None:
         """Release the synchronous pool reference and close owned or unreferenced native drivers."""
+        fin = self._pool_finalizer
+        self._pool_finalizer = None
+        if fin is not None:
+            fin.detach()
         native = self.connection_instance
         is_shared = self._pool_is_shared
         self.connection_instance = None
@@ -2787,7 +2877,15 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
 ):
     """Asynchronous SQLSpec database configuration backed by a Vertebra native driver."""
 
-    __slots__ = ("_pool_is_shared", "arrow_threshold_rows", "broker", "driver_config", "share_pool")
+    __slots__ = (
+        "__weakref__",
+        "_pool_finalizer",
+        "_pool_is_shared",
+        "arrow_threshold_rows",
+        "broker",
+        "driver_config",
+        "share_pool",
+    )
 
     adapter_name: ClassVar[str | None] = None
     dialect: ClassVar[str] = "generic"
@@ -2831,6 +2929,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
             self.broker = None
         self.arrow_threshold_rows = arrow_threshold_rows
         self._pool_is_shared: bool = False
+        self._pool_finalizer: weakref.finalize[Any, Any] | None = None
 
         self.driver_config: ConfigT = cast(
             "ConfigT",
@@ -2874,6 +2973,10 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         """Acquire and cache the underlying native async driver pool synchronously."""
         if self.connection_instance is not None:
             return self.connection_instance
+        stale_fin = self._pool_finalizer
+        self._pool_finalizer = None
+        if stale_fin is not None:
+            stale_fin.detach()
         native, is_shared = self._acquire_shared_native_driver(
             self.driver_config,
             self._driver_cls,
@@ -2882,6 +2985,8 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
             is_async=True,
         )
         self._pool_is_shared = is_shared
+        if is_shared:
+            self._pool_finalizer = weakref.finalize(self, _AdapterLifecycleMixin._finalize_shared_async_driver, native)
         self.connection_instance = native
         return native
 
@@ -2891,8 +2996,9 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         return self._prepare_driver(self._build_adapter_driver(native, shared_pool=self._pool_is_shared))
 
     async def create_connection(self) -> Any:
-        """Create or return the underlying native asynchronous Vertebra driver pool."""
-        return await self.provide_pool()
+        """Construct and return a fresh standalone native asynchronous Vertebra driver."""
+        standalone_cfg = self._build_standalone_driver_config(self.driver_config)
+        return self._driver_cls(standalone_cfg, broker=None)
 
     def _provide_session_impl(
         self,
@@ -3000,6 +3106,10 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
 
     async def _create_pool(self) -> Any:
         """Acquire or instantiate the asynchronous native pool."""
+        stale_fin = self._pool_finalizer
+        self._pool_finalizer = None
+        if stale_fin is not None:
+            stale_fin.detach()
         native, is_shared = self._acquire_shared_native_driver(
             self.driver_config,
             self._driver_cls,
@@ -3008,10 +3118,16 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
             is_async=True,
         )
         self._pool_is_shared = is_shared
+        if is_shared:
+            self._pool_finalizer = weakref.finalize(self, _AdapterLifecycleMixin._finalize_shared_async_driver, native)
         return native
 
     async def _close_pool(self) -> None:
         """Release the async pool reference and close owned or unreferenced native drivers."""
+        fin = self._pool_finalizer
+        self._pool_finalizer = None
+        if fin is not None:
+            fin.detach()
         native = self.connection_instance
         is_shared = self._pool_is_shared
         self.connection_instance = None

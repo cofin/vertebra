@@ -14,6 +14,7 @@ import msgspec
 
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
+    AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueReservation,
@@ -550,6 +551,12 @@ class StoreQueueBackend(BaseQueueBackend):
         for entry in claimed_batch:
             if entry.job_id == target_id:
                 matched = entry
+            elif isinstance(self._store, AsyncQueueReleaseCapable):
+                await self._store.release(
+                    entry.job_id,
+                    attempt=entry.attempt,
+                    worker_id="worker",
+                )
             else:
                 await self._store.nack(
                     entry.job_id,
@@ -1009,6 +1016,10 @@ class StoreQueueBackend(BaseQueueBackend):
             return None
         target_queues = tuple(dict.fromkeys(entry.queue for entry in ready))
         return await self._store.next_due_delay(target_queues)
+
+    async def on_drain(self) -> None:
+        """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
+        return None
 
     async def close(self) -> None:
         """Close backing store resources."""

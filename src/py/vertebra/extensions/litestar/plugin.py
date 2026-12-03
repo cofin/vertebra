@@ -37,7 +37,7 @@ from vertebra.extensions.litestar.store import swap_response_cache_store
 from vertebra.server._fastpath_core import FASTPATH_ATTR, get_attached_fastpath, set_attached_fastpath
 from vertebra.server._loops import LOOP_BACKEND_CHOICES
 from vertebra.server._offload import is_rust_offload_active
-from vertebra.supervisor._supervisor import build_server_command, run_supervisor
+from vertebra.supervisor._supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 
@@ -383,7 +383,12 @@ def _build_litestar_run_command(plugin: VertebraPlugin) -> click.Command:
     @click.option("--asgi", is_flag=True, default=False, help="Run in pure ASGI mode without native fastpath")
     @click.option("--log-level", default="info", help="Server log level")
     @click.option("--drain-timeout", type=int, default=5000, help="Graceful drain timeout in milliseconds")
-    @click.option("--shutdown-timeout", type=int, default=30000, help="Hard shutdown timeout in milliseconds")
+    @click.option(
+        "--shutdown-timeout",
+        type=int,
+        default=None,
+        help="Hard shutdown timeout in milliseconds (default: max(30000, drain_timeout + 5000))",
+    )
     @click.option(
         "--with-workers/--no-workers",
         default=None,
@@ -414,7 +419,7 @@ def _build_litestar_run_command(plugin: VertebraPlugin) -> click.Command:
         asgi: bool,
         log_level: str,
         drain_timeout: int,
-        shutdown_timeout: int,
+        shutdown_timeout: int | None,
         with_workers: bool | None,
         worker_queues: str | None,
         lane_concurrency: str | None,
@@ -422,6 +427,11 @@ def _build_litestar_run_command(plugin: VertebraPlugin) -> click.Command:
         ctx: click.Context | None = None,
     ) -> None:
         """Run a Litestar app on the supervised Vertebra Rust runtime."""
+        try:
+            effective_shutdown_timeout = resolve_shutdown_timeout_ms(drain_timeout, shutdown_timeout)
+        except ValueError as exc:
+            raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
+
         active_ctx = ctx or click.get_current_context(silent=True)
         raw_env = active_ctx.obj if active_ctx is not None else None
         if callable(raw_env):
@@ -542,7 +552,7 @@ def _build_litestar_run_command(plugin: VertebraPlugin) -> click.Command:
                 server_cmd=server_cmd,
                 env=env,
                 drain_timeout_ms=drain_timeout,
-                shutdown_timeout_ms=shutdown_timeout,
+                shutdown_timeout_ms=effective_shutdown_timeout,
             )
         if exit_code != 0:
             sys.exit(exit_code)

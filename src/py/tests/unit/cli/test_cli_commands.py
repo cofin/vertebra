@@ -1,5 +1,6 @@
 """Unit tests for newly added and hardened CLI commands and flags."""
 
+import functools
 import importlib.metadata
 import io
 import logging
@@ -7,7 +8,7 @@ import os
 import runpy
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -37,13 +38,17 @@ from vertebra.cli.plugin_registry import (
     ensure_vertebra_integration,
 )
 from vertebra.cli.theme import Console
+from vertebra.extensions.litestar.plugin import VertebraPlugin
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import CLIPlugin as FrameworkCLIPlugin
 from vertebra.framework._plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
 from vertebra.server._dispatch import compile_handler_table
+from vertebra.server._mounts import resolve_mount_target
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _supervisor as supervisor_mod
 from vertebra.supervisor import _worker as supervisor_worker
+from vertebra.supervisor._supervisor import resolve_shutdown_timeout_ms
+from vertebra.utils.module_loader import import_app, is_app_factory, resolve_app
 
 
 def test_vtb_init_default_scaffolding(tmp_path: Path) -> None:
@@ -1176,3 +1181,269 @@ def test_broken_app_allows_help_and_init_but_surfaces_error_on_missing_or_app_co
     unknown_res = runner.invoke(test_cli, ["truly-unknown"])
     assert unknown_res.exit_code != 0
     assert "No such command" in unknown_res.output
+
+
+class _SampleAppHolder:
+    """Helper class with bound factory method and non-factory callable instances."""
+
+    def build_app(self, *, debug: bool = False) -> Vertebra:
+        _ = debug
+        return Vertebra()
+
+    def build_required(self, name: str) -> Vertebra:
+        _ = name
+        return Vertebra()
+
+
+class _CallableASGIApp:
+    """Simulated callable ASGI app instance (e.g. Litestar/FastAPI/Starlette)."""
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        _ = (scope, receive, send)
+
+
+class _CallableWSGIApp:
+    """Simulated callable WSGI app instance (e.g. Flask/Django)."""
+
+    def __call__(self, environ: Any, start_response: Any) -> list[bytes]:
+        _ = (environ, start_response)
+        return []
+
+
+def _zero_arg_factory() -> Vertebra:
+    return Vertebra()
+
+
+def _defaulted_factory(settings: str | None = None, *, debug: bool = False) -> Vertebra:
+    _ = (settings, debug)
+    return Vertebra()
+
+
+def _required_pos_factory(name: str) -> Vertebra:
+    _ = name
+    return Vertebra()
+
+
+def _required_kwonly_factory(*, env: str) -> Vertebra:
+    _ = env
+    return Vertebra()
+
+
+def _varargs_wrapper(*args: Any, **kwargs: Any) -> Any:
+    return (args, kwargs)
+
+
+def _wsgi_function(environ: Any, start_response: Any) -> list[bytes]:
+    _ = (environ, start_response)
+    return []
+
+
+async def _asgi_function(scope: Any, receive: Any, send: Any) -> None:
+    _ = (scope, receive, send)
+
+
+async def _async_zero_arg() -> Vertebra:
+    return Vertebra()
+
+
+def _generator_factory() -> Iterator[Vertebra]:
+    yield Vertebra()
+
+
+async def _async_generator_factory() -> AsyncIterator[Vertebra]:
+    yield Vertebra()
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        pytest.param(_zero_arg_factory, True, id="zero-arg-function"),
+        pytest.param(_defaulted_factory, True, id="multi-default-function"),
+        pytest.param(_SampleAppHolder().build_app, True, id="bound-method-defaulted"),
+        pytest.param(functools.partial(_required_pos_factory, "prod"), True, id="partial-zero-required"),
+        pytest.param(None, False, id="none"),
+        pytest.param(Vertebra(), False, id="vertebra-instance"),
+        pytest.param(_SampleAppHolder, False, id="class-type"),
+        pytest.param(_CallableASGIApp(), False, id="callable-asgi-object"),
+        pytest.param(_CallableWSGIApp(), False, id="callable-wsgi-object"),
+        pytest.param(type("RsgiObj", (), {"__rsgi__": lambda self: None})(), False, id="rsgi-attr"),
+        pytest.param(type("WsgiAttrObj", (), {"wsgi_app": lambda self: None})(), False, id="wsgi-attr"),
+        pytest.param(_asgi_function, False, id="asgi-coroutine-function"),
+        pytest.param(_async_zero_arg, False, id="async-zero-arg-function"),
+        pytest.param(_generator_factory, False, id="generator-function"),
+        pytest.param(_async_generator_factory, False, id="async-generator-function"),
+        pytest.param(_wsgi_function, False, id="wsgi-two-arg-function"),
+        pytest.param(_required_pos_factory, False, id="required-positional-param"),
+        pytest.param(_required_kwonly_factory, False, id="required-kwonly-param"),
+        pytest.param(_SampleAppHolder().build_required, False, id="bound-method-required-param"),
+        pytest.param(_varargs_wrapper, False, id="var-positional-wrapper"),
+        pytest.param(functools.partial(_varargs_wrapper), False, id="partial-varargs-wrapper"),
+    ],
+)
+def test_is_app_factory_detection(target: Any, expected: bool) -> None:
+    """Verify is_app_factory distinguishes safe sync zero-arg/defaulted factories from ASGI/WSGI callables."""
+    assert is_app_factory(target) is expected
+
+
+def test_import_app_resolve_app_env_and_mounts_handle_factories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify import_app, resolve_app, VertebraEnv, and resolve_mount_target invoke factories safely once."""
+    mod_name = "vtb_factory_test_mod"
+    mod_file = tmp_path / f"{mod_name}.py"
+    mod_file.write_text(
+        "\n".join(
+            [
+                "from vertebra import Vertebra",
+                "calls = {'create': 0, 'defaults': 0, 'wsgi_factory': 0, 'inner_wsgi': 0}",
+                "direct_app = Vertebra()",
+                "def create_app():",
+                "    calls['create'] += 1",
+                "    return Vertebra()",
+                "def create_with_defaults(env='dev', *, debug=False):",
+                "    calls['defaults'] += 1",
+                "    return Vertebra()",
+                "async def asgi_app(scope, receive, send):",
+                "    raise AssertionError('asgi_app must not be invoked during import')",
+                "def wsgi_app(environ, start_response):",
+                "    raise AssertionError('wsgi_app must not be invoked during import')",
+                "def varargs_app(*args):",
+                "    raise AssertionError('varargs_app must not be invoked during import')",
+                "def create_wsgi_app():",
+                "    calls['wsgi_factory'] += 1",
+                "    def inner(environ, start_response):",
+                "        calls['inner_wsgi'] += 1",
+                "        return [b'ok']",
+                "    return inner",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    app_from_factory, is_factory = resolve_app(f"{mod_name}:create_app")
+    assert isinstance(app_from_factory, Vertebra)
+    assert is_factory is True
+
+    app_explicit, is_explicit_factory = resolve_app(f"{mod_name}:create_app()")
+    assert isinstance(app_explicit, Vertebra)
+    assert is_explicit_factory is True
+
+    app_defaults, is_defaults_factory = resolve_app(f"{mod_name}:create_with_defaults")
+    assert isinstance(app_defaults, Vertebra)
+    assert is_defaults_factory is True
+
+    raw_fn = import_app(f"{mod_name}:create_app", call_factory=False)
+    assert callable(raw_fn)
+    assert not isinstance(raw_fn, Vertebra)
+
+    asgi_target, asgi_is_factory = resolve_app(f"{mod_name}:asgi_app")
+    assert callable(asgi_target)
+    assert asgi_is_factory is False
+
+    wsgi_target, wsgi_is_factory = resolve_app(f"{mod_name}:wsgi_app")
+    assert callable(wsgi_target)
+    assert wsgi_is_factory is False
+
+    varargs_target, varargs_is_factory = resolve_app(f"{mod_name}:varargs_app")
+    assert callable(varargs_target)
+    assert varargs_is_factory is False
+
+    env_factory = VertebraEnv.from_env(f"{mod_name}:create_app")
+    assert env_factory.is_app_factory is True
+    assert isinstance(env_factory.app, Vertebra)
+
+    env_direct = VertebraEnv.from_env(f"{mod_name}:direct_app")
+    assert env_direct.is_app_factory is False
+    assert isinstance(env_direct.app, Vertebra)
+
+    mounted_implicit = resolve_mount_target(f"{mod_name}:create_wsgi_app")
+    mounted_explicit = resolve_mount_target(f"{mod_name}:create_wsgi_app()")
+    assert callable(mounted_implicit)
+    assert callable(mounted_explicit)
+
+    with pytest.raises(ValueError, match="not callable"):
+        resolve_mount_target(f"{mod_name}:direct_app()")
+
+    mod = sys.modules[mod_name]
+    assert mod.calls["create"] == 3
+    assert mod.calls["defaults"] == 1
+    assert mod.calls["wsgi_factory"] == 2
+    assert mod.calls["inner_wsgi"] == 0
+
+
+@pytest.mark.parametrize(
+    ("drain_ms", "shutdown_ms", "expected"),
+    [
+        pytest.param(0, None, 30_000, id="zero-drain-default-floor"),
+        pytest.param(10_000, None, 30_000, id="short-drain-default-floor"),
+        pytest.param(25_000, None, 30_000, id="boundary-drain-default-floor"),
+        pytest.param(30_000, None, 35_000, id="30s-drain-adds-5s-grace"),
+        pytest.param(60_000, None, 65_000, id="60s-drain-adds-5s-grace"),
+        pytest.param(10_000, 10_000, 10_000, id="explicit-equal-to-drain"),
+        pytest.param(10_000, 20_000, 20_000, id="explicit-above-drain"),
+    ],
+)
+def test_resolve_shutdown_timeout_ms_valid(drain_ms: int, shutdown_ms: int | None, expected: int) -> None:
+    """Verify resolve_shutdown_timeout_ms derives safe defaults and accepts valid explicit bounds."""
+    assert resolve_shutdown_timeout_ms(drain_ms, shutdown_ms) == expected
+
+
+@pytest.mark.parametrize(
+    ("drain_ms", "shutdown_ms"),
+    [
+        pytest.param(-1, None, id="negative-drain"),
+        pytest.param(10_000, 9_999, id="shutdown-below-drain"),
+        pytest.param(60_000, 30_000, id="explicit-30s-below-60s-drain"),
+    ],
+)
+def test_resolve_shutdown_timeout_ms_invalid(drain_ms: int, shutdown_ms: int | None) -> None:
+    """Verify resolve_shutdown_timeout_ms rejects negative drain or shutdown < drain."""
+    with pytest.raises(ValueError):
+        resolve_shutdown_timeout_ms(drain_ms, shutdown_ms)
+
+
+def test_vtb_run_and_litestar_run_shutdown_timeout_resolution_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify vtb run and Litestar run derive shutdown_timeout_ms >= drain_timeout_ms and fail loudly on invalid pairs."""
+    captured: list[tuple[int, int | None]] = []
+    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
+
+    def fake_supervisor(*, drain_timeout_ms: int, shutdown_timeout_ms: int | None, **_kwargs: Any) -> int:
+        captured.append((drain_timeout_ms, shutdown_timeout_ms))
+        return 0
+
+    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+    runner = CliRunner()
+
+    ok_res = runner.invoke(cli, ["run", "demo:app", "--drain-timeout", "60000", "--no-banner"])
+    assert ok_res.exit_code == 0, ok_res.output
+    assert captured[-1] == (60_000, 65_000)
+
+    bad_res = runner.invoke(
+        cli,
+        ["run", "demo:app", "--drain-timeout", "60000", "--shutdown-timeout", "30000", "--no-banner"],
+    )
+    assert bad_res.exit_code == EXIT_CONFIG_ERROR
+    assert "shutdown_timeout_ms" in bad_res.output
+
+    monkeypatch.setenv("LITESTAR_APP", "demo:app")
+    monkeypatch.setattr("vertebra.extensions.litestar.plugin.build_server_command", lambda: ["vertebra-server"])
+    monkeypatch.setattr("vertebra.extensions.litestar.plugin.run_supervisor", fake_supervisor)
+    plugin_group = click.Group("litestar")
+    VertebraPlugin().on_cli_init(plugin_group)
+
+    ls_ok = runner.invoke(plugin_group, ["run", "--drain-timeout", "45000", "--no-banner"])
+    assert ls_ok.exit_code == 0, ls_ok.output
+    assert captured[-1] == (45_000, 50_000)
+
+    ls_bad = runner.invoke(
+        plugin_group,
+        ["run", "--drain-timeout", "45000", "--shutdown-timeout", "10000", "--no-banner"],
+    )
+    assert ls_bad.exit_code == EXIT_CONFIG_ERROR
+    assert "shutdown_timeout_ms" in ls_bad.output

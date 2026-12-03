@@ -106,12 +106,16 @@ local expires_key = KEYS[4]
 local job_id = ARGV[1]
 local attempt = tonumber(ARGV[2])
 local now_ms = tonumber(ARGV[3])
+local worker_id = ARGV[4]
 local raw = redis.call('HGET', jobs_key, job_id)
 if not raw then
     return 0
 end
 local data = cjson.decode(raw)
 if data.status ~= 'claimed' or tonumber(data.attempt) ~= attempt then
+    return 0
+end
+if worker_id ~= nil and worker_id ~= '' and data.worker_id ~= worker_id then
     return 0
 end
 local comp_ms = data.completed_at_ms
@@ -141,12 +145,16 @@ local error_msg = ARGV[3]
 local retry_delay_ms = ARGV[4]
 local now_ms = tonumber(ARGV[5])
 local tag_prefix = ARGV[6]
+local worker_id = ARGV[7]
 local raw = redis.call('HGET', jobs_key, job_id)
 if not raw then
     return 0
 end
 local data = cjson.decode(raw)
 if data.status ~= 'claimed' or tonumber(data.attempt) ~= attempt then
+    return 0
+end
+if worker_id ~= nil and worker_id ~= '' and data.worker_id ~= worker_id then
     return 0
 end
 redis.call('ZREM', claimed_key, job_id)
@@ -178,6 +186,48 @@ else
         local ready_key = tag_prefix .. ':ready:' .. data.queue
         redis.call('ZADD', ready_key, (-prio * 1000000) + seq, job_id)
     end
+end
+redis.call('HSET', jobs_key, job_id, cjson.encode(data))
+return 1
+"""
+
+_STORE_RELEASE_LUA = """
+local jobs_key = KEYS[1]
+local claimed_key = KEYS[2]
+local scheduled_key = KEYS[3]
+local job_id = ARGV[1]
+local attempt = tonumber(ARGV[2])
+local delay_ms = ARGV[3]
+local now_ms = tonumber(ARGV[4])
+local tag_prefix = ARGV[5]
+local worker_id = ARGV[6]
+local raw = redis.call('HGET', jobs_key, job_id)
+if not raw then
+    return 0
+end
+local data = cjson.decode(raw)
+if data.status ~= 'claimed' or tonumber(data.attempt) ~= attempt then
+    return 0
+end
+if worker_id ~= nil and worker_id ~= '' and data.worker_id ~= worker_id then
+    return 0
+end
+redis.call('ZREM', claimed_key, job_id)
+data.status = 'ready'
+data.lease_until_ms = 0
+data.worker_id = cjson.null
+data.updated_at_ms = now_ms
+local delay_val = tonumber(delay_ms)
+if delay_val and delay_val > 0 then
+    local sched = now_ms + delay_val
+    data.scheduled_at_ms = sched
+    redis.call('ZADD', scheduled_key, sched, job_id)
+else
+    data.scheduled_at_ms = cjson.null
+    local prio = tonumber(data.priority or 0)
+    local seq = tonumber(data.seq or 0)
+    local ready_key = tag_prefix .. ':ready:' .. data.queue
+    redis.call('ZADD', ready_key, (-prio * 1000000) + seq, job_id)
 end
 redis.call('HSET', jobs_key, job_id, cjson.encode(data))
 return 1
@@ -876,13 +926,13 @@ class SyncRESPQueueStore(RESPQueueStoreBase, SyncQueueStore):
         )
         return self._decode_claimed_records(raw_items)
 
-    def ack(self, job_id: str, *, attempt: int) -> bool:
-        """Mark a fenced (job_id, attempt) claim as completed."""
+    def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
         now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_ACK_LUA,
             keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
-            args=[job_id, str(attempt), str(now_ms)],
+            args=[job_id, str(attempt), str(now_ms), worker_id or ""],
         )
         return int(res or 0) > 0
 
@@ -893,8 +943,9 @@ class SyncRESPQueueStore(RESPQueueStoreBase, SyncQueueStore):
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
-        """Record a failed (job_id, attempt) execution and schedule retry or dead-lettering."""
+        """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
         now_ms = int(time.time() * 1000)
         delay_ms_str = str(int(retry_delay_s * 1000)) if retry_delay_s is not None else ""
         res = self._driver.eval_script(
@@ -906,7 +957,25 @@ class SyncRESPQueueStore(RESPQueueStoreBase, SyncQueueStore):
                 self._terminal_key,
                 self._expires_key,
             ],
-            args=[job_id, str(attempt), error, delay_ms_str, str(now_ms), self._tag],
+            args=[job_id, str(attempt), error, delay_ms_str, str(now_ms), self._tag, worker_id or ""],
+        )
+        return int(res or 0) > 0
+
+    def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job to ready status without incrementing attempt."""
+        now_ms = int(time.time() * 1000)
+        delay_ms_str = str(int(delay_seconds * 1000)) if delay_seconds is not None and delay_seconds > 0 else ""
+        res = self._driver.eval_script(
+            _STORE_RELEASE_LUA,
+            keys=[self._jobs_key, self._claimed_key, self._scheduled_key],
+            args=[job_id, str(attempt), delay_ms_str, str(now_ms), self._tag, worker_id or ""],
         )
         return int(res or 0) > 0
 
@@ -1196,13 +1265,13 @@ class AsyncRESPQueueStore(RESPQueueStoreBase, AsyncQueueStore):
         )
         return self._decode_claimed_records(raw_items)
 
-    async def ack(self, job_id: str, *, attempt: int) -> bool:
-        """Mark a fenced (job_id, attempt) claim as completed."""
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
         now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_ACK_LUA,
             keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
-            args=[job_id, str(attempt), str(now_ms)],
+            args=[job_id, str(attempt), str(now_ms), worker_id or ""],
         )
         return int(res or 0) > 0
 
@@ -1213,8 +1282,9 @@ class AsyncRESPQueueStore(RESPQueueStoreBase, AsyncQueueStore):
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
-        """Record a failed (job_id, attempt) execution and schedule retry or dead-lettering."""
+        """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
         now_ms = int(time.time() * 1000)
         delay_ms_str = str(int(retry_delay_s * 1000)) if retry_delay_s is not None else ""
         res = await self._driver.eval_script(
@@ -1226,7 +1296,25 @@ class AsyncRESPQueueStore(RESPQueueStoreBase, AsyncQueueStore):
                 self._terminal_key,
                 self._expires_key,
             ],
-            args=[job_id, str(attempt), error, delay_ms_str, str(now_ms), self._tag],
+            args=[job_id, str(attempt), error, delay_ms_str, str(now_ms), self._tag, worker_id or ""],
+        )
+        return int(res or 0) > 0
+
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job to ready status without incrementing attempt."""
+        now_ms = int(time.time() * 1000)
+        delay_ms_str = str(int(delay_seconds * 1000)) if delay_seconds is not None and delay_seconds > 0 else ""
+        res = await self._driver.eval_script(
+            _STORE_RELEASE_LUA,
+            keys=[self._jobs_key, self._claimed_key, self._scheduled_key],
+            args=[job_id, str(attempt), delay_ms_str, str(now_ms), self._tag, worker_id or ""],
         )
         return int(res or 0) > 0
 

@@ -1,10 +1,13 @@
 //! Zero-object request proxy and batch container for the Vertebra batch runner.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
+use pyo3::sync::OnceLockExt;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, encode_path_params};
@@ -48,16 +51,32 @@ pub(crate) fn intern_http_version<'py>(py: Python<'py>, ver: &str) -> Bound<'py,
     }
 }
 
+static NEXT_SYNTHETIC_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_synthetic_request_id() -> u64 {
+    loop {
+        let id = NEXT_SYNTHETIC_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 /// Zero-object request proxy backed by a shared [`BatchSnapshot`].
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(name = "Request", frozen, freelist = 128, immutable_type)
+    pyclass(name = "Request", frozen, freelist = 128, immutable_type, weakref)
 )]
-#[cfg_attr(Py_GIL_DISABLED, pyclass(name = "Request", frozen, immutable_type))]
+#[cfg_attr(
+    Py_GIL_DISABLED,
+    pyclass(name = "Request", frozen, immutable_type, weakref)
+)]
 pub struct Request {
     pub(crate) batch: Arc<BatchSnapshot>,
     pub(crate) index: usize,
     cached_headers: OnceLock<Headers>,
+    state: OnceLock<Py<PyDict>>,
 }
 
 impl Request {
@@ -67,6 +86,7 @@ impl Request {
             batch,
             index,
             cached_headers: OnceLock::new(),
+            state: OnceLock::new(),
         }
     }
 
@@ -85,23 +105,26 @@ impl Request {
     /// Construct a single-node `Request` from raw method, path, and body bytes.
     ///
     /// Header names are lowercased, as the HTTP/1.1, HTTP/2, and HTTP/3 ingress delivers
-    /// them, so `headers` keys are lowercase for every request. `tls=True` marks the
-    /// request as received over TLS, so its protocol scopes report `https`. `path_params`
-    /// stands in for the parameters the ingress router matches.
+    /// them, so `headers` keys are lowercase for every request. When `request_id` is `None`,
+    /// a monotonically increasing non-zero identifier is assigned automatically; explicit
+    /// values (including `0`) are preserved verbatim. `tls=True` marks the request as
+    /// received over TLS, so its protocol scopes report `https`. `path_params` stands in for
+    /// the parameters the ingress router matches.
     #[staticmethod]
-    #[pyo3(signature = (method, path, body=None, request_id=1, handler_id=1, headers=None, *, tls=false, path_params=None))]
+    #[pyo3(signature = (method, path, body=None, request_id=None, handler_id=1, headers=None, *, tls=false, path_params=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         py: Python<'_>,
         method: &str,
         path: &str,
         body: Option<&Bound<'_, PyAny>>,
-        request_id: u64,
+        request_id: Option<u64>,
         handler_id: u64,
         headers: Option<Bound<'_, PyAny>>,
         tls: bool,
         path_params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let request_id = request_id.unwrap_or_else(next_synthetic_request_id);
         let body_bytes = match body {
             Some(b) => crate::response::extract_buffer_bytes(py, b)?,
             None => Bytes::new(),
@@ -309,6 +332,36 @@ impl Request {
     #[getter]
     fn request_id(&self) -> u64 {
         self.batch.node(self.index).correlation_id
+    }
+
+    /// Mutable per-request dictionary allocated lazily on first access.
+    #[getter]
+    fn state<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyDict> {
+        let py = slf.py();
+        // SAFETY: `slf` is a live GC-capable `Request` instance attached to `py`. Instances
+        // recycled through PyO3's freelist start untracked (`PyObject_Init`), so re-tracking
+        // before exposing the mutable dictionary guarantees CPython's cyclic GC discovers
+        // reference cycles stored in `request.state`.
+        unsafe {
+            if ffi::PyObject_GC_IsTracked(slf.as_ptr()) == 0 {
+                ffi::PyObject_GC_Track(slf.as_ptr().cast());
+            }
+        }
+        slf.get()
+            .state
+            .get_or_init_py_attached(py, || PyDict::new(py).unbind())
+            .bind(py)
+            .clone()
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(self.state.get())
+    }
+
+    fn __clear__(&self, py: Python<'_>) {
+        if let Some(dict) = self.state.get() {
+            dict.bind(py).clear();
+        }
     }
 
     #[getter]

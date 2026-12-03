@@ -20,7 +20,7 @@ from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import CLIPlugin, CLIPluginProtocol
 from vertebra.server._realtime import collect_realtime_mounts, ingress_eligible_mounts
-from vertebra.utils.module_loader import import_app
+from vertebra.utils.module_loader import resolve_app
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
@@ -115,8 +115,7 @@ class VertebraEnv(msgspec.Struct, frozen=True, gc=False):
                 exit_code=EXIT_CONFIG_ERROR,
             )
 
-        raw_target = import_app(resolved_path)
-        app, is_factory = _instantiate_if_factory(raw_target)
+        app, is_factory = resolve_app(resolved_path)
         ensure_vertebra_integration(app, native=native)
         debug_flag = bool(getattr(app, "debug", False)) or os.environ.get("LITESTAR_DEBUG") == "1"
         pdb_flag = bool(getattr(app, "pdb_on_exception", False)) or os.environ.get("LITESTAR_PDB") == "1"
@@ -389,8 +388,7 @@ def enter_app_server_lifespan(
     if isinstance(app_or_path, str):
         resolved_path = app_or_path
         with contextlib.suppress(Exception):
-            raw_target = import_app(app_or_path)
-            resolved_app, _ = _instantiate_if_factory(raw_target)
+            resolved_app, _ = resolve_app(app_or_path)
     else:
         resolved_app = app_or_path
 
@@ -746,24 +744,6 @@ def _set_state_attr(state: Any, key: str, value: Any) -> None:
     except (AttributeError, TypeError):
         if hasattr(state, "__setitem__"):
             state[key] = value
-
-
-def _instantiate_if_factory(target: Any) -> tuple[Any, bool]:
-    if isinstance(target, Vertebra) or not inspect.isfunction(target):
-        return target, False
-    try:
-        sig = inspect.signature(target)
-    except (TypeError, ValueError):
-        return target, False
-    required_positional = [
-        p
-        for p in sig.parameters.values()
-        if p.default is inspect.Parameter.empty
-        and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if len(required_positional) == 0 and len(sig.parameters) <= 1 and not inspect.iscoroutinefunction(target):
-        return target(), True
-    return target, False
 
 
 def _read_pyproject_app_path(project_dir: Path) -> str | None:

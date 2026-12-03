@@ -487,11 +487,16 @@ def test_shm_long_keys_above_128_bytes_roundtrip_and_stay_isolated() -> None:
 
 @pytest.mark.anyio
 async def test_oversize_shm_payloads_evict_stale_l1_and_pure_shm() -> None:
-    """Payloads above 856 bytes evict stale SHM entries in both pure SHM and L1+L2 stores."""
-    with _shm_segment("vtb-shm-pure") as pure_seg, _shm_segment("vtb-shm-l1") as l1_seg:
-        pure_shm = SyncCacheStore(f"shm://{pure_seg}")
-        tiered_sync = SyncCacheStore("memory://", l1_url=f"shm://{l1_seg}")
+    """Payloads above configured SHM limits evict stale entries in pure SHM and L1+L2 stores."""
+    with (
+        _shm_segment("vtb-shm-pure") as pure_seg,
+        _shm_segment("vtb-shm-l1") as l1_seg,
+        _shm_segment("vtb-shm-def") as default_seg,
+    ):
+        pure_shm = SyncCacheStore(f"shm://{pure_seg}?max_value_bytes=856")
+        tiered_sync = SyncCacheStore("memory://", l1_url=f"shm://{l1_seg}?max_value_bytes=856")
         tiered_async = AsyncCacheStore.from_sync(tiered_sync)
+        default_shm = SyncCacheStore(f"shm://{default_seg}")
         raw_l1 = ShmCache(l1_seg, capacity_bytes=65536, max_entries=2048)
         try:
             pure_shm.set("k", b"small")
@@ -508,11 +513,134 @@ async def test_oversize_shm_payloads_evict_stale_l1_and_pure_shm() -> None:
             assert tiered_sync.get("big") == oversize
             assert await tiered_async.get("big") == oversize
             assert raw_l1.get("vtb:cache:big") is None
+
+            max_default = b"d" * 65_536
+            default_shm.set("k64", max_default)
+            assert default_shm.get("k64") == max_default
+            default_shm.set("k64", b"d" * 65_537)
+            assert default_shm.get("k64") is None
         finally:
             raw_l1.close()
+            default_shm.close()
             await tiered_async.aclose()
             tiered_sync.close()
             pure_shm.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("payload_size", [856, 857, 1024, 16_384, 65_536])
+async def test_shm_store_large_payload_roundtrip_overwrite_and_delete(payload_size: int) -> None:
+    """Default ``shm://`` stores round-trip payloads up to 64 KiB across sync and async handles."""
+    with _shm_segment("vtb-shm-large") as seg:
+        sync_store = SyncCacheStore(f"shm://{seg}", capacity=64)
+        async_store = AsyncCacheStore.from_sync(sync_store)
+        try:
+            payload = bytes((i % 251) for i in range(payload_size))
+            sync_store.set("blob", payload)
+            assert sync_store.get("blob") == payload
+            assert await async_store.get("blob") == payload
+            assert await async_store.has("blob") is True
+
+            assert sync_store.add("blob", b"duplicate") is False
+            assert await async_store.add("blob2", payload) is True
+            assert sync_store.get("blob2") == payload
+
+            sync_store.set("blob", b"tiny")
+            assert await async_store.get("blob") == b"tiny"
+            await async_store.set("blob", payload)
+            assert sync_store.get("blob") == payload
+
+            assert sync_store.touch("blob", ttl=60.0) is True
+            assert await async_store.get("blob") == payload
+            assert sync_store.delete("blob") is True
+            assert await async_store.get("blob") is None
+            assert await async_store.delete("blob2") is True
+        finally:
+            await async_store.aclose()
+            sync_store.close()
+
+
+@pytest.mark.anyio
+async def test_shm_url_query_params_kwarg_overrides_and_cross_attach() -> None:
+    """``shm://`` query parameters configure limits cleanly and cross-handle attaches adopt creator limits."""
+    with (
+        _shm_segment("vtb-shm-qp") as qp_seg,
+        _shm_segment("vtb-shm-ovr") as ovr_seg,
+        _shm_segment("vtb-shm-inl") as inline_seg,
+    ):
+        qp_store = SyncCacheStore(f"shm://{qp_seg}?max_value_bytes=131072&arena_bytes=262144&capacity=64")
+        ovr_store = AsyncCacheStore(
+            f"shm://{ovr_seg}?max_value_bytes=856",
+            max_value_bytes=16_384,
+            arena_bytes=65_536,
+        )
+        inline_creator = SyncCacheStore(f"shm://{inline_seg}", max_value_bytes=856)
+        inline_attacher = AsyncCacheStore(f"shm://{inline_seg}")
+        try:
+            assert qp_store._shm_name == qp_seg
+            assert qp_store._shm is not None
+            assert qp_store._shm.max_value_bytes == 131_072
+            assert qp_store._shm.arena_bytes == 262_144
+            raw_stats = qp_store._shm.stats()
+            assert raw_stats.max_value_bytes == 131_072
+            assert raw_stats.arena_bytes == 262_144
+            assert qp_store.stats().capacity == 64
+
+            payload_100k = b"Q" * 100_000
+            qp_store.set("big", payload_100k)
+            assert qp_store.get("big") == payload_100k
+
+            assert ovr_store._shm is not None
+            assert ovr_store._shm.max_value_bytes == 16_384
+            assert ovr_store._shm.arena_bytes == 65_536
+            payload_12k = b"O" * 12_000
+            await ovr_store.set("k", payload_12k)
+            assert await ovr_store.get("k") == payload_12k
+
+            assert inline_creator._shm is not None
+            assert inline_creator._shm.max_value_bytes == 856
+            assert inline_creator._shm.arena_bytes == 0
+            assert inline_attacher._shm is not None
+            assert inline_attacher._shm.max_value_bytes == 856
+            assert inline_attacher._shm_max_value_bytes == 856
+            inline_creator.set("small", b"ok")
+            assert await inline_attacher.get("small") == b"ok"
+            await inline_attacher.set("small", b"x" * 1024)
+            assert inline_creator.get("small") is None
+        finally:
+            await inline_attacher.aclose()
+            inline_creator.close()
+            await ovr_store.aclose()
+            qp_store.close()
+
+
+@pytest.mark.parametrize(
+    ("url", "kwargs"),
+    [
+        ("shm://bad-seg?unknown=1", {}),
+        ("shm://bad-seg?max_value_bytes=856&max_value_bytes=1024", {}),
+        ("shm://bad-seg?max_value_bytes=abc", {}),
+        ("shm://bad-seg?max_value_bytes", {}),
+        ("shm://bad-seg?max_value_bytes=0", {}),
+        ("shm://bad-seg?max_value_bytes=5000000", {}),
+        ("shm://bad-seg?capacity=0", {}),
+        ("shm://bad-seg?max_value_bytes=4096&arena_bytes=4096", {}),
+        ("memory://", {"max_value_bytes": 0}),
+        ("memory://", {"max_value_bytes": 4 * 1024 * 1024 + 1}),
+        ("memory://", {"arena_bytes": -1}),
+        ("memory://", {"max_value_bytes": 4096, "arena_bytes": 4096}),
+        ("memory://", {"l1_url": "shm://bad-l1?bogus=1"}),
+    ],
+)
+def test_shm_invalid_query_params_and_size_bounds_raise_value_error(
+    url: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """Invalid ``shm://`` query parameters and size bounds fail fast with ``ValueError``."""
+    with pytest.raises(ValueError):
+        SyncCacheStore(url, **kwargs)
+    with pytest.raises(ValueError):
+        AsyncCacheStore(url, **kwargs)
 
 
 class _RecordingDriver:

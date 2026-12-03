@@ -30,7 +30,7 @@ from vertebra.server._mounts import (
     merge_mount_specs,
     parse_mount_spec,
 )
-from vertebra.supervisor._supervisor import build_server_command, run_supervisor
+from vertebra.supervisor._supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
 from vertebra.utils.config_tools import get_env
 from vertebra.utils.serializers import decode_json
 
@@ -67,7 +67,12 @@ logger = logging.getLogger("vertebra.cli.run")
 @click.option("--access-log/--no-access-log", default=None, help="Enable or disable HTTP access logs")
 @click.option("--access-log-format", default=None, help="HTTP access log format")
 @click.option("--drain-timeout", type=int, default=5000, help="Drain timeout in milliseconds")
-@click.option("--shutdown-timeout", type=int, default=30000, help="Shutdown timeout in milliseconds")
+@click.option(
+    "--shutdown-timeout",
+    type=int,
+    default=None,
+    help="Shutdown timeout in milliseconds (default: max(30000, drain_timeout + 5000))",
+)
 @click.option("--asgi", is_flag=True, default=False, help="Run in ASGI mode (disable native pipeline)")
 @click.option(
     "--interface",
@@ -143,7 +148,7 @@ def run(
     access_log: bool | None,
     access_log_format: str | None,
     drain_timeout: int,
-    shutdown_timeout: int,
+    shutdown_timeout: int | None,
     asgi: bool,
     interface: str,
     loop: str,
@@ -184,6 +189,11 @@ def run(
         resolved_app = MOUNT_ENTRYPOINT_APP_PATH
     else:
         resolved_app = resolve_cli_app_path(app)
+
+    try:
+        effective_shutdown_timeout = resolve_shutdown_timeout_ms(drain_timeout, shutdown_timeout)
+    except ValueError as exc:
+        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 
     if worker_only and oneshot_job:
         raise CLIError(
@@ -322,7 +332,7 @@ def run(
                     server_cmd=server_cmd,
                     env=env,
                     drain_timeout_ms=drain_timeout,
-                    shutdown_timeout_ms=shutdown_timeout,
+                    shutdown_timeout_ms=effective_shutdown_timeout,
                 )
             except SystemExit as e:
                 raise CLIError(

@@ -597,7 +597,7 @@ def test_duckdb_multi_session_token_generation_secret_rotation(
     token_server: _MockTokenServer,
     tmp_path: Path,
 ) -> None:
-    """Verify DuckDB sessions keep an applied secret across queries and rotate it on refresh_secrets after the provider asks for a refresh."""
+    """Verify DuckDB sessions keep an applied secret while it is current and rotate it on the next query after the provider asks for a refresh."""
     pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
     adc_path = tmp_path / "adc.json"
     adc_path.write_text(
@@ -642,16 +642,15 @@ def test_duckdb_multi_session_token_generation_secret_rotation(
         assert provider_b.needs_refresh() is True
 
         assert driver_a.select("SELECT 2 AS v") == [{"v": 2}]
-        assert provider_a.generation == 1
-        assert provider_a.needs_refresh() is True
-        assert token_server.oauth_calls == 1
-
-        driver_a.refresh_secrets(force=False)
         assert provider_a.generation == 2
         assert provider_a.needs_refresh() is False
         assert token_server.oauth_calls == 2
 
-        driver_b.refresh_secrets(force=False)
+        driver_a.refresh_secrets(force=False)
+        assert provider_a.generation == 2
+        assert token_server.oauth_calls == 2
+
+        assert driver_b.select("SELECT 3 AS v") == [{"v": 3}]
         assert provider_b.generation == 2
         assert token_server.oauth_calls == 2
         assert provider_b()["bearer_token"] == "mock-oauth-token-user-2"
@@ -665,7 +664,7 @@ async def test_async_duckdb_driver_token_generation_rotation(
     token_server: _MockTokenServer,
     tmp_path: Path,
 ) -> None:
-    """Verify AsyncDuckDBDriver keeps an applied secret across queries and rotates it on refresh_secrets for sync and async providers."""
+    """Verify AsyncDuckDBDriver keeps a current secret across queries and rotates it on the next query or refresh_secrets for sync and async providers."""
     pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
     adc_path = tmp_path / "adc.json"
     adc_path.write_text(
@@ -723,11 +722,10 @@ async def test_async_duckdb_driver_token_generation_rotation(
         async_provider.invalidate(1)
         assert async_provider.needs_refresh() is True
         assert await async_drv.select("SELECT 1 AS ok") == [{"ok": 1}]
-        assert async_provider.generation == 1
-        assert async_provider.needs_refresh() is True
-        await async_drv.refresh_secrets(force=False)
         assert async_provider.generation == 2
         assert async_provider.needs_refresh() is False
+        await async_drv.refresh_secrets(force=False)
+        assert async_provider.generation == 2
         assert (await async_provider())["bearer_token"] == "mock-oauth-token-user-4"
     finally:
         await async_drv.close()
@@ -1848,3 +1846,114 @@ def test_object_store_ambient_gcs_probe_suppresses_missing_adc(
     finally:
         sync_store.close()
         async_store.close()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_impersonated_service_account_adc_metadata_and_refresh(
+    token_server: _MockTokenServer,
+    tmp_path: Path,
+    use_async: bool,
+) -> None:
+    """Verify impersonated_service_account ADC files mint tokens and expose identity metadata."""
+    target_sa = "target-runner@test-proj.iam.gserviceaccount.com"
+    adc_path = tmp_path / "impersonated_adc.json"
+    adc_path.write_text(
+        json.dumps(
+            {
+                "type": "impersonated_service_account",
+                "service_account_impersonation_url": (
+                    f"{token_server.base_url}/v1/projects/-/serviceAccounts/{target_sa}:generateAccessToken"
+                ),
+                "delegates": ["hop1@test-proj.iam.gserviceaccount.com"],
+                "quota_project_id": "billing-proj",
+                "project_id": "workload-proj",
+                "source_credentials": {
+                    "type": "authorized_user",
+                    "client_id": "cid",
+                    "client_secret": "csec",
+                    "refresh_token": "rtok",
+                    "token_uri": f"{token_server.base_url}/token",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = GCSConfig(bucket="test-bucket", application_credentials=str(adc_path))
+    extracted_email, extracted_pem = cfg.extract_service_account_identity()
+    assert extracted_email == target_sa
+    assert extracted_pem is None
+
+    if use_async:
+        async_cache = cfg.async_token_cache(allow_ambient_adc=False)
+        assert async_cache.project_id == "workload-proj"
+        assert async_cache.quota_project_id == "billing-proj"
+        assert async_cache.target_service_account == target_sa
+        assert async_cache.principal == target_sa
+        assert async_cache.service_account_email == target_sa
+        assert async_cache.has_service_account_key is False
+
+        async def _get_async_token() -> Any:
+            return await async_cache.get_token()
+
+        snap = asyncio.run(_get_async_token())
+    else:
+        sync_cache = cfg.sync_token_cache(allow_ambient_adc=False)
+        assert sync_cache.project_id == "workload-proj"
+        assert sync_cache.quota_project_id == "billing-proj"
+        assert sync_cache.target_service_account == target_sa
+        assert sync_cache.principal == target_sa
+        assert sync_cache.service_account_email == target_sa
+        assert sync_cache.has_service_account_key is False
+        snap = sync_cache.get_token()
+
+    assert snap.access_token == "mock-oauth-token-impersonated-1"
+    assert snap.quota_project_id == "billing-proj"
+    assert token_server.oauth_calls == 1
+    assert token_server.iam_calls == 1
+
+
+def test_impersonated_service_account_adc_target_collapse_and_conflict(
+    token_server: _MockTokenServer,
+    tmp_path: Path,
+) -> None:
+    """Matching target_service_account collapses to one IAM hop; conflicting target fails loud."""
+    target_sa = "target-runner@test-proj.iam.gserviceaccount.com"
+    adc_path = tmp_path / "impersonated_adc.json"
+    adc_path.write_text(
+        json.dumps(
+            {
+                "type": "impersonated_service_account",
+                "service_account_impersonation_url": (
+                    f"{token_server.base_url}/v1/projects/-/serviceAccounts/{target_sa}:generateAccessToken"
+                ),
+                "quota_project_id": "billing-proj",
+                "source_credentials": {
+                    "type": "authorized_user",
+                    "client_id": "cid",
+                    "client_secret": "csec",
+                    "refresh_token": "rtok",
+                    "token_uri": f"{token_server.base_url}/token",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    collapsed_cfg = GCSConfig(
+        bucket="test-bucket",
+        application_credentials=str(adc_path),
+        target_service_account=target_sa.upper(),
+    )
+    collapsed_cache = collapsed_cfg.sync_token_cache(allow_ambient_adc=False)
+    snap = collapsed_cache.get_token()
+    assert snap.access_token == "mock-oauth-token-impersonated-1"
+    assert token_server.iam_calls == 1
+
+    conflicting_cfg = GCSConfig(
+        bucket="test-bucket",
+        application_credentials=str(adc_path),
+        target_service_account="other-sa@test-proj.iam.gserviceaccount.com",
+    )
+    with pytest.raises(ValueError, match="target-runner@test-proj.iam.gserviceaccount.com"):
+        conflicting_cfg.sync_token_cache(allow_ambient_adc=False)

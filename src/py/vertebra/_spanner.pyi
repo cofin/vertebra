@@ -300,6 +300,7 @@ class SyncSpannerClient:
         auth_options: dict[str, str] | None = None,
         admin_endpoint: str | None = None,
         ca_pem: bytes | None = None,
+        token_cache: object | None = None,
     ) -> SyncSpannerClient:
         """Initialize a synchronous Cloud Spanner client handle."""
         ...
@@ -462,6 +463,7 @@ class AsyncSpannerClient:
         auth_options: dict[str, str] | None = None,
         admin_endpoint: str | None = None,
         ca_pem: bytes | None = None,
+        token_cache: object | None = None,
     ) -> AsyncSpannerClient:
         """Initialize an asynchronous Cloud Spanner client handle."""
         ...

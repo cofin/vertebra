@@ -45,7 +45,14 @@ from vertebra.db.adapters.postgres.types import (
     PostgresQueryResult,
     _project_public_row,
 )
-from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
+from vertebra.db.driver.capabilities import (
+    AsyncQueueReleaseCapable,
+    AsyncQueueStore,
+    QueueEntry,
+    QueueReservation,
+    SyncQueueReleaseCapable,
+    SyncQueueStore,
+)
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
 
 
@@ -2780,3 +2787,108 @@ async def test_async_single_call_cancellation() -> None:
 
     assert not errors
     assert cancel_payload == [struct.pack("!iiii", 16, 80877102, 101, 202)]
+
+
+@pytest.mark.parametrize(
+    ("table_name", "expected_lease", "expected_unique", "expected_idx"),
+    [
+        pytest.param(
+            "vertebra_queue_jobs",
+            "vertebra_queue_leases",
+            "vertebra_queue_unique_keys",
+            "idx_vertebra_queue_jobs_claim",
+            id="unqualified",
+        ),
+        pytest.param(
+            "app_schema.custom_jobs",
+            "app_schema.vertebra_queue_leases",
+            "app_schema.vertebra_queue_unique_keys",
+            "idx_custom_jobs_claim",
+            id="schema-qualified",
+        ),
+    ],
+)
+def test_postgres_queue_store_qualifies_companion_tables_and_keeps_index_names_bare(
+    table_name: str,
+    expected_lease: str,
+    expected_unique: str,
+    expected_idx: str,
+) -> None:
+    """Verify Postgres queue stores qualify companion tables and emit index names without a schema prefix."""
+    drv = _FakeSyncPostgresDriver()
+    store = SyncPostgresQueueStore(cast("Any", drv), table_name=table_name)
+    assert store.table_name == table_name
+    assert store.lease_table_name == expected_lease
+    assert store.unique_keys_table_name == expected_unique
+
+    store.ensure_schema()
+    ddl_sql = " ".join(" ".join(call[0] for call in drv.executed).split())
+    assert f"CREATE TABLE IF NOT EXISTS {table_name}" in ddl_sql
+    assert f"CREATE TABLE IF NOT EXISTS {expected_lease}" in ddl_sql
+    assert f"CREATE TABLE IF NOT EXISTS {expected_unique}" in ddl_sql
+    assert f"CREATE INDEX IF NOT EXISTS {expected_idx} ON {table_name}" in ddl_sql
+    assert f"app_schema.{expected_idx}" not in ddl_sql
+
+
+def test_postgres_queue_store_rejects_three_part_table_name() -> None:
+    """Verify Postgres queue stores reject table names with more than one schema qualifier."""
+    with pytest.raises(ValueError):
+        SyncPostgresQueueStore(cast("Any", _FakeSyncPostgresDriver()), table_name="a.b.c")
+
+
+def test_sync_postgres_queue_store_fences_ack_nack_and_release_on_worker_id() -> None:
+    """Verify SyncPostgresQueueStore binds worker_id on ack, nack, and release, and release keeps the attempt."""
+    drv = _FakeSyncPostgresDriver()
+    store = SyncPostgresQueueStore(cast("Any", drv), table_name="billing.jobs")
+    assert isinstance(store, SyncQueueReleaseCapable)
+
+    assert store.ack("j1", attempt=2, worker_id="w-1") is True
+    ack_sql, ack_params = drv.executed[-1]
+    assert "AND worker_id = $4" in ack_sql
+    assert ack_params[-1] == "w-1"
+
+    drv.select_rows = [
+        {
+            "job_id": "j1",
+            "queue": "default",
+            "task_name": "work",
+            "payload": b"{}",
+            "attempt": 2,
+            "max_attempts": 5,
+            "lease_until_ms": 9999999999,
+            "worker_id": "w-1",
+        }
+    ]
+    assert store.nack("j1", attempt=2, error="stale", retry_delay_s=5.0, worker_id="w-other") is False
+    assert "UPDATE" not in drv.executed[-1][0]
+
+    assert store.nack("j1", attempt=2, error="boom", retry_delay_s=5.0, worker_id="w-1") is True
+    nack_sql, nack_params = drv.executed[-1]
+    assert "AND worker_id = $6" in nack_sql
+    assert nack_params[-1] == "w-1"
+
+    assert store.release("j1", attempt=2, worker_id="w-1", delay_seconds=2.0) is True
+    release_sql, release_params = drv.executed[-1]
+    assert "SET status = 'ready'" in release_sql
+    assert "attempt = attempt + 1" not in release_sql
+    assert "AND worker_id = $5" in release_sql
+    assert release_params[-1] == "w-1"
+
+    drv.affected_rows = 0
+    assert store.release("j1", attempt=2, worker_id="w-other") is False
+
+
+@pytest.mark.anyio
+async def test_async_postgres_queue_store_release_fences_on_worker_id() -> None:
+    """Verify AsyncPostgresQueueStore.release binds worker_id and reports a fenced release as False."""
+    drv = _FakeAsyncPostgresDriver()
+    store = AsyncPostgresQueueStore(cast("Any", drv), table_name="billing.jobs")
+    assert isinstance(store, AsyncQueueReleaseCapable)
+
+    assert await store.release("j2", attempt=1, worker_id="w-2") is True
+    release_sql, release_params = drv.executed[-1]
+    assert "AND worker_id = $5" in release_sql
+    assert release_params[-1] == "w-2"
+
+    drv.affected_rows = 0
+    assert await store.release("j2", attempt=1, worker_id="w-other") is False

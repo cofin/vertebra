@@ -141,7 +141,12 @@ def execute_worker_cli(
                             )
 
                 queue_service = WorkerRunner.resolve_queue_service(app)
-                runner = WorkerRunner(lanes, queue_service=queue_service, lame_duck=lame_duck)
+                runner = WorkerRunner(
+                    lanes,
+                    queue_service=queue_service,
+                    lame_duck=lame_duck,
+                    on_drain=getattr(queue_service.config, "on_drain", None),
+                )
                 running_loop = asyncio.get_running_loop()
                 zpages.register_event_loop("worker", running_loop)
                 telemetry_binding = _start_worker_loop_telemetry(running_loop, zpages)

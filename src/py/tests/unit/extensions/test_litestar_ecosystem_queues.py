@@ -20,6 +20,7 @@ from litestar_queues.backends.base import BaseQueueBackend
 from litestar_queues.backends.memory import InMemoryQueueBackend
 from litestar_queues.models import HeartbeatTouch, TaskRequest, TaskReservation
 
+from tests.unit.framework.queue_test_doubles import StatefulAsyncQueueStore
 from vertebra._vertebra import ShmQueueRing
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation
 from vertebra.extensions.litestar.queues import (
@@ -183,9 +184,11 @@ class InMemoryAsyncQueueStore(AsyncQueueStore):
         self.claimed[job_id] = worker_id
         return updated
 
-    async def ack(self, job_id: str, *, attempt: int) -> bool:
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         entry = self.entries.get(job_id)
         if entry is None or self.statuses.get(job_id) != "claimed" or entry.attempt != attempt:
+            return False
+        if worker_id is not None and self.claimed.get(job_id) != worker_id:
             return False
         now_ms = int(time.time() * 1000)
         completed_ms = entry.completed_at_ms if entry.completed_at_ms is not None else now_ms
@@ -202,9 +205,12 @@ class InMemoryAsyncQueueStore(AsyncQueueStore):
         attempt: int,
         error: str,
         retry_delay_s: float | None = None,
+        worker_id: str | None = None,
     ) -> bool:
         entry = self.entries.get(job_id)
         if entry is None or self.statuses.get(job_id) != "claimed" or entry.attempt != attempt:
+            return False
+        if worker_id is not None and self.claimed.get(job_id) != worker_id:
             return False
         self.claimed.pop(job_id, None)
         now_ms = int(time.time() * 1000)
@@ -1355,3 +1361,75 @@ def test_queues_config_has_no_function_scoped_imports() -> None:
                 if isinstance(child, (ast.Import, ast.ImportFrom)):
                     nested_imports.append(ast.dump(child))
     assert nested_imports == []
+
+
+class _ClaimOnlyQueueStore:
+    """Queue store exposing ``claim`` and ``release`` but no ``claim_job`` for fallback claim coverage."""
+
+    def __init__(self) -> None:
+        self._inner = StatefulAsyncQueueStore()
+
+    async def enqueue(self, entry: QueueEntry) -> str:
+        return await self._inner.enqueue(entry)
+
+    async def claim(
+        self,
+        queues: Sequence[str],
+        *,
+        limit: int = 1,
+        worker_id: str,
+        lease_seconds: float = 30.0,
+    ) -> list[QueueEntry]:
+        return await self._inner.claim(queues, limit=limit, worker_id=worker_id, lease_seconds=lease_seconds)
+
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        return await self._inner.release(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
+
+    async def get_entry(self, job_id: str) -> QueueEntry | None:
+        return await self._inner.get_entry(job_id)
+
+    async def get_entry_status(self, job_id: str) -> str | None:
+        return await self._inner.get_entry_status(job_id)
+
+    async def list_entries(
+        self,
+        queue: str | None = None,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[QueueEntry]:
+        return await self._inner.list_entries(queue, status=status, limit=limit)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "claim_job":
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
+@pytest.mark.anyio
+async def test_store_queue_backend_claim_task_fallback_releases_other_entries_without_burning_attempts() -> None:
+    """Verify claim_task over a store without claim_job returns non-target entries with their attempt intact."""
+    store = _ClaimOnlyQueueStore()
+    backend = StoreQueueBackend(store=store)
+    first_id = uuid4()
+    second_id = uuid4()
+    await store.enqueue(QueueEntry(job_id=str(first_id), queue="default", task_name="a", payload=b"{}", max_attempts=3))
+    await store.enqueue(
+        QueueEntry(job_id=str(second_id), queue="default", task_name="b", payload=b"{}", max_attempts=3)
+    )
+
+    claimed = await backend.claim_task(second_id)
+
+    assert claimed is not None
+    assert claimed.id == second_id
+    first_entry = await store.get_entry(str(first_id))
+    assert first_entry is not None
+    assert first_entry.attempt == 1
+    assert await store.get_entry_status(str(first_id)) == "ready"

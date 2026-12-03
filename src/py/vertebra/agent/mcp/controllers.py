@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from vertebra.agent.core.guards import GuardChain, GuardProtocol
-from vertebra.agent.core.schema import Tool
+from vertebra.agent.core.schema import ConfirmationPredicate, Tool
 from vertebra.agent.mcp.models import (
     MCPIcon,
     PromptArgument,
@@ -41,7 +41,7 @@ def mcp_tool(
     description: str | None = None,
     *,
     title: str | None = None,
-    requires_confirmation: bool = False,
+    requires_confirmation: bool | ConfirmationPredicate = False,
     timeout_seconds: float | None = None,
     annotations: dict[str, Any] | None = None,
     webmcp: bool = False,
@@ -280,6 +280,7 @@ class SkillController(PromptController):
                             guards=(*self.guards, *bound_tool.guards),
                             spec=bound_tool.spec,
                             instance=bound_tool._instance,
+                            confirmation_predicate=bound_tool.confirmation_predicate,
                         )
                     tools.append(bound_tool)
             elif callable(val) and (hasattr(val, "_tool_meta") or hasattr(val, "_mcp_tool_meta")):
@@ -292,6 +293,7 @@ class SkillController(PromptController):
                             guards=(*self.guards, *bound_tool.guards),
                             spec=bound_tool.spec,
                             instance=bound_tool._instance,
+                            confirmation_predicate=bound_tool.confirmation_predicate,
                         )
                     tools.append(bound_tool)
                 elif callable(bound_tool):
@@ -302,7 +304,7 @@ class SkillController(PromptController):
                             name=meta.get("name") or attr_name,
                             title=meta.get("title") or "",
                             description=meta.get("description") or inspect.getdoc(bound_tool) or "",
-                            requires_confirmation=bool(meta.get("requires_confirmation", False)),
+                            requires_confirmation=meta.get("requires_confirmation", False),
                             timeout_seconds=meta.get("timeout_seconds"),
                             webmcp=bool(meta.get("webmcp", False)),
                             annotations=dict(meta.get("annotations", {})),

@@ -1,8 +1,6 @@
 //! Wiring between Vertebra's `GcpTokenCache`, canonical gRPC/GAX status metadata, and the
 //! official Google Cloud Rust clients.
 
-use std::sync::Arc;
-
 use google_cloud_auth::credentials::{
     CacheableResource, Credentials, CredentialsProvider, EntityTag, anonymous,
 };
@@ -10,7 +8,7 @@ use google_cloud_auth::errors::CredentialsError;
 use google_cloud_gax::error::rpc::StatusDetails;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use http::{Extensions, HeaderMap};
-use vertebra_core::gcp_auth::GcpTokenCache;
+use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 
 const QUOTA_PROJECT_HEADER: HeaderName = HeaderName::from_static("x-goog-user-project");
 
@@ -156,15 +154,15 @@ pub fn gax_error_info(err: &google_cloud_gax::error::Error) -> GcpErrorInfo {
     }
 }
 
-/// `google-cloud-auth` credentials backed by one shared [`GcpTokenCache`].
+/// `google-cloud-auth` credentials backed by one shared [`SharedGcpTokenCacheHandle`].
 #[derive(Clone, Debug)]
 pub struct GcpTokenCredentials {
-    cache: Arc<GcpTokenCache>,
+    cache: SharedGcpTokenCacheHandle,
 }
 
 impl GcpTokenCredentials {
     /// Wrap `cache` so official clients reuse its tokens and refresh policy.
-    pub fn new(cache: Arc<GcpTokenCache>) -> Self {
+    pub fn new(cache: SharedGcpTokenCacheHandle) -> Self {
         Self { cache }
     }
 }
@@ -204,11 +202,50 @@ impl CredentialsProvider for GcpTokenCredentials {
 }
 
 /// Return credentials for an official client: the shared cache when present, anonymous otherwise.
-pub fn official_credentials(cache: Option<Arc<GcpTokenCache>>) -> Credentials {
+pub fn official_credentials(cache: Option<SharedGcpTokenCacheHandle>) -> Credentials {
     match cache {
         Some(cache) => GcpTokenCredentials::new(cache).into(),
         None => anonymous::Builder::new().build(),
     }
+}
+
+/// Extract a [`SharedGcpTokenCacheHandle`] from either a raw `vertebra.GcpTokenCacheCapsule`
+/// `PyCapsule` or a Python `SyncGcpTokenCache`/`AsyncGcpTokenCache` exposing `._capsule()`.
+#[cfg(feature = "pyo3")]
+pub fn extract_token_cache_handle(
+    _py: pyo3::Python<'_>,
+    obj: &pyo3::Bound<'_, pyo3::PyAny>,
+) -> pyo3::PyResult<SharedGcpTokenCacheHandle> {
+    use pyo3::exceptions::{PyTypeError, PyValueError};
+    use pyo3::prelude::*;
+    use pyo3::types::PyCapsule;
+    use vertebra_core::gcp_auth::{GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule};
+
+    let capsule_bound = if let Ok(cap) = obj.cast::<PyCapsule>() {
+        cap.clone()
+    } else if let Ok(capsule_method) = obj.getattr("_capsule") {
+        let cap_obj = capsule_method.call0()?;
+        cap_obj.cast_into::<PyCapsule>().map_err(|_| {
+            PyTypeError::new_err("token_cache._capsule() must return a GcpTokenCache PyCapsule")
+        })?
+    } else {
+        return Err(PyTypeError::new_err(
+            "token_cache must be a SyncGcpTokenCache, AsyncGcpTokenCache, or GcpTokenCache PyCapsule",
+        ));
+    };
+
+    let ptr = capsule_bound
+        .pointer_checked(Some(GCP_TOKEN_CACHE_CAPSULE_NAME))
+        .map_err(|_| {
+            PyValueError::new_err(
+                "token_cache capsule name mismatch; expected vertebra.GcpTokenCacheCapsule",
+            )
+        })?
+        .as_ptr()
+        .cast::<GcpTokenCacheCapsule>();
+    // SAFETY: `pointer_checked` verified the exact `GCP_TOKEN_CACHE_CAPSULE_NAME` tag on a live `PyCapsule`
+    // created by `PyCapsule::new_with_value(..., GcpTokenCacheCapsule, GCP_TOKEN_CACHE_CAPSULE_NAME)`.
+    unsafe { SharedGcpTokenCacheHandle::from_capsule_ptr(ptr) }.map_err(PyValueError::new_err)
 }
 
 #[cfg(test)]

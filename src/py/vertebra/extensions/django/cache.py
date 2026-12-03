@@ -7,6 +7,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.cache._prefix import resolve_relative_key_prefix
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
@@ -83,6 +84,11 @@ class CacheBackend(_BaseCache):
         )
         self._async_store = AsyncCacheStore.from_sync(self._sync_store)
 
+    def _store_key(self, key: str, version: int | None = None) -> str:
+        """Build a validated Django cache key without duplicating the backing store's prefix."""
+        full_key = self.make_and_validate_key(key, version=version)
+        return resolve_relative_key_prefix(self._sync_store, full_key, owns_store=False)
+
     def _resolve_relative_ttl(self, timeout: Any) -> tuple[bool, float | None]:
         """Resolve a Django timeout argument into ``(should_store, relative_seconds)``.
 
@@ -112,7 +118,7 @@ class CacheBackend(_BaseCache):
         version: int | None = None,
     ) -> bool:
         """Store value only if key is not already present."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         if self._sync_store.has(full_key):
             return False
@@ -128,7 +134,7 @@ class CacheBackend(_BaseCache):
         version: int | None = None,
     ) -> bool:
         """Asynchronously store value only if key is not already present."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         if await self._async_store.has(full_key):
             return False
@@ -138,13 +144,13 @@ class CacheBackend(_BaseCache):
 
     def get(self, key: str, default: Any = None, version: int | None = None) -> Any:
         """Synchronously fetch key from the cache."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         raw = self._sync_store.get(full_key)
         return default if raw is None else _decode_value(raw)
 
     async def aget(self, key: str, default: Any = None, version: int | None = None) -> Any:
         """Asynchronously fetch key from the cache."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         raw = await self._async_store.get(full_key)
         return default if raw is None else _decode_value(raw)
 
@@ -156,7 +162,7 @@ class CacheBackend(_BaseCache):
         version: int | None = None,
     ) -> None:
         """Synchronously store value under key."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         if not should_store:
             self._sync_store.delete(full_key)
@@ -171,7 +177,7 @@ class CacheBackend(_BaseCache):
         version: int | None = None,
     ) -> None:
         """Asynchronously store value under key."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         if not should_store:
             await self._async_store.delete(full_key)
@@ -185,7 +191,7 @@ class CacheBackend(_BaseCache):
         version: int | None = None,
     ) -> bool:
         """Update expiration timestamp for key without modifying value."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         if not should_store:
             return bool(self._sync_store.delete(full_key))
@@ -198,7 +204,7 @@ class CacheBackend(_BaseCache):
         version: int | None = None,
     ) -> bool:
         """Asynchronously update expiration timestamp for key without modifying value."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         if not should_store:
             return bool(await self._async_store.delete(full_key))
@@ -206,19 +212,19 @@ class CacheBackend(_BaseCache):
 
     def delete(self, key: str, version: int | None = None) -> bool:
         """Delete key and return True if it existed."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         return bool(self._sync_store.delete(full_key))
 
     async def adelete(self, key: str, version: int | None = None) -> bool:
         """Asynchronously delete key and return True if it existed."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         return bool(await self._async_store.delete(full_key))
 
     def get_many(self, keys: Iterable[str], version: int | None = None) -> dict[str, Any]:
         """Synchronously fetch multiple keys."""
         out: dict[str, Any] = {}
         for k in keys:
-            full_key = self.make_and_validate_key(k, version=version)
+            full_key = self._store_key(k, version=version)
             raw = self._sync_store.get(full_key)
             if raw is not None:
                 out[k] = _decode_value(raw)
@@ -228,7 +234,7 @@ class CacheBackend(_BaseCache):
         """Asynchronously fetch multiple keys."""
         out: dict[str, Any] = {}
         for k in keys:
-            full_key = self.make_and_validate_key(k, version=version)
+            full_key = self._store_key(k, version=version)
             raw = await self._async_store.get(full_key)
             if raw is not None:
                 out[k] = _decode_value(raw)
@@ -243,7 +249,7 @@ class CacheBackend(_BaseCache):
         """Synchronously store multiple key/value pairs."""
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         for k, v in data.items():
-            full_key = self.make_and_validate_key(k, version=version)
+            full_key = self._store_key(k, version=version)
             if not should_store:
                 self._sync_store.delete(full_key)
             else:
@@ -259,7 +265,7 @@ class CacheBackend(_BaseCache):
         """Asynchronously store multiple key/value pairs."""
         should_store, ttl_sec = self._resolve_relative_ttl(timeout)
         for k, v in data.items():
-            full_key = self.make_and_validate_key(k, version=version)
+            full_key = self._store_key(k, version=version)
             if not should_store:
                 await self._async_store.delete(full_key)
             else:
@@ -269,28 +275,28 @@ class CacheBackend(_BaseCache):
     def delete_many(self, keys: Iterable[str], version: int | None = None) -> None:
         """Synchronously delete multiple keys."""
         for k in keys:
-            full_key = self.make_and_validate_key(k, version=version)
+            full_key = self._store_key(k, version=version)
             self._sync_store.delete(full_key)
 
     async def adelete_many(self, keys: Iterable[str], version: int | None = None) -> None:
         """Asynchronously delete multiple keys."""
         for k in keys:
-            full_key = self.make_and_validate_key(k, version=version)
+            full_key = self._store_key(k, version=version)
             await self._async_store.delete(full_key)
 
     def has_key(self, key: str, version: int | None = None) -> bool:
         """Return True if unexpired key exists in cache."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         return bool(self._sync_store.has(full_key))
 
     async def ahas_key(self, key: str, version: int | None = None) -> bool:
         """Asynchronously return True if unexpired key exists in cache."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         return bool(await self._async_store.has(full_key))
 
     def incr(self, key: str, delta: int = 1, version: int | None = None) -> int:
         """Increment integer value for ``key``, raising ``ValueError`` when absent."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         if not self._sync_store.has(full_key):
             msg = f"Key '{key}' not found"
             raise ValueError(msg)
@@ -298,7 +304,7 @@ class CacheBackend(_BaseCache):
 
     async def aincr(self, key: str, delta: int = 1, version: int | None = None) -> int:
         """Asynchronously increment integer value for ``key``, raising ``ValueError`` when absent."""
-        full_key = self.make_and_validate_key(key, version=version)
+        full_key = self._store_key(key, version=version)
         if not await self._async_store.has(full_key):
             msg = f"Key '{key}' not found"
             raise ValueError(msg)

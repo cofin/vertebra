@@ -516,7 +516,8 @@ fn run_live_aq_worker(
     name = "AsyncOracleListener",
     module = "vertebra._oracle",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct AsyncOracleListener {
     queue_name: String,
@@ -699,7 +700,8 @@ impl Drop for AsyncOracleListener {
     name = "SyncOracleListener",
     module = "vertebra._oracle",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct SyncOracleListener {
     queue_name: String,

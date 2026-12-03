@@ -187,6 +187,7 @@ async fn test_bigquery_rest_fastpath_parameters_and_nested_row_decoding() {
         priority: Some("INTERACTIVE".to_string()),
         labels,
         auth_options: HashMap::new(),
+        token_cache: None,
         pool_size: 2,
         ca_pem: None,
     };

@@ -113,6 +113,7 @@ logger = logging.getLogger(__name__)
 _INLINE_DRAIN_BUDGET = 16
 _LOOP_POOL_ZPAGES_NAME = "worker"
 _DEFAULT_LOOP_TELEMETRY_INTERVAL_SECONDS = 1.0
+_DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS = 5.0
 _RESERVED_HANDLER_IDS = frozenset({_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID})
 _REALTIME_TASK_NAME = "vertebra.realtime.operation"
 
@@ -625,6 +626,7 @@ class Worker:
         )
 
         colocated_runner: WorkerRunner | None = None
+        colocated_drain_s: float = _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
         colocated_future: concurrent.futures.Future[Any] | None = None
         colocated_task: asyncio.Task[Any] | None = None
         lifespan_stack = ExitStack()
@@ -648,12 +650,18 @@ class Worker:
             if has_colocated_workers:
                 queues_env = os.environ.get("VERTEBRA_WORKER_QUEUES", "default")
                 lane_env = os.environ.get("VERTEBRA_WORKER_LANE_CONCURRENCY", "")
-                lanes = WorkerRunner.parse_lane_concurrency(queues_env, lane_env)
+                colocated_drain_s = _resolve_colocated_drain_timeout_s()
+                lanes = WorkerRunner.parse_lane_concurrency(
+                    queues_env,
+                    lane_env,
+                    drain_timeout_s=colocated_drain_s,
+                )
                 resolved_qs = self._resolve_colocated_queue_service(lifespan_states=lifespan_states)
                 colocated_runner = WorkerRunner(
                     lanes,
                     queue_service=resolved_qs,
                     lame_duck=self._lame_duck,
+                    on_drain=getattr(resolved_qs.config, "on_drain", None) if resolved_qs is not None else None,
                 )
                 if use_inline_event_loop:
                     colocated_task = loop_pool.primary_loop.create_task(colocated_runner.run())
@@ -739,7 +747,7 @@ class Worker:
                                 colocated_task.cancel()
                             loop_pool.primary_loop.run_until_complete(asyncio.wait_for(colocated_task, timeout=2.0))
                     else:
-                        loop_pool.schedule(colocated_runner.stop()).result(timeout=5.0)
+                        loop_pool.schedule(colocated_runner.stop()).result(timeout=colocated_drain_s + 1.0)
                         if colocated_future is not None:
                             try:
                                 colocated_future.result(timeout=2.0)
@@ -1295,6 +1303,20 @@ def run_worker(
         loop_pool_name=loop_pool_name,
     )
     worker.run()
+
+
+def _resolve_colocated_drain_timeout_s() -> float:
+    """Return co-located worker drain timeout in seconds from ``VERTEBRA_DRAIN_TIMEOUT_MS``."""
+    raw = os.environ.get("VERTEBRA_DRAIN_TIMEOUT_MS", "").strip()
+    if not raw:
+        return _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
+    try:
+        parsed_ms = int(raw)
+    except ValueError:
+        return _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
+    if parsed_ms < 0:
+        return _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS
+    return parsed_ms / 1000.0
 
 
 def _resolve_configured_interface() -> InterfaceMode:

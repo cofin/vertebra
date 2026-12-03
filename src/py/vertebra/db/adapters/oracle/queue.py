@@ -127,8 +127,27 @@ def _row_to_reservation(row: dict[str, Any]) -> QueueReservation:
     )
 
 
-def _schema_statements(table_name: str) -> tuple[str, ...]:
+def _parse_table_identifier(table_name: str, field_name: str) -> tuple[str | None, str]:
+    """Validate a bare or ``schema.table`` identifier and return ``(schema, bare_table)``."""
+    validated = validate_identifier(table_name, field_name)
+    parts = validated.split(".")
+    if len(parts) == 1:
+        return None, parts[0]
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    msg = f"{field_name} must be a bare or schema-qualified 'schema.table' identifier, got {table_name!r}"
+    raise ValueError(msg)
+
+
+def _schema_statements(
+    table_name: str,
+    *,
+    lease_table_name: str = "vertebra_queue_leases",
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
+) -> tuple[str, ...]:
     """Build idempotent DDL creation and migration statements for Oracle queue storage."""
+    schema, bare_table = _parse_table_identifier(table_name, "table_name")
+    index_prefix = f"{schema}.idx_{bare_table}" if schema is not None else f"idx_{bare_table}"
     return (
         f"""
         CREATE TABLE {table_name} (
@@ -160,19 +179,19 @@ def _schema_statements(table_name: str) -> tuple[str, ...]:
         f"ALTER TABLE {table_name} ADD (heartbeat_at_ms NUMBER(19))",
         f"ALTER TABLE {table_name} ADD (result BLOB)",
         f"ALTER TABLE {table_name} ADD (error CLOB)",
-        f"CREATE INDEX idx_{table_name}_claim ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms)",
-        f"CREATE INDEX idx_{table_name}_stale ON {table_name} (status, lease_until_ms)",
-        f"CREATE INDEX idx_{table_name}_expires ON {table_name} (status, expires_at_ms)",
-        f"CREATE INDEX idx_{table_name}_terminal ON {table_name} (status, completed_at_ms)",
-        """
-        CREATE TABLE vertebra_queue_leases (
+        f"CREATE INDEX {index_prefix}_claim ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms)",
+        f"CREATE INDEX {index_prefix}_stale ON {table_name} (status, lease_until_ms)",
+        f"CREATE INDEX {index_prefix}_expires ON {table_name} (status, expires_at_ms)",
+        f"CREATE INDEX {index_prefix}_terminal ON {table_name} (status, completed_at_ms)",
+        f"""
+        CREATE TABLE {lease_table_name} (
             lease_key VARCHAR2(256) PRIMARY KEY,
             owner_id VARCHAR2(128) NOT NULL,
             expires_at_ms NUMBER(19) NOT NULL
         )
         """,
-        """
-        CREATE TABLE vertebra_queue_unique_keys (
+        f"""
+        CREATE TABLE {unique_keys_table_name} (
             unique_key VARCHAR2(256) PRIMARY KEY,
             expires_at_ms NUMBER(19),
             job_id VARCHAR2(64),
@@ -180,10 +199,10 @@ def _schema_statements(table_name: str) -> tuple[str, ...]:
             created_at_ms NUMBER(19)
         )
         """,
-        "ALTER TABLE vertebra_queue_unique_keys MODIFY (expires_at_ms NUMBER(19) NULL)",
-        "ALTER TABLE vertebra_queue_unique_keys ADD (job_id VARCHAR2(64))",
-        "ALTER TABLE vertebra_queue_unique_keys ADD (task_name VARCHAR2(256))",
-        "ALTER TABLE vertebra_queue_unique_keys ADD (created_at_ms NUMBER(19))",
+        f"ALTER TABLE {unique_keys_table_name} MODIFY (expires_at_ms NUMBER(19) NULL)",
+        f"ALTER TABLE {unique_keys_table_name} ADD (job_id VARCHAR2(64))",
+        f"ALTER TABLE {unique_keys_table_name} ADD (task_name VARCHAR2(256))",
+        f"ALTER TABLE {unique_keys_table_name} ADD (created_at_ms NUMBER(19))",
     )
 
 
@@ -295,6 +314,8 @@ def _get_entry_by_key_sql_and_params(
     table_name: str,
     key: str,
     queue: str | None,
+    *,
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
 ) -> tuple[str, dict[str, Any]]:
     """Build explicit JOIN query locating a job by reservation key or idempotency header."""
     params: dict[str, Any] = {"key": key}
@@ -305,7 +326,7 @@ def _get_entry_by_key_sql_and_params(
     sql = f"""
     SELECT {_JOINED_ENTRY_SELECT_COLUMNS}
     FROM {table_name} j
-    LEFT JOIN vertebra_queue_unique_keys u ON u.job_id = j.job_id
+    LEFT JOIN {unique_keys_table_name} u ON u.job_id = j.job_id
     WHERE (
         u.unique_key = :key
         OR JSON_VALUE(j.headers, '$.key') = :key
@@ -324,11 +345,13 @@ def _reserve_identity_sql_and_params(
     task_name: str,
     ttl_seconds: float | None,
     now_ms: int,
+    *,
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
 ) -> tuple[str, dict[str, Any]]:
     """Build atomic MERGE statement acquiring an identity reservation when absent or expired."""
     expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
-    sql = """
-    MERGE INTO vertebra_queue_unique_keys u
+    sql = f"""
+    MERGE INTO {unique_keys_table_name} u
     USING (
         SELECT :key AS k, :job_id AS jid, :task_name AS tname,
                :expires_at_ms AS exp, :now_ms AS created_ms
@@ -358,12 +381,14 @@ def _reserve_identity_sql_and_params(
 def _reset_identity_sql_and_params(
     key: str,
     expected_job_id: str | None,
+    *,
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
 ) -> tuple[str, dict[str, Any]]:
     """Build DELETE SQL for releasing an identity reservation with optional job fencing."""
     if expected_job_id is not None:
-        sql = "DELETE FROM vertebra_queue_unique_keys WHERE unique_key = :key AND job_id = :expected_job_id"
+        sql = f"DELETE FROM {unique_keys_table_name} WHERE unique_key = :key AND job_id = :expected_job_id"
         return sql, {"key": key, "expected_job_id": expected_job_id}
-    sql = "DELETE FROM vertebra_queue_unique_keys WHERE unique_key = :key"
+    sql = f"DELETE FROM {unique_keys_table_name} WHERE unique_key = :key"
     return sql, {"key": key}
 
 
@@ -460,16 +485,56 @@ def _expire_overdue_sql_and_params(
 class _BaseOracleQueueStore:
     """Shared SQL and parameter builders for synchronous and asynchronous Oracle queue stores."""
 
-    __slots__ = ("_driver", "_notification_source", "_table_name")
+    __slots__ = ("_driver", "_lease_table_name", "_notification_source", "_table_name", "_unique_keys_table_name")
 
     _driver: Any
     _notification_source: Any
     _table_name: str
+    _lease_table_name: str
+    _unique_keys_table_name: str
 
-    def _init_store(self, driver: Any, notification_source: Any, table_name: str) -> None:
+    def _init_store(
+        self,
+        driver: Any,
+        notification_source: Any,
+        table_name: str,
+        *,
+        lease_table_name: str | None = None,
+        unique_keys_table_name: str | None = None,
+    ) -> None:
         self._driver = driver
         self._notification_source = notification_source
-        self._table_name = validate_identifier(table_name, "table_name")
+        schema, bare_table = _parse_table_identifier(table_name, "table_name")
+        self._table_name = f"{schema}.{bare_table}" if schema is not None else bare_table
+        if lease_table_name is not None:
+            lease_schema, lease_bare = _parse_table_identifier(lease_table_name, "lease_table_name")
+            self._lease_table_name = f"{lease_schema}.{lease_bare}" if lease_schema is not None else lease_bare
+        else:
+            self._lease_table_name = (
+                f"{schema}.vertebra_queue_leases" if schema is not None else "vertebra_queue_leases"
+            )
+        if unique_keys_table_name is not None:
+            uniq_schema, uniq_bare = _parse_table_identifier(unique_keys_table_name, "unique_keys_table_name")
+            self._unique_keys_table_name = f"{uniq_schema}.{uniq_bare}" if uniq_schema is not None else uniq_bare
+        else:
+            self._unique_keys_table_name = (
+                f"{schema}.vertebra_queue_unique_keys" if schema is not None else "vertebra_queue_unique_keys"
+            )
+
+    @property
+    def table_name(self) -> str:
+        """Return the resolved queue jobs table identifier."""
+        return self._table_name
+
+    @property
+    def lease_table_name(self) -> str:
+        """Return the resolved companion leases table identifier."""
+        return self._lease_table_name
+
+    @property
+    def unique_keys_table_name(self) -> str:
+        """Return the resolved companion unique-keys table identifier."""
+        return self._unique_keys_table_name
 
     @staticmethod
     def _now_ms() -> int:
@@ -525,37 +590,84 @@ class _BaseOracleQueueStore:
         )
         return sql, {"job_id": job_id, "now_ms": now_ms}
 
-    def _ack_sql(self, job_id: str, attempt: int) -> tuple[str, dict[str, Any]]:
+    def _ack_sql(self, job_id: str, attempt: int, worker_id: str | None = None) -> tuple[str, dict[str, Any]]:
+        params: dict[str, Any] = {"job_id": job_id, "attempt": attempt, "now_ms": self._now_ms()}
+        worker_clause = ""
+        if worker_id is not None:
+            worker_clause = " AND worker_id = :worker_id"
+            params["worker_id"] = worker_id
         sql = (
             f"UPDATE {self._table_name} SET status = 'completed', lease_until_ms = 0, "
             "worker_id = NULL, completed_at_ms = :now_ms, updated_at_ms = :now_ms "
-            "WHERE job_id = :job_id AND attempt = :attempt AND status = 'claimed'"
+            f"WHERE job_id = :job_id AND attempt = :attempt AND status = 'claimed'{worker_clause}"
         )
-        return sql, {"job_id": job_id, "attempt": attempt, "now_ms": self._now_ms()}
+        return sql, params
 
     def _nack_sql(
-        self, entry: QueueEntry, *, job_id: str, attempt: int, error: str, retry_delay_s: float | None, now_ms: int
+        self,
+        entry: QueueEntry,
+        *,
+        job_id: str,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None,
+        now_ms: int,
+        worker_id: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
+        worker_clause = " AND worker_id = :worker_id" if worker_id is not None else ""
         if entry.attempt >= entry.max_attempts or retry_delay_s is None:
             sql = (
                 f"UPDATE {self._table_name} SET status = 'dead_letter', error = :error, last_error = :error, "
                 "lease_until_ms = 0, worker_id = NULL, completed_at_ms = :now_ms, updated_at_ms = :now_ms "
-                "WHERE job_id = :job_id AND attempt = :attempt AND status = 'claimed'"
+                f"WHERE job_id = :job_id AND attempt = :attempt AND status = 'claimed'{worker_clause}"
             )
-            return sql, {"job_id": job_id, "attempt": attempt, "error": error, "now_ms": now_ms}
+            params: dict[str, Any] = {"job_id": job_id, "attempt": attempt, "error": error, "now_ms": now_ms}
+            if worker_id is not None:
+                params["worker_id"] = worker_id
+            return sql, params
         sql = (
             f"UPDATE {self._table_name} SET status = 'ready', attempt = attempt + 1, "
             "scheduled_at_ms = :retry_sched_ms, error = :error, last_error = :error, "
             "lease_until_ms = 0, worker_id = NULL, updated_at_ms = :now_ms "
-            "WHERE job_id = :job_id AND attempt = :attempt AND status = 'claimed'"
+            f"WHERE job_id = :job_id AND attempt = :attempt AND status = 'claimed'{worker_clause}"
         )
-        return sql, {
+        params = {
             "job_id": job_id,
             "attempt": attempt,
             "retry_sched_ms": now_ms + int(retry_delay_s * 1000),
             "error": error,
             "now_ms": now_ms,
         }
+        if worker_id is not None:
+            params["worker_id"] = worker_id
+        return sql, params
+
+    def _release_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        now_ms = self._now_ms()
+        sched_ms = now_ms + int(delay_seconds * 1000) if delay_seconds is not None and delay_seconds > 0 else None
+        params: dict[str, Any] = {
+            "job_id": job_id,
+            "attempt": attempt,
+            "scheduled_at_ms": sched_ms,
+            "now_ms": now_ms,
+        }
+        worker_clause = ""
+        if worker_id is not None:
+            worker_clause = " AND worker_id = :worker_id"
+            params["worker_id"] = worker_id
+        sql = (
+            f"UPDATE {self._table_name} SET status = 'ready', scheduled_at_ms = :scheduled_at_ms, "
+            "lease_until_ms = 0, worker_id = NULL, updated_at_ms = :now_ms "
+            f"WHERE job_id = :job_id AND attempt = :attempt AND status = 'claimed'{worker_clause}"
+        )
+        return sql, params
 
     def _heartbeat_sql(
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
@@ -623,11 +735,10 @@ class _BaseOracleQueueStore:
         val = lowered.get("min_sched")
         return None if val is None else max(0.0, (int(val) - now_ms) / 1000.0)
 
-    @staticmethod
-    def _reserve_unique_key_sql(key: str, ttl_seconds: float) -> tuple[str, dict[str, Any]]:
+    def _reserve_unique_key_sql(self, key: str, ttl_seconds: float) -> tuple[str, dict[str, Any]]:
         now_ms = int(time.time() * 1000)
-        sql = """
-        MERGE INTO vertebra_queue_unique_keys u
+        sql = f"""
+        MERGE INTO {self._unique_keys_table_name} u
         USING (SELECT :key AS k, :expires_at_ms AS exp FROM dual) src
         ON (u.unique_key = src.k)
         WHEN MATCHED THEN
@@ -638,11 +749,10 @@ class _BaseOracleQueueStore:
         """
         return sql, {"key": key, "expires_at_ms": now_ms + int(ttl_seconds * 1000), "now_ms": now_ms}
 
-    @staticmethod
-    def _acquire_lease_sql(lease_key: str, owner_id: str, ttl_seconds: float) -> tuple[str, dict[str, Any]]:
+    def _acquire_lease_sql(self, lease_key: str, owner_id: str, ttl_seconds: float) -> tuple[str, dict[str, Any]]:
         now_ms = int(time.time() * 1000)
-        sql = """
-        MERGE INTO vertebra_queue_leases l
+        sql = f"""
+        MERGE INTO {self._lease_table_name} l
         USING (SELECT :lease_key AS k, :owner_id AS o, :expires_at_ms AS exp FROM dual) src
         ON (l.lease_key = src.k)
         WHEN MATCHED THEN
@@ -670,13 +780,25 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
         *,
         notification_source: SyncOracleNotificationSource | None = None,
         table_name: str = "vertebra_queue_jobs",
+        lease_table_name: str | None = None,
+        unique_keys_table_name: str | None = None,
     ) -> None:
         """Initialize the queue store with a synchronous Oracle driver."""
-        self._init_store(driver, notification_source, table_name)
+        self._init_store(
+            driver,
+            notification_source,
+            table_name,
+            lease_table_name=lease_table_name,
+            unique_keys_table_name=unique_keys_table_name,
+        )
 
     def ensure_schema(self) -> None:
         """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        for stmt in _schema_statements(self._table_name):
+        for stmt in _schema_statements(
+            self._table_name,
+            lease_table_name=self._lease_table_name,
+            unique_keys_table_name=self._unique_keys_table_name,
+        ):
             try:
                 self._driver.execute(stmt)
             except Exception as exc:
@@ -732,21 +854,53 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
             self._driver.execute(upd_sql, upd_params)
             return _row_to_entry(lowered)
 
-    def ack(self, job_id: str, *, attempt: int) -> bool:
-        """Mark a fenced (job_id, attempt) claim as completed."""
-        return bool(self._driver.execute(*self._ack_sql(job_id, attempt)) > 0)
+    def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
+        return bool(self._driver.execute(*self._ack_sql(job_id, attempt, worker_id=worker_id)) > 0)
 
-    def nack(self, job_id: str, *, attempt: int, error: str, retry_delay_s: float | None = None) -> bool:
-        """Record a failed (job_id, attempt) execution and schedule retry or dead-letter transition."""
+    def nack(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-letter transition."""
         now_ms = self._now_ms()
         entry = self.get_entry(job_id)
         if entry is None or entry.attempt != attempt:
             return False
+        if worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id:
+            return False
         return bool(
             self._driver.execute(
                 *self._nack_sql(
-                    entry, job_id=job_id, attempt=attempt, error=error, retry_delay_s=retry_delay_s, now_ms=now_ms
+                    entry,
+                    job_id=job_id,
+                    attempt=attempt,
+                    error=error,
+                    retry_delay_s=retry_delay_s,
+                    now_ms=now_ms,
+                    worker_id=worker_id,
                 )
+            )
+            > 0
+        )
+
+    def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job to ready status without incrementing attempt."""
+        return bool(
+            self._driver.execute(
+                *self._release_sql(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
             )
             > 0
         )
@@ -814,14 +968,18 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
         """Delete terminal queue records completed before before_ms while preserving forever reservations."""
         deleted = int(self._driver.execute(*_cleanup_terminal_sql_and_params(self._table_name, before_ms, limit)))
         self._driver.execute(
-            "DELETE FROM vertebra_queue_unique_keys WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= :before_ms",
+            f"DELETE FROM {self._unique_keys_table_name} WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= :before_ms",
             {"before_ms": before_ms},
         )
         return deleted
 
     def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
         """Retrieve a queue entry matching idempotency key and optional queue."""
-        row = self._driver.select_one_or_none(*_get_entry_by_key_sql_and_params(self._table_name, key, queue))
+        row = self._driver.select_one_or_none(
+            *_get_entry_by_key_sql_and_params(
+                self._table_name, key, queue, unique_keys_table_name=self._unique_keys_table_name
+            )
+        )
         return _row_to_entry(row) if row is not None else None
 
     def reserve_identity(
@@ -829,14 +987,21 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
         affected = self._driver.execute(
-            *_reserve_identity_sql_and_params(key, job_id, task_name, ttl_seconds, self._now_ms())
+            *_reserve_identity_sql_and_params(
+                key,
+                job_id,
+                task_name,
+                ttl_seconds,
+                self._now_ms(),
+                unique_keys_table_name=self._unique_keys_table_name,
+            )
         )
         return None if affected > 0 else self.get_reservation(key)
 
     def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
         sql = (
-            "SELECT unique_key, job_id, task_name, created_at_ms FROM vertebra_queue_unique_keys "
+            f"SELECT unique_key, job_id, task_name, created_at_ms FROM {self._unique_keys_table_name} "
             "WHERE unique_key = :key AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)"
         )
         row = self._driver.select_one_or_none(sql, {"key": key, "now_ms": self._now_ms()})
@@ -844,7 +1009,14 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
 
     def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
-        return bool(self._driver.execute(*_reset_identity_sql_and_params(key, expected_job_id)) > 0)
+        return bool(
+            self._driver.execute(
+                *_reset_identity_sql_and_params(
+                    key, expected_job_id, unique_keys_table_name=self._unique_keys_table_name
+                )
+            )
+            > 0
+        )
 
     def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
         """Record worker_id assignment for an active fenced claim."""
@@ -902,7 +1074,8 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
     def release_unique_key(self, key: str) -> bool:
         """Release an idempotency key reservation."""
         return bool(
-            self._driver.execute("DELETE FROM vertebra_queue_unique_keys WHERE unique_key = :key", {"key": key}) > 0
+            self._driver.execute(f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = :key", {"key": key})
+            > 0
         )
 
     def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
@@ -913,7 +1086,7 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
         """Release a held distributed leader lease."""
         return bool(
             self._driver.execute(
-                "DELETE FROM vertebra_queue_leases WHERE lease_key = :lease_key AND owner_id = :owner_id",
+                f"DELETE FROM {self._lease_table_name} WHERE lease_key = :lease_key AND owner_id = :owner_id",
                 {"lease_key": lease_key, "owner_id": owner_id},
             )
             > 0
@@ -935,13 +1108,25 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
         *,
         notification_source: AsyncOracleNotificationSource | None = None,
         table_name: str = "vertebra_queue_jobs",
+        lease_table_name: str | None = None,
+        unique_keys_table_name: str | None = None,
     ) -> None:
         """Initialize the queue store with an asynchronous Oracle driver."""
-        self._init_store(driver, notification_source, table_name)
+        self._init_store(
+            driver,
+            notification_source,
+            table_name,
+            lease_table_name=lease_table_name,
+            unique_keys_table_name=unique_keys_table_name,
+        )
 
     async def ensure_schema(self) -> None:
         """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        for stmt in _schema_statements(self._table_name):
+        for stmt in _schema_statements(
+            self._table_name,
+            lease_table_name=self._lease_table_name,
+            unique_keys_table_name=self._unique_keys_table_name,
+        ):
             try:
                 await self._driver.execute(stmt)
             except Exception as exc:
@@ -997,22 +1182,56 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
             await self._driver.execute(upd_sql, upd_params)
             return _row_to_entry(lowered)
 
-    async def ack(self, job_id: str, *, attempt: int) -> bool:
-        """Mark a fenced (job_id, attempt) claim as completed."""
-        return bool((await self._driver.execute(*self._ack_sql(job_id, attempt))) > 0)
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
+        return bool((await self._driver.execute(*self._ack_sql(job_id, attempt, worker_id=worker_id))) > 0)
 
-    async def nack(self, job_id: str, *, attempt: int, error: str, retry_delay_s: float | None = None) -> bool:
-        """Record a failed (job_id, attempt) execution and schedule retry or dead-letter transition."""
+    async def nack(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-letter transition."""
         now_ms = self._now_ms()
         entry = await self.get_entry(job_id)
         if entry is None or entry.attempt != attempt:
+            return False
+        if worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id:
             return False
         return bool(
             (
                 await self._driver.execute(
                     *self._nack_sql(
-                        entry, job_id=job_id, attempt=attempt, error=error, retry_delay_s=retry_delay_s, now_ms=now_ms
+                        entry,
+                        job_id=job_id,
+                        attempt=attempt,
+                        error=error,
+                        retry_delay_s=retry_delay_s,
+                        now_ms=now_ms,
+                        worker_id=worker_id,
                     )
+                )
+            )
+            > 0
+        )
+
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claimed job to ready status without incrementing attempt."""
+        return bool(
+            (
+                await self._driver.execute(
+                    *self._release_sql(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
                 )
             )
             > 0
@@ -1079,14 +1298,18 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
         """Delete terminal queue records completed before before_ms while preserving forever reservations."""
         deleted = int(await self._driver.execute(*_cleanup_terminal_sql_and_params(self._table_name, before_ms, limit)))
         await self._driver.execute(
-            "DELETE FROM vertebra_queue_unique_keys WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= :before_ms",
+            f"DELETE FROM {self._unique_keys_table_name} WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= :before_ms",
             {"before_ms": before_ms},
         )
         return deleted
 
     async def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
         """Retrieve a queue entry matching idempotency key and optional queue."""
-        row = await self._driver.select_one_or_none(*_get_entry_by_key_sql_and_params(self._table_name, key, queue))
+        row = await self._driver.select_one_or_none(
+            *_get_entry_by_key_sql_and_params(
+                self._table_name, key, queue, unique_keys_table_name=self._unique_keys_table_name
+            )
+        )
         return _row_to_entry(row) if row is not None else None
 
     async def reserve_identity(
@@ -1094,14 +1317,21 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
         affected = await self._driver.execute(
-            *_reserve_identity_sql_and_params(key, job_id, task_name, ttl_seconds, self._now_ms())
+            *_reserve_identity_sql_and_params(
+                key,
+                job_id,
+                task_name,
+                ttl_seconds,
+                self._now_ms(),
+                unique_keys_table_name=self._unique_keys_table_name,
+            )
         )
         return None if affected > 0 else await self.get_reservation(key)
 
     async def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
         sql = (
-            "SELECT unique_key, job_id, task_name, created_at_ms FROM vertebra_queue_unique_keys "
+            f"SELECT unique_key, job_id, task_name, created_at_ms FROM {self._unique_keys_table_name} "
             "WHERE unique_key = :key AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)"
         )
         row = await self._driver.select_one_or_none(sql, {"key": key, "now_ms": self._now_ms()})
@@ -1109,7 +1339,16 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
 
     async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
-        return bool((await self._driver.execute(*_reset_identity_sql_and_params(key, expected_job_id))) > 0)
+        return bool(
+            (
+                await self._driver.execute(
+                    *_reset_identity_sql_and_params(
+                        key, expected_job_id, unique_keys_table_name=self._unique_keys_table_name
+                    )
+                )
+            )
+            > 0
+        )
 
     async def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
         """Record worker_id assignment for an active fenced claim."""
@@ -1174,7 +1413,11 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
     async def release_unique_key(self, key: str) -> bool:
         """Release an idempotency key reservation."""
         return bool(
-            (await self._driver.execute("DELETE FROM vertebra_queue_unique_keys WHERE unique_key = :key", {"key": key}))
+            (
+                await self._driver.execute(
+                    f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = :key", {"key": key}
+                )
+            )
             > 0
         )
 
@@ -1187,7 +1430,7 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
         return bool(
             (
                 await self._driver.execute(
-                    "DELETE FROM vertebra_queue_leases WHERE lease_key = :lease_key AND owner_id = :owner_id",
+                    f"DELETE FROM {self._lease_table_name} WHERE lease_key = :lease_key AND owner_id = :owner_id",
                     {"lease_key": lease_key, "owner_id": owner_id},
                 )
             )

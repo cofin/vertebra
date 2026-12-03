@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import msgspec
 
-from vertebra.db.driver.capabilities import QueueEntry
+from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, QueueEntry
 from vertebra.framework.queues.base import (
     CronLease,
     DeadLetterEntry,
@@ -192,6 +192,27 @@ class _SqlQueueBackendBase:
             )
         return [decode_entry_envelope(entry, receipt_handle=f"{entry.job_id}:{entry.attempt}") for entry in entries]
 
+    async def _store_ack(self, envelope: TaskEnvelope) -> bool:
+        return bool(
+            await self._store.ack(
+                envelope.task_id,
+                attempt=envelope.attempt,
+                worker_id=self._config.consumer_name,
+            )
+        )
+
+    async def _store_release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
+        if isinstance(self._store, AsyncQueueReleaseCapable):
+            return bool(
+                await self._store.release(
+                    envelope.task_id,
+                    attempt=envelope.attempt,
+                    worker_id=self._config.consumer_name,
+                    delay_seconds=delay_seconds,
+                )
+            )
+        return False
+
     async def _store_nack(
         self,
         envelope: TaskEnvelope,
@@ -202,12 +223,15 @@ class _SqlQueueBackendBase:
     ) -> DeadLetterEntry | None:
         err_type, err_msg = error_type_and_message(error)
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
-            await self._store.nack(
+            nacked = await self._store.nack(
                 envelope.task_id,
                 attempt=envelope.attempt,
                 error=f"{err_type}: {err_msg}",
                 retry_delay_s=None,
+                worker_id=self._config.consumer_name,
             )
+            if not nacked:
+                return None
             return DeadLetterEntry(
                 dlq_id=envelope.task_id,
                 envelope=envelope,
@@ -220,6 +244,7 @@ class _SqlQueueBackendBase:
             attempt=envelope.attempt,
             error=f"{err_type}: {err_msg}",
             retry_delay_s=delay_seconds or 1.0,
+            worker_id=self._config.consumer_name,
         )
         return None
 
@@ -274,6 +299,10 @@ class _SqlQueueBackendBase:
         return cast(
             "CronLease | None", await cast("Any", self).acquire_lease(lease_key, owner_id, ttl_seconds, slot=slot)
         )
+
+    async def on_drain(self) -> None:
+        """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
+        return None
 
     async def close(self) -> None:
         """Close backing stores and executor."""

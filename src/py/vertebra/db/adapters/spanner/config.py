@@ -6,6 +6,7 @@ import os
 from typing import Any, ClassVar, Final, Literal, Self
 from urllib.parse import parse_qs, urlparse
 
+from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.db.driver._common import (
     SPANGRES_DIALECT_TAG,
     SPANNER_GOOGLESQL_DIALECT_TAG,
@@ -120,6 +121,9 @@ class SpannerConfig(BaseDatabaseConfig, frozen=True, gc=False):
 
     access_token: str | None = None
     """Optional static bearer token override for testing or workload federation."""
+
+    token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None
+    """Optional shared GCP OAuth2 token cache reused across Spanner Data and Admin RPCs."""
 
     use_shm_cache: bool = True
     """Whether to enable the cross-worker POSIX shared-memory statement cache."""

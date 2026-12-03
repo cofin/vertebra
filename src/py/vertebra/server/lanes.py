@@ -85,6 +85,8 @@ class LaneMetrics(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Cumulative count of task executions that raised an exception."""
     dlq_total: int = 0
     """Cumulative count of tasks moved to the dead-letter queue after exhausting retries."""
+    released_total: int = 0
+    """Cumulative count of tasks that released their claim without ack or nack."""
 
 
 class WorkerRunner:
@@ -93,6 +95,7 @@ class WorkerRunner:
     __slots__ = (
         "_app_di_context",
         "_di_registry",
+        "_drain_hook_invoked",
         "_envelope_tasks",
         "_heartbeat_interval_seconds",
         "_in_flight",
@@ -101,6 +104,7 @@ class WorkerRunner:
         "_lanes",
         "_last_reap_at",
         "_metrics",
+        "_on_drain",
         "_queue_service",
         "_reap_interval_seconds",
         "_scheduler",
@@ -121,6 +125,7 @@ class WorkerRunner:
         app_di_context: DIContext | None = None,
         heartbeat_interval_seconds: float = 10.0,
         reap_interval_seconds: float = 60.0,
+        on_drain: Callable[[], Awaitable[None] | None] | None = None,
     ) -> None:
         self._lanes: dict[str, LaneConfig] = {lane.queue_name: lane for lane in lanes}
         self._lane_counters: dict[str, itertools.count[int]] = {lane.queue_name: itertools.count(1) for lane in lanes}
@@ -130,6 +135,7 @@ class WorkerRunner:
         self._in_flight: set[asyncio.Task[Any]] = set()
         self._envelope_tasks: set[asyncio.Task[Any]] = set()
         self._stopping = False
+        self._drain_hook_invoked = False
         self._queue_service = queue_service
         self._lame_duck = lame_duck or LameDuckController()
         self._span_exporter = span_exporter
@@ -139,6 +145,10 @@ class WorkerRunner:
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._reap_interval_seconds = max(0.0, reap_interval_seconds)
         self._last_reap_at: float = 0.0
+        resolved_on_drain = on_drain
+        if resolved_on_drain is None and queue_service is not None:
+            resolved_on_drain = getattr(queue_service.config, "on_drain", None)
+        self._on_drain = resolved_on_drain
         self._metrics: dict[str, LaneMetrics] = {
             lane.queue_name: LaneMetrics(queue_name=lane.queue_name) for lane in lanes
         }
@@ -192,6 +202,11 @@ class WorkerRunner:
     def is_stopping(self) -> bool:
         """Return whether runner shutdown has commenced."""
         return self._stopping
+
+    @property
+    def on_drain(self) -> Callable[[], Awaitable[None] | None] | None:
+        """Return the configured drain callback, if any."""
+        return self._on_drain
 
     def submit(
         self,
@@ -315,9 +330,12 @@ class WorkerRunner:
                 self._spawn_envelope_task(env)
 
     async def stop(self) -> None:
-        """Stop accepting new jobs and drain in-flight tasks within drain timeout."""
+        """Stop accepting new jobs, run drain hooks once, and drain in-flight tasks within drain timeout."""
         self._stopping = True
         self._lame_duck.enter_lame_duck()
+        if not self._drain_hook_invoked:
+            self._drain_hook_invoked = True
+            await self._invoke_drain_hooks()
         if not self._in_flight:
             return
         max_timeout = max((lane.drain_timeout_s for lane in self._lanes.values()), default=30.0)
@@ -524,13 +542,7 @@ class WorkerRunner:
     def _adjust_in_flight_metric(self, lane_key: str, delta: int) -> None:
         """Increment or decrement the in_flight counter for lane_key."""
         cur = self._metrics.get(lane_key) or LaneMetrics(queue_name=lane_key)
-        self._metrics[lane_key] = LaneMetrics(
-            queue_name=cur.queue_name,
-            in_flight=max(0, cur.in_flight + delta),
-            processed_total=cur.processed_total,
-            failed_total=cur.failed_total,
-            dlq_total=cur.dlq_total,
-        )
+        self._metrics[lane_key] = msgspec.structs.replace(cur, in_flight=max(0, cur.in_flight + delta))
 
     def _next_lane_task_name(self, lane_key: str) -> str:
         """Return the next structured task name for ``lane_key``."""
@@ -629,30 +641,51 @@ class WorkerRunner:
                 name=f"vertebra.worker.heartbeat.{resolved_key}",
             )
 
+        queues_base = ensure_module("vertebra.framework.queues.base")
+        outcome_holder = queues_base._EnvelopeOutcome()
+        use_outcome_path = type(
+            self._queue_service
+        ).process_envelope is queues_base.QueueService.process_envelope and "process_envelope" not in getattr(
+            self._queue_service, "__dict__", {}
+        )
+        processed_count = 0
         try:
-            await self._queue_service.process_envelope(
-                env,
-                di_registry=self._di_registry,
-                app_di_context=self._app_di_context,
-            )
+            if use_outcome_path:
+                result = await self._queue_service._process_envelope_with_outcome(
+                    env,
+                    di_registry=self._di_registry,
+                    app_di_context=self._app_di_context,
+                    outcome=outcome_holder,
+                )
+            else:
+                result = await self._queue_service.process_envelope(
+                    env,
+                    di_registry=self._di_registry,
+                    app_di_context=self._app_di_context,
+                )
+                outcome_holder.status = "released" if result is queues_base.TASK_RELEASED else "acked"
             cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
-            self._metrics[resolved_key] = LaneMetrics(
-                queue_name=cur.queue_name,
-                in_flight=cur.in_flight,
-                processed_total=cur.processed_total + 1,
-                failed_total=cur.failed_total,
-                dlq_total=cur.dlq_total,
-            )
+            if outcome_holder.status == "released":
+                status = "released"
+                self._metrics[resolved_key] = msgspec.structs.replace(cur, released_total=cur.released_total + 1)
+            elif outcome_holder.status == "fenced":
+                status = "fenced"
+            else:
+                self._metrics[resolved_key] = msgspec.structs.replace(cur, processed_total=cur.processed_total + 1)
+                processed_count = 1
+        except queues_base.TaskReleasedError:
+            status = "released"
+            cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
+            self._metrics[resolved_key] = msgspec.structs.replace(cur, released_total=cur.released_total + 1)
         except Exception as exc:
             status = "error"
             err_str = str(exc)
             cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
-            self._metrics[resolved_key] = LaneMetrics(
-                queue_name=cur.queue_name,
-                in_flight=cur.in_flight,
-                processed_total=cur.processed_total,
+            dlq_inc = 1 if (outcome_holder.dead_lettered if use_outcome_path else env.attempt >= env.max_retries) else 0
+            self._metrics[resolved_key] = msgspec.structs.replace(
+                cur,
                 failed_total=cur.failed_total + 1,
-                dlq_total=cur.dlq_total + (1 if env.attempt >= env.max_retries else 0),
+                dlq_total=cur.dlq_total + dlq_inc,
             )
             raise
         finally:
@@ -686,12 +719,33 @@ class WorkerRunner:
                     parent_span_id=parent_ctx.span_id if parent_ctx else None,
                     start_ns=start_nano,
                     duration_ns=end_nano - start_nano,
-                    status_code=200 if status == "ok" else 500,
+                    status_code=500 if status == "error" else 200,
                     attributes=attrs,
                 )
                 self._span_exporter.record_span(span)
 
-        return 1
+        return processed_count
+
+    async def _invoke_drain_hooks(self) -> None:
+        """Invoke optional backend and runner drain hooks once with error isolation."""
+        backend_hook: Any = None
+        if self._queue_service is not None:
+            candidate = getattr(self._queue_service.backend, "on_drain", None)
+            if callable(candidate):
+                backend_hook = candidate
+                try:
+                    res = candidate()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    log.exception("Queue backend on_drain hook raised an exception")
+        if callable(self._on_drain) and self._on_drain != backend_hook:
+            try:
+                res = self._on_drain()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                log.exception("WorkerRunner on_drain callback raised an exception")
 
     async def _handle_shutdown_signal(self) -> None:
         """Trigger graceful lame-duck transition and stop."""

@@ -22,7 +22,7 @@ use google_cloud_spanner::transaction::ReadWriteTransaction;
 use tokio::sync::{OnceCell, RwLock};
 use tonic::transport::Channel;
 use url::Url;
-use vertebra_core::gcp_auth::GcpTokenCache;
+use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_db::arrow_ffi::{
     ArrowFfiInput, project_record_batch, resolve_column_indices, unpack_dictionary_batch,
 };
@@ -84,6 +84,8 @@ pub struct SpannerClientConfig {
     pub max_commit_delay_ms: Option<u64>,
     /// Options forwarded to `GcpTokenCache::from_options`.
     pub auth_options: HashMap<String, String>,
+    /// Optional shared GCP OAuth2 token cache taking precedence over `auth_options`.
+    pub token_cache: Option<SharedGcpTokenCacheHandle>,
     /// Optional custom PEM root certificate bundle for non-googleapis `https://` endpoints.
     pub ca_pem: Option<Vec<u8>>,
 }
@@ -102,6 +104,7 @@ impl SpannerClientConfig {
             route_to_leader_enabled: true,
             max_commit_delay_ms: None,
             auth_options: HashMap::new(),
+            token_cache: None,
             ca_pem: None,
         }
     }
@@ -246,7 +249,7 @@ pub struct SpannerClient {
     config: SpannerClientConfig,
     effective_endpoint: String,
     routing_header_value: String,
-    token_cache: Option<Arc<GcpTokenCache>>,
+    token_cache: Option<SharedGcpTokenCacheHandle>,
     injected_spanner: Option<Arc<Spanner>>,
     injected_admin: Option<Arc<DatabaseAdmin>>,
     official: Arc<RwLock<Option<Arc<Spanner>>>>,
@@ -273,12 +276,14 @@ impl SpannerClient {
         validate_spanner_config(&config)?;
         let effective_endpoint = config.effective_endpoint();
         let routing_header_value = build_routing_header_value(&config.database);
-        let token_cache =
+        let token_cache = config.token_cache.clone().or_else(|| {
             if effective_endpoint.starts_with("http://") && config.auth_options.is_empty() {
                 None
             } else {
                 GcpTokenCache::from_options(&config.auth_options, SPANNER_OAUTH_SCOPES)
-            };
+                    .map(SharedGcpTokenCacheHandle::from_arc)
+            }
+        });
         Ok(Self {
             config,
             effective_endpoint,
@@ -358,7 +363,7 @@ impl SpannerClient {
 
     /// Optional shared OAuth2 token cache for GCP RPC metadata.
     #[inline]
-    pub(crate) fn token_cache(&self) -> Option<&Arc<GcpTokenCache>> {
+    pub(crate) fn token_cache(&self) -> Option<&SharedGcpTokenCacheHandle> {
         self.token_cache.as_ref()
     }
 
@@ -1345,5 +1350,27 @@ mod tests {
             cloned.query_owned("SELECT 1", Vec::new(), SpannerStaleness::Strong).await,
             Err(SpannerError::Gcp(ref info)) if info.code == 9 && info.message == "Spanner client is closed"
         ));
+    }
+
+    #[tokio::test]
+    async fn shared_token_cache_is_retained_and_used_on_cleartext_endpoint() {
+        use vertebra_core::gcp_auth::GcpAuthSource;
+
+        let handle = SharedGcpTokenCacheHandle::from_arc(Arc::new(GcpTokenCache::new(
+            GcpAuthSource::Static {
+                access_token: "shared-spanner-token".to_string(),
+                expires_at_unix_ms: None,
+                quota_project_id: Some("spanner-quota-proj".to_string()),
+            },
+            60_000,
+        )));
+        let mut config = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+        config.endpoint = "http://127.0.0.1:9".to_string();
+        config.token_cache = Some(handle);
+        let client = SpannerClient::new(config).expect("client");
+        let cache = client.token_cache().expect("shared token cache retained");
+        let snap = cache.get_or_refresh().await.expect("snapshot");
+        assert_eq!(snap.access_token, "shared-spanner-token");
+        assert_eq!(snap.quota_project_id.as_deref(), Some("spanner-quota-proj"));
     }
 }

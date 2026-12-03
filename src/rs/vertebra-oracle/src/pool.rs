@@ -292,6 +292,7 @@ impl OraclePoolCore {
         &self,
         slot: CheckoutSlot,
         purity: &str,
+        requested_tag: Option<String>,
         client_identifier: Option<String>,
         module: Option<String>,
         action: Option<String>,
@@ -315,6 +316,8 @@ impl OraclePoolCore {
                     }
                     worker.touch_health_check();
                 }
+                worker.set_was_created(false);
+                worker.set_requested_tag(requested_tag);
                 worker.touch_last_used();
                 worker.stage_session_attrs(client_identifier, module, action, ecid);
                 Ok(Some(worker))
@@ -337,6 +340,8 @@ impl OraclePoolCore {
                 }
                 worker.set_purity(purity.to_owned());
                 worker.set_tag_matched(false);
+                worker.set_was_created(true);
+                worker.set_requested_tag(requested_tag);
                 worker.stage_session_attrs(client_identifier, module, action, ecid);
 
                 if let Err(err) = worker.dispatch_sync(WorkerCommand::Connect) {
@@ -423,6 +428,7 @@ impl OraclePoolCore {
             if let Some(worker) = self.finalize_checkout(
                 slot,
                 &effective_purity,
+                effective_tag.clone(),
                 client_identifier.clone(),
                 module.clone(),
                 action.clone(),
@@ -470,6 +476,7 @@ impl OraclePoolCore {
             if !matches!(slot, CheckoutSlot::Wait) {
                 let core = Arc::clone(&self);
                 let purity_clone = effective_purity.clone();
+                let req_tag_clone = effective_tag.clone();
                 let cid_clone = client_identifier.clone();
                 let mod_clone = module.clone();
                 let act_clone = action.clone();
@@ -478,6 +485,7 @@ impl OraclePoolCore {
                     core.finalize_checkout(
                         slot,
                         &purity_clone,
+                        req_tag_clone,
                         cid_clone,
                         mod_clone,
                         act_clone,
@@ -558,6 +566,8 @@ impl OraclePoolCore {
             worker.reset_untagged_session_attrs();
         }
         worker.set_tag_matched(false);
+        worker.set_was_created(false);
+        worker.set_requested_tag(None);
         worker.touch_last_used();
 
         let should_close = {
@@ -626,6 +636,7 @@ fn build_pool_options_from_py(
     pem_cert_data: Option<Vec<u8>>,
     cwallet_sso_data: Option<Vec<u8>>,
     auth_mode: &str,
+    externalauth: bool,
     access_token: Option<String>,
     token_auth_options: Option<BTreeMap<String, String>>,
     cclass: Option<String>,
@@ -669,6 +680,7 @@ fn build_pool_options_from_py(
         pem_cert_data,
         cwallet_sso_data,
         auth_mode.to_owned(),
+        externalauth,
         access_token,
         token_auth_options,
         cclass,
@@ -720,7 +732,8 @@ fn build_stats_dict(py: Python<'_>, core: &OraclePoolCore) -> PyResult<Py<PyDict
     name = "SyncOraclePool",
     module = "vertebra._oracle",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct SyncOraclePool {
     inner: Arc<OraclePoolCore>,
@@ -819,6 +832,7 @@ macro_rules! impl_oracle_pool_pymethods {
                 pem_cert_data=None,
                 cwallet_sso_data=None,
                 auth_mode="password",
+                externalauth=false,
                 access_token=None,
                 token_auth_options=None,
                 cclass=None,
@@ -864,6 +878,7 @@ macro_rules! impl_oracle_pool_pymethods {
                 pem_cert_data: Option<Vec<u8>>,
                 cwallet_sso_data: Option<Vec<u8>>,
                 auth_mode: &str,
+                externalauth: bool,
                 access_token: Option<String>,
                 token_auth_options: Option<BTreeMap<String, String>>,
                 cclass: Option<String>,
@@ -907,6 +922,7 @@ macro_rules! impl_oracle_pool_pymethods {
                     pem_cert_data,
                     cwallet_sso_data,
                     auth_mode,
+                    externalauth,
                     access_token,
                     token_auth_options,
                     cclass,
@@ -1194,7 +1210,8 @@ impl Drop for AsyncPoolReleaseGuard {
     name = "AsyncOraclePool",
     module = "vertebra._oracle",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct AsyncOraclePool {
     inner: Arc<OraclePoolCore>,

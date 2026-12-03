@@ -11,8 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
-use futures::TryStreamExt;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use object_store::path::Path as StorePath;
 use object_store::{
     Attribute, AttributeValue, Attributes, CopyMode, CopyOptions, GetOptions, GetRange, GetResult,
@@ -1180,9 +1179,10 @@ impl ObjectStore for OciObjectStore {
     ) -> BoxStream<'static, StoreResult<StorePath>> {
         let store = self.clone();
         locations
-            .and_then(move |location| {
+            .map(move |loc_res| {
                 let s = store.clone();
                 async move {
+                    let location = loc_res?;
                     let url_str = s.object_url(&location);
                     let req =
                         s.apply_signing(s.client.delete(&url_str), "DELETE", &url_str, None, None)?;
@@ -1205,6 +1205,7 @@ impl ObjectStore for OciObjectStore {
                     Ok(location)
                 }
             })
+            .buffered(10)
             .boxed()
     }
 

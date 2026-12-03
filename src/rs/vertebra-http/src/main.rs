@@ -464,9 +464,9 @@ fn spawn_python_workers(
             .getattr("environ")?
             .call_method1("setdefault", ("VERTEBRA_SERVER_ACTIVE", "1"))?;
 
-        let parts: Vec<&str> = app_path.splitn(2, ':').collect();
-        let module = py.import(parts[0])?;
-        let app = module.getattr(parts[1])?;
+        let app = py
+            .import("vertebra.utils.module_loader")?
+            .call_method1("import_app", (app_path.as_str(),))?;
 
         let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
             let app_mod = py.import("vertebra.framework._app")?;
@@ -684,16 +684,9 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                     .getattr("environ")?
                     .call_method1("setdefault", ("VERTEBRA_SERVER_ACTIVE", "1"))?;
 
-                let parts: Vec<&str> = app_path.splitn(2, ':').collect();
-                if parts.len() != 2 {
-                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "VERTEBRA_APP must be 'module:attr', got: {app_path}"
-                    ))
-                    .into());
-                }
                 let imported = py
-                    .import(parts[0])
-                    .and_then(|module| module.getattr(parts[1]));
+                    .import("vertebra.utils.module_loader")
+                    .and_then(|loader| loader.call_method1("import_app", (app_path.as_str(),)));
                 let app_obj = match imported {
                     Ok(app_obj) => app_obj,
                     Err(err) => {

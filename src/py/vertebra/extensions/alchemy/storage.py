@@ -8,9 +8,9 @@ import inspect
 import os
 from collections.abc import AsyncIterable, AsyncIterator, Buffer, Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Self, cast
 
-from vertebra.extensions._storage_common import resolve_object_store_pair
+from vertebra.extensions._storage_common import normalize_storage_uri, resolve_object_store_pair
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,
@@ -52,9 +52,9 @@ class ObjectStoreBackend(AAStorageBackend):
     def __init__(
         self,
         key: str = "default",
-        fs: SyncObjectStore | AsyncObjectStore | str | StorageConfig | None = None,
+        fs: SyncObjectStore | AsyncObjectStore | str | Path | StorageConfig | None = None,
         *,
-        store: SyncObjectStore | AsyncObjectStore | str | StorageConfig | None = None,
+        store: SyncObjectStore | AsyncObjectStore | str | Path | StorageConfig | None = None,
         prefix: str = "",
         signing: SigningConfig | None = None,
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
@@ -64,8 +64,8 @@ class ObjectStoreBackend(AAStorageBackend):
 
         Args:
             key: Logical storage backend key registered in Advanced Alchemy's `storages` registry.
-            fs: Either an `ObjectStore` instance, a `StorageConfig`, or a storage URI string (`memory://`, `file://`, `s3://`, `gs://`, `az://`, `oci://`, `r2://`).
-            store: Explicit `ObjectStore`, `StorageConfig`, or URI keyword taking precedence over `fs`.
+            fs: Either an `ObjectStore` instance, a `StorageConfig`, a local `Path`, or a storage URI string.
+            store: Explicit `ObjectStore`, `StorageConfig`, `Path`, or URI keyword taking precedence over `fs`.
             prefix: Optional key namespace prefix prepended to all stored object paths.
             signing: Optional `SigningConfig` for presigned GET/PUT URLs when building a store from a config or URI.
             token_cache: Optional shared GCS OAuth2 token cache when building a store from a config or URI.
@@ -74,15 +74,22 @@ class ObjectStoreBackend(AAStorageBackend):
         Raises:
             ImproperConfigurationError: When no target is supplied, or `signing` / `token_cache` accompany a
                 prebuilt object store whose authentication is already fixed.
-            TypeError: When the target is not an object store, storage config, or URI string.
+            TypeError: When the target is not an object store, storage config, Path, or URI string.
         """
         string_options: dict[str, str] = {
             str(k): str(v) for k, v in kwargs.items() if isinstance(v, (str, int, float, bool))
         }
         target = store if store is not None else fs
-        self._prefix = self._clean_key(prefix).strip("/")
+        explicit_prefix = self._clean_key(prefix).strip("/")
+        extracted_prefix = ""
+        resolved_target: SyncObjectStore | AsyncObjectStore | str | Path | StorageConfig | None = target
+        if isinstance(target, Path) or (isinstance(target, str) and target.strip()):
+            store_url, extracted_prefix, extracted_options = normalize_storage_uri(target)
+            resolved_target = store_url
+            string_options = {**extracted_options, **string_options}
+        self._prefix = "/".join(part for part in (extracted_prefix.strip("/"), explicit_prefix) if part)
         sync_store, async_store = resolve_object_store_pair(
-            target,
+            resolved_target,
             options=string_options or None,
             signing=signing,
             token_cache=token_cache,
@@ -93,7 +100,50 @@ class ObjectStoreBackend(AAStorageBackend):
         super().__init__(key=key, fs=sync_store, **kwargs)
         self._sync_store = sync_store
         self._async_store = async_store
+        self._owns_store = not isinstance(target, (SyncObjectStore, AsyncObjectStore))
+        self._closed = False
         self.protocol = self._normalize_protocol(sync_store.scheme)
+
+    @property
+    def closed(self) -> bool:
+        """Return True after `close()` or `aclose()` has been called."""
+        return self._closed
+
+    def close(self) -> None:
+        """Close owned underlying object stores; no-op on injected external stores or repeated calls."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_store:
+            self._sync_store.close()
+            self._async_store.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close owned underlying object stores; no-op on injected external stores."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_store:
+            await self._async_store.aclose()
+            self._sync_store.close()
+
+    def __enter__(self) -> Self:
+        """Enter the synchronous context manager and return self."""
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Close owned stores when exiting the synchronous context manager."""
+        _ = (exc_type, exc_val, exc_tb)
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        """Enter the asynchronous context manager and return self."""
+        return self
+
+    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Close owned stores when exiting the asynchronous context manager."""
+        _ = (exc_type, exc_val, exc_tb)
+        await self.aclose()
 
     @property
     def store(self) -> SyncObjectStore:
@@ -388,15 +438,21 @@ class ObjectStoreBackend(AAStorageBackend):
 
     def delete_object(self, paths: PathLike | Sequence[PathLike]) -> None:
         """Delete one or more stored objects synchronously."""
-        items: list[PathLike] = [paths] if isinstance(paths, (str, Path, os.PathLike)) else list(paths)
-        for item in items:
-            self._sync_store.delete(self._qualify(item))
+        if isinstance(paths, (str, Path, os.PathLike)):
+            self._sync_store.delete(self._qualify(paths))
+            return
+        qualified = [self._qualify(item) for item in paths]
+        if qualified:
+            self._sync_store.delete_many(qualified)
 
     async def delete_object_async(self, paths: PathLike | Sequence[PathLike]) -> None:
         """Delete one or more stored objects asynchronously."""
-        items: list[PathLike] = [paths] if isinstance(paths, (str, Path, os.PathLike)) else list(paths)
-        for item in items:
-            await self._async_store.delete(self._qualify(item))
+        if isinstance(paths, (str, Path, os.PathLike)):
+            await self._async_store.delete(self._qualify(paths))
+            return
+        qualified = [self._qualify(item) for item in paths]
+        if qualified:
+            await self._async_store.delete_many(qualified)
 
     def sign(
         self,
@@ -498,8 +554,12 @@ class ObjectStoreBackend(AAStorageBackend):
         lowered = scheme.lower()
         if lowered == "gs":
             return "gcs"
-        if lowered == "az":
+        if lowered in {"az", "abfs", "abfss", "adl"}:
             return "azure"
+        if lowered == "s3a":
+            return "s3"
+        if lowered == "local":
+            return "file"
         return lowered
 
     @staticmethod
@@ -585,9 +645,9 @@ class ObjectStoreBackend(AAStorageBackend):
 
 
 def register_storage_backend(
-    store_or_key: SyncObjectStore | AsyncObjectStore | str | StorageConfig,
+    store_or_key: SyncObjectStore | AsyncObjectStore | str | Path | StorageConfig,
     *,
-    store: SyncObjectStore | AsyncObjectStore | str | StorageConfig | None = None,
+    store: SyncObjectStore | AsyncObjectStore | str | Path | StorageConfig | None = None,
     key: str = "default",
     prefix: str = "",
     set_default: bool = False,

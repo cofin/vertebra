@@ -1123,7 +1123,7 @@ async def test_sqlspec_object_store_backend_async_pipeline_and_arrow_streaming(t
 
 
 def test_duckdb_secret_config_sql_builder() -> None:
-    """DuckDBSecretConfig renders cloud-agnostic CREATE OR REPLACE SECRET statements with escaped literals."""
+    """DuckDBSecretConfig renders cloud-agnostic CREATE OR REPLACE TEMPORARY SECRET statements with escaped literals."""
     cfg = GCSConfig(bucket="lakehouse", access_token="mock-adc-bearer-token")
     token = cfg.resolve_adc_token()
     assert token == "mock-adc-bearer-token"
@@ -1133,7 +1133,7 @@ def test_duckdb_secret_config_sql_builder() -> None:
         secret_type="gcs",
         value={"bearer_token": token},
     ).to_create_secret_sql()
-    assert sql == "CREATE OR REPLACE SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token')"
+    assert sql == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token')"
 
     scoped_sql = DuckDBSecretConfig(
         name="gcs_lake",
@@ -1143,7 +1143,7 @@ def test_duckdb_secret_config_sql_builder() -> None:
     ).to_create_secret_sql()
     assert (
         scoped_sql
-        == "CREATE OR REPLACE SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token', SCOPE 'gs://lakehouse/curated')"
+        == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token', SCOPE 'gs://lakehouse/curated')"
     )
 
     multi_scoped_sql = DuckDBSecretConfig(
@@ -1154,7 +1154,7 @@ def test_duckdb_secret_config_sql_builder() -> None:
     ).to_create_secret_sql()
     assert (
         multi_scoped_sql
-        == "CREATE OR REPLACE SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token', SCOPE ['gs://lakehouse/raw', 'gcs://lakehouse/raw'])"
+        == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token', SCOPE ['gs://lakehouse/raw', 'gcs://lakehouse/raw'])"
     )
 
     with pytest.raises(InterfaceError, match="Invalid SQL identifier"):
@@ -1192,7 +1192,7 @@ def test_duckdb_secret_config_escapes_quotes(token: str, expected_literal: str) 
         secret_type="gcs",
         value={"bearer_token": token},
     ).to_create_secret_sql()
-    assert sql == f"CREATE OR REPLACE SECRET gcs_lake (TYPE gcs, BEARER_TOKEN {expected_literal})"
+    assert sql == f"CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN {expected_literal})"
 
 
 @pytest.mark.parametrize("token", ["tok\x00en", "tok\ren", "tok\nen"], ids=["nul", "cr", "lf"])

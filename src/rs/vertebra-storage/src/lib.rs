@@ -25,7 +25,7 @@ use vertebra_core::gcp_auth::{
     GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule, SharedGcpTokenCacheHandle,
 };
 pub use vertebra_core::py_async::TaskAwaitable;
-use vertebra_core::py_async::spawn_rust_task_with_attr;
+use vertebra_core::py_async::{ready_ok, spawn_rust_task_with_attr};
 
 use crate::oci::{
     OciCavageCredentials, OciParConfig, build_oci_par_url, extract_oci_par_object_key,
@@ -103,6 +103,13 @@ fn validate_concurrency(concurrency: i64) -> PyResult<usize> {
     usize::try_from(concurrency).map_err(|_| PyValueError::new_err("concurrency is too large"))
 }
 
+fn validate_batch_size(batch_size: i64) -> PyResult<usize> {
+    if batch_size < 1 {
+        return Err(PyValueError::new_err("batch_size must be >= 1"));
+    }
+    usize::try_from(batch_size).map_err(|_| PyValueError::new_err("batch_size is too large"))
+}
+
 fn meta_to_py(py: Python<'_>, meta: StoredObjectMeta) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, PyObjectMeta::from(meta))?.into_any())
 }
@@ -131,6 +138,7 @@ fn make_put_opts(
     expected_sha256: Option<String>,
     expected_crc32c: Option<String>,
     expected_md5: Option<String>,
+    kms_key_name: Option<String>,
 ) -> PutConditionalOptions {
     PutConditionalOptions {
         if_not_exists,
@@ -142,6 +150,7 @@ fn make_put_opts(
         expected_sha256,
         expected_crc32c,
         expected_md5,
+        kms_key_name,
     }
 }
 
@@ -653,7 +662,8 @@ impl PyAsyncMultipartUpload {
     name = "SyncObjectStore",
     module = "vertebra._storage",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PySyncObjectStore {
     engine: ObjectStoreEngine,
@@ -690,7 +700,7 @@ impl PySyncObjectStore {
         }
     }
 
-    #[pyo3(signature = (path, data, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None))]
+    #[pyo3(signature = (path, data, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
     #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
@@ -706,6 +716,7 @@ impl PySyncObjectStore {
         expected_sha256: Option<String>,
         expected_crc32c: Option<String>,
         expected_md5: Option<String>,
+        kms_key_name: Option<String>,
     ) -> PyResult<PyObjectMeta> {
         let payload = extract_buffer_bytes(py, data)?;
         if content_type.is_none()
@@ -717,6 +728,7 @@ impl PySyncObjectStore {
             && expected_sha256.is_none()
             && expected_crc32c.is_none()
             && expected_md5.is_none()
+            && kms_key_name.is_none()
             && let Some(res) = self.engine.try_put_memory_sync(path, payload.clone())
         {
             return Ok(PyObjectMeta::from(res.map_err(to_py_err)?));
@@ -731,6 +743,7 @@ impl PySyncObjectStore {
             expected_sha256,
             expected_crc32c,
             expected_md5,
+            kms_key_name,
         );
         let engine = self.engine.clone();
         let meta = py
@@ -739,7 +752,7 @@ impl PySyncObjectStore {
         Ok(PyObjectMeta::from(meta))
     }
 
-    #[pyo3(signature = (path, file_path, *, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None))]
+    #[pyo3(signature = (path, file_path, *, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
     #[allow(clippy::too_many_arguments)]
     fn put_file(
         &self,
@@ -750,6 +763,7 @@ impl PySyncObjectStore {
         expected_sha256: Option<String>,
         expected_crc32c: Option<String>,
         expected_md5: Option<String>,
+        kms_key_name: Option<String>,
     ) -> PyResult<PyObjectMeta> {
         let opts = make_put_opts(
             None,
@@ -761,6 +775,7 @@ impl PySyncObjectStore {
             expected_sha256,
             expected_crc32c,
             expected_md5,
+            kms_key_name,
         );
         let engine = self.engine.clone();
         let meta = py
@@ -840,7 +855,7 @@ impl PySyncObjectStore {
         Ok(PyObjectMeta::from(meta))
     }
 
-    #[pyo3(signature = (path, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None))]
+    #[pyo3(signature = (path, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
     #[allow(clippy::too_many_arguments)]
     fn create_multipart(
         &self,
@@ -855,6 +870,7 @@ impl PySyncObjectStore {
         expected_sha256: Option<String>,
         expected_crc32c: Option<String>,
         expected_md5: Option<String>,
+        kms_key_name: Option<String>,
     ) -> PyResult<PySyncMultipartUpload> {
         let opts = make_put_opts(
             content_type,
@@ -866,6 +882,7 @@ impl PySyncObjectStore {
             expected_sha256,
             expected_crc32c,
             expected_md5,
+            kms_key_name,
         );
         let engine = self.engine.clone();
         let session = py
@@ -995,6 +1012,17 @@ impl PySyncObjectStore {
             .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (paths, *, batch_size=1000))]
+    fn delete_many(&self, py: Python<'_>, paths: Vec<String>, batch_size: i64) -> PyResult<usize> {
+        let batch_size = validate_batch_size(batch_size)?;
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let engine = self.engine.clone();
+        py.detach(|| block_on_storage(async move { engine.delete_many(paths, batch_size).await }))
+            .map_err(to_py_err)
+    }
+
     #[pyo3(signature = (src, dst, *, if_not_exists=false))]
     fn copy(&self, py: Python<'_>, src: &str, dst: &str, if_not_exists: bool) -> PyResult<()> {
         let engine = self.engine.clone();
@@ -1072,7 +1100,8 @@ impl PySyncObjectStore {
     name = "AsyncObjectStore",
     module = "vertebra._storage",
     frozen,
-    immutable_type
+    immutable_type,
+    weakref
 )]
 pub struct PyAsyncObjectStore {
     engine: ObjectStoreEngine,
@@ -1109,7 +1138,7 @@ impl PyAsyncObjectStore {
         }
     }
 
-    #[pyo3(signature = (path, data, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None))]
+    #[pyo3(signature = (path, data, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
     #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
@@ -1125,6 +1154,7 @@ impl PyAsyncObjectStore {
         expected_sha256: Option<String>,
         expected_crc32c: Option<String>,
         expected_md5: Option<String>,
+        kms_key_name: Option<String>,
     ) -> PyResult<TaskAwaitable> {
         let payload = extract_buffer_bytes(py, data)?;
         let opts = make_put_opts(
@@ -1137,6 +1167,7 @@ impl PyAsyncObjectStore {
             expected_sha256,
             expected_crc32c,
             expected_md5,
+            kms_key_name,
         );
         let engine = self.engine.clone();
         spawn_rust_task(
@@ -1146,7 +1177,7 @@ impl PyAsyncObjectStore {
         )
     }
 
-    #[pyo3(signature = (path, file_path, *, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None))]
+    #[pyo3(signature = (path, file_path, *, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
     #[allow(clippy::too_many_arguments)]
     fn put_file(
         &self,
@@ -1157,6 +1188,7 @@ impl PyAsyncObjectStore {
         expected_sha256: Option<String>,
         expected_crc32c: Option<String>,
         expected_md5: Option<String>,
+        kms_key_name: Option<String>,
     ) -> PyResult<TaskAwaitable> {
         let opts = make_put_opts(
             None,
@@ -1168,6 +1200,7 @@ impl PyAsyncObjectStore {
             expected_sha256,
             expected_crc32c,
             expected_md5,
+            kms_key_name,
         );
         let engine = self.engine.clone();
         spawn_rust_task(
@@ -1246,7 +1279,7 @@ impl PyAsyncObjectStore {
         )
     }
 
-    #[pyo3(signature = (path, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None))]
+    #[pyo3(signature = (path, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
     #[allow(clippy::too_many_arguments)]
     fn create_multipart(
         &self,
@@ -1261,6 +1294,7 @@ impl PyAsyncObjectStore {
         expected_sha256: Option<String>,
         expected_crc32c: Option<String>,
         expected_md5: Option<String>,
+        kms_key_name: Option<String>,
     ) -> PyResult<TaskAwaitable> {
         let opts = make_put_opts(
             content_type,
@@ -1272,6 +1306,7 @@ impl PyAsyncObjectStore {
             expected_sha256,
             expected_crc32c,
             expected_md5,
+            kms_key_name,
         );
         let engine = self.engine.clone();
         spawn_rust_task(
@@ -1392,6 +1427,26 @@ impl PyAsyncObjectStore {
         spawn_rust_task(py, async move { engine.delete(&path).await }, |py, ()| {
             Ok(py.None())
         })
+    }
+
+    #[pyo3(signature = (paths, *, batch_size=1000))]
+    fn delete_many(
+        &self,
+        py: Python<'_>,
+        paths: Vec<String>,
+        batch_size: i64,
+    ) -> PyResult<Py<PyAny>> {
+        let batch_size = validate_batch_size(batch_size)?;
+        if paths.is_empty() {
+            return Ok(ready_ok(py, 0usize.into_pyobject(py)?.into_any().unbind())?.into_any());
+        }
+        let engine = self.engine.clone();
+        let awaitable = spawn_rust_task(
+            py,
+            async move { engine.delete_many(paths, batch_size).await },
+            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
+        )?;
+        Ok(Py::new(py, awaitable)?.into_any())
     }
 
     #[pyo3(signature = (src, dst, *, if_not_exists=false))]

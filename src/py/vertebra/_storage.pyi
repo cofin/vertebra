@@ -1,6 +1,6 @@
 """Type stubs for the vertebra._storage native extension module."""
 
-from collections.abc import Buffer
+from collections.abc import Awaitable, Buffer, Sequence
 from typing import Any, final
 
 FREE_THREADED: bool
@@ -136,6 +136,7 @@ class SyncObjectStore:
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> ObjectMeta: ...
     def put_file(
         self,
@@ -146,6 +147,7 @@ class SyncObjectStore:
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> ObjectMeta: ...
     def get_file(
         self,
@@ -170,6 +172,7 @@ class SyncObjectStore:
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> SyncMultipartUpload: ...
     def put_multipart(self, path: str, parts: list[Buffer | bytes]) -> ObjectMeta: ...
     def get(self, path: str, *, expected_sha256: str | None = None) -> bytes: ...
@@ -185,6 +188,7 @@ class SyncObjectStore:
     def head(self, path: str) -> ObjectMeta: ...
     def exists(self, path: str) -> bool: ...
     def delete(self, path: str) -> None: ...
+    def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int: ...
     def copy(self, src: str, dst: str, *, if_not_exists: bool = False) -> None: ...
     def rename(
         self,
@@ -233,6 +237,7 @@ class AsyncObjectStore:
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> TaskAwaitable: ...
     def put_file(
         self,
@@ -243,6 +248,7 @@ class AsyncObjectStore:
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> TaskAwaitable: ...
     def get_file(
         self,
@@ -267,6 +273,7 @@ class AsyncObjectStore:
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> TaskAwaitable: ...
     def put_multipart(self, path: str, parts: list[Buffer | bytes]) -> TaskAwaitable: ...
     def get(self, path: str, *, expected_sha256: str | None = None) -> TaskAwaitable: ...
@@ -282,6 +289,7 @@ class AsyncObjectStore:
     def head(self, path: str) -> TaskAwaitable: ...
     def exists(self, path: str) -> TaskAwaitable: ...
     def delete(self, path: str) -> TaskAwaitable: ...
+    def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> Awaitable[int]: ...
     def copy(self, src: str, dst: str, *, if_not_exists: bool = False) -> TaskAwaitable: ...
     def rename(
         self,

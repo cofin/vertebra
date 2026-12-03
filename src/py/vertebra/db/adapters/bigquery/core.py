@@ -79,6 +79,7 @@ class BigQueryCore:
             auth_options=auth_options or None,
             pool_size=max(1, config.pool_size),
             ca_pem=config.ca_pem,
+            token_cache=config.token_cache,
         )
         return client
 
@@ -104,6 +105,7 @@ class BigQueryCore:
             auth_options=auth_options or None,
             pool_size=max(1, config.pool_size),
             ca_pem=config.ca_pem,
+            token_cache=config.token_cache,
         )
         return client
 
@@ -349,6 +351,8 @@ class BigQueryCore:
     @staticmethod
     def arrow_ipc_bytes_to_dicts(ipc_bytes: bytes) -> list[dict[str, Any]]:
         """Decode Arrow IPC stream bytes into a list of row dictionaries."""
+        if not ipc_bytes:
+            return []
         cursor = ArrowCursor(ipc_bytes)
         return cursor.to_pylist()
 
@@ -519,7 +523,11 @@ class BigQueryCore:
                 data.cast(clean_schema) if hasattr(data, "cast") else pa.Table.from_batches([data]).cast(clean_schema)
             )
         schema = data.schema
-        raw_batches = data.to_batches() if hasattr(data, "to_batches") else [data]
+        raw_batches = [
+            batch for batch in (data.to_batches() if hasattr(data, "to_batches") else [data]) if batch.num_rows > 0
+        ]
+        if not raw_batches:
+            return b""
         safe_limit = _MAX_APPEND_ROWS_BATCH_BYTES - _APPEND_ROWS_FRAME_HEADROOM_BYTES
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, schema) as writer:

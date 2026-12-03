@@ -17,16 +17,19 @@ pub enum OracleAuthMode {
     Password,
     /// IAM or OAuth2 bearer token authentication.
     Token,
+    /// External wallet / SEPS authentication (`cwallet.sso` / `ewallet.p12`).
+    External,
 }
 
 impl OracleAuthMode {
-    /// Parse an authentication mode string (`"password"` or `"token"`).
+    /// Parse an authentication mode string (`"password"`, `"token"`, or `"external"`).
     pub fn parse(value: &str) -> Result<Self, OracleError> {
         match value.trim() {
             v if v.eq_ignore_ascii_case("password") => Ok(Self::Password),
             v if v.eq_ignore_ascii_case("token") => Ok(Self::Token),
+            v if v.eq_ignore_ascii_case("external") => Ok(Self::External),
             other => Err(OracleError::Config(format!(
-                "invalid Oracle auth_mode {other:?}; expected 'password' or 'token'"
+                "invalid Oracle auth_mode {other:?}; expected 'password', 'token', or 'external'"
             ))),
         }
     }
@@ -37,6 +40,7 @@ impl OracleAuthMode {
         match self {
             Self::Password => "password",
             Self::Token => "token",
+            Self::External => "external",
         }
     }
 }
@@ -125,6 +129,7 @@ pub struct RawOracleOptions {
     pub pem_cert_data: Option<Vec<u8>>,
     pub cwallet_sso_data: Option<Vec<u8>>,
     pub auth_mode: String,
+    pub externalauth: bool,
     pub access_token: Option<String>,
     pub token_auth_options: Option<BTreeMap<String, String>>,
     pub cclass: Option<String>,
@@ -162,6 +167,7 @@ impl Default for RawOracleOptions {
             pem_cert_data: None,
             cwallet_sso_data: None,
             auth_mode: "password".to_owned(),
+            externalauth: false,
             access_token: None,
             token_auth_options: None,
             cclass: None,
@@ -207,6 +213,7 @@ impl fmt::Debug for RawOracleOptions {
                 &redact_opt(self.cwallet_sso_data.as_ref()),
             )
             .field("auth_mode", &self.auth_mode)
+            .field("externalauth", &self.externalauth)
             .field("access_token", &redact_opt(self.access_token.as_ref()))
             .field(
                 "token_auth_options",
@@ -252,6 +259,7 @@ pub struct NativeOracleConfig {
     pub pem_cert_data: Option<Vec<u8>>,
     pub cwallet_sso_data: Option<Vec<u8>>,
     pub auth_mode: OracleAuthMode,
+    pub externalauth: bool,
     pub access_token: Option<String>,
     pub token_auth_options: Option<BTreeMap<String, String>>,
     pub cclass: Option<String>,
@@ -435,7 +443,16 @@ impl NativeOracleConfig {
         };
 
         let protocol = OracleProtocol::parse(&raw.protocol)?;
-        let auth_mode = OracleAuthMode::parse(&raw.auth_mode)?;
+        let mut auth_mode = OracleAuthMode::parse(&raw.auth_mode)?;
+        if raw.externalauth {
+            if auth_mode == OracleAuthMode::Token {
+                return Err(OracleError::Config(
+                    "Oracle externalauth=True cannot be combined with auth_mode='token'".to_owned(),
+                ));
+            }
+            auth_mode = OracleAuthMode::External;
+        }
+        let externalauth = raw.externalauth || auth_mode == OracleAuthMode::External;
         let purity = DrcpPurity::parse(&raw.purity)?;
 
         Ok(Self {
@@ -456,6 +473,7 @@ impl NativeOracleConfig {
             pem_cert_data: raw.pem_cert_data,
             cwallet_sso_data: raw.cwallet_sso_data,
             auth_mode,
+            externalauth,
             access_token: raw.access_token,
             token_auth_options: raw.token_auth_options,
             cclass: raw.cclass,
@@ -508,6 +526,7 @@ impl fmt::Debug for NativeOracleConfig {
                 &redact_opt(self.cwallet_sso_data.as_ref()),
             )
             .field("auth_mode", &self.auth_mode)
+            .field("externalauth", &self.externalauth)
             .field("access_token", &redact_opt(self.access_token.as_ref()))
             .field(
                 "token_auth_options",
@@ -712,5 +731,34 @@ mod tests {
         let mut disabled = cfg;
         disabled.enable_reset_relay = false;
         assert!(format!("{disabled:?}").contains("enable_reset_relay: false"));
+    }
+
+    #[test]
+    fn externalauth_sets_external_mode_and_rejects_token_conflict() {
+        let ext = NativeOracleConfig::validate(RawOracleOptions {
+            externalauth: true,
+            ..Default::default()
+        })
+        .expect("externalauth valid");
+        assert!(ext.externalauth);
+        assert_eq!(ext.auth_mode, OracleAuthMode::External);
+
+        let via_mode = NativeOracleConfig::validate(RawOracleOptions {
+            auth_mode: "external".to_owned(),
+            ..Default::default()
+        })
+        .expect("auth_mode external valid");
+        assert!(via_mode.externalauth);
+        assert_eq!(via_mode.auth_mode, OracleAuthMode::External);
+
+        let conflict = RawOracleOptions {
+            auth_mode: "token".to_owned(),
+            externalauth: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            NativeOracleConfig::validate(conflict),
+            Err(OracleError::Config(_))
+        ));
     }
 }

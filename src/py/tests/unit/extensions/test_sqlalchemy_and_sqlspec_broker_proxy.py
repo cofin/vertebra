@@ -1150,6 +1150,8 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
             assert isinstance(arrow_payload, pa.RecordBatch)
             assert arrow_payload.num_rows == 6
         elif return_format == "batches":
+            assert isinstance(arrow_payload, list)
+            assert sum(batch.num_rows for batch in arrow_payload) == 6
             assert sum(batch.num_rows for batch in arrow_payload) == 6
         else:
             assert isinstance(arrow_payload, pa.RecordBatchReader)
@@ -1270,6 +1272,8 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
             assert isinstance(async_payload, pa.RecordBatch)
             assert async_payload.num_rows == 2
         elif return_format == "batches":
+            assert isinstance(async_payload, list)
+            assert sum(batch.num_rows for batch in async_payload) == 2
             assert sum(batch.num_rows for batch in async_payload) == 2
         else:
             assert isinstance(async_payload, pa.RecordBatchReader)

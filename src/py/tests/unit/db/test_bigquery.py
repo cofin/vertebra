@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import importlib
 import json
 import sys
 import threading
+import weakref
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -28,10 +30,12 @@ from vertebra._bigquery import (
     SyncBigQueryCursor,
 )
 from vertebra._vertebra import (
+    AsyncGcpTokenCache,
     BigQueryError,
     InterfaceError,
     NotSupportedError,
     ProgrammingError,
+    SyncGcpTokenCache,
 )
 from vertebra.agent import ConfirmationGate, PermissionDeniedError, build_tools
 from vertebra.db import (
@@ -2582,3 +2586,95 @@ async def test_bigquery_load_from_arrow_passes_c_data_interface_and_columns(sour
             native_client.append_arrow("events", base_table, columns=["missing_col"])
     finally:
         native_client.close()
+
+
+@pytest.mark.parametrize("cache_kind", ["sync", "async", "capsule"])
+def test_bigquery_shared_token_cache_and_zero_row_arrow_append(cache_kind: str) -> None:
+    """Verify shared GcpTokenCache forwarding, invalid cache rejection, and zero-row Arrow append no-op."""
+    sync_cache = SyncGcpTokenCache(
+        {"access_token": "bq-shared-tok", "quota_project_id": "bq-quota-proj"},
+        ["https://www.googleapis.com/auth/bigquery"],
+        allow_ambient_adc=False,
+    )
+    async_cache = AsyncGcpTokenCache(
+        {"access_token": "bq-shared-tok", "quota_project_id": "bq-quota-proj"},
+        ["https://www.googleapis.com/auth/bigquery"],
+        allow_ambient_adc=False,
+    )
+    cache_arg: Any = (
+        sync_cache if cache_kind == "sync" else async_cache if cache_kind == "async" else sync_cache._capsule()
+    )
+
+    sync_client = SyncBigQueryClient(
+        project_id="proj-a",
+        dataset_id="ds_a",
+        rest_endpoint="http://127.0.0.1:9",
+        storage_endpoint="http://127.0.0.1:9",
+        token_cache=cache_arg,
+    )
+    async_client = AsyncBigQueryClient(
+        project_id="proj-a",
+        dataset_id="ds_a",
+        rest_endpoint="http://127.0.0.1:9",
+        storage_endpoint="http://127.0.0.1:9",
+        token_cache=cache_arg,
+    )
+    try:
+        empty_schema = pa.schema([pa.field("id", pa.int64())])
+        empty_batch = pa.RecordBatch.from_arrays([pa.array([], type=pa.int64())], schema=empty_schema)
+        empty_table = pa.Table.from_batches([empty_batch], schema=empty_schema)
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, empty_schema) as writer:
+            writer.write_batch(empty_batch)
+        empty_ipc = sink.getvalue().to_pybytes()
+
+        assert BigQueryCore.coerce_arrow_ipc_bytes(empty_table) == b""
+        assert BigQueryCore.arrow_ipc_bytes_to_dicts(b"") == []
+        assert sync_client.append_arrow("events", empty_ipc, "COMMITTED")["appended_rows"] == 0
+        assert sync_client.append_arrow("events", empty_table, "COMMITTED")["appended_rows"] == 0
+
+        async def _append_async_empty() -> Any:
+            return await async_client.append_arrow("events", empty_ipc, "_default")
+
+        assert asyncio.run(_append_async_empty())["appended_rows"] == 0
+    finally:
+        sync_client.close()
+        async_client.close()
+
+    if cache_kind in {"sync", "async"}:
+        cfg = BigQueryConfig(
+            project_id="proj-a",
+            dataset_id="ds_a",
+            rest_endpoint="http://127.0.0.1:9",
+            storage_endpoint="http://127.0.0.1:9",
+            token_cache=cache_arg,
+        )
+        cfg_sync = BigQueryCore.create_sync_rust_client(cfg)
+        cfg_async = BigQueryCore.create_async_rust_client(cfg)
+        cfg_sync.close()
+        cfg_async.close()
+
+    with pytest.raises(TypeError, match="token_cache"):
+        SyncBigQueryClient(project_id="proj-a", rest_endpoint="http://127.0.0.1:9", token_cache="bad")
+
+
+@pytest.mark.parametrize("kind", ["sync_client", "async_client", "sync_cursor", "async_cursor"])
+def test_bigquery_native_weakref_support(kind: str) -> None:
+    """Verify native BigQuery clients and cursors support weak references."""
+    if kind == "sync_client":
+        target: Any = SyncBigQueryClient(project_id="proj-a", rest_endpoint="http://127.0.0.1:9")
+    elif kind == "async_client":
+        target = AsyncBigQueryClient(project_id="proj-a", rest_endpoint="http://127.0.0.1:9")
+    elif kind == "sync_cursor":
+        client: Any = SyncBigQueryClient(project_id="proj-a", rest_endpoint="http://127.0.0.1:9")
+        target = client.cursor()
+        del client
+    else:
+        client = AsyncBigQueryClient(project_id="proj-a", rest_endpoint="http://127.0.0.1:9")
+        target = client.cursor()
+        del client
+    ref = weakref.ref(target)
+    assert ref() is target
+    del target
+    gc.collect()
+    assert ref() is None

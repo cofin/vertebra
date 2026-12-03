@@ -52,6 +52,8 @@ async def run_stdio_server(
         async with write_lock:
             await write_fn(payload)
 
+    session_context.metadata["mcp_server_request_sender"] = _write_locked
+
     async def _relay_session_notifications(session_id: str, owner_id: str | None) -> None:
         nonlocal relay_scope
         stream = cast("AsyncIterator[bytes]", await service.open_session_stream(session_id, owner_id=owner_id))
@@ -118,11 +120,19 @@ async def run_stdio_server(
             with contextlib.suppress(Exception):
                 decoded = decode_json(line)
 
+            if service._is_jsonrpc_response(decoded):
+                service.submit_client_response(session_context.session_id, decoded, context=session_context)
+                return
+
             cancelled_key = _extract_cancelled_key(decoded)
             if cancelled_key is not None:
                 target_scope = active_scopes.get(cancelled_key)
                 if target_scope is not None:
                     target_scope.cancel()
+                return
+
+            if isinstance(decoded, Mapping) and decoded.get("method") == "initialize":
+                await _dispatch_frame(line, decoded)
                 return
 
             request_tg.start_soon(_dispatch_frame, line, decoded)
@@ -144,6 +154,9 @@ async def run_stdio_server(
                 relay_scope.cancel()
             service.close_session_stream(created_session_id)
             await service.session_store.delete(created_session_id, created_owner_id)
+        else:
+            service._cancel_pending_server_requests(session_context.session_id, reason="Stdio transport closed")
+        session_context.metadata.pop("mcp_server_request_sender", None)
 
     return 0
 

@@ -810,7 +810,7 @@ impl Drop for ExecuteGate<'_> {
 }
 
 /// Synchronous PEP 249 cursor over a native SQLite worker pool.
-#[pyclass(name = "SyncSQLiteCursor", frozen, immutable_type)]
+#[pyclass(name = "SyncSQLiteCursor", frozen, immutable_type, weakref)]
 pub struct SyncSQLiteCursor {
     pool: Arc<SqlitePool>,
     state: Mutex<CursorState>,
@@ -1028,7 +1028,7 @@ impl Drop for ExecutingGuard {
 }
 
 /// Awaitable PEP 249-shaped cursor over a native SQLite worker pool.
-#[pyclass(name = "AsyncSQLiteCursor", frozen, immutable_type)]
+#[pyclass(name = "AsyncSQLiteCursor", frozen, immutable_type, weakref)]
 pub struct AsyncSQLiteCursor {
     pool: Arc<SqlitePool>,
     state: Arc<Mutex<CursorState>>,
@@ -1261,7 +1261,7 @@ impl AsyncSQLiteCursor {
 }
 
 /// Synchronous native SQLite 3.45+ client bridged via dedicated worker threads.
-#[pyclass(name = "SyncSQLiteClient", frozen, immutable_type)]
+#[pyclass(name = "SyncSQLiteClient", frozen, immutable_type, weakref)]
 pub struct SyncSQLiteClient {
     pool: Arc<SqlitePool>,
     last_statement_rowid: AtomicI64,
@@ -1563,7 +1563,7 @@ impl SyncSQLiteClient {
 }
 
 /// Asynchronous native SQLite 3.45+ client bridged via Tokio and completion drainer.
-#[pyclass(name = "AsyncSQLiteClient", frozen, immutable_type)]
+#[pyclass(name = "AsyncSQLiteClient", frozen, immutable_type, weakref)]
 pub struct AsyncSQLiteClient {
     pool: Arc<SqlitePool>,
     last_statement_rowid: Arc<AtomicI64>,

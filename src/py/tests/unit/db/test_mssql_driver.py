@@ -11,6 +11,7 @@ import struct
 import sys
 import threading
 import time
+import weakref
 from typing import Any
 
 import msgspec
@@ -49,6 +50,9 @@ from vertebra.db.adapters.mssql import (
     SyncMSSQLDriver,
     SyncMSSQLPipeline,
     rewrite_mssql_placeholders,
+)
+from vertebra.db.adapters.mssql import (
+    AzureEntraTokenProvider as MSSQLAzureEntraTokenProvider,
 )
 from vertebra.db.driver import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
@@ -2103,3 +2107,91 @@ def _set_refuse(broker: Any, *, refuse: bool) -> None:
     """Toggle refusal on a sync or async recording broker double."""
     target = getattr(broker, "_inner", broker)
     target.refuse = refuse
+
+
+def test_mssql_entra_token_provider_reexport_and_ropc_doc() -> None:
+    """`AzureEntraTokenProvider` is re-exported from `vertebra.db.adapters.mssql` and documents ROPC as unsupported."""
+    assert MSSQLAzureEntraTokenProvider is AzureEntraTokenProvider
+    doc = AzureEntraTokenProvider.__doc__ or ""
+    assert "ActiveDirectoryPassword" in doc
+    assert "unsupported" in doc.lower()
+
+
+@pytest.mark.anyio
+async def test_async_mssql_driver_cursor_resolves_initial_entra_token_without_connect() -> None:
+    """`AsyncMSSQLDriver.cursor()` resolves the initial Entra token on first execute without prior `connect()`."""
+    seen_tokens: list[str | None] = []
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeAsyncCursor:
+        arraysize = 1
+        description = (("ok", None, None, None, None, None, None),)
+        rowcount = 1
+        lastrowid = None
+
+        async def execute(self, sql: str, params: Any = None) -> _FakeAsyncCursor:
+            executed.append((sql, params))
+            return self
+
+        async def executemany(self, sql: str, seq: Any) -> _FakeAsyncCursor:
+            executed.append((sql, list(seq)))
+            return self
+
+        async def fetchone(self) -> tuple[Any, ...] | None:
+            return (1,)
+
+        async def fetchall(self) -> list[tuple[Any, ...]]:
+            return [(1,)]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeAsyncClient:
+        closed = False
+        in_transaction = False
+
+        def set_aad_token(self, token: str | None = None) -> None:
+            seen_tokens.append(token)
+
+        def cursor(self, *, lazy_begin: bool = False) -> _FakeAsyncCursor:
+            _ = lazy_begin
+            return _FakeAsyncCursor()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def _fetch_token(_scope: str) -> str:
+        return "entra-initial-token"
+
+    provider = AzureEntraTokenProvider(fetcher=_fetch_token)
+    cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="master", token_provider=provider)
+    driver = AsyncMSSQLDriver(cfg, client=_FakeAsyncClient())
+    try:
+        cur = driver.cursor()
+        assert weakref.ref(cur)() is cur
+        assert seen_tokens == []
+        await cur.execute("SELECT 1 AS ok")
+        assert seen_tokens == ["entra-initial-token"]
+        assert executed == [("SELECT 1 AS ok", None)]
+        assert await cur.fetchone() == (1,)
+        await cur.close()
+    finally:
+        await driver.close()
+
+
+def test_mssql_native_clients_and_cursors_support_weakref() -> None:
+    """Sync and async MSSQL native clients and cursors support `weakref.ref` and `WeakSet`."""
+    refs: weakref.WeakSet[Any] = weakref.WeakSet()
+    sync_client = mssql_native.SyncMSSQLClient("mssql://sa:pw@127.0.0.1:1433/master")
+    async_client = mssql_native.AsyncMSSQLClient("mssql://sa:pw@127.0.0.1:1433/master")
+    sync_cursor = sync_client.cursor()
+    async_cursor = async_client.cursor()
+    refs.add(sync_client)
+    refs.add(async_client)
+    refs.add(sync_cursor)
+    refs.add(async_cursor)
+    assert len(refs) == 4
+    assert weakref.ref(sync_client)() is sync_client
+    assert weakref.ref(async_cursor)() is async_cursor
+    sync_cursor.close()
+    sync_client.close()

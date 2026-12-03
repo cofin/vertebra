@@ -16,16 +16,21 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+aes = "0.9"
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
+cbc = "0.2"
 chrono = { workspace = true }
 oracledb = { version = "=26.0.0-beta.6", features = ["arrow"] }
+pbkdf2 = "0.13"
 pyo3 = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 serde_json = { workspace = true }
+sha1 = "0.11"
+sha2 = "0.11"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }

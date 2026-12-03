@@ -10,6 +10,7 @@ import importlib
 import math
 import threading
 import uuid
+import weakref
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
@@ -470,7 +471,7 @@ async def test_duckdb_arrow_c_stream_ipc_bytes_and_dynamic_secret_provider_rotat
 
         token_state["generation"] = 2
         sync_driver.select("SELECT 1 AS ok")
-        assert sync_driver._secret_generations["vtb_http_secret"] == 1
+        assert sync_driver._secret_generations["vtb_http_secret"] == 2
         sync_driver.refresh_secrets(force=False)
         assert sync_driver._secret_generations["vtb_http_secret"] == 2
     finally:
@@ -497,7 +498,7 @@ async def test_duckdb_arrow_c_stream_ipc_bytes_and_dynamic_secret_provider_rotat
         assert async_calls == 1
         fake_clock["now"] += 0.005
         await async_driver.select("SELECT 2 AS ok")
-        assert async_calls == 1
+        assert async_calls == 2
         await async_driver.refresh_secrets(force=False)
         assert async_calls == 2
     finally:
@@ -529,7 +530,7 @@ async def test_duckdb_secret_escaping_notfound_and_pipeline_schema() -> None:
         persistent=False,
         replace=False,
     ).to_create_secret_sql()
-    assert escaped_secret.startswith("CREATE SECRET IF NOT EXISTS s3_escaped (")
+    assert escaped_secret.startswith("CREATE TEMPORARY SECRET IF NOT EXISTS s3_escaped (")
     assert "PROVIDER config" in escaped_secret
     assert "KEY_ID 'kid''quote'" in escaped_secret
     assert "SECRET 'sec''quote'" in escaped_secret
@@ -1757,8 +1758,15 @@ def test_duckdb_sync_driver_credential_rejection_refreshes_and_reraises_original
         assert recorder.calls == expected_calls
 
         proxy._query_error = None
-        assert sync_driver.select("SELECT 42 AS answer") == [{"answer": 42}]
-        assert recorder.calls == expected_calls
+        if provider_fails_on_refresh:
+            with pytest.raises(RuntimeError, match="vault unavailable"):
+                sync_driver.select("SELECT 42 AS answer")
+            fail_state["armed"] = False
+            assert sync_driver.select("SELECT 42 AS answer") == [{"answer": 42}]
+            assert recorder.calls == expected_calls + 2
+        else:
+            assert sync_driver.select("SELECT 42 AS answer") == [{"answer": 42}]
+            assert recorder.calls == expected_calls
     finally:
         sync_driver.close()
 
@@ -1955,8 +1963,15 @@ async def test_duckdb_async_driver_credential_rejection_refreshes_and_reraises_o
         assert recorder.calls == expected_calls
 
         proxy._query_error = None
-        assert await async_driver.select("SELECT 42 AS answer") == [{"answer": 42}]
-        assert recorder.calls == expected_calls
+        if provider_fails_on_refresh:
+            with pytest.raises(RuntimeError, match="vault unavailable"):
+                await async_driver.select("SELECT 42 AS answer")
+            fail_state["armed"] = False
+            assert await async_driver.select("SELECT 42 AS answer") == [{"answer": 42}]
+            assert recorder.calls == expected_calls + 2
+        else:
+            assert await async_driver.select("SELECT 42 AS answer") == [{"answer": 42}]
+            assert recorder.calls == expected_calls
     finally:
         await async_driver.close()
 
@@ -2757,3 +2772,113 @@ async def test_duckdb_load_from_arrow_accepts_c_data_interface_and_savepoint_rol
         ]
     finally:
         await async_driver.close()
+
+
+@pytest.mark.parametrize(
+    ("message", "should_invalidate"),
+    [
+        ("HTTP Error: unable to connect (HTTP 401)", True),
+        ("HTTP Error: forbidden (HTTP 403)", True),
+        ("IO Error: HTTP 401 while reading parquet", True),
+        ("IO Error: http 403 denied", True),
+        ("HTTP/1.1 401 Unauthorized", True),
+        ("HTTP/2 403 Forbidden", True),
+        ("request failed with status code 401", True),
+        ("request failed with status code 403", True),
+        ("401 unauthorized token expired", True),
+        ("403 forbidden access denied", True),
+        ("HTTP Error: not found (HTTP 404)", False),
+        ("HTTP Error: internal server error (HTTP 500)", False),
+        ("syntax error near 4010", False),
+    ],
+)
+def test_duckdb_credential_rejection_pattern_matrix(message: str, should_invalidate: bool) -> None:
+    """Broadened 401/403 detection matches parenthesized and unparenthesized messages case-insensitively."""
+    invalidated: list[int] = []
+
+    class _Provider:
+        def invalidate(self, gen: int) -> None:
+            invalidated.append(gen)
+
+        def __call__(self) -> dict[str, str]:
+            return {"bearer_token": "tok"}
+
+    secret = DuckDBSecretConfig(name="s_pat", secret_type="http", value_provider=_Provider())
+    generations = {"s_pat": 1}
+    matched = DuckDBCore.invalidate_rejected_credentials(RuntimeError(message), (secret,), generations)
+    assert matched is should_invalidate
+    assert invalidated == ([1] if should_invalidate else [])
+
+
+def test_duckdb_database_error_export_and_temporary_secret_read_only(tmp_path: Path) -> None:
+    """`vertebra._duckdb` exports canonical `DatabaseError`, and `read_only=True` allows temporary secrets."""
+    assert native_duckdb_mod.DatabaseError is DatabaseError
+    assert "DatabaseError" in native_duckdb_mod.__all__
+
+    persistent_sql = DuckDBSecretConfig(
+        name="p_sec",
+        secret_type="http",
+        value={"bearer_token": "tok"},
+        persistent=True,
+    ).to_create_secret_sql()
+    assert persistent_sql.startswith("CREATE OR REPLACE PERSISTENT SECRET p_sec (")
+
+    db_file = tmp_path / "ro_secrets.duckdb"
+    writer = SyncDuckDBDriver(DuckDBConfig(path=str(db_file)))
+    try:
+        writer.execute("CREATE TABLE ro_items (id INTEGER)")
+        writer.execute("INSERT INTO ro_items VALUES (7)")
+    finally:
+        writer.close()
+
+    secret = DuckDBSecretConfig(name="ro_http", secret_type="http", value={"bearer_token": "ro-tok"})
+    reader = SyncDuckDBDriver(DuckDBConfig(path=str(db_file), read_only=True, secrets=(secret,)))
+    try:
+        assert reader.select_value("SELECT id FROM ro_items") == 7
+        reader.execute("CREATE OR REPLACE TEMPORARY SECRET ro_http_2 (TYPE http, BEARER_TOKEN 't2')")
+        reader.execute("DROP TEMPORARY SECRET ro_http_2")
+        with pytest.raises(DatabaseError):
+            reader.execute("INSERT INTO ro_items VALUES (8)")
+    finally:
+        reader.close()
+
+
+@pytest.mark.anyio
+async def test_duckdb_clients_and_cursors_support_weakref() -> None:
+    """Sync and async DuckDB native clients and cursors support `weakref.ref` and `WeakSet`."""
+    refs: weakref.WeakSet[Any] = weakref.WeakSet()
+    with SyncDuckDBClient(":memory:") as sync_client:
+        sync_cursor = sync_client.cursor()
+        refs.add(sync_client)
+        refs.add(sync_cursor)
+        assert weakref.ref(sync_client)() is sync_client
+        assert weakref.ref(sync_cursor)() is sync_cursor
+        sync_cursor.close()
+
+    async with AsyncDuckDBClient(":memory:") as async_client:
+        async_cursor = async_client.cursor()
+        refs.add(async_client)
+        refs.add(async_cursor)
+        assert weakref.ref(async_client)() is async_client
+        assert weakref.ref(async_cursor)() is async_cursor
+        await async_cursor.close()
+
+
+def test_arrow_cursor_unified_close_and_release_clears_references() -> None:
+    """`ArrowCursor.close()` returns `bool` matching `release()` and clears internal backing references."""
+    table = pa.table({"id": [1, 2]})
+    sink = pa.BufferOutputStream()
+    with pa_ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    ipc_bytes = sink.getvalue().to_pybytes()
+
+    anchor = (ipc_bytes, memoryview(ipc_bytes))
+    cursor = ArrowCursor(ipc_bytes, rows=[(1,), (2,)], columns=("id",), shm_anchor=anchor)
+    assert cursor.close() is True
+    assert cursor.close() is False
+    assert cursor.release() is False
+    assert cursor._shm_anchor is None
+    assert cursor._buffer is None
+    assert cursor._rows == []
+    assert cursor._native_ipc_cursor is None
+    assert cursor._shm_cursor is None

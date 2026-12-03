@@ -26,10 +26,43 @@ __all__ = (
     "find_repo_root",
     "find_server_binary",
     "is_packaged_server_binary",
+    "resolve_shutdown_timeout_ms",
     "run_supervisor",
 )
 
 logger = logging.getLogger("vertebra.supervisor")
+
+
+def resolve_shutdown_timeout_ms(
+    drain_timeout_ms: int,
+    shutdown_timeout_ms: int | None = None,
+) -> int:
+    """Resolve and validate the hard shutdown timeout against ``drain_timeout_ms``.
+
+    Args:
+        drain_timeout_ms: Graceful drain window in milliseconds; must be non-negative.
+        shutdown_timeout_ms: Explicit hard shutdown timeout in milliseconds, or ``None``
+            to default to ``max(30_000, drain_timeout_ms + 5_000)``.
+
+    Returns:
+        Effective shutdown timeout in milliseconds, guaranteed ``>= drain_timeout_ms``.
+
+    Raises:
+        ValueError: If ``drain_timeout_ms < 0`` or an explicit ``shutdown_timeout_ms`` is
+            smaller than ``drain_timeout_ms``.
+    """
+    if drain_timeout_ms < 0:
+        msg = f"drain_timeout_ms must be non-negative, got {drain_timeout_ms}"
+        raise ValueError(msg)
+    if shutdown_timeout_ms is None:
+        return max(30_000, drain_timeout_ms + 5_000)
+    if shutdown_timeout_ms < drain_timeout_ms:
+        msg = (
+            f"shutdown_timeout_ms ({shutdown_timeout_ms}) must be greater than or equal to "
+            f"drain_timeout_ms ({drain_timeout_ms})"
+        )
+        raise ValueError(msg)
+    return shutdown_timeout_ms
 
 
 def is_packaged_server_binary(binary: str | Path) -> bool:
@@ -147,7 +180,7 @@ def run_supervisor(
     server_cmd: list[str],
     env: dict[str, str],
     drain_timeout_ms: int = 5000,
-    shutdown_timeout_ms: int = 30000,
+    shutdown_timeout_ms: int | None = None,
     tui: bool = False,
 ) -> int:
     """Spawn the Rust server binary and wait for it to exit.
@@ -160,6 +193,8 @@ def run_supervisor(
         msg = "server_cmd must not be empty"
         raise ValueError(msg)
 
+    resolved_shutdown_ms = resolve_shutdown_timeout_ms(drain_timeout_ms, shutdown_timeout_ms)
+
     SHMAllocationPolicy().validate_environment()
 
     full_env = os.environ | env
@@ -168,10 +203,10 @@ def run_supervisor(
         runtime.require_shared_library(server_cmd[0])
     runtime.apply(full_env)
     full_env["VERTEBRA_DRAIN_TIMEOUT_MS"] = str(drain_timeout_ms)
-    full_env["VERTEBRA_SHUTDOWN_TIMEOUT_MS"] = str(shutdown_timeout_ms)
+    full_env["VERTEBRA_SHUTDOWN_TIMEOUT_MS"] = str(resolved_shutdown_ms)
 
     if tui:
-        return _run_with_tui(server_cmd, full_env, shutdown_timeout_ms)
+        return _run_with_tui(server_cmd, full_env, resolved_shutdown_ms)
 
     proc = subprocess.Popen(server_cmd, env=full_env)
     prev_sigterm = None
@@ -194,7 +229,7 @@ def run_supervisor(
             render_shutdown()
 
         try:
-            return proc.wait(timeout=shutdown_timeout_ms / 1000)
+            return proc.wait(timeout=resolved_shutdown_ms / 1000)
         except subprocess.TimeoutExpired:
             logger.warning("Server did not exit after timeout, sending SIGTERM")
             proc.send_signal(signal.SIGTERM)

@@ -145,8 +145,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
 
     async def begin(self) -> None:
         """Begin an explicit DuckDB transaction asynchronously."""
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         client = self._require_client()
         if not client.in_transaction:
             await client.begin()
@@ -216,7 +216,7 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
             await client.close()
 
     async def refresh_secrets(self, *, force: bool = True) -> None:
-        """Evaluate configured sync or async `value_provider` secrets and apply `CREATE OR REPLACE SECRET`."""
+        """Evaluate configured sync or async `value_provider` secrets and apply `CREATE OR REPLACE TEMPORARY SECRET`."""
         await self._refresh_dynamic_secrets_async(force=force)
 
     async def execute(
@@ -227,8 +227,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> int:
         """Execute a DDL or DML statement asynchronously and return the affected row count."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         try:
             rowcount: int = (await self._run_dml(sql, parameters))[0]
         except Exception as exc:
@@ -244,8 +244,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> tuple[int, int | None]:
         """Execute a DML or DDL statement asynchronously and return `(rowcount, None)`."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         try:
             result: tuple[int, int | None] = await self._run_dml(sql, parameters)
         except Exception as exc:
@@ -263,8 +263,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
         _ = kwargs
         if not parameter_sets:
             return 0
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         cur = self._require_client().cursor()
         try:
             await cur.executemany(sql, parameter_sets)
@@ -281,8 +281,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute SQL and return `(rows, column_names)` asynchronously preserving column names on empty result sets."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         try:
             result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._fetch_rows(sql, parameters)
         except Exception as exc:
@@ -298,8 +298,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> list[tuple[Any, ...]]:
         """Execute a query asynchronously and return unboxed tuple rows."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         try:
             rows: list[tuple[Any, ...]] = (await self._fetch_rows(sql, parameters))[0]
         except Exception as exc:
@@ -317,8 +317,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> list[Any]:
         """Execute a `SELECT` query asynchronously and hydrate rows into dictionaries or `schema_type` instances."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         if schema_type is None or schema_type is dict:
             try:
                 dict_rows: list[Any] = await self._fetch_dicts(sql, parameters)
@@ -343,8 +343,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> Any:
         """Execute a query asynchronously and return the first row, raising `NotFoundError` when 0 rows match."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         if schema_type is None or schema_type is dict:
             try:
                 rows = await self._fetch_dicts(sql, parameters)
@@ -373,8 +373,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> Any | None:
         """Execute a query asynchronously and return the first row or `None` when empty."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         if schema_type is None or schema_type is dict:
             try:
                 rows = await self._fetch_dicts(sql, parameters)
@@ -400,8 +400,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> Any:
         """Execute a query asynchronously and return the first scalar column, raising `NotFoundError` when 0 rows match."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         try:
             val = await self._fetch_value(sql, parameters)
         except Exception as exc:
@@ -434,8 +434,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
     ) -> ArrowCursor:
         """Execute a query asynchronously and return an `ArrowCursor`, spilling to `VTBARROW` SHM at `threshold_rows`."""
         _ = kwargs
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         client = self._require_client()
         try:
             native_cursor = await client.select_to_arrow(
@@ -471,8 +471,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
         """Stream Arrow record batches asynchronously via `vertebra._duckdb`."""
         _ = kwargs
         chunk = max(1, int(batch_size))
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         client = self._require_client()
         try:
             native_cursors = await client.stream_arrow_batches(
@@ -529,8 +529,8 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
                 validate_identifier(col_str, "column", allow_dots=False)
                 col_list.append(col_str)
 
-        if not self._initial_secrets_applied:
-            await self._refresh_dynamic_secrets_async(force=True)
+        if self._dynamic_secrets:
+            await self._refresh_dynamic_secrets_async(force=not self._initial_secrets_applied)
         client = self._require_client()
         schema = getattr(data, "schema", None)
         if is_arrow_bulk_input(data) or schema is not None:
@@ -596,7 +596,7 @@ class AsyncDuckDBDriver(AsyncDatabaseDriver[DuckDBConfig]):
             await client.close()
 
     async def _refresh_dynamic_secrets_async(self, *, force: bool = False) -> None:
-        if not self._dynamic_secrets or self._closed:
+        if not self._dynamic_secrets or self._closed or self._client is None:
             self._initial_secrets_applied = True
             return
         client = self._require_client()

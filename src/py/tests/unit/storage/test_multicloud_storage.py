@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import base64
+import gc
 import subprocess
 import sys
 import threading
+import weakref
 from collections.abc import Buffer, Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+import vertebra._storage as native_storage_mod
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
@@ -491,3 +495,139 @@ def test_azure_and_oci_partial_or_malformed_credentials_raise_improper_configura
         SyncObjectStore(config)
     with pytest.raises(ImproperConfigurationError):
         AsyncObjectStore(config)
+
+
+def test_gcs_cmek_config_and_per_write_override_headers(tmp_path: Path) -> None:
+    """Verify GCS CMEK header injection on writes and per-write overrides, absent on reads and deletes."""
+    recorded: list[tuple[str, str, str | None]] = []
+
+    class _GcsCmekHandler(BaseHTTPRequestHandler):
+        def _record(self) -> None:
+            recorded.append((self.command, self.path, self.headers.get("x-goog-encryption-kms-key-name")))
+
+        def _drain_body(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 0:
+                self.rfile.read(length)
+
+        def do_PUT(self) -> None:
+            self._drain_body()
+            self._record()
+            self.send_response(200)
+            self.send_header("ETag", '"put-etag"')
+            self.send_header("x-goog-generation", "1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            self._drain_body()
+            self._record()
+            if "uploads" in self.path:
+                body = b'<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>'
+            else:
+                body = b'<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><ETag>"mp-etag"</ETag></CompleteMultipartUploadResult>'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("x-goog-generation", "1")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._record()
+            body = b"data"
+            self.send_response(200)
+            self.send_header("ETag", '"put-etag"')
+            self.send_header("x-goog-generation", "1")
+            self.send_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_HEAD(self) -> None:
+            self._record()
+            self.send_response(200)
+            self.send_header("ETag", '"put-etag"')
+            self.send_header("x-goog-generation", "1")
+            self.send_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            self._record()
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+    default_key = "projects/p/locations/us/keyRings/kr/cryptoKeys/default-key"
+    override_key = "projects/p/locations/us/keyRings/kr/cryptoKeys/override-key"
+    cfg = GCSConfig(bucket="cmek-bkt", kms_key_name=default_key, skip_signature=True, allow_http=True)
+    _, opts = cfg.to_url_and_options()
+    assert opts["kms_key_name"] == default_key
+
+    server = HTTPServer(("127.0.0.1", 0), _GcsCmekHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        store = SyncObjectStore.from_gcs(
+            "cmek-bkt",
+            endpoint=f"http://127.0.0.1:{port}",
+            allow_http=True,
+            skip_signature=True,
+            kms_key_name=default_key,
+        )
+        store.put("defaultobj", b"data")
+        store.put("overrideobj", b"data", kms_key_name=override_key)
+
+        sample = tmp_path / "sample.bin"
+        sample.write_bytes(b"data")
+        store.put_file("fileobj", sample, kms_key_name=override_key)
+
+        with store.open_writer("writerobj", kms_key_name=override_key) as writer:
+            writer.write(b"chunk-data")
+
+        assert store.get("defaultobj") == b"data"
+        assert store.head("defaultobj").size == 4
+        store.delete("defaultobj")
+
+        put_headers = {path: kms for method, path, kms in recorded if method == "PUT" and "uploadId=" not in path}
+        assert any("defaultobj" in p and k == default_key for p, k in put_headers.items())
+        assert any("overrideobj" in p and k == override_key for p, k in put_headers.items())
+        assert any("fileobj" in p and k == override_key for p, k in put_headers.items())
+        assert any(m == "POST" and "writerobj" in p and "uploads" in p and k == override_key for m, p, k in recorded)
+        assert all(k is None for m, p, k in recorded if m in {"GET", "HEAD", "DELETE"} or "uploadId=" in p)
+
+        with pytest.raises(ImproperConfigurationError):
+            SyncObjectStore.from_gcs(
+                "cmek-bkt",
+                endpoint=f"http://127.0.0.1:{port}",
+                allow_http=True,
+                skip_signature=True,
+                kms_key_name="invalid key with spaces",
+            )
+
+        mem_store = SyncObjectStore("memory://")
+        with pytest.raises(ValueError, match="only supported for GCS"):
+            mem_store.put("k", b"v", kms_key_name=default_key)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "store_cls",
+    [native_storage_mod.SyncObjectStore, native_storage_mod.AsyncObjectStore],
+)
+def test_native_object_store_weakref_support(store_cls: type[Any]) -> None:
+    """Verify native SyncObjectStore and AsyncObjectStore support weak references."""
+    instance = store_cls("memory://")
+    ref = weakref.ref(instance)
+    assert ref() is instance
+    del instance
+    gc.collect()
+    assert ref() is None

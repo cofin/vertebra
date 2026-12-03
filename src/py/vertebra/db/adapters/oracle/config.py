@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Final, Self
 from urllib.parse import unquote, urlparse
@@ -17,6 +17,7 @@ from vertebra.db.adapters.oracle.core import (
 )
 from vertebra.db.driver._common import BaseDatabaseConfig
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
+from vertebra.utils.text import validate_identifier
 
 __all__ = (
     "DEFAULT_ORACLE_DSN",
@@ -167,7 +168,15 @@ class OracleWallet(FrozenBaseStruct, frozen=True, gc=False):
         if not resolved.exists():
             raise ImproperConfigurationError(f"Oracle wallet path does not exist: {resolved}")
         if resolved.is_file():
-            return cls.from_zip_bytes(resolved.read_bytes())
+            raw_bytes = resolved.read_bytes()
+            if raw_bytes.startswith(b"PK"):
+                return cls.from_zip_bytes(raw_bytes)
+            suffix = resolved.suffix.lower()
+            if suffix == ".pem":
+                return cls(ewallet_pem=raw_bytes)
+            if suffix in {".sso", ".p12"} or raw_bytes[:4] in {b"\xa1\xf8\x4e\x37", b"\x37\x4e\xf8\xa1"}:
+                return cls(cwallet_sso=raw_bytes)
+            return cls.from_zip_bytes(raw_bytes)
 
         tns_file = resolved / "tnsnames.ora"
         sqlnet_file = resolved / "sqlnet.ora"
@@ -276,7 +285,7 @@ class OracleDrcpConfig(FrozenBaseStruct, frozen=True, gc=False):
     """Optional session state tag (`"KEY=VALUE;..."`) requested on pool checkout."""
 
 
-class OracleConfig(BaseDatabaseConfig, frozen=True, gc=False):
+class OracleConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for the Oracle driver backed by the native `vertebra._oracle` module."""
 
     dialect: ClassVar[str] = "oracle"
@@ -304,6 +313,10 @@ class OracleConfig(BaseDatabaseConfig, frozen=True, gc=False):
     """Database password for O5LOGON authentication."""
     wallet_path: str | None = None
     """Optional path to an Oracle Cloud Wallet `.zip` archive or extracted wallet directory."""
+    wallet_password: str | None = None
+    """Optional password decrypting an encrypted Oracle SEPS wallet (`ewallet.p12`)."""
+    tns_admin: str | None = None
+    """Optional directory containing `tnsnames.ora`, `sqlnet.ora`, and SEPS wallet files."""
     wallet_zip: str | Path | bytes | None = None
     """Optional in-memory `.zip` bytes or path to an Oracle Autonomous Database Cloud Wallet archive."""
     tns_alias: str | None = None
@@ -315,11 +328,37 @@ class OracleConfig(BaseDatabaseConfig, frozen=True, gc=False):
     drcp: OracleDrcpConfig = msgspec.field(default_factory=OracleDrcpConfig)
     """Database Resident Connection Pooling (`cclass`, `purity`, `connection_tag`) settings."""
     auth_mode: str = "password"
-    """Authentication mode (`"password"` for O5LOGON or `"token"` for IAM/OAuth2 bearer tokens)."""
+    """Authentication mode (`"password"`, `"token"`, or `"external"` for SEPS wallets)."""
+    externalauth: bool = False
+    """Enable external SEPS wallet authentication via `cwallet.sso` or `ewallet.p12`."""
     access_token: str | None = None
     """Optional static IAM or OAuth2 bearer access token when `auth_mode="token"`."""
     token_auth_options: dict[str, str] | None = None
     """Optional token provider options passed to `GcpTokenCache` when `auth_mode="token"`."""
+    session_callback: Callable[..., Any] | str | None = None
+    """Optional callable or PL/SQL procedure name invoked on newly created or tag-mismatched sessions."""
+    protocol: str | None = None
+    """Optional Oracle Net transport protocol override (`"tcp"` or `"tcps"`)."""
+    ssl_server_dn_match: bool | None = None
+    """Optional override controlling TLS server certificate distinguished name verification."""
+    ssl_server_cert_dn: str | None = None
+    """Optional expected TLS server certificate distinguished name."""
+    tcp_connect_timeout: float | None = None
+    """Optional TCP connect timeout in seconds overriding descriptor defaults."""
+    retry_count: int | None = None
+    """Optional transparent TNS connect retry count."""
+    retry_delay: int | None = None
+    """Optional delay in seconds between TNS connect retries."""
+    homogeneous: bool = True
+    """Whether all pooled Oracle sessions authenticate with identical credentials."""
+    timeout: float | None = None
+    """Optional idle session timeout in seconds for pooled connections."""
+    wait_timeout: float | None = None
+    """Optional pool borrow wait timeout in milliseconds."""
+    max_lifetime_session: float | None = None
+    """Optional maximum pooled session lifetime in seconds."""
+    ping_interval: float | None = None
+    """Optional idle interval in seconds before checkout liveness pings."""
     driver_features: OracleDriverFeatures = msgspec.field(default_factory=OracleDriverFeatures)
     """Oracle 26ai `VECTOR`, `OSON`, Arrow, and Direct Path driver feature configuration."""
     client_identifier: str | None = None
@@ -348,7 +387,7 @@ class OracleConfig(BaseDatabaseConfig, frozen=True, gc=False):
     """Optional shared-memory `DatabaseBroker` coordinating cross-worker connection and statement leases."""
 
     def __post_init__(self) -> None:
-        """Reject synthetic in-memory hostnames and DSNs at configuration time."""
+        """Validate Oracle endpoints, external auth mode, and session callback configuration."""
         host_norm = self.host.strip().lower()
         if host_norm in ("memory", ":memory:"):
             raise ImproperConfigurationError(
@@ -374,6 +413,20 @@ class OracleConfig(BaseDatabaseConfig, frozen=True, gc=False):
             ):
                 raise ImproperConfigurationError(
                     f"Oracle {field_name} {trimmed!r} is unsupported; configure a real Oracle TNS or EZConnect endpoint."
+                )
+        if self.externalauth and self.auth_mode.strip().lower() == "token":
+            raise ImproperConfigurationError("Oracle externalauth=True cannot be combined with auth_mode='token'.")
+        if self.session_callback is not None:
+            if isinstance(self.session_callback, str):
+                try:
+                    validate_identifier(self.session_callback, "session_callback", allow_dots=True)
+                except Exception as exc:
+                    raise ImproperConfigurationError(
+                        f"Invalid Oracle session_callback procedure name {self.session_callback!r}: {exc}"
+                    ) from exc
+            elif not callable(self.session_callback):
+                raise ImproperConfigurationError(
+                    "Oracle session_callback must be a callable, a PL/SQL procedure name string, or None."
                 )
 
     def connect_descriptor(self) -> OracleConnectDescriptor:
@@ -413,6 +466,15 @@ class OracleConfig(BaseDatabaseConfig, frozen=True, gc=False):
             port=self.port,
             service_name=effective_service_name,
             sid=self.sid,
+            security_cert_dn=self.ssl_server_cert_dn,
+            retry_count=int(self.retry_count) if self.retry_count is not None else 0,
+            retry_delay=int(self.retry_delay) if self.retry_delay is not None else 0,
+            transport_connect_timeout=(
+                max(1, int(self.tcp_connect_timeout))
+                if self.tcp_connect_timeout is not None and self.tcp_connect_timeout > 0
+                else 0
+            ),
+            protocol=(self.protocol or "TCP").upper(),
         )
 
     def derive_pool(
@@ -484,26 +546,42 @@ class OracleConfig(BaseDatabaseConfig, frozen=True, gc=False):
         elif connect_descriptor is None and self.dsn and self.dsn != DEFAULT_ORACLE_DSN:
             dsn_arg = self.dsn
         token_opts = dict(self.token_auth_options) if self.token_auth_options is not None else None
-        connect_timeout = float(desc.transport_connect_timeout) if desc.transport_connect_timeout > 0 else 10.0
+        is_external = self.externalauth or self.auth_mode.strip().lower() == "external"
+        effective_auth_mode = "external" if is_external else self.auth_mode
+        effective_user: str | None = None if (is_external and self.user == "system") else (self.user or None)
+        effective_password: str | None = None if (is_external and not self.password) else (self.password or None)
+        effective_protocol = (self.protocol or desc.protocol).lower()
+        effective_cert_dn = self.ssl_server_cert_dn if self.ssl_server_cert_dn is not None else desc.security_cert_dn
+        effective_dn_match = (
+            self.ssl_server_dn_match
+            if self.ssl_server_dn_match is not None
+            else (effective_cert_dn is not None or effective_protocol == "tcps")
+        )
+        connect_timeout = (
+            float(self.tcp_connect_timeout)
+            if self.tcp_connect_timeout is not None
+            else (float(desc.transport_connect_timeout) if desc.transport_connect_timeout > 0 else 10.0)
+        )
         stmtcachesize = max(0, int(self.statement_cache_size))
         return {
-            "user": self.user or None,
-            "password": self.password or None,
+            "user": effective_user,
+            "password": effective_password,
             "dsn": dsn_arg,
             "host": desc.host,
             "port": desc.port,
             "service_name": service_name,
             "sid": desc.sid,
-            "tns_admin": None,
+            "tns_admin": self.tns_admin,
             "connect_descriptor": connect_descriptor,
-            "protocol": desc.protocol.lower(),
-            "ssl_server_dn_match": desc.security_cert_dn is not None or desc.protocol.upper() == "TCPS",
-            "ssl_server_cert_dn": desc.security_cert_dn,
+            "protocol": effective_protocol,
+            "ssl_server_dn_match": effective_dn_match,
+            "ssl_server_cert_dn": effective_cert_dn,
             "wallet_location": wallet_location,
-            "wallet_password": None,
+            "wallet_password": self.wallet_password,
             "pem_cert_data": None,
             "cwallet_sso_data": bytes(self.wallet_zip) if isinstance(self.wallet_zip, (bytes, bytearray)) else None,
-            "auth_mode": self.auth_mode,
+            "auth_mode": effective_auth_mode,
+            "externalauth": is_external,
             "access_token": self.access_token,
             "token_auth_options": token_opts,
             "cclass": self.drcp.cclass,
@@ -543,16 +621,34 @@ class OracleConfig(BaseDatabaseConfig, frozen=True, gc=False):
             resolved_cfg = config
 
         kw = resolved_cfg.to_client_kwargs()
+        acquire_timeout = (
+            float(resolved_cfg.wait_timeout) / 1000.0
+            if resolved_cfg.wait_timeout is not None and resolved_cfg.wait_timeout > 0
+            else 30.0
+        )
+        max_lifetime = (
+            float(resolved_cfg.max_lifetime_session)
+            if resolved_cfg.max_lifetime_session is not None and resolved_cfg.max_lifetime_session > 0
+            else 3600.0
+        )
+        idle_timeout = (
+            float(resolved_cfg.timeout) if resolved_cfg.timeout is not None and resolved_cfg.timeout > 0 else 600.0
+        )
+        health_check_interval = (
+            float(resolved_cfg.ping_interval)
+            if resolved_cfg.ping_interval is not None and resolved_cfg.ping_interval >= 0
+            else 30.0
+        )
         kw.update(
             {
                 "min_size": int(resolved_cfg.pool_min_size),
                 "max_size": int(resolved_cfg.pool_max_size),
-                "acquire_timeout": 30.0,
+                "acquire_timeout": acquire_timeout,
                 "reset_timeout": 10.0,
                 "close_timeout": 30.0,
-                "max_lifetime_seconds": 3600.0,
-                "idle_timeout_seconds": 600.0,
-                "health_check_interval_seconds": 30.0,
+                "max_lifetime_seconds": max_lifetime,
+                "idle_timeout_seconds": idle_timeout,
+                "health_check_interval_seconds": health_check_interval,
             }
         )
         for k, v in overrides.items():

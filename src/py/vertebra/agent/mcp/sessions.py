@@ -26,6 +26,7 @@ from vertebra.agent.mcp._cache_index import (
 )
 from vertebra.agent.mcp.models import MCPLogLevel
 from vertebra.cache import AsyncCacheStore
+from vertebra.cache._prefix import resolve_relative_key_prefix
 from vertebra.typing import VertebraError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -330,6 +331,7 @@ class CacheMCPSessionStore:
                 _clock=clock,
             )
         )
+        self._relative_prefix = resolve_relative_key_prefix(self._store, key_prefix, owns_store=self._owns_store)
         self._bucket_width = self.default_ttl / _INDEX_BUCKETS
         self._active = self._index("active")
 
@@ -506,16 +508,16 @@ class CacheMCPSessionStore:
             await self._store.aclose()
 
     def _item_key(self, session_id: str) -> str:
-        return f"{self.key_prefix}item:{session_id}"
+        return f"{self._relative_prefix}item:{session_id}"
 
     def _removal_key(self, session_id: str) -> str:
-        return f"{self.key_prefix}removed:{session_id}"
+        return f"{self._relative_prefix}removed:{session_id}"
 
     def _index(self, name: str) -> CacheSlotIndex:
         """Build the slot index ``name`` under this store's key prefix, one session lifetime long."""
         return CacheSlotIndex(
             self._store,
-            f"{self.key_prefix}{name}",
+            f"{self._relative_prefix}{name}",
             horizon_s=self.default_ttl,
             buckets=_INDEX_BUCKETS,
             clock=self._clock,

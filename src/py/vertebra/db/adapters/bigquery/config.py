@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 import msgspec
 
+from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.db.driver._common import BIGQUERY_DIALECT_TAG, BaseDatabaseConfig
 from vertebra.typing import (
     FrozenBaseStruct,
@@ -96,6 +97,9 @@ class BigQueryConfig(BaseDatabaseConfig, frozen=True, gc=False):
 
     access_token: str | None = None
     """Optional static OAuth2 bearer access token override."""
+
+    token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None
+    """Optional shared GCP OAuth2 token cache reused across BigQuery REST and Storage RPCs."""
 
     use_gcloud_cli: bool = False
     """Whether to force token minting via the local `gcloud` CLI subprocess."""

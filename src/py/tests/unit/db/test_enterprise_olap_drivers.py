@@ -704,7 +704,7 @@ def test_driver_schema_hydration_load_from_arrow_and_topologies() -> None:
     )
     duck_cfg = DuckDBConfig(secrets=(secret,))
     stmts = duck_cfg.bootstrap_statements()
-    assert any("CREATE OR REPLACE SECRET s3_prod" in s for s in stmts)
+    assert any("CREATE OR REPLACE TEMPORARY SECRET s3_prod" in s for s in stmts)
 
     sqlite_drv = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
     sqlite_drv.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")

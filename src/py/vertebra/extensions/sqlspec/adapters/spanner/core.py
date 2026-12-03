@@ -857,6 +857,7 @@ def resolve_spanner_config(
     use_gcloud_cli: bool = False,
     scopes: Sequence[str] | None = None,
     access_token: str | None = None,
+    token_cache: Any = None,
     use_shm_cache: bool = True,
     statement_cache_capacity: int = 512,
     ca_pem: bytes | None = None,
@@ -900,6 +901,8 @@ def resolve_spanner_config(
         overrides["scopes"] = tuple(scopes)
     if access_token is not None:
         overrides["access_token"] = access_token
+    if token_cache is not None:
+        overrides["token_cache"] = token_cache
     if not use_shm_cache:
         overrides["use_shm_cache"] = False
     if statement_cache_capacity != 512:

@@ -1889,3 +1889,276 @@ async fn external_account_aws1_imds_and_env_sigv4_signing_and_errors() {
     );
     assert!(GcpTokenCache::from_options(&ud_opts, DEFAULT_GCP_SCOPES).is_some());
 }
+
+#[tokio::test]
+async fn impersonated_service_account_adc_delegates_collapse_conflict_and_metadata() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let oauth_calls = Arc::new(AtomicUsize::new(0));
+    let iam_token_calls = Arc::new(AtomicUsize::new(0));
+    let iam_id_calls = Arc::new(AtomicUsize::new(0));
+    let seen_iam_bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen_iam_quota_headers = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+
+    let oauth_calls_srv = Arc::clone(&oauth_calls);
+    let iam_token_calls_srv = Arc::clone(&iam_token_calls);
+    let iam_id_calls_srv = Arc::clone(&iam_id_calls);
+    let bodies_srv = Arc::clone(&seen_iam_bodies);
+    let quota_srv = Arc::clone(&seen_iam_quota_headers);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let oauth_calls = Arc::clone(&oauth_calls_srv);
+            let iam_token_calls = Arc::clone(&iam_token_calls_srv);
+            let iam_id_calls = Arc::clone(&iam_id_calls_srv);
+            let bodies = Arc::clone(&bodies_srv);
+            let quotas = Arc::clone(&quota_srv);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut stream).await;
+                let first_line = req.lines().next().unwrap_or("");
+                let (headers_part, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                let quota_hdr = headers_part.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("x-goog-user-project") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+
+                let (status, resp_body) = if first_line.starts_with("POST /token ") {
+                    let seq = oauth_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "access_token": format!("source-oauth-tok-{seq}"),
+                            "expires_in": 3600,
+                            "token_type": "Bearer"
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.contains(":generateAccessToken ") {
+                    let seq = iam_token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body).expect("iam access body");
+                    bodies.lock().expect("lock").push(parsed);
+                    quotas.lock().expect("lock").push(quota_hdr);
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "accessToken": format!("imp-access-tok-{seq}"),
+                            "expireTime": "2099-01-01T00:00:00Z"
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.contains(":generateIdToken ") {
+                    iam_id_calls.fetch_add(1, Ordering::SeqCst);
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body).expect("iam id body");
+                    let aud = parsed["audience"].as_str().expect("audience").to_string();
+                    bodies.lock().expect("lock").push(parsed);
+                    quotas.lock().expect("lock").push(quota_hdr);
+                    let tok = sign_test_id_token(serde_json::json!(aud), 3600);
+                    ("200 OK", serde_json::json!({ "token": tok }).to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adc_path = dir.path().join("impersonated_adc.json");
+    let imp_url = format!(
+        "{base_url}/v1/projects/-/serviceAccounts/target@demo-proj.iam.gserviceaccount.com:generateAccessToken"
+    );
+    std::fs::write(
+        &adc_path,
+        serde_json::json!({
+            "type": "impersonated_service_account",
+            "service_account_impersonation_url": imp_url,
+            "quota_project_id": "adc-quota-proj",
+            "delegates": [
+                "hop1@demo-proj.iam.gserviceaccount.com",
+                "projects/-/serviceAccounts/hop2@demo-proj.iam.gserviceaccount.com"
+            ],
+            "lifetime": "3600s",
+            "source_credentials": {
+                "type": "authorized_user",
+                "client_id": "adc-client-id",
+                "client_secret": "adc-client-secret",
+                "refresh_token": "adc-refresh-token",
+                "project_id": "source-proj",
+                "token_uri": format!("{base_url}/token")
+            }
+        })
+        .to_string(),
+    )
+    .expect("write impersonated adc");
+
+    let mut opts = HashMap::new();
+    opts.insert(
+        "application_credentials_path".to_string(),
+        adc_path.to_string_lossy().into_owned(),
+    );
+    opts.insert("allow_ambient_adc".to_string(), "false".to_string());
+    let cache =
+        GcpTokenCache::from_options_result(&opts, DEFAULT_GCP_SCOPES).expect("impersonated cache");
+
+    assert!(cache.service_account_key().is_none());
+    assert_eq!(cache.project_id(), Some("source-proj"));
+    assert_eq!(cache.quota_project_id(), Some("adc-quota-proj"));
+    assert_eq!(
+        cache.target_service_account(),
+        Some("target@demo-proj.iam.gserviceaccount.com")
+    );
+    assert_eq!(
+        cache.effective_service_account_email(),
+        Some("target@demo-proj.iam.gserviceaccount.com")
+    );
+    assert_eq!(
+        cache.principal(),
+        Some("target@demo-proj.iam.gserviceaccount.com")
+    );
+
+    let snap = cache.get_or_refresh().await.expect("impersonated token");
+    assert_eq!(snap.access_token, "imp-access-tok-1");
+    assert_eq!(snap.quota_project_id.as_deref(), Some("adc-quota-proj"));
+    assert_eq!(oauth_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(iam_token_calls.load(Ordering::SeqCst), 1);
+
+    {
+        let bodies = seen_iam_bodies.lock().expect("lock");
+        assert_eq!(
+            bodies[0]["delegates"],
+            serde_json::json!([
+                "projects/-/serviceAccounts/hop1@demo-proj.iam.gserviceaccount.com",
+                "projects/-/serviceAccounts/hop2@demo-proj.iam.gserviceaccount.com"
+            ])
+        );
+        let quotas = seen_iam_quota_headers.lock().expect("lock");
+        assert_eq!(quotas[0].as_deref(), Some("adc-quota-proj"));
+    }
+
+    let id_cache =
+        GcpIdTokenCache::new(Arc::clone(&cache), GcpIdTokenOptions::default()).expect("id cache");
+    let id_snap = id_cache
+        .get_or_refresh("https://svc.run.app", false)
+        .await
+        .expect("id token via impersonated adc");
+    assert_eq!(id_snap.audience, "https://svc.run.app");
+    assert_eq!(iam_id_calls.load(Ordering::SeqCst), 1);
+    {
+        let bodies = seen_iam_bodies.lock().expect("lock");
+        assert_eq!(
+            bodies[1]["delegates"],
+            serde_json::json!([
+                "projects/-/serviceAccounts/hop1@demo-proj.iam.gserviceaccount.com",
+                "projects/-/serviceAccounts/hop2@demo-proj.iam.gserviceaccount.com"
+            ])
+        );
+    }
+
+    let mut collapsed_opts = opts.clone();
+    collapsed_opts.insert(
+        "target_service_account".to_string(),
+        "TARGET@DEMO-PROJ.IAM.GSERVICEACCOUNT.COM".to_string(),
+    );
+    collapsed_opts.insert("quota_project_id".to_string(), "override-quota".to_string());
+    collapsed_opts.insert(
+        "delegates".to_string(),
+        "hop3@demo-proj.iam.gserviceaccount.com".to_string(),
+    );
+    let collapsed_cache = GcpTokenCache::from_options_result(&collapsed_opts, DEFAULT_GCP_SCOPES)
+        .expect("collapsed cache");
+    let collapsed_snap = collapsed_cache
+        .get_or_refresh()
+        .await
+        .expect("single-hop collapsed token");
+    assert_eq!(collapsed_snap.access_token, "imp-access-tok-2");
+    assert_eq!(
+        collapsed_snap.quota_project_id.as_deref(),
+        Some("override-quota")
+    );
+    assert_eq!(
+        iam_token_calls.load(Ordering::SeqCst),
+        2,
+        "matching target_service_account must collapse into a single IAM hop"
+    );
+    {
+        let bodies = seen_iam_bodies.lock().expect("lock");
+        assert_eq!(
+            bodies[2]["delegates"],
+            serde_json::json!([
+                "projects/-/serviceAccounts/hop1@demo-proj.iam.gserviceaccount.com",
+                "projects/-/serviceAccounts/hop2@demo-proj.iam.gserviceaccount.com",
+                "projects/-/serviceAccounts/hop3@demo-proj.iam.gserviceaccount.com"
+            ])
+        );
+        let quotas = seen_iam_quota_headers.lock().expect("lock");
+        assert_eq!(quotas[2].as_deref(), Some("override-quota"));
+    }
+
+    let mut conflict_opts = opts.clone();
+    conflict_opts.insert(
+        "target_service_account".to_string(),
+        "other@demo-proj.iam.gserviceaccount.com".to_string(),
+    );
+    let conflict_err = GcpTokenCache::from_options_result(&conflict_opts, DEFAULT_GCP_SCOPES)
+        .expect_err("conflicting target_service_account must error");
+    assert!(conflict_err.contains("other@demo-proj.iam.gserviceaccount.com"));
+    assert!(conflict_err.contains("target@demo-proj.iam.gserviceaccount.com"));
+
+    let mut nested = serde_json::json!({
+        "type": "authorized_user",
+        "client_id": "c",
+        "client_secret": "s",
+        "refresh_token": "r",
+        "token_uri": format!("{base_url}/token")
+    });
+    for depth in 0..10 {
+        nested = serde_json::json!({
+            "type": "impersonated_service_account",
+            "service_account_impersonation_url": format!(
+                "{base_url}/v1/projects/-/serviceAccounts/hop{depth}@demo-proj.iam.gserviceaccount.com:generateAccessToken"
+            ),
+            "source_credentials": nested
+        });
+    }
+    let mut deep_opts = HashMap::new();
+    deep_opts.insert("credentials_json".to_string(), nested.to_string());
+    deep_opts.insert("allow_ambient_adc".to_string(), "false".to_string());
+    let depth_err = GcpTokenCache::from_options_result(&deep_opts, DEFAULT_GCP_SCOPES)
+        .expect_err("impersonation nesting > 8 must fail");
+    assert!(depth_err.contains("maximum depth"));
+
+    let malformed_ambient = dir.path().join("malformed_impersonated_adc.json");
+    std::fs::write(
+        &malformed_ambient,
+        serde_json::json!({
+            "type": "impersonated_service_account",
+            "service_account_impersonation_url": imp_url
+        })
+        .to_string(),
+    )
+    .expect("write malformed ambient adc");
+    let lock = ENV_MUTATION_LOCK.lock().await;
+    let malformed_str = malformed_ambient.to_string_lossy().into_owned();
+    let _guard = EnvVarGuard::set(
+        &lock,
+        &[(
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            Some(malformed_str.as_str()),
+        )],
+    );
+    let ambient_err = GcpTokenCache::from_options_result(&HashMap::new(), DEFAULT_GCP_SCOPES)
+        .expect_err("malformed ambient impersonated_service_account must fail loud");
+    assert!(ambient_err.contains("source_credentials"));
+}

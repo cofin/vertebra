@@ -52,6 +52,9 @@ pub enum OracleError {
     /// Invalid SQL, PL/SQL, or AQ identifier (`sqlstate="42602"`).
     #[error("{0}")]
     InvalidIdentifier(String),
+    /// External wallet, SEPS, or authentication credential resolution failure (`sqlstate="28P01"`).
+    #[error("{0}")]
+    Auth(String),
 }
 
 /// Extract a numeric `ORA-xxxxx` vendor code from an Oracle error string if present.
@@ -277,6 +280,12 @@ impl OracleError {
                 kind: OracleErrorKind::Programming,
                 sqlstate: "42602",
                 vendor_code: None,
+                is_transient: false,
+            },
+            Self::Auth(msg) => OracleErrorClassification {
+                kind: OracleErrorKind::ConnectionFailure,
+                sqlstate: "28P01",
+                vendor_code: extract_ora_code(msg),
                 is_transient: false,
             },
             Self::Server { code, message } => classify_oracle_error(Some(*code), message),

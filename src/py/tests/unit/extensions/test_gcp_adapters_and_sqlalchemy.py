@@ -35,7 +35,7 @@ import vertebra.extensions.litestar as litestar_ext
 import vertebra.extensions.starlette as starlette_ext
 from tests.unit.db.test_spanner import FakeAsyncReadWriteTransaction, FakeAsyncSpannerCursor, FakeSpannerClient
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, SyncGcpTokenCache
 from vertebra.agent.core import PermissionDeniedError, Tool
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.runtime import ConfirmationGate
@@ -61,6 +61,7 @@ from vertebra.extensions.alchemy import (
     create_sync_alchemy_config,
     normalize_alchemy_url,
 )
+from vertebra.extensions.alchemy.storage import ObjectStoreBackend as AlchemyObjectStoreBackend
 from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, BrokerConfig, SyncSHMBrokerTransport
 from vertebra.extensions.django.db.backends.spanner.base import (
     DatabaseWrapper as SpannerDjangoDatabaseWrapper,
@@ -107,6 +108,7 @@ from vertebra.extensions.sqlalchemy import (
 )
 from vertebra.extensions.sqlalchemy import dialects as sqlalchemy_dialects_mod
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
+from vertebra.extensions.sqlspec.adapters.spanner.core import resolve_spanner_config
 from vertebra.extensions.starlette import (
     provide_driver as starlette_provide_driver,
 )
@@ -2401,3 +2403,67 @@ def test_bigquery_and_spanner_missing_dependency_raises(
         monkeypatch.undo()
         reset_dependency_cache(missing_dep)
         importlib.reload(dialect_mod)
+
+
+@pytest.mark.parametrize("source_kind", ["kwargs", "mapping", "dsn", "config"])
+def test_resolve_spanner_config_forwards_token_cache(source_kind: str) -> None:
+    """Verify resolve_spanner_config forwards shared GcpTokenCache instances across all input forms."""
+    cache = SyncGcpTokenCache(
+        {"access_token": "sqlspec-sp-tok"},
+        ["https://www.googleapis.com/auth/spanner.data"],
+        allow_ambient_adc=False,
+    )
+    if source_kind == "kwargs":
+        resolved = resolve_spanner_config(project_id="p", instance_id="i", database_id="d", token_cache=cache)
+    elif source_kind == "mapping":
+        resolved = resolve_spanner_config(
+            {"project_id": "p", "instance_id": "i", "database_id": "d", "token_cache": cache}
+        )
+    elif source_kind == "dsn":
+        resolved = resolve_spanner_config("spanner://p/i/d", token_cache=cache)
+    else:
+        base_cfg = SpannerConfig(project_id="p", instance_id="i", database_id="d")
+        resolved = resolve_spanner_config(base_cfg, token_cache=cache)
+    assert resolved.token_cache is cache
+
+
+def test_alchemy_object_store_backend_lifecycle_and_uri_prefix(tmp_path: Path) -> None:
+    """Verify Alchemy ObjectStoreBackend extracts URI prefixes, accepts Path, and scopes close to owned stores."""
+    with pytest.raises(TypeError):
+        AlchemyObjectStoreBackend(fs=cast("Any", 123))
+
+    prefixed = AlchemyObjectStoreBackend(key="prefixed", fs="memory://ns/uploads/v1", prefix="sub")
+    assert prefixed.prefix == "uploads/v1/sub"
+    with prefixed:
+        prefixed.sync_store.put("uploads/v1/sub/file.bin", b"abc")
+        assert prefixed.get_content("file.bin") == b"abc"
+    assert prefixed.closed is True
+    prefixed.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        prefixed.get_content("file.bin")
+
+    path_backend = AlchemyObjectStoreBackend(key="local-path", fs=tmp_path)
+    assert path_backend.protocol == "file"
+    path_backend.close()
+
+    external_store = SyncObjectStore("memory://")
+    external_store.put("keep.bin", b"ok")
+    injected = AlchemyObjectStoreBackend(key="injected", store=external_store)
+    with injected:
+        assert injected.get_content("keep.bin") == b"ok"
+    assert injected.closed is True
+    assert external_store.get("keep.bin") == b"ok"
+
+    async def _run_async() -> None:
+        async with AlchemyObjectStoreBackend(key="async-owned", fs="memory://ns/a") as owned_async:
+            await owned_async.async_store.put("a/one.bin", b"1")
+            await owned_async.async_store.put("a/two.bin", b"2")
+            await owned_async.delete_object_async(["one.bin", "two.bin"])
+            assert await owned_async.exists_async("one.bin") is False
+            assert await owned_async.exists_async("two.bin") is False
+        assert owned_async.closed is True
+        await owned_async.aclose()
+        with pytest.raises(RuntimeError, match="closed"):
+            await owned_async.exists_async("one.bin")
+
+    asyncio.run(_run_async())

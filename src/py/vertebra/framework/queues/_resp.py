@@ -538,18 +538,21 @@ class RESPStreamQueueBackend:
 
         return claimed
 
-    async def ack(self, envelope: TaskEnvelope) -> None:
+    async def ack(self, envelope: TaskEnvelope) -> bool:
         """Acknowledge completed stream entry via XACK and XDEL."""
         if not envelope.receipt_handle:
-            return
+            return False
         consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
-        await self._client.xack(
+        acked = await self._client.xack(
             stream_key,
             consumer_group,
             envelope.receipt_handle,
         )
+        if int(acked or 0) <= 0:
+            return False
         await self._client.xdel(stream_key, envelope.receipt_handle)
+        return True
 
     async def nack(
         self,
@@ -563,11 +566,13 @@ class RESPStreamQueueBackend:
         consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
         if envelope.receipt_handle:
             stream_key = f"{self._prefix}:lane:{envelope.lane}"
-            await self._client.xack(
+            acked = await self._client.xack(
                 stream_key,
                 consumer_group,
                 envelope.receipt_handle,
             )
+            if int(acked or 0) <= 0:
+                return None
             await self._client.xdel(stream_key, envelope.receipt_handle)
 
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
@@ -704,6 +709,10 @@ class RESPStreamQueueBackend:
                 expires_at=time.time() + ttl_seconds,
                 last_slot=slot,
             )
+        return None
+
+    async def on_drain(self) -> None:
+        """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
         return None
 
     async def close(self) -> None:

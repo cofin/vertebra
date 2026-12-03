@@ -100,12 +100,16 @@ _SUPPORTED_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "memory",
         "file",
+        "local",
         "s3",
+        "s3a",
         "gs",
         "gcs",
         "az",
         "azure",
         "abfs",
+        "abfss",
+        "adl",
         "oci",
         "http",
         "https",
@@ -277,8 +281,13 @@ class _BaseObjectStore:
         self._gcp_token_cache = token_cache
         self._backfill_options_from_signing()
         self._local_root: Path | None = None
-        if self._scheme == "file":
-            root_path = Path(parsed.netloc + parsed.path if parsed.netloc else parsed.path)
+        if self._scheme in {"file", "local"}:
+            local_root_str = (
+                unquote(parsed.netloc + parsed.path)
+                if parsed.netloc and parsed.netloc.lower() != "localhost"
+                else unquote(parsed.path)
+            )
+            root_path = Path(local_root_str)
             if create_local_dirs:
                 root_path.mkdir(parents=True, exist_ok=True)
             self._local_root = root_path
@@ -408,6 +417,7 @@ class _BaseObjectStore:
         target_service_account: str | None = None,
         iam_endpoint: str = "https://iamcredentials.googleapis.com",
         access_token: str | None = None,
+        kms_key_name: str | None = None,
         endpoint: str | None = None,
         allow_http: bool = False,
         skip_signature: bool = False,
@@ -424,6 +434,7 @@ class _BaseObjectStore:
             target_service_account=target_service_account,
             iam_endpoint=iam_endpoint,
             access_token=access_token,
+            kms_key_name=kms_key_name,
             endpoint=endpoint,
             allow_http=allow_http,
             skip_signature=skip_signature,
@@ -543,12 +554,20 @@ class _BaseObjectStore:
         if scheme not in _SUPPORTED_SCHEMES:
             msg = f"Unsupported storage URI scheme {scheme!r} in {url!r}"
             raise ImproperConfigurationError(msg)
-        if scheme == "file":
-            if not parsed.netloc and not parsed.path:
+        if scheme in {"file", "local"}:
+            local_root_str = (
+                unquote(parsed.netloc + parsed.path)
+                if parsed.netloc and parsed.netloc.lower() != "localhost"
+                else unquote(parsed.path)
+            )
+            if not local_root_str:
                 msg = f"Local filesystem storage URI is missing root path: {url!r}"
                 raise ImproperConfigurationError(msg)
         elif scheme != "memory" and not parsed.netloc:
             msg = f"Storage target URI is missing bucket or host: {url!r}"
+            raise ImproperConfigurationError(msg)
+        elif scheme == "adl" and not parsed.username and not any(seg for seg in parsed.path.split("/") if seg):
+            msg = f"ADLS storage URI is missing container path segment: {url!r}"
             raise ImproperConfigurationError(msg)
         return cleaned, scheme, parsed
 
@@ -556,7 +575,7 @@ class _BaseObjectStore:
         """Populate missing native builder options from an attached SigningConfig when provided."""
         if self._signing is None:
             return
-        if self._scheme in {"s3", "r2", "b2"} and self._signing.provider == "s3":
+        if self._scheme in {"s3", "s3a", "r2", "b2"} and self._signing.provider == "s3":
             if self._signing.region:
                 self._options.setdefault("region", self._signing.region)
             if self._signing.access_key_id:
@@ -569,7 +588,7 @@ class _BaseObjectStore:
                     self._options.setdefault("allow_http", "true")
             if self._signing.virtual_hosted_style:
                 self._options.setdefault("virtual_hosted_style", "true")
-        elif self._scheme in {"az", "azure", "abfs"} and self._signing.provider == "azure":
+        elif self._scheme in {"az", "azure", "abfs", "abfss", "adl"} and self._signing.provider == "azure":
             if self._signing.account:
                 self._options.setdefault("account", self._signing.account)
             if self._signing.azure_access_key:
@@ -1372,6 +1391,7 @@ class SyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> PutResult:
         """Write any Buffer (bytes, bytearray, memoryview) to the given object key."""
         key = self._key(path)
@@ -1389,6 +1409,7 @@ class SyncObjectStore(_BaseObjectStore):
             and expected_sha256 is None
             and expected_crc32c is None
             and expected_md5 is None
+            and kms_key_name is None
         ):
             native_meta = native.put(key, payload)
         else:
@@ -1405,6 +1426,7 @@ class SyncObjectStore(_BaseObjectStore):
                 expected_sha256=expected_sha256,
                 expected_crc32c=expected_crc32c,
                 expected_md5=expected_md5,
+                kms_key_name=kms_key_name,
             )
         etag = native_meta.etag
         fallback_etag = "" if etag else f"{int(native_meta.size):016x}"
@@ -1419,6 +1441,7 @@ class SyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> PutResult:
         """Read a local file and upload it to the given object key."""
         key = self._key(path)
@@ -1430,6 +1453,7 @@ class SyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
         return self._native_to_put_result(native_meta, f"{int(native_meta.size):016x}")
 
@@ -1463,6 +1487,7 @@ class SyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> PutResult:
         """Upload `parts` in order as one object through the incremental multipart path."""
         return self.put_stream(
@@ -1472,6 +1497,7 @@ class SyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
 
     def compose(self, sources: Sequence[str], dst: str, *, content_type: str | None = None) -> PutResult:
@@ -1498,6 +1524,7 @@ class SyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> PutResult:
         """Stream an iterable of buffer chunks into an incremental multipart upload.
 
@@ -1518,6 +1545,7 @@ class SyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
         try:
             for chunk in chunks:
@@ -1644,6 +1672,17 @@ class SyncObjectStore(_BaseObjectStore):
         key = self._key(path)
         with contextlib.suppress(FileNotFoundError):
             self._require_native().delete(key)
+
+    def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int:
+        """Delete multiple object keys in batches and return the unique count processed."""
+        if batch_size < 1:
+            msg = "batch_size must be >= 1"
+            raise ValueError(msg)
+        native = self._require_native()
+        normalized = [self._key(path) for path in paths]
+        if not normalized:
+            return 0
+        return int(native.delete_many(normalized, batch_size=batch_size))
 
     def copy(self, src: str, dst: str, *, overwrite: bool = True) -> None:
         """Copy an object within the store from src to dst.
@@ -1815,6 +1854,7 @@ class SyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> SyncWritableFile:
         """Open a write-only SyncWritableFile that streams buffered ``part_size`` slices into a multipart upload.
 
@@ -1834,6 +1874,7 @@ class SyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
 
     def sign(
@@ -1922,6 +1963,10 @@ class AsyncObjectStore(_BaseObjectStore):
         except ValueError as exc:
             raise ImproperConfigurationError(str(exc)) from exc
 
+    async def aclose(self) -> None:
+        """Asynchronously close the object store handle and release resources."""
+        self.close()
+
     async def __aenter__(self) -> Self:
         """Enter the async context manager and return self."""
         return self
@@ -1929,7 +1974,7 @@ class AsyncObjectStore(_BaseObjectStore):
     async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         """Close the object store when exiting the async context manager."""
         _ = (exc_type, exc_val, exc_tb)
-        self.close()
+        await self.aclose()
 
     def to_sync(self) -> SyncObjectStore:
         """Return an equivalent SyncObjectStore instance sharing the underlying storage engine."""
@@ -1961,6 +2006,7 @@ class AsyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> PutResult:
         """Asynchronously write any Buffer to the given object key."""
         key = self._key(path)
@@ -1978,6 +2024,7 @@ class AsyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
         fallback_etag = "" if getattr(native_meta, "etag", None) else f"{int(native_meta.size):016x}"
         return self._native_to_put_result(native_meta, fallback_etag)
@@ -1991,6 +2038,7 @@ class AsyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> PutResult:
         """Asynchronously read a local file and upload it to the given object key."""
         key = self._key(path)
@@ -2002,6 +2050,7 @@ class AsyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
         return self._native_to_put_result(native_meta, f"{int(native_meta.size):016x}")
 
@@ -2035,6 +2084,7 @@ class AsyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> PutResult:
         """Upload `parts` in order as one object through the incremental multipart path."""
         return await self.put_stream(
@@ -2044,6 +2094,7 @@ class AsyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
 
     async def compose(self, sources: Sequence[str], dst: str, *, content_type: str | None = None) -> PutResult:
@@ -2070,6 +2121,7 @@ class AsyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> PutResult:
         """Asynchronously stream sync or async buffer chunks into an incremental multipart upload.
 
@@ -2090,6 +2142,7 @@ class AsyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
         try:
             if isinstance(chunks, AsyncIterable):
@@ -2225,6 +2278,17 @@ class AsyncObjectStore(_BaseObjectStore):
         key = self._key(path)
         with contextlib.suppress(FileNotFoundError):
             await self._require_native().delete(key)
+
+    async def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int:
+        """Asynchronously delete multiple object keys in batches and return the unique count processed."""
+        if batch_size < 1:
+            msg = "batch_size must be >= 1"
+            raise ValueError(msg)
+        native = self._require_native()
+        normalized = [self._key(path) for path in paths]
+        if not normalized:
+            return 0
+        return int(await native.delete_many(normalized, batch_size=batch_size))
 
     async def copy(self, src: str, dst: str, *, overwrite: bool = True) -> None:
         """Asynchronously copy an object within the store via Rust Tokio awaitable.
@@ -2396,6 +2460,7 @@ class AsyncObjectStore(_BaseObjectStore):
         expected_sha256: str | None = None,
         expected_crc32c: str | None = None,
         expected_md5: str | None = None,
+        kms_key_name: str | None = None,
     ) -> AsyncWritableFile:
         """Open a write-only AsyncWritableFile that streams buffered ``part_size`` slices into a multipart upload.
 
@@ -2415,6 +2480,7 @@ class AsyncObjectStore(_BaseObjectStore):
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            kms_key_name=kms_key_name,
         )
 
     async def sign(

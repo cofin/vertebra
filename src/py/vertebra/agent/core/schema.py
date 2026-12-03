@@ -32,6 +32,7 @@ except ImportError:
 __all__ = [
     "DEFAULT_TOOL_EXPOSURE",
     "STRIP_TYPE_NAMES",
+    "ConfirmationPredicate",
     "SchemaBuilder",
     "SchemaDigestCache",
     "Tool",
@@ -49,6 +50,7 @@ __all__ = [
 
 
 type ToolExposure = Literal["mcp", "webmcp", "a2a"]
+type ConfirmationPredicate = Callable[..., bool | Awaitable[bool]]
 
 DEFAULT_TOOL_EXPOSURE: frozenset[ToolExposure] = frozenset({"mcp", "a2a"})
 
@@ -538,7 +540,8 @@ class Tool:
         description: str | None = None,
         input_schema: dict[str, Any] | None = None,
         output_schema: dict[str, Any] | None = None,
-        requires_confirmation: bool = False,
+        requires_confirmation: bool | ConfirmationPredicate = False,
+        confirmation_predicate: ConfirmationPredicate | None = None,
         timeout_seconds: float | None = None,
         webmcp: bool | None = None,
         exposure: Iterable[ToolExposure] | None = None,
@@ -556,10 +559,21 @@ class Tool:
         self._param_hints = SchemaBuilder.resolve_parameter_hints(fn)
 
         if spec is not None:
+            resolved_predicate = confirmation_predicate
+            if resolved_predicate is None and callable(requires_confirmation):
+                resolved_predicate = requires_confirmation
+            elif resolved_predicate is None and callable(meta_dict.get("requires_confirmation")):
+                resolved_predicate = meta_dict["requires_confirmation"]
             resolved_guards = tuple(guards) if guards else spec.guards
             resolved_spec = (
                 msgspec.structs.replace(spec, guards=resolved_guards) if resolved_guards != spec.guards else spec
             )
+            if resolved_predicate is not None and not resolved_spec.requires_confirmation:
+                resolved_spec = msgspec.structs.replace(
+                    resolved_spec,
+                    requires_confirmation=True,
+                    annotations=ToolAnnotations.from_value(resolved_spec.annotations, requires_confirmation=True),
+                )
             if meta is not None:
                 resolved_spec = msgspec.structs.replace(resolved_spec, meta=dict(meta))
             self.spec = resolved_spec
@@ -569,6 +583,7 @@ class Tool:
             self.input_schema = self.spec.input_schema
             self.output_schema = self.spec.output_schema
             self.requires_confirmation = self.spec.requires_confirmation
+            self.confirmation_predicate: ConfirmationPredicate | None = resolved_predicate
             self.timeout_seconds = self.spec.timeout_seconds
             self.exposure = self.spec.exposure
             self.webmcp = "webmcp" in self.spec.exposure
@@ -585,7 +600,19 @@ class Tool:
         resolved_description = str(
             description if description is not None else (meta_dict.get("description") or inspect.getdoc(fn) or "")
         )
-        resolved_confirmation = bool(requires_confirmation or meta_dict.get("requires_confirmation", False))
+        resolved_predicate = confirmation_predicate
+        meta_confirmation = meta_dict.get("requires_confirmation", False)
+        if callable(requires_confirmation):
+            resolved_predicate = requires_confirmation
+            resolved_confirmation = True
+        elif requires_confirmation:
+            resolved_confirmation = True
+        elif callable(meta_confirmation):
+            if resolved_predicate is None:
+                resolved_predicate = meta_confirmation
+            resolved_confirmation = True
+        else:
+            resolved_confirmation = bool(meta_confirmation or resolved_predicate is not None)
         resolved_timeout = timeout_seconds if timeout_seconds is not None else meta_dict.get("timeout_seconds")
 
         raw_exposure = exposure if exposure is not None else meta_dict.get("exposure")
@@ -642,6 +669,7 @@ class Tool:
         self.input_schema = self.spec.input_schema
         self.output_schema = self.spec.output_schema
         self.requires_confirmation = self.spec.requires_confirmation
+        self.confirmation_predicate = resolved_predicate
         self.timeout_seconds = self.spec.timeout_seconds
         self.exposure = self.spec.exposure
         self.webmcp = "webmcp" in self.spec.exposure
@@ -658,7 +686,55 @@ class Tool:
             annotations=self.annotations,
             spec=self.spec,
             instance=instance,
+            confirmation_predicate=self.confirmation_predicate,
         )
+
+    async def should_confirm(
+        self,
+        arguments: dict[str, Any],
+        context: Any = None,
+    ) -> bool:
+        """Evaluate whether invoking this tool with ``arguments`` and ``context`` requires confirmation."""
+        predicate = self.confirmation_predicate
+        if predicate is None:
+            return bool(self.requires_confirmation)
+        outcome = self._invoke_confirmation_predicate(predicate, arguments, context)
+        if inspect.isawaitable(outcome):
+            outcome = await outcome
+        return bool(outcome)
+
+    @staticmethod
+    def _invoke_confirmation_predicate(
+        predicate: ConfirmationPredicate,
+        arguments: dict[str, Any],
+        context: Any,
+    ) -> bool | Awaitable[bool]:
+        """Invoke a 1-arg ``(arguments)`` or 2-arg ``(arguments, context)`` confirmation predicate."""
+        try:
+            sig = inspect.signature(predicate)
+        except (TypeError, ValueError):
+            return predicate(arguments)
+        positional = [
+            param
+            for param in sig.parameters.values()
+            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
+        kw_only = {
+            param.name: param for param in sig.parameters.values() if param.kind is inspect.Parameter.KEYWORD_ONLY
+        }
+        if has_varargs or len(positional) >= 2:
+            return predicate(arguments, context)
+        if len(positional) == 1:
+            if "context" in kw_only:
+                return predicate(arguments, context=context)
+            return predicate(arguments)
+        kw_args: dict[str, Any] = {}
+        if "arguments" in kw_only:
+            kw_args["arguments"] = arguments
+        if "context" in kw_only:
+            kw_args["context"] = context
+        return predicate(**kw_args)
 
     async def authorize(
         self,
@@ -767,7 +843,7 @@ def tool(
     description: str | None = None,
     *,
     title: str | None = None,
-    requires_confirmation: bool = False,
+    requires_confirmation: bool | ConfirmationPredicate = False,
     timeout_seconds: float | None = None,
     webmcp: bool | None = None,
     exposure: Iterable[ToolExposure] | None = None,

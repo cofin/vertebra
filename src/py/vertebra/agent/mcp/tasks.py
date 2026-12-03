@@ -32,6 +32,7 @@ from vertebra.agent.mcp._cache_index import (
 )
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
+from vertebra.cache._prefix import resolve_relative_key_prefix
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -657,6 +658,7 @@ class CacheMCPTaskStore(MCPTaskStore):
         self._store: AsyncCacheStore = (
             store if store is not None else AsyncCacheStore(cache_url, key_prefix=key_prefix, _clock=_clock)
         )
+        self._relative_prefix = resolve_relative_key_prefix(self._store, key_prefix, owns_store=self._owns_store)
         self._atomic_transitions = self._store.scheme not in _OBJECT_STORE_SCHEMES
 
     @property
@@ -750,13 +752,13 @@ class CacheMCPTaskStore(MCPTaskStore):
         return stored
 
     def _item_key(self, task_id: str) -> str:
-        return f"{self.key_prefix}item:{task_id}"
+        return f"{self._relative_prefix}item:{task_id}"
 
     def _owner_index(self, owner_id: str | None) -> CacheSlotIndex:
         digest = hashlib.sha256((owner_id if owner_id is not None else "__anonymous__").encode("utf-8")).hexdigest()
         return CacheSlotIndex(
             self._store,
-            f"{self.key_prefix}owner:{digest[:32]}",
+            f"{self._relative_prefix}owner:{digest[:32]}",
             horizon_s=self.config.max_ttl_ms / 1000.0,
             clock=self._clock,
         )

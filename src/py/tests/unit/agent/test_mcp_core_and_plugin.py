@@ -17,10 +17,18 @@ from flask import Flask
 from litestar.testing import create_test_client
 from starlette.requests import Request as StarletteRequest
 
+from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.a2a.service import A2AConfig, A2AService
+from vertebra.agent.agents import Agent
 from vertebra.agent.controller import ConfirmationDecisionRequest
-from vertebra.agent.core.context import AgentContext, CallerIdentity, bind_agent_context, reset_agent_context
+from vertebra.agent.core.context import (
+    AgentContext,
+    CallerIdentity,
+    bind_agent_context,
+    current_agent_context,
+    reset_agent_context,
+)
 from vertebra.agent.core.guards import (
     GuardProtocol,
     PermissionDeniedError,
@@ -29,10 +37,11 @@ from vertebra.agent.core.guards import (
 )
 from vertebra.agent.core.identity import CallableIdentitySource, MtlsIdentitySource
 from vertebra.agent.core.jsonrpc import (
+    INVALID_PARAMS,
     METHOD_NOT_FOUND,
     JSONRPCException,
 )
-from vertebra.agent.core.schema import SchemaDigestCache, tool
+from vertebra.agent.core.schema import SchemaDigestCache, Tool, tool
 from vertebra.agent.mcp import (
     CONFIRMATION_REQUIRED,
     CONFIRMATION_TOKEN_META_KEY,
@@ -45,6 +54,8 @@ from vertebra.agent.mcp import (
     MCPHttpHandler,
     MCPHttpRequest,
     MCPHttpResponse,
+    MCPInputRequest,
+    MCPInputRequired,
     MCPTaskStore,
     PromptArgument,
     PromptEntry,
@@ -69,10 +80,12 @@ from vertebra.agent.mcp import (
 )
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.mrtr import CONTINUATION_CONTEXT_KEY
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
+from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.agent.runtime import AgentRuntime, ConfirmationGate
+from vertebra.agent.runtime import AgentRuntime, ConfirmationGate, ModelDelta, TurnRequest
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
@@ -1910,3 +1923,587 @@ def test_agent_plugin_declarative_tools_and_type_dependency_keys() -> None:
     assert app.app_di_context.solve_sync(AgentTelemetryRecorder) is plugin.observability
     assert app.app_di_context.solve_sync(MCPCore) is plugin.mcp_service
     assert app.app_di_context.solve_sync(A2AService) is plugin.a2a_service
+
+
+def _sync_pred_one_arg(arguments: dict[str, Any]) -> bool:
+    return not bool(arguments.get("dry_run", False))
+
+
+def _sync_pred_two_args(arguments: dict[str, Any], context: AgentContext | None) -> bool:
+    is_admin = context is not None and "admin" in context.identity.roles
+    return not bool(arguments.get("dry_run", False)) and not is_admin
+
+
+async def _async_pred_one_arg(arguments: dict[str, Any]) -> bool:
+    await anyio.sleep(0)
+    return not bool(arguments.get("dry_run", False))
+
+
+async def _async_pred_two_args(arguments: dict[str, Any], context: AgentContext | None) -> bool:
+    await anyio.sleep(0)
+    is_admin = context is not None and "admin" in context.identity.roles
+    return not bool(arguments.get("dry_run", False)) and not is_admin
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("predicate", "arguments", "roles", "expected"),
+    [
+        pytest.param(_sync_pred_one_arg, {"dry_run": True}, (), False, id="sync-1arg-dry-run"),
+        pytest.param(_sync_pred_one_arg, {"dry_run": False}, (), True, id="sync-1arg-mutating"),
+        pytest.param(_sync_pred_two_args, {"dry_run": False}, ("admin",), False, id="sync-2arg-admin-bypass"),
+        pytest.param(_sync_pred_two_args, {"dry_run": False}, ("viewer",), True, id="sync-2arg-viewer-confirm"),
+        pytest.param(_async_pred_one_arg, {"dry_run": True}, (), False, id="async-1arg-dry-run"),
+        pytest.param(_async_pred_one_arg, {"dry_run": False}, (), True, id="async-1arg-mutating"),
+        pytest.param(_async_pred_two_args, {"dry_run": False}, ("admin",), False, id="async-2arg-admin-bypass"),
+        pytest.param(_async_pred_two_args, {"dry_run": False}, ("viewer",), True, id="async-2arg-viewer-confirm"),
+    ],
+)
+async def test_conditional_requires_confirmation_predicates_and_serialization(
+    predicate: Any,
+    arguments: dict[str, Any],
+    roles: tuple[str, ...],
+    expected: bool,
+) -> None:
+    """Verify sync/async 1-arg and 2-arg confirmation predicates across Tool, decorators, controllers, routes, and runtime."""
+    ctx = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", roles=roles, auth_scheme="jwt"))
+
+    @tool(name="purge_records", description="Purge records", requires_confirmation=predicate)
+    def purge_records(dry_run: bool = False) -> str:
+        return f"purged:{dry_run}"
+
+    assert purge_records.spec.requires_confirmation is True
+    assert type(purge_records.spec.requires_confirmation) is bool
+    assert b'"requires_confirmation":true' in encode_json_bytes(purge_records.spec)
+    assert await purge_records.should_confirm(arguments, ctx) is expected
+
+    class OpsController(SkillController):
+        @mcp_tool(name="ctrl_purge", description="Controller purge", requires_confirmation=predicate)
+        def ctrl_purge(self, dry_run: bool = False) -> str:
+            return f"ctrl:{dry_run}"
+
+    ctrl_tool = OpsController().get_tools()[0]
+    assert ctrl_tool.spec.requires_confirmation is True
+    assert await ctrl_tool.should_confirm(arguments, ctx) is expected
+
+    reg = ToolRegistry()
+    reg.register_tool(purge_records)
+    reg.register_route_handler(
+        lambda dry_run=False: f"route:{dry_run}",
+        opt={
+            "mcp_tool": "route_purge",
+            "mcp_description": "Route purge",
+            "mcp_requires_confirmation": predicate,
+        },
+    )
+    route_tool = reg.get_tool("route_purge")
+    assert isinstance(route_tool, Tool)
+    assert route_tool.spec.requires_confirmation is True
+    assert await route_tool.should_confirm(arguments, ctx) is expected
+
+    class _SingleCallModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream_chat(
+            self,
+            messages: Any,
+            tools: Any,
+            instruction: str,
+            *,
+            context: Any = None,
+        ) -> Any:
+            _ = (messages, tools, instruction, context)
+            self.calls += 1
+            if self.calls == 1:
+                yield ModelDelta(
+                    event_type="tool_call",
+                    call_id="c1",
+                    tool_name="purge_records",
+                    arguments=dict(arguments),
+                )
+            else:
+                yield ModelDelta(event_type="delta", text="done")
+
+    gate = ConfirmationGate()
+    runtime = AgentRuntime(
+        agent=Agent(name="ops", tools=(purge_records,)),
+        model_provider=_SingleCallModel(),
+        confirmation_gate=gate,
+    )
+    run_result = await runtime.run_turn(TurnRequest(prompt="purge"), context=ctx)
+    if expected:
+        assert run_result.status == "confirmation_required"
+        assert run_result.confirmation_ticket is not None
+    else:
+        assert run_result.status == "completed"
+        assert run_result.text == "done"
+
+
+@pytest.mark.anyio
+async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_bypass() -> None:
+    """Verify dry-runs skip confirmation and stateless elicitation executes on accept in one round trip."""
+    executed: list[dict[str, Any]] = []
+
+    @tool(
+        name="deploy_release",
+        description="Deploy a release",
+        requires_confirmation=lambda args: not bool(args.get("dry_run", False)),
+    )
+    def deploy_release(version: str, dry_run: bool = False) -> dict[str, Any]:
+        payload = {"version": version, "dry_run": dry_run}
+        executed.append(payload)
+        return payload
+
+    registry = ToolRegistry()
+    registry.register_tool(deploy_release)
+    core = MCPCore(registry=registry, config=MCPConfig(continuation=None))
+    alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", auth_scheme="jwt"))
+    bob = AgentContext(CallerIdentity(user_id="bob", tenant_id="t1", auth_scheme="jwt"))
+
+    dry_headers, dry_body = _stateless_request(
+        "tools/call",
+        params={"name": "deploy_release", "arguments": {"version": "1.0", "dry_run": True}},
+        request_id=1,
+    )
+    dry_resp = await _post_mcp(core, dry_body, headers=dry_headers, context=alice)
+    assert dry_resp.status == 200
+    assert decode_json(dry_resp.body)["result"]["structuredContent"] == {"version": "1.0", "dry_run": True}
+    assert len(executed) == 1
+
+    no_elicit_headers, no_elicit_body = _stateless_request(
+        "tools/call",
+        params={"name": "deploy_release", "arguments": {"version": "2.0", "dry_run": False}},
+        request_id=2,
+    )
+    no_elicit_resp = await _post_mcp(core, no_elicit_body, headers=no_elicit_headers, context=alice)
+    assert no_elicit_resp.status == 200
+    no_elicit_payload = decode_json(no_elicit_resp.body)
+    assert no_elicit_payload["error"]["code"] == CONFIRMATION_REQUIRED
+    assert len(executed) == 1
+
+    elicit_meta = stateless_request_meta(capabilities={"elicitation": {"form": {}}})
+    call_params = {
+        "name": "deploy_release",
+        "arguments": {"version": "2.0", "dry_run": False},
+        "_meta": elicit_meta,
+    }
+    elicit_headers = {
+        "Accept": MCP_HTTP_ACCEPT,
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "deploy_release",
+    }
+    challenge_resp = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": call_params},
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert challenge_resp.status == 200
+    challenge_result = decode_json(challenge_resp.body)["result"]
+    assert challenge_result["resultType"] == "input_required"
+    assert challenge_result["inputRequests"]["confirm"]["method"] == "elicitation/create"
+    request_state = challenge_result["requestState"]
+    assert len(executed) == 1
+
+    tampered_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "arguments": {"version": "9.9", "dry_run": False},
+                "requestState": request_state,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+            },
+        },
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert decode_json(tampered_resp.body)["error"]["code"] == INVALID_PARAMS
+
+    wrong_owner_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "requestState": request_state,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+            },
+        },
+        headers=elicit_headers,
+        context=bob,
+    )
+    assert decode_json(wrong_owner_resp.body)["error"]["code"] == INVALID_PARAMS
+    assert len(executed) == 1
+
+    accept_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "requestState": request_state,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+            },
+        },
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert accept_resp.status == 200
+    assert decode_json(accept_resp.body)["result"]["structuredContent"] == {"version": "2.0", "dry_run": False}
+    assert len(executed) == 2
+
+    decline_challenge = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call_params},
+        headers=elicit_headers,
+        context=alice,
+    )
+    decline_state = decode_json(decline_challenge.body)["result"]["requestState"]
+    decline_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "requestState": decline_state,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": False}}},
+            },
+        },
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert decode_json(decline_resp.body)["error"]["code"] == CONFIRMATION_REQUIRED
+    assert len(executed) == 2
+
+    cancel_challenge = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": call_params},
+        headers=elicit_headers,
+        context=alice,
+    )
+    cancel_state = decode_json(cancel_challenge.body)["result"]["requestState"]
+    cancel_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "requestState": cancel_state,
+                "inputResponses": {"confirm": {"action": "cancel"}},
+            },
+        },
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert decode_json(cancel_resp.body)["error"]["code"] == CONFIRMATION_REQUIRED
+    assert len(executed) == 2
+
+
+@pytest.mark.anyio
+async def test_mcp_stateful_http_elicitation_and_input_required_post_sse() -> None:
+    """Verify stateful 2025-11-25 HTTP POST upgrades to SSE for elicitation/create and accepts 202 client replies."""
+    executed: list[str] = []
+
+    @tool(
+        name="rotate_secret",
+        description="Rotate secret",
+        requires_confirmation=lambda args: not bool(args.get("dry_run", False)),
+    )
+    def rotate_secret(key: str, dry_run: bool = False) -> str:
+        executed.append(f"{key}:{dry_run}")
+        return f"rotated:{key}"
+
+    @tool(name="choose_region", description="Pick region via elicitation")
+    def choose_region() -> Any:
+        ctx = current_agent_context()
+        cont = ctx.metadata.get(CONTINUATION_CONTEXT_KEY) if ctx is not None else None
+        if cont is None:
+            return MCPInputRequired(
+                input_requests={
+                    "region": MCPInputRequest(
+                        method="elicitation/create",
+                        params={
+                            "message": "Select region",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {"region": {"type": "string", "enum": ["us", "eu"]}},
+                                "required": ["region"],
+                            },
+                        },
+                    )
+                }
+            )
+        return f"selected:{cont.input_responses['region']['content']['region']}"
+
+    registry = ToolRegistry()
+    registry.register_tool(rotate_secret)
+    registry.register_tool(choose_region)
+    core = MCPCore(registry=registry, config=MCPConfig())
+    alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", auth_scheme="jwt"))
+
+    init_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25"},
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"elicitation": {"form": {}}},
+                    },
+                }
+            ),
+            context=alice,
+        )
+    )
+    assert init_resp.status == 200
+    session_id = init_resp.headers["Mcp-Session-Id"]
+
+    sse_headers = {
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-11-25",
+        "Mcp-Session-Id": session_id,
+    }
+    post_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers=sse_headers,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "rotate_secret", "arguments": {"key": "api"}},
+                }
+            ),
+            context=alice,
+        )
+    )
+    assert post_resp.status == 200
+    assert post_resp.stream is not None
+    stream_iter = python_stream(post_resp.stream)
+    first_chunk = await anext(stream_iter)
+    server_req = decode_json(first_chunk.decode("utf-8").split("data: ", 1)[1].strip().encode("utf-8"))
+    assert server_req["method"] == "elicitation/create"
+    assert len(executed) == 0
+
+    reply_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": session_id},
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": server_req["id"],
+                    "result": {"action": "accept", "content": {"confirm": True}},
+                }
+            ),
+            context=alice,
+        )
+    )
+    assert reply_resp.status == 202
+
+    second_chunk = await anext(stream_iter)
+    final_frame = decode_json(second_chunk.decode("utf-8").split("data: ", 1)[1].strip().encode("utf-8"))
+    assert final_frame["id"] == 2
+    assert final_frame["result"]["content"][0]["text"] == "rotated:api"
+    assert executed == ["api:False"]
+
+    region_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers=sse_headers,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "choose_region", "arguments": {}},
+                }
+            ),
+            context=alice,
+        )
+    )
+    assert region_resp.status == 200
+    assert region_resp.stream is not None
+    region_iter = python_stream(region_resp.stream)
+    region_prompt_chunk = await anext(region_iter)
+    region_req = decode_json(region_prompt_chunk.decode("utf-8").split("data: ", 1)[1].strip().encode("utf-8"))
+    assert region_req["method"] == "elicitation/create"
+
+    region_reply = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": session_id},
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": region_req["id"],
+                    "result": {"action": "accept", "content": {"region": "eu"}},
+                }
+            ),
+            context=alice,
+        )
+    )
+    assert region_reply.status == 202
+
+    region_done_chunk = await anext(region_iter)
+    region_done = decode_json(region_done_chunk.decode("utf-8").split("data: ", 1)[1].strip().encode("utf-8"))
+    assert region_done["id"] == 3
+    assert region_done["result"]["content"][0]["text"] == "selected:eu"
+
+    decline_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers=sse_headers,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "rotate_secret", "arguments": {"key": "db"}},
+                }
+            ),
+            context=alice,
+        )
+    )
+    assert decline_resp.stream is not None
+    decline_iter = python_stream(decline_resp.stream)
+    decline_prompt = decode_json(
+        (await anext(decline_iter)).decode("utf-8").split("data: ", 1)[1].strip().encode("utf-8")
+    )
+    await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": session_id},
+            body=encode_json_bytes({"jsonrpc": "2.0", "id": decline_prompt["id"], "result": {"action": "decline"}}),
+            context=alice,
+        )
+    )
+    decline_final = decode_json(
+        (await anext(decline_iter)).decode("utf-8").split("data: ", 1)[1].strip().encode("utf-8")
+    )
+    assert decline_final["error"]["code"] == CONFIRMATION_REQUIRED
+    assert executed == ["api:False"]
+
+    del_resp = await core.handle(
+        MCPHttpRequest(
+            method="DELETE",
+            path="/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": session_id},
+            body=b"",
+            context=alice,
+        )
+    )
+    assert del_resp.status == 204
+    assert not core._pending_server_requests
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_stdio_routes_client_elicitation_responses_for_confirmation_and_input_required() -> None:
+    """Verify run_stdio_server routes client JSON-RPC responses back to awaiting confirmation and MCPInputRequired calls."""
+    executed: list[str] = []
+
+    @tool(
+        name="stdio_delete",
+        description="Delete item over stdio",
+        requires_confirmation=lambda args: not bool(args.get("dry_run", False)),
+    )
+    def stdio_delete(item_id: str, dry_run: bool = False) -> str:
+        executed.append(item_id)
+        return f"deleted:{item_id}:{dry_run}"
+
+    registry = ToolRegistry()
+    registry.register_tool(stdio_delete)
+    core = MCPCore(registry=registry, config=MCPConfig())
+
+    send_in, recv_in = anyio.create_memory_object_stream[bytes](16)
+    outbound: list[dict[str, Any]] = []
+    call_done = anyio.Event()
+
+    async def _stdout(payload: bytes) -> None:
+        frame = decode_json(payload)
+        outbound.append(frame)
+        if frame.get("method") == "elicitation/create":
+            await send_in.send(
+                encode_json_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "result": {"action": "accept", "content": {"confirm": True}},
+                    }
+                )
+                + b"\n"
+            )
+        elif frame.get("id") == 2:
+            call_done.set()
+
+    async def _stdin_iter() -> Any:
+        async with recv_in:
+            async for item in recv_in:
+                yield item
+
+    async def _run_stdio() -> None:
+        await run_stdio_server(core, stdin=_stdin_iter(), stdout=_stdout)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_run_stdio)
+        await send_in.send(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"elicitation": {"form": {}}},
+                    },
+                }
+            )
+            + b"\n"
+        )
+        await send_in.send(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "stdio_delete", "arguments": {"item_id": "row-42"}},
+                }
+            )
+            + b"\n"
+        )
+        with anyio.fail_after(5.0):
+            await call_done.wait()
+        await send_in.aclose()
+
+    assert executed == ["row-42"]
+    final_frames = [frame for frame in outbound if frame.get("id") == 2]
+    assert len(final_frames) == 1
+    assert final_frames[0]["result"]["content"][0]["text"] == "deleted:row-42:False"
+    await core.aclose()
