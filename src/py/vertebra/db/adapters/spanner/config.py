@@ -260,13 +260,27 @@ class SpannerConfig(BaseDatabaseConfig, frozen=True, gc=False):
         return cls.from_dsn(url, **overrides)
 
     def pool_key(self) -> tuple[Any, ...]:
-        """Return the canonical shared-pool fingerprint tuple."""
-        return (
+        """Return the canonical shared-pool fingerprint tuple.
+
+        Includes the identity of any attached ``token_cache`` so configurations backed by
+        distinct credentials never share one pooled driver.
+        """
+        base_key: tuple[Any, ...] = (
             "spanner",
             self.database_uri,
             self.database_role or "",
             self.dialect,
             self.endpoint,
+        )
+        if self.token_cache is None:
+            return base_key
+        return (
+            *base_key,
+            (
+                getattr(self.token_cache, "principal", None),
+                getattr(self.token_cache, "target_service_account", None),
+                id(self.token_cache),
+            ),
         )
 
     def effective_project_id(self) -> str:

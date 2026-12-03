@@ -129,8 +129,14 @@ class _FakeSpannerQueueExecutor:
             if "DELETE FROM VERTEBRA_QUEUE_JOBS" in q:
                 shard_id, task_id = int(params[0]), str(params[1])
                 expected_attempt = int(params[2]) if len(params) >= 3 else None
+                expected_consumer = str(params[3]) if len(params) >= 4 else None
                 job = self._jobs.get((shard_id, task_id))
-                if job is not None and (expected_attempt is None or int(job.get("attempt", 0)) == expected_attempt):
+                if (
+                    job is not None
+                    and ("STATUS = 'RUNNING'" not in q or job.get("status") == "running")
+                    and (expected_attempt is None or int(job.get("attempt", 0)) == expected_attempt)
+                    and (expected_consumer is None or str(job.get("consumer_name") or "") == expected_consumer)
+                ):
                     del self._jobs[(shard_id, task_id)]
                     return 1
                 return 0
@@ -138,8 +144,14 @@ class _FakeSpannerQueueExecutor:
             if "SET STATUS = 'ACKED'" in q:
                 shard_id, task_id = int(params[0]), str(params[1])
                 expected_attempt = int(params[2]) if len(params) >= 3 else None
+                expected_consumer = str(params[3]) if len(params) >= 4 else None
                 job = self._jobs.get((shard_id, task_id))
-                if job is not None and (expected_attempt is None or int(job.get("attempt", 0)) == expected_attempt):
+                if (
+                    job is not None
+                    and ("STATUS = 'RUNNING'" not in q or job.get("status") == "running")
+                    and (expected_attempt is None or int(job.get("attempt", 0)) == expected_attempt)
+                    and (expected_consumer is None or str(job.get("consumer_name") or "") == expected_consumer)
+                ):
                     job["status"] = "acked"
                     job["locked_until"] = None
                     return 1
@@ -207,20 +219,28 @@ class _FakeSpannerQueueExecutor:
                 return 0
 
             if "UPDATE VERTEBRA_QUEUE_JOBS" in q:
-                status, attempt, sched, locked, handle, shard_id, task_id = params
+                status, attempt, sched, locked, handle, shard_id, task_id = params[:7]
                 key = (int(shard_id), str(task_id))
-                if key in self._jobs:
-                    self._jobs[key].update(
-                        {
-                            "status": status,
-                            "attempt": attempt,
-                            "scheduled_at": sched,
-                            "locked_until": locked,
-                            "receipt_handle": handle,
-                        }
-                    )
-                    return 1
-                return 0
+                job = self._jobs.get(key)
+                if job is None:
+                    return 0
+                if "STATUS = 'RUNNING'" in q and job.get("status") != "running":
+                    return 0
+                if len(params) >= 8 and int(job.get("attempt", 0)) != int(params[7]):
+                    return 0
+                if len(params) >= 9 and str(job.get("consumer_name") or "") != str(params[8]):
+                    return 0
+                updates: dict[str, Any] = {
+                    "status": status,
+                    "attempt": attempt,
+                    "scheduled_at": sched,
+                    "locked_until": locked,
+                    "receipt_handle": handle,
+                }
+                if "CONSUMER_NAME = NULL" in q:
+                    updates["consumer_name"] = None
+                job.update(updates)
+                return 1
 
             return 0
 
@@ -2538,3 +2558,54 @@ async def test_spanner_queue_stores_release_returns_the_attempt_and_fences_on_wo
         assert sync_params["worker_id"] == "w-1"
         assert async_params["released_attempt"] == 0
         assert async_params["worker_id"] == "w-1"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_executor_release_and_nack_fence_on_running_attempt_and_consumer(
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """Verify SpannerQueueBackend executor release/nack fence on status/attempt/consumer_name and clear consumer_name."""
+
+    class _RecordingSpannerExecutor(_FakeSpannerQueueExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.executed: list[tuple[str, tuple[Any, ...]]] = []
+
+        async def execute(self, query: str, *params: Any) -> int:
+            self.executed.append((query, params))
+            return await super().execute(query, *params)
+
+    executor = _RecordingSpannerExecutor()
+    url = (
+        "spangres://projects/p/instances/i/databases/d"
+        if dialect == "spangres"
+        else "spanner://projects/p/instances/i/databases/d"
+    )
+    worker_a = SpannerQueueBackend(QueueConfig(backend_url=url), executor=executor, dialect=dialect)
+    worker_b = SpannerQueueBackend(QueueConfig(backend_url=url), executor=executor, dialect=dialect)
+    assert worker_a.claim_id != worker_b.claim_id
+
+    await worker_a.enqueue(TaskEnvelope(task_id="sp-exec-1", task_name="work", lane="io", max_retries=3))
+    claimed_a = (await worker_a.dequeue(["io"], batch_size=1))[0]
+
+    assert await worker_b.release(claimed_a) is False
+    assert await worker_a.release(claimed_a) is True
+    release_sql, _release_params = executor.executed[-1]
+    assert "status = 'running'" in release_sql
+    assert "consumer_name = NULL" in release_sql
+    assert "consumer_name =" in release_sql
+
+    shard_id = worker_a.compute_shard_id("sp-exec-1", worker_a.shard_count)
+    assert executor._jobs[(shard_id, "sp-exec-1")]["consumer_name"] is None
+
+    claimed_b = (await worker_b.dequeue(["io"], batch_size=1))[0]
+    assert claimed_b.attempt == claimed_a.attempt
+    assert await worker_a.ack(claimed_a) is False
+    assert await worker_a.nack(claimed_a, error="stale", delay_seconds=0.0) is None
+
+    await worker_b.nack(claimed_b, error="retry", delay_seconds=0.0)
+    nack_sql, _nack_params = executor.executed[-1]
+    assert "status = 'running'" in nack_sql
+    assert "consumer_name = NULL" in nack_sql
+    assert executor._jobs[(shard_id, "sp-exec-1")]["consumer_name"] is None

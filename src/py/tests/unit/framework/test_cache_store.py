@@ -615,15 +615,15 @@ async def test_shm_url_query_params_kwarg_overrides_and_cross_attach() -> None:
 
 
 @pytest.mark.parametrize(
-    ("requested", "expect_warning"),
+    ("max_value_bytes", "expect_warning"),
     [
-        pytest.param({"max_value_bytes": 16_384}, True, id="explicit-limit-above-existing-segment"),
-        pytest.param({"max_value_bytes": 512}, False, id="explicit-limit-below-existing-segment"),
-        pytest.param({}, False, id="default-limit"),
+        pytest.param(16_384, True, id="explicit-limit-above-existing-segment"),
+        pytest.param(512, False, id="explicit-limit-below-existing-segment"),
+        pytest.param(None, False, id="default-limit"),
     ],
 )
 def test_shm_attach_warns_when_existing_segment_limit_is_below_the_requested_one(
-    requested: dict[str, int],
+    max_value_bytes: int | None,
     expect_warning: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -632,7 +632,11 @@ def test_shm_attach_warns_when_existing_segment_limit_is_below_the_requested_one
         creator = SyncCacheStore(f"shm://{segment}", max_value_bytes=856)
         try:
             with caplog.at_level("WARNING", logger="vertebra.cache._sync"):
-                attacher = SyncCacheStore(f"shm://{segment}", **requested)
+                attacher = (
+                    SyncCacheStore(f"shm://{segment}")
+                    if max_value_bytes is None
+                    else SyncCacheStore(f"shm://{segment}", max_value_bytes=max_value_bytes)
+                )
             try:
                 warned = [
                     record for record in caplog.records if "already exists with max_value_bytes=856" in record.message

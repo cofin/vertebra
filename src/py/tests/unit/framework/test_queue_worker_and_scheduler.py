@@ -1164,3 +1164,81 @@ async def test_worker_runner_on_drain_failure_still_runs_later_hooks_and_waits_f
 
     assert events[:3] == ["job_waiting", "backend_on_drain", "runner_on_drain"]
     assert "job_done" in events
+
+
+@pytest.mark.anyio
+async def test_worker_runner_concurrent_stop_waits_for_running_on_drain_hook() -> None:
+    """Verify a second concurrent stop() call awaits the in-flight drain hook instead of returning early."""
+    hook_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+    events: list[str] = []
+
+    async def slow_on_drain() -> None:
+        events.append("hook_start")
+        hook_started.set()
+        await allow_finish.wait()
+        events.append("hook_done")
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1, drain_timeout_s=2.0),),
+        queue_service=QueueService(backend=_MinimalQueueBackend(), config=QueueConfig(on_drain=slow_on_drain)),
+    )
+
+    stop_first = asyncio.create_task(runner.stop())
+    await hook_started.wait()
+    stop_second = asyncio.create_task(runner.stop())
+    await asyncio.sleep(0.02)
+    assert not stop_second.done()
+
+    allow_finish.set()
+    await asyncio.gather(stop_first, stop_second)
+    assert events == ["hook_start", "hook_done"]
+
+
+@pytest.mark.anyio
+async def test_worker_runner_stop_times_out_hanging_on_drain_hook() -> None:
+    """Verify stop() bounds a hung on_drain hook to the lane drain timeout."""
+    never = asyncio.Event()
+
+    async def hanging_on_drain() -> None:
+        await never.wait()
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1, drain_timeout_s=0.05),),
+        queue_service=QueueService(backend=_MinimalQueueBackend(), config=QueueConfig(on_drain=hanging_on_drain)),
+    )
+
+    started = time.monotonic()
+    await asyncio.wait_for(runner.stop(), timeout=1.0)
+    assert (time.monotonic() - started) < 0.8
+
+
+@pytest.mark.anyio
+async def test_queue_service_cancellation_releases_claim_and_marks_outcome_cancelled() -> None:
+    """Verify cancelling an executing task releases the backend claim and records cancelled status."""
+    backend = MemoryQueueBackend()
+    queue_service = QueueService(backend=backend)
+    started = asyncio.Event()
+
+    @task(lane="io")
+    async def blocking_job() -> str:
+        started.set()
+        await asyncio.sleep(10.0)
+        return "done"
+
+    queue_service.register(blocking_job)
+    await queue_service.enqueue("blocking_job")
+    claimed = (await backend.dequeue(["io"], batch_size=1))[0]
+
+    outcome = queue_service.new_envelope_outcome()
+    exec_task = asyncio.create_task(queue_service.process_envelope_with_outcome(claimed, outcome=outcome))
+    await started.wait()
+    exec_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await exec_task
+
+    assert outcome.status == "cancelled"
+    reclaimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(reclaimed) == 1
+    assert reclaimed[0].task_id == claimed.task_id
+    assert reclaimed[0].attempt == 1

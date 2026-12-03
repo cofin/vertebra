@@ -41,14 +41,15 @@ _NON_FACTORY_ATTRS: tuple[str, ...] = ("handler_index", "__rsgi__", "__asgi__", 
 
 
 def is_app_factory(target: Any) -> bool:
-    """Return True when ``target`` is a safe zero-argument synchronous application factory.
+    """Return True when ``target`` is a safe zero-parameter synchronous application factory.
 
     Rejects application instances (including ``Vertebra`` and protocol callables exposing
     ``handler_index``, ``__rsgi__``, ``__asgi__``, ``asgi_app``, or ``wsgi_app``), classes,
     callable object instances, coroutine functions, generator or async-generator functions,
-    callables accepting ``*args``, and callables with any required positional or keyword-only
-    parameter. Accepts synchronous functions, bound methods, and ``functools.partial``
-    wrappers over them when ``inspect.signature(target).bind()`` succeeds.
+    and any callable that declares parameters (including defaulted parameters, ``*args``, or
+    ``**kwargs``). Callables with optional parameters must be invoked explicitly using
+    ``module:factory()`` syntax. Accepts synchronous zero-parameter functions, bound methods,
+    and ``functools.partial`` wrappers with zero remaining unbound parameters.
     """
     if target is None or isinstance(target, type):
         return False
@@ -82,14 +83,7 @@ def is_app_factory(target: Any) -> bool:
     except (TypeError, ValueError):
         return False
 
-    if any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values()):
-        return False
-
-    try:
-        sig.bind()
-    except TypeError:
-        return False
-    return True
+    return len(sig.parameters) == 0
 
 
 def resolve_app(app_path: str) -> tuple[Any, bool]:

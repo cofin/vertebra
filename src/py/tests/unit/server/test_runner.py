@@ -2476,3 +2476,23 @@ def test_request_from_parts_preserves_explicit_request_id(explicit_id: int) -> N
     """Explicit ``request_id`` values, including ``0``, are preserved verbatim."""
     req = Request.from_parts("GET", "/explicit", request_id=explicit_id)
     assert req.request_id == explicit_id
+
+
+def test_request_state_preserved_when_request_collected_in_external_cycle() -> None:
+    """Collecting a Request held by an external cycle must not wipe a caller-held state dictionary."""
+
+    class _CycleHolder:
+        def __init__(self, request: Request) -> None:
+            self.request = request
+            self.self_ref: _CycleHolder | None = self
+
+    req = Request.from_parts("GET", "/external-cycle")
+    state = req.state
+    state["token"] = "keep-me"
+    ref = weakref.ref(req)
+    holder = _CycleHolder(req)
+    del req, holder
+    gc.collect()
+
+    assert ref() is None
+    assert state == {"token": "keep-me"}

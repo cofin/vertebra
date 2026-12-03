@@ -6848,6 +6848,7 @@ dependencies = [
  "arrow-schema",
  "cbc",
  "chrono",
+ "hmac 0.13.0",
  "oracledb",
  "pbkdf2",
  "pyo3",
@@ -6862,6 +6863,7 @@ dependencies = [
  "url",
  "vertebra-core",
  "vertebra-db",
+ "zeroize",
  "zip",
 ]
 

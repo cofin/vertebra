@@ -388,7 +388,7 @@ class MCPCore:
 
     async def aclose(self) -> None:
         """Release owned cache stores and cancel active background task runs."""
-        self._cancel_pending_server_requests(reason="MCPCore closing")
+        self.cancel_pending_server_requests(reason="MCPCore closing")
         for stream_id, dispatch_run in list(self._dispatch_runs.items()):
             dispatch_run.cancel()
             self._dispatch_runs.pop(stream_id, None)
@@ -668,7 +668,7 @@ class MCPCore:
 
     def close_session_stream(self, stream_id: str) -> None:
         """Close a session's notification streams and stop targeting it."""
-        self._cancel_pending_server_requests(stream_id, reason="Session closed")
+        self.cancel_pending_server_requests(stream_id, reason="Session closed")
         self._session_streams.discard(stream_id)
         self.stream_broker.close_session(stream_id)
 
@@ -685,10 +685,10 @@ class MCPCore:
             ``True`` when the response matched an active pending request for ``session_id``
             and the caller's owner key; ``False`` otherwise.
         """
-        if not session_id or not self._is_jsonrpc_response(payload):
+        if not session_id or not self.is_jsonrpc_response(payload):
             return False
         req_id = cast("str | int", payload["id"])
-        caller_owner = self._caller_owner(context)
+        caller_owner = self.caller_owner(context)
         with self._pending_server_requests_lock:
             pending = self._pending_server_requests.get((session_id, req_id))
             if pending is None or pending.owner_id != caller_owner:
@@ -702,7 +702,7 @@ class MCPCore:
         return True
 
     @staticmethod
-    def _is_jsonrpc_response(payload: Any) -> bool:
+    def is_jsonrpc_response(payload: Any) -> bool:
         """Return ``True`` when ``payload`` is a JSON-RPC 2.0 client response envelope."""
         if not isinstance(payload, Mapping):
             return False
@@ -713,7 +713,7 @@ class MCPCore:
             return False
         return "result" in payload or "error" in payload
 
-    def _cancel_pending_server_requests(
+    def cancel_pending_server_requests(
         self,
         session_id: str | None = None,
         *,
@@ -972,7 +972,7 @@ class MCPCore:
         if stateless and req.method in CACHEABLE_METHODS and not req.is_notification:
             page_key = self._page_key(req.method, req.params, context)
             if page_key is not None and (cached := self._pages.get(page_key)) is not None:
-                context.metadata["mcp_response_etag"] = page_etag(cached, self._caller_owner(context))
+                context.metadata["mcp_response_etag"] = page_etag(cached, self.caller_owner(context))
                 return {"jsonrpc": "2.0", "id": req.id, "result": msgspec.Raw(cached.body)}
         router = self._extension_router if binding is not None else self.router
         req_params = req.params
@@ -1024,7 +1024,7 @@ class MCPCore:
             if req.method in CACHEABLE_METHODS:
                 body = encode_json_bytes(payload)
                 page = self._pages.put(page_key, body) if page_key is not None else CatalogPage.from_body(body)
-                context.metadata["mcp_response_etag"] = page_etag(page, self._caller_owner(context))
+                context.metadata["mcp_response_etag"] = page_etag(page, self.caller_owner(context))
                 result["result"] = msgspec.Raw(body)
             else:
                 result["result"] = payload
@@ -1221,7 +1221,7 @@ class MCPCore:
                     code=INVALID_PARAMS,
                     message="Missing Mcp-Session-Id header",
                 )
-            owner = self._caller_owner(context)
+            owner = self.caller_owner(context)
             if header_version is not None:
                 active_session = await self.session_store.get(session_id, owner)
                 if active_session is not None and active_session.protocol_version != header_version:
@@ -1259,7 +1259,7 @@ class MCPCore:
             return self._jsonrpc_http_error(status=400, code=PARSE_ERROR, message="Parse error: invalid JSON")
 
         body_type = type(decoded_body)
-        if body_type is dict and self._is_jsonrpc_response(decoded_body):
+        if body_type is dict and self.is_jsonrpc_response(decoded_body):
             return await self._handle_client_response_post(decoded_body, lower_headers, context)
         if body_type is list:
             frame_kind, frame_method, frame_id = 2, None, None
@@ -1320,7 +1320,7 @@ class MCPCore:
 
         session: MCPSession | None = None
         if not preliminary.stateless and session_id is not None and frame_method != "initialize":
-            session = await self.session_store.get(session_id, self._caller_owner(context))
+            session = await self.session_store.get(session_id, self.caller_owner(context))
             if session is None:
                 return self._jsonrpc_http_error(
                     status=404,
@@ -1462,7 +1462,7 @@ class MCPCore:
         if cacheable_frame and negotiated.stateless and frame_kind == 1 and if_none_match:
             cached = self._cached_page(cast("str", frame_method), params, context)
             if cached is not None:
-                cached_etag = page_etag(cached, self._caller_owner(context))
+                cached_etag = page_etag(cached, self.caller_owner(context))
                 if self._match_etag(if_none_match, cached_etag):
                     return MCPHttpResponse(
                         status=304, headers={"ETag": cached_etag, "MCP-Protocol-Version": negotiated.version}
@@ -1647,7 +1647,7 @@ class MCPCore:
                 body=b"Not Acceptable: text/event-stream required",
             )
 
-        owner_id = self._caller_owner(context)
+        owner_id = self.caller_owner(context)
         session: MCPSession | None = None
         if session_id is not None:
             session = await self.session_store.get(session_id, owner_id)
@@ -1697,7 +1697,7 @@ class MCPCore:
         current_etag: str | None,
     ) -> MCPHttpResponse:
         broker = self.stream_broker
-        owner_id = self._caller_owner(context)
+        owner_id = self.caller_owner(context)
         stream_id = f"req-{secrets.token_hex(12)}"
         broker.open_topic(stream_id, owner_id=owner_id)
 
@@ -1804,7 +1804,7 @@ class MCPCore:
                 code=INVALID_PARAMS,
                 message="Missing Mcp-Session-Id header",
             )
-        session = await self.session_store.get(session_id, self._caller_owner(context))
+        session = await self.session_store.get(session_id, self.caller_owner(context))
         if session is None:
             return self._jsonrpc_http_error(
                 status=404,
@@ -1834,7 +1834,7 @@ class MCPCore:
     ) -> MCPHttpResponse:
         """Dispatch a stateful POST, upgrading to an SSE stream only when a server-initiated request fires."""
         broker = self.stream_broker
-        owner_id = self._caller_owner(context)
+        owner_id = self.caller_owner(context)
         loop = asyncio.get_running_loop()
         upgrade_future: asyncio.Future[MCPHttpResponse] = loop.create_future()
         stream_id_holder: list[str] = []
@@ -2076,7 +2076,7 @@ class MCPCore:
                 acknowledged["resourceSubscriptions"] = resource_uris
 
         stream_id = f"listen-{secrets.token_hex(12)}"
-        owner_id = self._caller_owner(context)
+        owner_id = self.caller_owner(context)
         first = self._make_sse_frame(
             {
                 "jsonrpc": "2.0",
@@ -2361,7 +2361,7 @@ class MCPCore:
 
         try:
             session = await self.session_store.create(
-                owner_id=self._caller_owner(context),
+                owner_id=self.caller_owner(context),
                 protocol_version=negotiated_version,
                 client_capabilities=client_caps,
                 client_info=client_info,
@@ -2413,7 +2413,7 @@ class MCPCore:
             if isinstance(session_id, str) and session_id:
                 await self.session_store.update(
                     session_id,
-                    self._caller_owner(context),
+                    self.caller_owner(context),
                     log_level=typed_level,
                 )
         return {}
@@ -2740,8 +2740,6 @@ class MCPCore:
                 if self._is_confirmation_continuation(continuation_outcome):
                     self._verify_confirmation_continuation(continuation_outcome, tool_name, arguments, caller)
                     confirmed_via_continuation = True
-                    if caller is not None:
-                        caller.metadata.pop(CONTINUATION_CONTEXT_KEY, None)
                 else:
                     resumed_continuation = continuation_outcome
 
@@ -2752,13 +2750,16 @@ class MCPCore:
                 if has_explicit_token or not self._client_supports_form_elicitation(caller):
                     self._require_confirmation(tool_name, call_id, arguments, meta, caller)
                 elif stateless or not self._has_stateful_request_channel(caller):
-                    return self._issue_confirmation_continuation("tools/call", params, caller, tool_name, arguments)
+                    if not allow_continuation:
+                        self._require_confirmation(tool_name, call_id, arguments, meta, caller)
+                    else:
+                        return self._issue_confirmation_continuation("tools/call", params, caller, tool_name, arguments)
                 else:
                     await self._request_stateful_confirmation(
                         tool_name,
                         arguments,
                         caller,
-                        timeout_s=target_tool.timeout_seconds,
+                        timeout_s=self.config.confirmation_timeout_seconds,
                     )
 
         if stateless and caller is not None and allow_background and self.config.task_promoter is not None:
@@ -2789,9 +2790,12 @@ class MCPCore:
                 {"task": {"taskId": task.task_id, "status": task.status, "pollInterval": task.poll_interval_ms}},
             )
 
+        exec_ctx = self._context_with_continuation(caller, resumed_continuation)
         with self.telemetry.span_tool(tool_name, call_id):
             try:
-                raw_result = await target_tool.call(arguments, context=caller)
+                raw_result = await self._invoke_with_context(
+                    target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
+                )
                 rounds = 0
                 while isinstance(raw_result, MCPInputRequired):
                     if not allow_continuation:
@@ -2807,12 +2811,15 @@ class MCPCore:
                                     message="Exceeded maximum stateful MCP input request rounds",
                                 )
                             )
-                        await self._fulfill_stateful_input_requests(
+                        fulfilled = await self._fulfill_stateful_input_requests(
                             caller,
                             raw_result,
-                            timeout_s=target_tool.timeout_seconds,
+                            timeout_s=self.config.confirmation_timeout_seconds,
                         )
-                        raw_result = await target_tool.call(arguments, context=caller)
+                        exec_ctx = self._context_with_continuation(caller, fulfilled)
+                        raw_result = await self._invoke_with_context(
+                            target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
+                        )
                         continue
                     return self._issue_continuation("tools/call", params, caller, raw_result)
                 result = self._format_tool_output(raw_result, is_error=False)
@@ -2847,7 +2854,7 @@ class MCPCore:
         context: AgentContext | None,
     ) -> TaskRecord:
         """Schedule a tool that the calling operation has already authorized."""
-        owner_id = self._caller_owner(context)
+        owner_id = self.caller_owner(context)
         task_context = (context or AgentContext()).fork()
         session_id = task_context.metadata.get("mcp_session_id")
         task = await self.task_store.create(
@@ -2922,12 +2929,51 @@ class MCPCore:
         finally:
             reset_agent_context(token)
 
+    @staticmethod
+    def _context_with_continuation(
+        context: AgentContext | None,
+        continuation: MCPStepContinuation | None,
+    ) -> AgentContext | None:
+        """Return a request-local context copy carrying ``continuation`` without mutating ``context``."""
+        if continuation is None or context is None:
+            return context
+        forked = context.fork()
+        forked.metadata[CONTINUATION_CONTEXT_KEY] = continuation
+        return forked
+
+    async def _invoke_with_context(
+        self,
+        fn: Callable[..., Any],
+        exec_ctx: AgentContext | None,
+        caller: AgentContext | None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Invoke a resource reader or prompt getter with ``exec_ctx`` bound as the active context."""
+        if exec_ctx is not None and exec_ctx is not caller:
+            token = bind_agent_context(exec_ctx)
+            try:
+                value = fn(*args, **kwargs)
+                if inspect.isawaitable(value):
+                    value = await value
+                return value
+            finally:
+                reset_agent_context(token)
+        value = fn(*args, **kwargs)
+        if inspect.isawaitable(value):
+            value = await value
+        return value
+
     def _get_continuation_manager(self, *, create_ephemeral: bool = False) -> MRTRManager | None:
         if self.config.continuation is not None:
             return self.config.continuation
         if not create_ephemeral:
             return self._ephemeral_continuation
         if self._ephemeral_continuation is None:
+            logger.warning(
+                "Using process-local ephemeral MCP continuation manager; multi-worker deployments "
+                "require MCPConfig.continuation with a shared key and store"
+            )
             self._ephemeral_continuation = MRTRManager()
         return self._ephemeral_continuation
 
@@ -2939,14 +2985,18 @@ class MCPCore:
             return False
         return "form" in support or not support
 
-    @staticmethod
-    def _has_stateful_request_channel(context: AgentContext | None) -> bool:
+    def _has_stateful_request_channel(self, context: AgentContext | None) -> bool:
         if context is None:
             return False
         if callable(context.metadata.get("mcp_server_request_sender")):
             return True
         session_id = context.metadata.get("mcp_session_id") or context.session_id
-        return isinstance(session_id, str) and bool(session_id)
+        if not isinstance(session_id, str) or not session_id:
+            return False
+        has_subscribers = getattr(self.stream_broker, "has_subscribers", None)
+        if callable(has_subscribers):
+            return bool(has_subscribers(session_id))
+        return False
 
     @staticmethod
     def _arguments_digest(arguments: Mapping[str, Any]) -> str:
@@ -2974,6 +3024,7 @@ class MCPCore:
                             "description": f"Approve running '{tool_name}'",
                         }
                     },
+                    "required": ["confirm"],
                 },
             },
         )
@@ -3000,7 +3051,7 @@ class MCPCore:
                 _CONFIRMATION_STATE_KEY: {
                     "tool": tool_name,
                     "arguments_digest": self._arguments_digest(arguments),
-                    "owner": self._caller_owner(context),
+                    "owner": self.caller_owner(context),
                 }
             },
         )
@@ -3018,7 +3069,7 @@ class MCPCore:
             not isinstance(raw_state, Mapping)
             or raw_state.get("tool") != tool_name
             or raw_state.get("arguments_digest") != self._arguments_digest(arguments)
-            or raw_state.get("owner") != self._caller_owner(context)
+            or raw_state.get("owner") != self.caller_owner(context)
         ):
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message="MCP requestState is invalid, expired, or already used")
@@ -3030,10 +3081,10 @@ class MCPCore:
     def _assert_confirmation_accepted(tool_name: str, response: Any) -> None:
         action = response.get("action") if isinstance(response, Mapping) else None
         content = response.get("content") if isinstance(response, Mapping) else None
-        explicitly_false = isinstance(content, Mapping) and content.get("confirm") is False
-        if action == "accept" and not explicitly_false:
+        confirmed = isinstance(content, Mapping) and content.get("confirm") is True
+        if action == "accept" and confirmed:
             return
-        reason_action = "decline" if explicitly_false else str(action or "decline")
+        reason_action = "decline" if action == "accept" else str(action or "decline")
         raise JSONRPCException(
             JSONRPCError(
                 code=CONFIRMATION_REQUIRED,
@@ -3086,9 +3137,7 @@ class MCPCore:
                 timeout_s=timeout_s,
             )
             received[name] = _check_response(input_req, raw_response)
-        continuation = MCPStepContinuation(state=requested.state, input_responses=received)
-        context.metadata[CONTINUATION_CONTEXT_KEY] = continuation
-        return continuation
+        return MCPStepContinuation(state=requested.state, input_responses=received)
 
     async def _send_server_request(
         self,
@@ -3109,7 +3158,7 @@ class MCPCore:
             running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
-        pending = _PendingServerRequest(owner_id=self._caller_owner(context), loop=running_loop)
+        pending = _PendingServerRequest(owner_id=self.caller_owner(context), loop=running_loop)
         key: tuple[str, str | int] = (session_id, server_req_id)
         with self._pending_server_requests_lock:
             self._pending_server_requests[key] = pending
@@ -3171,8 +3220,6 @@ class MCPCore:
         continuation = manager.consume(method, params, context, self._client_capabilities(context))
         if isinstance(continuation, MCPInputRequired):
             return self._issue_continuation(method, params, context, continuation)
-        if continuation is not None:
-            context.metadata[CONTINUATION_CONTEXT_KEY] = continuation
         return continuation
 
     def _issue_continuation(
@@ -3334,13 +3381,15 @@ class MCPCore:
             stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
             res_entry = self.registry.get_resource(uri)
             if res_entry is not None:
-                if isinstance(next_round := self._consume_continuation("resources/read", params, caller), dict):
-                    return next_round
+                resumed = self._consume_continuation("resources/read", params, caller)
+                if isinstance(resumed, dict):
+                    return resumed
+                exec_ctx = self._context_with_continuation(
+                    caller, resumed if isinstance(resumed, MCPStepContinuation) else None
+                )
                 res_val: Any = ""
                 if res_entry.reader is not None:
-                    res_val = res_entry.reader()
-                    if inspect.isawaitable(res_val):
-                        res_val = await res_val
+                    res_val = await self._invoke_with_context(res_entry.reader, exec_ctx, caller)
                     rounds = 0
                     while isinstance(res_val, MCPInputRequired):
                         if not stateless and self._has_stateful_request_channel(caller) and res_val.input_requests:
@@ -3352,10 +3401,11 @@ class MCPCore:
                                         message="Exceeded maximum stateful MCP input request rounds",
                                     )
                                 )
-                            await self._fulfill_stateful_input_requests(caller, res_val)
-                            res_val = res_entry.reader()
-                            if inspect.isawaitable(res_val):
-                                res_val = await res_val
+                            fulfilled = await self._fulfill_stateful_input_requests(
+                                caller, res_val, timeout_s=self.config.confirmation_timeout_seconds
+                            )
+                            exec_ctx = self._context_with_continuation(caller, fulfilled)
+                            res_val = await self._invoke_with_context(res_entry.reader, exec_ctx, caller)
                             continue
                         return self._issue_continuation("resources/read", params, caller, res_val)
                 item: dict[str, Any] = {
@@ -3369,14 +3419,16 @@ class MCPCore:
 
             matched = self.registry.match_resource_template(uri)
             if matched is not None:
-                if isinstance(next_round := self._consume_continuation("resources/read", params, caller), dict):
-                    return next_round
+                resumed_tmpl = self._consume_continuation("resources/read", params, caller)
+                if isinstance(resumed_tmpl, dict):
+                    return resumed_tmpl
+                exec_ctx = self._context_with_continuation(
+                    caller, resumed_tmpl if isinstance(resumed_tmpl, MCPStepContinuation) else None
+                )
                 tmpl, variables = matched
                 res_val = ""
                 if tmpl.reader is not None:
-                    res_val = tmpl.reader(**variables)
-                    if inspect.isawaitable(res_val):
-                        res_val = await res_val
+                    res_val = await self._invoke_with_context(tmpl.reader, exec_ctx, caller, **variables)
                     rounds = 0
                     while isinstance(res_val, MCPInputRequired):
                         if not stateless and self._has_stateful_request_channel(caller) and res_val.input_requests:
@@ -3388,10 +3440,11 @@ class MCPCore:
                                         message="Exceeded maximum stateful MCP input request rounds",
                                     )
                                 )
-                            await self._fulfill_stateful_input_requests(caller, res_val)
-                            res_val = tmpl.reader(**variables)
-                            if inspect.isawaitable(res_val):
-                                res_val = await res_val
+                            fulfilled = await self._fulfill_stateful_input_requests(
+                                caller, res_val, timeout_s=self.config.confirmation_timeout_seconds
+                            )
+                            exec_ctx = self._context_with_continuation(caller, fulfilled)
+                            res_val = await self._invoke_with_context(tmpl.reader, exec_ctx, caller, **variables)
                             continue
                         return self._issue_continuation("resources/read", params, caller, res_val)
                 tmpl_item: dict[str, Any] = {
@@ -3418,7 +3471,7 @@ class MCPCore:
         return {"text": value if isinstance(value, str) else str(value)}
 
     async def _require_initialized_session(self, context: Any) -> tuple[MCPSession, str | None]:
-        owner_id = self._caller_owner(context)
+        owner_id = self.caller_owner(context)
         session_id = None
         if isinstance(context, AgentContext):
             raw_sid = context.metadata.get("mcp_session_id") or context.session_id
@@ -3558,13 +3611,15 @@ class MCPCore:
 
             caller = context if isinstance(context, AgentContext) else current_agent_context()
             stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
-            if isinstance(next_round := self._consume_continuation("prompts/get", params, caller), dict):
-                return next_round
+            resumed_prompt = self._consume_continuation("prompts/get", params, caller)
+            if isinstance(resumed_prompt, dict):
+                return resumed_prompt
+            exec_ctx = self._context_with_continuation(
+                caller, resumed_prompt if isinstance(resumed_prompt, MCPStepContinuation) else None
+            )
             messages: list[dict[str, Any]] = []
             if prompt_entry.getter is not None:
-                raw_messages = prompt_entry.getter(**arguments)
-                if inspect.isawaitable(raw_messages):
-                    raw_messages = await raw_messages
+                raw_messages = await self._invoke_with_context(prompt_entry.getter, exec_ctx, caller, **arguments)
                 rounds = 0
                 while isinstance(raw_messages, MCPInputRequired):
                     if not stateless and self._has_stateful_request_channel(caller) and raw_messages.input_requests:
@@ -3576,10 +3631,13 @@ class MCPCore:
                                     message="Exceeded maximum stateful MCP input request rounds",
                                 )
                             )
-                        await self._fulfill_stateful_input_requests(caller, raw_messages)
-                        raw_messages = prompt_entry.getter(**arguments)
-                        if inspect.isawaitable(raw_messages):
-                            raw_messages = await raw_messages
+                        fulfilled = await self._fulfill_stateful_input_requests(
+                            caller, raw_messages, timeout_s=self.config.confirmation_timeout_seconds
+                        )
+                        exec_ctx = self._context_with_continuation(caller, fulfilled)
+                        raw_messages = await self._invoke_with_context(
+                            prompt_entry.getter, exec_ctx, caller, **arguments
+                        )
                         continue
                     return self._issue_continuation("prompts/get", params, caller, raw_messages)
                 for m in raw_messages:
@@ -3732,7 +3790,7 @@ class MCPCore:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
         return self._with_meta("resources/directory/read", {"files": files}, context=context)
 
-    def _caller_owner(self, context: Any) -> str | None:
+    def caller_owner(self, context: Any) -> str | None:
         if context is not None and getattr(context, "identity", None) is not None:
             key = context.identity.owner_key()
             return str(key) if key is not None else None
@@ -3747,7 +3805,7 @@ class MCPCore:
         context: Any,
     ) -> None:
         """Raise unless the call carries a ticket approved for this tool, caller, and arguments."""
-        owner_id = self._caller_owner(context)
+        owner_id = self.caller_owner(context)
         token = meta.get(CONFIRMATION_TOKEN_META_KEY) if isinstance(meta, Mapping) else None
         if self.confirmation_gate.consume_call_approval(
             token if isinstance(token, str) else None,
@@ -3779,7 +3837,7 @@ class MCPCore:
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
         try:
-            task = await self.task_store.get(str(task_id), self._caller_owner(context))
+            task = await self.task_store.get(str(task_id), self.caller_owner(context))
             return self._with_meta("tasks/get", {"task": self._task_to_dict(task)})
         except TaskLookupError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -3793,7 +3851,7 @@ class MCPCore:
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
         try:
-            task = await self.task_store.submit_input(str(task_id), self._caller_owner(context), inputs)
+            task = await self.task_store.submit_input(str(task_id), self.caller_owner(context), inputs)
             return self._with_meta("tasks/update", {"task": self._task_to_dict(task)})
         except (TaskLookupError, TaskStateError) as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -3807,7 +3865,7 @@ class MCPCore:
         if not task_id:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing 'taskId'"))
         try:
-            task, changed = await self.task_store.cancel_if_active(str(task_id), self._caller_owner(context), reason)
+            task, changed = await self.task_store.cancel_if_active(str(task_id), self.caller_owner(context), reason)
             if changed:
                 self.cancel_task_execution(str(task_id), reason)
             return self._with_meta("tasks/cancel", {"task": self._task_to_dict(task)})
@@ -3848,7 +3906,7 @@ class MCPCore:
         cursor = params.get("cursor") if isinstance(params, Mapping) else None
         limit = int(params.get("limit", 50)) if isinstance(params, Mapping) else 50
         tasks, next_cursor = await self.task_store.list_for_owner(
-            self._caller_owner(context), cursor=cursor, limit=limit
+            self.caller_owner(context), cursor=cursor, limit=limit
         )
         res: dict[str, Any] = {"tasks": [self._task_to_dict(t) for t in tasks]}
         if next_cursor is not None:

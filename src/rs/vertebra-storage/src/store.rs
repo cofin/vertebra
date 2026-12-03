@@ -62,9 +62,46 @@ const GCS_KMS_KEY_HEADER: &str = "x-goog-encryption-kms-key-name";
 struct GcsKmsKeyOverride(http::HeaderValue);
 
 fn validate_kms_key_name(raw: &str) -> Result<http::HeaderValue, StorageError> {
-    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+    {
         return Err(StorageError::InvalidInput(
-            "invalid GCS kms_key_name: must be non-empty without whitespace or control characters"
+            "invalid GCS kms_key_name: must be ASCII without whitespace, control, '?' or '#' characters"
+                .to_string(),
+        ));
+    }
+    let parts: Vec<&str> = raw.split('/').collect();
+    let valid_shape = match parts.as_slice() {
+        [
+            "projects",
+            p,
+            "locations",
+            l,
+            "keyRings",
+            kr,
+            "cryptoKeys",
+            ck,
+        ] => !p.is_empty() && !l.is_empty() && !kr.is_empty() && !ck.is_empty(),
+        [
+            "projects",
+            p,
+            "locations",
+            l,
+            "keyRings",
+            kr,
+            "cryptoKeys",
+            ck,
+            "cryptoKeyVersions",
+            ver,
+        ] => !p.is_empty() && !l.is_empty() && !kr.is_empty() && !ck.is_empty() && !ver.is_empty(),
+        _ => false,
+    };
+    if !valid_shape {
+        return Err(StorageError::InvalidInput(
+            "invalid GCS kms_key_name: expected projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>"
                 .to_string(),
         ));
     }
@@ -1803,6 +1840,12 @@ impl ObjectStoreEngine {
         let parsed = Url::parse(url_str)
             .map_err(|e| StorageError::InvalidUrl(url_str.to_string(), e.to_string()))?;
         let opts = options.unwrap_or_default();
+        if opts.contains_key("kms_key_name") && !matches!(parsed.scheme(), "gs" | "gcs") {
+            return Err(StorageError::InvalidInput(format!(
+                "kms_key_name is only supported for GCS stores, not '{}'",
+                parsed.scheme()
+            )));
+        }
 
         match parsed.scheme() {
             "memory" => Self::new(BackendConfig::Memory),
@@ -2830,7 +2873,8 @@ impl ObjectStoreEngine {
         if unique_locations.is_empty() {
             return Ok(0);
         }
-        let mut deleted = 0usize;
+        let mut processed = 0usize;
+        let mut failures: Vec<String> = Vec::new();
         for chunk in unique_locations.chunks(batch_size) {
             let owned_chunk: Vec<StorePath> = chunk.to_vec();
             let locations_stream: BoxStream<'static, object_store::Result<StorePath>> =
@@ -2839,7 +2883,7 @@ impl ObjectStoreEngine {
             while let Some(res) = results.next().await {
                 match res {
                     Ok(loc) => {
-                        deleted += 1;
+                        processed += 1;
                         if let Some(ref registry) = self.local_metadata {
                             registry
                                 .write()
@@ -2848,19 +2892,34 @@ impl ObjectStoreEngine {
                         }
                     }
                     Err(object_store::Error::NotFound { .. }) => {
-                        deleted += 1;
+                        processed += 1;
                     }
-                    Err(err) => return Err(err.into()),
+                    Err(err) => {
+                        failures.push(err.to_string());
+                    }
                 }
             }
-            if let Some(ref registry) = self.local_metadata {
+            if failures.is_empty()
+                && let Some(ref registry) = self.local_metadata
+            {
                 let mut guard = registry.write().unwrap_or_else(|e| e.into_inner());
                 for loc in chunk {
                     guard.remove(loc.as_ref());
                 }
             }
         }
-        Ok(deleted)
+        if !failures.is_empty() {
+            return Err(StorageError::ObjectStore(object_store::Error::Generic {
+                store: "delete_many",
+                source: Box::new(std::io::Error::other(format!(
+                    "delete_many failed for {} item(s) after processing {} key(s) (retrying is safe because missing keys are ignored): {}",
+                    failures.len(),
+                    processed,
+                    failures.join("; ")
+                ))),
+            }));
+        }
+        Ok(processed)
     }
 
     /// Copy `src` to `dst`; with `if_not_exists`, fail with `AlreadyExists` when `dst` exists.
@@ -4198,6 +4257,7 @@ mod tests {
             .expect("write_chunk");
         mp.complete_with_meta().await.expect("complete multipart");
 
+        engine.copy("objbin", "copybin", false).await.expect("copy");
         let _ = engine.get("objbin").await.expect("get");
         let _ = engine.head("objbin").await.expect("head");
         engine.delete("objbin").await.expect("delete");
@@ -4222,6 +4282,7 @@ mod tests {
                 .and_then(|(_, _, k)| k.clone())
         };
         assert_eq!(find_kms("PUT", "objbin"), Some(default_key.to_string()));
+        assert_eq!(find_kms("PUT", "copybin"), Some(default_key.to_string()));
         assert_eq!(
             find_kms("PUT", "overridebin"),
             Some(override_key.to_string())
@@ -4264,10 +4325,23 @@ mod tests {
             );
         }
 
-        let mut bad_opts = opts.clone();
-        bad_opts.insert("kms_key_name".to_string(), "projects/p bad key".to_string());
+        for bad_key in [
+            "projects/p bad key",
+            "not-a-kms-resource",
+            "projects/p/locations/us/keyRings/r",
+        ] {
+            let mut bad_opts = opts.clone();
+            bad_opts.insert("kms_key_name".to_string(), bad_key.to_string());
+            assert!(matches!(
+                ObjectStoreEngine::from_url("gs://cmek-bucket", Some(&bad_opts)),
+                Err(StorageError::InvalidInput(_))
+            ));
+        }
+
+        let mut s3_kms_opts = HashMap::new();
+        s3_kms_opts.insert("kms_key_name".to_string(), default_key.to_string());
         assert!(matches!(
-            ObjectStoreEngine::from_url("gs://cmek-bucket", Some(&bad_opts)),
+            ObjectStoreEngine::from_url("s3://cmek-bucket", Some(&s3_kms_opts)),
             Err(StorageError::InvalidInput(_))
         ));
 

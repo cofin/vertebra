@@ -255,6 +255,8 @@ class TelemetryPlugin(InitPlugin):
             if otel is not None:
                 if entry.sdk_span is not None:
                     with suppress(Exception):
+                        entry.sdk_span.set_attribute("vertebra.span.evicted", True)
+                    with suppress(Exception):
                         entry.sdk_span.end(end_time=now_ns)
                 if entry.active_counted:
                     with suppress(Exception):
@@ -294,8 +296,46 @@ class TelemetryPlugin(InitPlugin):
         open_spans = self._open_spans
         capacity = max(1, self._config.open_span_capacity)
         start_ns = self._clock_ns()
+        otel = self._otel
 
-        evicted: list[tuple[int, _OpenSpanEntry]] = []
+        if otel is None or not self._config.record_http_spans:
+            parent = self._parse_inbound_context(request)
+            parent_span_id = parent.span_id if parent is not None else None
+            context = parent.new_child() if parent is not None else TraceContext.generate()
+            entry = _OpenSpanEntry(
+                request_id=request.request_id,
+                context=context,
+                parent_span_id=parent_span_id,
+                start_ns=start_ns,
+                method="",
+                sdk_span=None,
+                active_counted=False,
+            )
+            evicted: list[tuple[int, _OpenSpanEntry]] = []
+            with self._open_spans_lock:
+                if key not in open_spans and len(open_spans) < capacity:
+                    open_spans[key] = entry
+                    return True
+                replaced = open_spans.pop(key, None)
+                if replaced is not None:
+                    evicted.append((key, replaced))
+                while len(open_spans) >= capacity:
+                    evicted.append(open_spans.popitem(last=False))
+            if evicted:
+                self._evict_entries(evicted, start_ns)
+            post_evicted: list[tuple[int, _OpenSpanEntry]] = []
+            with self._open_spans_lock:
+                raced = open_spans.pop(key, None)
+                if raced is not None:
+                    post_evicted.append((key, raced))
+                while len(open_spans) >= capacity:
+                    post_evicted.append(open_spans.popitem(last=False))
+                open_spans[key] = entry
+            if post_evicted:
+                self._evict_entries(post_evicted, start_ns)
+            return True
+
+        evicted = []
         with self._open_spans_lock:
             replaced = open_spans.pop(key, None)
             if replaced is not None:
@@ -308,29 +348,30 @@ class TelemetryPlugin(InitPlugin):
         parent = self._parse_inbound_context(request)
         parent_span_id = parent.span_id if parent is not None else None
         method = request.method
-        context: TraceContext | None = None
+        context_opt: TraceContext | None = None
         sdk_span: Any = None
         active_counted = False
 
-        otel = self._otel
-        if otel is not None and self._config.record_http_spans:
-            if otel.provider_ready():
-                with suppress(Exception):
-                    sdk_span = otel.start_server_span(method, parent, start_ns)
-                    derived = otel.to_native_context(sdk_span.get_span_context())
-                    if derived is not None and derived != parent:
-                        context = derived
-            if otel.meter_ready():
-                with suppress(Exception):
-                    otel.inc_active_requests(method)
-                    active_counted = True
+        if otel.provider_ready():
+            with suppress(Exception):
+                sdk_span = otel.start_server_span(method, parent, start_ns)
+                derived = otel.to_native_context(sdk_span.get_span_context())
+                if derived is not None and derived != parent:
+                    context_opt = derived
+        if otel.meter_ready():
+            with suppress(Exception):
+                otel.inc_active_requests(method)
+                active_counted = True
 
-        if context is None:
-            context = parent.new_child() if parent is not None else TraceContext.generate()
+        resolved_context = (
+            context_opt
+            if context_opt is not None
+            else (parent.new_child() if parent is not None else TraceContext.generate())
+        )
 
         entry = _OpenSpanEntry(
             request_id=request.request_id,
-            context=context,
+            context=resolved_context,
             parent_span_id=parent_span_id,
             start_ns=start_ns,
             method=method,
@@ -338,7 +379,7 @@ class TelemetryPlugin(InitPlugin):
             active_counted=active_counted,
         )
 
-        post_evicted: list[tuple[int, _OpenSpanEntry]] = []
+        post_evicted = []
         with self._open_spans_lock:
             raced = open_spans.pop(key, None)
             if raced is not None:
@@ -392,18 +433,8 @@ class TelemetryPlugin(InitPlugin):
         evict_entries = self._evict_entries
         otel = self._otel
 
-        def close_request_span(response: Any, request: Any) -> None:
-            """Close the span the guard opened for ``request`` and add ``traceparent`` to ``response``.
-
-            The span is named by the route label, so the number of span names equals the number of
-            routes; the concrete path stays in ``http.target``. A request that matched no indexed
-            route (for example a 404) never reached the guard: it gets a new context, a span named
-            by its HTTP method, and a zero-length duration. So does a matched request that was
-            rejected before its guards ran (for example by parameter validation): an open span is
-            used only when it was opened under the same request id, which keeps a span left by an
-            earlier request at the same address from being closed here. The native response is
-            updated in place and keeps a ``traceparent`` header it already carries.
-            """
+        def finalize_request_span(request: Any, status: int, response: Any | None) -> None:
+            """Finalize the span opened for ``request`` and optionally propagate ``traceparent``."""
             label = label_for(request)
             opened: _OpenSpanEntry | None = None
             stale_evicted: tuple[int, _OpenSpanEntry] | None = None
@@ -448,7 +479,6 @@ class TelemetryPlugin(InitPlugin):
                 open_method = opened.method
 
             if record_spans:
-                status = response.status
                 route = label.partition(" ")[2] if label is not None else None
                 span_name = label or method
                 duration_ns = max(0, end_ns - start_ns)
@@ -512,13 +542,13 @@ class TelemetryPlugin(InitPlugin):
                     with suppress(Exception):
                         otel.dec_active_requests(open_method)
 
-            if propagate:
+            if propagate and response is not None:
                 if isinstance(response, NativeResponse):
                     response.set_header_if_absent("traceparent", context.format())
                 else:
                     append_trace_header(response, context.format())
 
-        return close_request_span
+        return _RequestSpanHook(finalize_request_span)
 
     @staticmethod
     def _alias_trace_context(context: TypeDependency[TraceContext]) -> TraceContext:
@@ -761,3 +791,20 @@ class _HttpOpenTelemetry:
     def record_request_duration(self, duration_seconds: float, attributes: dict[str, Any]) -> None:
         """Record ``http.server.request.duration`` in seconds."""
         self._request_duration.record(duration_seconds, attributes)
+
+
+class _RequestSpanHook:
+    """Callable before_send hook that also handles direct-submit streaming response cleanup."""
+
+    __slots__ = ("_finalize",)
+
+    def __init__(self, finalize: Callable[[Any, int, Any | None], None]) -> None:
+        self._finalize = finalize
+
+    def __call__(self, response: Any, request: Any) -> None:
+        """Close the open request span for a buffered response and propagate trace headers."""
+        self._finalize(request, response.status, response)
+
+    def on_direct_submit(self, request: Any, status_code: int) -> None:
+        """Close the open request span for a direct-submit or streaming response."""
+        self._finalize(request, status_code, None)

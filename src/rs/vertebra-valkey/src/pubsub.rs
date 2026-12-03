@@ -49,11 +49,17 @@ where
 /// Synchronous Valkey Pub/Sub (`SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE`) listener.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(frozen, immutable_type, freelist = 128, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        weakref,
+        freelist = 128,
+        module = "vertebra._valkey"
+    )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, module = "vertebra._valkey")
+    pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
 )]
 pub struct SyncValkeyListener {
     core: Arc<ValkeyListenerCore>,
@@ -183,11 +189,17 @@ impl Drop for SyncValkeyListener {
 /// Asynchronous Valkey Pub/Sub listener backed by `DbCompletionDrainer`.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(frozen, immutable_type, freelist = 128, module = "vertebra._valkey")
+    pyclass(
+        frozen,
+        immutable_type,
+        weakref,
+        freelist = 128,
+        module = "vertebra._valkey"
+    )
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(frozen, immutable_type, module = "vertebra._valkey")
+    pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
 )]
 pub struct AsyncValkeyListener {
     core: Arc<ValkeyListenerCore>,

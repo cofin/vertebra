@@ -448,7 +448,7 @@ fn ensure_embedded_python_path(py: Python<'_>) -> PyResult<()> {
 /// Initialize the embedded transport and spawn 1 (GIL) or `thread_count` (3.14t/3.15t) Python worker threads.
 #[cfg(feature = "python")]
 fn spawn_python_workers(
-    app_path: String,
+    preloaded_app: Py<PyAny>,
     thread_count: usize,
     shutdown_token: tokio_util::sync::CancellationToken,
     worker_failed: Arc<std::sync::atomic::AtomicBool>,
@@ -464,9 +464,7 @@ fn spawn_python_workers(
             .getattr("environ")?
             .call_method1("setdefault", ("VERTEBRA_SERVER_ACTIVE", "1"))?;
 
-        let app = py
-            .import("vertebra.utils.module_loader")?
-            .call_method1("import_app", (app_path.as_str(),))?;
+        let app = preloaded_app.into_bound(py);
 
         let app_obj = if app.getattr("handler_index").is_err() && app.is_callable() {
             let app_mod = py.import("vertebra.framework._app")?;
@@ -670,10 +668,10 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
     }
 
     #[cfg(feature = "python")]
-    let (table, app_path) = {
+    let (table, app_path, preloaded_app) = {
         let app_path = std::env::var("VERTEBRA_APP").unwrap_or_else(|_| "app:app".to_string());
-        let (table, offload_json, discovery_documents) =
-            Python::attach(|py| -> Result<(RouteTable, Option<String>, _), BoxError> {
+        let (table, offload_json, discovery_documents, preloaded_app) = Python::attach(
+            |py| -> Result<(RouteTable, Option<String>, _, Py<PyAny>), BoxError> {
                 ensure_embedded_python_path(py)?;
                 let native_mod = py.import("_vertebra")?;
                 let sys = py.import("sys")?;
@@ -701,8 +699,9 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 let extracted_offload = extract_offload_json_from_app(&app_obj);
                 let route_table = build_route_table_from_app(py, &app_obj)?;
                 let documents = collect_discovery_documents(&app_obj);
-                Ok((route_table, extracted_offload, documents))
-            })?;
+                Ok((route_table, extracted_offload, documents, app_obj.unbind()))
+            },
+        )?;
         if std::env::var_os("VERTEBRA_OFFLOAD_CONFIG").is_none()
             && let Some(raw_json) = offload_json
             && let Err(e) = config.apply_offload_json(&raw_json)
@@ -710,7 +709,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
             error!("failed to apply extracted Litestar offload config: {e}");
         }
         config.discovery.extend(discovery_documents);
-        (table, app_path)
+        (table, app_path, preloaded_app)
     };
 
     if realtime_needs_single_ingress(&config) {
@@ -821,6 +820,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 shm_readers = Some(readers);
                 shm_supervisor = Some(supervisor_handle);
                 embedded_workers = None;
+                Python::attach(|_| drop(preloaded_app));
             }
 
             #[cfg(not(unix))]
@@ -833,7 +833,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
                 );
                 dispatcher.spawn_bridge_sweeper(server_shutdown_token.clone());
                 embedded_workers = Some(spawn_python_workers(
-                    app_path.clone(),
+                    preloaded_app,
                     config.thread_count.max(1),
                     server_shutdown_token.clone(),
                     Arc::clone(&embedded_worker_failed),
@@ -846,7 +846,7 @@ async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(),
             );
             dispatcher.spawn_bridge_sweeper(server_shutdown_token.clone());
             embedded_workers = Some(spawn_python_workers(
-                app_path.clone(),
+                preloaded_app,
                 config.thread_count.max(1),
                 server_shutdown_token.clone(),
                 Arc::clone(&embedded_worker_failed),

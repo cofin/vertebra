@@ -23,6 +23,7 @@ from vertebra.framework.queues.base import (
     TaskEnvelope,
     TaskLane,
     TaskResultRecord,
+    make_claim_id,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
@@ -325,6 +326,7 @@ class RESPStreamQueueBackend:
     _DIALECT: ClassVar[RESPQueueDialect]
 
     __slots__ = (
+        "_claim_id",
         "_client",
         "_config",
         "_notification_source",
@@ -350,11 +352,17 @@ class RESPStreamQueueBackend:
                 extra=self._DIALECT.extra_name,
             )
         self._config = config or QueueConfig()
+        self._claim_id = make_claim_id(self._config.consumer_name)
         self._prefix = getattr(self._config, "stream_prefix", self._DIALECT.default_key_prefix)
         self._notification_source = notification_source
         self._sync_notification_source = sync_notification_source
         self._client: AsyncRESPStreamClient = client if client is not None else self._build_client(self._config)
         self._sync_client: SyncRESPStreamClient | None = sync_client
+
+    @property
+    def claim_id(self) -> str:
+        """Return the unique per-instance consumer identifier used in stream group claims."""
+        return self._claim_id
 
     @property
     def client(self) -> AsyncRESPStreamClient:
@@ -499,7 +507,7 @@ class RESPStreamQueueBackend:
             _, recovered_entries, _ = await self._client.xautoclaim(
                 stream_key,
                 consumer_group,
-                self._config.consumer_name,
+                self._claim_id,
                 min_idle_ms,
                 count=remaining,
             )
@@ -518,7 +526,7 @@ class RESPStreamQueueBackend:
             remaining = batch_size - len(claimed)
             read_results = await self._client.xreadgroup(
                 consumer_group,
-                self._config.consumer_name,
+                self._claim_id,
                 read_streams,
                 count=remaining,
                 block=block_ms,

@@ -631,3 +631,34 @@ def test_native_object_store_weakref_support(store_cls: type[Any]) -> None:
     del instance
     gc.collect()
     assert ref() is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_paths", ["abc", b"abc", Path("abc")])
+async def test_delete_many_rejects_scalar_string_bytes_or_path(bad_paths: Any) -> None:
+    """Verify delete_many rejects str, bytes, and Path rather than iterating characters."""
+    sync_store = SyncObjectStore("memory://")
+    sync_store.put("a", b"1")
+    sync_store.put("b", b"2")
+    sync_store.put("c", b"3")
+    with pytest.raises(TypeError, match="delete_many paths"):
+        sync_store.delete_many(bad_paths)
+    assert sync_store.exists("a")
+    assert sync_store.exists("b")
+    assert sync_store.exists("c")
+
+    async_store = sync_store.to_async()
+    with pytest.raises(TypeError, match="delete_many paths"):
+        await async_store.delete_many(bad_paths)
+    assert await async_store.exists("a")
+
+
+def test_local_uri_with_remote_host_rejected_without_creating_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify local://relative/dir fails before creating directories on disk."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ImproperConfigurationError, match="remote host"):
+        SyncObjectStore("local://rel_dir/sub")
+    assert not (tmp_path / "rel_dir").exists()

@@ -95,7 +95,7 @@ class WorkerRunner:
     __slots__ = (
         "_app_di_context",
         "_di_registry",
-        "_drain_hook_invoked",
+        "_drain_hooks_done",
         "_envelope_tasks",
         "_heartbeat_interval_seconds",
         "_in_flight",
@@ -135,7 +135,7 @@ class WorkerRunner:
         self._in_flight: set[asyncio.Task[Any]] = set()
         self._envelope_tasks: set[asyncio.Task[Any]] = set()
         self._stopping = False
-        self._drain_hook_invoked = False
+        self._drain_hooks_done: asyncio.Event | None = None
         self._queue_service = queue_service
         self._lame_duck = lame_duck or LameDuckController()
         self._span_exporter = span_exporter
@@ -333,13 +333,27 @@ class WorkerRunner:
         """Stop accepting new jobs, run drain hooks once, and drain in-flight tasks within drain timeout."""
         self._stopping = True
         self._lame_duck.enter_lame_duck()
-        if not self._drain_hook_invoked:
-            self._drain_hook_invoked = True
-            await self._invoke_drain_hooks()
-        if not self._in_flight:
-            return
         max_timeout = max((lane.drain_timeout_s for lane in self._lanes.values()), default=30.0)
         deadline = time.monotonic() + max_timeout
+        if self._drain_hooks_done is None:
+            done_evt = asyncio.Event()
+            self._drain_hooks_done = done_evt
+            try:
+                async with asyncio.timeout(max_timeout):
+                    await self._invoke_drain_hooks()
+            except TimeoutError:
+                log.warning("WorkerRunner drain hooks timed out after %.2fs", max_timeout)
+            finally:
+                done_evt.set()
+        elif not self._drain_hooks_done.is_set():
+            hook_remaining = max(0.0, deadline - time.monotonic())
+            try:
+                async with asyncio.timeout(hook_remaining):
+                    await self._drain_hooks_done.wait()
+            except TimeoutError:
+                log.warning("WorkerRunner drain hooks timed out after %.2fs", max_timeout)
+        if not self._in_flight:
+            return
         while self._in_flight:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -615,7 +629,9 @@ class WorkerRunner:
         assert self._queue_service is not None
         backend = self._queue_service.backend
         store = getattr(backend, "store", None) or getattr(backend, "_store", None)
-        worker_id = str(getattr(self._queue_service.config, "consumer_name", "worker"))
+        worker_id = str(
+            getattr(backend, "claim_id", None) or getattr(self._queue_service.config, "consumer_name", "worker")
+        )
         heartbeat_task: asyncio.Task[None] | None = None
         stop_heartbeat = asyncio.Event()
 
@@ -641,29 +657,15 @@ class WorkerRunner:
                 name=f"vertebra.worker.heartbeat.{resolved_key}",
             )
 
-        queues_base = ensure_module("vertebra.framework.queues.base")
-        outcome_holder = queues_base._EnvelopeOutcome()
-        use_outcome_path = type(
-            self._queue_service
-        ).process_envelope is queues_base.QueueService.process_envelope and "process_envelope" not in getattr(
-            self._queue_service, "__dict__", {}
-        )
+        outcome_holder = self._queue_service.new_envelope_outcome()
         processed_count = 0
         try:
-            if use_outcome_path:
-                result = await self._queue_service._process_envelope_with_outcome(
-                    env,
-                    di_registry=self._di_registry,
-                    app_di_context=self._app_di_context,
-                    outcome=outcome_holder,
-                )
-            else:
-                result = await self._queue_service.process_envelope(
-                    env,
-                    di_registry=self._di_registry,
-                    app_di_context=self._app_di_context,
-                )
-                outcome_holder.status = "released" if result is queues_base.TASK_RELEASED else "acked"
+            await self._queue_service.process_envelope_with_outcome(
+                env,
+                di_registry=self._di_registry,
+                app_di_context=self._app_di_context,
+                outcome=outcome_holder,
+            )
             cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
             if outcome_holder.status == "released":
                 status = "released"
@@ -673,15 +675,14 @@ class WorkerRunner:
             else:
                 self._metrics[resolved_key] = msgspec.structs.replace(cur, processed_total=cur.processed_total + 1)
                 processed_count = 1
-        except queues_base.TaskReleasedError:
-            status = "released"
-            cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
-            self._metrics[resolved_key] = msgspec.structs.replace(cur, released_total=cur.released_total + 1)
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
         except Exception as exc:
             status = "error"
             err_str = str(exc)
             cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
-            dlq_inc = 1 if (outcome_holder.dead_lettered if use_outcome_path else env.attempt >= env.max_retries) else 0
+            dlq_inc = 1 if outcome_holder.dead_lettered else 0
             self._metrics[resolved_key] = msgspec.structs.replace(
                 cur,
                 failed_total=cur.failed_total + 1,

@@ -333,9 +333,13 @@ class ArrowCursor:
         if self._shm_cursor is not None and hasattr(self._shm_cursor, "buffer_view"):
             view: memoryview = self._shm_cursor.buffer_view()
             return view
+        buf = self._buffer
+        if buf is None:
+            msg = "ArrowCursor has been released"
+            raise BufferError(msg)
         if self._mmap is not None:
-            return memoryview(self._mmap)[: len(memoryview(self._buffer))]
-        return memoryview(self._buffer)
+            return memoryview(self._mmap)[: len(memoryview(buf))]
+        return memoryview(buf)
 
     def to_pyarrow(self) -> Any:
         """Deserialize the Arrow IPC buffer into a `pyarrow.Table` with zero copy."""

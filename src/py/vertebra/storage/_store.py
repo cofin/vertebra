@@ -282,12 +282,7 @@ class _BaseObjectStore:
         self._backfill_options_from_signing()
         self._local_root: Path | None = None
         if self._scheme in {"file", "local"}:
-            local_root_str = (
-                unquote(parsed.netloc + parsed.path)
-                if parsed.netloc and parsed.netloc.lower() != "localhost"
-                else unquote(parsed.path)
-            )
-            root_path = Path(local_root_str)
+            root_path = Path(unquote(parsed.path))
             if create_local_dirs:
                 root_path.mkdir(parents=True, exist_ok=True)
             self._local_root = root_path
@@ -555,11 +550,10 @@ class _BaseObjectStore:
             msg = f"Unsupported storage URI scheme {scheme!r} in {url!r}"
             raise ImproperConfigurationError(msg)
         if scheme in {"file", "local"}:
-            local_root_str = (
-                unquote(parsed.netloc + parsed.path)
-                if parsed.netloc and parsed.netloc.lower() != "localhost"
-                else unquote(parsed.path)
-            )
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                msg = f"Local filesystem storage URI must not specify a remote host: {url!r}"
+                raise ImproperConfigurationError(msg)
+            local_root_str = unquote(parsed.path)
             if not local_root_str:
                 msg = f"Local filesystem storage URI is missing root path: {url!r}"
                 raise ImproperConfigurationError(msg)
@@ -1675,6 +1669,9 @@ class SyncObjectStore(_BaseObjectStore):
 
     def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int:
         """Delete multiple object keys in batches and return the unique count processed."""
+        if isinstance(paths, (str, bytes, bytearray, Path)):
+            msg = "delete_many paths must be a sequence of object keys, not a single str, bytes, or Path"
+            raise TypeError(msg)
         if batch_size < 1:
             msg = "batch_size must be >= 1"
             raise ValueError(msg)
@@ -2281,6 +2278,9 @@ class AsyncObjectStore(_BaseObjectStore):
 
     async def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int:
         """Asynchronously delete multiple object keys in batches and return the unique count processed."""
+        if isinstance(paths, (str, bytes, bytearray, Path)):
+            msg = "delete_many paths must be a sequence of object keys, not a single str, bytes, or Path"
+            raise TypeError(msg)
         if batch_size < 1:
             msg = "batch_size must be >= 1"
             raise ValueError(msg)

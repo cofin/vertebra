@@ -154,11 +154,17 @@ class _SqlQueueBackendBase:
 
     __slots__ = ()
 
+    _claim_id: str
     _config: QueueConfig | QueueBackendSettings
     _store: Any
     _sync_store: Any
     _executor: Any
     _sync_store_label: str = "SyncQueueStore"
+
+    @property
+    def claim_id(self) -> str:
+        """Return the unique per-instance worker claim identifier used for lease fencing."""
+        return self._claim_id
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Enqueue a task envelope synchronously via the bound `SyncQueueStore`."""
@@ -179,7 +185,7 @@ class _SqlQueueBackendBase:
         entries = await self._store.claim(
             lane_names,
             limit=batch_size,
-            worker_id=self._config.consumer_name,
+            worker_id=self._claim_id,
             lease_seconds=self._config.visibility_timeout_seconds,
         )
         if not entries and timeout_seconds > 0:
@@ -187,7 +193,7 @@ class _SqlQueueBackendBase:
             entries = await self._store.claim(
                 lane_names,
                 limit=batch_size,
-                worker_id=self._config.consumer_name,
+                worker_id=self._claim_id,
                 lease_seconds=self._config.visibility_timeout_seconds,
             )
         return [decode_entry_envelope(entry, receipt_handle=f"{entry.job_id}:{entry.attempt}") for entry in entries]
@@ -197,7 +203,7 @@ class _SqlQueueBackendBase:
             await self._store.ack(
                 envelope.task_id,
                 attempt=envelope.attempt,
-                worker_id=self._config.consumer_name,
+                worker_id=self._claim_id,
             )
         )
 
@@ -207,7 +213,7 @@ class _SqlQueueBackendBase:
                 await self._store.release(
                     envelope.task_id,
                     attempt=envelope.attempt,
-                    worker_id=self._config.consumer_name,
+                    worker_id=self._claim_id,
                     delay_seconds=delay_seconds,
                 )
             )
@@ -228,7 +234,7 @@ class _SqlQueueBackendBase:
                 attempt=envelope.attempt,
                 error=f"{err_type}: {err_msg}",
                 retry_delay_s=None,
-                worker_id=self._config.consumer_name,
+                worker_id=self._claim_id,
             )
             if not nacked:
                 return None
@@ -244,7 +250,7 @@ class _SqlQueueBackendBase:
             attempt=envelope.attempt,
             error=f"{err_type}: {err_msg}",
             retry_delay_s=delay_seconds or 1.0,
-            worker_id=self._config.consumer_name,
+            worker_id=self._claim_id,
         )
         return None
 

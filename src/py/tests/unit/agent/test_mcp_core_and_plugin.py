@@ -6,7 +6,7 @@ import datetime
 import importlib
 import inspect
 import io
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from types import SimpleNamespace
 from typing import Any
 
@@ -2506,4 +2506,228 @@ async def test_mcp_stdio_routes_client_elicitation_responses_for_confirmation_an
     final_frames = [frame for frame in outbound if frame.get("id") == 2]
     assert len(final_frames) == 1
     assert final_frames[0]["result"]["content"][0]["text"] == "deleted:row-42:False"
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_stdio_tool_elicitation_continuation_does_not_leak_across_sequential_or_concurrent_calls() -> None:
+    """Verify tool-level elicitation continuations stay request-local on stdio across sequential and concurrent calls."""
+    prompts: list[str] = []
+    executed: list[str] = []
+
+    @tool(name="wipe_dataset", description="Wipe a dataset after elicitation")
+    async def wipe_dataset(dataset: str) -> Any:
+        ctx = current_agent_context()
+        cont = ctx.metadata.get(CONTINUATION_CONTEXT_KEY) if ctx is not None else None
+        if cont is None:
+            return MCPInputRequired(
+                input_requests={
+                    "confirm": MCPInputRequest(
+                        method="elicitation/create",
+                        params={
+                            "mode": "form",
+                            "message": f"Wipe {dataset}?",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {"approved": {"type": "boolean"}},
+                                "required": ["approved"],
+                            },
+                        },
+                    )
+                },
+                state={"dataset": dataset},
+            )
+        executed.append(f"{dataset}:{cont.state['dataset']}:{cont.input_responses['confirm']['content']['approved']}")
+        return f"wiped:{dataset}"
+
+    core = MCPCore(config=MCPConfig(server_name="stdio-isolation"))
+    core.registry.register_tool(wipe_dataset)
+
+    send_in, recv_in = anyio.create_memory_object_stream[bytes](64)
+    outbound: list[dict[str, Any]] = []
+    done_ids: set[int] = set()
+    all_done = anyio.Event()
+
+    async def _write(payload: bytes) -> None:
+        frame = decode_json(payload)
+        outbound.append(frame)
+        if frame.get("method") == "elicitation/create":
+            prompts.append(str(frame["params"]["message"]))
+            reply = encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {"action": "accept", "content": {"approved": True}},
+                }
+            )
+            await send_in.send(reply + b"\n")
+        elif frame.get("id") in {2, 3, 4, 5}:
+            done_ids.add(int(frame["id"]))
+            if len(done_ids) == 4:
+                all_done.set()
+
+    async def _stdin_lines() -> AsyncIterator[bytes]:
+        async with recv_in:
+            async for item in recv_in:
+                yield item
+
+    async def _run_stdio() -> None:
+        await run_stdio_server(core, stdin=_stdin_lines(), stdout=_write)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_run_stdio)
+        await send_in.send(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"elicitation": {"form": {}}},
+                        "clientInfo": {"name": "stdio-client", "version": "1.0"},
+                    },
+                }
+            )
+            + b"\n"
+        )
+        await send_in.send(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "wipe_dataset", "arguments": {"dataset": "scratch"}},
+                }
+            )
+            + b"\n"
+        )
+        with anyio.fail_after(5.0):
+            while 2 not in done_ids:
+                await anyio.sleep(0.01)
+
+        await send_in.send(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "wipe_dataset", "arguments": {"dataset": "production"}},
+                }
+            )
+            + b"\n"
+        )
+        await send_in.send(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "wipe_dataset", "arguments": {"dataset": "alpha"}},
+                }
+            )
+            + b"\n"
+        )
+        await send_in.send(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "wipe_dataset", "arguments": {"dataset": "beta"}},
+                }
+            )
+            + b"\n"
+        )
+        with anyio.fail_after(5.0):
+            await all_done.wait()
+        await send_in.aclose()
+
+    assert sorted(prompts) == ["Wipe alpha?", "Wipe beta?", "Wipe production?", "Wipe scratch?"]
+    assert sorted(executed) == [
+        "alpha:alpha:True",
+        "beta:beta:True",
+        "production:production:True",
+        "scratch:scratch:True",
+    ]
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_confirmation_predicate_requires_bool_and_accept_requires_confirm_true(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify non-bool confirmation predicates raise TypeError, accept without confirm=True fails, and sessionless posts fall back."""
+    ran: list[str] = []
+
+    def _buggy_predicate(args: dict[str, Any]) -> Any:
+        if args.get("path", "").startswith("/prod"):
+            return True
+        return None
+
+    @tool(name="delete_path", description="Delete path", requires_confirmation=_buggy_predicate)
+    async def delete_path(path: str) -> str:
+        ran.append(path)
+        return path
+
+    @tool(name="strict_delete", description="Strict confirm", requires_confirmation=True)
+    async def strict_delete(target: str) -> str:
+        ran.append(target)
+        return target
+
+    core = MCPCore(config=MCPConfig(server_name="confirm-strict", confirmation_timeout_seconds=15.0))
+    core.registry.register_tool(delete_path)
+    core.registry.register_tool(strict_delete)
+
+    with pytest.raises(TypeError, match="must return bool"):
+        await delete_path.should_confirm({"path": "/tmp/x"})
+    assert ran == []
+
+    elicit_caps: dict[str, Any] = {"elicitation": {"form": {}}}
+    caller = AgentContext(
+        session_id="sess-no-sse",
+        metadata={
+            "mcp_session_id": "sess-no-sse",
+            "mcp_client_capabilities": elicit_caps,
+            "mcp_stateless_mode": False,
+        },
+    )
+    with caplog.at_level("WARNING", logger="vertebra.agent.mcp.service"):
+        challenge_raw = await core.handle_payload(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "strict_delete", "arguments": {"target": "row-1"}},
+                }
+            ),
+            caller,
+        )
+    assert challenge_raw is not None
+    challenge = decode_json(challenge_raw)
+    assert "requestState" in challenge["result"]
+    assert challenge["result"]["inputRequests"]["confirm"]["params"]["requestedSchema"]["required"] == ["confirm"]
+    assert any("ephemeral MCP continuation manager" in rec.message for rec in caplog.records)
+
+    missing_confirm_raw = await core.handle_payload(
+        encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "strict_delete",
+                    "arguments": {"target": "row-1"},
+                    "requestState": challenge["result"]["requestState"],
+                    "inputResponses": {"confirm": {"action": "accept", "content": {}}},
+                },
+            }
+        ),
+        caller,
+    )
+    assert missing_confirm_raw is not None
+    missing_confirm = decode_json(missing_confirm_raw)
+    assert "error" in missing_confirm
+    assert ran == []
     await core.aclose()

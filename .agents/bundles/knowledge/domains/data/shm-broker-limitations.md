@@ -60,6 +60,7 @@ sources:
 - macOS XNU bounds POSIX `shm_open` names (`PSHMNAMLEN`) to `31` bytes including the leading `/`, constraining named broker segments on Darwin hosts [^core-shm].
 - `ShmLeaseTable` caps distinct pool partitions at `MAX_POOL_PARTITIONS = 64`, and async-signal-safe panic/signal segment reaping caps simultaneously tracked owned SHM names per process at `MAX_OWNED_SEGMENTS = 256` [^core-broker] [^core-cleanup].
 - Authenticated UDS attachment fails closed with `AttachError::InsecurePermissions` (`BrokerAuthenticationError` / `BrokerAttachError`) unless the socket parent directory is non-symlinked UID-matched mode `0700` and the socket itself is a non-symlinked UID-matched mode `0600` Unix socket [^core-attach].
+- `ShmCache` stores values up to `856` bytes inline and larger values up to `max_value_bytes` (default `64 KiB` on `shm://` stores) in a contiguous overflow ring arena (`arena_bytes` default `4 MiB`, ~`6 MiB` total `/dev/shm` footprint). Large overflow entries are evicted FIFO-by-overwrite when the ring wraps regardless of TTL or CLOCK reference bits (holding roughly `arena_bytes / value_size` entries), verified on read with `XxHash3_64` to reject lapped writes. Segment headers carry `SHM_CACHE_MAGIC` (`0x4342_5456`, ABI v2) so attaching across incompatible v1/v2 layouts fails cleanly [^core-broker].
 <!-- truth: end -->
 
 ## Related Context

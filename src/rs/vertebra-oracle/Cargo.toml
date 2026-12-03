@@ -23,6 +23,7 @@ arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 cbc = "0.2"
 chrono = { workspace = true }
+hmac = "0.13"
 oracledb = { version = "=26.0.0-beta.6", features = ["arrow"] }
 pbkdf2 = "0.13"
 pyo3 = { workspace = true }
@@ -36,6 +37,7 @@ tokio = { workspace = true }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-oracle", "pyo3"] }
+zeroize = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]

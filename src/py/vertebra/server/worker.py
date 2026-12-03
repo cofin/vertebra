@@ -741,7 +741,9 @@ class Worker:
             if colocated_runner is not None:
                 with suppress(Exception, asyncio.CancelledError):
                     if use_inline_event_loop:
-                        loop_pool.primary_loop.run_until_complete(colocated_runner.stop())
+                        loop_pool.primary_loop.run_until_complete(
+                            asyncio.wait_for(colocated_runner.stop(), timeout=colocated_drain_s + 1.0)
+                        )
                         if colocated_task is not None:
                             if not colocated_task.done():
                                 colocated_task.cancel()

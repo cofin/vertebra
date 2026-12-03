@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import inspect
+import os
 import random
 import sys
 import threading
@@ -48,6 +50,7 @@ __all__ = (
     "CronLease",
     "CronSchedule",
     "DeadLetterEntry",
+    "EnvelopeOutcome",
     "MemoryQueueBackend",
     "QueueBackend",
     "QueueBackendSettings",
@@ -59,18 +62,36 @@ __all__ = (
     "TaskReleasedError",
     "TaskResultRecord",
     "TaskRetryPolicy",
+    "make_claim_id",
     "task",
 )
 
 type TaskLane = Literal["cpu", "io", "agent"]
 
 
+def make_claim_id(consumer_name: str) -> str:
+    """Build a unique per-instance worker claim identifier bounded to 128 characters."""
+    suffix = f":{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    prefix = (consumer_name or "worker")[: 128 - len(suffix)]
+    return f"{prefix}{suffix}"
+
+
 class TaskReleasedError(Exception):
-    """Raised by a task handler that has already released or handed off its queue claim."""
+    """Raised by a task handler that has already released or handed off its queue claim.
+
+    Raising this error tells ``QueueService`` to skip ``ack`` and ``nack``. The handler must
+    have already released or handed off the claim on the backend; otherwise the lease remains
+    held until its visibility timeout expires and burns an attempt.
+    """
 
 
 class _TaskReleasedSentinel:
-    """Sentinel returned by a task handler that has already released its queue claim."""
+    """Sentinel returned by a task handler that has already released its queue claim.
+
+    Returning ``TASK_RELEASED`` tells ``QueueService`` to skip ``ack`` and ``nack``. The handler
+    must have already released or handed off the claim on the backend; otherwise the lease
+    remains held until its visibility timeout expires and burns an attempt.
+    """
 
     __slots__ = ()
 
@@ -81,13 +102,13 @@ class _TaskReleasedSentinel:
 TASK_RELEASED: Final[_TaskReleasedSentinel] = _TaskReleasedSentinel()
 
 
-class _EnvelopeOutcome:
-    """Internal mutable settlement outcome captured while processing a single task envelope."""
+class EnvelopeOutcome:
+    """Mutable settlement outcome captured while processing a single task envelope."""
 
     __slots__ = ("dead_lettered", "status")
 
     def __init__(self) -> None:
-        self.status: Literal["acked", "fenced", "released", "failed"] = "acked"
+        self.status: Literal["acked", "fenced", "released", "failed", "cancelled"] = "acked"
         self.dead_lettered: bool = False
 
 
@@ -912,20 +933,25 @@ class QueueService:
         app_di_context: DIContext | None = None,
     ) -> Any:
         """Execute callable bound to envelope, settling with ack or nack unless released."""
-        return await self._process_envelope_with_outcome(
+        return await self.process_envelope_with_outcome(
             envelope,
             di_registry=di_registry,
             app_di_context=app_di_context,
             outcome=None,
         )
 
-    async def _process_envelope_with_outcome(
+    @staticmethod
+    def new_envelope_outcome() -> EnvelopeOutcome:
+        """Create a fresh EnvelopeOutcome holder for tracking envelope settlement."""
+        return EnvelopeOutcome()
+
+    async def process_envelope_with_outcome(
         self,
         envelope: TaskEnvelope,
         *,
         di_registry: DIRegistry | None = None,
         app_di_context: DIContext | None = None,
-        outcome: _EnvelopeOutcome | None = None,
+        outcome: EnvelopeOutcome | None = None,
     ) -> Any:
         """Execute callable bound to envelope while recording settlement outcome metadata."""
         tdef = self._tasks[envelope.task_name]
@@ -1018,6 +1044,16 @@ class QueueService:
             if outcome is not None:
                 outcome.status = "released"
             return TASK_RELEASED
+        except asyncio.CancelledError:
+            release_fn = getattr(self._backend, "release", None)
+            if callable(release_fn):
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    rel_res = release_fn(envelope)
+                    if inspect.isawaitable(rel_res):
+                        await asyncio.shield(rel_res)
+            if outcome is not None:
+                outcome.status = "cancelled"
+            raise
         except Exception as exc:
             delay = tdef.retry_policy.compute_delay(envelope.attempt)
             send_dlq = envelope.attempt >= envelope.max_retries
@@ -1069,6 +1105,14 @@ class QueueService:
                 return result
             except TaskReleasedError:
                 return TASK_RELEASED
+            except asyncio.CancelledError:
+                release_fn = getattr(self._backend, "release", None)
+                if callable(release_fn):
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        rel_res = release_fn(envelope)
+                        if inspect.isawaitable(rel_res):
+                            await asyncio.shield(rel_res)
+                raise
             except Exception as exc:
                 if attempt > tdef.retry_policy.max_retries:
                     await self._backend.nack(envelope, error=exc, send_to_dlq=True)

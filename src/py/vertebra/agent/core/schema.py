@@ -609,7 +609,7 @@ class Tool:
             resolved_confirmation = True
         elif callable(meta_confirmation):
             if resolved_predicate is None:
-                resolved_predicate = meta_confirmation
+                resolved_predicate = cast("ConfirmationPredicate", meta_confirmation)
             resolved_confirmation = True
         else:
             resolved_confirmation = bool(meta_confirmation or resolved_predicate is not None)
@@ -694,14 +694,25 @@ class Tool:
         arguments: dict[str, Any],
         context: Any = None,
     ) -> bool:
-        """Evaluate whether invoking this tool with ``arguments`` and ``context`` requires confirmation."""
+        """Evaluate whether invoking this tool with ``arguments`` and ``context`` requires confirmation.
+
+        When a confirmation predicate is configured, the predicate alone decides and receives
+        the raw tool ``arguments`` mapping before default values are applied (so omitted
+        optional parameters are absent from ``arguments``). The predicate must return a ``bool``.
+
+        Raises:
+            TypeError: When a confirmation predicate returns a non-boolean value such as ``None``.
+        """
         predicate = self.confirmation_predicate
         if predicate is None:
             return bool(self.requires_confirmation)
         outcome = self._invoke_confirmation_predicate(predicate, arguments, context)
         if inspect.isawaitable(outcome):
             outcome = await outcome
-        return bool(outcome)
+        if not isinstance(outcome, bool):
+            msg = f"Confirmation predicate for tool {self.name!r} must return bool, got {type(outcome).__name__}"
+            raise TypeError(msg)
+        return outcome
 
     @staticmethod
     def _invoke_confirmation_predicate(

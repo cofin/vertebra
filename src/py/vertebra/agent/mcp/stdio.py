@@ -46,7 +46,7 @@ async def run_stdio_server(
     relay_started = False
     relay_scope: anyio.CancelScope | None = None
     created_session_id: str | None = None
-    created_owner_id = service._caller_owner(session_context)
+    created_owner_id = service.caller_owner(session_context)
 
     async def _write_locked(payload: bytes) -> None:
         async with write_lock:
@@ -92,7 +92,7 @@ async def run_stdio_server(
             if isinstance(new_sid, str) and new_sid and not relay_started:
                 relay_started = True
                 created_session_id = new_sid
-                created_owner_id = service._caller_owner(session_context)
+                created_owner_id = service.caller_owner(session_context)
                 session_tg.start_soon(_relay_session_notifications, created_session_id, created_owner_id)
 
             if resp is not None:
@@ -120,7 +120,7 @@ async def run_stdio_server(
             with contextlib.suppress(Exception):
                 decoded = decode_json(line)
 
-            if service._is_jsonrpc_response(decoded):
+            if service.is_jsonrpc_response(decoded):
                 service.submit_client_response(session_context.session_id, decoded, context=session_context)
                 return
 
@@ -155,7 +155,7 @@ async def run_stdio_server(
             service.close_session_stream(created_session_id)
             await service.session_store.delete(created_session_id, created_owner_id)
         else:
-            service._cancel_pending_server_requests(session_context.session_id, reason="Stdio transport closed")
+            service.cancel_pending_server_requests(session_context.session_id, reason="Stdio transport closed")
         session_context.metadata.pop("mcp_server_request_sender", None)
 
     return 0

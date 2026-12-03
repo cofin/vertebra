@@ -1,15 +1,27 @@
-//! Pure-Rust Oracle Secure External Password Store (SEPS) parser for `cwallet.sso` and `ewallet.p12`.
+//! Pure-Rust Oracle Secure External Password Store (SEPS) parser for `ewallet.p12` and SSO-prefixed PKCS#12 wallets.
+//!
+//! Supported formats:
+//! - Standard DER/BER PKCS#12 PFX containers (`ewallet.p12`, including `.zip` wallet bundles) using
+//!   PBES2 + PBKDF2 (`HMAC-SHA1`/`SHA256`/`SHA384`/`SHA512`) + AES-CBC (`128`/`192`/`256`), with
+//!   RFC 7292 `MacData` HMAC verification when present.
+//! - Auto-login `cwallet.sso` payloads carrying the 12-byte Oracle SSO header prefix followed by a
+//!   PKCS#12 PFX container using an empty password. Proprietary obfuscated SSO password headers and
+//!   legacy PKCS#12 3DES PBE schemes are not supported.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::UNIX_EPOCH;
 
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
+use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
-use sha2::{Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::NativeOracleConfig;
 use crate::errors::OracleError;
@@ -17,6 +29,11 @@ use crate::errors::OracleError;
 const ORACLE_SSO_MAGIC_BE: [u8; 4] = [0xA1, 0xF8, 0x4E, 0x37];
 const ORACLE_SSO_MAGIC_LE: [u8; 4] = [0x37, 0x4E, 0xF8, 0xA1];
 const ORACLE_SSO_HEADER_LEN: usize = 12;
+
+const OID_SHA1: &str = "1.3.14.3.2.26";
+const OID_SHA256: &str = "2.16.840.1.101.3.4.2.1";
+const OID_SHA384: &str = "2.16.840.1.101.3.4.2.2";
+const OID_SHA512: &str = "2.16.840.1.101.3.4.2.3";
 
 const OID_PKCS7_DATA: &str = "1.2.840.113549.1.7.1";
 const OID_PKCS7_ENCRYPTED_DATA: &str = "1.2.840.113549.1.7.6";
@@ -40,8 +57,15 @@ const SEPS_PASSWORD_PREFIX: &str = "oracle.security.client.password";
 const SEPS_DEFAULT_USERNAME: &str = "oracle.security.client.default_username";
 const SEPS_DEFAULT_PASSWORD: &str = "oracle.security.client.default_password";
 
-const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
+const MAX_WALLET_TOTAL_ITERATIONS: u64 = 2_000_000;
+const MAX_ENCRYPTED_BLOBS: usize = 16;
+const MAX_WALLET_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ASN1_DEPTH: usize = 32;
+const MAX_CACHED_WALLETS: usize = 64;
+
+const DECRYPT_FAILURE_MSG: &str =
+    "failed to decrypt Oracle SEPS wallet (invalid wallet_password or corrupted cipher payload)";
 
 /// Resolved Oracle SEPS credential pair with secret-redacted `Debug` formatting.
 #[derive(Clone, PartialEq, Eq)]
@@ -63,7 +87,7 @@ impl fmt::Debug for SepsCredential {
 struct SepsIndexedEntry {
     connect_string: String,
     user: String,
-    password: String,
+    password: Zeroizing<String>,
 }
 
 /// Parsed in-memory Oracle SEPS credential store with secret-redacted `Debug` output.
@@ -84,6 +108,68 @@ impl fmt::Debug for SepsCredentialStore {
             .field("targets", &targets)
             .field("has_default", &self.default_credential.is_some())
             .finish()
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum SepsWalletCacheSource {
+    File {
+        path: PathBuf,
+        len: u64,
+        mtime_ns: u128,
+    },
+    Inline {
+        digest: [u8; 32],
+    },
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct SepsWalletCacheKey {
+    source: SepsWalletCacheSource,
+    password_present: bool,
+    password_digest: [u8; 32],
+}
+
+static SEPS_WALLET_CACHE: LazyLock<Mutex<HashMap<SepsWalletCacheKey, SepsCredentialStore>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct WorkBudget {
+    total_iterations: u64,
+    encrypted_blobs: usize,
+}
+
+impl WorkBudget {
+    const fn new() -> Self {
+        Self {
+            total_iterations: 0,
+            encrypted_blobs: 0,
+        }
+    }
+
+    fn charge_iterations(&mut self, iterations: u32) -> Result<(), OracleError> {
+        if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+            return Err(OracleError::Auth(format!(
+                "invalid KDF iteration count {iterations} in Oracle SEPS wallet"
+            )));
+        }
+        let next = self.total_iterations.saturating_add(u64::from(iterations));
+        if next > MAX_WALLET_TOTAL_ITERATIONS {
+            return Err(OracleError::Auth(
+                "Oracle SEPS wallet cumulative KDF iteration budget exceeded".to_owned(),
+            ));
+        }
+        self.total_iterations = next;
+        Ok(())
+    }
+
+    fn charge_encrypted_blob(&mut self) -> Result<(), OracleError> {
+        self.encrypted_blobs += 1;
+        if self.encrypted_blobs > MAX_ENCRYPTED_BLOBS {
+            return Err(OracleError::Auth(
+                "Oracle SEPS wallet exceeds maximum supported encrypted content parts".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -197,10 +283,10 @@ fn decode_oid(bytes: &[u8]) -> Result<String, OracleError> {
     let mut in_arc = false;
     for &b in &bytes[1..] {
         in_arc = true;
-        acc = acc
-            .checked_shl(7)
-            .ok_or_else(|| OracleError::Auth("ASN.1 OID arc overflow".to_owned()))?
-            | u64::from(b & 0x7F);
+        if acc > (u64::MAX >> 7) {
+            return Err(OracleError::Auth("ASN.1 OID arc overflow".to_owned()));
+        }
+        acc = (acc << 7) | u64::from(b & 0x7F);
         if (b & 0x80) == 0 {
             parts.push(acc.to_string());
             acc = 0;
@@ -265,26 +351,27 @@ fn extract_octet_bytes(tlv: Asn1Tlv<'_>, depth: usize) -> Result<Vec<u8>, Oracle
     }
 }
 
-fn decode_asn1_string(tlv: Asn1Tlv<'_>, depth: usize) -> Result<String, OracleError> {
+fn decode_asn1_string(tlv: Asn1Tlv<'_>, depth: usize) -> Result<Zeroizing<String>, OracleError> {
     if depth > MAX_ASN1_DEPTH {
         return Err(OracleError::Auth(
             "ASN.1 string nesting exceeds limit in Oracle SEPS wallet".to_owned(),
         ));
     }
-    let raw = match tlv.tag {
+    let mut raw = match tlv.tag {
         0x1E => {
             if !tlv.value.len().is_multiple_of(2) {
                 return Err(OracleError::Auth(
                     "odd-length BMPString in Oracle SEPS wallet".to_owned(),
                 ));
             }
-            let units: Vec<u16> = tlv
-                .value
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| u16::from_be_bytes(*pair))
-                .collect();
+            let units: Zeroizing<Vec<u16>> = Zeroizing::new(
+                tlv.value
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_be_bytes(*pair))
+                    .collect(),
+            );
             String::from_utf16(&units).map_err(|_| {
                 OracleError::Auth("invalid UTF-16 BMPString in Oracle SEPS wallet".to_owned())
             })?
@@ -292,14 +379,14 @@ fn decode_asn1_string(tlv: Asn1Tlv<'_>, depth: usize) -> Result<String, OracleEr
         0x0C | 0x13 | 0x16 | 0x1A | 0x04 => String::from_utf8(tlv.value.to_vec())
             .map_err(|_| OracleError::Auth("non-UTF-8 string in Oracle SEPS wallet".to_owned()))?,
         0x24 => {
-            let bytes = extract_octet_bytes(tlv, depth + 1)?;
-            String::from_utf8(bytes).map_err(|_| {
+            let bytes = Zeroizing::new(extract_octet_bytes(tlv, depth + 1)?);
+            String::from_utf8(bytes.to_vec()).map_err(|_| {
                 OracleError::Auth("non-UTF-8 constructed string in Oracle SEPS wallet".to_owned())
             })?
         }
         0xA0 => {
             let (inner, _) = read_tlv(tlv.value, depth + 1)?;
-            decode_asn1_string(inner, depth + 1)?
+            return decode_asn1_string(inner, depth + 1);
         }
         other => {
             return Err(OracleError::Auth(format!(
@@ -307,7 +394,9 @@ fn decode_asn1_string(tlv: Asn1Tlv<'_>, depth: usize) -> Result<String, OracleEr
             )));
         }
     };
-    Ok(raw.trim_end_matches('\0').to_owned())
+    let trimmed = Zeroizing::new(raw.trim_end_matches('\0').to_owned());
+    raw.zeroize();
+    Ok(trimmed)
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +405,223 @@ enum Pbkdf2Prf {
     HmacSha256,
     HmacSha384,
     HmacSha512,
+}
+
+#[derive(Clone, Copy)]
+enum Pkcs12MacHash {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Pkcs12MacHash {
+    const fn block_len(self) -> usize {
+        match self {
+            Self::Sha1 | Self::Sha256 => 64,
+            Self::Sha384 | Self::Sha512 => 128,
+        }
+    }
+
+    const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    fn hash_once(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha1 => Sha1::digest(data).to_vec(),
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha384 => Sha384::digest(data).to_vec(),
+            Self::Sha512 => Sha512::digest(data).to_vec(),
+        }
+    }
+}
+
+fn encode_pkcs12_bmp_password(password: &str) -> Zeroizing<Vec<u8>> {
+    if password.is_empty() {
+        return Zeroizing::new(vec![0x00, 0x00]);
+    }
+    let mut out = Vec::with_capacity((password.len() + 1) * 2);
+    for unit in password.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
+    out.extend_from_slice(&[0x00, 0x00]);
+    Zeroizing::new(out)
+}
+
+/// RFC 7292 Appendix B.2 PKCS#12 key derivation (`id = 3` for integrity MAC keys).
+fn pkcs12_kdf(
+    hash: Pkcs12MacHash,
+    id: u8,
+    password_bmp: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    out_len: usize,
+) -> Zeroizing<Vec<u8>> {
+    let v = hash.block_len();
+    let u = hash.digest_len();
+    let d = vec![id; v];
+
+    let s_len = if salt.is_empty() {
+        0
+    } else {
+        v * salt.len().div_ceil(v)
+    };
+    let mut s = Vec::with_capacity(s_len);
+    for idx in 0..s_len {
+        s.push(salt[idx % salt.len()]);
+    }
+
+    let p_len = if password_bmp.is_empty() {
+        0
+    } else {
+        v * password_bmp.len().div_ceil(v)
+    };
+    let mut p = Zeroizing::new(Vec::with_capacity(p_len));
+    for idx in 0..p_len {
+        p.push(password_bmp[idx % password_bmp.len()]);
+    }
+
+    let mut i_buf = Zeroizing::new(Vec::with_capacity(s.len() + p.len()));
+    i_buf.extend_from_slice(&s);
+    i_buf.extend_from_slice(&p);
+
+    let c = out_len.div_ceil(u);
+    let mut derived = Zeroizing::new(Vec::with_capacity(c * u));
+    for block_idx in 0..c {
+        let mut input = Zeroizing::new(Vec::with_capacity(d.len() + i_buf.len()));
+        input.extend_from_slice(&d);
+        input.extend_from_slice(&i_buf);
+        let mut a = Zeroizing::new(hash.hash_once(&input));
+        for _ in 1..iterations {
+            a = Zeroizing::new(hash.hash_once(&a));
+        }
+        derived.extend_from_slice(&a);
+        if block_idx + 1 < c {
+            let mut b = Zeroizing::new(Vec::with_capacity(v));
+            for idx in 0..v {
+                b.push(a[idx % a.len()]);
+            }
+            for chunk in i_buf.chunks_exact_mut(v) {
+                let mut carry = 1u16;
+                for idx in (0..v).rev() {
+                    let sum = u16::from(chunk[idx]) + u16::from(b[idx]) + carry;
+                    chunk[idx] = (sum & 0xFF) as u8;
+                    carry = sum >> 8;
+                }
+            }
+        }
+    }
+    derived.truncate(out_len);
+    derived
+}
+
+fn verify_hmac(hash: Pkcs12MacHash, key: &[u8], data: &[u8], expected: &[u8]) -> bool {
+    match hash {
+        Pkcs12MacHash::Sha1 => Hmac::<Sha1>::new_from_slice(key)
+            .map(|mut m| {
+                m.update(data);
+                m.verify_slice(expected).is_ok()
+            })
+            .unwrap_or(false),
+        Pkcs12MacHash::Sha256 => Hmac::<Sha256>::new_from_slice(key)
+            .map(|mut m| {
+                m.update(data);
+                m.verify_slice(expected).is_ok()
+            })
+            .unwrap_or(false),
+        Pkcs12MacHash::Sha384 => Hmac::<Sha384>::new_from_slice(key)
+            .map(|mut m| {
+                m.update(data);
+                m.verify_slice(expected).is_ok()
+            })
+            .unwrap_or(false),
+        Pkcs12MacHash::Sha512 => Hmac::<Sha512>::new_from_slice(key)
+            .map(|mut m| {
+                m.update(data);
+                m.verify_slice(expected).is_ok()
+            })
+            .unwrap_or(false),
+    }
+}
+
+fn verify_pfx_mac(
+    mac_data_tlv: Asn1Tlv<'_>,
+    auth_safe_payload: &[u8],
+    password: &str,
+    budget: &mut WorkBudget,
+) -> Result<(), OracleError> {
+    if mac_data_tlv.tag != 0x30 {
+        return Err(OracleError::Auth(
+            "malformed PKCS#12 MacData in Oracle SEPS wallet".to_owned(),
+        ));
+    }
+    let fields = read_all_children(mac_data_tlv.value, 0)?;
+    if fields.len() < 2 || fields[0].tag != 0x30 || fields[1].tag != 0x04 {
+        return Err(OracleError::Auth(
+            "malformed PKCS#12 MacData fields in Oracle SEPS wallet".to_owned(),
+        ));
+    }
+    let digest_info = read_all_children(fields[0].value, 0)?;
+    if digest_info.len() < 2 || digest_info[0].tag != 0x30 || digest_info[1].tag != 0x04 {
+        return Err(OracleError::Auth(
+            "malformed PKCS#12 DigestInfo in Oracle SEPS wallet".to_owned(),
+        ));
+    }
+    let alg_items = read_all_children(digest_info[0].value, 0)?;
+    if alg_items.is_empty() || alg_items[0].tag != 0x06 {
+        return Err(OracleError::Auth(
+            "malformed PKCS#12 MAC AlgorithmIdentifier in Oracle SEPS wallet".to_owned(),
+        ));
+    }
+    let hash = match decode_oid(alg_items[0].value)?.as_str() {
+        OID_SHA1 => Pkcs12MacHash::Sha1,
+        OID_SHA256 => Pkcs12MacHash::Sha256,
+        OID_SHA384 => Pkcs12MacHash::Sha384,
+        OID_SHA512 => Pkcs12MacHash::Sha512,
+        other => {
+            return Err(OracleError::Auth(format!(
+                "unsupported PKCS#12 MAC digest OID `{other}` in Oracle SEPS wallet"
+            )));
+        }
+    };
+    let expected_mac = digest_info[1].value;
+    let salt = fields[1].value;
+    let iterations = if let Some(&iter_tlv) = fields.get(2) {
+        if iter_tlv.tag != 0x02 {
+            return Err(OracleError::Auth(
+                "malformed PKCS#12 MAC iteration count in Oracle SEPS wallet".to_owned(),
+            ));
+        }
+        let iter_u64 = decode_u64_integer(iter_tlv.value)?;
+        u32::try_from(iter_u64).map_err(|_| {
+            OracleError::Auth(format!(
+                "invalid KDF iteration count {iter_u64} in Oracle SEPS wallet"
+            ))
+        })?
+    } else {
+        1
+    };
+    budget.charge_iterations(iterations)?;
+
+    let bmp_pw = encode_pkcs12_bmp_password(password);
+    let key = pkcs12_kdf(hash, 3, &bmp_pw, salt, iterations, hash.digest_len());
+    if verify_hmac(hash, &key, auth_safe_payload, expected_mac) {
+        return Ok(());
+    }
+    if password.is_empty() {
+        // Some toolkits encode an empty PKCS#12 password as 0 bytes rather than 2 NUL bytes.
+        let empty_key = pkcs12_kdf(hash, 3, &[], salt, iterations, hash.digest_len());
+        if verify_hmac(hash, &empty_key, auth_safe_payload, expected_mac) {
+            return Ok(());
+        }
+    }
+    Err(OracleError::Auth(DECRYPT_FAILURE_MSG.to_owned()))
 }
 
 #[derive(Clone, Copy)]
@@ -339,7 +645,8 @@ fn decrypt_pbes2(
     alg_params: Asn1Tlv<'_>,
     ciphertext: &[u8],
     password: &[u8],
-) -> Result<Vec<u8>, OracleError> {
+    budget: &mut WorkBudget,
+) -> Result<Zeroizing<Vec<u8>>, OracleError> {
     if alg_params.tag != 0x30 {
         return Err(OracleError::Auth(
             "expected PBES2-params SEQUENCE in Oracle SEPS wallet".to_owned(),
@@ -377,14 +684,12 @@ fn decrypt_pbes2(
     }
     let salt = pbkdf2_items[0].value;
     let iter_u64 = decode_u64_integer(pbkdf2_items[1].value)?;
-    let iterations = u32::try_from(iter_u64)
-        .ok()
-        .filter(|&n| (1..=MAX_PBKDF2_ITERATIONS).contains(&n))
-        .ok_or_else(|| {
-            OracleError::Auth(format!(
-                "invalid PBKDF2 iteration count {iter_u64} in Oracle SEPS wallet"
-            ))
-        })?;
+    let iterations = u32::try_from(iter_u64).map_err(|_| {
+        OracleError::Auth(format!(
+            "invalid PBKDF2 iteration count {iter_u64} in Oracle SEPS wallet"
+        ))
+    })?;
+    budget.charge_iterations(iterations)?;
 
     let mut explicit_key_len: Option<usize> = None;
     let mut prf = Pbkdf2Prf::HmacSha1;
@@ -448,7 +753,7 @@ fn decrypt_pbes2(
         ));
     }
 
-    let mut derived = vec![0u8; key_len];
+    let mut derived = Zeroizing::new(vec![0u8; key_len]);
     match prf {
         Pbkdf2Prf::HmacSha1 => pbkdf2_hmac::<Sha1>(password, salt, iterations, &mut derived),
         Pbkdf2Prf::HmacSha256 => pbkdf2_hmac::<Sha256>(password, salt, iterations, &mut derived),
@@ -457,50 +762,42 @@ fn decrypt_pbes2(
     }
 
     if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
-        return Err(OracleError::Auth(
-            "invalid AES-CBC ciphertext block alignment in Oracle SEPS wallet".to_owned(),
-        ));
+        return Err(OracleError::Auth(DECRYPT_FAILURE_MSG.to_owned()));
     }
-    let mut buf = ciphertext.to_vec();
+    let mut buf = Zeroizing::new(ciphertext.to_vec());
     let decrypted_len = match cipher {
         AesCbcCipher::Aes128 => {
-            let key: [u8; 16] = derived.as_slice().try_into().map_err(|_| {
+            let mut key: [u8; 16] = derived.as_slice().try_into().map_err(|_| {
                 OracleError::Auth("AES-128 key derivation length mismatch".to_owned())
             })?;
-            cbc::Decryptor::<aes::Aes128>::new(&key.into(), &iv.into())
+            let res = cbc::Decryptor::<aes::Aes128>::new(&key.into(), &iv.into())
                 .decrypt_padded::<Pkcs7>(&mut buf)
-                .map_err(|_| {
-                    OracleError::Auth(
-                        "failed to decrypt Oracle SEPS wallet (invalid wallet_password or corrupted cipher payload)".to_owned(),
-                    )
-                })?
-                .len()
+                .map(|plain| plain.len())
+                .map_err(|_| OracleError::Auth(DECRYPT_FAILURE_MSG.to_owned()));
+            key.zeroize();
+            res?
         }
         AesCbcCipher::Aes192 => {
-            let key: [u8; 24] = derived.as_slice().try_into().map_err(|_| {
+            let mut key: [u8; 24] = derived.as_slice().try_into().map_err(|_| {
                 OracleError::Auth("AES-192 key derivation length mismatch".to_owned())
             })?;
-            cbc::Decryptor::<aes::Aes192>::new(&key.into(), &iv.into())
+            let res = cbc::Decryptor::<aes::Aes192>::new(&key.into(), &iv.into())
                 .decrypt_padded::<Pkcs7>(&mut buf)
-                .map_err(|_| {
-                    OracleError::Auth(
-                        "failed to decrypt Oracle SEPS wallet (invalid wallet_password or corrupted cipher payload)".to_owned(),
-                    )
-                })?
-                .len()
+                .map(|plain| plain.len())
+                .map_err(|_| OracleError::Auth(DECRYPT_FAILURE_MSG.to_owned()));
+            key.zeroize();
+            res?
         }
         AesCbcCipher::Aes256 => {
-            let key: [u8; 32] = derived.as_slice().try_into().map_err(|_| {
+            let mut key: [u8; 32] = derived.as_slice().try_into().map_err(|_| {
                 OracleError::Auth("AES-256 key derivation length mismatch".to_owned())
             })?;
-            cbc::Decryptor::<aes::Aes256>::new(&key.into(), &iv.into())
+            let res = cbc::Decryptor::<aes::Aes256>::new(&key.into(), &iv.into())
                 .decrypt_padded::<Pkcs7>(&mut buf)
-                .map_err(|_| {
-                    OracleError::Auth(
-                        "failed to decrypt Oracle SEPS wallet (invalid wallet_password or corrupted cipher payload)".to_owned(),
-                    )
-                })?
-                .len()
+                .map(|plain| plain.len())
+                .map_err(|_| OracleError::Auth(DECRYPT_FAILURE_MSG.to_owned()));
+            key.zeroize();
+            res?
         }
     };
     buf.truncate(decrypted_len);
@@ -522,7 +819,8 @@ fn extract_friendly_name(attrs_tlv: Asn1Tlv<'_>) -> Result<Option<String>, Oracl
         if decode_oid(parts[0].value)? == OID_PKCS9_FRIENDLY_NAME {
             let values = read_all_children(parts[1].value, 0)?;
             if let Some(first) = values.first() {
-                return Ok(Some(decode_asn1_string(*first, 0)?));
+                let name = decode_asn1_string(*first, 0)?;
+                return Ok(Some(name.as_str().to_owned()));
             }
         }
     }
@@ -531,7 +829,7 @@ fn extract_friendly_name(attrs_tlv: Asn1Tlv<'_>) -> Result<Option<String>, Oracl
 
 fn parse_safe_contents(
     bytes: &[u8],
-    secrets: &mut BTreeMap<String, String>,
+    secrets: &mut BTreeMap<String, Zeroizing<String>>,
     depth: usize,
 ) -> Result<(), OracleError> {
     if depth > MAX_ASN1_DEPTH {
@@ -586,8 +884,10 @@ fn parse_safe_contents(
 fn parse_encrypted_data_content(
     content_bytes: &[u8],
     password: &[u8],
-    secrets: &mut BTreeMap<String, String>,
+    secrets: &mut BTreeMap<String, Zeroizing<String>>,
+    budget: &mut WorkBudget,
 ) -> Result<(), OracleError> {
+    budget.charge_encrypted_blob()?;
     let (enc_data_seq, _) = read_tlv(content_bytes, 0)?;
     if enc_data_seq.tag != 0x30 {
         return Err(OracleError::Auth(
@@ -619,8 +919,9 @@ fn parse_encrypted_data_content(
         )));
     }
     let ciphertext = extract_octet_bytes(eci_fields[2], 0)?;
-    let plaintext = decrypt_pbes2(alg_fields[1], &ciphertext, password)?;
+    let plaintext = decrypt_pbes2(alg_fields[1], &ciphertext, password, budget)?;
     parse_safe_contents(&plaintext, secrets, 0)
+        .map_err(|_| OracleError::Auth(DECRYPT_FAILURE_MSG.to_owned()))
 }
 
 fn strip_optional_sso_header(raw: &[u8]) -> Result<&[u8], OracleError> {
@@ -628,6 +929,11 @@ fn strip_optional_sso_header(raw: &[u8]) -> Result<&[u8], OracleError> {
         return Err(OracleError::Auth(
             "Oracle SEPS wallet payload is empty".to_owned(),
         ));
+    }
+    if raw.len() > MAX_WALLET_FILE_BYTES {
+        return Err(OracleError::Auth(format!(
+            "Oracle SEPS wallet exceeds maximum size of {MAX_WALLET_FILE_BYTES} bytes"
+        )));
     }
     if raw.len() > ORACLE_SSO_HEADER_LEN
         && (raw[..4] == ORACLE_SSO_MAGIC_BE || raw[..4] == ORACLE_SSO_MAGIC_LE)
@@ -657,7 +963,7 @@ fn normalize_target_key(raw: &str) -> String {
 }
 
 impl SepsCredentialStore {
-    /// Parse an Oracle `cwallet.sso` or `ewallet.p12` PKCS#12 credential store in memory.
+    /// Parse an Oracle `ewallet.p12` or SSO-prefixed PKCS#12 credential store in memory.
     pub fn parse(raw_bytes: &[u8], wallet_password: Option<&str>) -> Result<Self, OracleError> {
         let pfx_bytes = strip_optional_sso_header(raw_bytes)?;
         let (pfx_seq, _) = read_tlv(pfx_bytes, 0)?;
@@ -689,6 +995,13 @@ impl SepsCredentialStore {
         }
         let (auth_safe_octets_tlv, _) = read_tlv(auth_safe_fields[1].value, 0)?;
         let auth_safe_payload = extract_octet_bytes(auth_safe_octets_tlv, 0)?;
+
+        let mut budget = WorkBudget::new();
+        let password_str = wallet_password.unwrap_or("");
+        if let Some(&mac_data_tlv) = pfx_fields.get(2) {
+            verify_pfx_mac(mac_data_tlv, &auth_safe_payload, password_str, &mut budget)?;
+        }
+
         let (safe_list_seq, _) = read_tlv(&auth_safe_payload, 0)?;
         if safe_list_seq.tag != 0x30 {
             return Err(OracleError::Auth(
@@ -696,9 +1009,10 @@ impl SepsCredentialStore {
             ));
         }
 
-        let password_bytes = wallet_password.unwrap_or("").as_bytes();
-        let mut secrets: BTreeMap<String, String> = BTreeMap::new();
-        let mut last_decrypt_err: Option<OracleError> = None;
+        let password_bytes = Zeroizing::new(password_str.as_bytes().to_vec());
+        let mut plaintext_secrets: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+        let mut encrypted_secrets: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+        let mut has_encrypted_parts = false;
 
         for ci in read_all_children(safe_list_seq.value, 0)? {
             if ci.tag != 0x30 {
@@ -712,35 +1026,40 @@ impl SepsCredentialStore {
             match ci_oid.as_str() {
                 OID_PKCS7_DATA => {
                     let (octets_tlv, _) = read_tlv(ci_fields[1].value, 0)?;
-                    let data = extract_octet_bytes(octets_tlv, 0)?;
-                    parse_safe_contents(&data, &mut secrets, 0)?;
+                    let data = Zeroizing::new(extract_octet_bytes(octets_tlv, 0)?);
+                    parse_safe_contents(&data, &mut plaintext_secrets, 0)?;
                 }
                 OID_PKCS7_ENCRYPTED_DATA => {
-                    if let Err(err) = parse_encrypted_data_content(
+                    has_encrypted_parts = true;
+                    parse_encrypted_data_content(
                         ci_fields[1].value,
-                        password_bytes,
-                        &mut secrets,
-                    ) {
-                        last_decrypt_err = Some(err);
-                    }
+                        &password_bytes,
+                        &mut encrypted_secrets,
+                        &mut budget,
+                    )?;
                 }
                 _ => {}
             }
         }
 
-        if secrets.is_empty()
-            && let Some(err) = last_decrypt_err
-        {
-            return Err(err);
+        if !plaintext_secrets.is_empty() && (wallet_password.is_some() || has_encrypted_parts) {
+            return Err(OracleError::Auth(
+                "Oracle SEPS wallet contains unencrypted SecretBag entries alongside encrypted content or wallet_password".to_owned(),
+            ));
         }
 
-        Ok(Self::from_secret_map(&secrets))
+        let secrets = if has_encrypted_parts {
+            encrypted_secrets
+        } else {
+            plaintext_secrets
+        };
+        Self::from_secret_map(&secrets)
     }
 
-    fn from_secret_map(secrets: &BTreeMap<String, String>) -> Self {
+    fn from_secret_map(secrets: &BTreeMap<String, Zeroizing<String>>) -> Result<Self, OracleError> {
         let mut connect_strings: BTreeMap<String, String> = BTreeMap::new();
         let mut usernames: BTreeMap<String, String> = BTreeMap::new();
-        let mut passwords: BTreeMap<String, String> = BTreeMap::new();
+        let mut passwords: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
 
         for (key, value) in secrets {
             if !key.starts_with(SEPS_PREFIX) {
@@ -750,12 +1069,12 @@ impl SepsCredentialStore {
                 && !idx.is_empty()
                 && idx.bytes().all(|b| b.is_ascii_digit())
             {
-                connect_strings.insert(idx.to_owned(), value.clone());
+                connect_strings.insert(idx.to_owned(), value.as_str().to_owned());
             } else if let Some(idx) = key.strip_prefix(SEPS_USERNAME_PREFIX)
                 && !idx.is_empty()
                 && idx.bytes().all(|b| b.is_ascii_digit())
             {
-                usernames.insert(idx.to_owned(), value.clone());
+                usernames.insert(idx.to_owned(), value.as_str().to_owned());
             } else if let Some(idx) = key.strip_prefix(SEPS_PASSWORD_PREFIX)
                 && !idx.is_empty()
                 && idx.bytes().all(|b| b.is_ascii_digit())
@@ -767,35 +1086,56 @@ impl SepsCredentialStore {
         let mut entries = Vec::with_capacity(connect_strings.len());
         for (idx, connect_string) in connect_strings {
             if let Some(user) = usernames.get(&idx) {
-                let password = passwords.get(&idx).cloned().unwrap_or_default();
+                let Some(password) = passwords.get(&idx) else {
+                    return Err(OracleError::Auth(format!(
+                        "Oracle SEPS wallet entry `{connect_string}` has a username without a password"
+                    )));
+                };
                 entries.push(SepsIndexedEntry {
                     connect_string,
                     user: user.clone(),
-                    password,
+                    password: password.clone(),
                 });
             }
         }
 
-        let default_credential = secrets.get(SEPS_DEFAULT_USERNAME).map(|user| {
-            let password = secrets
-                .get(SEPS_DEFAULT_PASSWORD)
-                .cloned()
-                .unwrap_or_default();
-            SepsCredential {
-                user: user.clone(),
-                password,
-            }
-        });
+        let default_credential = if let Some(user) = secrets.get(SEPS_DEFAULT_USERNAME) {
+            let Some(password) = secrets.get(SEPS_DEFAULT_PASSWORD) else {
+                return Err(OracleError::Auth(
+                    "Oracle SEPS wallet default_username entry has no matching default_password"
+                        .to_owned(),
+                ));
+            };
+            Some(SepsCredential {
+                user: user.as_str().to_owned(),
+                password: password.as_str().to_owned(),
+            })
+        } else {
+            None
+        };
 
-        Self {
+        Ok(Self {
             entries,
             default_credential,
-        }
+        })
     }
 
-    /// Resolve a credential matching any candidate target (case-insensitive) or the wallet default.
+    /// Resolve a credential matching any candidate target (case-insensitive).
+    ///
+    /// Does not silently fall back to the wallet default credential; use
+    /// [`Self::resolve_with_default`] when opt-in default fallback is requested.
     #[must_use]
     pub fn resolve(&self, candidates: &[&str]) -> Option<SepsCredential> {
+        self.resolve_with_default(candidates, false)
+    }
+
+    /// Resolve a credential matching any candidate target, optionally falling back to the wallet default.
+    #[must_use]
+    pub fn resolve_with_default(
+        &self,
+        candidates: &[&str],
+        allow_default: bool,
+    ) -> Option<SepsCredential> {
         for candidate in candidates {
             let norm_candidate = normalize_target_key(candidate);
             if norm_candidate.is_empty() {
@@ -808,12 +1148,59 @@ impl SepsCredentialStore {
             {
                 return Some(SepsCredential {
                     user: entry.user.clone(),
-                    password: entry.password.clone(),
+                    password: entry.password.as_str().to_owned(),
                 });
             }
         }
-        self.default_credential.clone()
+        if allow_default {
+            self.default_credential.clone()
+        } else {
+            None
+        }
     }
+}
+
+fn read_bounded_reader<R: Read>(reader: R, label: &str) -> Result<Vec<u8>, OracleError> {
+    let mut limited = reader.take((MAX_WALLET_FILE_BYTES as u64) + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).map_err(|e| {
+        OracleError::Auth(format!("failed reading Oracle SEPS wallet {label}: {e}"))
+    })?;
+    if buf.len() > MAX_WALLET_FILE_BYTES {
+        return Err(OracleError::Auth(format!(
+            "Oracle SEPS wallet {label} exceeds maximum size of {MAX_WALLET_FILE_BYTES} bytes"
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_file(path: &Path) -> Result<(Vec<u8>, u64, u128), OracleError> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        OracleError::Auth(format!(
+            "failed to stat Oracle SEPS wallet file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let len = meta.len();
+    if len > MAX_WALLET_FILE_BYTES as u64 {
+        return Err(OracleError::Auth(format!(
+            "Oracle SEPS wallet file {} exceeds maximum size of {MAX_WALLET_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let file = std::fs::File::open(path).map_err(|e| {
+        OracleError::Auth(format!(
+            "failed to read Oracle SEPS wallet file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let bytes = read_bounded_reader(file, &path.display().to_string())?;
+    Ok((bytes, len, mtime_ns))
 }
 
 fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleError> {
@@ -823,7 +1210,7 @@ fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleE
     let mut sso_bytes = Vec::new();
     let mut p12_bytes = Vec::new();
     for idx in 0..archive.len() {
-        let mut file = archive.by_index(idx).map_err(|e| {
+        let file = archive.by_index(idx).map_err(|e| {
             OracleError::Auth(format!("failed reading Oracle SEPS wallet zip entry: {e}"))
         })?;
         let name = Path::new(file.name())
@@ -832,13 +1219,19 @@ fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleE
             .unwrap_or("")
             .to_ascii_lowercase();
         if name == "cwallet.sso" {
-            file.read_to_end(&mut sso_bytes).map_err(|e| {
-                OracleError::Auth(format!("failed reading cwallet.sso from wallet zip: {e}"))
-            })?;
+            if file.size() > MAX_WALLET_FILE_BYTES as u64 {
+                return Err(OracleError::Auth(format!(
+                    "Oracle SEPS wallet zip entry cwallet.sso exceeds maximum size of {MAX_WALLET_FILE_BYTES} bytes"
+                )));
+            }
+            sso_bytes = read_bounded_reader(file, "zip entry cwallet.sso")?;
         } else if name == "ewallet.p12" {
-            file.read_to_end(&mut p12_bytes).map_err(|e| {
-                OracleError::Auth(format!("failed reading ewallet.p12 from wallet zip: {e}"))
-            })?;
+            if file.size() > MAX_WALLET_FILE_BYTES as u64 {
+                return Err(OracleError::Auth(format!(
+                    "Oracle SEPS wallet zip entry ewallet.p12 exceeds maximum size of {MAX_WALLET_FILE_BYTES} bytes"
+                )));
+            }
+            p12_bytes = read_bounded_reader(file, "zip entry ewallet.p12")?;
         }
     }
     if !sso_bytes.is_empty() {
@@ -850,27 +1243,35 @@ fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleE
     }
 }
 
-fn read_seps_bytes_from_dir(dir: &Path) -> Result<Option<Vec<u8>>, OracleError> {
+fn read_seps_from_dir(dir: &Path) -> Result<Option<(Vec<u8>, SepsWalletCacheSource)>, OracleError> {
     for filename in ["cwallet.sso", "ewallet.p12"] {
         let candidate = dir.join(filename);
         if candidate.is_file() {
-            let bytes = std::fs::read(&candidate).map_err(|e| {
-                OracleError::Auth(format!(
-                    "failed to read Oracle SEPS wallet file {}: {e}",
-                    candidate.display()
-                ))
-            })?;
-            return Ok(Some(bytes));
+            let (bytes, len, mtime_ns) = read_bounded_file(&candidate)?;
+            let source = SepsWalletCacheSource::File {
+                path: candidate,
+                len,
+                mtime_ns,
+            };
+            return Ok(Some((bytes, source)));
         }
     }
     Ok(None)
 }
 
-fn discover_seps_wallet_bytes(cfg: &NativeOracleConfig) -> Result<Vec<u8>, OracleError> {
+fn discover_seps_wallet(
+    cfg: &NativeOracleConfig,
+) -> Result<(Vec<u8>, SepsWalletCacheSource), OracleError> {
     if let Some(ref raw) = cfg.cwallet_sso_data
         && !raw.is_empty()
     {
-        return Ok(raw.clone());
+        if raw.len() > MAX_WALLET_FILE_BYTES {
+            return Err(OracleError::Auth(format!(
+                "Oracle SEPS wallet exceeds maximum size of {MAX_WALLET_FILE_BYTES} bytes"
+            )));
+        }
+        let digest: [u8; 32] = Sha256::digest(raw).into();
+        return Ok((raw.clone(), SepsWalletCacheSource::Inline { digest }));
     }
 
     if let Some(ref loc) = cfg.wallet_location {
@@ -882,39 +1283,39 @@ fn discover_seps_wallet_bytes(cfg: &NativeOracleConfig) -> Result<Vec<u8>, Oracl
             )));
         }
         if path.is_file() {
-            let bytes = std::fs::read(path).map_err(|e| {
-                OracleError::Auth(format!(
-                    "failed to read Oracle SEPS wallet file {}: {e}",
-                    path.display()
-                ))
-            })?;
+            let (bytes, len, mtime_ns) = read_bounded_file(path)?;
+            let source = SepsWalletCacheSource::File {
+                path: path.to_path_buf(),
+                len,
+                mtime_ns,
+            };
             if bytes.starts_with(b"PK") {
                 if let Some(extracted) = read_seps_bytes_from_zip(&bytes)? {
-                    return Ok(extracted);
+                    return Ok((extracted, source));
                 }
                 return Err(OracleError::Auth(format!(
                     "Oracle wallet zip {} does not contain cwallet.sso or ewallet.p12",
                     path.display()
                 )));
             }
-            return Ok(bytes);
+            return Ok((bytes, source));
         }
-        if let Some(bytes) = read_seps_bytes_from_dir(path)? {
-            return Ok(bytes);
+        if let Some(found) = read_seps_from_dir(path)? {
+            return Ok(found);
         }
     }
 
     if let Some(ref tns_admin) = cfg.tns_admin
-        && let Some(bytes) = read_seps_bytes_from_dir(Path::new(tns_admin))?
+        && let Some(found) = read_seps_from_dir(Path::new(tns_admin))?
     {
-        return Ok(bytes);
+        return Ok(found);
     }
 
     if let Ok(env_tns_admin) = std::env::var("TNS_ADMIN")
         && !env_tns_admin.trim().is_empty()
-        && let Some(bytes) = read_seps_bytes_from_dir(Path::new(env_tns_admin.trim()))?
+        && let Some(found) = read_seps_from_dir(Path::new(env_tns_admin.trim()))?
     {
-        return Ok(bytes);
+        return Ok(found);
     }
 
     Err(OracleError::Auth(
@@ -922,15 +1323,38 @@ fn discover_seps_wallet_bytes(cfg: &NativeOracleConfig) -> Result<Vec<u8>, Oracl
     ))
 }
 
+fn load_cached_seps_store(cfg: &NativeOracleConfig) -> Result<SepsCredentialStore, OracleError> {
+    let (wallet_bytes, source) = discover_seps_wallet(cfg)?;
+    let password = cfg.wallet_password.as_deref();
+    let password_digest: [u8; 32] = Sha256::digest(password.unwrap_or("").as_bytes()).into();
+    let cache_key = SepsWalletCacheKey {
+        source,
+        password_present: password.is_some(),
+        password_digest,
+    };
+    if let Ok(guard) = SEPS_WALLET_CACHE.lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return Ok(cached.clone());
+    }
+    let parsed = SepsCredentialStore::parse(&wallet_bytes, password)?;
+    if let Ok(mut guard) = SEPS_WALLET_CACHE.lock() {
+        if guard.len() >= MAX_CACHED_WALLETS {
+            guard.clear();
+        }
+        guard.insert(cache_key, parsed.clone());
+    }
+    Ok(parsed)
+}
+
 /// Resolve Oracle SEPS `(user, password)` credentials for `cfg` and `resolved_connect_string`.
 pub fn resolve_seps_credentials(
     cfg: &NativeOracleConfig,
     resolved_connect_string: &str,
 ) -> Result<SepsCredential, OracleError> {
-    let wallet_bytes = discover_seps_wallet_bytes(cfg)?;
-    let store = SepsCredentialStore::parse(&wallet_bytes, cfg.wallet_password.as_deref())?;
+    let store = load_cached_seps_store(cfg)?;
     let host_port_service = format!("{}:{}/{}", cfg.host, cfg.port, cfg.service_name);
-    let mut candidates: Vec<&str> = Vec::with_capacity(6);
+    let mut candidates: Vec<&str> = Vec::with_capacity(5);
     if let Some(ref dsn) = cfg.dsn {
         candidates.push(dsn.as_str());
     }
@@ -939,7 +1363,6 @@ pub fn resolve_seps_credentials(
     }
     candidates.push(resolved_connect_string);
     candidates.push(&host_port_service);
-    candidates.push(cfg.service_name.as_str());
     if let Some(ref sid) = cfg.sid {
         candidates.push(sid.as_str());
     }
@@ -950,7 +1373,7 @@ pub fn resolve_seps_credentials(
             .or(cfg.connect_descriptor.as_deref())
             .unwrap_or(resolved_connect_string);
         OracleError::Auth(format!(
-            "Oracle SEPS wallet does not contain credentials matching `{target}` and has no default credential"
+            "Oracle SEPS wallet does not contain credentials matching `{target}`"
         ))
     })
 }
@@ -959,19 +1382,23 @@ pub fn resolve_seps_credentials(
 mod tests {
     use cbc::cipher::block_padding::Pkcs7;
     use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
+    use hmac::{Hmac, KeyInit, Mac};
     use pbkdf2::pbkdf2_hmac;
     use sha1::Sha1;
     use sha2::Sha256;
 
-    use super::{
-        ORACLE_SSO_MAGIC_BE, SepsCredential, SepsCredentialStore, resolve_seps_credentials,
-    };
     use crate::config::{NativeOracleConfig, RawOracleOptions};
     use crate::errors::OracleError;
 
-    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    use super::{
+        DECRYPT_FAILURE_MSG, MAX_PBKDF2_ITERATIONS, MAX_WALLET_FILE_BYTES, ORACLE_SSO_MAGIC_BE,
+        Pkcs12MacHash, SepsCredential, SepsCredentialStore, decode_oid, encode_pkcs12_bmp_password,
+        pkcs12_kdf, resolve_seps_credentials,
+    };
+
+    fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
-        let len = body.len();
+        let len = value.len();
         if len < 0x80 {
             out.push(len as u8);
         } else if len <= 0xFF {
@@ -982,7 +1409,14 @@ mod tests {
             out.push((len >> 8) as u8);
             out.push((len & 0xFF) as u8);
         }
-        out.extend_from_slice(body);
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn der_indefinite(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, 0x80];
+        out.extend_from_slice(value);
+        out.extend_from_slice(&[0x00, 0x00]);
         out
     }
 
@@ -1003,69 +1437,87 @@ mod tests {
     }
 
     fn der_int(val: u64) -> Vec<u8> {
-        if val == 0 {
-            return der_tlv(0x02, &[0]);
+        let bytes = val.to_be_bytes();
+        let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        let mut slice = bytes[first_nz..].to_vec();
+        if (slice[0] & 0x80) != 0 {
+            slice.insert(0, 0x00);
         }
-        let mut bytes = val.to_be_bytes().to_vec();
-        while bytes.len() > 1 && bytes[0] == 0 {
-            bytes.remove(0);
-        }
-        if (bytes[0] & 0x80) != 0 {
-            bytes.insert(0, 0);
-        }
-        der_tlv(0x02, &bytes)
+        der_tlv(0x02, &slice)
     }
 
-    fn der_oid(dotted: &str) -> Vec<u8> {
-        let arcs: Vec<u64> = dotted
+    fn der_oid(oid: &str) -> Vec<u8> {
+        let arcs: Vec<u64> = oid
             .split('.')
-            .map(|p| p.parse::<u64>().expect("numeric arc"))
+            .map(|p| p.parse::<u64>().expect("valid arc"))
             .collect();
         let mut body = vec![(arcs[0] * 40 + arcs[1]) as u8];
         for &arc in &arcs[2..] {
-            if arc == 0 {
-                body.push(0);
-                continue;
+            let mut tmp = Vec::new();
+            let mut n = arc;
+            tmp.push((n & 0x7F) as u8);
+            n >>= 7;
+            while n > 0 {
+                tmp.push(((n & 0x7F) as u8) | 0x80);
+                n >>= 7;
             }
-            let mut chunks = Vec::new();
-            let mut rem = arc;
-            while rem > 0 {
-                chunks.push((rem & 0x7F) as u8);
-                rem >>= 7;
-            }
-            chunks.reverse();
-            for (i, chunk) in chunks.iter().enumerate() {
-                if i + 1 < chunks.len() {
-                    body.push(chunk | 0x80);
-                } else {
-                    body.push(*chunk);
-                }
-            }
+            tmp.reverse();
+            body.extend_from_slice(&tmp);
         }
         der_tlv(0x06, &body)
     }
 
     fn der_bmp_string(s: &str) -> Vec<u8> {
-        let mut body = Vec::with_capacity(s.len() * 2);
+        let mut bytes = Vec::with_capacity(s.len() * 2);
         for unit in s.encode_utf16() {
-            body.extend_from_slice(&unit.to_be_bytes());
+            bytes.extend_from_slice(&unit.to_be_bytes());
         }
-        der_tlv(0x1E, &body)
+        der_tlv(0x1E, &bytes)
     }
 
-    fn build_secret_bag(friendly_name: &str, secret_value: &str) -> Vec<u8> {
-        let secret_bag_seq = der_seq(&[
-            der_oid("1.2.840.113549.1.12.10.1.5"),
-            der_tlv(0xA0, &der_tlv(0x04, secret_value.as_bytes())),
+    fn build_secret_bag(name: &str, value: &str) -> Vec<u8> {
+        let secret_bag = der_seq(&[
+            der_oid("2.16.840.1.113894.1.2.1"),
+            der_tlv(0xA0, &der_tlv(0x04, value.as_bytes())),
         ]);
-        let attr = der_seq(&[
+        let friendly_attr = der_seq(&[
             der_oid("1.2.840.113549.1.9.20"),
-            der_set(&[der_bmp_string(friendly_name)]),
+            der_set(&[der_bmp_string(name)]),
         ]);
         der_seq(&[
             der_oid("1.2.840.113549.1.12.10.1.5"),
-            der_tlv(0xA0, &secret_bag_seq),
-            der_set(&[attr]),
+            der_tlv(0xA0, &secret_bag),
+            der_set(&[friendly_attr]),
+        ])
+    }
+
+    fn build_mac_data(
+        auth_safe_payload: &[u8],
+        password: &str,
+        hash: Pkcs12MacHash,
+        iterations: u32,
+    ) -> Vec<u8> {
+        let salt = b"0123456789abcdef";
+        let bmp_pw = encode_pkcs12_bmp_password(password);
+        let key = pkcs12_kdf(hash, 3, &bmp_pw, salt, iterations, hash.digest_len());
+        let (alg_oid, digest) = match hash {
+            Pkcs12MacHash::Sha1 => {
+                let mut m = Hmac::<Sha1>::new_from_slice(&key).expect("hmac sha1");
+                m.update(auth_safe_payload);
+                ("1.3.14.3.2.26", m.finalize().into_bytes().to_vec())
+            }
+            Pkcs12MacHash::Sha256 => {
+                let mut m = Hmac::<Sha256>::new_from_slice(&key).expect("hmac sha256");
+                m.update(auth_safe_payload);
+                ("2.16.840.1.101.3.4.2.1", m.finalize().into_bytes().to_vec())
+            }
+            _ => unreachable!(),
+        };
+        let digest_info = der_seq(&[der_seq(&[der_oid(alg_oid)]), der_tlv(0x04, &digest)]);
+        der_seq(&[
+            digest_info,
+            der_tlv(0x04, salt),
+            der_int(u64::from(iterations)),
         ])
     }
 
@@ -1087,49 +1539,42 @@ mod tests {
         der_seq(&[der_int(3), auth_safe])
     }
 
-    fn build_pbes2_encrypted_pfx(
-        entries: &[(&str, &str)],
+    fn build_encrypted_content_info(
+        plaintext: &[u8],
         password: &str,
-        use_aes256_sha256: bool,
+        use_aes256: bool,
+        iterations: u32,
     ) -> Vec<u8> {
-        let bags: Vec<Vec<u8>> = entries
-            .iter()
-            .map(|(k, v)| build_secret_bag(k, v))
-            .collect();
-        let safe_contents = der_seq(&bags);
         let salt = b"0123456789abcdef";
-        let iv: [u8; 16] = *b"fedcba9876543210";
-        let iterations = 100u32;
+        let iv = [0x11u8; 16];
 
-        let padded_len = (safe_contents.len() / 16 + 1) * 16;
-        let mut buf = vec![0u8; padded_len];
-        buf[..safe_contents.len()].copy_from_slice(&safe_contents);
-
-        let (ciphertext, pbkdf2_params, enc_alg) = if use_aes256_sha256 {
+        let mut buf = vec![0u8; plaintext.len() + 16];
+        buf[..plaintext.len()].copy_from_slice(plaintext);
+        let (ciphertext, prf_oid, enc_oid) = if use_aes256 {
             let mut key = [0u8; 32];
             pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut key);
             let ct = cbc::Encryptor::<aes::Aes256>::new(&key.into(), &iv.into())
-                .encrypt_padded::<Pkcs7>(&mut buf, safe_contents.len())
-                .expect("aes256 encrypt")
+                .encrypt_padded::<Pkcs7>(&mut buf, plaintext.len())
+                .expect("encrypt aes256")
                 .to_vec();
-            let prf_alg = der_seq(&[der_oid("1.2.840.113549.2.9"), der_tlv(0x05, &[])]);
-            let kdf_params =
-                der_seq(&[der_tlv(0x04, salt), der_int(u64::from(iterations)), prf_alg]);
-            let enc = der_seq(&[der_oid("2.16.840.1.101.3.4.1.42"), der_tlv(0x04, &iv)]);
-            (ct, kdf_params, enc)
+            (ct, "1.2.840.113549.2.9", "2.16.840.1.101.3.4.1.42")
         } else {
             let mut key = [0u8; 16];
             pbkdf2_hmac::<Sha1>(password.as_bytes(), salt, iterations, &mut key);
             let ct = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
-                .encrypt_padded::<Pkcs7>(&mut buf, safe_contents.len())
-                .expect("aes128 encrypt")
+                .encrypt_padded::<Pkcs7>(&mut buf, plaintext.len())
+                .expect("encrypt aes128")
                 .to_vec();
-            let kdf_params = der_seq(&[der_tlv(0x04, salt), der_int(u64::from(iterations))]);
-            let enc = der_seq(&[der_oid("2.16.840.1.101.3.4.1.2"), der_tlv(0x04, &iv)]);
-            (ct, kdf_params, enc)
+            (ct, "1.2.840.113549.2.7", "2.16.840.1.101.3.4.1.2")
         };
 
+        let pbkdf2_params = der_seq(&[
+            der_tlv(0x04, salt),
+            der_int(u64::from(iterations)),
+            der_seq(&[der_oid(prf_oid)]),
+        ]);
         let kdf_alg = der_seq(&[der_oid("1.2.840.113549.1.5.12"), pbkdf2_params]);
+        let enc_alg = der_seq(&[der_oid(enc_oid), der_tlv(0x04, &iv)]);
         let pbes2_params = der_seq(&[kdf_alg, enc_alg]);
         let content_enc_alg = der_seq(&[der_oid("1.2.840.113549.1.5.13"), pbes2_params]);
         let enc_content_info = der_seq(&[
@@ -1138,20 +1583,39 @@ mod tests {
             der_tlv(0x80, &ciphertext),
         ]);
         let encrypted_data = der_seq(&[der_int(0), enc_content_info]);
-        let content_info = der_seq(&[
+        der_seq(&[
             der_oid("1.2.840.113549.1.7.6"),
             der_tlv(0xA0, &encrypted_data),
-        ]);
+        ])
+    }
+
+    fn build_pbes2_encrypted_pfx(
+        entries: &[(&str, &str)],
+        password: &str,
+        use_aes256: bool,
+        mac_hash: Option<Pkcs12MacHash>,
+    ) -> Vec<u8> {
+        let bags: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|(k, v)| build_secret_bag(k, v))
+            .collect();
+        let safe_contents = der_seq(&bags);
+        let content_info = build_encrypted_content_info(&safe_contents, password, use_aes256, 2048);
         let auth_safe_list = der_seq(&[content_info]);
         let auth_safe = der_seq(&[
             der_oid("1.2.840.113549.1.7.1"),
             der_tlv(0xA0, &der_tlv(0x04, &auth_safe_list)),
         ]);
-        der_seq(&[der_int(3), auth_safe])
+        if let Some(hash) = mac_hash {
+            let mac_data = build_mac_data(&auth_safe_list, password, hash, 1024);
+            der_seq(&[der_int(3), auth_safe, mac_data])
+        } else {
+            der_seq(&[der_int(3), auth_safe])
+        }
     }
 
     #[test]
-    fn parses_plain_and_sso_prefixed_cwallet_and_resolves_alias_and_default() {
+    fn parses_plain_and_sso_prefixed_cwallet_and_requires_opt_in_for_default() {
         let pfx = build_plain_pfx(&[
             ("oracle.security.client.connect_string1", "MYDB_HIGH"),
             ("oracle.security.client.username1", "app_user"),
@@ -1173,7 +1637,10 @@ mod tests {
             assert_eq!(matched.user, "app_user");
             assert_eq!(matched.password, "top-secret-1");
 
-            let fallback = store.resolve(&["other_alias"]).expect("default fallback");
+            assert!(store.resolve(&["other_alias"]).is_none());
+            let fallback = store
+                .resolve_with_default(&["other_alias"], true)
+                .expect("explicit default fallback");
             assert_eq!(fallback.user, "default_user");
             assert_eq!(fallback.password, "default-secret");
 
@@ -1187,17 +1654,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_pbes2_aes128_sha1_and_aes256_sha256_encrypted_wallets() {
+    fn parses_pbes2_aes128_sha1_and_aes256_sha256_with_mac_verification() {
         let entries = [
             ("oracle.security.client.connect_string1", "prod_db"),
             ("oracle.security.client.username1", "prod_svc"),
             ("oracle.security.client.password1", "prod-pw-999"),
         ];
 
-        for use_aes256 in [false, true] {
-            let pfx = build_pbes2_encrypted_pfx(&entries, "wallet-pass-123", use_aes256);
+        for (use_aes256, mac_hash) in [(false, Pkcs12MacHash::Sha1), (true, Pkcs12MacHash::Sha256)]
+        {
+            let pfx =
+                build_pbes2_encrypted_pfx(&entries, "wallet-pass-123", use_aes256, Some(mac_hash));
             let store = SepsCredentialStore::parse(&pfx, Some("wallet-pass-123"))
-                .expect("decrypt PBES2 wallet");
+                .expect("decrypt PBES2 wallet with valid MAC");
             let cred = store.resolve(&["PROD_DB"]).expect("match alias");
             assert_eq!(
                 cred,
@@ -1209,19 +1678,139 @@ mod tests {
 
             let bad_pw_err = SepsCredentialStore::parse(&pfx, Some("wrong-password"))
                 .expect_err("wrong wallet password must fail");
-            assert!(matches!(bad_pw_err, OracleError::Auth(_)));
+            assert!(bad_pw_err.to_string().contains(DECRYPT_FAILURE_MSG));
             assert!(!bad_pw_err.to_string().contains("wrong-password"));
             assert!(!bad_pw_err.to_string().contains("prod-pw-999"));
+
+            let mut tampered = pfx.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xFF;
+            let mac_err = SepsCredentialStore::parse(&tampered, Some("wallet-pass-123"))
+                .expect_err("tampered MAC must fail");
+            assert!(matches!(mac_err, OracleError::Auth(_)));
         }
     }
 
     #[test]
-    fn missing_alias_without_default_returns_auth_error_without_secret_leak() {
-        let pfx = build_plain_pfx(&[
-            ("oracle.security.client.connect_string1", "only_alias"),
-            ("oracle.security.client.username1", "svc_user"),
-            ("oracle.security.client.password1", "super-secret-pw"),
+    fn rejects_plaintext_secret_bags_when_password_or_encrypted_parts_exist() {
+        let plain_pfx = build_plain_pfx(&[
+            ("oracle.security.client.connect_string1", "mydb"),
+            ("oracle.security.client.username1", "u"),
+            ("oracle.security.client.password1", "p"),
         ]);
+        let err = SepsCredentialStore::parse(&plain_pfx, Some("pw"))
+            .expect_err("plaintext SecretBags must be rejected when password is supplied");
+        assert!(matches!(err, OracleError::Auth(_)));
+
+        let enc_bags = der_seq(&[
+            build_secret_bag("oracle.security.client.connect_string1", "mydb"),
+            build_secret_bag("oracle.security.client.username1", "real_user"),
+            build_secret_bag("oracle.security.client.password1", "real_pw"),
+        ]);
+        let enc_ci = build_encrypted_content_info(&enc_bags, "pw", true, 1024);
+        let plain_bags = der_seq(&[
+            build_secret_bag("oracle.security.client.connect_string1", "mydb"),
+            build_secret_bag("oracle.security.client.username1", "override_user"),
+            build_secret_bag("oracle.security.client.password1", "override_pw"),
+        ]);
+        let plain_ci = der_seq(&[
+            der_oid("1.2.840.113549.1.7.1"),
+            der_tlv(0xA0, &der_tlv(0x04, &plain_bags)),
+        ]);
+        let auth_safe_list = der_seq(&[enc_ci, plain_ci]);
+        let auth_safe = der_seq(&[
+            der_oid("1.2.840.113549.1.7.1"),
+            der_tlv(0xA0, &der_tlv(0x04, &auth_safe_list)),
+        ]);
+        let mixed_pfx = der_seq(&[der_int(3), auth_safe]);
+        let mixed_err = SepsCredentialStore::parse(&mixed_pfx, Some("pw"))
+            .expect_err("plaintext SecretBag alongside encrypted part must be rejected");
+        assert!(matches!(mixed_err, OracleError::Auth(_)));
+    }
+
+    #[test]
+    fn uniform_error_for_bad_padding_and_invalid_decrypted_asn1() {
+        let valid_garbage_plaintext = b"not valid asn1 payload at all!!!";
+        let ci_bad_asn1 = build_encrypted_content_info(valid_garbage_plaintext, "pw", true, 1024);
+        let auth_safe_list = der_seq(&[ci_bad_asn1]);
+        let auth_safe = der_seq(&[
+            der_oid("1.2.840.113549.1.7.1"),
+            der_tlv(0xA0, &der_tlv(0x04, &auth_safe_list)),
+        ]);
+        let pfx_bad_asn1 = der_seq(&[der_int(3), auth_safe]);
+
+        let err_bad_asn1 =
+            SepsCredentialStore::parse(&pfx_bad_asn1, Some("pw")).expect_err("invalid inner ASN.1");
+        let err_bad_pad =
+            SepsCredentialStore::parse(&pfx_bad_asn1, Some("wrong")).expect_err("wrong password");
+        assert_eq!(err_bad_asn1.to_string(), err_bad_pad.to_string());
+    }
+
+    #[test]
+    fn enforces_iteration_budget_file_size_oid_overflow_and_password_presence() {
+        let bags = der_seq(&[build_secret_bag(
+            "oracle.security.client.connect_string1",
+            "db",
+        )]);
+        let over_iter_ci =
+            build_encrypted_content_info(&bags, "pw", true, MAX_PBKDF2_ITERATIONS + 1);
+        let auth_safe_list = der_seq(&[over_iter_ci]);
+        let auth_safe = der_seq(&[
+            der_oid("1.2.840.113549.1.7.1"),
+            der_tlv(0xA0, &der_tlv(0x04, &auth_safe_list)),
+        ]);
+        let over_iter_pfx = der_seq(&[der_int(3), auth_safe]);
+        assert!(SepsCredentialStore::parse(&over_iter_pfx, Some("pw")).is_err());
+
+        let oversized = vec![0x30u8; MAX_WALLET_FILE_BYTES + 1];
+        assert!(SepsCredentialStore::parse(&oversized, None).is_err());
+
+        let overflow_oid = [
+            0x2Au8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+        ];
+        assert!(decode_oid(&overflow_oid).is_err());
+
+        let missing_pw_pfx = build_plain_pfx(&[
+            ("oracle.security.client.connect_string1", "db1"),
+            ("oracle.security.client.username1", "svc_user"),
+        ]);
+        let missing_pw_err = SepsCredentialStore::parse(&missing_pw_pfx, None)
+            .expect_err("username without password must fail");
+        assert!(missing_pw_err.to_string().contains("without a password"));
+    }
+
+    #[test]
+    fn parses_indefinite_length_der_and_does_not_match_default_service_name_or_default_cred() {
+        let bags = der_indefinite(
+            0x30,
+            &[
+                build_secret_bag("oracle.security.client.connect_string1", "freepdb1"),
+                build_secret_bag("oracle.security.client.username1", "wrong_db_user"),
+                build_secret_bag("oracle.security.client.password1", "wrong_db_pw"),
+                build_secret_bag("oracle.security.client.default_username", "def_user"),
+                build_secret_bag("oracle.security.client.default_password", "def_pw"),
+            ]
+            .concat(),
+        );
+        let content_info = der_indefinite(
+            0x30,
+            &[
+                der_oid("1.2.840.113549.1.7.1"),
+                der_indefinite(0xA0, &der_tlv(0x04, &bags)),
+            ]
+            .concat(),
+        );
+        let auth_safe_list = der_indefinite(0x30, &content_info);
+        let auth_safe = der_indefinite(
+            0x30,
+            &[
+                der_oid("1.2.840.113549.1.7.1"),
+                der_indefinite(0xA0, &der_tlv(0x04, &auth_safe_list)),
+            ]
+            .concat(),
+        );
+        let pfx = der_indefinite(0x30, &[der_int(3), auth_safe].concat());
+
         let cfg = NativeOracleConfig::validate(RawOracleOptions {
             dsn: Some("unknown_alias".to_owned()),
             cwallet_sso_data: Some(pfx),
@@ -1231,11 +1820,11 @@ mod tests {
         .expect("valid cfg");
 
         let err = resolve_seps_credentials(&cfg, "unknown_alias")
-            .expect_err("missing alias without default must fail");
-        assert!(matches!(err, OracleError::Auth(_)));
+            .expect_err("must not match default FREEPDB1 or wallet default credential");
         let msg = err.to_string();
         assert!(msg.contains("unknown_alias"));
-        assert!(!msg.contains("super-secret-pw"));
+        assert!(!msg.contains("wrong_db_pw"));
+        assert!(!msg.contains("def_pw"));
     }
 
     #[test]

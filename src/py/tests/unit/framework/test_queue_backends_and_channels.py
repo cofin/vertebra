@@ -371,7 +371,8 @@ async def test_oracle_executor_multilane_binds_update_commit_and_merge_lease() -
     claimed = await backend.dequeue(["cpu", "agent"], batch_size=5)
     assert [c.task_id for c in claimed] == ["ora-cpu", "ora-agent"]
     assert fake._jobs["ora-cpu"]["status"] == "running"
-    assert fake._jobs["ora-cpu"]["consumer_name"] == "ora-worker-1"
+    assert fake._jobs["ora-cpu"]["consumer_name"] == backend.claim_id
+    assert backend.claim_id.startswith("ora-worker-1:")
     assert fake._jobs["ora-cpu"]["receipt_handle"] is not None
     assert fake.commit_count > commits_before
 
@@ -1132,3 +1133,103 @@ async def test_sql_queue_backends_fence_other_consumers_and_release_keeps_attemp
     reclaimed = await other.dequeue(["io"], batch_size=1)
     assert [envelope.attempt for envelope in reclaimed] == [1]
     assert await other.ack(reclaimed[0]) is True
+
+
+def _default_postgres_executor_pair() -> tuple[Any, Any]:
+    executor = FakePostgreSQLQueueExecutor()
+    return (
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor),
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor),
+    )
+
+
+def _default_oracle_executor_pair() -> tuple[Any, Any]:
+    executor = FakeOracleQueueExecutor()
+    return (
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), executor=executor),
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), executor=executor),
+    )
+
+
+def _default_postgres_store_pair() -> tuple[Any, Any]:
+    store = cast("Any", StatefulAsyncQueueStore())
+    return (
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
+        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
+    )
+
+
+def _default_spanner_store_pair() -> tuple[Any, Any]:
+    store = cast("Any", _DeadLetterReportingQueueStore())
+    return (
+        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake"), store=store),
+        SpannerQueueBackend(QueueConfig(backend_url="spanner://fake"), store=store),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "pair_factory",
+    [
+        pytest.param(_default_postgres_executor_pair, id="postgres-executor"),
+        pytest.param(_default_oracle_executor_pair, id="oracle-executor"),
+        pytest.param(_default_postgres_store_pair, id="postgres-store"),
+        pytest.param(_default_spanner_store_pair, id="spanner-store"),
+    ],
+)
+async def test_default_config_backends_get_distinct_claim_ids_and_fence_after_release(
+    pair_factory: Callable[[], tuple[Any, Any]],
+) -> None:
+    """Verify two default-config worker backends still fence each other after release preserves attempt."""
+    worker_a, worker_b = pair_factory()
+    assert worker_a.claim_id != worker_b.claim_id
+
+    await worker_a.enqueue(TaskEnvelope(task_id="def-1", task_name="work", lane="io", max_retries=1))
+    claimed_a = await worker_a.dequeue(["io"], batch_size=1)
+    assert len(claimed_a) == 1
+
+    assert await worker_a.release(claimed_a[0]) is True
+    claimed_b = await worker_b.dequeue(["io"], batch_size=1)
+    assert len(claimed_b) == 1
+    assert claimed_b[0].attempt == claimed_a[0].attempt
+
+    assert await worker_a.ack(claimed_a[0]) is False
+    assert await worker_a.nack(claimed_a[0], error="stale", send_to_dlq=True) is None
+    assert await worker_a.release(claimed_a[0]) is False
+    assert await worker_b.list_dlq() == []
+    assert await worker_b.ack(claimed_b[0]) is True
+
+
+@pytest.mark.anyio
+async def test_postgres_executor_nack_dlq_uses_single_atomic_cte_statement() -> None:
+    """Verify PostgreSQLQueueBackend moves exhausted jobs to DLQ in one fenced CTE statement."""
+
+    class _RecordingPostgresExecutor(FakePostgreSQLQueueExecutor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.executed_sql: list[str] = []
+
+        async def execute(self, query: str, *params: Any) -> int:
+            self.executed_sql.append(query)
+            return await super().execute(query, *params)
+
+    executor = _RecordingPostgresExecutor()
+    owner = PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor)
+    other = PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor)
+
+    await owner.enqueue(TaskEnvelope(task_id="pg-cte-1", task_name="work", lane="io", max_retries=1))
+    claimed = (await owner.dequeue(["io"], batch_size=1))[0]
+    executor.executed_sql.clear()
+
+    assert await other.nack(claimed, error="fenced", send_to_dlq=True) is None
+    assert len(executor.executed_sql) == 1
+    assert "WITH del AS" in executor.executed_sql[0]
+    assert "INSERT INTO vertebra_queue_dlq" in executor.executed_sql[0]
+    assert await owner.list_dlq() == []
+
+    executor.executed_sql.clear()
+    dlq_entry = await owner.nack(claimed, error="fatal", send_to_dlq=True)
+    assert dlq_entry is not None
+    assert len(executor.executed_sql) == 1
+    assert "WITH del AS" in executor.executed_sql[0]
+    assert len(await owner.list_dlq()) == 1

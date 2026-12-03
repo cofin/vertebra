@@ -71,6 +71,30 @@ class _BaseFakeSQLQueueExecutor:
         self._lock = asyncio.Lock()
 
     def _execute_common(self, q: str, params: tuple[Any, ...]) -> int | None:
+        if "WITH DEL AS" in q and "INSERT INTO VERTEBRA_QUEUE_DLQ" in q:
+            task_id = params[0]
+            consumer_name = params[1]
+            has_handle = "RECEIPT_HANDLE" in q
+            receipt_handle = params[2] if has_handle else None
+            dlq_offset = 3 if has_handle else 2
+            dlq_id, err_type, err_msg, failed_at = params[dlq_offset : dlq_offset + 4]
+            job = self._jobs.get(task_id)
+            if job is None or job.get("status") != "running" or job.get("consumer_name") != consumer_name:
+                return 0
+            if has_handle and job.get("receipt_handle") != receipt_handle:
+                return 0
+            removed = self._jobs.pop(task_id)
+            self._dlq[dlq_id] = {
+                "dlq_id": dlq_id,
+                "task_id": removed["task_id"],
+                "task_name": removed["task_name"],
+                "lane": removed["lane"],
+                "payload": removed["payload"],
+                "error_type": err_type,
+                "error_message": err_msg,
+                "failed_at": failed_at,
+            }
+            return 1
         if "INSERT INTO VERTEBRA_QUEUE_JOBS" in q:
             row = dict(zip(_JOB_COLUMNS, params, strict=True))
             ikey = row["idempotency_key"]

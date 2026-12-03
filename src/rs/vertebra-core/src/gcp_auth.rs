@@ -577,9 +577,11 @@ pub fn parse_external_account_json(
     let token_url = validate_http_url(&raw_token_url, "token_url")?;
 
     let service_account_impersonation_url = match parsed.service_account_impersonation_url {
-        Some(raw) => Some(validate_http_url(
+        Some(raw) => Some(validate_impersonation_url_raw(
             &raw,
-            "service_account_impersonation_url",
+            expected_universe_domain,
+            None,
+            "external_account service_account_impersonation_url",
         )?),
         None => None,
     };
@@ -758,7 +760,106 @@ fn extract_impersonation_url_sa_slice(raw_url: &str) -> Option<&str> {
     Some(&raw_url[start..start + raw_sa.len()])
 }
 
-pub(crate) fn parse_impersonation_url(raw: &str) -> Result<(String, String), String> {
+fn url_host_is_loopback(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn validate_impersonation_url_origin(
+    parsed: &url::Url,
+    universe_domain: &str,
+    explicit_iam_endpoint: Option<&str>,
+    field_name: &str,
+) -> Result<(), String> {
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!(
+            "{field_name} must be an http or https URL with a host: '{}'",
+            parsed.as_str()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{field_name} must not include userinfo"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "{field_name} must not include query parameters or a fragment"
+        ));
+    }
+    let is_loopback = url_host_is_loopback(parsed);
+    if parsed.scheme() != "https" && !is_loopback {
+        return Err(format!(
+            "{field_name} requires https for non-loopback host '{}'",
+            parsed.host_str().unwrap_or_default()
+        ));
+    }
+    if is_loopback {
+        return Ok(());
+    }
+    let expected_host = format!("iamcredentials.{universe_domain}");
+    let matches_universe = parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case(&expected_host))
+        && parsed.port_or_known_default() == Some(443);
+    if matches_universe {
+        return Ok(());
+    }
+    if let Some(ep) = explicit_iam_endpoint
+        && let Ok(ep_url) = url::Url::parse(ep.trim())
+        && same_origin(parsed, &ep_url)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{field_name} host '{}' is not '{expected_host}' and does not match an explicit iam_endpoint override",
+        parsed.host_str().unwrap_or_default()
+    ))
+}
+
+fn validate_impersonation_url_raw(
+    raw: &str,
+    universe_domain: &str,
+    explicit_iam_endpoint: Option<&str>,
+    field_name: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field_name} must not be empty"));
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("invalid {field_name} '{trimmed}': {e}"))?;
+    validate_impersonation_url_origin(&parsed, universe_domain, explicit_iam_endpoint, field_name)?;
+    Ok(trimmed.to_string())
+}
+
+fn check_not_self_impersonation(base: &GcpAuthSource, target_sa: &str) -> Result<(), String> {
+    if let GcpAuthSource::ServiceAccount { key, .. } = base
+        && key.client_email.eq_ignore_ascii_case(target_sa.trim())
+    {
+        return Err(format!(
+            "service account '{}' cannot impersonate itself",
+            key.client_email
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_impersonation_url_for_universe(
+    raw: &str,
+    universe_domain: &str,
+    explicit_iam_endpoint: Option<&str>,
+) -> Result<(String, String), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(
@@ -771,11 +872,12 @@ pub(crate) fn parse_impersonation_url(raw: &str) -> Result<(String, String), Str
             "invalid impersonated_service_account service_account_impersonation_url '{trimmed}': {e}"
         )
     })?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(format!(
-            "impersonated_service_account service_account_impersonation_url must be an http or https URL with a host: '{trimmed}'"
-        ));
-    }
+    validate_impersonation_url_origin(
+        &parsed,
+        universe_domain,
+        explicit_iam_endpoint,
+        "impersonated_service_account service_account_impersonation_url",
+    )?;
     let path = parsed.path();
     let marker = "/serviceAccounts/";
     let marker_pos = path.find(marker).ok_or_else(|| {
@@ -883,6 +985,7 @@ fn parse_adc_source_value(
     quota_project_override: Option<&str>,
     token_uri_override: Option<&str>,
     universe_domain_override: Option<&str>,
+    explicit_iam_endpoint: Option<&str>,
     scopes: &[String],
 ) -> Result<ParsedAdcSource, String> {
     if depth > MAX_ADC_IMPERSONATION_DEPTH {
@@ -1021,7 +1124,11 @@ fn parse_adc_source_value(
                     "impersonated_service_account ADC JSON requires service_account_impersonation_url"
                         .to_string()
                 })?;
-            let (iam_endpoint, target_service_account) = parse_impersonation_url(raw_url)?;
+            let (iam_endpoint, target_service_account) = parse_impersonation_url_for_universe(
+                raw_url,
+                expected_universe_domain,
+                explicit_iam_endpoint,
+            )?;
             let source_value = parsed.source_credentials.ok_or_else(|| {
                 "impersonated_service_account ADC JSON requires source_credentials".to_string()
             })?;
@@ -1031,8 +1138,10 @@ fn parse_adc_source_value(
                 None,
                 token_uri_override,
                 universe_domain_override,
+                explicit_iam_endpoint,
                 scopes,
             )?;
+            check_not_self_impersonation(&inner.source, &target_service_account)?;
             let delegates = normalize_delegates(parsed.delegates)?;
             let quota_project_id = quota_project_override
                 .map(str::trim)
@@ -1628,6 +1737,11 @@ impl GcpTokenCache {
             None
         };
         let token_uri_override = opts.get("token_uri").map(String::as_str);
+        let explicit_non_default_iam_endpoint = opts
+            .get("iam_endpoint")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != DEFAULT_IAM_ENDPOINT)
+            .map(str::to_string);
         let option_delegates = parse_delegates_option(&opts)?;
 
         let mut base_source: Option<GcpAuthSource> = None;
@@ -1647,6 +1761,7 @@ impl GcpTokenCache {
                 quota_project_id.as_deref(),
                 token_uri_override,
                 universe_domain_override.as_deref(),
+                explicit_non_default_iam_endpoint.as_deref(),
                 &scopes,
             )
         };
@@ -1858,12 +1973,6 @@ impl GcpTokenCache {
             }
         }
 
-        let explicit_non_default_iam_endpoint = opts
-            .get("iam_endpoint")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && *s != DEFAULT_IAM_ENDPOINT)
-            .map(str::to_string);
-
         let source = if let Some(target_sa) = target_service_account {
             match base_source {
                 Some(GcpAuthSource::ImpersonatedServiceAccount {
@@ -1909,6 +2018,7 @@ impl GcpTokenCache {
                 }
                 other_base => {
                     let resolved_base = other_base.unwrap_or_else(&build_metadata_source);
+                    check_not_self_impersonation(&resolved_base, &target_sa)?;
                     let iam_endpoint = opts
                         .get("iam_endpoint")
                         .cloned()
@@ -1933,12 +2043,12 @@ impl GcpTokenCache {
             let resolved = base_source.ok_or_else(|| {
                 "unable to discover GCP credentials (checked gcp_options, GOOGLE_APPLICATION_CREDENTIALS, and ambient ADC)".to_string()
             })?;
-            if !option_delegates.is_empty()
+            if (!option_delegates.is_empty() || explicit_non_default_iam_endpoint.is_some())
                 && let GcpAuthSource::ImpersonatedServiceAccount {
                     base,
                     target_service_account,
-                    iam_endpoint,
-                    impersonation_url,
+                    iam_endpoint: adc_iam_endpoint,
+                    impersonation_url: adc_impersonation_url,
                     scopes,
                     mut delegates,
                     quota_project_id: adc_qp,
@@ -1950,6 +2060,12 @@ impl GcpTokenCache {
                         delegates.push(delegate);
                     }
                 }
+                let (iam_endpoint, impersonation_url) =
+                    if let Some(override_ep) = explicit_non_default_iam_endpoint {
+                        (override_ep, None)
+                    } else {
+                        (adc_iam_endpoint, adc_impersonation_url)
+                    };
                 GcpAuthSource::ImpersonatedServiceAccount {
                     base,
                     target_service_account,
@@ -3813,5 +3929,121 @@ mod tests {
         assert_eq!(sa.client_email, "sa@proj.iam.gserviceaccount.com");
         assert_eq!(sa.project_id.as_deref(), Some("proj"));
         assert_eq!(handle.quota_project_id().as_deref(), Some("qp-sa"));
+    }
+
+    #[test]
+    fn impersonation_url_validates_origin_scheme_userinfo_and_self_impersonation() {
+        let base_sa = serde_json::json!({
+            "type": "service_account",
+            "client_email": "src@proj.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
+            "token_uri": "https://oauth2.googleapis.com/token"
+        });
+        let write_temp_json = |payload: String| {
+            let mut file = tempfile::NamedTempFile::new().expect("temp adc file");
+            std::io::Write::write_all(&mut file, payload.as_bytes()).expect("write adc");
+            file
+        };
+        let make_adc = |url: &str| {
+            serde_json::json!({
+                "type": "impersonated_service_account",
+                "service_account_impersonation_url": url,
+                "source_credentials": base_sa,
+            })
+            .to_string()
+        };
+
+        for bad_url in [
+            "https://evil.example/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken",
+            "http://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken",
+            "https://iamcredentials.googleapis.com@evil.example/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken",
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken?foo=1",
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken#frag",
+            "https://169.254.169.254/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken",
+        ] {
+            let adc_file = write_temp_json(make_adc(bad_url));
+            let mut opts = HashMap::new();
+            opts.insert(
+                "application_credentials".to_string(),
+                adc_file.path().to_string_lossy().into_owned(),
+            );
+            opts.insert("use_metadata_server".to_string(), "false".to_string());
+            let err = GcpTokenCache::from_options_result(
+                &opts,
+                &["https://www.googleapis.com/auth/devstorage.read_write"],
+            )
+            .expect_err("expected rejection for untrusted impersonation URL");
+            assert!(
+                !err.is_empty(),
+                "expected descriptive rejection for {bad_url}"
+            );
+        }
+
+        // Self-impersonation via ADC file must be rejected.
+        let self_adc_file = write_temp_json(make_adc(
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/src@proj.iam.gserviceaccount.com:generateAccessToken",
+        ));
+        let mut self_adc_opts = HashMap::new();
+        self_adc_opts.insert(
+            "application_credentials".to_string(),
+            self_adc_file.path().to_string_lossy().into_owned(),
+        );
+        self_adc_opts.insert("use_metadata_server".to_string(), "false".to_string());
+        let self_err = GcpTokenCache::from_options_result(
+            &self_adc_opts,
+            &["https://www.googleapis.com/auth/devstorage.read_write"],
+        )
+        .expect_err("self-impersonation ADC must fail");
+        assert!(self_err.contains("cannot impersonate itself"));
+
+        // Self-impersonation via explicit target_service_account option must be rejected.
+        let base_sa_file = write_temp_json(base_sa.to_string());
+        let mut self_opt_opts = HashMap::new();
+        self_opt_opts.insert(
+            "application_credentials".to_string(),
+            base_sa_file.path().to_string_lossy().into_owned(),
+        );
+        self_opt_opts.insert(
+            "target_service_account".to_string(),
+            "SRC@proj.iam.gserviceaccount.com".to_string(),
+        );
+        self_opt_opts.insert("use_metadata_server".to_string(), "false".to_string());
+        let self_opt_err = GcpTokenCache::from_options_result(
+            &self_opt_opts,
+            &["https://www.googleapis.com/auth/devstorage.read_write"],
+        )
+        .expect_err("self-impersonation option must fail");
+        assert!(self_opt_err.contains("cannot impersonate itself"));
+
+        // Explicit iam_endpoint override must apply even when target_service_account is omitted.
+        let override_adc_file = write_temp_json(make_adc(
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken",
+        ));
+        let mut override_opts = HashMap::new();
+        override_opts.insert(
+            "application_credentials".to_string(),
+            override_adc_file.path().to_string_lossy().into_owned(),
+        );
+        override_opts.insert(
+            "iam_endpoint".to_string(),
+            "https://private-iam.example:8443".to_string(),
+        );
+        override_opts.insert("use_metadata_server".to_string(), "false".to_string());
+        let overridden = GcpTokenCache::from_options_result(
+            &override_opts,
+            &["https://www.googleapis.com/auth/devstorage.read_write"],
+        )
+        .expect("override iam_endpoint without target_service_account");
+        match &overridden.source {
+            GcpAuthSource::ImpersonatedServiceAccount {
+                iam_endpoint,
+                impersonation_url,
+                ..
+            } => {
+                assert_eq!(iam_endpoint, "https://private-iam.example:8443");
+                assert!(impersonation_url.is_none());
+            }
+            other => panic!("expected ImpersonatedServiceAccount, got {other:?}"),
+        }
     }
 }

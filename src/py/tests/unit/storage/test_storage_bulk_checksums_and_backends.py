@@ -1633,7 +1633,7 @@ def test_async_object_store_aclose_and_sqlspec_backend_lifecycle(tmp_path: Path)
             {"namespace": "my-ns"},
         ),
         ("memory://ns/p1/p2", "memory://ns", "p1/p2", {}),
-        ("file://localhost/tmp/test%20dir", "file:///tmp/test dir", "", {}),
+        ("file://localhost/tmp/test%20dir", "file:///tmp/test%20dir", "", {}),
         ("local:///tmp/local-dir", "file:///tmp/local-dir", "", {}),
     ],
 )
@@ -1663,3 +1663,37 @@ def test_normalize_storage_uri_rejects_traversal(bad_uri: str) -> None:
     """Verify URI normalization rejects parent-directory traversal including percent-encoded segments."""
     with pytest.raises(ValueError, match="Path traversal rejected"):
         normalize_storage_uri(bad_uri)
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "gs://bucket/prefix?x=1",
+        "gs://bucket/prefix#frag",
+        "s3://ak:secret@bucket/prefix",
+        "r2://bkt:pw@account/prefix",
+        "local://rel_host/path",
+        "file://remote-host/path",
+    ],
+)
+def test_normalize_storage_uri_rejects_query_fragment_credentials_and_local_host(bad_uri: str) -> None:
+    """Verify URI normalization rejects query strings, fragments, embedded passwords, and local hosts."""
+    with pytest.raises(ImproperConfigurationError):
+        normalize_storage_uri(bad_uri)
+
+
+@pytest.mark.parametrize("dirname", ["dir#hash", "dir?query", "dir%41pct", "dir with space"])
+def test_sqlspec_object_store_backend_preserves_special_local_path_characters(
+    tmp_path: Path,
+    dirname: str,
+) -> None:
+    """Verify local paths with '#', '?', '%XX', or spaces survive URI normalization without double decoding."""
+    root = tmp_path / dirname
+    root.mkdir(parents=True)
+    backend = ObjectStoreBackend(root)
+    try:
+        backend.write_bytes_sync("item.bin", b"hello")
+        assert backend.read_bytes_sync("item.bin") == b"hello"
+        assert (root / "item.bin").read_bytes() == b"hello"
+    finally:
+        backend.close()

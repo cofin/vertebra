@@ -17,7 +17,7 @@ import sysconfig
 import textwrap
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Annotated, Any
@@ -36,10 +36,13 @@ from vertebra.framework import HTTPException, Vertebra
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
 from vertebra.server._dispatch import (
+    _await_async_item,
     _invoke_sync_handler,
     _materialize_response,
     _run_before_send_sync,
     compile_handler_spec,
+    dispatch_batch,
+    partition_batch,
 )
 from vertebra.server._exception_policy import apply_before_send_sync
 from vertebra.server._loops import EventLoopPool, LoopBackend
@@ -2741,6 +2744,7 @@ async def test_telemetry_plugin_otel_eviction_and_shutdown_end_spans_and_decreme
     assert eviction_snapshots == [(301, 1, 0)]
     assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 1
     assert span_sink.get_finished_spans()[0].end_time == evict_time
+    assert span_sink.get_finished_spans()[0].attributes.get("vertebra.span.evicted") is True
 
     clock.advance(3_000)
     shutdown_time = clock.now_ns
@@ -2749,6 +2753,7 @@ async def test_telemetry_plugin_otel_eviction_and_shutdown_end_spans_and_decreme
     assert eviction_snapshots == [(301, 1, 0), (302, 2, 0)]
     assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 0
     assert span_sink.get_finished_spans()[1].end_time == shutdown_time
+    assert span_sink.get_finished_spans()[1].attributes.get("vertebra.span.evicted") is True
 
 
 def test_telemetry_plugin_otel_skips_proxy_tracer_provider(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2774,3 +2779,80 @@ def test_telemetry_plugin_otel_skips_proxy_tracer_provider(monkeypatch: pytest.M
     spans = plugin.span_exporter.drain_spans()
     assert len(spans) == 1
     assert _header_values(response, "traceparent") == [f"00-{spans[0].trace_id}-{spans[0].span_id}-01"]
+
+
+@pytest.mark.anyio
+async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_requests() -> None:
+    """Verify streaming direct-submit responses close open spans and decrement active_requests without eviction."""
+    sdk_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
+    sdk_metrics_export = pytest.importorskip("opentelemetry.sdk.metrics.export")
+    sdk_trace = pytest.importorskip("opentelemetry.sdk.trace")
+    sdk_trace_export = pytest.importorskip("opentelemetry.sdk.trace.export")
+    sdk_trace_in_mem = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+
+    span_sink = sdk_trace_in_mem.InMemorySpanExporter()
+    tracer_provider = sdk_trace.TracerProvider()
+    tracer_provider.add_span_processor(sdk_trace_export.SimpleSpanProcessor(span_sink))
+    metric_reader = sdk_metrics_export.InMemoryMetricReader()
+    meter_provider = sdk_metrics.MeterProvider(metric_readers=[metric_reader])
+
+    evictions: list[int] = []
+    plugin = TelemetryPlugin(
+        TelemetryConfig(span_capacity=16, open_span_capacity=4),
+        on_open_span_evicted=lambda _k, info: evictions.append(info.request_id),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+    )
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/stream-sync")
+    def stream_sync() -> tuple[int, list[tuple[str, str]], bytes]:
+        return (201, [("content-type", "text/plain")], b"sync-tuple")
+
+    @app.get("/stream-async")
+    async def stream_async() -> AsyncIterator[bytes]:
+        async def _gen() -> AsyncIterator[bytes]:
+            yield b"a"
+            yield b"b"
+
+        return _gen()
+
+    compiled = {hid: compile_handler_spec(handler) for hid, handler in app._handlers.items()}
+    submitted: list[Any] = []
+    stream_frames: list[Any] = []
+
+    req_sync = _route_request("GET", "/stream-sync", request_id=401)
+    dispatch_batch(
+        partition_batch([req_sync], compiled, []),
+        compiled,
+        [],
+        submit=submitted.append,
+    )
+    assert evictions == []
+    assert len(plugin._open_spans) == 0
+    assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 0
+
+    req_async = _route_request("GET", "/stream-async", request_id=402)
+    spec_async = compiled[req_async.handler_id]
+    coro = spec_async.invoker(req_async)
+
+    await _await_async_item(
+        coro,
+        req_async.request_id,
+        req_async,
+        None,
+        NativeResponse,
+        submitted.append,
+        None,
+        spec_async.status_code,
+        stream_submitter=lambda *args: stream_frames.append(args),
+        exception_context=spec_async.exception_context,
+    )
+
+    assert evictions == []
+    assert len(plugin._open_spans) == 0
+    assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 0
+    finished = span_sink.get_finished_spans()
+    assert len(finished) == 2
+    assert finished[0].attributes.get("vertebra.span.evicted") is None
+    assert finished[1].attributes.get("vertebra.span.evicted") is None

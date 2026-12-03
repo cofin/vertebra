@@ -35,6 +35,7 @@ from vertebra.framework.queues.base import (
     QueueConfig,
     TaskEnvelope,
     TaskLane,
+    make_claim_id,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
@@ -130,7 +131,7 @@ class OracleQueueExecutor(Protocol):
 class OracleQueueBackend(_SqlQueueBackendBase):
     """Oracle Database queue backend using FOR UPDATE SKIP LOCKED over native stores or an executor."""
 
-    __slots__ = ("_config", "_executor", "_oracle_config", "_store", "_sync_store")
+    __slots__ = ("_claim_id", "_config", "_executor", "_oracle_config", "_store", "_sync_store")
 
     _sync_store_label = "SyncOracleQueueStore"
 
@@ -148,6 +149,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
         """Initialize the Oracle Database queue backend."""
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
         self._config = config or QueueConfig()
+        self._claim_id = make_claim_id(self._config.consumer_name)
         self._oracle_config = oracle_config
         if executor is not None:
             self._executor: OracleQueueExecutor | None = executor
@@ -250,14 +252,14 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 "DELETE FROM vertebra_queue_jobs "
                 "WHERE task_id = :1 AND status = 'running' AND consumer_name = :2 AND receipt_handle = :3",
                 envelope.task_id,
-                self._config.consumer_name,
+                self._claim_id,
                 envelope.receipt_handle,
             )
         else:
             affected = await self._executor.execute(
                 "DELETE FROM vertebra_queue_jobs WHERE task_id = :1 AND status = 'running' AND consumer_name = :2",
                 envelope.task_id,
-                self._config.consumer_name,
+                self._claim_id,
             )
         await self._executor.commit()
         return affected > 0
@@ -279,7 +281,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 None,
                 None,
                 envelope.task_id,
-                self._config.consumer_name,
+                self._claim_id,
                 envelope.receipt_handle,
             )
         else:
@@ -293,7 +295,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 None,
                 None,
                 envelope.task_id,
-                self._config.consumer_name,
+                self._claim_id,
             )
         await self._executor.commit()
         return affected > 0
@@ -318,14 +320,14 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                     "DELETE FROM vertebra_queue_jobs "
                     "WHERE task_id = :1 AND status = 'running' AND consumer_name = :2 AND receipt_handle = :3",
                     envelope.task_id,
-                    self._config.consumer_name,
+                    self._claim_id,
                     envelope.receipt_handle,
                 )
             else:
                 deleted = await self._executor.execute(
                     "DELETE FROM vertebra_queue_jobs WHERE task_id = :1 AND status = 'running' AND consumer_name = :2",
                     envelope.task_id,
-                    self._config.consumer_name,
+                    self._claim_id,
                 )
             if deleted <= 0:
                 await self._executor.commit()
@@ -363,7 +365,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 None,
                 None,
                 envelope.task_id,
-                self._config.consumer_name,
+                self._claim_id,
                 envelope.receipt_handle,
             )
         else:
@@ -377,7 +379,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 None,
                 None,
                 envelope.task_id,
-                self._config.consumer_name,
+                self._claim_id,
             )
         await self._executor.commit()
         return None
@@ -488,7 +490,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 "running",
                 next_attempt,
                 lock_until,
-                self._config.consumer_name,
+                self._claim_id,
                 row_handle,
                 task_id,
             )
@@ -496,7 +498,7 @@ class OracleQueueBackend(_SqlQueueBackendBase):
                 status="running",
                 attempt=next_attempt,
                 locked_until=lock_until,
-                consumer_name=self._config.consumer_name,
+                consumer_name=self._claim_id,
                 receipt_handle=row_handle,
             )
             claimed_rows.append(lowered)

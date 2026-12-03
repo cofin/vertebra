@@ -3694,3 +3694,17 @@ def test_spanner_native_weakref_support(kind: str) -> None:
     del target
     gc.collect()
     assert ref() is None
+
+
+def test_spanner_config_pool_key_isolates_distinct_token_caches() -> None:
+    """Verify distinct token_cache objects produce distinct SpannerConfig.pool_key() fingerprints."""
+    cache_a = SyncGcpTokenCache({"access_token": "tok-a"})
+    cache_b = SyncGcpTokenCache({"access_token": "tok-b"})
+    cfg_a1 = SpannerConfig(project_id="p", instance_id="i", database_id="d", token_cache=cache_a)
+    cfg_a2 = SpannerConfig(project_id="p", instance_id="i", database_id="d", token_cache=cache_a)
+    cfg_b = SpannerConfig(project_id="p", instance_id="i", database_id="d", token_cache=cache_b)
+    cfg_none = SpannerConfig(project_id="p", instance_id="i", database_id="d")
+
+    assert cfg_a1.pool_key() == cfg_a2.pool_key()
+    assert cfg_a1.pool_key() != cfg_b.pool_key()
+    assert cfg_a1.pool_key() != cfg_none.pool_key()

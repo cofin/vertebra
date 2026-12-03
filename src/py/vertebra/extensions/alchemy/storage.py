@@ -95,6 +95,7 @@ class ObjectStoreBackend(AAStorageBackend):
             token_cache=token_cache,
             missing_message="An explicit object store, storage config, or URI is required",
             strict_uri_type=True,
+            already_normalized=isinstance(target, Path) or (isinstance(target, str) and bool(target.strip())),
         )
 
         super().__init__(key=key, fs=sync_store, **kwargs)

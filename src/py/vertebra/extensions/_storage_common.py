@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from vertebra.storage import (
     AsyncObjectStore,
@@ -54,7 +54,7 @@ def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:
             msg = f"Path traversal rejected: {uri}"
             raise ValueError(msg)
         resolved = uri.expanduser().resolve()
-        return f"file://{resolved.as_posix()}", "", {}
+        return resolved.as_uri(), "", {}
 
     cleaned = uri.strip()
     if not cleaned:
@@ -68,7 +68,7 @@ def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:
             msg = f"Path traversal rejected: {uri}"
             raise ValueError(msg)
         resolved = Path(cleaned).expanduser().resolve()
-        return f"file://{resolved.as_posix()}", "", {}
+        return resolved.as_uri(), "", {}
 
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
@@ -77,31 +77,40 @@ def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:
         msg = f"Path traversal rejected: {uri}"
         raise ValueError(msg)
 
-    if scheme == "memory":
-        store_url = f"memory://{parsed.netloc}" if parsed.netloc else "memory://"
-        return store_url, decoded_path.strip("/"), {}
-
-    if scheme in {"file", "local"}:
-        if parsed.netloc and parsed.netloc.lower() != "localhost":
-            raw_local = unquote(parsed.netloc + parsed.path)
-        else:
-            raw_local = decoded_path
-        if not raw_local:
-            msg = f"Local filesystem storage URI is missing root path: {uri!r}"
-            raise ImproperConfigurationError(msg)
-        if ".." in raw_local.replace("\\", "/").split("/"):
-            msg = f"Path traversal rejected: {uri}"
-            raise ValueError(msg)
-        return f"file://{raw_local}", "", {}
-
     if scheme in {"http", "https"}:
         if not parsed.netloc:
             msg = f"Storage target URI is missing host: {uri!r}"
             raise ImproperConfigurationError(msg)
         return cleaned, "", {}
 
+    if parsed.query or parsed.fragment:
+        msg = f"Storage URI must not contain query parameters or fragments: {uri!r}"
+        raise ImproperConfigurationError(msg)
+
+    if scheme == "memory":
+        store_url = f"memory://{parsed.netloc}" if parsed.netloc else "memory://"
+        return store_url, decoded_path.strip("/"), {}
+
+    if scheme in {"file", "local"}:
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            msg = f"Local filesystem storage URI must not specify a remote host: {uri!r}"
+            raise ImproperConfigurationError(msg)
+        raw_local = decoded_path
+        if not raw_local:
+            msg = f"Local filesystem storage URI is missing root path: {uri!r}"
+            raise ImproperConfigurationError(msg)
+        if ".." in raw_local.replace("\\", "/").split("/"):
+            msg = f"Path traversal rejected: {uri}"
+            raise ValueError(msg)
+        encoded_local = quote(raw_local, safe="/:")
+        return f"file://{encoded_local}", "", {}
+
     if not parsed.netloc:
         msg = f"Storage target URI is missing bucket or host: {uri!r}"
+        raise ImproperConfigurationError(msg)
+
+    if parsed.password is not None:
+        msg = f"Storage URI must not embed credentials in authority: {uri!r}"
         raise ImproperConfigurationError(msg)
 
     extracted_options: dict[str, str] = {}
@@ -156,6 +165,7 @@ def resolve_object_store_pair(
     token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
     missing_message: str = "An explicit object store, storage config, or URI is required",
     strict_uri_type: bool = False,
+    already_normalized: bool = False,
 ) -> tuple[SyncObjectStore, AsyncObjectStore]:
     """Resolve a target store, config, Path, or URI string into paired sync and async ``ObjectStore`` instances."""
     if target is None or (isinstance(target, str) and not target.strip()):
@@ -174,7 +184,11 @@ def resolve_object_store_pair(
         )
         return sync_store, sync_store.to_async()
     if isinstance(target, (str, Path)):
-        store_url, _, extracted_options = normalize_storage_uri(target)
+        if already_normalized and isinstance(target, str):
+            store_url = target
+            extracted_options: dict[str, str] = {}
+        else:
+            store_url, _, extracted_options = normalize_storage_uri(target)
         merged_options = {**extracted_options, **(options or {})}
         sync_store = SyncObjectStore(
             store_url, options=merged_options or None, signing=signing, token_cache=token_cache

@@ -58,6 +58,7 @@ sources:
 - Distributed cache-backed stores accept `vertebra.cache` URL schemes (`memory://`, `shm://`, `valkey(s)://`, `redis(s)://`, and object-store schemes `s3://`, `gs://`, `az://`, `r2://`, `oci://`, `file://`); SQL schemes are outside `vertebra.cache` [^mcp-sessions] [^a2a-service].
 - `McpClient` defaults to stateless MCP 2026-07-28. It selects session initialization with `mode: "session"` or through the opt-in discovery probe. The bridge owns the extra GET session relay. [^mcp-ts-client].
 - Native `App` routes constructed via `AgentPlugin.mount_native` supply headers without socket peer addresses, so `MtlsIdentitySource` refuses header identity on header-only native paths [^mcp-identity] [^agent-plugin].
+- When `MCPConfig.continuation` is unset and a tool triggers MRTR confirmation/elicitation, `MCPCore` falls back to a process-local ephemeral `MRTRManager` (logging a warning once) bounded by `MCPConfig.confirmation_timeout_seconds` (default `120.0 s`); multi-worker confirmation or elicitation deployments must configure a shared `MCPConfig.continuation` backend.
 <!-- truth: end -->
 
 ## Scope & Operational Notes

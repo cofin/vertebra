@@ -138,6 +138,8 @@ class ObjectStoreBackend(ObjectStoreBase):
             signing=signing,
             token_cache=token_cache,
             missing_message="SQLSpec storage requires an explicit store, configuration, or URI",
+            already_normalized=store is None
+            and (isinstance(uri, Path) or (isinstance(uri, str) and bool(uri.strip()))),
         )
 
         explicit_prefix = (base_path or prefix).strip("/")

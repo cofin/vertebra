@@ -1184,7 +1184,10 @@ def test_broken_app_allows_help_and_init_but_surfaces_error_on_missing_or_app_co
 
 
 class _SampleAppHolder:
-    """Helper class with bound factory method and non-factory callable instances."""
+    """Helper class with bound factory methods and non-factory callable instances."""
+
+    def build_zero_arg(self) -> Vertebra:
+        return Vertebra()
 
     def build_app(self, *, debug: bool = False) -> Vertebra:
         _ = debug
@@ -1254,13 +1257,31 @@ async def _async_generator_factory() -> AsyncIterator[Vertebra]:
     yield Vertebra()
 
 
+def _defaulted_wsgi_function(environ: Any = None, start_response: Any = None) -> list[bytes]:
+    _ = (environ, start_response)
+    return []
+
+
+def _kwargs_only_function(**kwargs: Any) -> Any:
+    return kwargs
+
+
+def _partial_source_with_default(name: str, verbose: bool = False) -> Vertebra:
+    _ = (name, verbose)
+    return Vertebra()
+
+
 @pytest.mark.parametrize(
     ("target", "expected"),
     [
         pytest.param(_zero_arg_factory, True, id="zero-arg-function"),
-        pytest.param(_defaulted_factory, True, id="multi-default-function"),
-        pytest.param(_SampleAppHolder().build_app, True, id="bound-method-defaulted"),
-        pytest.param(functools.partial(_required_pos_factory, "prod"), True, id="partial-zero-required"),
+        pytest.param(_SampleAppHolder().build_zero_arg, True, id="bound-method-zero-arg"),
+        pytest.param(functools.partial(_required_pos_factory, "prod"), True, id="partial-zero-remaining-params"),
+        pytest.param(_defaulted_factory, False, id="multi-default-function-requires-explicit-parens"),
+        pytest.param(_SampleAppHolder().build_app, False, id="bound-method-defaulted-requires-explicit-parens"),
+        pytest.param(_defaulted_wsgi_function, False, id="defaulted-wsgi-function"),
+        pytest.param(_kwargs_only_function, False, id="kwargs-only-function"),
+        pytest.param(functools.partial(_partial_source_with_default, "prod"), False, id="partial-with-optional-param"),
         pytest.param(None, False, id="none"),
         pytest.param(Vertebra(), False, id="vertebra-instance"),
         pytest.param(_SampleAppHolder, False, id="class-type"),
@@ -1281,7 +1302,7 @@ async def _async_generator_factory() -> AsyncIterator[Vertebra]:
     ],
 )
 def test_is_app_factory_detection(target: Any, expected: bool) -> None:
-    """Verify is_app_factory distinguishes safe sync zero-arg/defaulted factories from ASGI/WSGI callables."""
+    """Verify is_app_factory only accepts zero-parameter synchronous callables for implicit invocation."""
     assert is_app_factory(target) is expected
 
 
@@ -1332,7 +1353,11 @@ def test_import_app_resolve_app_env_and_mounts_handle_factories(
     assert isinstance(app_explicit, Vertebra)
     assert is_explicit_factory is True
 
-    app_defaults, is_defaults_factory = resolve_app(f"{mod_name}:create_with_defaults")
+    app_defaults_implicit, is_defaults_implicit = resolve_app(f"{mod_name}:create_with_defaults")
+    assert callable(app_defaults_implicit)
+    assert is_defaults_implicit is False
+
+    app_defaults, is_defaults_factory = resolve_app(f"{mod_name}:create_with_defaults()")
     assert isinstance(app_defaults, Vertebra)
     assert is_defaults_factory is True
 

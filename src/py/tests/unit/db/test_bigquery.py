@@ -2678,3 +2678,17 @@ def test_bigquery_native_weakref_support(kind: str) -> None:
     del target
     gc.collect()
     assert ref() is None
+
+
+def test_bigquery_config_pool_key_isolates_distinct_token_caches() -> None:
+    """Verify distinct token_cache objects produce distinct BigQueryConfig.pool_key() fingerprints."""
+    cache_a = SyncGcpTokenCache({"access_token": "tok-a"})
+    cache_b = SyncGcpTokenCache({"access_token": "tok-b"})
+    cfg_a1 = BigQueryConfig(project_id="proj-a", token_cache=cache_a)
+    cfg_a2 = BigQueryConfig(project_id="proj-a", token_cache=cache_a)
+    cfg_b = BigQueryConfig(project_id="proj-a", token_cache=cache_b)
+    cfg_none = BigQueryConfig(project_id="proj-a")
+
+    assert cfg_a1.pool_key() == cfg_a2.pool_key()
+    assert cfg_a1.pool_key() != cfg_b.pool_key()
+    assert cfg_a1.pool_key() != cfg_none.pool_key()

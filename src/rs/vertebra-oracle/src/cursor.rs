@@ -1215,6 +1215,19 @@ pub(crate) fn spawn_single_call(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn store_built_reply(state: &mut CursorState, built: BuiltReply) {
+    state.store(
+        built.description,
+        built.rows,
+        built.rowcount,
+        built.lastrowid,
+    );
+    state.out_binds = built.out_binds;
+    state.touches_session_context = built.touches_session_context;
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn store_reply(
     py: Python<'_>,
     state: &mut CursorState,
@@ -1226,14 +1239,7 @@ fn store_reply(
     out_vars: &OutBindVars,
 ) -> PyResult<()> {
     let built = build_reply(py, reply, facts, options, lowercase, out_spec, out_vars)?;
-    state.store(
-        built.description,
-        built.rows,
-        built.rowcount,
-        built.lastrowid,
-    );
-    state.out_binds = built.out_binds;
-    state.touches_session_context = built.touches_session_context;
+    store_built_reply(state, built);
     Ok(())
 }
 
@@ -1394,8 +1400,8 @@ pub(crate) fn prepare_callable(
             .into_any()
         };
         let hint = out_bind_type_hint(var_obj.bind(py));
-        out_hints.push(("_vtb_ret".to_owned(), hint.clone()));
-        out_vars.push(("_vtb_ret".to_owned(), var_obj.clone_ref(py), hint));
+        out_hints.push(("vtb_ret".to_owned(), hint.clone()));
+        out_vars.push(("vtb_ret".to_owned(), var_obj.clone_ref(py), hint));
         Some(var_obj)
     } else {
         None
@@ -1419,7 +1425,7 @@ pub(crate) fn prepare_callable(
         })?;
         for (idx, item_res) in iter.enumerate() {
             let item = item_res.map_err(|e| remap_bind_py_err(py, e))?;
-            let bind_name = format!("_vtb_p{}", idx + 1);
+            let bind_name = format!("vtb_p{}", idx + 1);
             arg_exprs.push(format!(":{bind_name}"));
             if is_out_bind_var(&item) {
                 let hint = out_bind_type_hint(&item);
@@ -1475,7 +1481,7 @@ pub(crate) fn prepare_callable(
         for (idx, (kw_raw, val)) in kw_pairs.into_iter().enumerate() {
             let kw_name =
                 validate_oracle_callable_name(&kw_raw, false).map_err(|e| e.to_py_err(py))?;
-            let bind_name = format!("_vtb_kw{}", idx + 1);
+            let bind_name = format!("vtb_kw{}", idx + 1);
             arg_exprs.push(format!("{kw_name} => :{bind_name}"));
             if is_out_bind_var(&val) {
                 let hint = out_bind_type_hint(&val);
@@ -1493,7 +1499,7 @@ pub(crate) fn prepare_callable(
 
     let call_expr = format!("{validated_name}({})", arg_exprs.join(", "));
     let sql = if return_var.is_some() {
-        format!("BEGIN :_vtb_ret := {call_expr}; END;")
+        format!("BEGIN :vtb_ret := {call_expr}; END;")
     } else {
         format!("BEGIN {call_expr}; END;")
     };
@@ -1540,16 +1546,18 @@ fn build_callproc_result(
         match slot {
             CallprocPositionalSlot::Value(val) => results.push(val),
             CallprocPositionalSlot::OutVar { bind_name, var } => {
-                let bound = var.bind(py);
-                if bound.hasattr("getvalue").unwrap_or(false) {
-                    results.push(bound.call_method1("getvalue", (0_usize,))?.unbind());
-                } else if let Some(ob) = out_binds
+                if let Some(ob) = out_binds
                     && let Ok(dict) = ob.bind(py).cast::<PyDict>()
                     && let Ok(Some(v)) = dict.get_item(&bind_name)
                 {
                     results.push(v.unbind());
                 } else {
-                    results.push(py.None());
+                    let bound = var.bind(py);
+                    if bound.hasattr("getvalue").unwrap_or(false) {
+                        results.push(bound.call_method1("getvalue", (0_usize,))?.unbind());
+                    } else {
+                        results.push(py.None());
+                    }
                 }
             }
         }
@@ -1562,15 +1570,15 @@ fn build_callfunc_result(
     ret_var: &Py<PyAny>,
     out_binds: Option<&Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    if let Some(ob) = out_binds
+        && let Ok(dict) = ob.bind(py).cast::<PyDict>()
+        && let Ok(Some(v)) = dict.get_item("vtb_ret")
+    {
+        return Ok(v.unbind());
+    }
     let bound = ret_var.bind(py);
     if bound.hasattr("getvalue").unwrap_or(false) {
         return Ok(bound.call_method1("getvalue", (0_usize,))?.unbind());
-    }
-    if let Some(ob) = out_binds
-        && let Ok(dict) = ob.bind(py).cast::<PyDict>()
-        && let Ok(Some(v)) = dict.get_item("_vtb_ret")
-    {
-        return Ok(v.unbind());
     }
     Ok(py.None())
 }
@@ -1742,27 +1750,46 @@ impl SyncOracleCursor {
             worker.dispatch_sync(cmd)
         });
 
-        let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
         match result {
             Ok(reply) => {
-                if state.closed {
-                    state.clear_result();
-                } else if let Err(err) = store_reply(
-                    py,
-                    &mut state,
-                    reply,
-                    prepared.facts,
-                    prepared.options,
-                    prepared.lowercase,
-                    &prepared.out_spec,
-                    &prepared.out_vars,
-                ) {
-                    state.clear_result();
-                    return Err(err);
+                let closed = {
+                    let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.closed {
+                        state.clear_result();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !closed {
+                    let built = match build_reply(
+                        py,
+                        reply,
+                        prepared.facts,
+                        prepared.options,
+                        prepared.lowercase,
+                        &prepared.out_spec,
+                        &prepared.out_vars,
+                    ) {
+                        Ok(built) => built,
+                        Err(err) => {
+                            let mut state =
+                                this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            state.clear_result();
+                            return Err(err);
+                        }
+                    };
+                    let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.closed {
+                        state.clear_result();
+                    } else {
+                        store_built_reply(&mut state, built);
+                    }
                 }
                 Ok(slf.clone())
             }
             Err(err) => {
+                let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.clear_result();
                 Err(err.to_py_err(py))
             }
@@ -1870,16 +1897,22 @@ impl SyncOracleCursor {
             worker.dispatch_sync(cmd)
         });
 
-        let out_binds = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match result {
-                Ok(reply) => {
+        let out_binds = match result {
+            Ok(reply) => {
+                let closed = {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if state.closed {
                         state.clear_result();
-                        None
-                    } else if let Err(err) = store_reply(
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if closed {
+                    None
+                } else {
+                    let built = match build_reply(
                         py,
-                        &mut state,
                         reply,
                         prepared.facts,
                         prepared.options,
@@ -1887,16 +1920,28 @@ impl SyncOracleCursor {
                         &prepared.out_spec,
                         &prepared.out_vars,
                     ) {
+                        Ok(built) => built,
+                        Err(err) => {
+                            let mut state =
+                                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            state.clear_result();
+                            return Err(err);
+                        }
+                    };
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.closed {
                         state.clear_result();
-                        return Err(err);
+                        None
                     } else {
+                        store_built_reply(&mut state, built);
                         state.out_binds.as_ref().map(|ob| ob.clone_ref(py))
                     }
                 }
-                Err(err) => {
-                    state.clear_result();
-                    return Err(err.to_py_err(py));
-                }
+            }
+            Err(err) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.clear_result();
+                return Err(err.to_py_err(py));
             }
         };
 
@@ -1944,16 +1989,22 @@ impl SyncOracleCursor {
             worker.dispatch_sync(cmd)
         });
 
-        let out_binds = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match result {
-                Ok(reply) => {
+        let out_binds = match result {
+            Ok(reply) => {
+                let closed = {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if state.closed {
                         state.clear_result();
-                        None
-                    } else if let Err(err) = store_reply(
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if closed {
+                    None
+                } else {
+                    let built = match build_reply(
                         py,
-                        &mut state,
                         reply,
                         prepared.facts,
                         prepared.options,
@@ -1961,16 +2012,28 @@ impl SyncOracleCursor {
                         &prepared.out_spec,
                         &prepared.out_vars,
                     ) {
+                        Ok(built) => built,
+                        Err(err) => {
+                            let mut state =
+                                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            state.clear_result();
+                            return Err(err);
+                        }
+                    };
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.closed {
                         state.clear_result();
-                        return Err(err);
+                        None
                     } else {
+                        store_built_reply(&mut state, built);
                         state.out_binds.as_ref().map(|ob| ob.clone_ref(py))
                     }
                 }
-                Err(err) => {
-                    state.clear_result();
-                    return Err(err.to_py_err(py));
-                }
+            }
+            Err(err) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.clear_result();
+                return Err(err.to_py_err(py));
             }
         };
 
@@ -2083,6 +2146,13 @@ impl ExecutingGuard {
             executing: Arc::clone(executing),
             settled: false,
         })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
     }
 
     fn settle_with<F>(mut self, apply: F) -> PyResult<()>
@@ -2274,15 +2344,25 @@ impl AsyncOracleCursor {
                 }
             },
             move |py, (reply, guard): (WorkerReply, ExecutingGuard)| {
+                if guard.is_closed() {
+                    guard.clear_and_settle();
+                    return Ok(cursor_obj);
+                }
+                let built =
+                    match build_reply(py, reply, facts, options, lowercase, &out_spec, &out_vars) {
+                        Ok(built) => built,
+                        Err(err) => {
+                            guard.clear_and_settle();
+                            return Err(err);
+                        }
+                    };
                 guard.settle_with(|state| {
                     if state.closed {
                         state.clear_result();
-                        Ok(())
                     } else {
-                        store_reply(
-                            py, state, reply, facts, options, lowercase, &out_spec, &out_vars,
-                        )
+                        store_built_reply(state, built);
                     }
+                    Ok(())
                 })?;
                 Ok(cursor_obj)
             },
@@ -2437,18 +2517,29 @@ impl AsyncOracleCursor {
             },
             move |py, (reply, guard): (WorkerReply, ExecutingGuard)| {
                 let mut out_binds_snapshot: Option<Py<PyAny>> = None;
-                guard.settle_with(|state| {
-                    if state.closed {
-                        state.clear_result();
+                if guard.is_closed() {
+                    guard.clear_and_settle();
+                } else {
+                    let built = match build_reply(
+                        py, reply, facts, options, lowercase, &out_spec, &out_vars,
+                    ) {
+                        Ok(built) => built,
+                        Err(err) => {
+                            guard.clear_and_settle();
+                            return Err(err);
+                        }
+                    };
+                    guard.settle_with(|state| {
+                        if state.closed {
+                            state.clear_result();
+                        } else {
+                            store_built_reply(state, built);
+                            out_binds_snapshot =
+                                state.out_binds.as_ref().map(|ob| ob.clone_ref(py));
+                        }
                         Ok(())
-                    } else {
-                        store_reply(
-                            py, state, reply, facts, options, lowercase, &out_spec, &out_vars,
-                        )?;
-                        out_binds_snapshot = state.out_binds.as_ref().map(|ob| ob.clone_ref(py));
-                        Ok(())
-                    }
-                })?;
+                    })?;
+                }
                 Ok(
                     build_callproc_result(py, positional_plan, out_binds_snapshot.as_ref())?
                         .into_any(),
@@ -2518,18 +2609,29 @@ impl AsyncOracleCursor {
             },
             move |py, (reply, guard): (WorkerReply, ExecutingGuard)| {
                 let mut out_binds_snapshot: Option<Py<PyAny>> = None;
-                guard.settle_with(|state| {
-                    if state.closed {
-                        state.clear_result();
+                if guard.is_closed() {
+                    guard.clear_and_settle();
+                } else {
+                    let built = match build_reply(
+                        py, reply, facts, options, lowercase, &out_spec, &out_vars,
+                    ) {
+                        Ok(built) => built,
+                        Err(err) => {
+                            guard.clear_and_settle();
+                            return Err(err);
+                        }
+                    };
+                    guard.settle_with(|state| {
+                        if state.closed {
+                            state.clear_result();
+                        } else {
+                            store_built_reply(state, built);
+                            out_binds_snapshot =
+                                state.out_binds.as_ref().map(|ob| ob.clone_ref(py));
+                        }
                         Ok(())
-                    } else {
-                        store_reply(
-                            py, state, reply, facts, options, lowercase, &out_spec, &out_vars,
-                        )?;
-                        out_binds_snapshot = state.out_binds.as_ref().map(|ob| ob.clone_ref(py));
-                        Ok(())
-                    }
-                })?;
+                    })?;
+                }
                 build_callfunc_result(py, &ret_var, out_binds_snapshot.as_ref())
             },
             |py, (err, guard): (OracleError, ExecutingGuard)| {
@@ -4476,7 +4578,7 @@ mod tests {
         use pyo3::types::{PyDict, PyList, PyTuple};
 
         use super::{
-            OracleOutBindVar, build_callfunc_result, build_callproc_result,
+            OracleOutBindVar, build_callfunc_result, build_callproc_result, build_reply,
             prepare_bind_args_and_out_binds, prepare_callable, store_reply,
         };
         use crate::client::{
@@ -4622,7 +4724,7 @@ mod tests {
             };
             assert_eq!(
                 sql,
-                "BEGIN hr.demo_pkg.calc(:_vtb_p1, :_vtb_p2, p_total => :_vtb_kw1); END;"
+                "BEGIN hr.demo_pkg.calc(:vtb_p1, :vtb_p2, p_total => :vtb_kw1); END;"
             );
             store_reply(
                 py,
@@ -4632,11 +4734,8 @@ mod tests {
                     rows: Vec::new(),
                     rowcount: 0,
                     out_binds: OutBindsPayload::Named(vec![
-                        (
-                            "_vtb_p2".to_owned(),
-                            OracleCellValue::Str("done".to_owned()),
-                        ),
-                        ("_vtb_kw1".to_owned(), OracleCellValue::Int(99)),
+                        ("vtb_p2".to_owned(), OracleCellValue::Str("done".to_owned())),
+                        ("vtb_kw1".to_owned(), OracleCellValue::Int(99)),
                     ]),
                     lastrowid: None,
                     fetch_decimals: false,
@@ -4693,7 +4792,7 @@ mod tests {
             let WorkerCommand::Execute { ref sql, .. } = prep_fn.prepared.cmd else {
                 panic!("expected Execute");
             };
-            assert_eq!(sql, "BEGIN :_vtb_ret := hr.demo_pkg.greet(:_vtb_p1); END;");
+            assert_eq!(sql, "BEGIN :vtb_ret := hr.demo_pkg.greet(:vtb_p1); END;");
             store_reply(
                 py,
                 &mut state,
@@ -4702,7 +4801,7 @@ mod tests {
                     rows: Vec::new(),
                     rowcount: 0,
                     out_binds: OutBindsPayload::Named(vec![(
-                        "_vtb_ret".to_owned(),
+                        "vtb_ret".to_owned(),
                         OracleCellValue::Str("hello".to_owned()),
                     )]),
                     lastrowid: None,
@@ -4721,6 +4820,82 @@ mod tests {
                 .extract::<String>(py)
                 .expect("str");
             assert_eq!(fn_val, "hello");
+
+            let call_counter = PyList::empty(py);
+            let globals = PyDict::new(py);
+            globals.set_item("calls", &call_counter).expect("calls");
+            let counting_conv = py
+                .eval(
+                    c"lambda v: (calls.append(v), f'once:{v}')[1]",
+                    Some(&globals),
+                    None,
+                )
+                .expect("counting conv");
+            let once_var = Py::new(
+                py,
+                OracleOutBindVar::new(
+                    py,
+                    str_type.clone().unbind(),
+                    64,
+                    1,
+                    Some(counting_conv.unbind()),
+                )
+                .expect("once var"),
+            )
+            .expect("once py");
+            let once_params =
+                PyList::new(py, [once_var.bind(py).clone().into_any()]).expect("once params");
+            let prep_once = prepare_callable(
+                py,
+                "hr.demo_pkg.echo",
+                None,
+                Some(once_params.as_any()),
+                None,
+                opts,
+                true,
+            )
+            .expect("prepare once");
+            let WorkerCommand::Execute {
+                sql: ref once_sql, ..
+            } = prep_once.prepared.cmd
+            else {
+                panic!("expected Execute");
+            };
+            assert!(once_sql.contains(":vtb_p1"));
+            assert!(!once_sql.contains(":_"));
+            let built_once = build_reply(
+                py,
+                WorkerReply::QueryOutcome(WorkerQueryOutcome {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    rowcount: 0,
+                    out_binds: OutBindsPayload::Named(vec![(
+                        "vtb_p1".to_owned(),
+                        OracleCellValue::Str("payload".to_owned()),
+                    )]),
+                    lastrowid: None,
+                    fetch_decimals: false,
+                }),
+                prep_once.prepared.facts,
+                opts,
+                true,
+                &prep_once.prepared.out_spec,
+                &prep_once.prepared.out_vars,
+            )
+            .expect("build once");
+            let once_res =
+                build_callproc_result(py, prep_once.positional_plan, built_once.out_binds.as_ref())
+                    .expect("once result");
+            assert_eq!(
+                once_res
+                    .bind(py)
+                    .get_item(0)
+                    .expect("item 0")
+                    .extract::<String>()
+                    .expect("str"),
+                "once:payload"
+            );
+            assert_eq!(call_counter.len(), 1);
         });
     }
 
