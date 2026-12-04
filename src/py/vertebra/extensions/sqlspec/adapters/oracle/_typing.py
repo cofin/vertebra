@@ -13,6 +13,7 @@ from anyio import CancelScope
 from vertebra.db.adapters.oracle._async import AsyncOraclePool
 from vertebra.db.adapters.oracle._sync import SyncOraclePool
 from vertebra.extensions.sqlspec._driver import (
+    InitializedConnections,
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
@@ -43,7 +44,6 @@ __all__ = (
     "OracleConnectionParams",
     "OracleDriverFeatures",
     "OracleEventsBackend",
-    "OraclePoolBoundary",
     "OraclePoolParams",
     "OracleProtocol",
     "OracleServerType",
@@ -58,7 +58,6 @@ type OracleAccessToken = str | tuple[str, str] | Callable[..., str | tuple[str, 
 type OracleAppContext = tuple[str, str, str]
 type OracleProtocol = Literal["tcp", "tcps"]
 type OracleServerType = Literal["dedicated", "shared", "pooled"]
-type OraclePoolBoundary = Literal["statement", "transaction"]
 type OracleVectorReturnFormat = Literal["array", "list", "numpy"]
 type OracleEventsBackend = Literal["aq", "poll_queue", "txeventq"]
 type OracleTransactionPriority = Literal["DEFAULT", "LOW", "MEDIUM", "HIGH"]
@@ -73,16 +72,10 @@ class OracleConnectionParams(TypedDict):
     """Oracle connection URL string."""
     connection_string: NotRequired[str]
     """Alternative Oracle connection string alias."""
-    pool_alias: NotRequired[str]
-    """Named Oracle connection pool alias."""
     user: NotRequired[str]
     """Authenticating database username."""
-    proxy_user: NotRequired[str]
-    """Oracle proxy session target username."""
     password: NotRequired[str]
     """Password credential for database authentication."""
-    newpassword: NotRequired[str]
-    """New password applied during password rotation."""
     wallet_password: NotRequired[str]
     """Oracle wallet decryption password."""
     access_token: NotRequired[OracleAccessToken]
@@ -93,14 +86,8 @@ class OracleConnectionParams(TypedDict):
     """Database server TCP port or port sequence."""
     protocol: NotRequired[OracleProtocol]
     """Oracle Net transport protocol (``tcp`` or ``tcps``)."""
-    https_proxy: NotRequired[str]
-    """HTTPS proxy hostname for Oracle TCPS tunneling."""
-    https_proxy_port: NotRequired[int]
-    """HTTPS proxy TCP port."""
     service_name: NotRequired[str]
     """Oracle database service name."""
-    instance_name: NotRequired[str]
-    """Target Oracle RAC instance name."""
     sid: NotRequired[str]
     """Legacy Oracle System Identifier (SID)."""
     server_type: NotRequired[OracleServerType]
@@ -109,12 +96,8 @@ class OracleConnectionParams(TypedDict):
     """Oracle DRCP connection class identifier."""
     purity: NotRequired[Any]
     """Oracle DRCP session purity mode."""
-    expire_time: NotRequired[int]
-    """SQLNET idle probe interval in minutes."""
     externalauth: NotRequired[bool]
     """Enable external OS/wallet/Kerberos Oracle authentication."""
-    mode: NotRequired[Any]
-    """Oracle privilege mode (SYSDBA, SYSOPER, etc.)."""
     wallet_location: NotRequired[str]
     """Filesystem directory containing Oracle ewallet/cwallet."""
     wallet_path: NotRequired[str]
@@ -131,10 +114,6 @@ class OracleConnectionParams(TypedDict):
     """Verify server certificate distinguished name against descriptor."""
     ssl_server_cert_dn: NotRequired[str]
     """Expected server certificate distinguished name."""
-    events: NotRequired[bool]
-    """Enable Oracle AQ/CQN notification events on pool connections."""
-    disable_oob: NotRequired[bool]
-    """Disable Oracle out-of-band break packets."""
     stmtcachesize: NotRequired[int]
     """Oracle client statement cache size."""
     edition: NotRequired[str]
@@ -145,73 +124,35 @@ class OracleConnectionParams(TypedDict):
     """Allow pool checkout of connections with any matching tag."""
     appcontext: NotRequired[Sequence[OracleAppContext] | Mapping[str, Mapping[str, str]]]
     """Oracle application context triples applied at checkout."""
-    sharding_key: NotRequired[Sequence[Any]]
-    """Oracle Sharding key tuple for shard routing."""
-    super_sharding_key: NotRequired[Sequence[Any]]
-    """Oracle super-sharding key tuple for composite sharding."""
     transaction_priority: NotRequired[OracleTransactionPriority]
     """Oracle 23ai/26ai transaction priority level."""
-    shardingkey: NotRequired[list[Any]]
-    """Alias for ``sharding_key``."""
-    supershardingkey: NotRequired[list[Any]]
-    """Alias for ``super_sharding_key``."""
-    debug_jdwp: NotRequired[str]
-    """Oracle PL/SQL JDWP debugger address."""
-    connection_id_prefix: NotRequired[str]
-    """Prefix attached to Oracle connection audit IDs."""
-    ssl_context: NotRequired[Any]
-    """Pre-configured Python SSLContext instance."""
-    sdu: NotRequired[int]
-    """Oracle Net Session Data Unit buffer size in bytes."""
-    pool_boundary: NotRequired[OraclePoolBoundary]
-    """DRCP session state boundary (``statement`` or ``transaction``)."""
-    use_tcp_fast_open: NotRequired[bool]
-    """Enable TCP Fast Open sockets where supported."""
-    ssl_version: NotRequired[Any]
-    """Minimum allowed TLS protocol version."""
-    program: NotRequired[str]
-    """Client program name recorded in ``V$SESSION``."""
-    machine: NotRequired[str]
-    """Client hostname recorded in ``V$SESSION``."""
-    terminal: NotRequired[str]
-    """Client terminal identifier recorded in ``V$SESSION``."""
-    osuser: NotRequired[str]
-    """Client OS user recorded in ``V$SESSION``."""
-    driver_name: NotRequired[str]
-    """Driver identifier string reported to Oracle server."""
-    use_sni: NotRequired[bool]
-    """Send TLS Server Name Indication during TCPS handshake."""
-    thick_mode_dsn_passthrough: NotRequired[bool]
-    """Forward DSN verbatim to Oracle Instant Client thick mode."""
     extra_auth_params: NotRequired[dict[str, Any]]
     """Extra provider parameters for IAM/token Oracle plugins."""
-    pool_name: NotRequired[str]
-    """Unique pool name registered in Oracle driver."""
     on_connect_callback: NotRequired[Callable[..., Any]]
     """Callback invoked when Oracle establishes a physical session."""
-    handle: NotRequired[int]
-    """Pre-allocated external connection handle."""
-    extra: NotRequired[dict[str, Any]]
-    """Additional backend-specific keyword parameters."""
     topology: NotRequired[Any]
     """Oracle Global Data Services or RAC topology hints."""
     wallet_zip: NotRequired[str | Path | bytes]
     """Path or raw bytes of compressed Oracle wallet archive."""
     tns_alias: NotRequired[str]
     """TNS alias entry resolved via ``tnsnames.ora``."""
+    tns_admin: NotRequired[str]
+    """Directory containing ``tnsnames.ora``, ``sqlnet.ora``, and wallet files."""
+    auth_mode: NotRequired[Literal["password", "token", "external"]]
+    """Authentication mode; ``external`` selects wallet (SEPS) credentials."""
+    connection_tag: NotRequired[str]
+    """DRCP session tag requested at checkout."""
+    statement_cache_size: NotRequired[int]
+    """Maximum cached prepared statements per connection."""
+    prefetchrows: NotRequired[int]
+    """Rows prefetched with each query execution round trip."""
+    arraysize: NotRequired[int]
+    """Rows fetched per subsequent fetch round trip."""
 
 
 class OraclePoolParams(OracleConnectionParams):
     """Typed Oracle connection and pool parameters aligned with `sqlspec.adapters.oracledb.config`."""
 
-    thick_mode: NotRequired[bool]
-    """Enable Oracle thick mode client initialization."""
-    lib_dir: NotRequired[str]
-    """Directory containing Oracle Instant Client shared libraries."""
-    pool_class: NotRequired[type[Any]]
-    """Pool class override used by Oracle config."""
-    params: NotRequired[Any]
-    """Pre-built Oracle pool parameter object."""
     min: NotRequired[int]
     """Minimum warm Oracle pool sessions."""
     max: NotRequired[int]
@@ -220,12 +161,6 @@ class OraclePoolParams(OracleConnectionParams):
     """Minimum warm connections retained in the pool."""
     max_size: NotRequired[int]
     """Maximum concurrent connections allowed in the pool."""
-    increment: NotRequired[int]
-    """Session growth increment when scaling Oracle pools."""
-    connectiontype: NotRequired[type[Any]]
-    """Custom Connection subclass factory for Oracle sessions."""
-    getmode: NotRequired[Any]
-    """Oracle pool borrow wait mode."""
     homogeneous: NotRequired[bool]
     """Require identical credentials across all pooled Oracle sessions."""
     timeout: NotRequired[int]
@@ -236,10 +171,6 @@ class OraclePoolParams(OracleConnectionParams):
     """Maximum pooled Oracle session lifetime in seconds."""
     session_callback: NotRequired[Callable[..., Any] | str]
     """Session initialization callback name or callable."""
-    max_sessions_per_shard: NotRequired[int]
-    """Maximum sessions per Oracle shard pool."""
-    soda_metadata_cache: NotRequired[bool]
-    """Enable Oracle SODA collection metadata caching."""
     ping_interval: NotRequired[int]
     """Idle time in seconds before liveness ping on checkout."""
     ping_timeout: NotRequired[int]
@@ -457,8 +388,8 @@ class OracleSyncConnectionContext(_AdapterSyncConnectionContext):
             SyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
 
     def _on_acquire(self, conn: Any) -> Any:
-        initialized_ids: set[int] | None = getattr(self._config, "_initialized_conn_ids", None)
-        was_initialized = initialized_ids is not None and id(conn) in initialized_ids
+        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
+        was_initialized = initialized is not None and conn in initialized
         conn = super()._on_acquire(conn)
         session_cb = getattr(self._config.driver_config, "session_callback", None)
         if session_cb is not None and was_initialized:
@@ -507,8 +438,8 @@ class OracleAsyncConnectionContext(_AdapterAsyncConnectionContext):
             await AsyncOraclePool.invoke_session_callback(session_cb, conn, requested_tag)
 
     async def _on_acquire(self, conn: Any) -> Any:
-        initialized_ids: set[int] | None = getattr(self._config, "_initialized_conn_ids", None)
-        was_initialized = initialized_ids is not None and id(conn) in initialized_ids
+        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
+        was_initialized = initialized is not None and conn in initialized
         conn = await super()._on_acquire(conn)
         session_cb = getattr(self._config.driver_config, "session_callback", None)
         if session_cb is not None and was_initialized:

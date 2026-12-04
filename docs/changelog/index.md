@@ -2,6 +2,31 @@
 
 All notable changes to Vertebra are documented on this page.
 
+## Unreleased
+
+### Added
+
+- `TelemetryConfig.exclude_paths` lists exact request paths that `TelemetryPlugin` gives no HTTP span, request metrics, or `traceparent` response header, so health probes no longer need a `TelemetryPlugin` subclass ([#217](https://github.com/cofin/vertebra/issues/217)).
+- `SyncCacheStore.key_prefix` and `AsyncCacheStore.key_prefix` expose the validated prefix a store prepends to every key ([#218](https://github.com/cofin/vertebra/issues/218)).
+- `resolve_shutdown_timeout_ms` is exported from `vertebra.supervisor` ([#219](https://github.com/cofin/vertebra/issues/219)).
+- `vtb run --worker-only` accepts `--health-host` and `--health-port` for the worker health probe, and `vtb run --concurrency N` sets the limit for every worker lane without a `--lane-concurrency` entry ([#220](https://github.com/cofin/vertebra/issues/220)).
+- `CONFIRMATION_CONTEXT_KEY` in `vertebra.agent.mcp`: `MCPCore` sets this `AgentContext.metadata` key to `True` on the context a tool runs with once the call has been confirmed, so a handler that also confirms direct calls can skip a second round ([#214](https://github.com/cofin/vertebra/issues/214)).
+- `wasb://` and `wasbs://` are accepted as Azure Blob Storage URIs by `SyncObjectStore`, `AsyncObjectStore`, and the SQLSpec and Advanced Alchemy `ObjectStoreBackend`, and `create_dirs="false"` on a `file://` or `local://` URI (or `LocalConfig(create_dirs=False)`) raises `ImproperConfigurationError` for a missing root directory instead of creating it ([#215](https://github.com/cofin/vertebra/issues/215)).
+
+### Changed
+
+- `OracleConnectionParams` and `OraclePoolParams` declare only keys that `OracleSyncConfig` and `OracleAsyncConfig` accept, and gain `tns_admin`, `auth_mode`, `connection_tag`, `statement_cache_size`, `prefetchrows`, and `arraysize`; the unused `OraclePoolBoundary` alias is removed ([#209](https://github.com/cofin/vertebra/issues/209)).
+- `MSSQLPoolParams` no longer declares `pool_recycle`, which `MSSQLSyncConfig` and `MSSQLAsyncConfig` reject ([#210](https://github.com/cofin/vertebra/issues/210)).
+- `MCPCore` asks `ConfirmationGate.consume_call_approval` on every tool call that needs confirmation before it starts an elicitation round, so a gate subclass that reads approvals from the tool arguments confirms the call in one round trip ([#214](https://github.com/cofin/vertebra/issues/214)).
+- SQLSpec adapter configs track connections that already ran `on_connection_create` by weak reference instead of by `id()`, so entries are dropped when a connection is collected ([#212](https://github.com/cofin/vertebra/issues/212)).
+- `SyncOracleCursor.callfunc` and `AsyncOracleCursor.callfunc` check `return_type` while preparing the call: an unknown type name raises `ProgrammingError` and a value that names no type raises `TypeError`, instead of falling back to `VARCHAR2` ([#221](https://github.com/cofin/vertebra/issues/221)).
+- `SyncGcpTokenCache` and `AsyncGcpTokenCache` reject impersonation `delegates` that are neither a service account email nor a numeric unique id, and delegates that name the impersonation target ([#216](https://github.com/cofin/vertebra/issues/216)).
+
+### Fixed
+
+- `select_to_arrow` on SQLSpec drivers reports `rows_affected` from the native Arrow table for the `batch`, `batches`, and `reader` return formats, and forwards `batch_size` to native Arrow entry points that declare it ([#211](https://github.com/cofin/vertebra/issues/211)).
+- `OracleConfig.auth_mode` reads `"external"` when only `externalauth=True` is passed, matching `to_client_kwargs()` ([#212](https://github.com/cofin/vertebra/issues/212)).
+
 ## 0.9.0
 
 ### Added

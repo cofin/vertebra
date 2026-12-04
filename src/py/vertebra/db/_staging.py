@@ -21,7 +21,7 @@ from vertebra.utils.serializers import decode_json, encode_json
 __all__ = ("ObjectStoreStaging",)
 
 _REMOTE_SCHEMES: Final[frozenset[str]] = frozenset(
-    {"gs", "gcs", "s3", "r2", "az", "azure", "abfs", "abfss", "oci", "http", "https"}
+    {"gs", "gcs", "s3", "r2", "az", "azure", "abfs", "abfss", "wasb", "wasbs", "oci", "http", "https"}
 )
 
 

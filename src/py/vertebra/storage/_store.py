@@ -109,6 +109,8 @@ _SUPPORTED_SCHEMES: Final[frozenset[str]] = frozenset(
         "azure",
         "abfs",
         "abfss",
+        "wasb",
+        "wasbs",
         "adl",
         "oci",
         "http",
@@ -118,6 +120,7 @@ _SUPPORTED_SCHEMES: Final[frozenset[str]] = frozenset(
     }
 )
 
+_AZURE_SCHEME_ALIASES: Final[dict[str, str]] = {"wasb": "abfs", "wasbs": "abfss"}
 _OCI_PAR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(https?://[^/]+)/p/([^/]+)/n/([^/]+)/b/([^/]+)/o/?$")
 _GLOB_WILDCARD_RE: Final[re.Pattern[str]] = re.compile(r"[*?\[]")
 _LOWERCASE_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]+$")
@@ -274,6 +277,8 @@ class _BaseObjectStore:
             raise ImproperConfigurationError(msg)
 
         cleaned_url, scheme, parsed = self._validate_url(resolved_url)
+        if scheme in {"file", "local"} and "create_dirs" in merged_opts:
+            create_local_dirs = self._parse_create_dirs(merged_opts.pop("create_dirs"))
         self._url = cleaned_url
         self._scheme = scheme
         self._options = merged_opts
@@ -285,6 +290,9 @@ class _BaseObjectStore:
             root_path = Path(unquote(parsed.path))
             if create_local_dirs:
                 root_path.mkdir(parents=True, exist_ok=True)
+            elif not root_path.is_dir():
+                msg = f"Local storage root {str(root_path)!r} does not exist and create_dirs is disabled"
+                raise ImproperConfigurationError(msg)
             self._local_root = root_path
         self._native: Any = None
 
@@ -539,7 +547,11 @@ class _BaseObjectStore:
 
     @staticmethod
     def _validate_url(url: str) -> tuple[str, str, Any]:
-        """Validate a storage target URL and return `(cleaned_url, scheme, parsed)`."""
+        """Validate a storage target URL and return `(cleaned_url, scheme, parsed)`.
+
+        The Hadoop-style `wasb://` and `wasbs://` Azure Blob aliases are rewritten to `abfs://` and
+        `abfss://`, which share the same `container@account` authority layout.
+        """
         cleaned = url.strip()
         if not cleaned or "://" not in cleaned:
             msg = f"Storage target URI must include a valid scheme: {url!r}"
@@ -549,6 +561,11 @@ class _BaseObjectStore:
         if scheme not in _SUPPORTED_SCHEMES:
             msg = f"Unsupported storage URI scheme {scheme!r} in {url!r}"
             raise ImproperConfigurationError(msg)
+        canonical_scheme = _AZURE_SCHEME_ALIASES.get(scheme)
+        if canonical_scheme is not None:
+            cleaned = f"{canonical_scheme}{cleaned[len(parsed.scheme) :]}"
+            parsed = urlparse(cleaned)
+            scheme = canonical_scheme
         if scheme in {"file", "local"}:
             if parsed.netloc and parsed.netloc.lower() != "localhost":
                 msg = f"Local filesystem storage URI must not specify a remote host: {url!r}"
@@ -564,6 +581,19 @@ class _BaseObjectStore:
             msg = f"ADLS storage URI is missing container path segment: {url!r}"
             raise ImproperConfigurationError(msg)
         return cleaned, scheme, parsed
+
+    @staticmethod
+    def _parse_create_dirs(value: object) -> bool:
+        """Interpret the `create_dirs` store option, which arrives as a bool or its string form."""
+        if isinstance(value, bool):
+            return value
+        normalized = str(value).strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off"}:
+            return False
+        msg = f"Storage option create_dirs must be a boolean, got {value!r}"
+        raise ImproperConfigurationError(msg)
 
     def _backfill_options_from_signing(self) -> None:
         """Populate missing native builder options from an attached SigningConfig when provided."""

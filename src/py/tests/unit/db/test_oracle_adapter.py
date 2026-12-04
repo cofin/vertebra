@@ -71,6 +71,7 @@ from vertebra.db.driver.capabilities import (
     SyncPipelineCapable,
 )
 from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncConfig, OracleSyncConfig
+from vertebra.extensions.sqlspec.adapters.oracle._typing import OracleConnectionParams, OraclePoolParams
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -4071,6 +4072,44 @@ def test_oracle_sqlspec_rejects_unsupported_pool_params(
         )
 
 
+@pytest.mark.parametrize(
+    "param_key",
+    sorted({*OracleConnectionParams.__annotations__, *OraclePoolParams.__annotations__}),
+)
+def test_oracle_sqlspec_param_typeddict_keys_are_not_rejected_as_unknown(param_key: str) -> None:
+    """Every key the Oracle parameter TypedDicts declare reaches value validation instead of the unknown-key error."""
+    message = ""
+    try:
+        OracleSyncConfig(
+            dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+            share_pool=False,
+            connection_config={param_key: None},
+        )
+    except (ImproperConfigurationError, TypeError, AttributeError) as exc:
+        message = str(exc)
+
+    assert "parameter(s)" not in message
+
+
+@pytest.mark.parametrize(
+    ("auth_kwargs", "expected_auth_mode"),
+    [
+        pytest.param({}, "password", id="default"),
+        pytest.param({"externalauth": True}, "external", id="externalauth-flag"),
+        pytest.param({"auth_mode": "external"}, "external", id="explicit-external"),
+        pytest.param({"externalauth": True, "auth_mode": "external"}, "external", id="both"),
+    ],
+)
+def test_oracle_config_auth_mode_reports_external_authentication(
+    auth_kwargs: dict[str, Any],
+    expected_auth_mode: str,
+) -> None:
+    """`OracleConfig.auth_mode` reads `external` whenever `externalauth=True`, matching `to_client_kwargs()`."""
+    cfg = OracleConfig(dsn="oracle://alias_entry", **auth_kwargs)
+
+    assert (cfg.auth_mode, cfg.to_client_kwargs()["auth_mode"]) == (expected_auth_mode, expected_auth_mode)
+
+
 def test_oracle_native_objects_support_weakref_and_cursor_rowfactory_validation() -> None:
     """Native Oracle clients, pools, and cursors support weak references and validate `rowfactory`."""
     refs: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -4115,6 +4154,10 @@ def test_oracle_native_objects_support_weakref_and_cursor_rowfactory_validation(
         sync_cursor.callproc("bad; DROP TABLE x")
     with pytest.raises((InterfaceError, ProgrammingError, ValueError)):
         sync_cursor.callfunc("bad; DROP TABLE x", int)
+    with pytest.raises(ProgrammingError, match="NOT_A_TYPE"):
+        sync_cursor.callfunc("pkg.fn", "NOT_A_TYPE")
+    with pytest.raises(TypeError, match="return_type"):
+        sync_cursor.callfunc("pkg.fn", cast("Any", object()))
 
     sync_cursor.close()
     sync_client.close()

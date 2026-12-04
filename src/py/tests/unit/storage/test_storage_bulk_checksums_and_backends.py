@@ -1615,6 +1615,18 @@ def test_async_object_store_aclose_and_sqlspec_backend_lifecycle(tmp_path: Path)
             {"account": "acct"},
         ),
         (
+            "wasbs://cnt@acct.blob.core.windows.net/dir/sub",
+            "abfss://cnt@acct.blob.core.windows.net",
+            "dir/sub",
+            {"account": "acct"},
+        ),
+        (
+            "wasb://cnt@acct.blob.core.windows.net/dir",
+            "abfs://cnt@acct.blob.core.windows.net",
+            "dir",
+            {"account": "acct"},
+        ),
+        (
             "adl://acct.azuredatalakestore.net/cnt/dir/sub",
             "adl://acct.azuredatalakestore.net/cnt",
             "dir/sub",
@@ -1680,6 +1692,76 @@ def test_normalize_storage_uri_rejects_query_fragment_credentials_and_local_host
     """Verify URI normalization rejects query strings, fragments, embedded passwords, and local hosts."""
     with pytest.raises(ImproperConfigurationError):
         normalize_storage_uri(bad_uri)
+
+
+@pytest.mark.parametrize(
+    ("alias_uri", "expected_url", "expected_scheme"),
+    [
+        ("wasbs://cnt@acct.blob.core.windows.net", "abfss://cnt@acct.blob.core.windows.net", "abfss"),
+        ("wasb://cnt@acct.blob.core.windows.net", "abfs://cnt@acct.blob.core.windows.net", "abfs"),
+        ("WASBS://cnt@acct.blob.core.windows.net", "abfss://cnt@acct.blob.core.windows.net", "abfss"),
+    ],
+)
+def test_object_store_accepts_wasb_aliases_as_azure_blob_uris(
+    alias_uri: str,
+    expected_url: str,
+    expected_scheme: str,
+) -> None:
+    """`wasb://` and `wasbs://` targets build the same store as their `abfs://` and `abfss://` forms."""
+    store = SyncObjectStore(alias_uri)
+    backend = ObjectStoreBackend(f"{alias_uri}/warehouse")
+
+    assert (store.url, store.scheme) == (expected_url, expected_scheme)
+    assert (backend.protocol, backend.base_path) == ("az", "warehouse")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [pytest.param(None, id="default"), pytest.param({"create_dirs": "true"}, id="explicit-true")],
+)
+def test_file_uri_store_creates_missing_root_unless_disabled(
+    tmp_path: Path,
+    options: dict[str, str] | None,
+) -> None:
+    """A `file://` store and the SQLSpec backend built on it create a missing root by default."""
+    store_root = tmp_path / "store" / "root"
+    backend_root = tmp_path / "backend" / "root"
+
+    SyncObjectStore(store_root.as_uri(), options=options)
+    ObjectStoreBackend(backend_root.as_uri(), options=options)
+
+    assert (store_root.is_dir(), backend_root.is_dir()) == (True, True)
+
+
+@pytest.mark.parametrize("disabled", ["false", "0", "no", "off"])
+def test_file_uri_store_with_create_dirs_disabled_requires_an_existing_root(tmp_path: Path, disabled: str) -> None:
+    """With `create_dirs` disabled a missing root raises and stays missing, while an existing root is used as is."""
+    missing_root = tmp_path / "missing" / "root"
+    existing_root = tmp_path / "existing"
+    existing_root.mkdir()
+    options = {"create_dirs": disabled}
+
+    with pytest.raises(ImproperConfigurationError, match="create_dirs"):
+        SyncObjectStore(missing_root.as_uri(), options=options)
+    with pytest.raises(ImproperConfigurationError, match="create_dirs"):
+        ObjectStoreBackend(missing_root.as_uri(), options=options)
+    with pytest.raises(ImproperConfigurationError, match="create_dirs"):
+        SyncObjectStore.from_local(missing_root, create_dirs=False)
+    store = SyncObjectStore(existing_root.as_uri(), options=options)
+    store.put("kept.txt", b"data")
+
+    assert not missing_root.parent.exists()
+    assert (store.to_async().url, (existing_root / "kept.txt").read_bytes()) == (store.url, b"data")
+
+
+def test_file_uri_store_rejects_non_boolean_create_dirs(tmp_path: Path) -> None:
+    """A `create_dirs` option that is not a boolean word is a configuration error and creates nothing."""
+    root = tmp_path / "never"
+
+    with pytest.raises(ImproperConfigurationError, match="create_dirs"):
+        SyncObjectStore(root.as_uri(), options={"create_dirs": "sometimes"})
+
+    assert not root.exists()
 
 
 @pytest.mark.parametrize("dirname", ["dir#hash", "dir?query", "dir%41pct", "dir with space"])

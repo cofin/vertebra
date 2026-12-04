@@ -47,7 +47,7 @@ from vertebra.server._mounts import resolve_mount_target
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _supervisor as supervisor_mod
 from vertebra.supervisor import _worker as supervisor_worker
-from vertebra.supervisor._supervisor import resolve_shutdown_timeout_ms
+from vertebra.supervisor import resolve_shutdown_timeout_ms
 from vertebra.utils.module_loader import import_app, is_app_factory, resolve_app
 
 
@@ -813,6 +813,69 @@ def test_vtb_run_worker_only_invokes_execute_worker_cli_without_server_spawn(
         "run_until_stopped": True,
         "health_probe": ("127.0.0.1", 9099),
     }
+
+
+@pytest.mark.parametrize(
+    ("worker_flags", "expected_concurrency", "expected_probe"),
+    [
+        pytest.param(["--port", "9099"], "10,10", ("127.0.0.1", 9099), id="probe-falls-back-to-host-and-port"),
+        pytest.param(
+            ["--port", "9099", "--health-port", "9191"], "10,10", ("127.0.0.1", 9191), id="health-port-overrides-port"
+        ),
+        pytest.param(
+            ["--health-host", "0.0.0.0", "--health-port", "9191"],
+            "10,10",
+            ("0.0.0.0", 9191),
+            id="health-host-and-port",
+        ),
+        pytest.param(["--concurrency", "3"], "3,3", ("127.0.0.1", 8000), id="concurrency-applies-to-every-lane"),
+        pytest.param(
+            ["--concurrency", "3", "--lane-concurrency", "emails=7"],
+            "3,7",
+            ("127.0.0.1", 8000),
+            id="lane-entry-wins-over-concurrency",
+        ),
+    ],
+)
+def test_vtb_run_worker_only_health_probe_and_concurrency_options(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_flags: list[str],
+    expected_concurrency: str,
+    expected_probe: tuple[str, int],
+) -> None:
+    """vtb run --worker-only takes its probe address from --health-host/--health-port and its lane default from --concurrency."""
+    recorded: dict[str, Any] = {}
+
+    def fake_execute_worker_cli(app_path: str, **options: Any) -> int:
+        recorded.update(options)
+        return 0
+
+    monkeypatch.setattr("vertebra.cli.workers.execute_worker_cli", fake_execute_worker_cli)
+
+    res = CliRunner().invoke(
+        cli,
+        ["run", "sample_app:app", "--worker-only", "--queues", "default,emails", "--no-banner", *worker_flags],
+    )
+
+    assert res.exit_code == 0, res.output
+    assert (recorded["concurrency"], recorded["health_probe"]) == (expected_concurrency, expected_probe)
+
+
+@pytest.mark.parametrize("health_flag", [["--health-port", "9191"], ["--health-host", "0.0.0.0"]])
+def test_vtb_run_rejects_health_probe_options_without_worker_only(health_flag: list[str]) -> None:
+    """vtb run rejects --health-host and --health-port unless --worker-only is set."""
+    res = CliRunner().invoke(cli, ["run", "sample_app:app", "--no-banner", *health_flag])
+
+    assert res.exit_code == 2
+    assert "require --worker-only" in res.output
+
+
+def test_vtb_run_help_points_to_dev_for_reload() -> None:
+    """vtb run --help names vtb dev as the command that provides auto-reload."""
+    res = CliRunner().invoke(cli, ["run", "--help"])
+
+    assert res.exit_code == 0
+    assert "vtb dev" in res.output
 
 
 def test_embedded_python_runtime_detection_guard_and_env_apply(

@@ -131,6 +131,7 @@ from vertebra.extensions.sqlspec._driver import (
     AsyncAdapterConfig,
     BaseAsyncDriver,
     BaseSyncDriver,
+    InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
@@ -1078,6 +1079,7 @@ def test_base_driver_module_surface_slots_and_lazy_store_attr() -> None:
         "AsyncAdapterConfig",
         "BaseAsyncDriver",
         "BaseSyncDriver",
+        "InitializedConnections",
         "LazyStoreAttr",
         "SyncAdapterConfig",
     }
@@ -1098,7 +1100,14 @@ def test_base_driver_module_surface_slots_and_lazy_store_attr() -> None:
     ):
         assert not hasattr(driver_mod, deleted_name)
 
-    for slotted_cls in (BaseSyncDriver, BaseAsyncDriver, SyncAdapterConfig, AsyncAdapterConfig, LazyStoreAttr):
+    for slotted_cls in (
+        BaseSyncDriver,
+        BaseAsyncDriver,
+        SyncAdapterConfig,
+        AsyncAdapterConfig,
+        InitializedConnections,
+        LazyStoreAttr,
+    ):
         assert "__slots__" in slotted_cls.__dict__
     assert "_exception_handler" in BaseSyncDriver.__slots__
     assert "_native_cursor" not in BaseSyncDriver.__slots__
@@ -4288,3 +4297,126 @@ async def test_sqlspec_select_to_arrow_batches_returns_list_and_releases_cursor(
     assert sum(b.num_rows for b in async_res.data) == 4
     assert async_res.rows_affected == 4
     assert len(release_events) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("return_format", "batch_size"),
+    [
+        pytest.param("table", None, id="table"),
+        pytest.param("batch", 2, id="batch"),
+        pytest.param("batches", 2, id="batches"),
+        pytest.param("reader", 2, id="reader"),
+    ],
+)
+async def test_sqlspec_select_to_arrow_reports_table_rows_for_every_return_format(
+    return_format: Any,
+    batch_size: int | None,
+) -> None:
+    """`rows_affected` is the row count of the native Arrow table, not the batch count of the formatted payload."""
+
+    class _SyncTableConn:
+        def select_to_arrow(self, sql: str, params: Any = None) -> pa.Table:
+            _ = (sql, params)
+            return pa.table({"id": [1, 2, 3]})
+
+    class _AsyncTableConn:
+        async def select_to_arrow(self, sql: str, params: Any = None) -> pa.Table:
+            _ = (sql, params)
+            return pa.table({"id": [1, 2, 3]})
+
+    sync_res = SQLiteSyncDriver(_SyncTableConn()).select_to_arrow(
+        "SELECT id FROM t", return_format=return_format, batch_size=batch_size
+    )
+    async_res = await SQLiteAsyncDriver(_AsyncTableConn()).select_to_arrow(
+        "SELECT id FROM t", return_format=return_format, batch_size=batch_size
+    )
+
+    assert (sync_res.rows_affected, async_res.rows_affected) == (3, 3)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("batch_size", "expected_declared", "expected_undeclared"),
+    [
+        pytest.param(2, {"batch_size": 2}, {}, id="batch-size-set"),
+        pytest.param(None, {"batch_size": None}, {}, id="batch-size-unset"),
+    ],
+)
+async def test_sqlspec_select_to_arrow_forwards_batch_size_only_to_connections_declaring_it(
+    batch_size: int | None,
+    expected_declared: dict[str, Any],
+    expected_undeclared: dict[str, Any],
+) -> None:
+    """`batch_size` reaches a native Arrow entry point that names it and is withheld from one that only takes `**kwargs`."""
+    seen: dict[str, dict[str, Any]] = {}
+
+    class _SyncDeclaringConn:
+        def select_to_arrow(self, sql: str, params: Any = None, *, batch_size: int | None = None) -> pa.Table:
+            _ = (sql, params)
+            seen["sync-declared"] = {"batch_size": batch_size}
+            return pa.table({"id": [1, 2, 3]})
+
+    class _AsyncDeclaringConn:
+        async def select_to_arrow(self, sql: str, params: Any = None, *, batch_size: int | None = None) -> pa.Table:
+            _ = (sql, params)
+            seen["async-declared"] = {"batch_size": batch_size}
+            return pa.table({"id": [1, 2, 3]})
+
+    class _SyncKeywordConn:
+        def select_to_arrow(self, sql: str, params: Any = None, **options: Any) -> pa.Table:
+            _ = (sql, params)
+            seen["sync-undeclared"] = options
+            return pa.table({"id": [1, 2, 3]})
+
+    class _AsyncKeywordConn:
+        async def select_to_arrow(self, sql: str, params: Any = None, **options: Any) -> pa.Table:
+            _ = (sql, params)
+            seen["async-undeclared"] = options
+            return pa.table({"id": [1, 2, 3]})
+
+    for sync_conn in (_SyncDeclaringConn(), _SyncKeywordConn()):
+        SQLiteSyncDriver(sync_conn).select_to_arrow("SELECT id FROM t", batch_size=batch_size)
+    for async_conn in (_AsyncDeclaringConn(), _AsyncKeywordConn()):
+        await SQLiteAsyncDriver(async_conn).select_to_arrow("SELECT id FROM t", batch_size=batch_size)
+
+    assert seen == {
+        "sync-declared": expected_declared,
+        "async-declared": expected_declared,
+        "sync-undeclared": expected_undeclared,
+        "async-undeclared": expected_undeclared,
+    }
+
+
+class _WeakReferenceableConn:
+    """Connection double that supports weak references."""
+
+
+class _SlottedConn:
+    """Connection double that cannot be weakly referenced."""
+
+    __slots__ = ()
+
+
+def test_initialized_connections_forgets_collected_connections_and_keeps_unreferenceable_ones() -> None:
+    """A collected connection leaves the tracker; one without weak-reference support stays until `clear()`."""
+    tracker = InitializedConnections()
+    live = _WeakReferenceableConn()
+    slotted = _SlottedConn()
+    collected = _WeakReferenceableConn()
+    tracker.add(live)
+    tracker.add(slotted)
+    tracker.add(collected)
+    assert [conn in tracker for conn in (live, slotted, collected)] == [True, True, True]
+
+    del collected
+    gc.collect()
+
+    assert len(tracker) == 2
+    assert _WeakReferenceableConn() not in tracker
+    assert [conn in tracker for conn in (live, slotted)] == [True, True]
+
+    tracker.clear()
+
+    assert len(tracker) == 0
+    assert live not in tracker

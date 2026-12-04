@@ -95,6 +95,17 @@ logger = logging.getLogger("vertebra.cli.run")
     help="Run background worker lanes with health probes only",
 )
 @click.option(
+    "--health-host",
+    default=None,
+    help="Host for the --worker-only health probe (default: --host)",
+)
+@click.option(
+    "--health-port",
+    type=click.IntRange(min=0, max=65535),
+    default=None,
+    help="Port for the --worker-only health probe (default: --port)",
+)
+@click.option(
     "--oneshot-job",
     default=None,
     help="Execute a single registered job inside the app lifespan and exit",
@@ -115,6 +126,12 @@ logger = logging.getLogger("vertebra.cli.run")
     "lane_concurrency",
     default=None,
     help="Comma-separated lane=limit assignments (e.g. default=4,embeddings=1)",
+)
+@click.option(
+    "--concurrency",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Concurrency limit for every worker lane without a --lane-concurrency entry",
 )
 @click.option(
     "--zpages",
@@ -155,16 +172,22 @@ def run(
     tls_cert: str | None,
     tls_key: str | None,
     worker_only: bool,
+    health_host: str | None,
+    health_port: int | None,
     oneshot_job: str | None,
     with_workers: bool | None,
     worker_queues: str | None,
     lane_concurrency: str | None,
+    concurrency: int | None,
     zpages: bool,
     zpages_token: str | None,
     mount_specs_raw: tuple[str, ...],
     no_banner: bool,
 ) -> None:
-    """Run the Vertebra server."""
+    """Run the Vertebra server.
+
+    Auto-reload on source changes is provided by `vtb dev`; `vtb run` starts a fixed set of processes.
+    """
     effective_log_level, effective_log_format, effective_access_log, effective_access_log_format = (
         resolve_logging_options(
             log_level=log_level,
@@ -213,6 +236,12 @@ def run(
             exit_code=EXIT_CONFIG_ERROR,
         )
 
+    if not worker_only and (health_host is not None or health_port is not None):
+        raise CLIError(
+            "--health-host and --health-port require --worker-only",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+
     if oneshot_job:
         sys.exit(cli_workers_mod.execute_worker_cli(resolved_app, oneshot_job=oneshot_job))
 
@@ -222,22 +251,24 @@ def run(
     effective_lanes = dict(cfg_lanes)
     if lane_concurrency:
         effective_lanes.update(parse_lane_concurrency_map(lane_concurrency))
+    resolved_queues = effective_queues or ("default",)
+    if concurrency is not None:
+        effective_lanes = {**dict.fromkeys(resolved_queues, concurrency), **effective_lanes}
 
     if worker_only:
-        resolved_queues = effective_queues or ("default",)
         queues_str = ",".join(resolved_queues)
-        concurrency_str = (
-            ",".join(str(effective_lanes.get(q, 10)) for q in resolved_queues) if effective_lanes else "10"
-        )
+        concurrency_str = ",".join(str(effective_lanes.get(q, 10)) for q in resolved_queues)
+        probe_host = health_host if health_host is not None else host
+        probe_port = health_port if health_port is not None else port
         if not no_banner:
-            render_banner(mode="worker", host=host, port=port, workers=1, log_level=effective_log_level)
+            render_banner(mode="worker", host=probe_host, port=probe_port, workers=1, log_level=effective_log_level)
         worker_exit = cli_workers_mod.execute_worker_cli(
             resolved_app,
             queues=queues_str,
             concurrency=concurrency_str,
             drain_timeout_s=drain_timeout / 1000.0,
             run_until_stopped=True,
-            health_probe=(host, port),
+            health_probe=(probe_host, probe_port),
         )
         sys.exit(worker_exit)
 
@@ -259,7 +290,7 @@ def run(
         jit=resolved_jit,
         loop=loop,
         with_workers=effective_with_workers,
-        worker_queues=effective_queues or ("default",),
+        worker_queues=resolved_queues,
         worker_lane_concurrency=effective_lanes,
         zpages=zpages,
         zpages_token=zpages_token,

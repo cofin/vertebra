@@ -929,14 +929,13 @@ fn normalize_delegate(raw: &str) -> Result<String, String> {
         ));
     }
     if let Some(rest) = trimmed.strip_prefix("projects/") {
-        if let Some((_, email)) = rest.split_once("/serviceAccounts/")
-            && !email.is_empty()
-            && !email.contains('/')
+        if let Some((_, account)) = rest.split_once("/serviceAccounts/")
+            && is_service_account_identifier(account)
         {
             return Ok(trimmed.to_string());
         }
         return Err(format!(
-            "invalid impersonation delegate resource '{trimmed}': expected 'projects/-/serviceAccounts/<email>'"
+            "invalid impersonation delegate resource '{trimmed}': expected 'projects/-/serviceAccounts/<email or unique id>'"
         ));
     }
     if trimmed.contains('/') {
@@ -944,7 +943,42 @@ fn normalize_delegate(raw: &str) -> Result<String, String> {
             "invalid impersonation delegate '{trimmed}': unexpected '/' in service account email"
         ));
     }
+    if !is_service_account_identifier(trimmed) {
+        return Err(format!(
+            "invalid impersonation delegate '{trimmed}': expected a service account email or numeric unique id"
+        ));
+    }
     Ok(format!("projects/-/serviceAccounts/{trimmed}"))
+}
+
+/// Whether `account` is a service account email (`name@domain`) or a numeric unique id.
+fn is_service_account_identifier(account: &str) -> bool {
+    if account.is_empty() || account.contains('/') {
+        return false;
+    }
+    if account.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        account.split_once('@'),
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+    )
+}
+
+/// Reject a delegation chain that lists the impersonation target as one of its own delegates.
+fn check_delegates_exclude_target(delegates: &[String], target_sa: &str) -> Result<(), String> {
+    let target = target_sa.trim();
+    for delegate in delegates {
+        let account = delegate
+            .rsplit_once("/serviceAccounts/")
+            .map_or(delegate.as_str(), |(_, account)| account);
+        if account.eq_ignore_ascii_case(target) {
+            return Err(format!(
+                "impersonation delegates must not include the target service account '{target}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn normalize_delegates(raw: Option<Vec<String>>) -> Result<Vec<String>, String> {
@@ -1143,6 +1177,7 @@ fn parse_adc_source_value(
             )?;
             check_not_self_impersonation(&inner.source, &target_service_account)?;
             let delegates = normalize_delegates(parsed.delegates)?;
+            check_delegates_exclude_target(&delegates, &target_service_account)?;
             let quota_project_id = quota_project_override
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1995,6 +2030,7 @@ impl GcpTokenCache {
                             adc_delegates.push(delegate);
                         }
                     }
+                    check_delegates_exclude_target(&adc_delegates, &adc_target_sa)?;
                     let (iam_endpoint, impersonation_url) =
                         if let Some(override_ep) = explicit_non_default_iam_endpoint {
                             (override_ep, None)
@@ -2019,6 +2055,7 @@ impl GcpTokenCache {
                 other_base => {
                     let resolved_base = other_base.unwrap_or_else(&build_metadata_source);
                     check_not_self_impersonation(&resolved_base, &target_sa)?;
+                    check_delegates_exclude_target(&option_delegates, &target_sa)?;
                     let iam_endpoint = opts
                         .get("iam_endpoint")
                         .cloned()
@@ -2060,6 +2097,7 @@ impl GcpTokenCache {
                         delegates.push(delegate);
                     }
                 }
+                check_delegates_exclude_target(&delegates, &target_service_account)?;
                 let (iam_endpoint, impersonation_url) =
                     if let Some(override_ep) = explicit_non_default_iam_endpoint {
                         (override_ep, None)
@@ -4045,5 +4083,98 @@ mod tests {
             }
             other => panic!("expected ImpersonatedServiceAccount, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn impersonation_delegates_require_account_identifiers_and_exclude_target() {
+        for (raw, expected) in [
+            (
+                "hop@proj.iam.gserviceaccount.com",
+                "projects/-/serviceAccounts/hop@proj.iam.gserviceaccount.com",
+            ),
+            (
+                "projects/-/serviceAccounts/hop@proj.iam.gserviceaccount.com",
+                "projects/-/serviceAccounts/hop@proj.iam.gserviceaccount.com",
+            ),
+            (
+                "103456789012345678901",
+                "projects/-/serviceAccounts/103456789012345678901",
+            ),
+        ] {
+            assert_eq!(normalize_delegate(raw).as_deref(), Ok(expected));
+        }
+        for raw in [
+            "not-a-valid-delegate",
+            "@proj.iam.gserviceaccount.com",
+            "hop@",
+            "hop@a@b",
+            "projects/-/serviceAccounts/not-a-valid-delegate",
+            "projects/-/serviceAccounts/",
+        ] {
+            assert!(
+                normalize_delegate(raw).is_err(),
+                "expected rejection for delegate {raw}"
+            );
+        }
+
+        let target_url = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken";
+        let adc = |delegates: serde_json::Value| {
+            serde_json::json!({
+                "type": "impersonated_service_account",
+                "service_account_impersonation_url": target_url,
+                "delegates": delegates,
+                "source_credentials": {
+                    "type": "service_account",
+                    "client_email": "src@proj.iam.gserviceaccount.com",
+                    "private_key": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
+                    "token_uri": "https://oauth2.googleapis.com/token"
+                },
+            })
+            .to_string()
+        };
+        let build = |payload: String, extra: &[(&str, &str)]| {
+            let mut file = tempfile::NamedTempFile::new().expect("temp adc file");
+            std::io::Write::write_all(&mut file, payload.as_bytes()).expect("write adc");
+            let mut opts = HashMap::new();
+            opts.insert(
+                "application_credentials".to_string(),
+                file.path().to_string_lossy().into_owned(),
+            );
+            opts.insert("use_metadata_server".to_string(), "false".to_string());
+            for (key, value) in extra {
+                opts.insert((*key).to_string(), (*value).to_string());
+            }
+            GcpTokenCache::from_options_result(
+                &opts,
+                &["https://www.googleapis.com/auth/devstorage.read_write"],
+            )
+            .map(|_| ())
+        };
+
+        let adc_self = build(
+            adc(serde_json::json!([
+                "projects/-/serviceAccounts/Target@proj.iam.gserviceaccount.com"
+            ])),
+            &[],
+        )
+        .expect_err("ADC delegates naming the target must fail");
+        assert!(adc_self.contains("must not include the target service account"));
+
+        let option_self = build(
+            adc(serde_json::json!(["hop@proj.iam.gserviceaccount.com"])),
+            &[("delegates", "target@proj.iam.gserviceaccount.com")],
+        )
+        .expect_err("option delegates naming the target must fail");
+        assert!(option_self.contains("must not include the target service account"));
+
+        let malformed = build(adc(serde_json::json!(["not-a-valid-delegate"])), &[])
+            .expect_err("malformed ADC delegate must fail");
+        assert!(malformed.contains("invalid impersonation delegate"));
+
+        build(
+            adc(serde_json::json!(["hop@proj.iam.gserviceaccount.com"])),
+            &[],
+        )
+        .expect("a delegate distinct from the target is accepted");
     }
 }

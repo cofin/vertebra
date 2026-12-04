@@ -100,12 +100,14 @@ class ObjectStoreBackend(ObjectStoreBase):
 
         Args:
             uri: A storage URI (`memory://`, `file://`, `local://`, `s3://`, `s3a://`, `gs://`, `gcs://`,
-                `az://`, `azure://`, `abfs://`, `abfss://`, `adl://`, `oci://`, `r2://`, `b2://`), a local
-                filesystem path, a `StorageConfig`, or a pre-configured `ObjectStore`.
+                `az://`, `azure://`, `abfs://`, `abfss://`, `wasb://`, `wasbs://`, `adl://`, `oci://`, `r2://`,
+                `b2://`), a local filesystem path, a `StorageConfig`, or a pre-configured `ObjectStore`.
             store: Optional explicit `ObjectStore` instance taking precedence over `uri`.
             base_path: Base path prefix prepended to relative object paths.
             prefix: Alias for `base_path` when configuring key namespaces directly.
-            options: Optional string options passed to `ObjectStore` when constructed from a URI.
+            options: Optional string options passed to `ObjectStore` when constructed from a URI. For
+                `file://` and `local://` targets, `create_dirs="false"` raises instead of creating a
+                missing root directory.
             signing: Optional `SigningConfig` for presigned GET/PUT URL generation.
             token_cache: Optional shared `GcpTokenCache` for GCS OAuth2 bearer token refresh when building a store
                 from a config or URI.
@@ -885,7 +887,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         lowered = scheme.lower()
         if lowered == "gcs":
             return "gs"
-        if lowered in {"azure", "abfs", "abfss", "adl"}:
+        if lowered in {"azure", "abfs", "abfss", "wasb", "wasbs", "adl"}:
             return "az"
         if lowered == "s3a":
             return "s3"

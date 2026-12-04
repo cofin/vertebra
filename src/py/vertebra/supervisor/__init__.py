@@ -13,6 +13,7 @@ if TYPE_CHECKING:
         find_repo_root,
         find_server_binary,
         is_packaged_server_binary,
+        resolve_shutdown_timeout_ms,
         run_supervisor,
     )
     from vertebra.supervisor._worker import main as worker_main
@@ -23,6 +24,7 @@ __all__ = (
     "find_repo_root",
     "find_server_binary",
     "is_packaged_server_binary",
+    "resolve_shutdown_timeout_ms",
     "run_supervisor",
     "worker_main",
 )
@@ -38,6 +40,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "find_repo_root": ("vertebra.supervisor._supervisor", "find_repo_root"),
     "find_server_binary": ("vertebra.supervisor._supervisor", "find_server_binary"),
     "is_packaged_server_binary": ("vertebra.supervisor._supervisor", "is_packaged_server_binary"),
+    "resolve_shutdown_timeout_ms": ("vertebra.supervisor._supervisor", "resolve_shutdown_timeout_ms"),
     "run_supervisor": ("vertebra.supervisor._supervisor", "run_supervisor"),
     "worker_main": ("vertebra.supervisor._worker", "main"),
 }

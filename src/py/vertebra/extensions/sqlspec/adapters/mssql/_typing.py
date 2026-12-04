@@ -131,8 +131,6 @@ class MSSQLPoolParams(MSSQLConnectionParams, total=False):
     """Alias for minimum warm pool connections."""
     pool_max_size: NotRequired[int]
     """Alias for maximum pool connections."""
-    pool_recycle: NotRequired[int]
-    """Maximum connection lifetime in seconds before recycling."""
     share_pool: NotRequired[bool]
     """Share connection leases through the Vertebra SHM registry broker."""
     statement_cache_size: NotRequired[int]

@@ -15,7 +15,6 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{BufferedCursorState, build_description_7tuple};
-#[cfg(test)]
 use vertebra_db::py_errors::cursor_programming_err;
 pub(crate) use vertebra_db::py_errors::{cursor_interface_err, cursor_not_supported_err};
 use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
@@ -417,6 +416,86 @@ fn out_bind_type_hint(var: &Bound<'_, PyAny>) -> String {
         "BOOL" | "BOOLEAN" => "BOOLEAN".to_owned(),
         _ => "VARCHAR2".to_owned(),
     }
+}
+
+/// Type names `callfunc` accepts as `return_type`, compared upper-cased without the `DB_TYPE_` prefix.
+const CALLFUNC_RETURN_TYPE_NAMES: &[&str] = &[
+    "BFILE",
+    "BINARY",
+    "BINARY_DOUBLE",
+    "BINARY_FLOAT",
+    "BINARY_INTEGER",
+    "BLOB",
+    "BOOL",
+    "BOOLEAN",
+    "BYTEARRAY",
+    "BYTES",
+    "CHAR",
+    "CLOB",
+    "CURSOR",
+    "DATE",
+    "DATETIME",
+    "DECIMAL",
+    "FLOAT",
+    "INT",
+    "INTEGER",
+    "INTERVAL_DS",
+    "INTERVAL_YM",
+    "JSON",
+    "LONG",
+    "LONG_NVARCHAR",
+    "LONG_RAW",
+    "NCHAR",
+    "NCLOB",
+    "NUMBER",
+    "NVARCHAR",
+    "NVARCHAR2",
+    "OBJECT",
+    "RAW",
+    "ROWID",
+    "STR",
+    "STRING",
+    "TIMESTAMP",
+    "TIMESTAMP_LTZ",
+    "TIMESTAMP_TZ",
+    "UROWID",
+    "VARCHAR",
+    "VARCHAR2",
+    "VECTOR",
+    "XMLTYPE",
+];
+
+/// Check a `callfunc` `return_type` that is not already an out-bind variable.
+///
+/// Runs while the call is prepared, so an unusable value is reported before any statement is
+/// dispatched to the connection. A value that names no type raises `TypeError`; a name outside
+/// `CALLFUNC_RETURN_TYPE_NAMES` raises `ProgrammingError`.
+fn validate_callfunc_return_type(py: Python<'_>, return_type: &Bound<'_, PyAny>) -> PyResult<()> {
+    let raw_name = if let Ok(text) = return_type.cast::<PyString>() {
+        text.to_str()?.to_owned()
+    } else if return_type.is_instance_of::<PyType>() {
+        return_type.getattr("__name__")?.str()?.to_str()?.to_owned()
+    } else if let Some(named) = ["_name", "name"].into_iter().find_map(|attr| {
+        return_type
+            .getattr(attr)
+            .ok()
+            .and_then(|value| value.cast_into::<PyString>().ok())
+    }) {
+        named.to_str()?.to_owned()
+    } else {
+        return Err(PyTypeError::new_err(
+            "callfunc return_type must be a type name, a Python type, a DB type constant, or an out-bind variable",
+        ));
+    };
+    let upper = raw_name.trim().to_ascii_uppercase();
+    let normalized = upper.strip_prefix("DB_TYPE_").unwrap_or(&upper);
+    if CALLFUNC_RETURN_TYPE_NAMES.contains(&normalized) {
+        return Ok(());
+    }
+    Err(cursor_programming_err(
+        py,
+        &format!("Unsupported callfunc return_type '{}'", raw_name.trim()),
+    ))
 }
 
 fn extract_out_bind_initial_value(
@@ -1393,6 +1472,7 @@ pub(crate) fn prepare_callable(
         let var_obj = if is_out_bind_var(rt) {
             rt.clone().unbind()
         } else {
+            validate_callfunc_return_type(py, rt)?;
             Py::new(
                 py,
                 OracleOutBindVar::new(py, rt.clone().unbind(), 0, 1, None)?,
@@ -4575,7 +4655,8 @@ mod tests {
 
     #[test]
     fn in_out_bind_var_and_callable_lowering_with_outconverter() {
-        use pyo3::types::{PyDict, PyList, PyTuple};
+        use pyo3::exceptions::PyTypeError;
+        use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
         use super::{
             OracleOutBindVar, build_callfunc_result, build_callproc_result, build_reply,
@@ -4820,6 +4901,56 @@ mod tests {
                 .extract::<String>(py)
                 .expect("str");
             assert_eq!(fn_val, "hello");
+
+            let prepare_with_return_type = |return_type: &Bound<'_, PyAny>| {
+                prepare_callable(
+                    py,
+                    "hr.demo_pkg.greet",
+                    Some(return_type),
+                    None,
+                    None,
+                    opts,
+                    true,
+                )
+                .map(|_| ())
+            };
+            for accepted in ["NUMBER", "db_type_varchar", " timestamp_tz ", "Clob"] {
+                let name = PyString::new(py, accepted);
+                prepare_with_return_type(name.as_any())
+                    .unwrap_or_else(|_| panic!("return_type {accepted} must be accepted"));
+            }
+            let unknown_name = PyString::new(py, "NOT_A_TYPE");
+            let unknown_err = prepare_with_return_type(unknown_name.as_any())
+                .expect_err("unknown return_type name must fail");
+            assert_eq!(
+                unknown_err
+                    .get_type(py)
+                    .name()
+                    .expect("type name")
+                    .to_str()
+                    .expect("str"),
+                "ProgrammingError"
+            );
+            let complex_type = builtins.getattr("complex").expect("complex");
+            let unsupported_type_err = prepare_with_return_type(&complex_type)
+                .expect_err("unsupported Python type must fail");
+            assert_eq!(
+                unsupported_type_err
+                    .get_type(py)
+                    .name()
+                    .expect("type name")
+                    .to_str()
+                    .expect("str"),
+                "ProgrammingError"
+            );
+            let unnamed_value = builtins
+                .getattr("object")
+                .expect("object")
+                .call0()
+                .expect("object()");
+            let unnamed_err = prepare_with_return_type(&unnamed_value)
+                .expect_err("value naming no type must fail");
+            assert!(unnamed_err.is_instance_of::<PyTypeError>(py));
 
             let call_counter = PyList::empty(py);
             let globals = PyDict::new(py);

@@ -3704,7 +3704,8 @@ def test_mssql_adapter_classes_declare_slots_and_typed_surface(slotted_cls: type
         "trust_server_certificate",
         "timeout",
     } <= set(MSSQLConnectionParams.__optional_keys__)
-    assert {"min_size", "max_size", "pool_recycle", "share_pool"} <= set(MSSQLPoolParams.__optional_keys__)
+    assert {"min_size", "max_size", "share_pool"} <= set(MSSQLPoolParams.__optional_keys__)
+    assert "pool_recycle" not in MSSQLPoolParams.__optional_keys__
     assert {
         "json_serializer",
         "json_deserializer",
@@ -6305,6 +6306,24 @@ def test_mssql_build_connection_config_coerces_encrypt_and_maps_dict_kwargs(
     assert cfg.pool_min_size == 2
     assert cfg.pool_max_size == 8
     assert SQLSpecMSSQLAzureEntraTokenProvider.__name__ == "AzureEntraTokenProvider"
+
+
+@pytest.mark.parametrize(
+    "param_key",
+    sorted({*MSSQLConnectionParams.__annotations__, *MSSQLPoolParams.__annotations__}),
+)
+def test_mssql_sqlspec_param_typeddict_keys_are_not_rejected_as_unknown(param_key: str) -> None:
+    """Every key the MSSQL parameter TypedDicts declare reaches value validation instead of the unknown-key error."""
+    message = ""
+    try:
+        MSSQLSyncConfig(
+            connection_config={"host": "127.0.0.1", "database": "master", param_key: None},
+            share_pool=False,
+        )
+    except (ImproperConfigurationError, TypeError) as exc:
+        message = str(exc)
+
+    assert "parameter(s)" not in message
 
 
 @pytest.mark.parametrize("config_cls", [MSSQLSyncConfig, MSSQLAsyncConfig])

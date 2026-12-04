@@ -22,7 +22,12 @@ from vertebra.db.adapters.oracle.config import (
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import AsyncAdapterConfig, LazyStoreAttr, SyncAdapterConfig
+from vertebra.extensions.sqlspec._driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+)
 from vertebra.extensions.sqlspec.adapters.oracle._typing import (
     OracleAsyncConnectionContext,
     OracleAsyncSessionContext,
@@ -279,7 +284,7 @@ class OracleSyncConfig(
 ):
     """Synchronous Oracle SQLSpec adapter configuration over `SyncOracleDriver`."""
 
-    __slots__ = ("_initialized_conn_ids", "_oracle_version_cache", "_user_connection_hook", "pool_config")
+    __slots__ = ("_initialized_conns", "_oracle_version_cache", "_user_connection_hook", "pool_config")
 
     adapter_name: ClassVar[str | None] = "vertebra_oracle"
     dialect: ClassVar[str] = "oracle"
@@ -362,7 +367,7 @@ class OracleSyncConfig(
             replicas=replicas,
             is_replica=is_replica,
         )
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._oracle_version_cache = OracleVersionCache()
         self._user_connection_hook: Any = user_hook
         if user_hook is not None:
@@ -379,7 +384,7 @@ class OracleSyncConfig(
 
     def _close_pool(self) -> None:
         """Release the synchronous Oracle pool and reset tracked initialized connections."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         super()._close_pool()
 
 
@@ -388,7 +393,7 @@ class OracleAsyncConfig(
 ):
     """Asynchronous Oracle SQLSpec adapter configuration over `AsyncOracleDriver`."""
 
-    __slots__ = ("_initialized_conn_ids", "_oracle_version_cache", "_user_connection_hook", "pool_config")
+    __slots__ = ("_initialized_conns", "_oracle_version_cache", "_user_connection_hook", "pool_config")
 
     adapter_name: ClassVar[str | None] = "vertebra_oracle"
     dialect: ClassVar[str] = "oracle"
@@ -471,7 +476,7 @@ class OracleAsyncConfig(
             replicas=replicas,
             is_replica=is_replica,
         )
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._oracle_version_cache = OracleVersionCache()
         self._user_connection_hook: Any = user_hook
         if user_hook is not None:
@@ -488,5 +493,5 @@ class OracleAsyncConfig(
 
     async def _close_pool(self) -> None:
         """Release the asynchronous Oracle pool and reset tracked initialized connections."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         await super()._close_pool()

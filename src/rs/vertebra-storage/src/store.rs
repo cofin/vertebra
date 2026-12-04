@@ -2031,7 +2031,7 @@ impl ObjectStoreEngine {
                     allow_ambient_adc,
                 })
             }
-            "az" | "azure" | "abfs" | "abfss" => {
+            "az" | "azure" | "abfs" | "abfss" | "wasb" | "wasbs" => {
                 let raw_host = parsed.host_str().unwrap_or_default();
                 let (container, host_account) = if !parsed.username().is_empty() {
                     let decoded_container = crate::signing::percent_decode_utf8(parsed.username())
@@ -4392,6 +4392,8 @@ mod tests {
         for uri in [
             "abfss://cnt@acct.dfs.core.windows.net/prefix",
             "abfs://cnt@acct.blob.core.windows.net/prefix",
+            "wasbs://cnt@acct.blob.core.windows.net/prefix",
+            "wasb://cnt@acct.blob.core.windows.net/prefix",
             "az://cnt@acct.blob.core.windows.net/prefix",
             "adl://acct.azuredatalakestore.net/cnt/prefix",
         ] {

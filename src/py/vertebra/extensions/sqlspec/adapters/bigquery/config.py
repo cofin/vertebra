@@ -18,6 +18,7 @@ from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.driver import NotSupportedError
 from vertebra.extensions.sqlspec._driver import (
     AsyncAdapterConfig,
+    InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
 )
@@ -337,7 +338,7 @@ class BigQuerySyncConfig(
 ):
     """Synchronous SQLSpec adapter configuration backed by Vertebra ``SyncBigQueryDriver``."""
 
-    __slots__ = ("_connection_shim", "_initialized_conn_ids", "_shim_driver", "_user_connection_hook")
+    __slots__ = ("_connection_shim", "_initialized_conns", "_shim_driver", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_bigquery"
     dialect: ClassVar[str] = "bigquery"
@@ -429,7 +430,7 @@ class BigQuerySyncConfig(
         )
         self._shim_driver: Any = None
         self._connection_shim: BigQueryConnectionShim | None = None
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = user_hook
         super().__init__(
             resolved_cfg,
@@ -507,7 +508,7 @@ class BigQuerySyncConfig(
 
     def _close_pool(self) -> None:
         """Close the synchronous BigQuery pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         super()._close_pool()
 
     def close(self) -> None:
@@ -544,7 +545,7 @@ class BigQueryAsyncConfig(
 ):
     """Asynchronous SQLSpec adapter configuration backed by Vertebra ``AsyncBigQueryDriver``."""
 
-    __slots__ = ("_connection_shim", "_initialized_conn_ids", "_shim_sync_driver", "_user_connection_hook")
+    __slots__ = ("_connection_shim", "_initialized_conns", "_shim_sync_driver", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_bigquery"
     dialect: ClassVar[str] = "bigquery"
@@ -636,7 +637,7 @@ class BigQueryAsyncConfig(
         )
         self._shim_sync_driver: SyncBigQueryDriver | None = None
         self._connection_shim: BigQueryConnectionShim | None = None
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = user_hook
         super().__init__(
             resolved_cfg,
@@ -710,7 +711,7 @@ class BigQueryAsyncConfig(
 
     async def _close_pool(self) -> None:
         """Close the asynchronous BigQuery pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         await super()._close_pool()
 
     async def close(self) -> None:

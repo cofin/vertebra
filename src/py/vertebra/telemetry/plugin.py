@@ -71,6 +71,8 @@ class TelemetryConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional structured logging configuration used when logging is enabled."""
     emit_otel: bool = False
     """Whether to emit OpenTelemetry HTTP server spans and metrics through the OTel API."""
+    exclude_paths: tuple[str, ...] = ()
+    """Exact request paths (trailing slash ignored) that get no span, HTTP metrics, or ``traceparent`` header."""
 
 
 class TelemetryPlugin(InitPlugin):
@@ -80,6 +82,7 @@ class TelemetryPlugin(InitPlugin):
         "_clock_ns",
         "_config",
         "_db_pool_recorder",
+        "_excluded_paths",
         "_genai_recorder",
         "_log_handler",
         "_logging_apps",
@@ -125,6 +128,7 @@ class TelemetryPlugin(InitPlugin):
         self._db_pool_recorder = db_pool_recorder if db_pool_recorder is not None else DbPoolRecorder()
         self._clock_ns = clock_ns
         self._on_open_span_evicted_cb = on_open_span_evicted
+        self._excluded_paths = frozenset(self._normalize_path(path) for path in self._config.exclude_paths)
         self._route_labels = RouteLabels()
         self._open_spans: OrderedDict[int, _OpenSpanEntry] = OrderedDict()
         self._open_spans_lock = threading.Lock()
@@ -292,6 +296,8 @@ class TelemetryPlugin(InitPlugin):
         until the before_send hook closes the span. Any displaced same-key or over-capacity entry is
         evicted and finalized outside the lock before starting or inserting the new span.
         """
+        if self._excluded_paths and self._normalize_path(request.path) in self._excluded_paths:
+            return True
         key = id(request)
         open_spans = self._open_spans
         capacity = max(1, self._config.open_span_capacity)
@@ -432,9 +438,16 @@ class TelemetryPlugin(InitPlugin):
         append_trace_header = self._append_trace_header
         evict_entries = self._evict_entries
         otel = self._otel
+        excluded_paths = self._excluded_paths
+        normalize_path = self._normalize_path
 
         def finalize_request_span(request: Any, status: int, response: Any | None) -> None:
-            """Finalize the span opened for ``request`` and optionally propagate ``traceparent``."""
+            """Finalize the span opened for ``request`` and optionally propagate ``traceparent``.
+
+            Requests whose path is listed in ``TelemetryConfig.exclude_paths`` are left untouched.
+            """
+            if excluded_paths and normalize_path(request.path) in excluded_paths:
+                return
             label = label_for(request)
             opened: _OpenSpanEntry | None = None
             stale_evicted: tuple[int, _OpenSpanEntry] | None = None
@@ -549,6 +562,11 @@ class TelemetryPlugin(InitPlugin):
                     append_trace_header(response, context.format())
 
         return _RequestSpanHook(finalize_request_span)
+
+    @staticmethod
+    def _normalize_path(path: str) -> str:
+        """Return ``path`` without a trailing slash, keeping the root path as ``/``."""
+        return path.rstrip("/") or "/"
 
     @staticmethod
     def _alias_trace_context(context: TypeDependency[TraceContext]) -> TraceContext:

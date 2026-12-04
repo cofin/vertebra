@@ -13,7 +13,12 @@ from sqlspec.core import StatementConfig
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import AsyncAdapterConfig, LazyStoreAttr, SyncAdapterConfig
+from vertebra.extensions.sqlspec._driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+)
 from vertebra.extensions.sqlspec.adapters.sqlite._typing import (
     SQLiteAsyncConnectionContext,
     SQLiteAsyncSessionContext,
@@ -310,7 +315,7 @@ def _derive_sqlite_adapter(adapter: Any, overrides: Mapping[str, Any]) -> Any:
 class SQLiteSyncConfig(SyncAdapterConfig[SQLiteConfig, SyncSQLiteDriver, SyncSQLiteDriver, SQLiteSyncDriver]):
     """Synchronous SQLSpec adapter configuration backed by Vertebra `SyncSQLiteDriver`."""
 
-    __slots__ = ("_initialized_conn_ids", "_is_read_only", "_serialize_writes", "_user_connection_hook")
+    __slots__ = ("_initialized_conns", "_is_read_only", "_serialize_writes", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_sqlite"
     dialect: ClassVar[str] = "sqlite"
@@ -376,7 +381,7 @@ class SQLiteSyncConfig(SyncAdapterConfig[SQLiteConfig, SyncSQLiteDriver, SyncSQL
                 kwargs=kwargs,
             )
         )
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._is_read_only: bool = is_read_only
         self._serialize_writes: bool = False
         self._user_connection_hook: Any = features.pop("on_connection_create", None)
@@ -429,7 +434,7 @@ class SQLiteSyncConfig(SyncAdapterConfig[SQLiteConfig, SyncSQLiteDriver, SyncSQL
 
     def _close_pool(self) -> None:
         """Close the synchronous SQLite pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         super()._close_pool()
 
     def get_signature_namespace(self) -> dict[str, Any]:
@@ -453,7 +458,7 @@ class SQLiteSyncConfig(SyncAdapterConfig[SQLiteConfig, SyncSQLiteDriver, SyncSQL
 class SQLiteAsyncConfig(AsyncAdapterConfig[SQLiteConfig, AsyncSQLiteDriver, AsyncSQLiteDriver, SQLiteAsyncDriver]):
     """Asynchronous SQLSpec adapter configuration backed by Vertebra `AsyncSQLiteDriver`."""
 
-    __slots__ = ("_initialized_conn_ids", "_is_read_only", "_serialize_writes", "_user_connection_hook")
+    __slots__ = ("_initialized_conns", "_is_read_only", "_serialize_writes", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_sqlite"
     dialect: ClassVar[str] = "sqlite"
@@ -519,7 +524,7 @@ class SQLiteAsyncConfig(AsyncAdapterConfig[SQLiteConfig, AsyncSQLiteDriver, Asyn
                 kwargs=kwargs,
             )
         )
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._is_read_only: bool = is_read_only
         self._serialize_writes: bool = False
         self._user_connection_hook: Any = features.pop("on_connection_create", None)
@@ -572,7 +577,7 @@ class SQLiteAsyncConfig(AsyncAdapterConfig[SQLiteConfig, AsyncSQLiteDriver, Asyn
 
     async def _close_pool(self) -> None:
         """Close the asynchronous SQLite pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         await super()._close_pool()
 
     def get_signature_namespace(self) -> dict[str, Any]:

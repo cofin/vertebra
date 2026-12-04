@@ -2028,6 +2028,40 @@ def test_named_trace_context_dependency_is_the_typed_trace_context(request_hooks
     assert TraceContext.current() is None
 
 
+@pytest.mark.parametrize(
+    ("exclude_paths", "path", "expected_spans"),
+    [
+        pytest.param((), "/healthz", 1, id="nothing-excluded"),
+        pytest.param(("/healthz",), "/healthz", 0, id="exact-match"),
+        pytest.param(("/healthz/",), "/healthz", 0, id="configured-trailing-slash"),
+        pytest.param(("/healthz",), "/work", 1, id="other-path-still-traced"),
+    ],
+)
+def test_excluded_paths_record_no_span_or_trace_header(
+    exclude_paths: tuple[str, ...],
+    path: str,
+    expected_spans: int,
+) -> None:
+    """A request to a path in `TelemetryConfig.exclude_paths` opens no span and gets no `traceparent` header."""
+    telemetry_plugin = TelemetryPlugin(TelemetryConfig(span_capacity=8, exclude_paths=exclude_paths))
+    app = Vertebra(plugins=[telemetry_plugin])
+
+    @app.get("/healthz")
+    def healthz() -> bytes:
+        return b"ok"
+
+    @app.get("/work")
+    def work() -> bytes:
+        return b"done"
+
+    response = _serve(app, _route_request("GET", path))
+
+    assert response.status == 200
+    assert len(telemetry_plugin.span_exporter.drain_spans()) == expected_spans
+    assert len(_header_values(response, "traceparent")) == expected_spans
+    assert len(telemetry_plugin._open_spans) == 0
+
+
 def test_unmatched_request_ignores_span_left_open_at_a_reused_request_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

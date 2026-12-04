@@ -97,6 +97,7 @@ __all__ = (
     "AsyncAdapterConfig",
     "BaseAsyncDriver",
     "BaseSyncDriver",
+    "InitializedConnections",
     "LazyStoreAttr",
     "SyncAdapterConfig",
 )
@@ -120,6 +121,63 @@ def _build_companion_index(*, name: str, table: str, schema: str | None, ddl: st
     if companion_cls is not None:
         return companion_cls(name=name, table=table, schema=schema, ddl=ddl)
     return _FallbackCompanionIndex(name=name, table=table, schema=schema, ddl=ddl)
+
+
+class InitializedConnections:
+    """Track which pooled connections already ran their one-time setup hooks.
+
+    Entries are keyed by object identity. A connection that supports weak references is dropped
+    from the table when it is garbage collected, so a later object reusing the same address is
+    not mistaken for an initialized connection. Connections that cannot be weakly referenced
+    (slotted driver classes and arbitrary hook replacements) stay tracked until ``clear()``.
+    """
+
+    __slots__ = ("__weakref__", "_entries", "_lock")
+
+    def __init__(self) -> None:
+        self._entries: dict[int, weakref.ReferenceType[Any] | None] = {}
+        self._lock = threading.RLock()
+
+    def __contains__(self, conn: object) -> bool:
+        """Return True when ``conn`` itself, not a recycled address, was added before."""
+        key = id(conn)
+        with self._lock:
+            if key not in self._entries:
+                return False
+            ref = self._entries[key]
+        return ref is None or ref() is conn
+
+    def __len__(self) -> int:
+        """Return the number of tracked connections."""
+        with self._lock:
+            return len(self._entries)
+
+    def add(self, conn: object) -> None:
+        """Record ``conn`` as initialized."""
+        key = id(conn)
+        tracker_ref = weakref.ref(self)
+
+        def discard(dead: weakref.ReferenceType[Any]) -> None:
+            tracker = tracker_ref()
+            if tracker is not None:
+                tracker._discard(key, dead)
+
+        try:
+            ref: weakref.ReferenceType[Any] | None = weakref.ref(conn, discard)
+        except TypeError:
+            ref = None
+        with self._lock:
+            self._entries[key] = ref
+
+    def clear(self) -> None:
+        """Forget every tracked connection."""
+        with self._lock:
+            self._entries.clear()
+
+    def _discard(self, key: int, dead: weakref.ReferenceType[Any]) -> None:
+        with self._lock:
+            if self._entries.get(key) is dead:
+                del self._entries[key]
 
 
 class LazyStoreAttr:
@@ -532,8 +590,13 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         return_format: str,
         batch_size: int | None,
         arrow_schema: Any,
-    ) -> Any:
-        """Format an Arrow table into the caller's requested `return_format`."""
+    ) -> tuple[Any, int]:
+        """Format an Arrow table into the caller's requested `return_format`.
+
+        Returns:
+            The formatted payload and the row count of the materialized table, taken before the
+            table is wrapped into batches or a reader so the count stays accurate for every format.
+        """
         pa = import_optional("pyarrow")
         table = arrow_table
         if hasattr(table, "to_arrow_table"):
@@ -544,23 +607,40 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         if arrow_schema is not None and pa is not None and hasattr(table, "cast"):
             table = table.cast(arrow_schema)
 
+        row_count = BaseSyncDriver._table_row_count(table)
         if return_format == "table":
-            return table
+            return table, row_count
         if pa is None or not hasattr(table, "to_batches"):
-            return table
+            return table, row_count
 
         batches = table.to_batches(max_chunksize=batch_size) if batch_size is not None else table.to_batches()
         if return_format == "batch":
-            return (
+            first_batch = (
                 batches[0]
                 if batches
                 else pa.RecordBatch.from_pydict({name: [] for name in table.column_names}, schema=table.schema)
             )
+            return first_batch, row_count
         if return_format == "batches":
-            return list(batches)
+            return list(batches), row_count
         if return_format == "reader":
-            return pa.RecordBatchReader.from_batches(table.schema, batches)
-        return table
+            return pa.RecordBatchReader.from_batches(table.schema, batches), row_count
+        return table, row_count
+
+    @staticmethod
+    def _arrow_call_options(arrow_fn: Callable[..., Any], batch_size: int | None) -> dict[str, Any]:
+        """Return the keyword options to pass to a connection's native Arrow entry point.
+
+        `batch_size` is forwarded only when the entry point declares it as a named parameter, so
+        connections that fold unknown keywords into statement execution never receive it.
+        """
+        if batch_size is None:
+            return {}
+        try:
+            accepted = inspect.signature(arrow_fn).parameters
+        except (TypeError, ValueError):
+            return {}
+        return {"batch_size": batch_size} if "batch_size" in accepted else {}
 
     @staticmethod
     def _table_row_count(table: Any) -> int:
@@ -798,16 +878,17 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             effective_config = getattr(sql_statement, "statement_config", None) or self.statement_config
             sql, compiled_params = self._compiled_sql(sql_statement, effective_config)
             params = compiled_params or None
-            raw = arrow_fn(sql, params) if params is not None else arrow_fn(sql)
+            arrow_options = self._arrow_call_options(arrow_fn, batch_size)
+            raw = arrow_fn(sql, params, **arrow_options) if params is not None else arrow_fn(sql, **arrow_options)
             arrow_data: Any = None
             try:
-                arrow_data = self._coerce_arrow_payload(
+                arrow_data, table_rows = self._coerce_arrow_payload(
                     raw,
                     return_format=return_format,
                     batch_size=batch_size,
                     arrow_schema=arrow_schema,
                 )
-                rows_affected = raw.row_count if isinstance(raw, ArrowCursor) else self._table_row_count(arrow_data)
+                rows_affected = raw.row_count if isinstance(raw, ArrowCursor) else table_rows
             finally:
                 if raw is not arrow_data:
                     release_fn = getattr(raw, "release", None)
@@ -1285,18 +1366,20 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
             effective_config = getattr(sql_statement, "statement_config", None) or self.statement_config
             sql, compiled_params = self._compiled_sql(sql_statement, effective_config)
             params = compiled_params or None
-            raw = await cast("Awaitable[Any]", arrow_fn(sql, params) if params is not None else arrow_fn(sql))
+            arrow_options = BaseSyncDriver._arrow_call_options(arrow_fn, batch_size)
+            raw = await cast(
+                "Awaitable[Any]",
+                arrow_fn(sql, params, **arrow_options) if params is not None else arrow_fn(sql, **arrow_options),
+            )
             arrow_data: Any = None
             try:
-                arrow_data = BaseSyncDriver._coerce_arrow_payload(
+                arrow_data, table_rows = BaseSyncDriver._coerce_arrow_payload(
                     raw,
                     return_format=return_format,
                     batch_size=batch_size,
                     arrow_schema=arrow_schema,
                 )
-                rows_affected = (
-                    raw.row_count if isinstance(raw, ArrowCursor) else BaseSyncDriver._table_row_count(arrow_data)
-                )
+                rows_affected = raw.row_count if isinstance(raw, ArrowCursor) else table_rows
             finally:
                 if raw is not arrow_data:
                     release_fn = getattr(raw, "release", None)
@@ -1583,18 +1666,16 @@ class _AdapterSyncConnectionContext:
         """Run per-acquisition and one-time connection initialization hooks."""
         if not self._run_on_connection_create:
             return conn
-        initialized_ids: set[int] | None = getattr(self._config, "_initialized_conn_ids", None)
-        conn_id = id(conn)
-        if initialized_ids is None or conn_id not in initialized_ids:
+        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
+        if initialized is None or conn not in initialized:
             self._on_first_acquire(conn)
             hook = self._config.driver_features.get("on_connection_create")
             if callable(hook):
                 replacement = hook(conn)
                 if replacement is not None:
                     conn = replacement
-                    conn_id = id(conn)
-            if initialized_ids is not None:
-                initialized_ids.add(conn_id)
+            if initialized is not None:
+                initialized.add(conn)
         return conn
 
     def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:
@@ -1942,9 +2023,8 @@ class _AdapterAsyncConnectionContext:
         """Run per-acquisition and one-time connection initialization hooks."""
         if not self._run_on_connection_create:
             return conn
-        initialized_ids: set[int] | None = getattr(self._config, "_initialized_conn_ids", None)
-        conn_id = id(conn)
-        if initialized_ids is None or conn_id not in initialized_ids:
+        initialized: InitializedConnections | None = getattr(self._config, "_initialized_conns", None)
+        if initialized is None or conn not in initialized:
             await self._on_first_acquire(conn)
             hook = self._config.driver_features.get("on_connection_create")
             if callable(hook):
@@ -1953,9 +2033,8 @@ class _AdapterAsyncConnectionContext:
                     hook_res = await hook_res
                 if hook_res is not None:
                     conn = hook_res
-                    conn_id = id(conn)
-            if initialized_ids is not None:
-                initialized_ids.add(conn_id)
+            if initialized is not None:
+                initialized.add(conn)
         return conn
 
     def _needs_cleanup(self, exc_type: type[BaseException] | None, reset_on_release: bool) -> bool:

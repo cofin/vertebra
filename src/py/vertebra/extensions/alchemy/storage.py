@@ -555,7 +555,7 @@ class ObjectStoreBackend(AAStorageBackend):
         lowered = scheme.lower()
         if lowered == "gs":
             return "gcs"
-        if lowered in {"az", "abfs", "abfss", "adl"}:
+        if lowered in {"az", "abfs", "abfss", "wasb", "wasbs", "adl"}:
             return "azure"
         if lowered == "s3a":
             return "s3"
