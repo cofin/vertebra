@@ -247,14 +247,17 @@ mod rustls_acceptor {
 
     use rustls::RootCertStore;
     use rustls::ServerConfig as RustlsServerConfig;
+    use rustls::crypto::CryptoProvider;
     use rustls::server::WebPkiClientVerifier;
     use tokio::net::TcpStream;
     use tokio_rustls::server::TlsStream;
+    use vertebra_core::tls::TlsProfile;
 
     use super::{ClientAuthMode, ClientIdentity, extract_client_identity_from_der};
     use crate::config::TlsConfig;
 
-    /// Wraps a `tokio_rustls::TlsAcceptor` with ALPN (`h2`, `http/1.1`) and optional mTLS verification.
+    /// Wraps a `tokio_rustls::TlsAcceptor` with ALPN (`h2`, `http/1.1`), the configured
+    /// `TlsProfile`, and optional mTLS verification.
     #[derive(Clone)]
     pub struct TlsAcceptor {
         inner: tokio_rustls::TlsAcceptor,
@@ -263,6 +266,10 @@ mod rustls_acceptor {
 
     impl TlsAcceptor {
         /// Build a `TlsAcceptor` from `TlsConfig`, configuring `WebPkiClientVerifier` when mTLS is enabled.
+        ///
+        /// `TlsProfile::Compatible` uses the process-default `CryptoProvider` with the `rustls`
+        /// default protocol versions. `TlsProfile::Strict` uses the provider and protocol
+        /// versions returned by `TlsProfile`, for every mTLS mode.
         pub fn from_config(
             cfg: &TlsConfig,
         ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -275,10 +282,19 @@ mod rustls_acceptor {
             let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))?
                 .ok_or("no private key found in key file")?;
 
+            let provider = match cfg.profile {
+                TlsProfile::Compatible => CryptoProvider::get_default()
+                    .cloned()
+                    .ok_or("no process-default rustls CryptoProvider is installed")?,
+                TlsProfile::Strict => Arc::new(cfg.profile.crypto_provider()),
+            };
+            let builder = RustlsServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(cfg.profile.protocol_versions())?;
+
             let mut tls_config = match cfg.mtls.mode {
-                ClientAuthMode::None => RustlsServerConfig::builder()
-                    .with_no_client_auth()
-                    .with_single_cert(certs, key)?,
+                ClientAuthMode::None => {
+                    builder.with_no_client_auth().with_single_cert(certs, key)?
+                }
                 ClientAuthMode::Optional | ClientAuthMode::Required => {
                     let ca_path = cfg.mtls.client_ca_path.as_ref().ok_or(
                         "client_ca_path is required when mTLS mode is Optional or Required",
@@ -290,13 +306,14 @@ mod rustls_acceptor {
                     for cert in ca_certs {
                         roots.add(cert)?;
                     }
-                    let builder = WebPkiClientVerifier::builder(Arc::new(roots));
+                    let verifier_builder =
+                        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
                     let verifier = if cfg.mtls.mode == ClientAuthMode::Optional {
-                        builder.allow_unauthenticated().build()?
+                        verifier_builder.allow_unauthenticated().build()?
                     } else {
-                        builder.build()?
+                        verifier_builder.build()?
                     };
-                    RustlsServerConfig::builder()
+                    builder
                         .with_client_cert_verifier(verifier)
                         .with_single_cert(certs, key)?
                 }

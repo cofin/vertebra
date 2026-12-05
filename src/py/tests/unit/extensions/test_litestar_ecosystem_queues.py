@@ -589,6 +589,26 @@ async def test_store_queue_backend_lifecycle() -> None:
     assert store.closed is True
 
 
+@pytest.mark.anyio
+async def test_store_queue_backend_carries_enqueue_metadata_on_queue_entry() -> None:
+    """Verify enqueue metadata reaches QueueEntry.metadata and store-returned values win on read."""
+    store = InMemoryAsyncQueueStore()
+    backend = StoreQueueBackend(store=store)
+
+    record = await backend.enqueue(
+        task_name="run_export",
+        queue="exports",
+        metadata={"execution_id": "exec-1", "requested_by": "ops"},
+    )
+    job_id = str(record.id)
+    assert store.entries[job_id].metadata == {"execution_id": "exec-1", "requested_by": "ops"}
+
+    store.entries[job_id] = msgspec.structs.replace(store.entries[job_id], metadata={"execution_id": "exec-2"})
+    fetched = await backend.get_task(record.id)
+    assert fetched is not None
+    assert fetched.metadata == {"execution_id": "exec-2", "requested_by": "ops"}
+
+
 def test_store_queue_backend_no_vendor_imports() -> None:
     """Verify StoreQueueBackend in backend.py has zero vendor database imports."""
     backend_path = (

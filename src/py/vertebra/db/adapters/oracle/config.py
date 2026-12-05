@@ -385,9 +385,12 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
     """Route TCP sessions through the in-process TNS relay that recovers from reset markers; False connects directly."""
     broker: Any = None
     """Optional shared-memory `DatabaseBroker` coordinating cross-worker connection and statement leases."""
+    tls_profile: str = "compatible"
+    """TLS profile; only `compatible` is available for Oracle connections and `strict` is rejected."""
 
     def __post_init__(self) -> None:
         """Validate Oracle endpoints, external auth mode, and session callback configuration."""
+        msgspec.structs.force_setattr(self, "tls_profile", OracleCore.normalize_tls_profile(self.tls_profile))
         host_norm = self.host.strip().lower()
         if host_norm in ("memory", ":memory:"):
             raise ImproperConfigurationError(
@@ -578,6 +581,7 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
             "protocol": effective_protocol,
             "ssl_server_dn_match": effective_dn_match,
             "ssl_server_cert_dn": effective_cert_dn,
+            "tls_profile": self.tls_profile,
             "wallet_location": wallet_location,
             "wallet_password": self.wallet_password,
             "pem_cert_data": None,

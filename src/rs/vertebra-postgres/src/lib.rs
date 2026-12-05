@@ -168,6 +168,7 @@ fn parse_postgres_broker_dsn(dsn: &str) -> Result<PostgresConfig, String> {
                 raw.sslmode = "disable".to_string();
             }
             "sslmode" if !v.is_empty() => raw.sslmode = v.into_owned(),
+            "tls_profile" if !v.is_empty() => raw.tls_profile = v.into_owned(),
             "application_name" if !v.is_empty() => raw.application_name = v.into_owned(),
             "channel_binding" if !v.is_empty() => raw.channel_binding = v.into_owned(),
             _ => {}

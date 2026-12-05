@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tiberius::{AuthMethod, Config as TiberiusConfig, EncryptionLevel, IsolationLevel};
-use vertebra_db::connection::CloudPeerIdentity;
+use vertebra_db::connection::{CloudPeerIdentity, TlsProfile};
 use vertebra_db::{
     AuthType, CloudSqlDialer, CloudSqlInstanceUri, ConnectOptions, EndpointTarget, IpType, TlsMode,
 };
@@ -165,6 +165,7 @@ pub struct MssqlClientConfig {
     pub application_name: String,
     pub encryption: MssqlEncryptionMode,
     pub trust_server_certificate: bool,
+    pub tls_profile: TlsProfile,
     pub ca_pem: Option<Vec<u8>>,
     pub client_cert_pem: Option<Vec<u8>>,
     pub client_key_pem: Option<Vec<u8>>,
@@ -197,6 +198,7 @@ impl Clone for MssqlClientConfig {
             application_name: self.application_name.clone(),
             encryption: self.encryption,
             trust_server_certificate: self.trust_server_certificate,
+            tls_profile: self.tls_profile,
             ca_pem: self.ca_pem.clone(),
             client_cert_pem: self.client_cert_pem.clone(),
             client_key_pem: self.client_key_pem.clone(),
@@ -226,6 +228,7 @@ impl std::fmt::Debug for MssqlClientConfig {
             .field("application_name", &self.application_name)
             .field("encryption", &self.encryption)
             .field("trust_server_certificate", &self.trust_server_certificate)
+            .field("tls_profile", &self.tls_profile)
             .field("server_name", &self.server_name)
             .field("connect_timeout", &self.connect_timeout)
             .field("query_timeout", &self.query_timeout)
@@ -261,6 +264,7 @@ impl Default for MssqlClientConfig {
             application_name: "vertebra-mssql".to_string(),
             encryption: MssqlEncryptionMode::Required,
             trust_server_certificate: false,
+            tls_profile: TlsProfile::Compatible,
             ca_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
@@ -318,8 +322,48 @@ impl MssqlClientConfig {
         self.aad_token.clone()
     }
 
-    /// Validate port bounds (`1..=65535`), NUL-byte invariants, `aad_token`, and PEM inputs.
+    /// Validate port bounds (`1..=65535`), NUL-byte invariants, `aad_token`, PEM inputs, and
+    /// the TLS profile against the encryption mode.
     pub fn validate(&self) -> Result<(), MssqlError> {
+        self.validate_fields()?;
+        self.validate_tls_profile()
+    }
+
+    /// Check that [`TlsProfile::Strict`] is only used where TLS is established before the TDS
+    /// handshake.
+    ///
+    /// Encryption mode `strict` and Cloud SQL connector endpoints open TLS through
+    /// [`vertebra_db::TransportStream`], which applies the profile. The `required` mode
+    /// negotiates TLS inside the TDS login exchange, where the profile cannot be applied, and
+    /// `login_only` and `disabled` send plaintext.
+    pub fn validate_tls_profile(&self) -> Result<(), MssqlError> {
+        if self.tls_profile != TlsProfile::Strict {
+            return Ok(());
+        }
+        let cloud_connector = self
+            .cloudsql
+            .as_ref()
+            .is_some_and(|csql| csql.proxy_addr.is_some());
+        if self.encryption == MssqlEncryptionMode::Strict || cloud_connector {
+            return Ok(());
+        }
+        let reason = match self.encryption {
+            MssqlEncryptionMode::Required => {
+                "negotiates TLS inside the TDS login exchange, where the profile cannot be applied"
+            }
+            MssqlEncryptionMode::LoginOnly | MssqlEncryptionMode::Disabled => {
+                "permits a plaintext connection"
+            }
+            MssqlEncryptionMode::Strict => unreachable!("strict encryption returns earlier"),
+        };
+        Err(MssqlError::config(format!(
+            "MSSQL tls_profile `strict` cannot be combined with encryption mode `{}` because it \
+             {reason}; use encryption mode `strict` or a Cloud SQL connector endpoint",
+            self.encryption.as_str()
+        )))
+    }
+
+    fn validate_fields(&self) -> Result<(), MssqlError> {
         if self.port == 0 {
             return Err(MssqlError::config(
                 "MSSQL TCP port must be between 1 and 65535",
@@ -431,6 +475,7 @@ impl MssqlClientConfig {
                     },
                 },
                 tls_mode: TlsMode::VerifyCa,
+                tls_profile: self.tls_profile,
                 ca_pem: self.ca_pem.clone(),
                 client_cert_pem: self.client_cert_pem.clone(),
                 client_key_pem: self.client_key_pem.clone(),
@@ -458,6 +503,7 @@ impl MssqlClientConfig {
 
         let mut opts = ConnectOptions::tcp(host.to_string(), port)
             .with_tls_mode(tls_mode)
+            .with_tls_profile(self.tls_profile)
             .with_connect_timeout(self.connect_timeout);
         if let Some(ref ca) = self.ca_pem {
             opts = opts.with_ca_pem(ca.clone());
@@ -473,6 +519,14 @@ impl MssqlClientConfig {
 
     /// Parse a SQL Server DSN (`mssql://user:pass@host:port/database?...`) into a [`MssqlClientConfig`].
     pub fn from_dsn(dsn: &str) -> Result<Self, MssqlError> {
+        let cfg = Self::parse_dsn(dsn)?;
+        cfg.validate_tls_profile()?;
+        Ok(cfg)
+    }
+
+    /// Parse a SQL Server DSN and validate its fields, leaving the TLS profile check to the
+    /// caller so keyword overrides of the encryption mode are applied first.
+    pub(crate) fn parse_dsn(dsn: &str) -> Result<Self, MssqlError> {
         let trimmed = dsn.trim();
         if trimmed.is_empty() {
             return Err(MssqlError::config("MSSQL DSN must not be empty"));
@@ -555,6 +609,10 @@ impl MssqlClientConfig {
                     "encrypt" | "encryption" => {
                         cfg.encryption = MssqlEncryptionMode::parse(&val)?;
                     }
+                    "tls_profile" => {
+                        cfg.tls_profile = TlsProfile::parse(&val)
+                            .map_err(|e| MssqlError::config(e.to_string()))?;
+                    }
                     "trustservercertificate" | "trust_server_certificate" | "trust_cert" => {
                         cfg.trust_server_certificate = matches!(
                             val.to_ascii_lowercase().as_str(),
@@ -596,7 +654,7 @@ impl MssqlClientConfig {
             }
         }
 
-        cfg.validate()?;
+        cfg.validate_fields()?;
         Ok(cfg)
     }
 }
@@ -678,5 +736,66 @@ mod tests {
         assert!(!dbg_str.contains("Str0ng!Pass"));
         assert!(disp_str.contains("[REDACTED]"));
         assert!(!disp_str.contains("Str0ng!Pass"));
+    }
+
+    #[test]
+    fn tls_profile_requires_tls_before_the_tds_handshake() {
+        let default_cfg = MssqlClientConfig::from_dsn("mssql://sa:pw@sql.internal/master").unwrap();
+        assert_eq!(default_cfg.tls_profile, TlsProfile::Compatible);
+
+        let strict = MssqlClientConfig::from_dsn(
+            "mssql://sa:pw@sql.internal/master?encrypt=strict&tls_profile=Strict",
+        )
+        .unwrap();
+        assert_eq!(strict.tls_profile, TlsProfile::Strict);
+        let opts = strict.to_connect_options("sql.internal", 1433).unwrap();
+        assert_eq!(opts.tls_profile, TlsProfile::Strict);
+        assert_eq!(opts.tls_mode, TlsMode::VerifyFull);
+        opts.validate_tls_profile().unwrap();
+
+        let trusted = MssqlClientConfig::from_dsn(
+            "mssql://sa:pw@sql.internal/master?encrypt=strict&trust_server_certificate=true&tls_profile=strict",
+        )
+        .unwrap();
+        let opts = trusted.to_connect_options("sql.internal", 1433).unwrap();
+        assert_eq!(opts.tls_mode, TlsMode::Require);
+        opts.validate_tls_profile().unwrap();
+
+        for encrypt in ["required", "login_only", "disabled"] {
+            let dsn =
+                format!("mssql://sa:pw@sql.internal/master?encrypt={encrypt}&tls_profile=strict");
+            let message = MssqlClientConfig::from_dsn(&dsn).unwrap_err().to_string();
+            assert!(message.contains("tls_profile `strict`"), "{message}");
+            assert!(message.contains(&format!("`{encrypt}`")), "{message}");
+            assert!(message.contains("encryption mode `strict`"), "{message}");
+
+            let compatible = format!("mssql://sa:pw@sql.internal/master?encrypt={encrypt}");
+            MssqlClientConfig::from_dsn(&compatible).unwrap();
+        }
+
+        let mut cloud = MssqlClientConfig {
+            tls_profile: TlsProfile::Strict,
+            cloudsql: Some(MssqlCloudSqlConfig {
+                instance_uri: CloudSqlInstanceUri::parse("proj-a:us-central1:inst-1").unwrap(),
+                ip_type: IpType::Public,
+                auth_type: AuthType::Password,
+                proxy_addr: Some("127.0.0.1:3307".parse().unwrap()),
+                server_ca_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+            }),
+            ..MssqlClientConfig::default()
+        };
+        cloud.validate().unwrap();
+        cloud.cloudsql.as_mut().unwrap().proxy_addr = None;
+        assert!(cloud.validate().is_err());
+
+        let message = MssqlClientConfig::from_dsn(
+            "mssql://sa:pw@sql.internal/master?encrypt=strict&tls_profile=modern",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains("`compatible`"), "{message}");
+        assert!(message.contains("`strict`"), "{message}");
     }
 }

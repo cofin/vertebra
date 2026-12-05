@@ -279,6 +279,7 @@ class AsyncValkeyDriver(CommonDriverMixin[ValkeyConfig]):
                     topology="standalone",
                     enable_client_side_caching=False,
                     enable_client_tracking=False,
+                    tls_profile=self.config.tls_profile,
                 )
                 sentinel_client = self._create_client(sentinel_cfg)
                 raw = await sentinel_client.execute_command("SENTINEL", "get-master-addr-by-name", name)

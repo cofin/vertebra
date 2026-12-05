@@ -1521,6 +1521,7 @@ macro_rules! impl_mysql_client_pymethods {
                 ssl_ca = None,
                 ssl_cert = None,
                 ssl_key = None,
+                tls_profile = "compatible",
                 connect_timeout_ms = 10000,
                 read_timeout_ms = 30000,
                 write_timeout_ms = 30000,
@@ -1550,6 +1551,7 @@ macro_rules! impl_mysql_client_pymethods {
                 ssl_ca: Option<String>,
                 ssl_cert: Option<String>,
                 ssl_key: Option<String>,
+                tls_profile: &str,
                 connect_timeout_ms: u64,
                 read_timeout_ms: u64,
                 write_timeout_ms: u64,
@@ -1593,7 +1595,8 @@ macro_rules! impl_mysql_client_pymethods {
                     credentials_path,
                     credentials_json,
                     target_service_account,
-                )?;
+                )?
+                .with_tls_profile(tls_profile)?;
                 Ok(Self {
                     core: MySQLClientCore::new(config),
                     lease: $init_lease,
@@ -1641,6 +1644,11 @@ macro_rules! impl_mysql_client_pymethods {
             #[getter]
             pub fn ssl_mode(&self) -> &str {
                 self.core.config.ssl_mode.as_str()
+            }
+
+            #[getter]
+            pub fn tls_profile(&self) -> &'static str {
+                self.core.config.tls_profile.as_str()
             }
 
             #[getter]

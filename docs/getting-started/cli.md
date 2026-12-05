@@ -44,6 +44,8 @@ vtb run app:app \
   --tls-key certs/server.key
 ```
 
+Add `--tls-profile strict` to accept only TLS 1.3 with `X25519MLKEM768` or `secp384r1` key exchange. See [TLS Profile](configuration.md#tls-profile).
+
 ### Frontend & Type Generation
 
 Install JS dependencies, bundle assets, and generate TypeScript types from your Python routes:

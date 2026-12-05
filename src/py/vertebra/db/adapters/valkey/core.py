@@ -87,6 +87,7 @@ def _build_valkey_client_config(mod: Any, config: ValkeyConfig) -> Any:
         sentinel_service_name=config.effective_sentinel_master_name,
         sentinel_nodes=sentinel_nodes_list if sentinel_nodes_list else None,
         pool_max_size=config.max_connections,
+        tls_profile=config.tls_profile,
         protocol_resp3=(config.protocol == 3),
         enable_capa_redirect=(config.topology == "cluster" or config.cluster_enabled),
     )

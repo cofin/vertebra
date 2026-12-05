@@ -54,6 +54,7 @@ class ValkeyClientConfig:
         tls_key_pem: str | None = None,
         tls_server_name: str | None = None,
         tls_insecure: bool = False,
+        tls_profile: str = "compatible",
         unix_socket_path: str | None = None,
         pool_min_size: int = 1,
         pool_max_size: int = 16,
@@ -108,6 +109,10 @@ class ValkeyClientConfig:
     @property
     def tls(self) -> bool:
         """Whether TLS transport is active."""
+
+    @property
+    def tls_profile(self) -> str:
+        """TLS profile applied to TLS connections (`compatible` or `strict`)."""
 
     @property
     def unix_socket_path(self) -> str | None:

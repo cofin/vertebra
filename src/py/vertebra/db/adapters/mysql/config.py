@@ -179,6 +179,8 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
     pool: MySQLPoolConfig = msgspec.field(default_factory=MySQLPoolConfig)
     statement: MySQLStatementConfig = msgspec.field(default_factory=MySQLStatementConfig)
     broker: Any = None
+    tls_profile: str = "compatible"
+    """TLS profile; only `compatible` is available for MySQL and MariaDB connections and `strict` is rejected."""
 
     @property
     def effective_direct_dsn(self) -> str:
@@ -233,6 +235,8 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
                 "expected disable, prefer, require, verify-ca, or verify-full"
             )
             raise ImproperConfigurationError(msg)
+
+        msgspec.structs.force_setattr(self, "tls_profile", MySQLCore.normalize_tls_profile(self.tls_profile))
 
         if self.connect_timeout <= 0 or self.read_timeout <= 0 or self.write_timeout <= 0:
             msg = "MySQL timeouts must be positive"
@@ -470,6 +474,8 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
             if ca_key in query and "ssl_ca" not in kwargs:
                 kwargs["ssl_ca"] = query[ca_key][0]
                 break
+        if "tls_profile" in query and "tls_profile" not in kwargs:
+            kwargs["tls_profile"] = query["tls_profile"][0]
         if "unix_socket" in query and "unix_socket" not in kwargs:
             kwargs["unix_socket"] = query["unix_socket"][0]
         elif "socket" in query and "unix_socket" not in kwargs:

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::Duration;
 
-use vertebra_db::connection::{TcpKeepaliveConfig, TlsMode};
+use vertebra_db::connection::{TcpKeepaliveConfig, TlsMode, TlsProfile};
 use vertebra_db::dialer::{AlloyDbClusterUri, CloudSqlInstanceUri};
 
 use crate::credentials::{CLOUDSQL_LOGIN_SCOPE, extract_explicit_scopes, has_static_token_key};
@@ -67,6 +67,7 @@ pub struct RawPostgresOptions {
     pub password: Option<String>,
     pub unix_socket: Option<String>,
     pub sslmode: String,
+    pub tls_profile: String,
     pub ca_pem: Option<Vec<u8>>,
     pub client_cert_pem: Option<Vec<u8>>,
     pub client_key_pem: Option<Vec<u8>>,
@@ -118,6 +119,7 @@ impl Default for RawPostgresOptions {
             password: None,
             unix_socket: None,
             sslmode: "verify-full".to_string(),
+            tls_profile: TlsProfile::Compatible.as_str().to_string(),
             ca_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
@@ -155,6 +157,7 @@ impl fmt::Debug for RawPostgresOptions {
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("unix_socket", &self.unix_socket)
             .field("sslmode", &self.sslmode)
+            .field("tls_profile", &self.tls_profile)
             .field("ca_pem_len", &self.ca_pem.as_ref().map(Vec::len))
             .field(
                 "client_cert_pem_len",
@@ -195,6 +198,7 @@ pub struct PostgresConfig {
     pub password: Option<String>,
     pub unix_socket: Option<String>,
     pub sslmode: TlsMode,
+    pub tls_profile: TlsProfile,
     pub ca_pem: Option<Vec<u8>>,
     pub client_cert_pem: Option<Vec<u8>>,
     pub client_key_pem: Option<Vec<u8>>,
@@ -368,6 +372,21 @@ impl PostgresConfig {
             ));
         }
 
+        let tls_profile = TlsProfile::parse(&raw.tls_profile)
+            .map_err(|e| PostgresError::Config(e.to_string()))?;
+        let uses_cloud_connector =
+            raw.cloud_sql_instance.is_some() || raw.alloydb_instance_uri.is_some();
+        if tls_profile == TlsProfile::Strict
+            && !uses_cloud_connector
+            && !sslmode.requires_immediate_tls()
+        {
+            return Err(PostgresError::Config(format!(
+                "tls_profile='strict' cannot be combined with sslmode='{}' because it permits a \
+                 plaintext connection; use sslmode 'require', 'verify-ca', or 'verify-full'",
+                sslmode.as_str()
+            )));
+        }
+
         if raw.unix_socket.is_some() {
             if sslmode != TlsMode::Disable {
                 return Err(PostgresError::Config(
@@ -428,6 +447,7 @@ impl PostgresConfig {
             password: raw.password,
             unix_socket: raw.unix_socket,
             sslmode,
+            tls_profile,
             ca_pem: raw.ca_pem,
             client_cert_pem: raw.client_cert_pem,
             client_key_pem: raw.client_key_pem,
@@ -511,6 +531,7 @@ impl fmt::Debug for PostgresConfig {
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("unix_socket", &self.unix_socket)
             .field("sslmode", &self.sslmode)
+            .field("tls_profile", &self.tls_profile)
             .field("ca_pem_len", &self.ca_pem.as_ref().map(Vec::len))
             .field(
                 "client_cert_pem_len",
@@ -612,6 +633,68 @@ fn normalize_ip_type(field: &str, value: &str) -> Result<String, PostgresError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_profile_parsing_and_plaintext_sslmode_rejection() {
+        let default_cfg =
+            PostgresConfig::validate(RawPostgresOptions::new("localhost", "postgres", "appdb"))
+                .unwrap();
+        assert_eq!(default_cfg.tls_profile, TlsProfile::Compatible);
+
+        for sslmode in ["require", "verify-ca", "verify-full"] {
+            let mut raw = RawPostgresOptions::new("localhost", "postgres", "appdb");
+            raw.sslmode = sslmode.to_string();
+            raw.tls_profile = "Strict".to_string();
+            let cfg = PostgresConfig::validate(raw).unwrap();
+            assert_eq!(cfg.tls_profile, TlsProfile::Strict, "sslmode {sslmode}");
+        }
+
+        for sslmode in ["disable", "prefer"] {
+            let mut raw = RawPostgresOptions::new("localhost", "postgres", "appdb");
+            raw.sslmode = sslmode.to_string();
+            raw.tls_profile = "strict".to_string();
+            let Err(PostgresError::Config(message)) = PostgresConfig::validate(raw) else {
+                panic!("strict with sslmode {sslmode} must be a configuration error");
+            };
+            assert!(
+                message.contains(&format!("sslmode='{sslmode}'")),
+                "{message}"
+            );
+            for accepted in ["'require'", "'verify-ca'", "'verify-full'"] {
+                assert!(message.contains(accepted), "{message}");
+            }
+
+            let mut compatible = RawPostgresOptions::new("localhost", "postgres", "appdb");
+            compatible.sslmode = sslmode.to_string();
+            PostgresConfig::validate(compatible).unwrap();
+        }
+
+        let mut unix_strict = RawPostgresOptions::new("localhost", "postgres", "appdb");
+        unix_strict.unix_socket = Some("/tmp/.s.PGSQL.5432".to_string());
+        unix_strict.sslmode = "disable".to_string();
+        unix_strict.tls_profile = "strict".to_string();
+        assert!(matches!(
+            PostgresConfig::validate(unix_strict),
+            Err(PostgresError::Config(_))
+        ));
+
+        let mut cloud_strict = RawPostgresOptions::new("localhost", "postgres", "appdb");
+        cloud_strict.cloud_sql_instance = Some("proj-a:us-central1:inst-1".to_string());
+        cloud_strict.sslmode = "prefer".to_string();
+        cloud_strict.tls_profile = "strict".to_string();
+        assert_eq!(
+            PostgresConfig::validate(cloud_strict).unwrap().tls_profile,
+            TlsProfile::Strict
+        );
+
+        let mut unknown = RawPostgresOptions::new("localhost", "postgres", "appdb");
+        unknown.tls_profile = "modern".to_string();
+        let Err(PostgresError::Config(message)) = PostgresConfig::validate(unknown) else {
+            panic!("unknown tls_profile must be a configuration error");
+        };
+        assert!(message.contains("`compatible`"), "{message}");
+        assert!(message.contains("`strict`"), "{message}");
+    }
 
     #[test]
     fn complete_option_validation() {

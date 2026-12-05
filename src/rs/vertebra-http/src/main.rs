@@ -1055,7 +1055,10 @@ fn run() -> Result<(), BoxError> {
     }
     vertebra_http::workers::install_panic_cleanup_hook();
 
-    let config = ServerConfig::from_env();
+    let config = ServerConfig::from_env().map_err(|msg| {
+        error!("{msg}");
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
+    })?;
     config
         .validate_http3()
         .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;

@@ -20,7 +20,7 @@ use _valkey::config::{GcpAuthSource, ValkeyConfigInner, ValkeyTarget};
 use _valkey::error::{ValkeyError, ValkeyErrorKind, classify_server_error};
 use _valkey::pubsub::ValkeyListenerCore;
 use _valkey::streams::{build_xack, build_xadd, build_xautoclaim, build_xgroup_create, build_zadd};
-use _valkey::{ensure_rustls_provider, parse_cluster_redirect, valkey_hash_slot};
+use _valkey::{TlsProfile, ensure_rustls_provider, parse_cluster_redirect, valkey_hash_slot};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use rustls::RootCertStore;
@@ -783,6 +783,7 @@ async fn rustls_tls_and_mtls_loopback_handshake() {
         Some(TEST_CLI_KEY_PEM.to_string()),
         Some("localhost".to_string()),
         false,
+        TlsProfile::Compatible,
         None,
         1,
         4,
@@ -816,6 +817,138 @@ async fn rustls_tls_and_mtls_loopback_handshake() {
     );
     engine.close().await;
     srv.abort();
+}
+
+fn tls_loopback_config(port: u16, profile: TlsProfile) -> ValkeyConfigInner {
+    ValkeyConfigInner::build(
+        None,
+        "127.0.0.1".to_string(),
+        port,
+        0,
+        None,
+        None,
+        Some(true),
+        Some(TEST_CA_PEM.to_string()),
+        None,
+        None,
+        Some("localhost".to_string()),
+        false,
+        profile,
+        None,
+        1,
+        4,
+        5000,
+        5000,
+        4,
+        false,
+        Vec::new(),
+        false,
+        None,
+        Vec::new(),
+        None,
+        None,
+        false,
+        Vec::new(),
+        128,
+        None,
+        None,
+        false,
+        None,
+        true,
+        true,
+    )
+    .unwrap()
+}
+
+async fn spawn_tls_ping_server(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<Option<(rustls::ProtocolVersion, rustls::NamedGroup)>>,
+) {
+    ensure_rustls_provider();
+    let srv_certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut Cursor::new(TEST_SRV_CERT_PEM.as_bytes()))
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let srv_key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut Cursor::new(TEST_SRV_KEY_PEM.as_bytes()))
+            .unwrap()
+            .unwrap();
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(srv_certs, srv_key)
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls_sock = acceptor.accept(tcp).await.ok()?;
+        let negotiated = {
+            let session = tls_sock.get_ref().1;
+            (
+                session.protocol_version()?,
+                session.negotiated_key_exchange_group()?.name(),
+            )
+        };
+        let mut buf = BytesMut::new();
+        while let Some(parts) = read_next_cmd(&mut tls_sock, &mut buf).await {
+            let reply = match parts[0].to_ascii_uppercase().as_str() {
+                "HELLO" => b"%1\r\n$5\r\nproto\r\n:3\r\n".to_vec(),
+                "PING" => b"+PONG\r\n".to_vec(),
+                _ => b"+OK\r\n".to_vec(),
+            };
+            tls_sock.write_all(&reply).await.unwrap();
+        }
+        Some(negotiated)
+    });
+    (addr, srv)
+}
+
+#[tokio::test]
+async fn strict_tls_profile_negotiates_tls13_hybrid_and_rejects_tls12_only_server() {
+    let (addr, srv) = spawn_tls_ping_server(rustls::DEFAULT_VERSIONS).await;
+    let engine = ValkeyEngine::new(Arc::new(tls_loopback_config(
+        addr.port(),
+        TlsProfile::Strict,
+    )));
+    assert!(engine.ping().await.unwrap());
+    engine.close().await;
+    assert_eq!(
+        srv.await.unwrap(),
+        Some((
+            rustls::ProtocolVersion::TLSv1_3,
+            rustls::NamedGroup::X25519MLKEM768
+        ))
+    );
+
+    let (addr, srv) = spawn_tls_ping_server(&[&rustls::version::TLS12]).await;
+    let engine = ValkeyEngine::new(Arc::new(tls_loopback_config(
+        addr.port(),
+        TlsProfile::Strict,
+    )));
+    let err = engine.ping().await.unwrap_err();
+    assert_eq!(err.kind, ValkeyErrorKind::ConnectionFailure, "{err}");
+    engine.close().await;
+    assert_eq!(srv.await.unwrap(), None);
+
+    let (addr, srv) = spawn_tls_ping_server(&[&rustls::version::TLS12]).await;
+    let engine = ValkeyEngine::new(Arc::new(tls_loopback_config(
+        addr.port(),
+        TlsProfile::Compatible,
+    )));
+    assert!(engine.ping().await.unwrap());
+    engine.close().await;
+    assert_eq!(
+        srv.await.unwrap().map(|(version, _)| version),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
 }
 
 #[tokio::test]
@@ -902,6 +1035,7 @@ async fn gcp_memorystore_iam_token_refresh_and_wrongpass_invalidation() {
         None,
         None,
         false,
+        TlsProfile::Compatible,
         None,
         1,
         4,

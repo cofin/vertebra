@@ -14,6 +14,7 @@ use _mssql::client::MssqlClient;
 use _mssql::config::{MssqlClientConfig, MssqlEncryptionMode};
 use _mssql::errors::{MssqlErrorKind, mssql_error_to_py};
 use _mssql::params::MssqlParam;
+use _mssql::transport::MssqlSession;
 use pyo3::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -739,4 +740,92 @@ async fn tds_fedauth_aad_token_login7_wire_and_set_aad_token_reconnect() {
     assert!(!sql_tib_dbg.contains("AADToken"));
 
     server_task.abort();
+}
+
+async fn spawn_tls_first_server(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (
+    std::net::SocketAddr,
+    Vec<u8>,
+    tokio::task::JoinHandle<Option<(rustls::ProtocolVersion, rustls::NamedGroup)>>,
+) {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("self-signed");
+    let key = rustls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der())
+        .expect("server key");
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .expect("versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], key)
+    .expect("single cert");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.expect("accept");
+        let mut tls = acceptor.accept(sock).await.ok()?;
+        let negotiated = {
+            let session = tls.get_ref().1;
+            (
+                session.protocol_version()?,
+                session.negotiated_key_exchange_group()?.name(),
+            )
+        };
+        let _ = tls.shutdown().await;
+        Some(negotiated)
+    });
+    (addr, cert.pem().into_bytes(), server)
+}
+
+fn strict_encryption_config(
+    addr: std::net::SocketAddr,
+    ca_pem: Vec<u8>,
+    tls_profile: &str,
+) -> MssqlClientConfig {
+    let dsn = format!(
+        "mssql://sa:Secret123!@127.0.0.1:{}/tempdb?encrypt=strict&tls_profile={tls_profile}",
+        addr.port()
+    );
+    let mut cfg = MssqlClientConfig::from_dsn(&dsn).expect("valid DSN");
+    cfg.ca_pem = Some(ca_pem);
+    cfg.server_name = Some("localhost".to_string());
+    cfg.connect_timeout = Duration::from_secs(5);
+    cfg
+}
+
+#[tokio::test]
+async fn tds8_strict_encryption_applies_the_tls_profile_before_prelogin() {
+    let (addr, ca_pem, server) = spawn_tls_first_server(rustls::DEFAULT_VERSIONS).await;
+    let cfg = strict_encryption_config(addr, ca_pem, "strict");
+    let _ = MssqlSession::connect(&cfg).await;
+    assert_eq!(
+        server.await.expect("server task"),
+        Some((
+            rustls::ProtocolVersion::TLSv1_3,
+            rustls::NamedGroup::X25519MLKEM768
+        ))
+    );
+
+    let (addr, ca_pem, server) = spawn_tls_first_server(&[&rustls::version::TLS12]).await;
+    let cfg = strict_encryption_config(addr, ca_pem, "strict");
+    let err = MssqlSession::connect(&cfg)
+        .await
+        .err()
+        .expect("strict profile must not fall back to TLS 1.2");
+    assert_eq!(err.kind, MssqlErrorKind::ConnectionFailure, "{err}");
+    assert_eq!(server.await.expect("server task"), None);
+
+    let (addr, ca_pem, server) = spawn_tls_first_server(&[&rustls::version::TLS12]).await;
+    let cfg = strict_encryption_config(addr, ca_pem, "compatible");
+    let _ = MssqlSession::connect(&cfg).await;
+    assert_eq!(
+        server
+            .await
+            .expect("server task")
+            .map(|(version, _)| version),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
 }

@@ -429,3 +429,70 @@ def test_parameter_normalization_copies_mutable_buffers_and_ffi_views() -> None:
 
     with pytest.raises(TypeError, match="PG_UNCHANGED_TOAST"):
         normalize_postgres_parameter(PG_UNCHANGED_TOAST)
+
+
+@pytest.mark.parametrize(
+    ("dsn", "config_kwargs", "expected"),
+    [
+        ("postgresql://alice@db.internal/app?sslmode=verify-full", {}, "compatible"),
+        ("postgresql://alice@db.internal/app?sslmode=prefer", {"tls_profile": "compatible"}, "compatible"),
+        ("postgresql://alice@db.internal/app?sslmode=require", {"tls_profile": "strict"}, "strict"),
+        ("postgresql://alice@db.internal/app?sslmode=verify-ca", {"tls_profile": " Strict "}, "strict"),
+        ("postgresql://alice@db.internal/app?sslmode=verify-full&tls_profile=strict", {}, "strict"),
+        (
+            "postgresql://alice@db.internal/app?sslmode=verify-full&tls_profile=strict",
+            {"tls_profile": "compatible"},
+            "strict",
+        ),
+        ("postgresql://alice@localhost/app?cloud_sql_instance=p:r:i", {"tls_profile": "strict"}, "strict"),
+        (
+            "postgresql://alice@localhost/app?alloydb_instance_uri=projects/p/locations/r/clusters/c/instances/i",
+            {"tls_profile": "strict"},
+            "strict",
+        ),
+    ],
+)
+def test_tls_profile_resolves_into_native_client_and_pool_kwargs(
+    dsn: str,
+    config_kwargs: dict[str, Any],
+    expected: str,
+) -> None:
+    """Resolve `tls_profile` from the config field and the DSN, with `strict` applying when either asks for it."""
+    cfg = PostgreSQLConfig.from_url(dsn, **config_kwargs)
+    opts = build_native_client_options(cfg, env={})
+    assert opts.tls_profile == expected
+    assert opts.to_client_kwargs()["tls_profile"] == expected
+    assert opts.to_pool_kwargs()["tls_profile"] == expected
+
+
+@pytest.mark.parametrize("value", ["modern", "", "tls1.3", 3])
+def test_tls_profile_rejects_unknown_values(value: Any) -> None:
+    """Reject a `tls_profile` other than `compatible` or `strict` and name both valid values."""
+    with pytest.raises(ImproperConfigurationError, match="expected `compatible` or `strict`"):
+        PostgreSQLConfig(dsn="postgresql://alice@db.internal/app?sslmode=verify-full", tls_profile=value)
+
+
+def test_tls_profile_rejects_unknown_dsn_value() -> None:
+    """Reject an unknown `tls_profile` DSN parameter when native options are resolved."""
+    cfg = PostgreSQLConfig(dsn="postgresql://alice@db.internal/app?sslmode=verify-full&tls_profile=modern")
+    with pytest.raises(ImproperConfigurationError, match="expected `compatible` or `strict`"):
+        build_native_client_options(cfg, env={})
+
+
+@pytest.mark.parametrize(
+    ("dsn", "sslmode"),
+    [
+        ("postgresql://alice@db.internal/app?sslmode=disable", "disable"),
+        ("postgresql://alice@db.internal/app?sslmode=allow", "allow"),
+        ("postgresql://alice@db.internal/app?sslmode=prefer", "prefer"),
+        ("postgresql://alice@db.internal/app", "prefer"),
+        ("postgresql://alice@/app?host=/var/run/postgresql", "disable"),
+    ],
+)
+def test_tls_profile_strict_rejects_plaintext_capable_sslmode(dsn: str, sslmode: str) -> None:
+    """Reject `tls_profile="strict"` with an `sslmode` that can fall back to plaintext and name the modes that work."""
+    cfg = PostgreSQLConfig(dsn=dsn, tls_profile="strict")
+    with pytest.raises(ImproperConfigurationError, match=f"sslmode='{sslmode}'") as exc_info:
+        build_native_client_options(cfg, env={})
+    for accepted in ("'require'", "'verify-ca'", "'verify-full'"):
+        assert accepted in str(exc_info.value)

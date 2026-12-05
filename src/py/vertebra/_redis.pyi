@@ -97,6 +97,7 @@ class SyncRedisClient:
         enable_gcp_iam_auth: bool = ...,
         token_cache_capsule: Any | None = ...,
         max_connections: int = ...,
+        tls_profile: str = ...,
     ) -> SyncRedisClient: ...
     @property
     def closed(self) -> bool: ...
@@ -207,6 +208,7 @@ class AsyncRedisClient:
         enable_gcp_iam_auth: bool = ...,
         token_cache_capsule: Any | None = ...,
         max_connections: int = ...,
+        tls_profile: str = ...,
     ) -> AsyncRedisClient: ...
     @property
     def closed(self) -> bool: ...

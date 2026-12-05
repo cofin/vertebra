@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use vertebra_core::TlsProfile;
+
 use crate::errors::OracleError;
 
 /// Default Oracle DSN when no endpoint overrides are supplied.
@@ -124,6 +126,7 @@ pub struct RawOracleOptions {
     pub protocol: String,
     pub ssl_server_dn_match: bool,
     pub ssl_server_cert_dn: Option<String>,
+    pub tls_profile: String,
     pub wallet_location: Option<String>,
     pub wallet_password: Option<String>,
     pub pem_cert_data: Option<Vec<u8>>,
@@ -162,6 +165,7 @@ impl Default for RawOracleOptions {
             protocol: "tcp".to_owned(),
             ssl_server_dn_match: true,
             ssl_server_cert_dn: None,
+            tls_profile: TlsProfile::Compatible.as_str().to_owned(),
             wallet_location: None,
             wallet_password: None,
             pem_cert_data: None,
@@ -202,6 +206,7 @@ impl fmt::Debug for RawOracleOptions {
             .field("protocol", &self.protocol)
             .field("ssl_server_dn_match", &self.ssl_server_dn_match)
             .field("ssl_server_cert_dn", &self.ssl_server_cert_dn)
+            .field("tls_profile", &self.tls_profile)
             .field("wallet_location", &self.wallet_location)
             .field(
                 "wallet_password",
@@ -254,6 +259,7 @@ pub struct NativeOracleConfig {
     pub protocol: OracleProtocol,
     pub ssl_server_dn_match: bool,
     pub ssl_server_cert_dn: Option<String>,
+    pub tls_profile: TlsProfile,
     pub wallet_location: Option<String>,
     pub wallet_password: Option<String>,
     pub pem_cert_data: Option<Vec<u8>>,
@@ -299,6 +305,17 @@ const fn redact_opt<T>(opt: Option<&T>) -> Option<&'static str> {
         Some("<redacted>")
     } else {
         None
+    }
+}
+
+fn parse_supported_tls_profile(raw: &str) -> Result<TlsProfile, OracleError> {
+    match TlsProfile::parse(raw).map_err(|e| OracleError::Config(e.to_string()))? {
+        TlsProfile::Compatible => Ok(TlsProfile::Compatible),
+        TlsProfile::Strict => Err(OracleError::Config(
+            "tls_profile `strict` is not available for the Oracle driver: its TLS setup does \
+             not expose protocol version or key exchange group selection; use `compatible`"
+                .to_owned(),
+        )),
     }
 }
 
@@ -443,6 +460,7 @@ impl NativeOracleConfig {
         };
 
         let protocol = OracleProtocol::parse(&raw.protocol)?;
+        let tls_profile = parse_supported_tls_profile(&raw.tls_profile)?;
         let mut auth_mode = OracleAuthMode::parse(&raw.auth_mode)?;
         if raw.externalauth {
             if auth_mode == OracleAuthMode::Token {
@@ -468,6 +486,7 @@ impl NativeOracleConfig {
             protocol,
             ssl_server_dn_match: raw.ssl_server_dn_match,
             ssl_server_cert_dn: raw.ssl_server_cert_dn,
+            tls_profile,
             wallet_location: raw.wallet_location,
             wallet_password: raw.wallet_password,
             pem_cert_data: raw.pem_cert_data,
@@ -515,6 +534,7 @@ impl fmt::Debug for NativeOracleConfig {
             .field("protocol", &self.protocol)
             .field("ssl_server_dn_match", &self.ssl_server_dn_match)
             .field("ssl_server_cert_dn", &self.ssl_server_cert_dn)
+            .field("tls_profile", &self.tls_profile)
             .field("wallet_location", &self.wallet_location)
             .field(
                 "wallet_password",
@@ -557,7 +577,10 @@ impl fmt::Debug for NativeOracleConfig {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{DrcpPurity, NativeOracleConfig, OracleAuthMode, OracleProtocol, RawOracleOptions};
+    use super::{
+        DrcpPurity, NativeOracleConfig, OracleAuthMode, OracleProtocol, RawOracleOptions,
+        TlsProfile,
+    };
     use crate::errors::OracleError;
 
     #[test]
@@ -573,6 +596,45 @@ mod tests {
         assert_eq!(cfg.prefetchrows, 256);
         assert_eq!(cfg.arraysize, 256);
         assert!(cfg.enable_lowercase_column_names);
+    }
+
+    #[test]
+    fn tls_profile_accepts_compatible_and_rejects_strict() {
+        let default_cfg = NativeOracleConfig::validate(RawOracleOptions::default()).unwrap();
+        assert_eq!(default_cfg.tls_profile, TlsProfile::Compatible);
+
+        for protocol in ["tcp", "tcps"] {
+            let compatible = NativeOracleConfig::validate(RawOracleOptions {
+                protocol: protocol.to_owned(),
+                tls_profile: "Compatible".to_owned(),
+                ..RawOracleOptions::default()
+            })
+            .unwrap();
+            assert_eq!(compatible.tls_profile, TlsProfile::Compatible);
+
+            let Err(OracleError::Config(message)) =
+                NativeOracleConfig::validate(RawOracleOptions {
+                    protocol: protocol.to_owned(),
+                    tls_profile: "strict".to_owned(),
+                    ..RawOracleOptions::default()
+                })
+            else {
+                panic!("strict with protocol {protocol} must be a configuration error");
+            };
+            assert!(
+                message.contains("not available for the Oracle driver"),
+                "{message}"
+            );
+        }
+
+        let Err(OracleError::Config(message)) = NativeOracleConfig::validate(RawOracleOptions {
+            tls_profile: "modern".to_owned(),
+            ..RawOracleOptions::default()
+        }) else {
+            panic!("unknown tls_profile must be a configuration error");
+        };
+        assert!(message.contains("`compatible`"), "{message}");
+        assert!(message.contains("`strict`"), "{message}");
     }
 
     #[test]

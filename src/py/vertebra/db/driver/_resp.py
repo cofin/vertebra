@@ -235,10 +235,22 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
     token_provider: Any = None
     iam_token_provider: Any = None
     max_connections: int = 32
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for TLS connections; `strict` allows only TLS 1.3 with `X25519MLKEM768` or `SECP384R1` key exchange and needs a `rediss://` or `valkeys://` URL."""
     broker: Any = None
 
     def __post_init__(self) -> None:
         cls_name = type(self).__name__
+        normalized_profile = self.tls_profile.strip().lower() if isinstance(self.tls_profile, str) else ""
+        if normalized_profile not in {"compatible", "strict"}:
+            raise ImproperConfigurationError(
+                f"invalid TLS profile {self.tls_profile!r}: expected `compatible` or `strict`"
+            )
+        if normalized_profile == "strict" and not self.url.strip().lower().startswith(("rediss://", "valkeys://")):
+            raise ImproperConfigurationError(
+                f"{cls_name}.tls_profile='strict' requires a TLS connection; use a `rediss://` or `valkeys://` URL"
+            )
+        msgspec.structs.force_setattr(self, "tls_profile", normalized_profile)
         if (
             self.token_provider is not None
             and self.iam_token_provider is not None

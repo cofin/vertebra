@@ -6,7 +6,15 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
+from vertebra.db.driver import NotSupportedError
+from vertebra.db.driver.capabilities import (
+    AsyncQueueStore,
+    QueueEntry,
+    QueueExtraColumn,
+    QueueHeartbeatResult,
+    QueueReservation,
+    SyncQueueStore,
+)
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.text import validate_identifier
 
@@ -35,6 +43,29 @@ _JOINED_ENTRY_SELECT_COLUMNS = (
     "j.job_id, j.queue, j.task_name, j.payload, j.attempt, j.max_attempts, j.status, "
     "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.priority, j.expires_at_ms, "
     "j.completed_at_ms, j.worker_id, j.heartbeat_at_ms, j.result, j.error, j.last_error"
+)
+
+_INSERT_COLUMNS = (
+    "job_id",
+    "queue",
+    "task_name",
+    "payload",
+    "attempt",
+    "max_attempts",
+    "status",
+    "scheduled_at_ms",
+    "lease_until_ms",
+    "headers",
+    "priority",
+    "expires_at_ms",
+    "completed_at_ms",
+    "worker_id",
+    "heartbeat_at_ms",
+    "result",
+    "error",
+    "last_error",
+    "created_at_ms",
+    "updated_at_ms",
 )
 
 _IGNORED_DDL_CODES = (
@@ -87,35 +118,6 @@ def _to_optional_int(val: Any) -> int | None:
     return int(val) if val is not None else None
 
 
-def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
-    """Convert a database result dictionary into a QueueEntry."""
-    lowered = {k.lower(): v for k, v in row.items()}
-    payload_bytes = _to_optional_bytes(lowered["payload"])
-    if payload_bytes is None:
-        payload_bytes = b""
-    error_val = lowered.get("error")
-    if error_val is None:
-        error_val = lowered.get("last_error")
-    return QueueEntry(
-        job_id=str(lowered["job_id"]),
-        queue=str(lowered["queue"]),
-        task_name=str(lowered["task_name"]),
-        payload=payload_bytes,
-        attempt=int(lowered["attempt"]),
-        max_attempts=int(lowered["max_attempts"]),
-        lease_until_ms=int(lowered.get("lease_until_ms") or 0),
-        scheduled_at_ms=_to_optional_int(lowered.get("scheduled_at_ms")),
-        headers=_parse_headers(lowered.get("headers")),
-        priority=int(lowered.get("priority") or 0),
-        expires_at_ms=_to_optional_int(lowered.get("expires_at_ms")),
-        completed_at_ms=_to_optional_int(lowered.get("completed_at_ms")),
-        worker_id=str(lowered["worker_id"]) if lowered.get("worker_id") is not None else None,
-        heartbeat_at_ms=_to_optional_int(lowered.get("heartbeat_at_ms")),
-        result=_to_optional_bytes(lowered.get("result")),
-        error=str(error_val) if error_val is not None else None,
-    )
-
-
 def _row_to_reservation(row: dict[str, Any]) -> QueueReservation:
     """Convert a database result dictionary into a QueueReservation."""
     lowered = {k.lower(): v for k, v in row.items()}
@@ -144,10 +146,16 @@ def _schema_statements(
     *,
     lease_table_name: str = "vertebra_queue_leases",
     unique_keys_table_name: str = "vertebra_queue_unique_keys",
+    cancel_request_column: str | None = None,
 ) -> tuple[str, ...]:
     """Build idempotent DDL creation and migration statements for Oracle queue storage."""
     schema, bare_table = _parse_table_identifier(table_name, "table_name")
     index_prefix = f"{schema}.idx_{bare_table}" if schema is not None else f"idx_{bare_table}"
+    cancel_request_ddl = (
+        (f"ALTER TABLE {table_name} ADD ({cancel_request_column} NUMBER(1) DEFAULT 0 NOT NULL)",)
+        if cancel_request_column is not None
+        else ()
+    )
     return (
         f"""
         CREATE TABLE {table_name} (
@@ -179,6 +187,7 @@ def _schema_statements(
         f"ALTER TABLE {table_name} ADD (heartbeat_at_ms NUMBER(19))",
         f"ALTER TABLE {table_name} ADD (result BLOB)",
         f"ALTER TABLE {table_name} ADD (error CLOB)",
+        *cancel_request_ddl,
         f"CREATE INDEX {index_prefix}_claim ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms)",
         f"CREATE INDEX {index_prefix}_stale ON {table_name} (status, lease_until_ms)",
         f"CREATE INDEX {index_prefix}_expires ON {table_name} (status, expires_at_ms)",
@@ -212,78 +221,6 @@ def _is_ignored_ddl_error(exc: Exception) -> bool:
     return any(code in err_msg for code in _IGNORED_DDL_CODES)
 
 
-def _enqueue_sql_and_params(
-    table_name: str,
-    entry: QueueEntry,
-    job_id: str,
-    now_ms: int,
-) -> tuple[str, dict[str, Any]]:
-    """Build INSERT SQL and named bind parameters for enqueueing a QueueEntry."""
-    sql = f"""
-    INSERT INTO {table_name} (
-        job_id, queue, task_name, payload, attempt, max_attempts,
-        status, scheduled_at_ms, lease_until_ms, headers, priority,
-        expires_at_ms, completed_at_ms, worker_id, heartbeat_at_ms,
-        result, error, last_error, created_at_ms, updated_at_ms
-    ) VALUES (
-        :job_id, :queue, :task_name, :payload, :attempt, :max_attempts,
-        :status, :scheduled_at_ms, :lease_until_ms, :headers, :priority,
-        :expires_at_ms, :completed_at_ms, :worker_id, :heartbeat_at_ms,
-        :result, :error, :last_error, :created_at_ms, :updated_at_ms
-    )
-    """
-    params: dict[str, Any] = {
-        "job_id": job_id,
-        "queue": entry.queue,
-        "task_name": entry.task_name,
-        "payload": entry.payload,
-        "attempt": entry.attempt,
-        "max_attempts": entry.max_attempts,
-        "status": "ready",
-        "scheduled_at_ms": entry.scheduled_at_ms,
-        "lease_until_ms": entry.lease_until_ms,
-        "headers": _serialize_headers(entry.headers),
-        "priority": entry.priority,
-        "expires_at_ms": entry.expires_at_ms,
-        "completed_at_ms": entry.completed_at_ms,
-        "worker_id": entry.worker_id,
-        "heartbeat_at_ms": entry.heartbeat_at_ms,
-        "result": entry.result,
-        "error": entry.error,
-        "last_error": entry.error,
-        "created_at_ms": now_ms,
-        "updated_at_ms": now_ms,
-    }
-    return sql, params
-
-
-def _list_entries_sql_and_params(
-    table_name: str,
-    queue: str | None,
-    status: str | None,
-    limit: int,
-) -> tuple[str, dict[str, Any]]:
-    """Build parameterized SELECT SQL for listing entries across optional queue and status."""
-    conditions: list[str] = []
-    params: dict[str, Any] = {}
-    if queue is not None:
-        conditions.append("queue = :queue")
-        params["queue"] = queue
-    if status is not None:
-        conditions.append("status = :status")
-        params["status"] = status
-    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    params["limit_val"] = limit
-    sql = f"""
-    SELECT {_ENTRY_SELECT_COLUMNS}
-    FROM {table_name}
-    {where_clause}
-    ORDER BY created_at_ms ASC
-    FETCH FIRST :limit_val ROWS ONLY
-    """
-    return sql, params
-
-
 def _cleanup_terminal_sql_and_params(
     table_name: str,
     before_ms: int,
@@ -308,35 +245,6 @@ def _cleanup_terminal_sql_and_params(
       AND COALESCE(completed_at_ms, updated_at_ms) < :before_ms
     """
     return sql, {"before_ms": before_ms}
-
-
-def _get_entry_by_key_sql_and_params(
-    table_name: str,
-    key: str,
-    queue: str | None,
-    *,
-    unique_keys_table_name: str = "vertebra_queue_unique_keys",
-) -> tuple[str, dict[str, Any]]:
-    """Build explicit JOIN query locating a job by reservation key or idempotency header."""
-    params: dict[str, Any] = {"key": key}
-    queue_filter = ""
-    if queue is not None:
-        queue_filter = "AND j.queue = :queue"
-        params["queue"] = queue
-    sql = f"""
-    SELECT {_JOINED_ENTRY_SELECT_COLUMNS}
-    FROM {table_name} j
-    LEFT JOIN {unique_keys_table_name} u ON u.job_id = j.job_id
-    WHERE (
-        u.unique_key = :key
-        OR JSON_VALUE(j.headers, '$.key') = :key
-        OR JSON_VALUE(j.headers, '$.idempotency_key') = :key
-    )
-    {queue_filter}
-    ORDER BY j.created_at_ms DESC
-    FETCH FIRST 1 ROWS ONLY
-    """
-    return sql, params
 
 
 def _reserve_identity_sql_and_params(
@@ -485,13 +393,27 @@ def _expire_overdue_sql_and_params(
 class _BaseOracleQueueStore:
     """Shared SQL and parameter builders for synchronous and asynchronous Oracle queue stores."""
 
-    __slots__ = ("_driver", "_lease_table_name", "_notification_source", "_table_name", "_unique_keys_table_name")
+    __slots__ = (
+        "_cancel_request_column",
+        "_driver",
+        "_entry_columns",
+        "_extra_columns",
+        "_joined_entry_columns",
+        "_lease_table_name",
+        "_notification_source",
+        "_table_name",
+        "_unique_keys_table_name",
+    )
 
     _driver: Any
     _notification_source: Any
     _table_name: str
     _lease_table_name: str
     _unique_keys_table_name: str
+    _extra_columns: tuple[QueueExtraColumn, ...]
+    _cancel_request_column: str | None
+    _entry_columns: str
+    _joined_entry_columns: str
 
     def _init_store(
         self,
@@ -501,9 +423,16 @@ class _BaseOracleQueueStore:
         *,
         lease_table_name: str | None = None,
         unique_keys_table_name: str | None = None,
+        extra_columns: Sequence[QueueExtraColumn] = (),
+        cancel_request_column: str | None = None,
     ) -> None:
         self._driver = driver
         self._notification_source = notification_source
+        self._extra_columns = self._validate_extra_columns(extra_columns)
+        self._cancel_request_column = self._validate_cancel_request_column(cancel_request_column)
+        extra_names = [column.name for column in self._extra_columns]
+        self._entry_columns = ", ".join((_ENTRY_SELECT_COLUMNS, *extra_names))
+        self._joined_entry_columns = ", ".join((_JOINED_ENTRY_SELECT_COLUMNS, *(f"j.{name}" for name in extra_names)))
         schema, bare_table = _parse_table_identifier(table_name, "table_name")
         self._table_name = f"{schema}.{bare_table}" if schema is not None else bare_table
         if lease_table_name is not None:
@@ -536,9 +465,207 @@ class _BaseOracleQueueStore:
         """Return the resolved companion unique-keys table identifier."""
         return self._unique_keys_table_name
 
+    @property
+    def extra_columns(self) -> tuple[QueueExtraColumn, ...]:
+        """Return the application columns written on enqueue and returned on read."""
+        return self._extra_columns
+
+    @property
+    def cancel_request_column(self) -> str | None:
+        """Return the cancel-request flag column, or None when cooperative cancellation is not configured."""
+        return self._cancel_request_column
+
     @staticmethod
     def _now_ms() -> int:
         return int(time.time() * 1000)
+
+    def _validate_extra_columns(self, extra_columns: Sequence[QueueExtraColumn]) -> tuple[QueueExtraColumn, ...]:
+        seen_names: set[str] = set()
+        seen_keys: set[str] = set()
+        for column in extra_columns:
+            name = validate_identifier(column.name, "extra_columns", allow_dots=False).lower()
+            if name in _INSERT_COLUMNS:
+                msg = f"extra_columns may not redeclare the store-owned column {column.name!r}"
+                raise ValueError(msg)
+            if name in seen_names:
+                msg = f"extra_columns declares {column.name!r} more than once"
+                raise ValueError(msg)
+            if not column.key.strip():
+                msg = f"extra_columns entry {column.name!r} has an empty source key"
+                raise ValueError(msg)
+            if column.key in seen_keys:
+                msg = f"extra_columns binds the metadata key {column.key!r} to more than one column"
+                raise ValueError(msg)
+            seen_names.add(name)
+            seen_keys.add(column.key)
+        return tuple(extra_columns)
+
+    def _validate_cancel_request_column(self, cancel_request_column: str | None) -> str | None:
+        if cancel_request_column is None:
+            return None
+        name = validate_identifier(cancel_request_column, "cancel_request_column", allow_dots=False)
+        taken = {*_INSERT_COLUMNS, *(column.name.lower() for column in self._extra_columns)}
+        if name.lower() in taken:
+            msg = f"cancel_request_column {cancel_request_column!r} collides with an existing queue column"
+            raise ValueError(msg)
+        return name
+
+    def _ddl_statements(self) -> tuple[str, ...]:
+        return _schema_statements(
+            self._table_name,
+            lease_table_name=self._lease_table_name,
+            unique_keys_table_name=self._unique_keys_table_name,
+            cancel_request_column=self._cancel_request_column,
+        )
+
+    def _entry_from_row(self, row: dict[str, Any]) -> QueueEntry:
+        lowered = {k.lower(): v for k, v in row.items()}
+        payload_bytes = _to_optional_bytes(lowered["payload"])
+        if payload_bytes is None:
+            payload_bytes = b""
+        error_val = lowered.get("error")
+        if error_val is None:
+            error_val = lowered.get("last_error")
+        return QueueEntry(
+            job_id=str(lowered["job_id"]),
+            queue=str(lowered["queue"]),
+            task_name=str(lowered["task_name"]),
+            payload=payload_bytes,
+            attempt=int(lowered["attempt"]),
+            max_attempts=int(lowered["max_attempts"]),
+            lease_until_ms=int(lowered.get("lease_until_ms") or 0),
+            scheduled_at_ms=_to_optional_int(lowered.get("scheduled_at_ms")),
+            headers=_parse_headers(lowered.get("headers")),
+            priority=int(lowered.get("priority") or 0),
+            expires_at_ms=_to_optional_int(lowered.get("expires_at_ms")),
+            completed_at_ms=_to_optional_int(lowered.get("completed_at_ms")),
+            worker_id=str(lowered["worker_id"]) if lowered.get("worker_id") is not None else None,
+            heartbeat_at_ms=_to_optional_int(lowered.get("heartbeat_at_ms")),
+            result=_to_optional_bytes(lowered.get("result")),
+            error=str(error_val) if error_val is not None else None,
+            metadata={column.key: lowered.get(column.name.lower()) for column in self._extra_columns},
+        )
+
+    def _enqueue_sql(self, entry: QueueEntry, job_id: str, now_ms: int) -> tuple[str, dict[str, Any]]:
+        columns: list[str] = list(_INSERT_COLUMNS)
+        values: list[str] = [f":{name}" for name in _INSERT_COLUMNS]
+        params: dict[str, Any] = {
+            "job_id": job_id,
+            "queue": entry.queue,
+            "task_name": entry.task_name,
+            "payload": entry.payload,
+            "attempt": entry.attempt,
+            "max_attempts": entry.max_attempts,
+            "status": "ready",
+            "scheduled_at_ms": entry.scheduled_at_ms,
+            "lease_until_ms": entry.lease_until_ms,
+            "headers": _serialize_headers(entry.headers),
+            "priority": entry.priority,
+            "expires_at_ms": entry.expires_at_ms,
+            "completed_at_ms": entry.completed_at_ms,
+            "worker_id": entry.worker_id,
+            "heartbeat_at_ms": entry.heartbeat_at_ms,
+            "result": entry.result,
+            "error": entry.error,
+            "last_error": entry.error,
+            "created_at_ms": now_ms,
+            "updated_at_ms": now_ms,
+        }
+        for index, column in enumerate(self._extra_columns):
+            columns.append(column.name)
+            values.append(f":x{index}")
+            params[f"x{index}"] = entry.metadata.get(column.key)
+        if self._cancel_request_column is not None:
+            columns.append(self._cancel_request_column)
+            values.append("0")
+        sql = f"INSERT INTO {self._table_name} ({', '.join(columns)}) VALUES ({', '.join(values)})"
+        return sql, params
+
+    def _get_entry_sql(self, job_id: str) -> tuple[str, dict[str, Any]]:
+        sql = f"SELECT {self._entry_columns} FROM {self._table_name} WHERE job_id = :job_id"
+        return sql, {"job_id": job_id}
+
+    def _dead_letter_select_sql(self, job_id: str) -> tuple[str, dict[str, Any]]:
+        sql = (
+            f"SELECT {self._entry_columns} FROM {self._table_name} "
+            "WHERE job_id = :job_id AND status = 'dead_letter' FOR UPDATE"
+        )
+        return sql, {"job_id": job_id}
+
+    def _list_entries_sql(self, queue: str | None, status: str | None, limit: int) -> tuple[str, dict[str, Any]]:
+        conditions: list[str] = []
+        params: dict[str, Any] = {}
+        if queue is not None:
+            conditions.append("queue = :queue")
+            params["queue"] = queue
+        if status is not None:
+            conditions.append("status = :status")
+            params["status"] = status
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        params["limit_val"] = limit
+        sql = f"""
+        SELECT {self._entry_columns}
+        FROM {self._table_name}
+        {where_clause}
+        ORDER BY created_at_ms ASC
+        FETCH FIRST :limit_val ROWS ONLY
+        """
+        return sql, params
+
+    def _entry_by_key_sql(self, key: str, queue: str | None) -> tuple[str, dict[str, Any]]:
+        params: dict[str, Any] = {"key": key}
+        queue_filter = ""
+        if queue is not None:
+            queue_filter = "AND j.queue = :queue"
+            params["queue"] = queue
+        sql = f"""
+        SELECT {self._joined_entry_columns}
+        FROM {self._table_name} j
+        LEFT JOIN {self._unique_keys_table_name} u ON u.job_id = j.job_id
+        WHERE (
+            u.unique_key = :key
+            OR JSON_VALUE(j.headers, '$.key') = :key
+            OR JSON_VALUE(j.headers, '$.idempotency_key') = :key
+        )
+        {queue_filter}
+        ORDER BY j.created_at_ms DESC
+        FETCH FIRST 1 ROWS ONLY
+        """
+        return sql, params
+
+    def _request_cancel_sql(self, job_id: str) -> tuple[str, dict[str, Any]]:
+        if self._cancel_request_column is None:
+            msg = "request_cancel requires the queue store to be created with cancel_request_column"
+            raise NotSupportedError(msg)
+        sql = (
+            f"UPDATE {self._table_name} SET {self._cancel_request_column} = 1, updated_at_ms = :now_ms "
+            "WHERE job_id = :job_id AND status = 'claimed'"
+        )
+        return sql, {"job_id": job_id, "now_ms": self._now_ms()}
+
+    def _renew_claims_sql(
+        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
+    ) -> tuple[str, dict[str, Any]]:
+        sql, params = self._heartbeat_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+        if self._cancel_request_column is None:
+            return f"{sql} RETURNING job_id INTO :out_job_id", params
+        return f"{sql} RETURNING job_id, {self._cancel_request_column} INTO :out_job_id, :out_cancel", params
+
+    def _renewal_result(self, job_ids: Sequence[str], rows: Sequence[dict[str, Any]]) -> QueueHeartbeatResult:
+        flag = self._cancel_request_column.lower() if self._cancel_request_column is not None else None
+        touched: set[str] = set()
+        cancel_requested: set[str] = set()
+        for row in rows:
+            lowered = {k.lower(): v for k, v in row.items()}
+            job_id = str(lowered["job_id"])
+            touched.add(job_id)
+            if flag is not None and int(lowered.get(flag) or 0) != 0:
+                cancel_requested.add(job_id)
+        return QueueHeartbeatResult(
+            touched_job_ids=frozenset(touched),
+            missed_job_ids=frozenset(job_ids) - touched,
+            cancel_requested_job_ids=frozenset(cancel_requested),
+        )
 
     def _claim_select_sql(self, queues: Sequence[str], *, now_ms: int, limit: int) -> tuple[str, dict[str, Any]]:
         in_clause = ", ".join(f":q{i}" for i in range(len(queues)))
@@ -546,7 +673,7 @@ class _BaseOracleQueueStore:
         params["now_ms"] = now_ms
         params["limit_val"] = limit
         sql = f"""
-        SELECT {_ENTRY_SELECT_COLUMNS}
+        SELECT {self._entry_columns}
         FROM {self._table_name}
         WHERE queue IN ({in_clause})
           AND (
@@ -583,7 +710,7 @@ class _BaseOracleQueueStore:
 
     def _claim_job_select_sql(self, job_id: str, now_ms: int) -> tuple[str, dict[str, Any]]:
         sql = (
-            f"SELECT {_ENTRY_SELECT_COLUMNS} FROM {self._table_name} WHERE job_id = :job_id "
+            f"SELECT {self._entry_columns} FROM {self._table_name} WHERE job_id = :job_id "
             "AND ((status = 'ready' AND (scheduled_at_ms IS NULL OR scheduled_at_ms <= :now_ms)) "
             "OR (status = 'claimed' AND lease_until_ms <= :now_ms AND attempt < max_attempts)) "
             "FOR UPDATE SKIP LOCKED"
@@ -782,23 +909,34 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
         table_name: str = "vertebra_queue_jobs",
         lease_table_name: str | None = None,
         unique_keys_table_name: str | None = None,
+        extra_columns: Sequence[QueueExtraColumn] = (),
+        cancel_request_column: str | None = None,
     ) -> None:
-        """Initialize the queue store with a synchronous Oracle driver."""
+        """Initialize the queue store with a synchronous Oracle driver.
+
+        Args:
+            driver: Synchronous Oracle driver executing queue statements.
+            notification_source: Optional notification source used for enqueue wakeups.
+            table_name: Bare or schema-qualified jobs table.
+            lease_table_name: Companion leases table; defaults next to ``table_name``.
+            unique_keys_table_name: Companion unique-keys table; defaults next to ``table_name``.
+            extra_columns: Application-owned jobs-table columns written from ``QueueEntry.metadata`` on enqueue
+                and returned in ``QueueEntry.metadata`` on read. ``ensure_schema`` does not create them.
+            cancel_request_column: Flag column enabling ``request_cancel``; ``ensure_schema`` adds it when missing.
+        """
         self._init_store(
             driver,
             notification_source,
             table_name,
             lease_table_name=lease_table_name,
             unique_keys_table_name=unique_keys_table_name,
+            extra_columns=extra_columns,
+            cancel_request_column=cancel_request_column,
         )
 
     def ensure_schema(self) -> None:
         """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        for stmt in _schema_statements(
-            self._table_name,
-            lease_table_name=self._lease_table_name,
-            unique_keys_table_name=self._unique_keys_table_name,
-        ):
+        for stmt in self._ddl_statements():
             try:
                 self._driver.execute(stmt)
             except Exception as exc:
@@ -809,7 +947,7 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
     def enqueue(self, entry: QueueEntry) -> str:
         """Enqueue a single queue entry and emit an optional TxEventQ notification wakeup."""
         jid = entry.job_id or uuid.uuid4().hex
-        self._driver.execute(*_enqueue_sql_and_params(self._table_name, entry, jid, self._now_ms()))
+        self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
         if self._notification_source is not None:
             self._notification_source.publish(entry.queue, f"wakeup:{jid}")
         return jid
@@ -833,7 +971,7 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
                     row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
                 )
                 self._driver.execute(upd_sql, upd_params)
-                results.append(_row_to_entry(lowered))
+                results.append(self._entry_from_row(lowered))
         return results
 
     def claim_job(
@@ -852,7 +990,7 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
             if expected_attempt is not None and lowered["attempt"] != expected_attempt:
                 return None
             self._driver.execute(upd_sql, upd_params)
-            return _row_to_entry(lowered)
+            return self._entry_from_row(lowered)
 
     def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
@@ -923,15 +1061,24 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
         return int(self._driver.execute(*self._promote_scheduled_sql(limit)))
 
     def cancel(self, job_id: str) -> bool:
-        """Cancel an enqueued or scheduled job."""
+        """Move a ready or claimed job straight to cancelled; see ``request_cancel`` to let a claimed job unwind."""
         return bool(self._driver.execute(*self._cancel_sql(job_id)) > 0)
+
+    def request_cancel(self, job_id: str) -> bool:
+        """Flag a claimed job as cancel-requested, leaving the claim with its worker until it settles the job."""
+        return bool(self._driver.execute(*self._request_cancel_sql(job_id)) > 0)
+
+    def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
+        """Renew leases for (job_ids, worker_id) claims and report cancel-requested jobs in the same round trip."""
+        if not job_ids:
+            return QueueHeartbeatResult()
+        rows = self._driver.select(*self._renew_claims_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds))
+        return self._renewal_result(job_ids, rows)
 
     def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""
-        row = self._driver.select_one_or_none(
-            f"SELECT {_ENTRY_SELECT_COLUMNS} FROM {self._table_name} WHERE job_id = :job_id", {"job_id": job_id}
-        )
-        return _row_to_entry(row) if row is not None else None
+        row = self._driver.select_one_or_none(*self._get_entry_sql(job_id))
+        return self._entry_from_row(row) if row is not None else None
 
     def get_entry_status(self, job_id: str) -> str | None:
         """Retrieve the current status string of job_id, or None if absent."""
@@ -945,24 +1092,21 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
 
     def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
-        select_sql = f"SELECT {_ENTRY_SELECT_COLUMNS} FROM {self._table_name} WHERE job_id = :job_id AND status = 'dead_letter' FOR UPDATE"
+        select_sql, select_params = self._dead_letter_select_sql(job_id)
         with self._driver.transaction():
-            row = self._driver.select_one_or_none(select_sql, {"job_id": job_id})
+            row = self._driver.select_one_or_none(select_sql, select_params)
             if row is None:
                 return None
             self._driver.execute(
                 f"DELETE FROM {self._table_name} WHERE job_id = :job_id AND status = 'dead_letter'", {"job_id": job_id}
             )
-            return _row_to_entry(row)
+            return self._entry_from_row(row)
 
     def list_entries(
         self, queue: str | None = None, *, status: str | None = None, limit: int = 100
     ) -> list[QueueEntry]:
         """List queue entries matching optional queue and status up to limit."""
-        return [
-            _row_to_entry(r)
-            for r in self._driver.select(*_list_entries_sql_and_params(self._table_name, queue, status, limit))
-        ]
+        return [self._entry_from_row(r) for r in self._driver.select(*self._list_entries_sql(queue, status, limit))]
 
     def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Delete terminal queue records completed before before_ms while preserving forever reservations."""
@@ -975,12 +1119,8 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
 
     def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
         """Retrieve a queue entry matching idempotency key and optional queue."""
-        row = self._driver.select_one_or_none(
-            *_get_entry_by_key_sql_and_params(
-                self._table_name, key, queue, unique_keys_table_name=self._unique_keys_table_name
-            )
-        )
-        return _row_to_entry(row) if row is not None else None
+        row = self._driver.select_one_or_none(*self._entry_by_key_sql(key, queue))
+        return self._entry_from_row(row) if row is not None else None
 
     def reserve_identity(
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
@@ -1110,23 +1250,34 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
         table_name: str = "vertebra_queue_jobs",
         lease_table_name: str | None = None,
         unique_keys_table_name: str | None = None,
+        extra_columns: Sequence[QueueExtraColumn] = (),
+        cancel_request_column: str | None = None,
     ) -> None:
-        """Initialize the queue store with an asynchronous Oracle driver."""
+        """Initialize the queue store with an asynchronous Oracle driver.
+
+        Args:
+            driver: Asynchronous Oracle driver executing queue statements.
+            notification_source: Optional notification source used for enqueue wakeups.
+            table_name: Bare or schema-qualified jobs table.
+            lease_table_name: Companion leases table; defaults next to ``table_name``.
+            unique_keys_table_name: Companion unique-keys table; defaults next to ``table_name``.
+            extra_columns: Application-owned jobs-table columns written from ``QueueEntry.metadata`` on enqueue
+                and returned in ``QueueEntry.metadata`` on read. ``ensure_schema`` does not create them.
+            cancel_request_column: Flag column enabling ``request_cancel``; ``ensure_schema`` adds it when missing.
+        """
         self._init_store(
             driver,
             notification_source,
             table_name,
             lease_table_name=lease_table_name,
             unique_keys_table_name=unique_keys_table_name,
+            extra_columns=extra_columns,
+            cancel_request_column=cancel_request_column,
         )
 
     async def ensure_schema(self) -> None:
         """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        for stmt in _schema_statements(
-            self._table_name,
-            lease_table_name=self._lease_table_name,
-            unique_keys_table_name=self._unique_keys_table_name,
-        ):
+        for stmt in self._ddl_statements():
             try:
                 await self._driver.execute(stmt)
             except Exception as exc:
@@ -1137,7 +1288,7 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
     async def enqueue(self, entry: QueueEntry) -> str:
         """Enqueue a single queue entry and emit an optional TxEventQ notification wakeup."""
         jid = entry.job_id or uuid.uuid4().hex
-        await self._driver.execute(*_enqueue_sql_and_params(self._table_name, entry, jid, self._now_ms()))
+        await self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
         if self._notification_source is not None:
             await self._notification_source.publish(entry.queue, f"wakeup:{jid}")
         return jid
@@ -1161,7 +1312,7 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
                     row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
                 )
                 await self._driver.execute(upd_sql, upd_params)
-                results.append(_row_to_entry(lowered))
+                results.append(self._entry_from_row(lowered))
         return results
 
     async def claim_job(
@@ -1180,7 +1331,7 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
             if expected_attempt is not None and lowered["attempt"] != expected_attempt:
                 return None
             await self._driver.execute(upd_sql, upd_params)
-            return _row_to_entry(lowered)
+            return self._entry_from_row(lowered)
 
     async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
@@ -1255,15 +1406,28 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
         return int(await self._driver.execute(*self._promote_scheduled_sql(limit)))
 
     async def cancel(self, job_id: str) -> bool:
-        """Cancel an enqueued or scheduled job."""
+        """Move a ready or claimed job straight to cancelled; see ``request_cancel`` to let a claimed job unwind."""
         return bool((await self._driver.execute(*self._cancel_sql(job_id))) > 0)
+
+    async def request_cancel(self, job_id: str) -> bool:
+        """Flag a claimed job as cancel-requested, leaving the claim with its worker until it settles the job."""
+        return bool((await self._driver.execute(*self._request_cancel_sql(job_id))) > 0)
+
+    async def renew_claims(
+        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
+    ) -> QueueHeartbeatResult:
+        """Renew leases for (job_ids, worker_id) claims and report cancel-requested jobs in the same round trip."""
+        if not job_ids:
+            return QueueHeartbeatResult()
+        rows = await self._driver.select(
+            *self._renew_claims_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+        )
+        return self._renewal_result(job_ids, rows)
 
     async def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""
-        row = await self._driver.select_one_or_none(
-            f"SELECT {_ENTRY_SELECT_COLUMNS} FROM {self._table_name} WHERE job_id = :job_id", {"job_id": job_id}
-        )
-        return _row_to_entry(row) if row is not None else None
+        row = await self._driver.select_one_or_none(*self._get_entry_sql(job_id))
+        return self._entry_from_row(row) if row is not None else None
 
     async def get_entry_status(self, job_id: str) -> str | None:
         """Retrieve the current status string of job_id, or None if absent."""
@@ -1277,22 +1441,22 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
 
     async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
-        select_sql = f"SELECT {_ENTRY_SELECT_COLUMNS} FROM {self._table_name} WHERE job_id = :job_id AND status = 'dead_letter' FOR UPDATE"
+        select_sql, select_params = self._dead_letter_select_sql(job_id)
         async with self._driver.transaction():
-            row = await self._driver.select_one_or_none(select_sql, {"job_id": job_id})
+            row = await self._driver.select_one_or_none(select_sql, select_params)
             if row is None:
                 return None
             await self._driver.execute(
                 f"DELETE FROM {self._table_name} WHERE job_id = :job_id AND status = 'dead_letter'", {"job_id": job_id}
             )
-            return _row_to_entry(row)
+            return self._entry_from_row(row)
 
     async def list_entries(
         self, queue: str | None = None, *, status: str | None = None, limit: int = 100
     ) -> list[QueueEntry]:
         """List queue entries matching optional queue and status up to limit."""
-        rows = await self._driver.select(*_list_entries_sql_and_params(self._table_name, queue, status, limit))
-        return [_row_to_entry(r) for r in rows]
+        rows = await self._driver.select(*self._list_entries_sql(queue, status, limit))
+        return [self._entry_from_row(r) for r in rows]
 
     async def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Delete terminal queue records completed before before_ms while preserving forever reservations."""
@@ -1305,12 +1469,8 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
 
     async def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
         """Retrieve a queue entry matching idempotency key and optional queue."""
-        row = await self._driver.select_one_or_none(
-            *_get_entry_by_key_sql_and_params(
-                self._table_name, key, queue, unique_keys_table_name=self._unique_keys_table_name
-            )
-        )
-        return _row_to_entry(row) if row is not None else None
+        row = await self._driver.select_one_or_none(*self._entry_by_key_sql(key, queue))
+        return self._entry_from_row(row) if row is not None else None
 
     async def reserve_identity(
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None

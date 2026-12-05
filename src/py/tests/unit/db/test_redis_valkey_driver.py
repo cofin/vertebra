@@ -23,6 +23,7 @@ import vertebra._vertebra as core_mod
 import vertebra.db.adapters.redis as redis_pkg
 import vertebra.db.adapters.redis._async as redis_async_mod
 import vertebra.db.adapters.redis._sync as redis_sync_mod
+import vertebra.db.adapters.redis.core as redis_core_mod
 import vertebra.db.adapters.redis.driver as redis_driver_barrel
 import vertebra.db.adapters.redis.notify as redis_notify_mod
 import vertebra.db.adapters.valkey as valkey_pkg
@@ -2435,3 +2436,121 @@ async def test_async_valkey_queue_store_full_lifecycle() -> None:
     assert await store.reset_identity("idem-av1", expected_job_id="avj-1") is True
     await store.aclose()
     assert fake_driver._sync.closed is True
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "url", "kwargs", "expected"),
+    [
+        (RedisConfig, "redis://cache.internal:6379/0", {}, "compatible"),
+        (RedisConfig, "redis://cache.internal:6379/0", {"tls_profile": "compatible"}, "compatible"),
+        (RedisConfig, "rediss://cache.internal:6380/0", {"tls_profile": "strict"}, "strict"),
+        (RedisConfig, "rediss://cache.internal:6380/0", {"tls_profile": " Strict "}, "strict"),
+        (ValkeyConfig, "valkey://cache.internal:6379/0", {}, "compatible"),
+        (ValkeyConfig, "valkeys://cache.internal:6380/0", {"tls_profile": "strict"}, "strict"),
+    ],
+)
+def test_resp_config_tls_profile_accepted_combinations(
+    config_cls: type[Any],
+    url: str,
+    kwargs: dict[str, Any],
+    expected: str,
+) -> None:
+    """`RedisConfig` and `ValkeyConfig` accept `compatible` everywhere and `strict` on a TLS URL."""
+    assert config_cls(url=url, **kwargs).tls_profile == expected
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "url", "tls_profile", "match_pattern"),
+    [
+        (RedisConfig, "rediss://cache.internal:6380/0", "modern", "expected `compatible` or `strict`"),
+        (RedisConfig, "redis://cache.internal:6379/0", "strict", "requires a TLS connection"),
+        (RedisConfig, "unix:///var/run/redis.sock", "strict", "requires a TLS connection"),
+        (ValkeyConfig, "valkeys://cache.internal:6380/0", "modern", "expected `compatible` or `strict`"),
+        (ValkeyConfig, "valkey://cache.internal:6379/0", "strict", "requires a TLS connection"),
+        (ValkeyConfig, "unix:///var/run/valkey.sock", "strict", "requires a TLS connection"),
+    ],
+)
+def test_resp_config_tls_profile_rejected_combinations(
+    config_cls: type[Any],
+    url: str,
+    tls_profile: str,
+    match_pattern: str,
+) -> None:
+    """`RedisConfig` and `ValkeyConfig` reject an unknown profile and `strict` on a connection without TLS."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        config_cls(url=url, tls_profile=tls_profile)
+
+
+@pytest.mark.parametrize(
+    ("url", "kwargs", "expected"),
+    [
+        ("valkey://cache.internal:6379/0", {}, "compatible"),
+        ("valkeys://cache.internal:6380/0", {"tls_profile": "strict"}, "strict"),
+        ("valkey://cache.internal:6379/0", {"tls": True, "tls_profile": "strict"}, "strict"),
+        ("valkeys://cache.internal:6380/0?tls_profile=strict", {}, "strict"),
+    ],
+)
+def test_native_valkey_config_tls_profile_accepted(url: str, kwargs: dict[str, Any], expected: str) -> None:
+    """Native `ValkeyClientConfig` reports the TLS profile selected by the keyword or the URL parameter."""
+    assert native_valkey.ValkeyClientConfig(url=url, **kwargs).tls_profile == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "kwargs", "match_pattern"),
+    [
+        ("valkeys://cache.internal:6380/0", {"tls_profile": "modern"}, "expected `compatible` or `strict`"),
+        ("valkey://cache.internal:6379/0", {"tls_profile": "strict"}, "requires a TLS connection"),
+        ("valkey://cache.internal:6379/0", {"tls": False, "tls_profile": "strict"}, "requires a TLS connection"),
+        ("unix:///var/run/valkey.sock", {"tls_profile": "strict"}, "requires a TLS connection"),
+        ("valkey://cache.internal:6379/0?tls_profile=strict", {}, "requires a TLS connection"),
+    ],
+)
+def test_native_valkey_config_tls_profile_rejected(url: str, kwargs: dict[str, Any], match_pattern: str) -> None:
+    """Native `ValkeyClientConfig` rejects an unknown profile and `strict` on a connection without TLS."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        native_valkey.ValkeyClientConfig(url=url, **kwargs)
+
+
+@pytest.mark.parametrize("client_cls_name", ["SyncRedisClient", "AsyncRedisClient"])
+@pytest.mark.parametrize(
+    ("url", "tls_profile", "match_pattern"),
+    [
+        ("rediss://cache.internal:6380/0", "modern", "expected `compatible` or `strict`"),
+        ("redis://cache.internal:6379/0", "strict", "requires a TLS connection"),
+        ("unix:///var/run/redis.sock", "strict", "requires a TLS connection"),
+    ],
+)
+def test_native_redis_client_tls_profile_rejected(
+    client_cls_name: str,
+    url: str,
+    tls_profile: str,
+    match_pattern: str,
+) -> None:
+    """Native Redis clients reject an unknown profile and `strict` on a connection without TLS."""
+    client_cls = getattr(native_redis, client_cls_name)
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        client_cls(url, tls_profile=tls_profile)
+
+
+@pytest.mark.parametrize("client_cls_name", ["SyncRedisClient", "AsyncRedisClient"])
+@pytest.mark.parametrize(
+    ("url", "tls_profile"),
+    [
+        ("redis://cache.internal:6379/0", "compatible"),
+        ("rediss://cache.internal:6380/0", "compatible"),
+        ("rediss://cache.internal:6380/0", "strict"),
+    ],
+)
+def test_native_redis_client_tls_profile_accepted(client_cls_name: str, url: str, tls_profile: str) -> None:
+    """Native Redis clients accept `compatible` everywhere and `strict` on a `rediss://` URL."""
+    client = getattr(native_redis, client_cls_name)(url, tls_profile=tls_profile)
+    assert client.closed is False
+
+
+def test_resp_adapters_forward_tls_profile_to_native_clients() -> None:
+    """Redis kwargs and the native Valkey config built by the adapters carry the configured TLS profile."""
+    redis_cfg = RedisConfig(url="rediss://cache.internal:6380/0", tls_profile="strict")
+    assert redis_core_mod.build_redis_client_kwargs(redis_cfg)["tls_profile"] == "strict"
+    valkey_cfg = ValkeyConfig(url="valkeys://cache.internal:6380/0", tls_profile="strict")
+    native_cfg = valkey_core_mod._build_valkey_client_config(native_valkey, valkey_cfg)
+    assert native_cfg.tls_profile == "strict"

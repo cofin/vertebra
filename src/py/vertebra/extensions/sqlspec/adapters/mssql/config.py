@@ -313,6 +313,7 @@ def _derive_mssql_adapter(adapter: Any, overrides: Mapping[str, Any]) -> Any:
             "database",
             "encryption",
             "trust_server_certificate",
+            "tls_profile",
             "server_name",
             "read_only_intent",
             "application_name",

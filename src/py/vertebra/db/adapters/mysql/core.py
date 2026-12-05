@@ -18,6 +18,7 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 
@@ -114,6 +115,25 @@ class MySQLCore:
         return result
 
     @staticmethod
+    def normalize_tls_profile(value: object) -> str:
+        """Return the lowercase TLS profile name for MySQL and MariaDB connections.
+
+        Only `compatible` is accepted. The MySQL wire driver sets up TLS itself and offers no protocol
+        version or key exchange group selection, so `strict` is a configuration error.
+        """
+        normalized = value.strip().lower() if isinstance(value, str) else ""
+        if normalized not in {"compatible", "strict"}:
+            msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
+            raise ImproperConfigurationError(msg)
+        if normalized == "strict":
+            msg = (
+                "tls_profile `strict` is not available for the MySQL and MariaDB driver: its TLS setup does "
+                "not expose protocol version or key exchange group selection; use `compatible`"
+            )
+            raise ImproperConfigurationError(msg)
+        return normalized
+
+    @staticmethod
     def require_native_module() -> Any:
         """Import and return `vertebra._mysql`, raising `MissingDependencyError` when absent."""
         return ensure_module("vertebra._mysql", package="vertebra-core[mysql]", extra="mysql")
@@ -163,6 +183,7 @@ class MySQLCore:
             "ssl_ca": config.ssl_ca,
             "ssl_cert": config.ssl_cert,
             "ssl_key": config.ssl_key,
+            "tls_profile": config.tls_profile,
             "connect_timeout_ms": max(1, int(config.connect_timeout * 1000)),
             "read_timeout_ms": max(1, int(config.read_timeout * 1000)),
             "write_timeout_ms": max(1, int(config.write_timeout * 1000)),

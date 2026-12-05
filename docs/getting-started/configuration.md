@@ -31,6 +31,7 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 | `VERTEBRA_STRICT_FREE_THREADING` | `"0"` | Set to `"1"` to fail startup if an imported C extension re-enables the GIL. |
 | `VERTEBRA_TLS_CERT` | - | Path to the PEM TLS certificate chain. |
 | `VERTEBRA_TLS_KEY` | - | Path to the PEM private key matching `VERTEBRA_TLS_CERT`. |
+| `VERTEBRA_TLS_PROFILE` | `"compatible"` | TLS profile for the HTTPS and HTTP/3 listeners: `compatible` or `strict`. See [TLS Profile](#tls-profile). |
 | `VERTEBRA_HTTP3` | `"false"` | Set to `"1"` or `"true"` to enable HTTP/3 over QUIC (requires TLS). |
 | `VERTEBRA_HTTP3_ALT_SVC_MAX_AGE` | `"86400"` | `Alt-Svc` max-age in seconds when HTTP/3 is enabled. |
 | `VERTEBRA_HTTP3_MAX_STREAMS` | `"256"` | Max concurrent bidirectional QUIC streams per connection. |
@@ -58,6 +59,61 @@ access_log_format = "combined"
 ```
 
 Each setting resolves in this order: the CLI flag, the `[tool.vertebra.logging]` key, the inherited environment variable, then the default.
+
+## TLS Profile
+
+Pass `--tls-cert` and `--tls-key` (or set `VERTEBRA_TLS_CERT` and `VERTEBRA_TLS_KEY`) to serve HTTPS. The TLS profile selects the protocol versions and key exchange groups the server offers:
+
+| Profile | Protocol versions | Key exchange groups |
+| --- | --- | --- |
+| `compatible` (default) | TLS 1.2 and TLS 1.3 | `X25519MLKEM768`, `secp384r1`, `X25519`, `secp256r1` |
+| `strict` | TLS 1.3 only | `X25519MLKEM768`, then `secp384r1` |
+
+Select the profile with `--tls-profile` or `VERTEBRA_TLS_PROFILE`. The flag wins over the environment variable, and names are case-insensitive:
+
+```bash
+vtb run app:app \
+  --tls-cert certs/server.pem \
+  --tls-key certs/server.key \
+  --tls-profile strict
+```
+
+- **Listeners**: The profile applies to the HTTP/1.1 and HTTP/2 listener and to the HTTP/3 listener when `VERTEBRA_HTTP3` is on, with or without client certificate verification.
+- **Clients**: With `strict`, a client needs TLS 1.3 and at least one of the two listed groups. Clients limited to TLS 1.2, or to `X25519` or `secp256r1` key exchange, cannot connect.
+- **Startup checks**: An unknown profile name, or `strict` without both a certificate and a key, stops startup with an error. The server does not fall back to `compatible`.
+- **Litestar**: `litestar run` accepts the same `--tls-profile` flag alongside `--ssl-certfile` and `--ssl-keyfile`.
+
+### Database and Cache Clients
+
+Database and cache clients take the same `tls_profile` option (`compatible` default, or `strict`).
+
+| Driver | `strict` | What it needs |
+| --- | --- | --- |
+| **PostgreSQL** | Supported | `sslmode` of `require`, `verify-ca`, or `verify-full`, or a Cloud SQL or AlloyDB connector. |
+| **SQL Server** | Supported | `encryption="strict"`, where TLS starts before the TDS handshake, or a Cloud SQL connector endpoint. |
+| **Redis** | Supported | A `rediss://` URL. |
+| **Valkey** | Supported | A `valkeys://` URL. |
+| **MySQL / MariaDB** | Rejected | - |
+| **Oracle** | Rejected | - |
+
+```python
+from vertebra.db.adapters.mssql import MSSQLConfig
+from vertebra.db.adapters.postgres import PostgreSQLConfig
+from vertebra.db.adapters.valkey import ValkeyConfig
+
+postgres = PostgreSQLConfig(
+    dsn="postgresql://app@db.internal/app?sslmode=verify-full",
+    tls_profile="strict",
+)
+mssql = MSSQLConfig(host="sql.internal", encryption="strict", tls_profile="strict")
+cache = ValkeyConfig(url="valkeys://cache.internal:6380/0", tls_profile="strict")
+```
+
+- **URL parameter**: PostgreSQL, SQL Server, Redis, and Valkey URLs accept `tls_profile=strict`. When a URL and a config field both set the option, `strict` applies if either one asks for it.
+- **Plaintext modes**: `strict` together with a setting that can send plaintext is a configuration error. That covers PostgreSQL `sslmode` values `disable`, `allow`, and `prefer`, Unix sockets, `redis://` and `valkey://` URLs, and SQL Server encryption modes other than `strict`.
+- **Rejected drivers**: MySQL, MariaDB, and Oracle raise a configuration error for `strict`. Their wire drivers set up TLS themselves and offer no protocol version or key exchange group selection.
+- **Server support**: With `strict`, the database or cache must offer TLS 1.3 and one of the two groups, or the handshake fails. The client does not fall back to `compatible`.
+- **Not covered**: BigQuery, Spanner, object storage, and cloud API calls keep their library TLS settings.
 
 ## Backpressure & Circuit Breaker
 

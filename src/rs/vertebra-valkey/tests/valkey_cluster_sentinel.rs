@@ -11,7 +11,7 @@ use _valkey::cluster::validate_cluster_keys_same_slot;
 use _valkey::codec::{RespValue, try_decode_frame};
 use _valkey::config::ValkeyConfigInner;
 use _valkey::error::ValkeyErrorKind;
-use _valkey::{crc16_xmodem, valkey_hash_slot};
+use _valkey::{TlsProfile, crc16_xmodem, valkey_hash_slot};
 use bytes::{BufMut, BytesMut};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -323,6 +323,7 @@ async fn cluster_shards_replica_reads_moved_ask_and_loop_protection() {
         None,
         None,
         false,
+        TlsProfile::Compatible,
         None,
         1,
         8,
@@ -504,6 +505,7 @@ async fn cluster_slots_fallback_when_cluster_shards_unsupported() {
         None,
         None,
         false,
+        TlsProfile::Compatible,
         None,
         1,
         4,
@@ -659,6 +661,7 @@ async fn sentinel_discovery_and_failover_promotion_on_readonly() {
         None,
         None,
         false,
+        TlsProfile::Compatible,
         None,
         1,
         4,

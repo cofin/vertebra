@@ -67,6 +67,8 @@ class MySQLConnectionParams(TypedDict, total=False):
     """Client TLS certificate path or PEM payload."""
     ssl_key: NotRequired[str | None]
     """Client TLS private key path or PEM payload."""
+    tls_profile: NotRequired[str]
+    """TLS profile; only `compatible` is available for MySQL and MariaDB connections."""
     connect_timeout: NotRequired[float]
     """TCP connect timeout in seconds."""
     read_timeout: NotRequired[float]

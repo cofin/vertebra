@@ -314,7 +314,7 @@ def _derive_pg_pool(
     adapter: PostgresSyncConfig | PostgresAsyncConfig,
     overrides: Mapping[str, Any],
 ) -> Any:
-    """Clone `PostgresSyncConfig` or `PostgresAsyncConfig` preserving `token_provider` and `ca_pem` across URL overrides."""
+    """Clone `PostgresSyncConfig` or `PostgresAsyncConfig` preserving `token_provider`, `ca_pem`, and a strict `tls_profile` across URL overrides."""
     explicit_conn: dict[str, Any] = {}
     override_conn = overrides.get("connection_config")
     if isinstance(override_conn, Mapping):
@@ -342,6 +342,8 @@ def _derive_pg_pool(
         merged_connection["token_provider"] = adapter.driver_config.token_provider
     if "ca_pem" not in explicit_conn and adapter.driver_config.ca_pem is not None:
         merged_connection["ca_pem"] = adapter.driver_config.ca_pem
+    if "tls_profile" not in explicit_conn and adapter.driver_config.tls_profile == "strict":
+        merged_connection["tls_profile"] = adapter.driver_config.tls_profile
     merged_connection.update(explicit_conn)
 
     merged_features = dict(overrides.get("driver_features", adapter.driver_features))

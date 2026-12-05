@@ -4,7 +4,7 @@ pub mod pubsub;
 pub mod py_client;
 
 pub use vertebra_resp::{
-    client, cluster, codec, config, error, sentinel, streams, tracking, transport,
+    TlsProfile, client, cluster, codec, config, error, sentinel, streams, tracking, transport,
 };
 
 use pyo3::prelude::*;

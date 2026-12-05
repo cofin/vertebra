@@ -76,6 +76,8 @@ class MSSQLConnectionParams(TypedDict, total=False):
     """Accept server TLS certificates without CA verification."""
     trust: NotRequired[bool | str]
     """Alias for ``trust_server_certificate``."""
+    tls_profile: NotRequired[str]
+    """TLS profile (`compatible` or `strict`); `strict` needs ``encryption="strict"``."""
     server_name: NotRequired[str | None]
     """TLS SNI server name override."""
     hostname_in_certificate: NotRequired[str]

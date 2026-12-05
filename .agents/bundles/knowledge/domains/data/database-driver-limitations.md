@@ -185,6 +185,24 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 - **Spanner (`adapters/spanner/` & SQLSpec)**: Queries and transactions run on native `SyncSpannerCursor` / `AsyncSpannerCursor`; `cursor()` delegates to active transactions when `staleness is None` and rejects `lazy_begin=True`. In SQLSpec, `SpannerAsyncDriver.with_cursor` wraps injected sync drivers in `_ThreadedAsyncCursor` (`asyncio.to_thread`). `SpannerConfig` instances carrying a shared `SyncGcpTokenCache` / `AsyncGcpTokenCache` (`token_cache`) are not picklable across processes and include `(principal, target_service_account, id(token_cache))` in `pool_key()`.
 - **BigQuery (`adapters/bigquery/`)**: Queries, DML, scripts, and existing-session transactions run on native cursors. Initial session creation in `begin()` (`_session_id is None`) calls `client.query("BEGIN TRANSACTION", None, None, True)` because `CursorQueryOptions` lacks `create_session`. `_run_query_sync` / `_run_query_async` remain for `select_to_arrow` REST fallback. `BigQueryConfig` instances carrying a shared `token_cache` are not picklable across processes and include `(principal, target_service_account, id(token_cache))` in `pool_key()`.
 
+## Oracle Queue Store Application Columns & Cancel Requests
+
+- `QueueEntry.metadata` is persisted only by `SyncOracleQueueStore` / `AsyncOracleQueueStore`, and only for keys bound to a declared `QueueExtraColumn`. PostgreSQL, Spanner, Redis, and Valkey queue stores ignore it on enqueue and return an empty mapping on read.
+- `ensure_schema()` never creates `extra_columns`; the application owns their types and constraints. It adds `cancel_request_column` as `NUMBER(1) DEFAULT 0 NOT NULL` when missing.
+- A missing metadata key binds `NULL`, so a `NOT NULL` application column surfaces `ORA-01400` from `enqueue()`.
+- The cancel-request flag is not cleared by `nack`, `release`, `reap_stale`, or `interrupt_task`; a job requeued after `request_cancel` reports the flag again on the next claimer's first `renew_claims`.
+- `renew_claims` relies on multi-row `UPDATE ... RETURNING ... INTO` returning one row per renewed job through the native Oracle driver; `test_oracle_26ai_queue_store_extra_columns_and_cancel_requests` covers it against live Oracle 26ai for the async store. The sync store shares the statement builders and is covered against driver doubles only.
+- `WorkerRunner` and the Litestar `StoreQueueBackend` still renew leases through `heartbeat()` and do not act on `cancel_requested_job_ids`. In both, cancelling the running coroutine releases or abandons the claim without a terminal write, so a flagged job would be requeued. Workers that drive the store directly call `renew_claims`, unwind the flagged job, and settle it with `cancel`, `ack`, or `nack`.
+- `StoreQueueBackend` copies enqueue `metadata` onto `QueueEntry.metadata` and merges store-returned values over the payload metadata on read, so a declared column that is `NULL` reads back as `None` for its key.
+
+## TLS Profile Limitations
+
+- `TlsProfile::Strict` (`tls_profile="strict"`, `VERTEBRA_TLS_PROFILE=strict`) restricts protocol version to TLS 1.3 and key exchange groups to `X25519MLKEM768` then `SECP384R1`. `SecP384r1MLKEM1024` is not yet exposed by `rustls` 0.23.48 (`aws-lc-rs`). Cipher suites and signature algorithms remain at the `aws-lc-rs` defaults (TLS 1.3 AES-128-GCM and ChaCha20-Poly1305 stay enabled).
+- MySQL/MariaDB (`mysql_async`) and Oracle (`oracledb`) raise a configuration error for `tls_profile="strict"` because their wire crates construct TLS internally without hooks for protocol versions or key exchange groups.
+- SQL Server (`tiberius`) only supports `tls_profile="strict"` with `encryption="strict"` (pre-login TLS) or a Cloud SQL connector endpoint.
+- BigQuery, Spanner, object storage, and outbound HTTPS clients (`reqwest`, `tonic`) are not covered by `tls_profile` and keep their library defaults.
+- Cloud SQL / AlloyDB ephemeral RSA key default remains 2048-bit pending live API verification of RSA-3072, and Google Cloud IAP JWT verification remains `ES256`-only per IAP's documented signing algorithm.
+
 ## Related Context
 
 - [PostgreSQL Native Driver Limitations](postgres-limitations.md)

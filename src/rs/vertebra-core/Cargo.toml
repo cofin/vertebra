@@ -32,6 +32,7 @@ jsonwebtoken = { workspace = true }
 lz4_flex = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
@@ -40,6 +41,7 @@ default = ["compression", "gcp-auth"]
 compression = ["dep:lz4_flex", "dep:zstd"]
 gcp-auth = ["dep:reqwest", "dep:url", "dep:chrono", "tokio/process", "tokio/time"]
 pyo3 = ["dep:pyo3", "tokio/rt", "tokio/rt-multi-thread"]
+rustls-provider = ["dep:rustls"]
 outbound-http = [
     "dep:reqwest",
     "dep:url",

@@ -63,6 +63,8 @@ class PostgresConnectionParams(TypedDict):
     """Cloud database token provider supplying dynamic IAM passwords."""
     ca_pem: NotRequired[str | None]
     """Inline Root CA PEM bundle used for PostgreSQL TLS verification."""
+    tls_profile: NotRequired[str]
+    """TLS profile (`compatible` or `strict`) applied to database connections."""
 
 
 class PostgresPoolParams(PostgresConnectionParams):

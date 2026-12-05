@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use mysql_async::{ClientIdentity, Opts, OptsBuilder, PoolConstraints, PoolOpts, SslOpts};
 use url::Url;
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::GcpTokenCache;
 use vertebra_db::dialer::{AuthType, CloudSqlDialer, CloudSqlInstanceUri, IpType};
 
@@ -65,6 +66,7 @@ pub struct MySQLConnectConfig {
     pub ssl_ca: Option<String>,
     pub ssl_cert: Option<String>,
     pub ssl_key: Option<String>,
+    pub tls_profile: TlsProfile,
     pub connect_timeout_ms: u64,
     pub read_timeout_ms: u64,
     pub write_timeout_ms: u64,
@@ -91,6 +93,7 @@ impl std::fmt::Debug for MySQLConnectConfig {
             .field("user", &self.user)
             .field("database", &self.database)
             .field("ssl_mode", &self.ssl_mode)
+            .field("tls_profile", &self.tls_profile)
             .field("pool_min_size", &self.pool_min_size)
             .field("pool_max_size", &self.pool_max_size)
             .field("statement_cache_size", &self.statement_cache_size)
@@ -188,6 +191,7 @@ impl MySQLConnectConfig {
         let mut resolved_ssl_ca = ssl_ca;
         let mut resolved_ssl_cert = ssl_cert;
         let mut resolved_ssl_key = ssl_key;
+        let mut resolved_tls_profile = TlsProfile::Compatible;
         let mut resolved_cloud_sql = cloud_sql_instance;
         let mut resolved_iam_auth = enable_iam_auth;
 
@@ -227,6 +231,7 @@ impl MySQLConnectConfig {
                         &mut resolved_ssl_ca,
                         &mut resolved_ssl_cert,
                         &mut resolved_ssl_key,
+                        &mut resolved_tls_profile,
                         &mut resolved_cloud_sql,
                         &mut resolved_iam_auth,
                     )?;
@@ -285,6 +290,7 @@ impl MySQLConnectConfig {
                     &mut resolved_ssl_ca,
                     &mut resolved_ssl_cert,
                     &mut resolved_ssl_key,
+                    &mut resolved_tls_profile,
                     &mut resolved_cloud_sql,
                     &mut resolved_iam_auth,
                 )?;
@@ -388,6 +394,7 @@ impl MySQLConnectConfig {
             ssl_ca: resolved_ssl_ca,
             ssl_cert: resolved_ssl_cert,
             ssl_key: resolved_ssl_key,
+            tls_profile: resolved_tls_profile,
             connect_timeout_ms: connect_timeout_ms.max(1),
             read_timeout_ms: read_timeout_ms.max(1),
             write_timeout_ms: write_timeout_ms.max(1),
@@ -448,6 +455,15 @@ impl MySQLConnectConfig {
                 MySQLError::config(format!("Invalid Cloud SQL instance '{inst_str}': {e}"))
             })?;
         Ok(Some(dialer))
+    }
+
+    /// Apply a `tls_profile` option value (`compatible` or `strict`) to this configuration.
+    ///
+    /// `strict` is a configuration error: the MySQL wire driver builds its own TLS setup and
+    /// exposes no protocol version or key exchange group selection.
+    pub fn with_tls_profile(mut self, raw: &str) -> Result<Self, MySQLError> {
+        self.tls_profile = parse_supported_tls_profile(raw)?;
+        Ok(self)
     }
 
     /// Constructs `mysql_async::Opts` for connecting to `(override_host, override_port)` or
@@ -607,6 +623,17 @@ fn is_inline_pem(value: &str) -> bool {
 /// Returns the in-memory bytes of an inline PEM TLS option without leading whitespace.
 fn inline_pem_bytes(value: &str) -> Vec<u8> {
     value.trim_start().as_bytes().to_vec()
+}
+
+fn parse_supported_tls_profile(raw: &str) -> Result<TlsProfile, MySQLError> {
+    match TlsProfile::parse(raw).map_err(|e| MySQLError::config(e.to_string()))? {
+        TlsProfile::Compatible => Ok(TlsProfile::Compatible),
+        TlsProfile::Strict => Err(MySQLError::config(
+            "tls_profile `strict` is not available for the MySQL and MariaDB driver: its TLS \
+             setup does not expose protocol version or key exchange group selection; use \
+             `compatible`",
+        )),
+    }
 }
 
 fn validate_inline_pem_cert(pem: &str, field: &str) -> Result<(), MySQLError> {
@@ -800,6 +827,7 @@ fn apply_query_param(
     ssl_ca: &mut Option<String>,
     ssl_cert: &mut Option<String>,
     ssl_key: &mut Option<String>,
+    tls_profile: &mut TlsProfile,
     cloud_sql_instance: &mut Option<String>,
     enable_iam_auth: &mut bool,
 ) -> Result<(), MySQLError> {
@@ -822,6 +850,9 @@ fn apply_query_param(
         }
         "ssl-key" | "ssl_key" | "sslkey" => {
             *ssl_key = Some(value.to_string());
+        }
+        "tls_profile" => {
+            *tls_profile = parse_supported_tls_profile(value)?;
         }
         "cloud_sql_instance" | "cloudsql_instance" => {
             *cloud_sql_instance = Some(value.to_string());
@@ -935,6 +966,53 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_tls_profile_accepts_compatible_and_rejects_strict() {
+        let cfg = tls_config("require", None);
+        assert_eq!(cfg.tls_profile, TlsProfile::Compatible);
+        assert_eq!(
+            cfg.with_tls_profile(" Compatible ").unwrap().tls_profile,
+            TlsProfile::Compatible
+        );
+
+        for ssl_mode in ["disable", "prefer", "require", "verify-full"] {
+            let message = tls_config(ssl_mode, None)
+                .with_tls_profile("strict")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("not available for the MySQL and MariaDB driver"),
+                "{message}"
+            );
+        }
+
+        let message = tls_config("require", None)
+            .with_tls_profile("modern")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("`compatible`"), "{message}");
+        assert!(message.contains("`strict`"), "{message}");
+
+        let from_dsn = |dsn: &str| {
+            MySQLConnectConfig::from_dsn_and_kwargs(
+                dsn, None, None, None, None, None, None, None, None, None, None, 5000, 5000, 5000,
+                1, 4, 128, "utf8mb4", true, None, None, "PUBLIC", false, None, None, None,
+            )
+        };
+        let compatible =
+            from_dsn("mysql://app@db.example.internal:3306/app?tls_profile=compatible").unwrap();
+        assert_eq!(compatible.tls_profile, TlsProfile::Compatible);
+        let message = from_dsn(
+            "mysql://app@db.example.internal:3306/app?ssl_mode=require&tls_profile=strict",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains("not available for the MySQL and MariaDB driver"),
+            "{message}"
+        );
     }
 
     fn read_root_cert(cfg: &MySQLConnectConfig) -> std::io::Result<Vec<u8>> {

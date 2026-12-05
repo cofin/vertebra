@@ -78,8 +78,8 @@ pub use broker_capsule::{
 };
 #[cfg(feature = "transport")]
 pub use connection::{
-    BoxFuture, CancelHandle, ConnectOptions, Connection, EndpointTarget, TlsMode, TransportError,
-    TransportStream,
+    BoxFuture, CancelHandle, ConnectOptions, Connection, EndpointTarget, TlsMode, TlsProfile,
+    TransportError, TransportStream, validate_tls_profile_mode,
 };
 #[cfg(feature = "dialer")]
 pub use dialer::{

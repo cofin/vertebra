@@ -37,6 +37,7 @@ pub mod sync;
 pub mod telemetry;
 pub mod text;
 pub mod tiered_ring;
+pub mod tls;
 pub mod transport;
 pub mod util;
 pub mod vector;
@@ -55,5 +56,6 @@ pub use broker_attach::{AttachError, AttachServerHandle, BrokerAttachClient, Bro
 pub use channel::{MpmcSlotView, SlotView};
 pub use layout::CacheLine;
 pub use notify::{AsyncCompletionQueue, Notifier, SyncCompletionQueue};
+pub use tls::{TlsProfile, TlsProfileParseError};
 pub use transport::ring_pair::{RingPair, TieredRingSet};
 pub use transport::{BatchSnapshot, InProcessRequest, TransportError, TransportNode};

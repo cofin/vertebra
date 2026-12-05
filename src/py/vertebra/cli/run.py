@@ -12,7 +12,9 @@ import click
 from vertebra.build import BuildConfig
 from vertebra.cli import workers as cli_workers_mod
 from vertebra.cli._launch import (
+    TLS_PROFILE_CHOICES,
     ServerLaunchEnv,
+    export_tls_profile,
     is_free_threaded_runtime,
     load_logging_pyproject_config,
     load_workers_pyproject_config,
@@ -88,6 +90,15 @@ logger = logging.getLogger("vertebra.cli.run")
 )
 @click.option("--tls-cert", type=click.Path(exists=True), help="Path to PEM certificate for HTTPS")
 @click.option("--tls-key", type=click.Path(exists=True), help="Path to PEM private key for HTTPS")
+@click.option(
+    "--tls-profile",
+    type=click.Choice(TLS_PROFILE_CHOICES, case_sensitive=False),
+    default="compatible",
+    envvar="VERTEBRA_TLS_PROFILE",
+    show_default=True,
+    help="TLS profile for HTTPS: compatible (TLS 1.2 and 1.3) or strict "
+    "(TLS 1.3 with X25519MLKEM768 or SECP384R1 key exchange)",
+)
 @click.option(
     "--worker-only",
     is_flag=True,
@@ -171,6 +182,7 @@ def run(
     loop: str,
     tls_cert: str | None,
     tls_key: str | None,
+    tls_profile: str,
     worker_only: bool,
     health_host: str | None,
     health_port: int | None,
@@ -309,6 +321,7 @@ def run(
             "Both --tls-cert and --tls-key must be provided together",
             exit_code=EXIT_CONFIG_ERROR,
         )
+    export_tls_profile(env, tls_profile, cert_option="--tls-cert", key_option="--tls-key")
 
     static_dir = _resolve_static_dir(Path.cwd())
     if static_dir:

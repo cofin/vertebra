@@ -187,6 +187,7 @@ class AsyncRedisDriver(CommonDriverMixin[RedisConfig]):
                     client_name=self.config.client_name,
                     protocol=self.config.protocol,
                     topology="standalone",
+                    tls_profile=self.config.tls_profile,
                 )
                 sentinel_client = self._create_client(sentinel_cfg)
                 raw = await sentinel_client.execute_command(["SENTINEL", "get-master-addr-by-name", name])

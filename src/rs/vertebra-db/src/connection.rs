@@ -35,6 +35,8 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Install `rustls`' `ring` `CryptoProvider` as the process default if none is installed yet.
 pub use crate::install_rustls_provider;
+/// Protocol version and key exchange group selection applied to every TLS handshake.
+pub use vertebra_core::TlsProfile;
 
 /// Transport-layer TLS negotiation and certificate verification policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +73,32 @@ impl TlsMode {
     pub const fn requires_immediate_tls(self) -> bool {
         matches!(self, Self::Require | Self::VerifyCa | Self::VerifyFull)
     }
+
+    /// Return the canonical lowercase mode name accepted by [`TlsMode::parse`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+}
+
+/// Reject [`TlsProfile::Strict`] together with a [`TlsMode`] that permits a plaintext session.
+///
+/// `Compatible` accepts every mode. `Strict` accepts `Require`, `VerifyCa`, and `VerifyFull`;
+/// `Disable` never negotiates TLS and `Prefer` falls back to plaintext when the server declines.
+pub fn validate_tls_profile_mode(profile: TlsProfile, mode: TlsMode) -> Result<(), TransportError> {
+    if profile == TlsProfile::Strict && !mode.requires_immediate_tls() {
+        return Err(TransportError::InvalidConfig(format!(
+            "tls_profile `strict` cannot be combined with TLS mode `{}` because it permits a \
+             plaintext connection; use `require`, `verify-ca`, or `verify-full`",
+            mode.as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// Transport error classified by transience and SQLSTATE (`08xxx` / `57014`).
@@ -190,6 +218,7 @@ pub enum EndpointTarget {
 pub struct ConnectOptions {
     pub target: EndpointTarget,
     pub tls_mode: TlsMode,
+    pub tls_profile: TlsProfile,
     pub ca_pem: Option<Vec<u8>>,
     pub client_cert_pem: Option<Vec<u8>>,
     pub client_key_pem: Option<Vec<u8>>,
@@ -208,6 +237,7 @@ impl ConnectOptions {
                 port,
             },
             tls_mode: TlsMode::Disable,
+            tls_profile: TlsProfile::Compatible,
             ca_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
@@ -223,6 +253,7 @@ impl ConnectOptions {
         Self {
             target: EndpointTarget::Unix { path: path.into() },
             tls_mode: TlsMode::Disable,
+            tls_profile: TlsProfile::Compatible,
             ca_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
@@ -237,6 +268,25 @@ impl ConnectOptions {
     pub fn with_tls_mode(mut self, mode: TlsMode) -> Self {
         self.tls_mode = mode;
         self
+    }
+
+    /// Set the [`TlsProfile`] applied to every TLS handshake made from these options.
+    pub fn with_tls_profile(mut self, profile: TlsProfile) -> Self {
+        self.tls_profile = profile;
+        self
+    }
+
+    /// Check that the [`TlsProfile`] can be honoured by the configured target and [`TlsMode`].
+    ///
+    /// Cloud SQL and AlloyDB targets always negotiate mutual TLS, so every profile is accepted.
+    /// TCP and Unix socket targets follow [`validate_tls_profile_mode`].
+    pub fn validate_tls_profile(&self) -> Result<(), TransportError> {
+        match self.target {
+            EndpointTarget::CloudSql { .. } | EndpointTarget::AlloyDb { .. } => Ok(()),
+            EndpointTarget::Tcp { .. } | EndpointTarget::Unix { .. } => {
+                validate_tls_profile_mode(self.tls_profile, self.tls_mode)
+            }
+        }
     }
 
     /// Configure a PEM-encoded root CA bundle for server certificate verification.
@@ -424,6 +474,7 @@ impl TransportStream {
 
     /// Establish a transport connection (including TLS and Cloud SQL / AlloyDB handshakes when configured).
     pub async fn connect(options: &ConnectOptions) -> Result<Self, TransportError> {
+        options.validate_tls_profile()?;
         let timeout = options.connect_timeout;
         let deadline = tokio::time::Instant::now() + timeout;
         tokio::time::timeout_at(deadline, Self::connect_inner(options, deadline))
@@ -460,6 +511,7 @@ impl TransportStream {
             tcp.set_nodelay(true)?;
         }
         let client_cfg = build_cloud_mtls_config(
+            options.tls_profile,
             server_ca_pem,
             client_cert_pem,
             client_key_pem,
@@ -480,6 +532,7 @@ impl TransportStream {
         default_host: &str,
         options: &ConnectOptions,
     ) -> Result<Self, TransportError> {
+        validate_tls_profile_mode(options.tls_profile, options.tls_mode)?;
         let effective_mode = match options.tls_mode {
             TlsMode::Disable => {
                 return Err(TransportError::InvalidConfig(
@@ -491,6 +544,7 @@ impl TransportStream {
         };
         let sni_host = options.server_name.as_deref().unwrap_or(default_host);
         let client_cfg = build_standard_tls_config(
+            options.tls_profile,
             effective_mode,
             options.ca_pem.as_deref(),
             options.client_cert_pem.as_deref(),
@@ -548,6 +602,7 @@ impl TransportStream {
                     tcp.set_nodelay(true)?;
                 }
                 let client_cfg = build_cloud_mtls_config(
+                    options.tls_profile,
                     server_ca_pem,
                     client_cert_pem,
                     client_key_pem,
@@ -778,15 +833,16 @@ fn parse_client_identity(
 }
 
 fn build_standard_tls_config(
+    profile: TlsProfile,
     mode: TlsMode,
     ca_pem: Option<&[u8]>,
     client_cert_pem: Option<&[u8]>,
     client_key_pem: Option<&[u8]>,
 ) -> Result<ClientConfig, TransportError> {
     install_rustls_provider();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(profile.crypto_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(profile.protocol_versions())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
 
     let client_identity = match (client_cert_pem, client_key_pem) {
@@ -832,6 +888,7 @@ fn build_standard_tls_config(
         TlsMode::Require | TlsMode::Prefer => {
             if ca_pem.is_some() {
                 return build_standard_tls_config(
+                    profile,
                     TlsMode::VerifyCa,
                     ca_pem,
                     client_cert_pem,
@@ -856,13 +913,14 @@ fn build_standard_tls_config(
 }
 
 fn build_cloud_mtls_config(
+    profile: TlsProfile,
     server_ca_pem: &[u8],
     client_cert_pem: &[u8],
     client_key_pem: &[u8],
     peer_identity: CloudPeerIdentity,
 ) -> Result<ClientConfig, TransportError> {
     install_rustls_provider();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(profile.crypto_provider());
     let roots = Arc::new(load_root_store(Some(server_ca_pem))?);
     let inner = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
         .build()
@@ -1259,12 +1317,27 @@ mod tests {
         }
 
         fn server_acceptor(&self, require_client_cert: bool) -> TlsAcceptor {
+            self.server_acceptor_offering(
+                rustls::DEFAULT_VERSIONS,
+                rustls::crypto::aws_lc_rs::default_provider().kx_groups,
+                require_client_cert,
+            )
+        }
+
+        fn server_acceptor_offering(
+            &self,
+            versions: &[&'static rustls::SupportedProtocolVersion],
+            kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+            require_client_cert: bool,
+        ) -> TlsAcceptor {
             install_rustls_provider();
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = kx_groups;
+            let provider = Arc::new(provider);
             let (srv_certs, srv_key) =
                 parse_client_identity(&self.server_cert_pem, &self.server_key_pem).unwrap();
             let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
-                .with_safe_default_protocol_versions()
+                .with_protocol_versions(versions)
                 .unwrap();
             let cfg = if require_client_cert {
                 let roots = Arc::new(load_root_store(Some(&self.ca_pem)).unwrap());
@@ -1282,6 +1355,64 @@ mod tests {
                     .unwrap()
             };
             TlsAcceptor::from(Arc::new(cfg))
+        }
+    }
+
+    fn negotiated_tls(
+        stream: &TransportStream,
+    ) -> (Option<rustls::ProtocolVersion>, Option<rustls::NamedGroup>) {
+        let TransportStream::TlsTcp(tls) = stream else {
+            panic!("expected a TLS transport stream");
+        };
+        let session = tls.get_ref().1;
+        (
+            session.protocol_version(),
+            session
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+        )
+    }
+
+    async fn serve_one_tls_handshake(
+        acceptor: TlsAcceptor,
+    ) -> (SocketAddr, tokio::task::JoinHandle<bool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            match acceptor.accept(sock).await {
+                Ok(mut tls) => {
+                    let _ = tls.write_all(b"HI").await;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        (addr, server)
+    }
+
+    fn cloudsql_options(pki: &TestPki, addr: SocketAddr, profile: TlsProfile) -> ConnectOptions {
+        ConnectOptions {
+            target: EndpointTarget::CloudSql {
+                instance: CloudSqlInstanceUri::parse("proj-a:us-central1:inst-1").unwrap(),
+                addr,
+                server_ca_pem: pki.ca_pem.clone(),
+                client_cert_pem: pki.client_cert_pem.clone(),
+                client_key_pem: pki.client_key_pem.clone(),
+                peer_identity: CloudPeerIdentity::CloudSql {
+                    server_name: None,
+                    expected_cn: "proj-a:inst-1".to_string(),
+                },
+            },
+            tls_mode: TlsMode::Disable,
+            tls_profile: profile,
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            server_name: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            tcp_nodelay: true,
+            application_name: None,
         }
     }
 
@@ -1490,6 +1621,7 @@ mod tests {
                 },
             },
             tls_mode: TlsMode::VerifyFull,
+            tls_profile: TlsProfile::Compatible,
             ca_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
@@ -1566,6 +1698,7 @@ mod tests {
                 },
             },
             tls_mode: TlsMode::VerifyFull,
+            tls_profile: TlsProfile::Compatible,
             ca_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
@@ -1700,6 +1833,7 @@ mod tests {
                     },
                 },
                 tls_mode: TlsMode::VerifyFull,
+                tls_profile: TlsProfile::Compatible,
                 ca_pem: None,
                 client_cert_pem: None,
                 client_key_pem: None,
@@ -1810,6 +1944,7 @@ mod tests {
                 },
             },
             tls_mode: TlsMode::VerifyFull,
+            tls_profile: TlsProfile::Compatible,
             ca_pem: None,
             client_cert_pem: None,
             client_key_pem: None,
@@ -1830,5 +1965,200 @@ mod tests {
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"SPLIT");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn strict_profile_negotiates_tls13_with_hybrid_group_then_p384() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+
+        let pki = TestPki::generate(&["db.internal.example"], "db.internal.example");
+        let strict_opts = |port: u16| {
+            ConnectOptions::tcp("127.0.0.1", port)
+                .with_tls_mode(TlsMode::VerifyFull)
+                .with_tls_profile(TlsProfile::Strict)
+                .with_ca_pem(pki.ca_pem.clone())
+                .with_server_name("db.internal.example")
+        };
+
+        let (addr, server) = serve_one_tls_handshake(pki.server_acceptor(false)).await;
+        let stream = TransportStream::connect(&strict_opts(addr.port()))
+            .await
+            .unwrap();
+        assert_eq!(
+            negotiated_tls(&stream),
+            (
+                Some(rustls::ProtocolVersion::TLSv1_3),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            )
+        );
+        assert!(server.await.unwrap());
+
+        let p384_only = pki.server_acceptor_offering(
+            &[&rustls::version::TLS13],
+            vec![kx_group::SECP384R1],
+            false,
+        );
+        let (addr, server) = serve_one_tls_handshake(p384_only).await;
+        let stream = TransportStream::connect(&strict_opts(addr.port()))
+            .await
+            .unwrap();
+        assert_eq!(
+            negotiated_tls(&stream),
+            (
+                Some(rustls::ProtocolVersion::TLSv1_3),
+                Some(rustls::NamedGroup::secp384r1)
+            )
+        );
+        assert!(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn strict_profile_fails_against_tls12_only_and_x25519_only_servers() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+
+        let pki = TestPki::generate(&["db.internal.example"], "db.internal.example");
+        let tls12_only = pki.server_acceptor_offering(
+            &[&rustls::version::TLS12],
+            rustls::crypto::aws_lc_rs::default_provider().kx_groups,
+            false,
+        );
+        let x25519_only =
+            pki.server_acceptor_offering(&[&rustls::version::TLS13], vec![kx_group::X25519], false);
+
+        for acceptor in [tls12_only, x25519_only] {
+            let (addr, server) = serve_one_tls_handshake(acceptor).await;
+            let opts = ConnectOptions::tcp("127.0.0.1", addr.port())
+                .with_tls_mode(TlsMode::VerifyFull)
+                .with_tls_profile(TlsProfile::Strict)
+                .with_ca_pem(pki.ca_pem.clone())
+                .with_server_name("db.internal.example");
+            let err = TransportStream::connect(&opts).await.unwrap_err();
+            assert!(matches!(err, TransportError::Tls(_)), "{err}");
+            assert!(!server.await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn compatible_profile_still_connects_to_tls12_only_and_x25519_only_servers() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+
+        let pki = TestPki::generate(&["db.internal.example"], "db.internal.example");
+        assert_eq!(
+            ConnectOptions::tcp("127.0.0.1", 5432).tls_profile,
+            TlsProfile::Compatible
+        );
+        let tls12_only = pki.server_acceptor_offering(
+            &[&rustls::version::TLS12],
+            rustls::crypto::aws_lc_rs::default_provider().kx_groups,
+            false,
+        );
+        let x25519_only =
+            pki.server_acceptor_offering(&[&rustls::version::TLS13], vec![kx_group::X25519], false);
+
+        for (acceptor, expected_version, expected_group) in [
+            (tls12_only, rustls::ProtocolVersion::TLSv1_2, None),
+            (
+                x25519_only,
+                rustls::ProtocolVersion::TLSv1_3,
+                Some(rustls::NamedGroup::X25519),
+            ),
+        ] {
+            let (addr, server) = serve_one_tls_handshake(acceptor).await;
+            let opts = ConnectOptions::tcp("127.0.0.1", addr.port())
+                .with_tls_mode(TlsMode::VerifyFull)
+                .with_ca_pem(pki.ca_pem.clone())
+                .with_server_name("db.internal.example");
+            let stream = TransportStream::connect(&opts).await.unwrap();
+            let (version, group) = negotiated_tls(&stream);
+            assert_eq!(version, Some(expected_version));
+            if expected_group.is_some() {
+                assert_eq!(group, expected_group);
+            }
+            assert!(server.await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_profile_rejects_tls_modes_that_permit_plaintext() {
+        for mode in [TlsMode::Disable, TlsMode::Prefer] {
+            let err = validate_tls_profile_mode(TlsProfile::Strict, mode).unwrap_err();
+            assert!(matches!(err, TransportError::InvalidConfig(_)), "{err}");
+            let message = err.to_string();
+            assert!(message.contains(mode.as_str()), "{message}");
+            for accepted in ["`require`", "`verify-ca`", "`verify-full`"] {
+                assert!(message.contains(accepted), "{message}");
+            }
+            validate_tls_profile_mode(TlsProfile::Compatible, mode).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let opts = ConnectOptions::tcp("127.0.0.1", addr.port())
+                .with_tls_mode(mode)
+                .with_tls_profile(TlsProfile::Strict);
+            let err = TransportStream::connect(&opts).await.unwrap_err();
+            assert!(matches!(err, TransportError::InvalidConfig(_)), "{err}");
+
+            let raw = TcpStream::connect(addr).await.unwrap();
+            let err = TransportStream::upgrade_tls(raw, "127.0.0.1", &opts)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, TransportError::InvalidConfig(_)), "{err}");
+            assert!(err.to_string().contains("tls_profile"), "{err}");
+        }
+
+        for mode in [TlsMode::Require, TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            validate_tls_profile_mode(TlsProfile::Strict, mode).unwrap();
+        }
+
+        let unix = ConnectOptions::unix("/tmp/vertebra-strict-profile.sock")
+            .with_tls_profile(TlsProfile::Strict);
+        assert!(matches!(
+            unix.validate_tls_profile().unwrap_err(),
+            TransportError::InvalidConfig(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cloud_mtls_honours_tls_profile() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+
+        let pki = TestPki::generate(&[], "proj-a:inst-1");
+
+        let (addr, server) = serve_one_tls_handshake(pki.server_acceptor(true)).await;
+        let strict = cloudsql_options(&pki, addr, TlsProfile::Strict);
+        strict.validate_tls_profile().unwrap();
+        let stream = TransportStream::connect(&strict).await.unwrap();
+        assert_eq!(
+            negotiated_tls(&stream),
+            (
+                Some(rustls::ProtocolVersion::TLSv1_3),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            )
+        );
+        assert!(server.await.unwrap());
+
+        let x25519_only = || {
+            pki.server_acceptor_offering(&[&rustls::version::TLS13], vec![kx_group::X25519], true)
+        };
+        let (addr, server) = serve_one_tls_handshake(x25519_only()).await;
+        let err = TransportStream::connect(&cloudsql_options(&pki, addr, TlsProfile::Strict))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Tls(_)), "{err}");
+        assert!(!server.await.unwrap());
+
+        let (addr, server) = serve_one_tls_handshake(x25519_only()).await;
+        let stream =
+            TransportStream::connect(&cloudsql_options(&pki, addr, TlsProfile::Compatible))
+                .await
+                .unwrap();
+        assert_eq!(
+            negotiated_tls(&stream),
+            (
+                Some(rustls::ProtocolVersion::TLSv1_3),
+                Some(rustls::NamedGroup::X25519)
+            )
+        );
+        assert!(server.await.unwrap());
     }
 }

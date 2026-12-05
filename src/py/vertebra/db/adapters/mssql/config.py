@@ -52,6 +52,9 @@ _VALID_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
         "no",
     }
 )
+_TLS_BEFORE_TDS_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
+    {"strict", "verify-full", "verify_full", "verify-ca", "verify_ca"}
+)
 _VERIFIED_SESSION_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
     {
         "required",
@@ -135,6 +138,8 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
     """Maximum number of rewritten `@P1` statements stored in the shared-memory statement cache."""
     broker: Any = None
     """Optional shared-memory `DatabaseBroker` coordinating cross-worker connection and statement leases."""
+    tls_profile: str = "compatible"
+    """TLS profile (`compatible` or `strict`); `strict` allows only TLS 1.3 with `X25519MLKEM768` or `SECP384R1` key exchange and needs `encryption="strict"` or a Cloud SQL connector endpoint."""
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -157,6 +162,8 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         if self.encryption.strip().lower() not in _VALID_ENCRYPTION_MODES:
             msg = f"Unsupported MSSQLConfig.encryption mode: {self.encryption!r}"
             raise ImproperConfigurationError(msg)
+        msgspec.structs.force_setattr(self, "tls_profile", MSSQLCore.normalize_tls_profile(self.tls_profile))
+        self._validate_tls_profile_encryption()
         self._validate_pem_bytes(self.ca_pem, "ca_pem")
         self._validate_pem_bytes(self.client_cert_pem, "client_cert_pem")
         self._validate_pem_bytes(self.client_key_pem, "client_key_pem")
@@ -228,6 +235,8 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         if "trust_server_certificate" in query_params or "TrustServerCertificate" in query_params:
             raw_trust = (query_params.get("trust_server_certificate") or query_params["TrustServerCertificate"]).lower()
             kwargs["trust_server_certificate"] = raw_trust in {"1", "true", "yes"}
+        if "tls_profile" in query_params:
+            kwargs["tls_profile"] = query_params["tls_profile"]
         if "application_intent" in query_params or "ApplicationIntent" in query_params:
             raw_intent = (query_params.get("application_intent") or query_params["ApplicationIntent"]).lower()
             kwargs["read_only_intent"] = raw_intent in {"readonly", "read_only"}
@@ -354,6 +363,25 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
             host_part = f"{host_part}:{parsed.port}"
         user_part = f"{parsed.username}:[REDACTED]@" if parsed.username is not None else ":[REDACTED]@"
         return urlunparse(parsed._replace(netloc=f"{user_part}{host_part}"))
+
+    def _validate_tls_profile_encryption(self) -> None:
+        """Reject the strict TLS profile unless TLS is established before the TDS handshake.
+
+        Encryption mode `strict` and Cloud SQL connector endpoints open TLS first, so the profile applies.
+        The `required` mode negotiates TLS inside the TDS login exchange, where the profile cannot be
+        applied, and the remaining modes can send plaintext.
+        """
+        if self.tls_profile != "strict":
+            return
+        if self.encryption.strip().lower() in _TLS_BEFORE_TDS_ENCRYPTION_MODES:
+            return
+        if self.cloud_sql_instance and self.cloudsql_proxy_addr:
+            return
+        msg = (
+            f"MSSQLConfig.tls_profile='strict' cannot be combined with MSSQLConfig.encryption={self.encryption!r}; "
+            "use encryption='strict' or a Cloud SQL connector endpoint"
+        )
+        raise ImproperConfigurationError(msg)
 
     def _validate_entra_transport_security(self) -> None:
         """Reject settings that could expose an Entra bearer token to a remote or unverified server.

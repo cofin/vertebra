@@ -24,6 +24,7 @@ from vertebra.db.adapters.oracle.driver import (
 )
 from vertebra.db.adapters.oracle.embeddings import OracleEmbeddingPushdown
 from vertebra.db.adapters.oracle.notify import AsyncOracleNotificationSource, OracleNotifyConfig
+from vertebra.db.adapters.oracle.queue import AsyncOracleQueueStore
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.driver import (
     DatabaseError,
@@ -31,6 +32,8 @@ from vertebra.db.driver import (
     InterfaceError,
     NotFoundError,
     QueryCancelledError,
+    QueueEntry,
+    QueueExtraColumn,
 )
 from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope
 from vertebra.utils.module_loader import ensure_module
@@ -936,3 +939,73 @@ async def test_async_single_call_pool_concurrent_gather(
         assert pool.borrowed_size == 0
     finally:
         await pool.close()
+
+
+@pytest.mark.anyio
+async def test_oracle_26ai_queue_store_extra_columns_and_cancel_requests(
+    oracle_config: OracleConfig,
+) -> None:
+    """Verify application columns round-trip and one renew_claims statement reports every renewed job and its flag."""
+    tables = ("vtb_ora_q_jobs", "vtb_ora_q_leases", "vtb_ora_q_keys")
+    async with AsyncOracleDriver(oracle_config) as driver:
+        for table in tables:
+            await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
+        store = AsyncOracleQueueStore(
+            driver,
+            table_name="vtb_ora_q_jobs",
+            lease_table_name="vtb_ora_q_leases",
+            unique_keys_table_name="vtb_ora_q_keys",
+            extra_columns=(QueueExtraColumn("execution_id"),),
+            cancel_request_column="cancel_requested",
+        )
+        try:
+            await store.ensure_schema()
+            await store.ensure_schema()
+            await driver.execute("ALTER TABLE vtb_ora_q_jobs ADD (execution_id VARCHAR2(64) NOT NULL)")
+            for index in range(3):
+                await store.enqueue(
+                    QueueEntry(
+                        job_id=f"job-{index}",
+                        queue="exports",
+                        task_name="exports.run",
+                        payload=b"{}",
+                        metadata={"execution_id": f"exec-{index}"},
+                    )
+                )
+            with pytest.raises(DatabaseError):
+                await store.enqueue(
+                    QueueEntry(job_id="job-no-exec", queue="exports", task_name="exports.run", payload=b"{}")
+                )
+
+            fetched = await store.get_entry("job-2")
+            assert fetched is not None
+            assert fetched.metadata == {"execution_id": "exec-2"}
+            listed = await store.list_entries("exports")
+            assert sorted(entry.metadata["execution_id"] for entry in listed) == ["exec-0", "exec-1", "exec-2"]
+
+            claimed = await store.claim(["exports"], limit=3, worker_id="w-1")
+            assert sorted(entry.metadata["execution_id"] for entry in claimed) == ["exec-0", "exec-1", "exec-2"]
+
+            assert await store.request_cancel("job-1") is True
+            assert await store.request_cancel("job-missing") is False
+
+            renewal = await store.renew_claims(
+                ["job-0", "job-1", "job-2", "job-missing"], worker_id="w-1", lease_seconds=30.0
+            )
+            assert renewal.touched_job_ids == {"job-0", "job-1", "job-2"}
+            assert renewal.missed_job_ids == {"job-missing"}
+            assert renewal.cancel_requested_job_ids == {"job-1"}
+
+            other_worker = await store.renew_claims(["job-0"], worker_id="w-2", lease_seconds=30.0)
+            assert other_worker.touched_job_ids == frozenset()
+            assert other_worker.missed_job_ids == {"job-0"}
+
+            assert await store.cancel("job-1") is True
+            assert await store.request_cancel("job-1") is False
+            settled = await store.renew_claims(["job-0", "job-1"], worker_id="w-1", lease_seconds=30.0)
+            assert settled.touched_job_ids == {"job-0"}
+            assert settled.missed_job_ids == {"job-1"}
+            assert settled.cancel_requested_job_ids == frozenset()
+        finally:
+            for table in tables:
+                await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")

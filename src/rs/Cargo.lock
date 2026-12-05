@@ -6947,6 +6947,7 @@ dependencies = [
  "lru 0.16.4",
  "parking_lot",
  "pyo3",
+ "rcgen",
  "rustls",
  "rustls-pemfile",
  "thiserror 2.0.21",

@@ -45,6 +45,7 @@ All SQL and analytical drivers pair a configuration struct with sync and async d
 - **Typed rows and scalars**: Query methods decode rows directly into a target `schema_type` model. Single-row queries raise `NotFoundError` when zero rows match; scalar queries return None for a single SQL NULL.
 - **Transactions, cancellation, and Arrow**: Use `driver.transaction()` as a context manager, cancel running queries with `cancel()`, and move bulk data with Arrow streaming methods.
 - **Capability protocols**: Use `isinstance` with runtime-checkable protocols on `vertebra.db` (such as `SyncPipelineCapable` and `AsyncPipelineCapable`) to detect optional features like pipelining, notifications, change streams, queue stores, and embedding pushdown.
+- **TLS profile**: PostgreSQL, SQL Server, Redis, and Valkey connections accept `tls_profile="strict"` (TLS 1.3 with `X25519MLKEM768` or `secp384r1`); MySQL/MariaDB and Oracle reject `strict`. See [Database and Cache Clients](../getting-started/configuration.md#database-and-cache-clients).
 
 ```python
 from vertebra.db import (

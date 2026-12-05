@@ -35,6 +35,30 @@
       members: false
       summary: false
 
+::: vertebra.db.driver.capabilities.QueueExtraColumn
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.db.driver.capabilities.QueueHeartbeatResult
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.db.driver.capabilities.SyncQueueCancelRequestCapable
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.db.driver.capabilities.AsyncQueueCancelRequestCapable
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ::: vertebra.db.driver.capabilities.SyncQueueStore
     options:
       heading_level: 4
