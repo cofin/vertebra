@@ -392,21 +392,6 @@ impl PubSubBroker {
         removed
     }
 
-    /// Return the number of retained raw topic channels.
-    pub fn raw_topic_count(&self) -> usize {
-        self.raw_channels.len()
-    }
-
-    /// Return the number of retained wildcard pattern channels.
-    pub fn pattern_count(&self) -> usize {
-        self.pattern_channels.len()
-    }
-
-    /// Return the number of retained topic metadata entries.
-    pub fn topic_meta_count(&self) -> usize {
-        self.topic_meta.len()
-    }
-
     fn get_or_create_raw_tx(&self, topic: &str) -> Option<broadcast::Sender<Bytes>> {
         let seq = self.next_access();
         if let Some(entry) = self.raw_channels.get(topic) {

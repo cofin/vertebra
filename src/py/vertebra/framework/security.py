@@ -35,6 +35,7 @@ from vertebra.utils.validation import (
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.di import DependencyKey
     from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
 __all__ = (
@@ -59,6 +60,7 @@ __all__ = (
     "SecurityConfig",
     "SecurityContext",
     "SecurityPlugin",
+    "collect_guard_security_keys",
     "requires_capability",
     "requires_role",
     "requires_scope",
@@ -2026,3 +2028,13 @@ def _decode_request_raw_path(request: Request) -> str | None:
     if isinstance(raw, str):
         return raw
     return None
+
+
+def collect_guard_security_keys(providers: Mapping[DependencyKey, Provider]) -> list[DependencyKey]:
+    """Return the first non-seed security provider key consulted when evaluating security guards."""
+    candidates: tuple[DependencyKey, ...] = (SecurityContext, "security_context", Principal, "principal")
+    for key in candidates:
+        provider = providers.get(key)
+        if provider is not None and not provider.is_seed:
+            return [key]
+    return []

@@ -5,12 +5,16 @@ from __future__ import annotations
 import functools
 import re
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
 
 from vertebra.db.adapters.mysql import MySQLConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
-from vertebra.extensions.django.db.backends import DatabaseWrapperMixin
+from vertebra.extensions.django.db.backends import (
+    DatabaseWrapperMixin,
+    _FormatCursorWrapper,
+    translate_format_placeholders,
+)
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -170,85 +174,20 @@ class _MySQLIntrospection(BaseDatabaseIntrospection):
 @functools.lru_cache(maxsize=2048)
 def _format_to_qmark(sql: str) -> str:
     """Translate unquoted ``%s`` placeholders to ``?`` and unescape ``%%`` to ``%``, skipping SQL comments."""
-    if "%" not in sql:
-        return sql
-    out: list[str] = []
-    length = len(sql)
-    idx = 0
-    while idx < length:
-        ch = sql[idx]
-        if (
-            ch == "-"
-            and idx + 1 < length
-            and sql[idx + 1] == "-"
-            and (idx + 2 == length or sql[idx + 2] in (" ", "\t", "\r", "\n"))
-        ):
-            nl = sql.find("\n", idx + 2)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "#":
-            nl = sql.find("\n", idx + 1)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
-            close_idx = sql.find("*/", idx + 2)
-            end = length if close_idx == -1 else close_idx + 2
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch in ("'", '"', "`"):
-            quote_ch = ch
-            out.append(quote_ch)
-            idx += 1
-            while idx < length:
-                c = sql[idx]
-                if c == "\\" and quote_ch != "`" and idx + 1 < length:
-                    out.append(c)
-                    idx += 1
-                    out.append(sql[idx])
-                    idx += 1
-                    continue
-                if c == quote_ch:
-                    out.append(c)
-                    if idx + 1 < length and sql[idx + 1] == quote_ch:
-                        idx += 1
-                        out.append(quote_ch)
-                        idx += 1
-                        continue
-                    idx += 1
-                    break
-                if c == "%" and quote_ch != "`" and idx + 1 < length and sql[idx + 1] == "%":
-                    out.append("%")
-                    idx += 2
-                    continue
-                out.append(c)
-                idx += 1
-            continue
-        if ch == "%" and idx + 1 < length:
-            nxt = sql[idx + 1]
-            if nxt == "s":
-                out.append("?")
-                idx += 2
-                continue
-            if nxt == "%":
-                out.append("%")
-                idx += 2
-                continue
-        out.append(ch)
-        idx += 1
-    return "".join(out)
+    translated, _ = translate_format_placeholders(
+        sql,
+        placeholder="?",
+        require_dash_ws=True,
+        allow_hash_comment=True,
+        string_quotes=("'", '"'),
+        identifier_quotes=("`",),
+        backslash_escape=True,
+    )
+    return translated
 
 
-class MySQLCursorWrapper:
+class MySQLCursorWrapper(_FormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to ``?`` outside string literals and comments."""
-
-    def __init__(self, cursor: Any) -> None:
-        """Initialize cursor wrapper with underlying DBAPI cursor."""
-        self.cursor = cursor
 
     def execute(self, query: str, args: Any = None) -> Any:
         """Execute query with translated placeholders."""
@@ -259,22 +198,6 @@ class MySQLCursorWrapper:
         """Execute multiple parameter sets with translated placeholders."""
         translated = _format_to_qmark(query)
         return self.cursor.executemany(translated, args)
-
-    def __getattr__(self, name: str) -> Any:
-        """Delegate attribute lookup to underlying cursor."""
-        return getattr(self.cursor, name)
-
-    def __iter__(self) -> Any:
-        """Iterate over result rows."""
-        return iter(self.cursor)
-
-    def __enter__(self) -> Self:
-        """Enter cursor context."""
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit cursor context and close cursor."""
-        self.cursor.close()
 
 
 class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):

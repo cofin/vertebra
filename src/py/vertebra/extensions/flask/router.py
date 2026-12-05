@@ -174,12 +174,6 @@ def _compile_werkzeug_rule_matcher(
     return re.compile(f"^{pattern}$"), tuple(bounds_list), sort_key
 
 
-def _compile_werkzeug_regex(rule_str: str) -> re.Pattern[str]:
-    """Compile a Werkzeug URL rule into a typed named-group regular expression."""
-    pattern, _, _ = _compile_werkzeug_rule_matcher(rule_str)
-    return pattern
-
-
 class RouteEntry(msgspec.Struct, frozen=True, gc=False):
     """Metadata for a compiled Flask route rule."""
 

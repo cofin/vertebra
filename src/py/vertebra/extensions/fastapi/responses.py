@@ -113,13 +113,9 @@ class _FallbackJSONResponse:
         self.raw_headers: list[tuple[bytes, bytes]] = []
         self.init_headers(headers)
 
-    def render(self, content: Any) -> bytes:
-        """Encode ``content`` directly to UTF-8 JSON bytes via msgspec."""
-        if isinstance(content, bytes):
-            return content
-        if isinstance(content, memoryview):
-            return bytes(content)
-        return encode_json_bytes(content)
+    if TYPE_CHECKING:
+
+        def render(self, content: Any) -> bytes: ...
 
     def init_headers(self, headers: Mapping[str, str] | None = None) -> None:
         """Populate ``raw_headers`` deduplicating ``content-type`` and ``content-length``."""

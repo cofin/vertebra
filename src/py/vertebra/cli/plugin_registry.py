@@ -19,6 +19,7 @@ import msgspec
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import CLIPlugin, CLIPluginProtocol
+from vertebra.server._fastpath_core import _is_loaded_instance
 from vertebra.server._realtime import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.utils.module_loader import resolve_app
 from vertebra.utils.serializers import decode_json, encode_json
@@ -601,15 +602,6 @@ def _ensure_starlette_integration(app: Any, *, native: bool) -> None:
         plugin = VertebraPlugin(app)
     elif isinstance(plugin, VertebraPlugin) and native:
         plugin.ensure_finalized(app)
-
-
-def _is_loaded_instance(obj: Any, module_name: str, class_name: str) -> bool:
-    """Return True when ``module_name`` is already imported and ``obj`` is an instance of ``class_name``."""
-    mod = sys.modules.get(module_name)
-    if mod is None:
-        return False
-    target_cls = getattr(mod, class_name, None)
-    return isinstance(target_cls, type) and isinstance(obj, target_cls)
 
 
 def _is_quart_app(app: Any, cls_name: str, mod_name: str) -> bool:

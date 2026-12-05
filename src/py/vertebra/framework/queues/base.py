@@ -11,7 +11,6 @@ import random
 import sys
 import threading
 import time
-import types
 import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable
@@ -22,10 +21,7 @@ from typing import (
     Final,
     Literal,
     Protocol,
-    Union,
     cast,
-    get_args,
-    get_origin,
     overload,
     runtime_checkable,
 )
@@ -34,6 +30,7 @@ import msgspec
 
 from vertebra.db.driver.capabilities import QueueEntry
 from vertebra.framework.di import DIContext, DIRegistrationError, DIRegistry, MissingProviderError
+from vertebra.framework.di._core import unwrap_optional_type
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.module_loader import import_string
@@ -657,16 +654,6 @@ class MemoryQueueBackend:
         self._leases.clear()
 
 
-def _unwrap_optional_annotation(annotation: Any) -> Any:
-    """Return the non-None member of a single-member Optional union, or the original annotation."""
-    origin = get_origin(annotation)
-    if origin is Union or origin is types.UnionType:
-        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
-        if len(non_none) == 1:
-            return non_none[0]
-    return annotation
-
-
 class QueueService:
     """Multi-lane background task queue service supporting pluggable distributed backends."""
 
@@ -917,7 +904,7 @@ class QueueService:
                         consumer=f"task {envelope.task_name!r} parameter {binding.name!r}",
                     )
             else:
-                candidate = _unwrap_optional_annotation(binding.annotation)
+                candidate = unwrap_optional_type(binding.annotation)
                 if candidate is TaskEnvelope and TaskEnvelope in task_registry.providers:
                     dep_key = TaskEnvelope
 

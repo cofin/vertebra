@@ -25,6 +25,7 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
 )
 from vertebra.framework.di._core import unwrap_optional_type
+from vertebra.framework.di._registry import _match_seed_key
 from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
@@ -32,7 +33,13 @@ from vertebra.framework.params import (
     compile_request_params,
     extract_param_declaration,
 )
-from vertebra.framework.security import Guard, PermissionDeniedError, Principal, SecurityContext
+from vertebra.framework.security import (
+    Guard,
+    PermissionDeniedError,
+    Principal,
+    SecurityContext,
+    collect_guard_security_keys,
+)
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import (
     ZeroCopyCodecRegistry,
@@ -711,24 +718,6 @@ def _app_seed_types() -> tuple[type[Any], type[Any]]:
     return app_mod.Vertebra, app_mod.State
 
 
-def _collect_proc_security_keys(registry: DIRegistry) -> list[DependencyKey]:
-    """Return non-seed security provider keys consulted when evaluating ``Guard`` instances."""
-    providers = registry.providers
-    sec_prov = providers.get(SecurityContext)
-    if sec_prov is not None and not sec_prov.is_seed:
-        return [SecurityContext]
-    named_sec_prov = providers.get("security_context")
-    if named_sec_prov is not None and not named_sec_prov.is_seed:
-        return ["security_context"]
-    prin_prov = providers.get(Principal)
-    if prin_prov is not None and not prin_prov.is_seed:
-        return [Principal]
-    named_prin_prov = providers.get("principal")
-    if named_prin_prov is not None and not named_prin_prov.is_seed:
-        return ["principal"]
-    return []
-
-
 def _compile_proc_guard_plans(
     proc: Procedure,
     registry: DIRegistry,
@@ -743,7 +732,7 @@ def _compile_proc_guard_plans(
 
     for guard in proc.guards:
         if isinstance(guard, Guard):
-            for sec_key in _collect_proc_security_keys(registry):
+            for sec_key in collect_guard_security_keys(registry.providers):
                 if sec_key not in di_keys:
                     di_keys.append(sec_key)
             plans.append(_ProcGuardPlan(guard=guard, is_security_guard=True))
@@ -850,7 +839,7 @@ def _compile_proc_guard_plans(
                 )
                 continue
             if inner is SecurityContext or inner is Principal:
-                for sec_key in _collect_proc_security_keys(registry):
+                for sec_key in collect_guard_security_keys(registry.providers):
                     if sec_key not in di_keys:
                         di_keys.append(sec_key)
                 args.append(
@@ -1039,19 +1028,6 @@ async def _enforce_proc_guards(
             guard_name = getattr(guard, "__name__", repr(guard))
             msg = f"Guard {guard_name} rejected procedure {proc.name!r}"
             raise PermissionDeniedError(msg)
-
-
-def _match_seed_key(
-    annotation: Any,
-    providers: Mapping[DependencyKey, Provider],
-) -> DependencyKey | None:
-    """Match a bare type or Optional type annotation against registered seed providers."""
-    candidate = unwrap_optional_type(annotation)
-    if isinstance(candidate, type):
-        provider = providers.get(candidate)
-        if provider is not None and provider.is_seed:
-            return candidate
-    return None
 
 
 def _infer_procedure_types(

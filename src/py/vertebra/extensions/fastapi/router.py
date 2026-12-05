@@ -10,6 +10,7 @@ from uuid import UUID
 
 import msgspec
 
+from vertebra.extensions._web.asgi_starlette import join_mount_path
 from vertebra.server._fastpath_core import has_custom_exception_handlers
 from vertebra.server._routing import (
     RouterTable as CoreRouterTable,
@@ -173,16 +174,6 @@ def extract_route_entries(app: Any) -> list[ExtractedRoute]:
     return list(extract_routes(app).routes.values())
 
 
-def _join_mount_path(prefix: str, path: str) -> str:
-    clean_prefix = prefix.rstrip("/")
-    clean_path = path if path.startswith("/") else f"/{path}"
-    if not clean_prefix:
-        return clean_path
-    if clean_path == "/":
-        return clean_prefix or "/"
-    return f"{clean_prefix}{clean_path}"
-
-
 def _mount_has_isolated_stack(route: Any) -> bool:
     """Return True when a ``Mount`` sub-app defines middleware, exception handlers, or overrides."""
     if getattr(route, "middleware", None):
@@ -264,7 +255,7 @@ def _walk_fastapi_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRo
         if sub_routes is not None and isinstance(route_path, str):
             if _mount_has_isolated_stack(route):
                 continue
-            mounted_prefix = _join_mount_path(prefix, route_path)
+            mounted_prefix = join_mount_path(prefix, route_path)
             _walk_fastapi_routes(sub_routes, prefix=mounted_prefix, out=out)
             continue
 
@@ -276,7 +267,7 @@ def _walk_fastapi_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRo
         if not isinstance(route_path, str) or endpoint is None:
             continue
 
-        full_path = _join_mount_path(prefix, route_path)
+        full_path = join_mount_path(prefix, route_path)
         matchit_path = normalize_path_for_matchit(full_path)
         dependant = getattr(route, "dependant", None)
         param_types = _extract_param_types_from_path(full_path, dependant=dependant)

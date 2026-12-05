@@ -133,7 +133,6 @@ _OPERATIONS = {
         "on_get_extended_agent_card", "GetExtendedAgentCardRequest", wire.ExtendedCardParams, inline=True
     ),
 }
-_FIELD_NAMES = {"id": "id", "taskId": "task_id"}
 _REST_ROOTS = frozenset(("message:send", "message:stream", "tasks", "extendedAgentCard"))
 _REST_SINGLE = {
     ("POST", "message:send"): "SendMessage",

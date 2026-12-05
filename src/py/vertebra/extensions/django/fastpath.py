@@ -358,29 +358,9 @@ def dispatch_django_direct(
     path_params: dict[str, str],
 ) -> Response | None:
     """Execute a synchronous or non-suspending async Django view directly using zero-copy body decoding."""
-    request_id = int(getattr(request_or_environ, "request_id", 0))
-    try:
-        request_id, req_obj, kwargs = _prepare_django_kwargs(compiled, request_or_environ, path_params)
-    except _PayloadTooLargeError:
-        return Response(
-            status=413,
-            headers=[("content-type", "application/json")],
-            body=encode_json_bytes({"detail": "Request body too large"}),
-            request_id=request_id,
-        )
-    except _InvalidRequestBodyError:
-        return Response(
-            status=400,
-            headers=[("content-type", "application/json")],
-            body=encode_json_bytes({"detail": "Invalid request body"}),
-            request_id=request_id,
-        )
-    except ValueError:
-        return None
-    if compiled.accepts_request and req_obj is not None:
-        result = compiled.callback(req_obj, **kwargs)
-    else:
-        result = compiled.callback(**kwargs)
+    invoked, request_id, result, early_response = _invoke_django_view(compiled, request_or_environ, path_params)
+    if not invoked:
+        return early_response
     if inspect.iscoroutine(result):
         completed, stepped_val = step_coro_sync(result)
         if not completed:
@@ -631,35 +611,47 @@ def _prepare_django_kwargs(
     return request_id, req_obj, kwargs
 
 
+def _invoke_django_view(
+    compiled: CompiledRoute,
+    request_or_environ: Request | WsgiEnviron | dict[str, Any],
+    path_params: dict[str, str],
+) -> tuple[bool, int, Any, Response | None]:
+    """Prepare kwargs and invoke the compiled Django callback, returning ``(invoked, request_id, result, early)``."""
+    request_id = int(getattr(request_or_environ, "request_id", 0))
+    try:
+        request_id, req_obj, kwargs = _prepare_django_kwargs(compiled, request_or_environ, path_params)
+    except _PayloadTooLargeError:
+        err = Response(
+            status=413,
+            headers=[("content-type", "application/json")],
+            body=encode_json_bytes({"detail": "Request body too large"}),
+            request_id=request_id,
+        )
+        return False, request_id, None, err
+    except _InvalidRequestBodyError:
+        err = Response(
+            status=400,
+            headers=[("content-type", "application/json")],
+            body=encode_json_bytes({"detail": "Invalid request body"}),
+            request_id=request_id,
+        )
+        return False, request_id, None, err
+    except ValueError:
+        return False, request_id, None, None
+    if compiled.accepts_request and req_obj is not None:
+        return True, request_id, compiled.callback(req_obj, **kwargs), None
+    return True, request_id, compiled.callback(**kwargs), None
+
+
 async def _dispatch_django_async(
     compiled: CompiledRoute,
     request_obj: Request,
     path_params: dict[str, str],
 ) -> Response | None:
     """Execute a synchronous or async Django view within an ASGI event loop."""
-    request_id = int(request_obj.request_id)
-    try:
-        request_id, req_obj, kwargs = _prepare_django_kwargs(compiled, request_obj, path_params)
-    except _PayloadTooLargeError:
-        return Response(
-            status=413,
-            headers=[("content-type", "application/json")],
-            body=encode_json_bytes({"detail": "Request body too large"}),
-            request_id=request_id,
-        )
-    except _InvalidRequestBodyError:
-        return Response(
-            status=400,
-            headers=[("content-type", "application/json")],
-            body=encode_json_bytes({"detail": "Invalid request body"}),
-            request_id=request_id,
-        )
-    except ValueError:
-        return None
-    if compiled.accepts_request and req_obj is not None:
-        result = compiled.callback(req_obj, **kwargs)
-    else:
-        result = compiled.callback(**kwargs)
+    invoked, request_id, result, early_response = _invoke_django_view(compiled, request_obj, path_params)
+    if not invoked:
+        return early_response
     if inspect.isawaitable(result):
         result = await result
     return _serialize_django_result(result, compiled.status_code, request_id)

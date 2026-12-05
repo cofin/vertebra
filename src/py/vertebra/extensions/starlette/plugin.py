@@ -6,9 +6,9 @@ import contextlib
 import gzip
 import hashlib
 import inspect
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from vertebra.extensions._web.asgi_starlette import ensure_app_state, get_state_item, set_state_item
 from vertebra.extensions.starlette.config import VertebraConfig
 from vertebra.extensions.starlette.fastpath import (
     CompiledRoute,
@@ -329,12 +329,12 @@ class VertebraPlugin:
     def init_app(self, app: Any) -> Any:
         """Attach Vertebra state, lifespan wrapper, ASGI offload middleware, and fastpath to a Starlette app."""
         ensure_module("starlette", package="starlette")
-        state = _ensure_app_state(app)
-        if _get_state_item(state, "_vertebra_initialized"):
+        state = ensure_app_state(app)
+        if get_state_item(state, "_vertebra_initialized"):
             return app
 
-        _set_state_item(state, "vertebra_config", self._config)
-        _set_state_item(state, "vertebra_plugin", self)
+        set_state_item(state, "vertebra_config", self._config)
+        set_state_item(state, "vertebra_plugin", self)
 
         if self._config.enable_health_endpoint:
             _mount_health_endpoint(app, self._config.health_path)
@@ -352,7 +352,7 @@ class VertebraPlugin:
             config=self._config,
             strip_python_middleware=False,
         )
-        _set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
+        set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
         self._router_table = extract_routes(app)
         if self._config.enable_direct_endpoint_fastpath:
             self._compiled_routes = compile_fastpath_routes(app, router_table=self._router_table)
@@ -367,7 +367,7 @@ class VertebraPlugin:
             self._fastpath = bypass
             with contextlib.suppress(TypeError):
                 set_attached_fastpath(app, bypass)
-        _set_state_item(state, "_vertebra_initialized", True)
+        set_state_item(state, "_vertebra_initialized", True)
         return app
 
     def ensure_finalized(self, app: Any) -> None:
@@ -375,7 +375,7 @@ class VertebraPlugin:
         if app is None or self._finalized_app is app:
             return
         self._finalized_app = app
-        state = _ensure_app_state(app)
+        state = ensure_app_state(app)
         rust_active = is_rust_offload_active()
         self._offload_plan = offload_middlewares(
             app,
@@ -383,7 +383,7 @@ class VertebraPlugin:
             strip_python_middleware=rust_active,
         )
         self._python_middleware_stripped = rust_active
-        _set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
+        set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
 
         self._router_table = extract_routes(app)
         if self._config.enable_direct_endpoint_fastpath:
@@ -406,7 +406,7 @@ class VertebraPlugin:
         if app is not None:
             state = getattr(app, "state", None)
             if state is not None:
-                _set_state_item(state, "vertebra_lifespan_active", False)
+                set_state_item(state, "vertebra_lifespan_active", False)
 
     @contextlib.contextmanager
     def server_lifespan(self, app: Any) -> Iterator[None]:
@@ -433,7 +433,7 @@ class VertebraPlugin:
         router = getattr(app, "router", None)
         if router is None or not hasattr(router, "lifespan_context"):
             return
-        if _get_state_item(state, "_vertebra_lifespan_wrapped"):
+        if get_state_item(state, "_vertebra_lifespan_wrapped"):
             return
 
         existing_lifespan = getattr(router, "lifespan_context", None)
@@ -441,8 +441,8 @@ class VertebraPlugin:
         @contextlib.asynccontextmanager
         async def _vertebra_lifespan(target_app: Any) -> AsyncIterator[Any]:
             self.ensure_finalized(target_app)
-            target_state = _ensure_app_state(target_app)
-            _set_state_item(target_state, "vertebra_lifespan_active", True)
+            target_state = ensure_app_state(target_app)
+            set_state_item(target_state, "vertebra_lifespan_active", True)
             run_legacy_hooks = existing_lifespan is None
             if run_legacy_hooks:
                 await _run_lifecycle_hooks(target_app, "on_startup")
@@ -460,17 +460,17 @@ class VertebraPlugin:
                     self.release_handles(target_app)
 
         router.lifespan_context = _vertebra_lifespan
-        _set_state_item(state, "_vertebra_lifespan_wrapped", True)
+        set_state_item(state, "_vertebra_lifespan_wrapped", True)
 
     def _attach_middleware(self, app: Any, state: Any) -> None:
-        if _get_state_item(state, "_vertebra_middleware_attached"):
+        if get_state_item(state, "_vertebra_middleware_attached"):
             return
         add_mw = getattr(app, "add_middleware", None)
         if not callable(add_mw):
             return
         if getattr(app, "middleware_stack", None) is None:
             add_mw(StarletteOffloadMiddleware, plugin=self)
-            _set_state_item(state, "_vertebra_middleware_attached", True)
+            set_state_item(state, "_vertebra_middleware_attached", True)
             return
         user_mw = getattr(app, "user_middleware", None)
         mw_mod = ensure_module("starlette.middleware", package="starlette")
@@ -479,51 +479,19 @@ class VertebraPlugin:
             build_stack = getattr(app, "build_middleware_stack", None)
             if callable(build_stack):
                 app.middleware_stack = build_stack()
-            _set_state_item(state, "_vertebra_middleware_attached", True)
+            set_state_item(state, "_vertebra_middleware_attached", True)
 
 
 @contextlib.contextmanager
 def enter_starlette_server_lifespan(app: Any) -> Iterator[None]:
     """Finalize any registered VertebraPlugin on ``app`` before serving requests."""
     state = getattr(app, "state", None)
-    plugin = _get_state_item(state, "vertebra_plugin")
+    plugin = get_state_item(state, "vertebra_plugin")
     if isinstance(plugin, VertebraPlugin):
         with plugin.server_lifespan(app):
             yield
         return
     yield
-
-
-def _ensure_app_state(app: Any) -> Any:
-    state = getattr(app, "state", None)
-    if state is None:
-        state = SimpleNamespace()
-        with contextlib.suppress(AttributeError, TypeError):
-            app.state = state
-    return state
-
-
-def _set_state_item(state: Any, key: str, value: Any) -> None:
-    if isinstance(state, dict):
-        state[key] = value
-        return
-    try:
-        setattr(state, key, value)
-    except (AttributeError, TypeError):
-        if hasattr(state, "__setitem__"):
-            state[key] = value
-
-
-def _get_state_item(state: Any, key: str) -> Any:
-    if state is None:
-        return None
-    if isinstance(state, dict):
-        return state.get(key)
-    if hasattr(state, key):
-        return getattr(state, key)
-    if hasattr(state, "get"):
-        return state.get(key)
-    return None
 
 
 async def _run_lifecycle_hooks(app: Any, attr: str) -> None:

@@ -1,6 +1,6 @@
 //! Native Rust WSGI callable and batch runners (`run_wsgi_callable`, `drive_wsgi_batch`).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyTypeError};
@@ -400,11 +400,9 @@ enum WsgiRunOutcome {
     StreamFailed(PyErr),
 }
 
-fn mark_headers_sent_on_non_empty(
-    py: Python<'_>,
-    start_resp: &Py<WsgiStartResponse>,
-) -> PyResult<()> {
-    let start_ref = start_resp.borrow(py);
+fn lock_started_response<'a>(
+    start_ref: &'a PyRef<'_, WsgiStartResponse>,
+) -> PyResult<MutexGuard<'a, StartResponseState>> {
     let mut st = start_ref
         .state
         .lock()
@@ -415,6 +413,15 @@ fn mark_headers_sent_on_non_empty(
         ));
     }
     st.headers_sent = true;
+    Ok(st)
+}
+
+fn mark_headers_sent_on_non_empty(
+    py: Python<'_>,
+    start_resp: &Py<WsgiStartResponse>,
+) -> PyResult<()> {
+    let start_ref = start_resp.borrow(py);
+    let _st = lock_started_response(&start_ref)?;
     Ok(())
 }
 
@@ -424,16 +431,7 @@ fn take_stream_start_frame(
     first_slice: &[u8],
 ) -> PyResult<(u16, Vec<u8>, Vec<u8>)> {
     let start_ref = start_resp.borrow(py);
-    let mut st = start_ref
-        .state
-        .lock()
-        .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-    if !st.called {
-        return Err(PyRuntimeError::new_err(
-            "WSGI application yielded body bytes before calling start_response",
-        ));
-    }
-    st.headers_sent = true;
+    let mut st = lock_started_response(&start_ref)?;
     let status = st.status;
     let headers_raw = std::mem::take(&mut st.headers_raw);
     let body = if st.write_buf.is_empty() {

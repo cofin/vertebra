@@ -125,18 +125,6 @@ class ChannelLayer:
                 slot.last_active = now
             return slot
 
-    def _prune_expired_locked(self, now: float) -> None:
-        """Remove empty channel slots that have been idle longer than ``self.expiry``."""
-        if self.expiry <= 0:
-            return
-        stale = [
-            name
-            for name, slot in self._channels.items()
-            if slot.queue.empty() and (now - slot.last_active) > self.expiry
-        ]
-        for name in stale:
-            self._channels.pop(name, None)
-
     @staticmethod
     def _put_threadsafe(
         queue: asyncio.Queue[tuple[float, dict[str, Any]]],

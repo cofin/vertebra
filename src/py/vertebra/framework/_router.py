@@ -52,7 +52,6 @@ type ParametersInput = LayerParameters | Sequence[ParameterKwarg] | None
 type TypeEncodersInput = Mapping[Any, Callable[[Any], Any]] | None
 
 _SUPPORTED_PARAM_TYPES = {"str", "string", "int", "i64", "u64", "float", "f64", "bool", "uuid", "path"}
-_PARAM_CONVERTERS = PARAM_CONVERTERS
 
 
 class ParamSpec(msgspec.Struct, frozen=True, gc=False, cache_hash=True):

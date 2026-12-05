@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextlib
 import os
 import types
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Self
 
 import msgspec
 
@@ -16,12 +17,11 @@ from vertebra.extensions.django.orm import rows_to_structs
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
 __all__ = (
     "BackendPoolerConfig",
     "DatabaseWrapperMixin",
+    "bind_named_args",
+    "translate_format_placeholders",
 )
 
 
@@ -383,3 +383,149 @@ def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
     direct_cls.__qualname__ = f"Direct{base_cls.__qualname__}"
     _DIRECT_SCHEMA_EDITOR_CLASSES[base_cls] = direct_cls
     return direct_cls
+
+
+def translate_format_placeholders(
+    sql: str,
+    *,
+    placeholder: str,
+    indexed: bool = False,
+    require_dash_ws: bool = False,
+    allow_hash_comment: bool = False,
+    string_quotes: tuple[str, ...] = ("'", '"'),
+    identifier_quotes: tuple[str, ...] = (),
+    backslash_escape: bool = False,
+) -> tuple[str, int]:
+    """Translate unquoted ``%s`` placeholders and unescape ``%%``, skipping SQL comments and quotes."""
+    if "%" not in sql:
+        return sql, 0
+    out: list[str] = []
+    length = len(sql)
+    idx = 0
+    arg_index = 0
+    all_quotes = string_quotes + identifier_quotes
+    while idx < length:
+        ch = sql[idx]
+        if (
+            ch == "-"
+            and idx + 1 < length
+            and sql[idx + 1] == "-"
+            and (not require_dash_ws or idx + 2 == length or sql[idx + 2] in (" ", "\t", "\r", "\n"))
+        ):
+            nl = sql.find("\n", idx + 2)
+            end = length if nl == -1 else nl + 1
+            out.append(sql[idx:end])
+            idx = end
+            continue
+        if allow_hash_comment and ch == "#":
+            nl = sql.find("\n", idx + 1)
+            end = length if nl == -1 else nl + 1
+            out.append(sql[idx:end])
+            idx = end
+            continue
+        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
+            close_idx = sql.find("*/", idx + 2)
+            end = length if close_idx == -1 else close_idx + 2
+            out.append(sql[idx:end])
+            idx = end
+            continue
+        if ch in all_quotes:
+            quote_ch = ch
+            is_string = quote_ch in string_quotes
+            out.append(quote_ch)
+            idx += 1
+            while idx < length:
+                c = sql[idx]
+                if backslash_escape and is_string and c == "\\" and idx + 1 < length:
+                    out.append(c)
+                    idx += 1
+                    out.append(sql[idx])
+                    idx += 1
+                    continue
+                if c == quote_ch:
+                    out.append(c)
+                    if idx + 1 < length and sql[idx + 1] == quote_ch:
+                        idx += 1
+                        out.append(quote_ch)
+                        idx += 1
+                        continue
+                    idx += 1
+                    break
+                if is_string and c == "%" and idx + 1 < length and sql[idx + 1] == "%":
+                    out.append("%")
+                    idx += 2
+                    continue
+                out.append(c)
+                idx += 1
+            continue
+        if ch == "%" and idx + 1 < length:
+            nxt = sql[idx + 1]
+            if nxt == "s":
+                out.append(f"{placeholder}{arg_index}" if indexed else placeholder)
+                arg_index += 1
+                idx += 2
+                continue
+            if nxt == "%":
+                out.append("%")
+                idx += 2
+                continue
+        out.append(ch)
+        idx += 1
+    return "".join(out), arg_index
+
+
+def bind_named_args(args: Any, count: int, prefix: str) -> Any:
+    """Convert positional sequence arguments into ``{<prefix>0: ..., <prefix>1: ...}`` bindings."""
+    if args is None:
+        return ()
+    if isinstance(args, Mapping) or count == 0:
+        return args
+    if isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray)):
+        return {f"{prefix}{i}": val for i, val in enumerate(args)}
+    return args
+
+
+class _FormatCursorWrapper:
+    """Base cursor wrapper delegating DBAPI protocol methods to an underlying cursor."""
+
+    def __init__(self, cursor: Any) -> None:
+        """Initialize cursor wrapper with underlying DBAPI cursor."""
+        self.cursor = cursor
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate attribute lookup to underlying cursor."""
+        return getattr(self.cursor, name)
+
+    def __iter__(self) -> Any:
+        """Iterate over result rows."""
+        return iter(self.cursor)
+
+    def __enter__(self) -> Self:
+        """Enter cursor context."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit cursor context and close cursor."""
+        self.cursor.close()
+
+
+class _NamedFormatCursorWrapper(_FormatCursorWrapper):
+    """Base cursor wrapper translating ``%s`` placeholders to indexed named parameter bindings."""
+
+    _param_prefix: str
+
+    def _translate_sql(self, query: str) -> tuple[str, int]:
+        raise NotImplementedError
+
+    def execute(self, query: str, args: Any = None) -> Any:
+        """Execute query with translated named placeholders."""
+        if args is None:
+            return self.cursor.execute(query)
+        translated, count = self._translate_sql(query)
+        return self.cursor.execute(translated, bind_named_args(args, count, self._param_prefix))
+
+    def executemany(self, query: str, args: Any) -> Any:
+        """Execute multiple parameter sets with translated named placeholders."""
+        translated, count = self._translate_sql(query)
+        bound = [bind_named_args(row, count, self._param_prefix) for row in args] if count > 0 else args
+        return self.cursor.executemany(translated, bound)

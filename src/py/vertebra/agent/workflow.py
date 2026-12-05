@@ -415,14 +415,6 @@ class Workflow:
             raise RuntimeError(f"Cycle detected in workflow DAG '{self.name}'")
         return waves
 
-    def _validate_dependencies(self) -> None:
-        """Validate that all referenced dependencies exist and the graph is acyclic."""
-        for name, step in self.steps.items():
-            for dep in step.depends_on:
-                if dep not in self.steps:
-                    raise ValueError(f"Unknown dependency '{dep}' for step '{name}'")
-        self.topological_waves()
-
 
 class WorkflowEngine:
     """Executes Workflow DAGs with parallel waves, telemetry, and live HLC broadcasting."""

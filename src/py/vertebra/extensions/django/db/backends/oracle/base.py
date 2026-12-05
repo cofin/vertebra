@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
 
 from vertebra.db.adapters.oracle import OracleConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
-from vertebra.extensions.django.db.backends import DatabaseWrapperMixin
+from vertebra.extensions.django.db.backends import (
+    DatabaseWrapperMixin,
+    _NamedFormatCursorWrapper,
+    translate_format_placeholders,
+)
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
     from django.db.backends.base.base import BaseDatabaseWrapper
     from django.db.backends.base.introspection import BaseDatabaseIntrospection, FieldInfo, TableInfo
     from django.db.backends.base.operations import BaseDatabaseOperations
@@ -61,110 +66,22 @@ _ORACLE_TRUNC_FORMATS: dict[str, str] = {
 @functools.lru_cache(maxsize=2048)
 def _format_to_named(sql: str) -> tuple[str, int]:
     """Translate unquoted ``%s`` placeholders to ``:arg0``, ``:arg1``, ... and unescape ``%%``."""
-    if "%" not in sql:
-        return sql, 0
-    out: list[str] = []
-    length = len(sql)
-    idx = 0
-    arg_index = 0
-    while idx < length:
-        ch = sql[idx]
-        if ch == "-" and idx + 1 < length and sql[idx + 1] == "-":
-            nl = sql.find("\n", idx + 2)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
-            close_idx = sql.find("*/", idx + 2)
-            end = length if close_idx == -1 else close_idx + 2
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch in ("'", '"'):
-            quote_ch = ch
-            out.append(quote_ch)
-            idx += 1
-            while idx < length:
-                c = sql[idx]
-                if c == quote_ch:
-                    out.append(c)
-                    if idx + 1 < length and sql[idx + 1] == quote_ch:
-                        idx += 1
-                        out.append(quote_ch)
-                        idx += 1
-                        continue
-                    idx += 1
-                    break
-                if c == "%" and quote_ch == "'" and idx + 1 < length and sql[idx + 1] == "%":
-                    out.append("%")
-                    idx += 2
-                    continue
-                out.append(c)
-                idx += 1
-            continue
-        if ch == "%" and idx + 1 < length:
-            nxt = sql[idx + 1]
-            if nxt == "s":
-                out.append(f":arg{arg_index}")
-                arg_index += 1
-                idx += 2
-                continue
-            if nxt == "%":
-                out.append("%")
-                idx += 2
-                continue
-        out.append(ch)
-        idx += 1
-    return "".join(out), arg_index
+    return translate_format_placeholders(
+        sql,
+        placeholder=":arg",
+        indexed=True,
+        string_quotes=("'",),
+        identifier_quotes=('"',),
+    )
 
 
-def _bind_named_args(args: Any, count: int) -> Any:
-    """Convert positional sequence arguments into ``{arg0: ..., arg1: ...}`` bindings."""
-    if args is None:
-        return ()
-    if isinstance(args, Mapping) or count == 0:
-        return args
-    if isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray)):
-        return {f"arg{i}": val for i, val in enumerate(args)}
-    return args
-
-
-class OracleCursorWrapper:
+class OracleCursorWrapper(_NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to Oracle ``:arg0`` named binds."""
 
-    def __init__(self, cursor: Any) -> None:
-        """Initialize cursor wrapper with underlying DBAPI cursor."""
-        self.cursor = cursor
+    _param_prefix = "arg"
 
-    def execute(self, query: str, args: Any = None) -> Any:
-        """Execute query with translated ``:argN`` named placeholders."""
-        if args is None:
-            return self.cursor.execute(query)
-        translated, count = _format_to_named(query)
-        return self.cursor.execute(translated, _bind_named_args(args, count))
-
-    def executemany(self, query: str, args: Any) -> Any:
-        """Execute multiple parameter sets with translated ``:argN`` named placeholders."""
-        translated, count = _format_to_named(query)
-        bound = [_bind_named_args(row, count) for row in args] if count > 0 else args
-        return self.cursor.executemany(translated, bound)
-
-    def __getattr__(self, name: str) -> Any:
-        """Delegate attribute lookup to underlying cursor."""
-        return getattr(self.cursor, name)
-
-    def __iter__(self) -> Any:
-        """Iterate over result rows."""
-        return iter(self.cursor)
-
-    def __enter__(self) -> Self:
-        """Enter cursor context."""
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit cursor context and close cursor."""
-        self.cursor.close()
+    def _translate_sql(self, query: str) -> tuple[str, int]:
+        return _format_to_named(query)
 
 
 class _OracleOperations(BaseDatabaseOperations):

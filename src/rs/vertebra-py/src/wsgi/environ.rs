@@ -108,8 +108,6 @@ pub struct WsgiServerConfig {
     pub server_port: u16,
     pub server_port_str: String,
     pub url_scheme: String,
-    pub remote_addr: Option<String>,
-    pub remote_port: Option<String>,
     server_name_py: pyo3::sync::PyOnceLock<GilSafePyString>,
     server_port_py: pyo3::sync::PyOnceLock<GilSafePyString>,
 }
@@ -122,8 +120,6 @@ impl std::fmt::Debug for WsgiServerConfig {
             .field("server_port", &self.server_port)
             .field("server_port_str", &self.server_port_str)
             .field("url_scheme", &self.url_scheme)
-            .field("remote_addr", &self.remote_addr)
-            .field("remote_port", &self.remote_port)
             .finish()
     }
 }
@@ -136,8 +132,6 @@ impl Clone for WsgiServerConfig {
             server_port: self.server_port,
             server_port_str: self.server_port_str.clone(),
             url_scheme: self.url_scheme.clone(),
-            remote_addr: self.remote_addr.clone(),
-            remote_port: self.remote_port.clone(),
             server_name_py: pyo3::sync::PyOnceLock::new(),
             server_port_py: pyo3::sync::PyOnceLock::new(),
         }
@@ -151,8 +145,6 @@ impl PartialEq for WsgiServerConfig {
             && self.server_port == other.server_port
             && self.server_port_str == other.server_port_str
             && self.url_scheme == other.url_scheme
-            && self.remote_addr == other.remote_addr
-            && self.remote_port == other.remote_port
     }
 }
 
@@ -175,22 +167,9 @@ impl WsgiServerConfig {
             server_port,
             server_port_str: server_port.to_string(),
             url_scheme: url_scheme.into(),
-            remote_addr: None,
-            remote_port: None,
             server_name_py: pyo3::sync::PyOnceLock::new(),
             server_port_py: pyo3::sync::PyOnceLock::new(),
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn with_remote(
-        mut self,
-        remote_addr: impl Into<String>,
-        remote_port: impl Into<String>,
-    ) -> Self {
-        self.remote_addr = Some(remote_addr.into());
-        self.remote_port = Some(remote_port.into());
-        self
     }
 
     #[inline]
@@ -348,14 +327,8 @@ impl WsgiEnviron {
             },
             "SERVER_NAME" => self.config.cached_server_name(py).into_any(),
             "SERVER_PORT" => self.config.cached_server_port(py).into_any(),
-            "REMOTE_ADDR" => match self.config.remote_addr.as_deref() {
-                Some(addr) => PyString::new(py, addr).into_any().unbind(),
-                None => pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind(),
-            },
-            "REMOTE_PORT" => match self.config.remote_port.as_deref() {
-                Some(port) => PyString::new(py, port).into_any().unbind(),
-                None => pyo3::intern!(py, "0").clone().into_any().unbind(),
-            },
+            "REMOTE_ADDR" => pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind(),
+            "REMOTE_PORT" => pyo3::intern!(py, "0").clone().into_any().unbind(),
             "SERVER_PROTOCOL" => {
                 let ver = self.batch.node(self.index).http_version();
                 if ver.starts_with("HTTP/") {

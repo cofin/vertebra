@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,28 +40,77 @@ __all__ = (
     "attach_state_channels",
     "attach_state_storage",
     "build_openapi_offload_spec",
+    "ensure_app_state",
     "extract_asgi_openapi_spec",
     "extract_asgi_static_mounts",
+    "get_state_item",
     "has_non_offloadable_asgi_middleware",
+    "join_mount_path",
+    "mount_has_wrapped_middleware",
     "mount_starlette_docs_routes",
     "offload_asgi_middlewares",
     "set_app_state_attr",
+    "set_state_item",
 )
 
-_OFFLOADABLE_MIDDLEWARE_NAMES: frozenset[str] = frozenset({"GZipMiddleware", "CORSMiddleware"})
 _STATIC_BLOCKING_MIDDLEWARE_NAMES: frozenset[str] = frozenset(
     {"SessionMiddleware", "AuthenticationMiddleware", "TrustedHostMiddleware"}
 )
 
 
-def _join_mount_prefix(prefix: str, path: str) -> str:
+def join_mount_path(prefix: str, path: str) -> str:
+    """Join a mount ``prefix`` and child route ``path`` without duplicate slashes."""
     clean_prefix = prefix.rstrip("/")
     clean_path = path if path.startswith("/") else f"/{path}"
     if not clean_prefix:
-        return clean_path or "/"
+        return clean_path
     if clean_path == "/":
         return clean_prefix or "/"
     return f"{clean_prefix}{clean_path}"
+
+
+def mount_has_wrapped_middleware(route: Any) -> bool:
+    """Return True when a Starlette or FastAPI ``Mount`` applies middleware around its sub-app."""
+    if getattr(route, "middleware", None):
+        return True
+    if hasattr(route, "_base_app"):
+        return getattr(route, "app", None) is not getattr(route, "_base_app", None)
+    return False
+
+
+def ensure_app_state(app: Any) -> Any:
+    """Return ``app.state``, initializing a ``SimpleNamespace`` when absent."""
+    state = getattr(app, "state", None)
+    if state is None:
+        state = SimpleNamespace()
+        with contextlib.suppress(AttributeError, TypeError):
+            app.state = state
+    return state
+
+
+def set_state_item(state: Any, key: str, value: Any) -> None:
+    """Store ``value`` under ``key`` on a mapping or attribute-based state container."""
+    if isinstance(state, dict):
+        state[key] = value
+        return
+    try:
+        setattr(state, key, value)
+    except (AttributeError, TypeError):
+        if hasattr(state, "__setitem__"):
+            state[key] = value
+
+
+def get_state_item(state: Any, key: str) -> Any:
+    """Read ``key`` from a mapping or attribute-based state container, returning ``None`` if missing."""
+    if state is None:
+        return None
+    if isinstance(state, dict):
+        return state.get(key)
+    if hasattr(state, key):
+        return getattr(state, key)
+    if hasattr(state, "get"):
+        return state.get(key)
+    return None
 
 
 def _has_static_blocking_middleware(middlewares: Any) -> bool:
@@ -71,22 +121,14 @@ def _has_static_blocking_middleware(middlewares: Any) -> bool:
     return False
 
 
-def _mount_has_wrapped_middleware(route: Any) -> bool:
-    if getattr(route, "middleware", None):
-        return True
-    if hasattr(route, "_base_app"):
-        return getattr(route, "app", None) is not getattr(route, "_base_app", None)
-    return False
-
-
 def _walk_asgi_static_mounts(routes: Any, *, prefix: str, out: list[StaticMountOffloadSpec]) -> None:
     for route in routes or ():
         if type(route).__name__ != "Mount":
             continue
-        if _mount_has_wrapped_middleware(route):
+        if mount_has_wrapped_middleware(route):
             continue
         route_path = str(getattr(route, "path", "") or "/")
-        full_prefix = _join_mount_prefix(prefix, route_path)
+        full_prefix = join_mount_path(prefix, route_path)
         mounted_app = getattr(route, "app", None)
         if mounted_app is not None and type(mounted_app).__name__ == "StaticFiles":
             directories: list[str] = []

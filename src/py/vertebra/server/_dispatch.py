@@ -71,6 +71,7 @@ from vertebra.framework.security import (
     PermissionDeniedError,
     Principal,
     SecurityContext,
+    collect_guard_security_keys,
 )
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
@@ -2277,24 +2278,6 @@ def _match_seed_annotation(
     return None, False
 
 
-def _collect_guard_security_keys(route_registry: DIRegistry) -> list[DependencyKey]:
-    """Return the non-seed security provider key invoked by Guard evaluation, if registered."""
-    providers = route_registry.providers
-    sec_prov = providers.get(SecurityContext)
-    if sec_prov is not None and not sec_prov.is_seed:
-        return [SecurityContext]
-    named_sec_prov = providers.get("security_context")
-    if named_sec_prov is not None and not named_sec_prov.is_seed:
-        return ["security_context"]
-    prin_prov = providers.get(Principal)
-    if prin_prov is not None and not prin_prov.is_seed:
-        return [Principal]
-    named_prin_prov = providers.get("principal")
-    if named_prin_prov is not None and not named_prin_prov.is_seed:
-        return ["principal"]
-    return []
-
-
 def _can_solve_subgraph_sync_fast(
     route_registry: DIRegistry,
     root_key: DependencyKey,
@@ -2803,7 +2786,7 @@ def _compile_security_guard_plan(
     di_keys: list[DependencyKey],
 ) -> _GuardPlan:
     """Pre-resolve which SecurityContext or Principal provider a Guard instance evaluates against."""
-    security_keys = _collect_guard_security_keys(route_registry) if route_registry is not None else []
+    security_keys = collect_guard_security_keys(route_registry.providers) if route_registry is not None else []
     security_ctx_key: DependencyKey | None = None
     principal_key: DependencyKey | None = None
     security_ctx_scope_index = -1
@@ -2901,7 +2884,7 @@ def _compile_callable_guard_plan(
         seed_kind = _guard_seed_kind(inner)
         if seed_kind is not None:
             if route_registry is not None and (seed_kind == "security_context" or seed_kind == "principal"):
-                for security_key in _collect_guard_security_keys(route_registry):
+                for security_key in collect_guard_security_keys(route_registry.providers):
                     security_plan = route_registry.get_plan(security_key)
                     is_async = is_async or security_plan.is_subgraph_async or security_plan.requires_thread
                     if security_key not in di_keys:

@@ -60,8 +60,7 @@ class _MsgspecJSONProviderMixin:
             return format_json(obj, indent=resolved_indent)
         sort_keys = bool(kwargs.get("sort_keys", self.sort_keys))
         if sort_keys:
-            sorted_out: str | bytes = encode_json_sorted(obj)
-            return sorted_out.decode("utf-8") if isinstance(sorted_out, bytes) else sorted_out
+            return encode_json_sorted(obj).decode("utf-8")
         return encode_json(obj)
 
     def loads(self, s: str | bytes, **kwargs: Any) -> Any:
@@ -77,10 +76,9 @@ class _MsgspecJSONProviderMixin:
         if is_compact is None:
             is_compact = not (bool(getattr(app, "debug", False)) or bool(getattr(app, "testing", False)))
         if not is_compact:
-            body: bytes | str = format_json(obj, indent=2).encode("utf-8")
+            body = format_json(obj, indent=2).encode("utf-8")
         elif self.sort_keys:
-            sorted_bytes: str | bytes = encode_json_sorted(obj)
-            body = sorted_bytes if isinstance(sorted_bytes, bytes) else sorted_bytes.encode("utf-8")
+            body = encode_json_sorted(obj)
         else:
             body = encode_json_bytes(obj)
         return app.response_class(body, mimetype=self.mimetype)

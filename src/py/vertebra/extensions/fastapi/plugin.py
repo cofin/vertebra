@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
+from vertebra.extensions._web.asgi_starlette import ensure_app_state, get_state_item, set_state_item
 from vertebra.extensions.fastapi.config import VertebraConfig
 from vertebra.extensions.fastapi.fastpath import (
     CompiledRoute,
@@ -243,10 +244,10 @@ class VertebraPlugin:
 
     def init_app(self, app: Any) -> Any:
         """Attach Vertebra state, lifespan wrapper, ASGI offload middleware, and fastpath to a FastAPI app."""
-        state = _ensure_app_state(app)
-        _set_state_item(state, "vertebra_config", self._config)
-        _set_state_item(state, "vertebra_plugin", self)
-        already_initialized = bool(_get_state_item(state, "_vertebra_initialized"))
+        state = ensure_app_state(app)
+        set_state_item(state, "vertebra_config", self._config)
+        set_state_item(state, "vertebra_plugin", self)
+        already_initialized = bool(get_state_item(state, "_vertebra_initialized"))
 
         if self._config.use_msgspec_json_response and hasattr(app, "router"):
             with contextlib.suppress(AttributeError, TypeError):
@@ -264,12 +265,12 @@ class VertebraPlugin:
         if self._config.webmcp_config is not None:
             mount_mcp_routes(app, webmcp_config=self._config.webmcp_config)
 
-        middleware_installed = bool(_get_state_item(state, "_vertebra_middleware_installed"))
+        middleware_installed = bool(get_state_item(state, "_vertebra_middleware_installed"))
         if not already_initialized:
             _wrap_lifespan_context(self, app)
             middleware_installed = _install_asgi_middleware(self, app)
-            _set_state_item(state, "_vertebra_middleware_installed", middleware_installed)
-            _set_state_item(state, "_vertebra_initialized", True)
+            set_state_item(state, "_vertebra_middleware_installed", middleware_installed)
+            set_state_item(state, "_vertebra_initialized", True)
 
         init_offload_cfg = msgspec.structs.replace(self._config, offload_openapi=False)
         self._offload_plan = offload_middlewares(
@@ -277,7 +278,7 @@ class VertebraPlugin:
             config=init_offload_cfg,
             strip_python_middleware=False,
         )
-        _set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
+        set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
         self._router_table = extract_routes(app)
         if self._config.enable_compiled_dependencies:
             self._compiled_routes = compile_fastpath_routes(app, router_table=self._router_table)
@@ -323,7 +324,7 @@ class VertebraPlugin:
                 app.openapi_schema = None
         self._finalized_app = app
         self._finalized_routes_sig = route_sig
-        state = _ensure_app_state(app)
+        state = ensure_app_state(app)
         had_cached_schema = getattr(app, "openapi_schema", None) is not None
         rust_active = is_rust_offload_active()
         self._offload_plan = offload_middlewares(
@@ -333,7 +334,7 @@ class VertebraPlugin:
         )
         if not had_cached_schema:
             self._generated_openapi_schema = getattr(app, "openapi_schema", None)
-        _set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
+        set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
 
         self._router_table = extract_routes(app)
         if self._config.enable_compiled_dependencies:
@@ -353,7 +354,7 @@ class VertebraPlugin:
             self._fastpath = bypass
             with contextlib.suppress(TypeError):
                 set_attached_fastpath(app, bypass)
-            if bool(_get_state_item(state, "_vertebra_middleware_installed")) and callable(app):
+            if bool(get_state_item(state, "_vertebra_middleware_installed")) and callable(app):
                 with contextlib.suppress(AttributeError, TypeError):
                     cast("Any", app).__vertebra_fastpath_attached__ = True
         else:
@@ -370,7 +371,7 @@ class VertebraPlugin:
 def enter_fastapi_server_lifespan(app: Any) -> Iterator[None]:
     """Finalize any registered VertebraPlugin on ``app`` before serving requests."""
     state = getattr(app, "state", None)
-    plugin = _get_state_item(state, "vertebra_plugin")
+    plugin = get_state_item(state, "vertebra_plugin")
     if isinstance(plugin, VertebraPlugin):
         with plugin.server_lifespan(app):
             yield
@@ -416,38 +417,6 @@ def _install_asgi_middleware(plugin: VertebraPlugin, app: Any) -> bool:
         return False
     add_middleware(FastAPIOffloadMiddleware, plugin=plugin, app_ref=app)
     return True
-
-
-def _ensure_app_state(app: Any) -> Any:
-    state = getattr(app, "state", None)
-    if state is None:
-        state = SimpleNamespace()
-        with contextlib.suppress(AttributeError, TypeError):
-            app.state = state
-    return state
-
-
-def _set_state_item(state: Any, key: str, value: Any) -> None:
-    if isinstance(state, dict):
-        state[key] = value
-        return
-    try:
-        setattr(state, key, value)
-    except (AttributeError, TypeError):
-        if hasattr(state, "__setitem__"):
-            state[key] = value
-
-
-def _get_state_item(state: Any, key: str) -> Any:
-    if state is None:
-        return None
-    if isinstance(state, dict):
-        return state.get(key)
-    if hasattr(state, key):
-        return getattr(state, key)
-    if hasattr(state, "get"):
-        return state.get(key)
-    return None
 
 
 def _mount_health_endpoint(app: Any, health_path: str) -> None:

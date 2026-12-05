@@ -84,34 +84,36 @@ class SecurityBridge:
         """Return the ``JWKSVerifier`` if configured."""
         return self._jwks
 
+    def _verify_jwt_header(self, auth_header: Any, django_http: Any) -> tuple[AuthenticatedPrincipal | None, Any]:
+        """Verify an Authorization header against the configured JWT guard."""
+        if self._jwt is None:
+            return None, None
+        try:
+            principal = self._jwt.verify_header(auth_header)
+        except ValueError:
+            if self._jwks is None:
+                return None, django_http.JsonResponse({"detail": "Invalid token"}, status=401)
+            return None, None
+        return principal, None
+
     def _authenticate_sync(self, auth_header: Any, django_http: Any) -> tuple[AuthenticatedPrincipal | None, Any]:
         """Verify an Authorization header synchronously against configured JWT and JWKS verifiers."""
         if self._jwt is None and self._jwks is None:
             return None, None
-        jwt_invalid = False
-        if self._jwt is not None:
-            try:
-                principal = self._jwt.verify_header(auth_header)
-            except ValueError:
-                if self._jwks is None:
-                    return None, django_http.JsonResponse({"detail": "Invalid token"}, status=401)
-                jwt_invalid = True
-            else:
-                if principal is not None:
-                    return principal, None
+        principal, error_response = self._verify_jwt_header(auth_header, django_http)
+        if principal is not None or error_response is not None:
+            return principal, error_response
         if self._jwks is not None:
             try:
                 token = _extract_bearer_token(auth_header)
                 if token is None:
                     return None, django_http.JsonResponse({"detail": "Authentication required"}, status=401)
-                principal = self._jwks.verify_token_sync(token)
-                return principal, None
+                return self._jwks.verify_token_sync(token), None
             except JWKSUnavailableError:
                 return None, django_http.JsonResponse({"detail": "Authentication service unavailable"}, status=503)
             except ValueError:
                 return None, django_http.JsonResponse({"detail": "Invalid token"}, status=401)
-        detail = "Invalid token" if jwt_invalid else "Authentication required"
-        return None, django_http.JsonResponse({"detail": detail}, status=401)
+        return None, django_http.JsonResponse({"detail": "Authentication required"}, status=401)
 
     async def _authenticate_async(
         self, auth_header: Any, django_http: Any
@@ -119,17 +121,9 @@ class SecurityBridge:
         """Verify an Authorization header asynchronously against configured JWT and JWKS verifiers."""
         if self._jwt is None and self._jwks is None:
             return None, None
-        jwt_invalid = False
-        if self._jwt is not None:
-            try:
-                principal = self._jwt.verify_header(auth_header)
-            except ValueError:
-                if self._jwks is None:
-                    return None, django_http.JsonResponse({"detail": "Invalid token"}, status=401)
-                jwt_invalid = True
-            else:
-                if principal is not None:
-                    return principal, None
+        principal, error_response = self._verify_jwt_header(auth_header, django_http)
+        if principal is not None or error_response is not None:
+            return principal, error_response
         if self._jwks is not None:
             try:
                 principal = await self._jwks.verify_header(auth_header)
@@ -140,8 +134,7 @@ class SecurityBridge:
             if principal is None:
                 return None, django_http.JsonResponse({"detail": "Authentication required"}, status=401)
             return principal, None
-        detail = "Invalid token" if jwt_invalid else "Authentication required"
-        return None, django_http.JsonResponse({"detail": detail}, status=401)
+        return None, django_http.JsonResponse({"detail": "Authentication required"}, status=401)
 
     def create_middleware(self, get_response: Callable[[Any], Any]) -> Callable[[Any], Any]:
         """Build a Django sync or async middleware enforcing rate limits and Bearer JWT/JWKS verification."""

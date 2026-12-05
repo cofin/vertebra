@@ -100,27 +100,20 @@ def apply_drf_acceleration(settings: Any) -> bool:
         return False
 
     updated = False
-    renderers = list(drf_cfg.get("DEFAULT_RENDERER_CLASSES") or (_DEFAULT_DRF_JSON_RENDERER,))
-    if _RENDERER_IMPORT_PATH not in renderers:
-        replaced = [_RENDERER_IMPORT_PATH if r == _DEFAULT_DRF_JSON_RENDERER else r for r in renderers]
-        if _RENDERER_IMPORT_PATH not in replaced:
-            replaced.insert(0, _RENDERER_IMPORT_PATH)
-        drf_cfg["DEFAULT_RENDERER_CLASSES"] = (
+    for setting_key, default_path, target_path in (
+        ("DEFAULT_RENDERER_CLASSES", _DEFAULT_DRF_JSON_RENDERER, _RENDERER_IMPORT_PATH),
+        ("DEFAULT_PARSER_CLASSES", _DEFAULT_DRF_JSON_PARSER, _PARSER_IMPORT_PATH),
+    ):
+        entries = list(drf_cfg.get(setting_key) or (default_path,))
+        if target_path in entries:
+            continue
+        replaced = [target_path if item == default_path else item for item in entries]
+        if target_path not in replaced:
+            replaced.insert(0, target_path)
+        drf_cfg[setting_key] = (
             tuple(replaced)
-            if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("DEFAULT_RENDERER_CLASSES"), tuple)
+            if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get(setting_key), tuple)
             else replaced
-        )
-        updated = True
-
-    parsers = list(drf_cfg.get("DEFAULT_PARSER_CLASSES") or (_DEFAULT_DRF_JSON_PARSER,))
-    if _PARSER_IMPORT_PATH not in parsers:
-        replaced_p = [_PARSER_IMPORT_PATH if p == _DEFAULT_DRF_JSON_PARSER else p for p in parsers]
-        if _PARSER_IMPORT_PATH not in replaced_p:
-            replaced_p.insert(0, _PARSER_IMPORT_PATH)
-        drf_cfg["DEFAULT_PARSER_CLASSES"] = (
-            tuple(replaced_p)
-            if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("DEFAULT_PARSER_CLASSES"), tuple)
-            else replaced_p
         )
         updated = True
 
