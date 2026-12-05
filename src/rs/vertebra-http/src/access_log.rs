@@ -200,10 +200,10 @@ impl AccessLogger {
         for token in tokens {
             match token {
                 LogToken::Literal(lit) => out.push_str(lit),
-                LogToken::RemoteAddr => out.push_str(entry.remote_addr),
-                LogToken::Method => out.push_str(entry.method),
-                LogToken::Path => out.push_str(entry.path),
-                LogToken::Protocol => out.push_str(entry.protocol),
+                LogToken::RemoteAddr => push_token_escaped(&mut out, entry.remote_addr),
+                LogToken::Method => push_token_escaped(&mut out, entry.method),
+                LogToken::Path => push_token_escaped(&mut out, entry.path),
+                LogToken::Protocol => push_token_escaped(&mut out, entry.protocol),
                 LogToken::Status => {
                     let _ = write!(out, "{}", entry.status);
                 }
@@ -213,8 +213,8 @@ impl AccessLogger {
                 LogToken::DurationMicros => {
                     let _ = write!(out, "{}", entry.duration_micros);
                 }
-                LogToken::Referer => out.push_str(entry.referer),
-                LogToken::UserAgent => out.push_str(entry.user_agent),
+                LogToken::Referer => push_token_escaped(&mut out, entry.referer),
+                LogToken::UserAgent => push_token_escaped(&mut out, entry.user_agent),
             }
         }
         out
@@ -244,6 +244,34 @@ fn push_tty_duration(out: &mut String, duration_micros: u64) {
         let _ = write!(out, "{:.1}ms", duration_micros as f64 / 1_000.0);
     } else {
         let _ = write!(out, "{:.2}s", duration_micros as f64 / 1_000_000.0);
+    }
+}
+
+#[inline]
+fn needs_token_escape(b: u8) -> bool {
+    b < 0x20 || b == 0x7f || b == b'"' || b == b'\\'
+}
+
+/// Append a request-supplied field to a token-formatted log line, escaping ASCII control
+/// characters (`0x00..=0x1f`, `0x7f`), `"`, and `\`. Clean inputs are copied directly without
+/// extra allocation.
+fn push_token_escaped(out: &mut String, value: &str) {
+    if !value.bytes().any(needs_token_escape) {
+        out.push_str(value);
+        return;
+    }
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
     }
 }
 
@@ -583,5 +611,26 @@ mod tests {
         assert_eq!(parsed["path"], "/search?q=\"a\\b\"\n\t\x00\x1b");
         assert_eq!(parsed["referer"], "https://ref.test/x'y\"z\\");
         assert_eq!(parsed["user_agent"], "agent\x08\x0c\r\n/1.0");
+    }
+
+    #[test]
+    fn token_escaping_neutralizes_control_chars_quotes_and_backslashes() {
+        let logger = AccessLogger::with_writer(AccessLogFormat::Combined, io::sink());
+        let entry = AccessLogEntry {
+            remote_addr: "192.0.2.10",
+            method: "GET",
+            path: "/a\"b\\c\r\n\x00\x1b\x7f",
+            protocol: "HTTP/1.1",
+            status: 200,
+            response_bytes: 12,
+            duration_micros: 5,
+            referer: "https://ref.test/\"x\"",
+            user_agent: "ua\tline\nbreak",
+        };
+        let line = logger.format_entry(&entry);
+        assert!(!line.contains('\r') && !line.contains('\n'));
+        assert!(line.contains(r#"/a\"b\\c\r\n\x00\x1b\x7f"#), "{line:?}");
+        assert!(line.contains(r#"https://ref.test/\"x\""#), "{line:?}");
+        assert!(line.contains(r#"ua\tline\nbreak"#), "{line:?}");
     }
 }

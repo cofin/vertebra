@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 import anyio
 import msgspec
 
+from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.runtime import ConfirmationGate
@@ -55,6 +56,7 @@ _ACTIVE_DISPATCHES: set[str] = set()
 _ACTIVE_DISPATCH_LOCK = threading.Lock()
 _LOGGER = logging.getLogger(__name__)
 _PLAN_DOCUMENT_FIELDS = ("plan", "action_versions")
+_TERMINAL_WORKFLOW_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
 class WorkflowStepResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -306,6 +308,11 @@ class WorkflowStep(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     condition: Callable[[WorkflowContext], bool] | None = None
     """Optional predicate evaluated before execution; skips the step when `False`."""
 
+    def __post_init__(self) -> None:
+        """Validate optional step timeout."""
+        if self.timeout_seconds is not None:
+            require_positive_finite(self.timeout_seconds, "WorkflowStep.timeout_seconds")
+
 
 class WorkflowLiveState(LiveState):
     """Reactive server-client synchronized state for a workflow run."""
@@ -427,24 +434,49 @@ class WorkflowEngine:
         live_room: LiveStateRoom | None = None,
         plan_live_room: Callable[[str, str], LiveStateRoom | None] | None = None,
         max_concurrent_steps: int = 16,
+        run_timeout_seconds: float | None = None,
+        watchdog_interval: float | None = None,
+        store_ttl_seconds: int | None = None,
     ) -> None:
-        """Configure telemetry, live publication, and plan step concurrency.
+        """Configure telemetry, live publication, timeouts, retention, and plan step concurrency.
 
         Args:
             telemetry: Recorder for workflow and plan step spans.
             live_room: Room that receives `run` and `resume_run` progress.
             plan_live_room: Resolver from `(owner_id, run_id)` to the room for a plan run.
             max_concurrent_steps: Most plan steps one round reserves and dispatches together.
+            run_timeout_seconds: Optional overall workflow run timeout used to compute default store TTL.
+            watchdog_interval: Optional watchdog interval in seconds used to compute default store TTL.
+            store_ttl_seconds: Explicit checkpoint store retention in seconds, or ``None`` to derive from
+                ``run_timeout_seconds`` and ``watchdog_interval`` with a 24-hour minimum.
 
         Raises:
-            ValueError: If `max_concurrent_steps` is less than 1.
+            ValueError: If any numeric limit or timing option is a ``bool``, non-finite, or not positive.
         """
-        if max_concurrent_steps < 1:
-            raise ValueError("max_concurrent_steps must be at least 1")
+        validated_concurrency = require_positive_int(max_concurrent_steps, "max_concurrent_steps")
+        validated_run_timeout = (
+            require_positive_finite(run_timeout_seconds, "run_timeout_seconds")
+            if run_timeout_seconds is not None
+            else None
+        )
+        validated_watchdog = (
+            require_positive_finite(watchdog_interval, "watchdog_interval") if watchdog_interval is not None else None
+        )
+        resolved_store_ttl = (
+            require_positive_int(store_ttl_seconds, "store_ttl_seconds")
+            if store_ttl_seconds is not None
+            else max(
+                86_400,
+                math.ceil(validated_run_timeout or 0) + max(3600, math.ceil((validated_watchdog or 0) * 4)),
+            )
+        )
         self.telemetry = telemetry
         self.live_room = live_room
         self.plan_live_room = plan_live_room
-        self.max_concurrent_steps = max_concurrent_steps
+        self.max_concurrent_steps = validated_concurrency
+        self.run_timeout_seconds = validated_run_timeout
+        self.watchdog_interval = validated_watchdog
+        self.store_ttl_seconds = resolved_store_ttl
         self._plan_notification_locks = SyncLoopShardedResource(anyio.Lock)
 
     def to_checkpoint(self, ctx: WorkflowContext, status: str = "running") -> WorkflowCheckpoint:
@@ -491,6 +523,8 @@ class WorkflowEngine:
             failed_nodes=set(checkpoint.failed_nodes),
             skipped_nodes=set(checkpoint.skipped_nodes),
         )
+        if checkpoint.status in _TERMINAL_WORKFLOW_STATUSES:
+            return ctx
         return await self._execute_waves(workflow, waves, ctx)
 
     async def run_plan(
@@ -862,6 +896,8 @@ class _PlanRun:
         limit = self.engine.max_concurrent_steps
         while True:
             _, current = self._head or await self.load(run_id)
+            if current.status in _TERMINAL_WORKFLOW_STATUSES:
+                return current
             self.context.cancellation_token.raise_if_cancelled()
             completed = set(current.completed_nodes)
             finished = completed | set(current.failed_nodes) | set(current.skipped_nodes)
@@ -1001,9 +1037,10 @@ class _PlanRun:
             metadata={**self.context.metadata, "idempotency_key": key},
         )
         await action.tool.authorize(call_context)
-        timeout = action.tool.timeout_seconds if action.tool.timeout_seconds is not None else _DEFAULT_ACTION_TIMEOUT
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("Workflow action timeout must be positive and finite")
+        timeout = require_positive_finite(
+            action.tool.timeout_seconds if action.tool.timeout_seconds is not None else _DEFAULT_ACTION_TIMEOUT,
+            "Workflow action timeout",
+        )
 
         reservation: WorkflowReservation | None = WorkflowReservation(
             idempotency_key=key,

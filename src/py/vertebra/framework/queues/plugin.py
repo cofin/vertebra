@@ -89,8 +89,8 @@ class QueuePlugin(InitPlugin):
             ImproperConfigurationError: If this plugin already bound its service to another application.
         """
         if self._service.di_registry is None:
-            self._service.bind_di(app.di_registry, app.app_di_context)
-            self._bound_registry = app.di_registry
-        elif self._bound_registry is not None and self._bound_registry is not app.di_registry:
+            self._service.bind_di(app.dependency_registry, app.dependency_context)
+            self._bound_registry = app.dependency_registry
+        elif self._bound_registry is not None and self._bound_registry is not app.dependency_registry:
             msg = "QueuePlugin instance is already bound to another application; create one plugin per application"
             raise ImproperConfigurationError(msg)

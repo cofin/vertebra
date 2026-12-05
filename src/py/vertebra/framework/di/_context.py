@@ -1,4 +1,4 @@
-"""Runtime DI v3 context with fast sync resolution, free-threaded safety, and LIFO teardown."""
+"""Runtime DI v3 context with fast sync resolution, lazy atomic seeding, free-threaded safety, and LIFO teardown."""
 
 from __future__ import annotations
 
@@ -6,21 +6,34 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import inspect
 import threading
 import weakref
-from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Generator, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
-from vertebra.framework.di._core import DependencyKey, DIError, DIRegistrationError, DIScopeError
-from vertebra.framework.di._registry import DIRegistry, ProviderPlan
+from vertebra.framework import params as params_module
+from vertebra.framework.di._core import (
+    DependencyKey,
+    DIContextClosedError,
+    DIException,
+    DIRegistrationError,
+    DIScopeError,
+    MissingProviderError,
+    MissingSeedError,
+    ScopeMismatchError,
+    format_dependency_key,
+    unwrap_optional_type,
+)
+from vertebra.framework.di._registry import DIRegistry, ProviderPlan, _match_seed_key
 
 if TYPE_CHECKING:
     from vertebra.framework.params import ParamKey
 
-__all__ = ("DIContext",)
+__all__ = ("DIContext", "PreparedDIContext")
 
 _CELL_UNSET: Final[int] = 0
 _CELL_RESOLVING: Final[int] = 1
@@ -35,9 +48,13 @@ class _TeardownEntry(msgspec.Struct, frozen=True, gc=False):
     """Immutable descriptor for one entered sync or async generator in a LIFO teardown stack."""
 
     generator: Any
+    """Active sync or async generator object."""
     is_async: bool
+    """True for an async generator, False for a synchronous generator."""
     sync_to_thread: bool = False
+    """True when the synchronous generator was entered on a worker thread."""
     context: contextvars.Context | None = None
+    """Optional copied ``contextvars.Context`` captured for threaded teardown."""
 
 
 class _ProviderCell:
@@ -155,13 +172,76 @@ class _ProviderCell:
                 waiter_loop.call_soon_threadsafe(waiter_event.set)
 
 
+class PreparedDIContext:
+    """Pre-validated factory spawning ``DIContext`` instances with zero repeated scope validation."""
+
+    __slots__ = ("_default_parent", "_registry", "_scope", "_scope_index")
+
+    def __init__(
+        self,
+        registry: DIRegistry,
+        scope: str | None = None,
+        parent: DIContext | None = None,
+    ) -> None:
+        """Freeze ``registry`` if needed and precompute the validated scope index."""
+        if not registry.is_frozen:
+            registry.freeze()
+        resolved_scope = _infer_scope(registry, scope, parent)
+        scope_index = registry.validate_scope(
+            resolved_scope,
+            parent_scope=parent.scope if parent is not None else None,
+        )
+        self._registry: DIRegistry = registry
+        self._scope: str = resolved_scope
+        self._scope_index: int = scope_index
+        self._default_parent: DIContext | None = parent
+
+    @property
+    def registry(self) -> DIRegistry:
+        """Return the frozen ``DIRegistry`` bound to this factory."""
+        return self._registry
+
+    @property
+    def scope(self) -> str:
+        """Return the resolved scope name created by this factory."""
+        return self._scope
+
+    @property
+    def scope_index(self) -> int:
+        """Return the pre-validated numeric scope index."""
+        return self._scope_index
+
+    def create(
+        self,
+        parent: DIContext | None = None,
+        seeds: Mapping[DependencyKey, Any] | None = None,
+        *,
+        request_params: Mapping[ParamKey, Any] | None = None,
+        allow_lazy_seeds: bool = False,
+    ) -> DIContext:
+        """Instantiate a fresh ``DIContext`` bound to this factory's registry and scope."""
+        effective_parent = parent if parent is not None else self._default_parent
+        use_prevalidated = effective_parent is self._default_parent and not seeds
+        return DIContext(
+            self._registry,
+            self._scope,
+            parent=effective_parent,
+            seeds=seeds,
+            request_params=request_params,
+            scope_index=self._scope_index if use_prevalidated else None,
+            allow_lazy_seeds=allow_lazy_seeds,
+        )
+
+
 class DIContext:
     """Scoped runtime container resolving compiled ``DIRegistry`` plans with LIFO generator teardown."""
 
     __slots__ = (
         "_cells",
         "_closed",
+        "_declared_seeds",
         "_lock",
+        "_missing_seeds",
         "_parent",
         "_registry",
         "_request_params",
@@ -175,35 +255,49 @@ class DIContext:
     def __init__(
         self,
         registry: DIRegistry,
-        scope: str,
-        *,
+        scope: str | None = None,
         parent: DIContext | None = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
+        *,
         request_params: Mapping[ParamKey, Any] | None = None,
         scope_index: int | None = None,
+        allow_lazy_seeds: bool = False,
     ) -> None:
-        """Initialize a scoped runtime context backed by a frozen ``DIRegistry``."""
+        """Initialize a scoped runtime context, auto-freezing ``registry`` and inferring ``scope`` when omitted."""
         if not registry.is_frozen:
-            msg = "DIRegistry must be frozen before creating a DIContext"
-            raise DIRegistrationError(msg)
-        if parent is not None and parent._closed:
-            msg = f"Cannot create child scope {scope!r} from closed parent scope {parent._scope!r}"
-            raise DIScopeError(msg)
+            registry.freeze()
+        resolved_scope = _infer_scope(registry, scope, parent)
+        if parent is not None:
+            if parent._closed:
+                msg = f"Cannot create child scope {resolved_scope!r} from closed parent scope {parent._scope!r}"
+                raise DIContextClosedError(msg)
+            if parent._missing_seeds and not allow_lazy_seeds:
+                raise MissingSeedError(tuple(parent._missing_seeds), scope=parent._scope)
 
         seed_dict: dict[DependencyKey, Any] = dict(seeds) if seeds else _EMPTY_SEEDS_MAP
         if scope_index is None:
             resolved_index = registry.validate_scope(
-                scope,
+                resolved_scope,
                 parent_scope=parent._scope if parent is not None else None,
                 seed_keys=seed_dict.keys() if seed_dict else (),
             )
         else:
             resolved_index = scope_index
 
+        declared_seeds = registry.scope_seeds(resolved_index)
+        if declared_seeds:
+            missing_seeds: set[DependencyKey] = {key for key in declared_seeds if key not in seed_dict}
+            if missing_seeds and not allow_lazy_seeds:
+                raise MissingSeedError(tuple(missing_seeds), scope=resolved_scope)
+        else:
+            missing_seeds = set()
+
         self._registry: DIRegistry = registry
-        self._scope: str = scope
+        self._scope: str = resolved_scope
         self._scope_index: int = resolved_index
         self._parent: DIContext | None = parent
+        self._declared_seeds: frozenset[DependencyKey] = declared_seeds
+        self._missing_seeds: set[DependencyKey] = missing_seeds
         self._seeds: dict[DependencyKey, Any] = seed_dict
         self._seeds_view: MappingProxyType[DependencyKey, Any] = (
             MappingProxyType(seed_dict) if seed_dict is not _EMPTY_SEEDS_MAP else _EMPTY_SEEDS_VIEW
@@ -239,6 +333,83 @@ class DIContext:
         """Return a read-only view of seeds supplied directly to this context."""
         return self._seeds_view
 
+    @property
+    def closed(self) -> bool:
+        """Return True once this context has been closed."""
+        return self._closed
+
+    @property
+    def missing_seeds(self) -> frozenset[DependencyKey]:
+        """Return declared seed keys for this scope that have not yet been supplied."""
+        return frozenset(self._missing_seeds)
+
+    def seed(self, seeds: Mapping[DependencyKey, Any]) -> None:
+        """Atomically supply lazy seed values declared for this context's scope.
+
+        Validates every key before mutating state so undeclared or duplicate seeds leave the context unchanged.
+        """
+        with self._lock:
+            if self._closed:
+                msg = f"Cannot seed closed DIContext for scope {self._scope!r}"
+                raise DIContextClosedError(msg)
+            for key in seeds:
+                if key not in self._declared_seeds:
+                    msg = f"Seed {format_dependency_key(key)} is not declared for scope {self._scope!r}"
+                    raise DIRegistrationError(msg)
+                if key in self._seeds:
+                    msg = f"Seed {format_dependency_key(key)} is already seeded in scope {self._scope!r}"
+                    raise DIRegistrationError(msg)
+            if not seeds:
+                return
+            if self._seeds is _EMPTY_SEEDS_MAP:
+                self._seeds = dict(seeds)
+                self._seeds_view = MappingProxyType(self._seeds)
+            else:
+                self._seeds.update(seeds)
+            self._missing_seeds.difference_update(seeds.keys())
+
+    def update_request_params(self, params: Mapping[ParamKey, Any]) -> None:
+        """Merge additional validated request parameters into this context after deferred extraction."""
+        if not params:
+            return
+        with self._lock:
+            if self._closed:
+                msg = f"Cannot update request parameters on closed DIContext for scope {self._scope!r}"
+                raise DIContextClosedError(msg)
+            if not self._request_params:
+                self._request_params = dict(params)
+            elif isinstance(self._request_params, dict):
+                self._request_params.update(params)
+            else:
+                merged = dict(self._request_params)
+                merged.update(params)
+                self._request_params = merged
+
+    def enter_nested(
+        self,
+        registry: DIRegistry | None = None,
+        scope: str | None = None,
+        seeds: Mapping[DependencyKey, Any] | None = None,
+        *,
+        request_params: Mapping[ParamKey, Any] | None = None,
+        allow_lazy_seeds: bool = False,
+    ) -> DIContext:
+        """Create a child ``DIContext`` nested under this context."""
+        if self._closed:
+            msg = f"Cannot enter nested scope from closed DIContext for scope {self._scope!r}"
+            raise DIContextClosedError(msg)
+        if self._missing_seeds and not allow_lazy_seeds:
+            raise MissingSeedError(tuple(self._missing_seeds), scope=self._scope)
+        target_registry = registry if registry is not None else self._registry
+        return DIContext(
+            target_registry,
+            scope,
+            parent=self,
+            seeds=seeds,
+            request_params=request_params,
+            allow_lazy_seeds=allow_lazy_seeds,
+        )
+
     @staticmethod
     def solve_sync_fast(
         registry: DIRegistry,
@@ -254,38 +425,40 @@ class DIContext:
         plan = registry.get_plan(key)
         if plan.scope_index > scope_index:
             msg = (
-                f"Dependency {_format_key(key)} belongs to narrower scope {plan.provider.scope!r} "
+                f"Dependency {format_dependency_key(key)} belongs to narrower scope {plan.provider.scope!r} "
                 f"and cannot be resolved in scope index {scope_index}"
             )
-            raise DIScopeError(msg)
+            raise ScopeMismatchError(msg)
 
         if plan.scope_index < scope_index:
             if parent is None:
-                msg = f"Dependency {_format_key(key)} requires outer scope {plan.provider.scope!r} which is not entered"
-                raise DIScopeError(msg)
+                msg = (
+                    f"Dependency {format_dependency_key(key)} requires outer scope "
+                    f"{plan.provider.scope!r} which is not entered"
+                )
+                raise ScopeMismatchError(msg)
             return parent.solve_sync(key)
 
         provider = plan.provider
         if provider.is_seed:
             if seeds is not None and key in seeds:
                 return seeds[key]
-            msg = f"Seed {_format_key(key)} was not provided for scope {provider.scope!r}"
-            raise DIScopeError(msg)
+            raise MissingSeedError(key, scope=provider.scope)
 
         if plan.is_subgraph_async:
-            msg = f"Cannot resolve async dependency {_format_key(key)} synchronously"
+            msg = f"Cannot resolve async dependency {format_dependency_key(key)} synchronously"
             raise DIScopeError(msg)
         if provider.is_generator or provider.is_async_generator:
-            msg = f"Cannot resolve generator dependency {_format_key(key)} via solve_sync_fast"
+            msg = f"Cannot resolve generator dependency {format_dependency_key(key)} via solve_sync_fast"
             raise DIScopeError(msg)
 
-        if provider.use_cache and local_cache is not None and key in local_cache:
+        if local_cache is not None and key in local_cache:
             return local_cache[key]
 
-        dep = provider.dependency
+        dep = provider.fn
         if dep is None:
-            msg = f"Provider {_format_key(key)} has no callable dependency"
-            raise DIError(msg)
+            msg = f"Provider {format_dependency_key(key)} has no callable fn"
+            raise DIException(msg)
 
         if not (plan.dep_params or plan.seed_params or plan.request_params or plan.default_params):
             result = dep()
@@ -330,12 +503,12 @@ class DIContext:
                     else:
                         msg = (
                             f"Missing request parameter {param_key!r} for provider "
-                            f"{_format_key(key)} parameter {decl.param_name!r}"
+                            f"{format_dependency_key(key)} parameter {decl.param_name!r}"
                         )
                         raise DIScopeError(msg)
             result = dep(**kwargs)
 
-        if provider.use_cache and local_cache is not None:
+        if local_cache is not None:
             local_cache[key] = result
         return result
 
@@ -348,11 +521,49 @@ class DIContext:
             ctx = ctx._parent
         return False
 
+    def has_solved(self, key: DependencyKey) -> bool:
+        """Return True if ``key`` is already seeded or cached in this context or any enclosing parent."""
+        if self._closed:
+            return False
+        ctx: DIContext | None = self
+        while ctx is not None:
+            if ctx._closed:
+                return False
+            if key in ctx._seeds:
+                return True
+            cell = ctx._cells.get(key)
+            if cell is not None and cell._state == _CELL_READY:
+                return True
+            ctx = ctx._parent
+        return False
+
+    def get(self, key: DependencyKey, default: Any = _MISSING) -> Any:
+        """Synchronously return an already-solved or seeded value without invoking providers."""
+        if self._closed:
+            msg = (
+                f"Cannot inspect dependency {format_dependency_key(key)} in closed DIContext for scope {self._scope!r}"
+            )
+            raise DIContextClosedError(msg)
+        ctx: DIContext | None = self
+        while ctx is not None:
+            if ctx._closed:
+                msg = f"Owning scope {ctx._scope!r} for dependency {format_dependency_key(key)} is closed"
+                raise DIContextClosedError(msg)
+            if key in ctx._seeds:
+                return ctx._seeds[key]
+            cell = ctx._cells.get(key)
+            if cell is not None and cell._state == _CELL_READY:
+                return cell._value
+            ctx = ctx._parent
+        if default is not _MISSING:
+            return default
+        raise KeyError(key)
+
     def rebind_registry(self, registry: DIRegistry) -> None:
         """Rebind this context to a compatible frozen registry while preserving cache and teardowns."""
         if self._closed:
             msg = f"Cannot rebind registry on closed DIContext for scope {self._scope!r}"
-            raise DIScopeError(msg)
+            raise DIContextClosedError(msg)
         if not registry.is_frozen:
             msg = "DIRegistry must be frozen before rebinding a DIContext"
             raise DIRegistrationError(msg)
@@ -360,20 +571,25 @@ class DIContext:
         with self._lock:
             if self._closed:
                 msg = f"Cannot rebind registry on closed DIContext for scope {self._scope!r}"
-                raise DIScopeError(msg)
+                raise DIContextClosedError(msg)
             registry.check_divergence(self._registry, shared_scopes=(self._scope,))
             new_scope_index = registry.validate_scope(
                 self._scope,
                 parent_scope=self._parent._scope if self._parent is not None else None,
             )
+            new_declared = registry.scope_seeds(new_scope_index)
             self._registry = registry
             self._scope_index = new_scope_index
+            self._declared_seeds = new_declared
+            self._missing_seeds = {key for key in new_declared if key not in self._seeds}
 
     def solve_sync(self, key: DependencyKey) -> Any:
         """Resolve ``key`` synchronously within this context or its owning enclosing scope."""
         if self._closed:
-            msg = f"Cannot resolve dependency {_format_key(key)} in closed DIContext for scope {self._scope!r}"
-            raise DIScopeError(msg)
+            msg = (
+                f"Cannot resolve dependency {format_dependency_key(key)} in closed DIContext for scope {self._scope!r}"
+            )
+            raise DIContextClosedError(msg)
         registry = self._registry
         plan = registry.get_plan(key)
         return self._resolve_plan_sync(plan, registry)
@@ -381,21 +597,162 @@ class DIContext:
     async def solve(self, key: DependencyKey) -> Any:
         """Resolve ``key`` asynchronously within this context or its owning enclosing scope."""
         if self._closed:
-            msg = f"Cannot resolve dependency {_format_key(key)} in closed DIContext for scope {self._scope!r}"
-            raise DIScopeError(msg)
+            msg = (
+                f"Cannot resolve dependency {format_dependency_key(key)} in closed DIContext for scope {self._scope!r}"
+            )
+            raise DIContextClosedError(msg)
         registry = self._registry
         plan = registry.get_plan(key)
         return await self._resolve_plan_async(plan, registry)
 
-    async def solve_many(self, keys: Sequence[DependencyKey]) -> tuple[Any, ...]:
-        """Resolve a sequence of dependency keys asynchronously in deterministic order."""
+    async def solve_many(self, *keys: DependencyKey) -> tuple[Any, ...]:
+        """Resolve zero or more dependency keys asynchronously in argument order."""
         if self._closed:
             msg = f"Cannot resolve dependencies in closed DIContext for scope {self._scope!r}"
-            raise DIScopeError(msg)
+            raise DIContextClosedError(msg)
+        if not keys:
+            return ()
         results: list[Any] = []
         for key in keys:
             results.append(await self.solve(key))
         return tuple(results)
+
+    async def solve_arguments(
+        self,
+        fn: Callable[..., Any],
+        *,
+        supplied: Collection[str] = (),
+    ) -> dict[str, Any]:
+        """Resolve keyword arguments required by ``fn``, skipping parameter names in ``supplied``."""
+        if self._closed:
+            msg = f"Cannot resolve arguments in closed DIContext for scope {self._scope!r}"
+            raise DIContextClosedError(msg)
+        supplied_set = frozenset(supplied)
+        registry = self._registry
+        bindings = registry.resolve_callable_bindings(fn)
+        fn_label = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", repr(fn))
+        resolved: dict[str, Any] = {}
+
+        for binding in bindings:
+            if binding.is_variadic or binding.name in supplied_set:
+                continue
+            unwrapped = unwrap_optional_type(binding.annotation)
+            allows_none = unwrapped is not binding.annotation or binding.annotation is type(None)
+            if unwrapped is DIContext:
+                resolved[binding.name] = self
+                continue
+            if binding.marker is not None:
+                dep_key = binding.dependency_key
+                if dep_key is None:
+                    if binding.has_default:
+                        continue
+                    msg = (
+                        f"Callable {fn_label!r} parameter {binding.name!r} "
+                        "declares a TypeDependency marker without a concrete type annotation"
+                    )
+                    raise DIRegistrationError(msg)
+                if dep_key in registry.providers:
+                    plan = registry.get_plan(dep_key)
+                    if plan.provider.is_seed and not self.has_seed(dep_key):
+                        if binding.has_default:
+                            continue
+                        if allows_none:
+                            resolved[binding.name] = None
+                            continue
+                    resolved[binding.name] = await self.solve(dep_key)
+                elif binding.has_default:
+                    continue
+                else:
+                    raise MissingProviderError(dep_key, consumer=f"{fn_label} parameter {binding.name!r}")
+                continue
+
+            seed_key = _match_seed_key(binding.annotation, registry.providers)
+            if seed_key is not None:
+                if self.has_seed(seed_key):
+                    resolved[binding.name] = await self.solve(seed_key)
+                elif binding.has_default:
+                    continue
+                elif allows_none:
+                    resolved[binding.name] = None
+                else:
+                    seed_plan = registry.get_plan(seed_key)
+                    owner = self._find_scope_owner(seed_plan.scope_index, seed_key)
+                    raise MissingSeedError(seed_key, scope=owner._scope)
+                continue
+
+            decl = params_module.extract_param_declaration(
+                binding.name,
+                binding.raw_annotation,
+                has_default=binding.has_default,
+                default=binding.default,
+                default_factory=binding.default_factory,
+                require_explicit_marker=True,
+            )
+            if decl is not None:
+                found = self._lookup_request_param(decl.param_key)
+                if found is not _MISSING:
+                    resolved[binding.name] = found
+                elif decl.has_default:
+                    if decl.default_factory is None:
+                        resolved[binding.name] = decl.default
+                elif allows_none:
+                    resolved[binding.name] = None
+                else:
+                    msg = (
+                        f"Missing request parameter {decl.param_key!r} for callable "
+                        f"{fn_label!r} parameter {binding.name!r}"
+                    )
+                    raise DIScopeError(msg)
+                continue
+
+            if binding.has_default:
+                continue
+
+            raise MissingProviderError(binding.name, consumer=f"{fn_label} parameter {binding.name!r}")
+
+        return resolved
+
+    async def inject(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        sync_to_thread: bool | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Resolve remaining dependencies for ``fn`` and invoke it with ``*args`` and ``**kwargs``."""
+        if self._closed:
+            msg = f"Cannot inject callable in closed DIContext for scope {self._scope!r}"
+            raise DIContextClosedError(msg)
+        supplied: set[str] = set(kwargs.keys())
+        if args:
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None:
+                positional_names = [
+                    p.name
+                    for p in sig.parameters.values()
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                ]
+                supplied.update(positional_names[: len(args)])
+
+        resolved = await self.solve_arguments(fn, supplied=supplied)
+        call_kwargs = {**resolved, **kwargs}
+        is_async = inspect.iscoroutinefunction(fn) or (
+            callable(fn) and not inspect.isclass(fn) and inspect.iscoroutinefunction(type(fn).__call__)
+        )
+        if is_async:
+            async_fn: Any = fn
+            return await async_fn(*args, **call_kwargs)
+        if sync_to_thread:
+            call_ctx = contextvars.copy_context()
+            bound = functools.partial(fn, *args, **call_kwargs)
+            return await asyncio.to_thread(call_ctx.run, bound)
+        result = fn(*args, **call_kwargs)
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     def close(self, exc: BaseException | None = None) -> None:
         """Close this context synchronously and unwind entered sync generators in LIFO order."""
@@ -410,12 +767,7 @@ class DIContext:
         return self
 
     def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
-        """Exit this context synchronously and unwind entered generators.
-
-        The body exception always propagates to the caller. A generator that
-        catches ``exc`` hides it from generators entered earlier in this scope
-        only; it never turns a failed body into a completed one.
-        """
+        """Exit this context synchronously and unwind entered generators independently in LIFO order."""
         self._close_sync(exc)
 
     async def __aenter__(self) -> DIContext:
@@ -423,32 +775,27 @@ class DIContext:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
-        """Exit this context asynchronously and unwind entered generators.
-
-        The body exception always propagates to the caller. A generator that
-        catches ``exc`` hides it from generators entered earlier in this scope
-        only; it never turns a failed body into a completed one.
-        """
+        """Exit this context asynchronously and unwind entered generators independently in LIFO order."""
         await self._close_async(exc)
 
     def _find_scope_owner(self, target_scope_index: int, key: DependencyKey) -> DIContext:
-        """Locate the active context owning ``target_scope_index`` or raise ``DIScopeError``."""
+        """Locate the active context owning ``target_scope_index`` or raise a resolution error."""
         ctx: DIContext | None = self
         while ctx is not None:
             if ctx._scope_index == target_scope_index:
                 if ctx._closed:
-                    msg = f"Owning scope {ctx._scope!r} for dependency {_format_key(key)} is closed"
-                    raise DIScopeError(msg)
+                    msg = f"Owning scope {ctx._scope!r} for dependency {format_dependency_key(key)} is closed"
+                    raise DIContextClosedError(msg)
                 return ctx
             if ctx._scope_index < target_scope_index:
                 break
             ctx = ctx._parent
 
         msg = (
-            f"Scope index {target_scope_index} required for dependency {_format_key(key)} "
+            f"Scope index {target_scope_index} required for dependency {format_dependency_key(key)} "
             f"is not active in context chain starting at scope {self._scope!r}"
         )
-        raise DIScopeError(msg)
+        raise ScopeMismatchError(msg)
 
     def _lookup_request_param(self, param_key: ParamKey) -> Any:
         """Search this context and its ancestors for a validated request parameter value."""
@@ -481,15 +828,11 @@ class DIContext:
         if provider.is_seed:
             if plan.key in owner._seeds:
                 return owner._seeds[plan.key]
-            msg = f"Seed {_format_key(plan.key)} was not provided for scope {owner._scope!r}"
-            raise DIScopeError(msg)
+            raise MissingSeedError(plan.key, scope=owner._scope)
 
         if plan.is_subgraph_async:
-            msg = f"Cannot resolve async dependency {_format_key(plan.key)} synchronously"
+            msg = f"Cannot resolve async dependency {format_dependency_key(plan.key)} synchronously"
             raise DIScopeError(msg)
-
-        if not provider.use_cache:
-            return owner._instantiate_sync(plan, registry)
 
         cell = owner._get_or_create_cell(plan.key)
         return cell.get_or_init_sync(lambda: owner._instantiate_sync(plan, registry))
@@ -502,11 +845,7 @@ class DIContext:
         if provider.is_seed:
             if plan.key in owner._seeds:
                 return owner._seeds[plan.key]
-            msg = f"Seed {_format_key(plan.key)} was not provided for scope {owner._scope!r}"
-            raise DIScopeError(msg)
-
-        if not provider.use_cache:
-            return await owner._instantiate_async(plan, registry)
+            raise MissingSeedError(plan.key, scope=owner._scope)
 
         cell = owner._get_or_create_cell(plan.key)
 
@@ -531,8 +870,7 @@ class DIContext:
             return True, fallback
         if mode == 2:
             return False, None
-        msg = f"Seed {_format_key(seed_key)} was not provided for scope {owner._scope!r}"
-        raise DIScopeError(msg)
+        raise MissingSeedError(seed_key, scope=owner._scope)
 
     def _build_kwargs_sync(self, plan: ProviderPlan, registry: DIRegistry) -> dict[str, Any]:
         """Collect resolved dependency, seed, request-param, and default kwargs synchronously."""
@@ -556,7 +894,7 @@ class DIContext:
             else:
                 msg = (
                     f"Missing request parameter {decl.param_key!r} for provider "
-                    f"{_format_key(plan.key)} parameter {decl.param_name!r}"
+                    f"{format_dependency_key(plan.key)} parameter {decl.param_name!r}"
                 )
                 raise DIScopeError(msg)
         return kwargs
@@ -583,7 +921,7 @@ class DIContext:
             else:
                 msg = (
                     f"Missing request parameter {decl.param_key!r} for provider "
-                    f"{_format_key(plan.key)} parameter {decl.param_name!r}"
+                    f"{format_dependency_key(plan.key)} parameter {decl.param_name!r}"
                 )
                 raise DIScopeError(msg)
         return kwargs
@@ -591,10 +929,10 @@ class DIContext:
     def _instantiate_sync(self, plan: ProviderPlan, registry: DIRegistry) -> Any:
         """Invoke a synchronous provider callable or generator and register any teardown on ``self``."""
         provider = plan.provider
-        dep = provider.dependency
+        dep = provider.fn
         if dep is None:
-            msg = f"Provider {_format_key(plan.key)} has no callable dependency"
-            raise DIError(msg)
+            msg = f"Provider {format_dependency_key(plan.key)} has no callable fn"
+            raise DIException(msg)
 
         has_params = bool(plan.dep_params or plan.seed_params or plan.request_params or plan.default_params)
         kwargs = self._build_kwargs_sync(plan, registry) if has_params else None
@@ -609,10 +947,10 @@ class DIContext:
     async def _instantiate_async(self, plan: ProviderPlan, registry: DIRegistry) -> Any:
         """Invoke a sync, async, generator, or threaded provider and register any teardown on ``self``."""
         provider = plan.provider
-        dep = provider.dependency
+        dep = provider.fn
         if dep is None:
-            msg = f"Provider {_format_key(plan.key)} has no callable dependency"
-            raise DIError(msg)
+            msg = f"Provider {format_dependency_key(plan.key)} has no callable fn"
+            raise DIException(msg)
 
         has_params = bool(plan.dep_params or plan.seed_params or plan.request_params or plan.default_params)
         kwargs = await self._build_kwargs_async(plan, registry) if has_params else None
@@ -622,8 +960,8 @@ class DIContext:
             try:
                 value = await anext(agen)
             except StopAsyncIteration as exc:
-                msg = f"Generator provider {_format_key(plan.key)} did not yield a value"
-                raise DIError(msg) from exc
+                msg = f"Generator provider {format_dependency_key(plan.key)} did not yield a value"
+                raise DIException(msg) from exc
             self._append_teardown(_TeardownEntry(generator=agen, is_async=True))
             return value
 
@@ -656,7 +994,7 @@ class DIContext:
         return _invoke_callable(dep, kwargs)
 
     def _close_sync(self, exc: BaseException | None) -> None:
-        """Unwind entered sync generators in LIFO order, raising any exception a generator substitutes for ``exc``."""
+        """Unwind all entered sync generators independently in LIFO order, grouping multiple errors."""
         with self._lock:
             if self._closed:
                 return
@@ -665,23 +1003,24 @@ class DIContext:
             self._teardown.clear()
             self._cells.clear()
 
-        active_exc: BaseException | None = exc
+        errors: list[BaseException] = []
         for entry in reversed(entries):
             if entry.is_async:
-                active_exc = DIScopeError(
-                    "Cannot close async generator provider synchronously; use aclose() or async with"
+                errors.append(
+                    DIScopeError("Cannot close async generator provider synchronously; use aclose() or async with")
                 )
                 continue
             if entry.context is not None:
-                active_exc = entry.context.run(_step_sync_teardown, entry.generator, active_exc)
+                step_err = entry.context.run(_step_sync_teardown, entry.generator, exc)
             else:
-                active_exc = _step_sync_teardown(entry.generator, active_exc)
+                step_err = _step_sync_teardown(entry.generator, exc)
+            if step_err is not None and step_err is not exc:
+                errors.append(step_err)
 
-        if active_exc is not None and active_exc is not exc:
-            raise active_exc
+        _raise_teardown_errors(errors)
 
     async def _close_async(self, exc: BaseException | None) -> None:
-        """Unwind entered generators in LIFO order, raising any exception a generator substitutes for ``exc``."""
+        """Unwind all entered generators independently in LIFO order, shielded from mid-teardown cancellation."""
         with self._lock:
             if self._closed:
                 return
@@ -690,24 +1029,80 @@ class DIContext:
             self._teardown.clear()
             self._cells.clear()
 
-        active_exc: BaseException | None = exc
+        errors: list[BaseException] = []
+        deferred_cancel: asyncio.CancelledError | None = None
         for entry in reversed(entries):
             if entry.is_async:
-                active_exc = await _step_async_teardown(entry.generator, active_exc)
+                step_err, cancel_err = await _await_shielded(_step_async_teardown(entry.generator, exc))
+                if cancel_err is not None and deferred_cancel is None:
+                    deferred_cancel = cancel_err
             elif entry.sync_to_thread and entry.context is not None:
-                active_exc = await asyncio.to_thread(
-                    entry.context.run,
-                    _step_sync_teardown,
-                    entry.generator,
-                    active_exc,
+                step_err, cancel_err = await _await_shielded(
+                    asyncio.to_thread(
+                        entry.context.run,
+                        _step_sync_teardown,
+                        entry.generator,
+                        exc,
+                    )
                 )
+                if cancel_err is not None and deferred_cancel is None:
+                    deferred_cancel = cancel_err
             elif entry.context is not None:
-                active_exc = entry.context.run(_step_sync_teardown, entry.generator, active_exc)
+                step_err = entry.context.run(_step_sync_teardown, entry.generator, exc)
             else:
-                active_exc = _step_sync_teardown(entry.generator, active_exc)
+                step_err = _step_sync_teardown(entry.generator, exc)
 
-        if active_exc is not None and active_exc is not exc:
-            raise active_exc
+            if step_err is not None and step_err is not exc:
+                errors.append(step_err)
+
+        if deferred_cancel is not None and not isinstance(exc, asyncio.CancelledError):
+            errors.append(deferred_cancel)
+
+        _raise_teardown_errors(errors)
+
+
+def _infer_scope(registry: DIRegistry, scope: str | None, parent: DIContext | None) -> str:
+    """Resolve an explicit scope or infer the outermost or next narrower child scope."""
+    if scope is not None:
+        return scope
+    if parent is None:
+        return registry.scopes[0]
+    parent_idx = registry._scope_indices.get(parent._scope)
+    if parent_idx is None:
+        msg = f"Unknown parent scope {parent._scope!r}; valid scopes: {registry.scopes!r}"
+        raise ScopeMismatchError(msg)
+    next_idx = parent_idx + 1
+    if next_idx >= len(registry.scopes):
+        msg = f"No narrower scope exists after {parent._scope!r} in scopes {registry.scopes!r}"
+        raise ScopeMismatchError(msg)
+    return registry.scopes[next_idx]
+
+
+def _raise_teardown_errors(errors: list[BaseException]) -> None:
+    """Raise a single error unwrapped or combine multiple teardown errors into an ExceptionGroup."""
+    if not errors:
+        return
+    if len(errors) == 1:
+        raise errors[0]
+    if all(isinstance(err, Exception) for err in errors):
+        exc_list: list[Exception] = [err for err in errors if isinstance(err, Exception)]
+        raise ExceptionGroup("Errors occurred during DIContext teardown", exc_list)
+    raise BaseExceptionGroup("Errors occurred during DIContext teardown", errors)
+
+
+async def _await_shielded[T](coro: Coroutine[Any, Any, T]) -> tuple[T, asyncio.CancelledError | None]:
+    """Run ``coro`` to completion while deferring mid-teardown ``asyncio.CancelledError``."""
+    task = asyncio.ensure_future(coro)
+    deferred_cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            return await asyncio.shield(task), deferred_cancel
+        except asyncio.CancelledError as err:
+            if task.done():
+                raise
+            if deferred_cancel is None:
+                deferred_cancel = err
+    return task.result(), deferred_cancel
 
 
 def _resolve_seed_fast(
@@ -724,17 +1119,17 @@ def _resolve_seed_fast(
     seed_plan = registry.get_plan(seed_key)
     if seed_plan.scope_index > scope_index:
         msg = (
-            f"Dependency {_format_key(seed_key)} belongs to narrower scope {seed_plan.provider.scope!r} "
+            f"Dependency {format_dependency_key(seed_key)} belongs to narrower scope {seed_plan.provider.scope!r} "
             f"and cannot be resolved in scope index {scope_index}"
         )
-        raise DIScopeError(msg)
+        raise ScopeMismatchError(msg)
     if seed_plan.scope_index < scope_index:
         if parent is None:
             msg = (
-                f"Dependency {_format_key(seed_key)} requires outer scope "
+                f"Dependency {format_dependency_key(seed_key)} requires outer scope "
                 f"{seed_plan.provider.scope!r} which is not entered"
             )
-            raise DIScopeError(msg)
+            raise ScopeMismatchError(msg)
         owner = parent._find_scope_owner(seed_plan.scope_index, seed_key)
         if seed_key in owner._seeds:
             return True, owner._seeds[seed_key]
@@ -748,15 +1143,7 @@ def _resolve_seed_fast(
         return True, fallback
     if mode == 2:
         return False, None
-    msg = f"Seed {_format_key(seed_key)} was not provided for scope {target_scope_name!r}"
-    raise DIScopeError(msg)
-
-
-def _format_key(key: DependencyKey) -> str:
-    """Format a dependency key for human-readable diagnostic messages."""
-    if isinstance(key, type):
-        return f"{key.__module__}.{key.__qualname__}"
-    return repr(key)
+    raise MissingSeedError(seed_key, scope=target_scope_name)
 
 
 def _invoke_callable(fn: Callable[..., Any], kwargs: dict[str, Any] | None) -> Any:
@@ -776,8 +1163,8 @@ def _enter_sync_generator(
     try:
         value = next(gen)
     except StopIteration as exc:
-        msg = f"Generator provider {_format_key(key)} did not yield a value"
-        raise DIError(msg) from exc
+        msg = f"Generator provider {format_dependency_key(key)} did not yield a value"
+        raise DIException(msg) from exc
     return gen, value
 
 
@@ -785,7 +1172,7 @@ def _step_sync_teardown(
     gen: Generator[Any, Any, Any],
     active_exc: BaseException | None,
 ) -> BaseException | None:
-    """Resume or throw into a sync generator during LIFO teardown, returning the next active exception."""
+    """Resume or throw into a sync generator during LIFO teardown, returning any raised exception."""
     try:
         if active_exc is None:
             next(gen)
@@ -799,14 +1186,14 @@ def _step_sync_teardown(
         return err
     with contextlib.suppress(RuntimeError):
         gen.close()
-    return DIError("Generator provider yielded more than once")
+    return DIException("Generator provider yielded more than once")
 
 
 async def _step_async_teardown(
     agen: AsyncGenerator[Any, Any],
     active_exc: BaseException | None,
 ) -> BaseException | None:
-    """Resume or athrow into an async generator during LIFO teardown, returning the next active exception."""
+    """Resume or athrow into an async generator during LIFO teardown, returning any raised exception."""
     try:
         if active_exc is None:
             await anext(agen)
@@ -820,4 +1207,4 @@ async def _step_async_teardown(
         return err
     with contextlib.suppress(RuntimeError):
         await agen.aclose()
-    return DIError("Generator provider yielded more than once")
+    return DIException("Generator provider yielded more than once")

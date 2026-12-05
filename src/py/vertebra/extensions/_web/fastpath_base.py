@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -37,6 +38,12 @@ def _build_buffered_response_types() -> frozenset[type]:
         cls = getattr(vertebra_fastapi_mod, "MsgspecJSONResponse", None)
         if isinstance(cls, type):
             candidates.append(cls)
+    if starlette_mod is not None:
+        vertebra_starlette_mod = import_optional("vertebra.extensions.starlette.responses")
+        if vertebra_starlette_mod is not None:
+            cls = getattr(vertebra_starlette_mod, "MsgspecJSONResponse", None)
+            if isinstance(cls, type):
+                candidates.append(cls)
     return frozenset(candidates)
 
 
@@ -99,12 +106,26 @@ class FallbackStarletteRequest:
         return self._json
 
 
+_REQUEST_CLS_LOCK = threading.Lock()
+_CACHED_STARLETTE_REQUEST_CLS: Any | None = None
+
+
 def get_starlette_request_cls() -> Any:
-    """Resolve ``starlette.requests.Request`` when installed, or return a lightweight fallback."""
-    req_mod = import_optional("starlette.requests")
-    if req_mod is not None and hasattr(req_mod, "Request"):
-        return req_mod.Request
-    return FallbackStarletteRequest
+    """Resolve and cache ``starlette.requests.Request`` when installed, or return a lightweight fallback."""
+    global _CACHED_STARLETTE_REQUEST_CLS
+    cached = _CACHED_STARLETTE_REQUEST_CLS
+    if cached is not None:
+        return cached
+    with _REQUEST_CLS_LOCK:
+        cached = _CACHED_STARLETTE_REQUEST_CLS
+        if cached is not None:
+            return cached
+        req_mod = import_optional("starlette.requests")
+        resolved = (
+            req_mod.Request if (req_mod is not None and hasattr(req_mod, "Request")) else FallbackStarletteRequest
+        )
+        _CACHED_STARLETTE_REQUEST_CLS = resolved
+        return resolved
 
 
 def preseed_request_body(scope: Any, request: Any, body: bytes | None = None) -> None:

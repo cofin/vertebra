@@ -349,6 +349,7 @@ async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
 
     let config = Arc::new(ServerConfig {
         bind: addr,
+        enable_public_realtime: true,
         payload_limits: PayloadLimits {
             max_body_size: 64,
             max_decompressed_size: 128,

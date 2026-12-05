@@ -563,7 +563,7 @@ class AsgiRunner:
         method: str = getattr(request, "method", "GET")
         full_path: str = getattr(request, "path", "/")
         prefix = self._mount_prefix
-        if prefix and full_path.startswith(prefix):
+        if prefix and (full_path == prefix or full_path.startswith(f"{prefix}/")):
             stripped_path = full_path[len(prefix) :] or "/"
             root_path = prefix
         else:
@@ -599,8 +599,9 @@ class AsgiRunner:
 
         raw_path_attr = getattr(request, "raw_path", None)
         if isinstance(raw_path_attr, bytes):
-            if prefix and raw_path_attr.startswith(prefix.encode("latin-1")):
-                rest = raw_path_attr[len(prefix) :] or b"/"
+            prefix_bytes = prefix.encode("latin-1") if prefix else b""
+            if prefix_bytes and (raw_path_attr == prefix_bytes or raw_path_attr.startswith(prefix_bytes + b"/")):
+                rest = raw_path_attr[len(prefix_bytes) :] or b"/"
                 scope["raw_path"] = rest
             else:
                 scope["raw_path"] = raw_path_attr
@@ -624,14 +625,20 @@ class AsgiRunner:
             if candidate_app is None:
                 continue
             cand_state = getattr(candidate_app, "state", None)
-            if cand_state is not None and hasattr(cand_state, "get"):
-                plugin = cand_state.get("vertebra_plugin")
+            if cand_state is not None:
+                plugin = (
+                    cand_state.get("vertebra_plugin")
+                    if hasattr(cand_state, "get")
+                    else getattr(cand_state, "vertebra_plugin", None)
+                )
                 ensure_fn = getattr(plugin, "ensure_finalized", None)
                 if callable(ensure_fn):
                     ensure_fn(candidate_app)
 
         candidate = get_attached_fastpath(app)
-        if candidate is not None and callable(getattr(candidate, "dispatch", None)):
+        if candidate is not None and (
+            callable(getattr(candidate, "dispatch_async", None)) or callable(getattr(candidate, "dispatch", None))
+        ):
             return candidate
         return None
 
@@ -747,7 +754,8 @@ class AsgiRunner:
     ) -> AsgiResponse | None:
         if self._fastpath is not None and self._on_chunk is None:
             raw_req_body = body if isinstance(body, bytes) else bytes(body)
-            direct = await self._fastpath.dispatch(scope, receive, send, body=raw_req_body)
+            dispatch_fn = getattr(self._fastpath, "dispatch_async", None) or self._fastpath.dispatch
+            direct = await dispatch_fn(scope, receive, send, body=raw_req_body)
             if direct is not None:
                 status_code, encoded_headers, raw_body = direct
                 decoded_headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in encoded_headers]

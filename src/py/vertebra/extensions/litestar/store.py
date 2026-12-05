@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -32,13 +33,14 @@ __all__ = (
     "swap_response_cache_store",
 )
 
+_CACHED_STORE_CLASSES_LOCK = threading.RLock()
 _CACHED_STORE_CLASSES: dict[str, type[Any]] = {}
 
 
 class _AsyncCacheStoreAdapter:
     """Litestar Store adapter delegating key-value operations to ``AsyncCacheStore``."""
 
-    __slots__ = ("_cache", "_client_tracking", "_driver", "_key_prefix", "_l1_cache")
+    __slots__ = ("_cache", "_capacity", "_client_tracking", "_driver", "_key_prefix")
 
     def __init__(
         self,
@@ -49,10 +51,15 @@ class _AsyncCacheStoreAdapter:
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
         capacity: int = 2048,
+        _validated_prefix: str | None = None,
     ) -> None:
-        self._key_prefix = validate_identifier(key_prefix, "key_prefix", allow_hyphens=True)
+        self._key_prefix = (
+            _validated_prefix
+            if _validated_prefix is not None
+            else validate_identifier(key_prefix, "key_prefix", allow_hyphens=True)
+        )
         self._client_tracking = client_tracking
-        self._l1_cache: dict[str, tuple[bytes, float | None]] = {}
+        self._capacity = capacity
         self._cache = AsyncCacheStore(
             url,
             l1_url=l1_url,
@@ -84,10 +91,20 @@ class _AsyncCacheStoreAdapter:
         """Return the namespace prepended to every stored key."""
         return self._key_prefix
 
-    @property
-    def _entries(self) -> dict[str, tuple[bytes, float | None]]:
-        """Return the underlying L1 cache entries mapping."""
-        return self._l1_cache
+    def with_namespace(self, namespace: str) -> Self:
+        """Return an isolated child store scoped under ``namespace`` sharing any backing driver."""
+        clean_ns = validate_identifier(namespace, "namespace", allow_hyphens=True)
+        child_prefix = f"{self._key_prefix}:{clean_ns}"
+        child = self.__class__.__new__(self.__class__)
+        _AsyncCacheStoreAdapter.__init__(
+            child,
+            url="memory://",
+            driver=self._driver,
+            client_tracking=self._client_tracking,
+            capacity=self._capacity,
+            _validated_prefix=child_prefix,
+        )
+        return child
 
     async def __aenter__(self) -> Any:
         """Enter the async context manager and return the store instance."""
@@ -113,24 +130,12 @@ class _AsyncCacheStoreAdapter:
         raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
         ttl_ms = self._ttl_milliseconds(expires_in)
         ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-        expires_at = None if ttl_s is None else time.monotonic() + ttl_s
-        full_key = self._make_key(key)
-        self._l1_cache[full_key] = (raw, expires_at)
         await self._cache.set(key, raw, ttl=ttl_s)
 
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Retrieve bytes for key if present and unexpired, optionally renewing TTL."""
-        full_key = self._make_key(key)
-        entry = self._l1_cache.get(full_key)
-        now = time.monotonic()
-        if entry is not None and entry[1] is not None and now >= entry[1]:
-            self._l1_cache.pop(full_key, None)
-            if self._cache._l1 is not None:
-                await self._cache._l1.delete(key)
-
         value = await self._cache.get(key)
         if value is None:
-            self._l1_cache.pop(full_key, None)
             return None
 
         if renew_for is not None:
@@ -139,21 +144,14 @@ class _AsyncCacheStoreAdapter:
             remaining = await self._remaining_ttl_seconds(key)
             if remaining is not None and ttl_s is not None:
                 await self._cache.touch(key, ttl=ttl_s)
-                self._l1_cache[full_key] = (value, time.monotonic() + ttl_s)
-        elif full_key not in self._l1_cache:
-            remaining = await self._remaining_ttl_seconds(key)
-            expires_at = None if remaining is None else time.monotonic() + remaining
-            self._l1_cache[full_key] = (value, expires_at)
         return value
 
     async def delete(self, key: str) -> None:
         """Delete key from the store if present."""
-        self._l1_cache.pop(self._make_key(key), None)
         await self._cache.delete(key)
 
     async def delete_all(self) -> None:
         """Delete every key under this store's key_prefix with prefix-scoped SCAN and UNLINK."""
-        self._l1_cache.clear()
         await self._cache.clear()
 
     async def exists(self, key: str) -> bool:
@@ -173,12 +171,21 @@ class _AsyncCacheStoreAdapter:
         expires_in: int | timedelta | None = None,
     ) -> None:
         """Store multiple key-value pairs with an optional shared expiration duration."""
-        for key, value in mapping.items():
-            await self.set(key, value, expires_in=expires_in)
+        if not mapping:
+            return
+        ttl_ms = self._ttl_milliseconds(expires_in)
+        ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+        encoded = {
+            key: value.encode("utf-8") if isinstance(value, str) else bytes(value) for key, value in mapping.items()
+        }
+        await self._cache.set_many(encoded, ttl=ttl_s)
 
     async def get_many(self, keys: Sequence[str]) -> dict[str, bytes | None]:
         """Retrieve multiple keys in a single batch dictionary."""
-        return {key: await self.get(key) for key in keys}
+        if not keys:
+            return {}
+        found = await self._cache.get_many(keys)
+        return {key: found.get(key) for key in keys}
 
     async def close(self) -> None:
         """Close the underlying cache store and driver connections."""
@@ -221,12 +228,13 @@ class _AsyncCacheStoreAdapter:
 
     def _on_driver_invalidate(self, keys: Any) -> None:
         prefix = f"{self._key_prefix}:"
+        if self._cache._l1 is None or self._cache._l1._state is None:
+            return
+        l1_state = self._cache._l1._state
         for key in keys:
             str_key = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            self._l1_cache.pop(str_key, None)
-            if self._cache._l1 is not None and self._cache._l1._state is not None:
-                short_key = str_key[len(prefix) :] if str_key.startswith(prefix) else str_key
-                self._cache._l1._state.delete(short_key)
+            short_key = str_key[len(prefix) :] if str_key.startswith(prefix) else str_key
+            l1_state.delete(short_key)
 
 
 class _MemoryStoreImpl(_AsyncCacheStoreAdapter):
@@ -528,40 +536,44 @@ def _get_store_class(name: str) -> type[Any]:
     cached = _CACHED_STORE_CLASSES.get(name)
     if cached is not None:
         return cached
+    with _CACHED_STORE_CLASSES_LOCK:
+        cached = _CACHED_STORE_CLASSES.get(name)
+        if cached is not None:
+            return cached
 
-    base_mod = ensure_module("litestar.stores.base", package="litestar")
-    litestar_store = base_mod.Store
+        base_mod = ensure_module("litestar.stores.base", package="litestar")
+        litestar_store = base_mod.Store
 
-    impl_map: dict[str, type[Any]] = {
-        "MemoryStore": _MemoryStoreImpl,
-        "ValkeyStore": _ValkeyStoreImpl,
-        "RedisStore": _RedisStoreImpl,
-        "ObjectStoreLitestarStore": _ObjectStoreLitestarStoreImpl,
-    }
-    if name == "ResponseCacheStore":
-        memory_cls = _get_store_class("MemoryStore")
-        created = type(
-            "ResponseCacheStore",
-            (_ResponseCacheStoreImpl, memory_cls),
-            {
-                "__module__": __name__,
-                "__doc__": _ResponseCacheStoreImpl.__doc__,
-                "__slots__": (),
-            },
-        )
-    else:
-        impl_cls = impl_map[name]
-        created = type(
-            name,
-            (impl_cls, litestar_store),
-            {
-                "__module__": __name__,
-                "__doc__": impl_cls.__doc__,
-                "__slots__": (),
-            },
-        )
-    _CACHED_STORE_CLASSES[name] = created
-    return created
+        impl_map: dict[str, type[Any]] = {
+            "MemoryStore": _MemoryStoreImpl,
+            "ValkeyStore": _ValkeyStoreImpl,
+            "RedisStore": _RedisStoreImpl,
+            "ObjectStoreLitestarStore": _ObjectStoreLitestarStoreImpl,
+        }
+        if name == "ResponseCacheStore":
+            memory_cls = _get_store_class("MemoryStore")
+            created = type(
+                "ResponseCacheStore",
+                (_ResponseCacheStoreImpl, memory_cls),
+                {
+                    "__module__": __name__,
+                    "__doc__": _ResponseCacheStoreImpl.__doc__,
+                    "__slots__": (),
+                },
+            )
+        else:
+            impl_cls = impl_map[name]
+            created = type(
+                name,
+                (impl_cls, litestar_store),
+                {
+                    "__module__": __name__,
+                    "__doc__": impl_cls.__doc__,
+                    "__slots__": (),
+                },
+            )
+        _CACHED_STORE_CLASSES[name] = created
+        return created
 
 
 def __getattr__(name: str) -> Any:

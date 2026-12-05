@@ -631,20 +631,140 @@ fn build_tokio_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime:
 }
 
 #[cfg(feature = "python")]
-fn extract_offload_json_from_app(app_obj: &Bound<'_, PyAny>) -> Option<String> {
-    let state = app_obj.getattr("state").ok()?;
-    if let Ok(plugin) = state.call_method1("get", ("vertebra_plugin",))
-        && !plugin.is_none()
+fn get_state_attr<'py>(state: &Bound<'py, PyAny>, key: &str) -> Option<Bound<'py, PyAny>> {
+    if let Ok(val) = state.call_method1("get", (key,))
+        && !val.is_none()
     {
-        let _ = plugin.call_method1("ensure_finalized", (app_obj,));
+        return Some(val);
     }
-    let val = state
-        .call_method1("get", ("vertebra_offload_config_json",))
-        .ok()?;
-    if val.is_none() {
+    if let Ok(val) = state.getattr(key)
+        && !val.is_none()
+    {
+        return Some(val);
+    }
+    None
+}
+
+#[cfg(feature = "python")]
+fn extract_non_empty_string(obj: &Bound<'_, PyAny>) -> Option<String> {
+    if obj.is_none() {
         return None;
     }
-    val.extract::<String>().ok()
+    obj.extract::<String>().ok().filter(|s| !s.is_empty())
+}
+
+#[cfg(feature = "python")]
+fn extract_offload_from_plugin(
+    plugin: &Bound<'_, PyAny>,
+    app_obj: &Bound<'_, PyAny>,
+) -> Option<String> {
+    if plugin.is_none() {
+        return None;
+    }
+    let _ = plugin.call_method1("ensure_finalized", (app_obj,));
+    for attr in ["offload_config_json", "_vertebra_offload_config_json"] {
+        if let Ok(val) = plugin.getattr(attr)
+            && let Some(json) = extract_non_empty_string(&val)
+        {
+            return Some(json);
+        }
+    }
+    if let Ok(bundle) = plugin.getattr("offload_bundle")
+        && !bundle.is_none()
+        && let Ok(rendered) = bundle.call_method0("to_server_config_json")
+        && let Some(json) = extract_non_empty_string(&rendered)
+    {
+        return Some(json);
+    }
+    None
+}
+
+#[cfg(feature = "python")]
+fn extract_offload_json_from_app(app_obj: &Bound<'_, PyAny>) -> Option<String> {
+    if let Ok(direct) = app_obj.getattr("_vertebra_offload_config_json")
+        && let Some(json) = extract_non_empty_string(&direct)
+    {
+        return Some(json);
+    }
+
+    if let Ok(state) = app_obj.getattr("state")
+        && !state.is_none()
+    {
+        let plugin = get_state_attr(&state, "vertebra_plugin");
+        if let Some(ref plugin_obj) = plugin {
+            let _ = plugin_obj.call_method1("ensure_finalized", (app_obj,));
+        }
+        if let Some(val) = get_state_attr(&state, "vertebra_offload_config_json")
+            && let Some(json) = extract_non_empty_string(&val)
+        {
+            return Some(json);
+        }
+        if let Some(ref plugin_obj) = plugin
+            && let Some(json) = extract_offload_from_plugin(plugin_obj, app_obj)
+        {
+            return Some(json);
+        }
+    }
+
+    if let Ok(extensions) = app_obj.getattr("extensions")
+        && !extensions.is_none()
+    {
+        let flask_plugin = extensions
+            .call_method1("get", ("vertebra",))
+            .ok()
+            .filter(|v| !v.is_none())
+            .or_else(|| {
+                extensions
+                    .get_item("vertebra")
+                    .ok()
+                    .filter(|v| !v.is_none())
+            });
+        if let Some(plugin_obj) = flask_plugin
+            && let Some(json) = extract_offload_from_plugin(&plugin_obj, app_obj)
+        {
+            return Some(json);
+        }
+    }
+
+    for attr in ["vertebra", "vertebra_plugin", "_vertebra_plugin"] {
+        if let Ok(plugin_obj) = app_obj.getattr(attr)
+            && let Some(json) = extract_offload_from_plugin(&plugin_obj, app_obj)
+        {
+            return Some(json);
+        }
+    }
+
+    let py = app_obj.py();
+    if let Ok(sys) = py.import("sys")
+        && let Ok(modules) = sys.getattr("modules")
+        && let Ok(django_conf) = modules.call_method1("get", ("django.conf",))
+        && !django_conf.is_none()
+        && let Ok(settings) = django_conf.getattr("settings")
+        && settings
+            .getattr("configured")
+            .and_then(|c| c.extract::<bool>())
+            .unwrap_or(false)
+    {
+        for attr in [
+            "_vertebra_offload_config_json",
+            "VERTEBRA_OFFLOAD_CONFIG_JSON",
+        ] {
+            if let Ok(val) = settings.getattr(attr)
+                && let Some(json) = extract_non_empty_string(&val)
+            {
+                return Some(json);
+            }
+        }
+        for attr in ["VERTEBRA_PLUGIN", "_vertebra_plugin"] {
+            if let Ok(plugin_obj) = settings.getattr(attr)
+                && let Some(json) = extract_offload_from_plugin(&plugin_obj, app_obj)
+            {
+                return Some(json);
+            }
+        }
+    }
+
+    None
 }
 
 const REALTIME_SINGLE_INGRESS_ERROR: &str =

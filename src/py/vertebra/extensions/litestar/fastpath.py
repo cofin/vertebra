@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import functools
 import inspect
-from collections.abc import AsyncGenerator, AsyncIterable, Callable, Generator, Iterable
+import threading
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Generator, Iterable, Sequence
 from typing import Annotated, Any, Self, get_args, get_origin, get_type_hints
 from urllib.parse import parse_qsl
 
+import anyio.to_thread
 import msgspec
 
 from vertebra.extensions.litestar.offload import (
@@ -16,6 +19,7 @@ from vertebra.extensions.litestar.offload import (
     _get_handler_exception_handlers,
     _get_handler_guards,
     _get_handler_middleware,
+    _get_handler_opt,
     _get_handler_request_class,
     _is_default_local_filesystem,
     _is_empty_sentinel,
@@ -70,9 +74,12 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     has_before_send: bool
     after_response: Callable[..., Any] | None
     handler_owns_get_response: bool
+    handler_owns_call_handler: bool = False
+    has_injection_setup: bool = False
     has_exception_handlers: bool = False
     has_response_cache: bool = False
     max_body_size: int | None = None
+    sync_to_thread: bool = False
 
     @property
     def is_bypass_eligible(self) -> bool:
@@ -87,9 +94,11 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
 
     @property
     def can_dispatch_direct(self) -> bool:
-        """Return True when Litestar route or handler _get_response_for_request is available."""
+        """Return True when Litestar v2 or v3 direct handler invocation is available."""
         return self.request_class is not None and (
-            self.handler_owns_get_response or callable(getattr(self.route, "_get_response_for_request", None))
+            self.handler_owns_call_handler
+            or self.handler_owns_get_response
+            or callable(getattr(self.route, "_get_response_for_request", None))
         )
 
 
@@ -179,7 +188,7 @@ class FastPath:
         send: Any,
         *,
         body: bytes | None = None,
-    ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
+    ) -> tuple[int, Sequence[tuple[bytes, bytes]], bytes | memoryview] | None:
         """Attempt to dispatch the request directly via the compiled fastpath routes."""
         if self._app is None and hasattr(scope, "get"):
             app_candidate = scope.get("litestar_app") or scope.get("app")
@@ -229,11 +238,14 @@ class FastPath:
                 return await _execute_direct_signature_plan(
                     direct_plan,
                     scope=scope,
+                    method=method,
                     path_params=path_params,
                     receive=receive,
                     body=body,
                 )
             except Exception as exc:
+                if _is_debug_or_pdb_enabled(self._app):
+                    raise
                 http_exc_resp = serialize_litestar_http_exception(exc)
                 if http_exc_resp is not None:
                     return http_exc_resp
@@ -249,7 +261,13 @@ class FastPath:
         scope["route_handler"] = compiled.route_handler
         scope["path_template"] = compiled.path_template
 
-        resolved_body = await _resolve_request_body(scope, receive, body, method=method)
+        resolved_body = await _resolve_request_body(
+            scope,
+            receive,
+            body,
+            method=method,
+            max_body_size=compiled.max_body_size,
+        )
         if compiled.max_body_size is not None and len(resolved_body) > compiled.max_body_size:
             return None
 
@@ -262,6 +280,8 @@ class FastPath:
                 send=send,
             )
         except Exception as exc:
+            if _is_debug_or_pdb_enabled(self._app):
+                raise
             http_exc_resp = serialize_litestar_http_exception(exc)
             if http_exc_resp is not None:
                 return http_exc_resp
@@ -297,66 +317,91 @@ async def dispatch_handler_direct(
     preseed_scope_body(scope, body)
     request = compiled.request_class(scope=scope, receive=receive, send=send)
     scope["connection"] = request
+    raw_method = scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]
+    method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
 
     try:
-        if compiled.has_guards:
-            await compiled.route_handler.authorize_connection(request)
+        async with contextlib.AsyncExitStack() as exit_stack:
+            if compiled.has_injection_setup:
+                create_di_ctx = getattr(compiled.route_handler, "_create_di_request_context", None)
+                app_obj = (scope.get("litestar_app") or scope.get("app")) if hasattr(scope, "get") else None
+                dep_context = getattr(app_obj, "dependency_context", None) if app_obj is not None else None
+                if callable(create_di_ctx) and dep_context is not None:
+                    di_ctx: Any = create_di_ctx(dep_context, scope)
+                    if hasattr(di_ctx, "__aenter__"):
+                        await exit_stack.enter_async_context(di_ctx)
+                    elif hasattr(di_ctx, "__enter__"):
+                        exit_stack.enter_context(di_ctx)
 
-        if compiled.handler_owns_get_response:
-            asgi_response = await compiled.route_handler._get_response_for_request(request=request)
-        else:
-            asgi_response = await compiled.route._get_response_for_request(
+            if compiled.has_guards:
+                await compiled.route_handler.authorize_connection(request)
+
+            if compiled.handler_owns_call_handler:
+                asgi_response = await compiled.route_handler._call_handler_function(request=request)
+            elif compiled.handler_owns_get_response:
+                asgi_response = await compiled.route_handler._get_response_for_request(request=request)
+            else:
+                asgi_response = await compiled.route._get_response_for_request(
+                    scope=scope,
+                    request=request,
+                    route_handler=compiled.route_handler,
+                    parameter_model=compiled.kwargs_model,
+                )
+
+            result: tuple[int, list[tuple[bytes, bytes]], bytes] | None = None
+            resp_cls_name = type(asgi_response).__name__
+
+            if type(asgi_response) is ASGIResponse or resp_cls_name == "ASGIResponse":
+                encoded_headers = list(asgi_response.encode_headers())
+                raw_body = asgi_response.body if isinstance(asgi_response.body, bytes) else bytes(asgi_response.body)
+                if method == "HEAD":
+                    encoded_headers = _ensure_content_length_header(encoded_headers, len(raw_body))
+                    raw_body = b""
+                background = getattr(asgi_response, "background", None)
+                if background is not None and callable(background):
+                    bg_res = background()
+                    if inspect.isawaitable(bg_res):
+                        await bg_res
+                result = (int(asgi_response.status_code), encoded_headers, raw_body)
+            elif resp_cls_name == "ASGIFileResponse" and _can_pathsend_file_response(
+                asgi_response,
                 scope=scope,
-                request=request,
-                route_handler=compiled.route_handler,
-                parameter_model=compiled.kwargs_model,
-            )
-
-        result: tuple[int, list[tuple[bytes, bytes]], bytes] | None = None
-        resp_cls_name = type(asgi_response).__name__
-
-        if type(asgi_response) is ASGIResponse or resp_cls_name == "ASGIResponse":
-            encoded_headers = asgi_response.encode_headers()
-            raw_body = asgi_response.body if isinstance(asgi_response.body, bytes) else bytes(asgi_response.body)
-            result = (int(asgi_response.status_code), encoded_headers, raw_body)
-        elif resp_cls_name == "ASGIFileResponse" and _is_default_local_filesystem(
-            getattr(asgi_response, "file_system", None)
-        ):
-            file_info = getattr(asgi_response, "file_info", None)
-            if inspect.iscoroutine(file_info):
-                file_info.close()
-            file_path = getattr(asgi_response, "file_path", None)
-            if file_path is not None:
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": int(getattr(asgi_response, "status_code", 200)),
-                        "headers": asgi_response.encode_headers(),
-                    }
-                )
-                await send(
-                    {
-                        "type": "http.response.pathsend",
-                        "path": str(file_path),
-                    }
-                )
+                method=method,
+            ):
+                file_path = getattr(asgi_response, "file_path", None)
+                file_info = getattr(asgi_response, "file_info", None)
+                start_resp_fn: Any = getattr(asgi_response, "start_response", None)
+                if inspect.iscoroutine(file_info):
+                    if callable(start_resp_fn):
+                        start_res: Any = start_resp_fn(send)
+                        await start_res
+                        await send({"type": "http.response.pathsend", "path": str(file_path)})
+                    else:
+                        await asgi_response(scope, receive, send)
+                else:
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": int(getattr(asgi_response, "status_code", 200)),
+                            "headers": asgi_response.encode_headers(),
+                        }
+                    )
+                    await send({"type": "http.response.pathsend", "path": str(file_path)})
+            elif resp_cls_name in ("ASGIStreamingSSEResponse", "ASGIStreamingResponse") and (
+                hasattr(asgi_response, "_ping_interval")
+                or any(k.lower() == b"x-vertebra-sse-ping-interval" for k, _ in asgi_response.encode_headers())
+                or type(getattr(asgi_response, "iterator", None)).__name__ == "_ServerSentEventIterator"
+            ):
+                await _offload_sse_response(asgi_response, send)
             else:
                 await asgi_response(scope, receive, send)
-        elif resp_cls_name in ("ASGIStreamingSSEResponse", "ASGIStreamingResponse") and (
-            hasattr(asgi_response, "_ping_interval")
-            or any(k.lower() == b"x-vertebra-sse-ping-interval" for k, _ in asgi_response.encode_headers())
-            or type(getattr(asgi_response, "iterator", None)).__name__ == "_ServerSentEventIterator"
-        ):
-            await _offload_sse_response(asgi_response, send)
-        else:
-            await asgi_response(scope, receive, send)
 
-        if compiled.after_response is not None:
-            after_res = compiled.after_response(request)
-            if inspect.isawaitable(after_res):
-                await after_res
+            if compiled.after_response is not None:
+                after_res = compiled.after_response(request)
+                if inspect.isawaitable(after_res):
+                    await after_res
 
-        return result
+            return result
     finally:
         await _close_scope_upload_files(scope)
 
@@ -445,20 +490,169 @@ def _has_lifecycle_hook(handler: Any, app: Any, attr_name: str, resolve_name: st
 
 
 def _resolve_max_body_size(handler: Any, app: Any) -> int | None:
-    raw = getattr(handler, "request_max_body_size", None)
-    if not _is_empty_sentinel(raw) and isinstance(raw, int):
-        return raw
+    if hasattr(handler, "request_max_body_size"):
+        raw = handler.request_max_body_size
+        if raw is None:
+            return None
+        if not _is_empty_sentinel(raw) and isinstance(raw, int):
+            return raw
     if _supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, "resolve_request_max_body_size", None)
         if callable(resolve_fn):
             resolved = resolve_fn()
+            if resolved is None:
+                return None
             if not _is_empty_sentinel(resolved) and isinstance(resolved, int):
                 return resolved
-    if app is not None:
-        app_max = getattr(app, "request_max_body_size", None)
+    if app is not None and hasattr(app, "request_max_body_size"):
+        app_max = app.request_max_body_size
+        if app_max is None:
+            return None
         if not _is_empty_sentinel(app_max) and isinstance(app_max, int):
             return app_max
     return None
+
+
+def _resolve_sync_to_thread(handler: Any) -> bool:
+    raw = getattr(handler, "sync_to_thread", Empty)
+    if not _is_empty_sentinel(raw):
+        return bool(raw)
+    if _supports_v2_layer_resolution(handler):
+        resolve_fn = getattr(handler, "resolve_sync_to_thread", None)
+        if callable(resolve_fn):
+            resolved = resolve_fn()
+            if not _is_empty_sentinel(resolved):
+                return bool(resolved)
+    return False
+
+
+def _is_debug_or_pdb_enabled(app: Any) -> bool:
+    if app is None:
+        return False
+    return bool(getattr(app, "debug", False) or getattr(app, "pdb_on_exception", False))
+
+
+def _ensure_content_length_header(
+    headers: list[tuple[bytes, bytes]],
+    length: int,
+) -> list[tuple[bytes, bytes]]:
+    encoded_len = str(length).encode("ascii")
+    for idx, (key, _) in enumerate(headers):
+        if key.lower() == b"content-length":
+            headers[idx] = (b"content-length", encoded_len)
+            return headers
+    headers.append((b"content-length", encoded_len))
+    return headers
+
+
+def _can_pathsend_file_response(asgi_response: Any, *, scope: Any, method: str) -> bool:
+    if method == "HEAD" or bool(getattr(asgi_response, "is_head_response", False)):
+        return False
+    if getattr(asgi_response, "file_path", None) is None:
+        return False
+    if getattr(asgi_response, "etag", None) is not None or getattr(asgi_response, "background", None) is not None:
+        return False
+    if not _is_default_local_filesystem(getattr(asgi_response, "file_system", None)):
+        return False
+    adapter = getattr(asgi_response, "adapter", None)
+    if adapter is not None and not _is_default_local_filesystem(adapter):
+        return False
+    raw_headers = scope.get("headers") if hasattr(scope, "get") else None
+    if raw_headers:
+        for raw_k, _ in raw_headers:
+            key_lower = raw_k.lower() if isinstance(raw_k, bytes) else str(raw_k).lower().encode("latin-1")
+            if key_lower in {b"range", b"if-none-match", b"if-modified-since"}:
+                return False
+    return True
+
+
+def _iter_app_plugins(app: Any) -> tuple[Any, ...]:
+    raw_plugins = getattr(app, "plugins", None)
+    if raw_plugins is None:
+        return ()
+    for attr in ("plugins", "_plugins"):
+        seq = getattr(raw_plugins, attr, None)
+        if seq is not None:
+            return tuple(seq)
+    if isinstance(raw_plugins, Iterable):
+        return tuple(raw_plugins)
+    return ()
+
+
+_DEFAULT_CODECS_LOCK = threading.Lock()
+_DEFAULT_LITESTAR_CODECS: tuple[dict[Any, Any], tuple[Any, ...]] | None = None
+
+
+def _get_default_litestar_codecs() -> tuple[dict[Any, Any], tuple[Any, ...]]:
+    global _DEFAULT_LITESTAR_CODECS
+    cached = _DEFAULT_LITESTAR_CODECS
+    if cached is not None:
+        return cached
+    with _DEFAULT_CODECS_LOCK:
+        cached = _DEFAULT_LITESTAR_CODECS
+        if cached is not None:
+            return cached
+        litestar_mod = import_optional("litestar")
+        if litestar_mod is None or not hasattr(litestar_mod, "Litestar"):
+            _DEFAULT_LITESTAR_CODECS = ({}, ())
+            return _DEFAULT_LITESTAR_CODECS
+        try:
+            baseline = litestar_mod.Litestar()
+            encoders = dict(getattr(baseline, "type_encoders", None) or {})
+            decoders = tuple(getattr(baseline, "type_decoders", None) or ())
+        except Exception:
+            encoders, decoders = {}, ()
+        _DEFAULT_LITESTAR_CODECS = (encoders, decoders)
+        return _DEFAULT_LITESTAR_CODECS
+
+
+def _callable_identity(fn: Any) -> Any:
+    """Normalize plain functions, lambdas, and ``functools.partial`` callables for structural comparison."""
+    if isinstance(fn, functools.partial):
+        return (
+            "partial",
+            _callable_identity(fn.func),
+            fn.args,
+            tuple(sorted((fn.keywords or {}).items())),
+        )
+    code = getattr(fn, "__code__", None)
+    if code is not None:
+        return ("code", getattr(fn, "__module__", ""), getattr(fn, "__qualname__", ""), code)
+    return ("obj", fn)
+
+
+def _has_custom_litestar_app_codecs(layer: Any, codec_attr: str) -> bool:
+    default_encoders, default_decoders = _get_default_litestar_codecs()
+    if codec_attr == "type_decoders":
+        decoders: tuple[Any, ...] = tuple(getattr(layer, "type_decoders", None) or ())
+        if not decoders:
+            return False
+        default_identities = {
+            (_callable_identity(item[0]), _callable_identity(item[1]))
+            if isinstance(item, tuple) and len(item) == 2
+            else _callable_identity(item)
+            for item in default_decoders
+        }
+        for actual in decoders:
+            actual_id = (
+                (_callable_identity(actual[0]), _callable_identity(actual[1]))
+                if isinstance(actual, tuple) and len(actual) == 2
+                else _callable_identity(actual)
+            )
+            if actual_id not in default_identities:
+                return True
+        return False
+    encoders = getattr(layer, "type_encoders", None) or {}
+    if not encoders:
+        return False
+    if not isinstance(encoders, dict):
+        return True
+    for key, fn in encoders.items():
+        if key not in default_encoders:
+            return True
+        if _callable_identity(fn) != _callable_identity(default_encoders[key]):
+            return True
+    return False
 
 
 def _compile_routes_from_table(
@@ -485,7 +679,7 @@ def _compile_routes_from_table(
     )
     app_guards = getattr(app, "guards", None) if app is not None else None
     has_app_guards = bool(app_guards) and not _is_empty_sentinel(app_guards)
-    app_plugins = getattr(getattr(app, "plugins", None), "plugins", getattr(app, "plugins", ())) or ()
+    app_plugins = _iter_app_plugins(app) if app is not None else ()
     has_security_plugin = any(type(p).__name__ == "SecurityPlugin" for p in app_plugins)
     app_requires_pipeline = (
         app_has_middleware or app_has_csrf or app_has_allowed_hosts or app_has_py_compression or app_has_py_cors
@@ -500,7 +694,7 @@ def _compile_routes_from_table(
         guards = _get_handler_guards(handler)
         handler_has_guards = bool(guards) or has_app_guards
         if has_security_plugin:
-            handler_opt = getattr(handler, "opt", {}) or {}
+            handler_opt = _get_handler_opt(handler)
             is_exempt = bool(handler_opt.get("exclude_from_auth")) or getattr(
                 handler_opt.get("auth"), "is_public", False
             )
@@ -518,7 +712,13 @@ def _compile_routes_from_table(
         has_custom_exc = has_app_custom_exc or has_custom_exception_handlers(exception_handlers, ("litestar.",))
         has_cache = bool(getattr(handler, "cache", False))
         handler_owns_get_response = callable(getattr(handler, "_get_response_for_request", None))
+        handler_owns_call_handler = callable(getattr(handler, "_call_handler_function", None))
+        has_injection_setup = (
+            getattr(entry, "injection_setup", None) is not None
+            or getattr(handler, "_injection_setup", None) is not None
+        )
         max_body_size = _resolve_max_body_size(handler, app)
+        sync_to_thread = _resolve_sync_to_thread(handler)
         compiled[handler_id] = CompiledRoute(
             handler_id=handler_id,
             method=entry.method,
@@ -532,9 +732,12 @@ def _compile_routes_from_table(
             has_before_send=has_before_send,
             after_response=after_response,
             handler_owns_get_response=handler_owns_get_response,
+            handler_owns_call_handler=handler_owns_call_handler,
+            has_injection_setup=has_injection_setup,
             has_exception_handlers=has_custom_exc,
             has_response_cache=has_cache,
             max_body_size=max_body_size,
+            sync_to_thread=sync_to_thread,
         )
     return compiled
 
@@ -593,14 +796,8 @@ def _handler_has_custom_response_metadata(handler: Any) -> bool:
         for layer in getattr(handler, "ownership_layers", ()) or ():
             if layer is not handler:
                 if type(layer).__name__ == "Litestar":
-                    if codec_attr == "type_decoders":
-                        decoders = getattr(layer, "type_decoders", None) or ()
-                        if len(decoders) > 3:
-                            return True
-                    elif codec_attr == "type_encoders":
-                        encoders = getattr(layer, "type_encoders", None) or {}
-                        if len(encoders) > 17:
-                            return True
+                    if _has_custom_litestar_app_codecs(layer, codec_attr):
+                        return True
                     continue
                 layer_val = getattr(layer, codec_attr, None)
                 if not _is_empty_sentinel(layer_val) and bool(layer_val):
@@ -630,6 +827,40 @@ def _handler_has_custom_response_metadata(handler: Any) -> bool:
                     resp_cls = candidate_cls
                     break
     return bool(not _is_empty_sentinel(resp_cls) and getattr(resp_cls, "__name__", "Response") != "Response")
+
+
+def _extract_json_body_annotation(ann: Any) -> tuple[bool, Any]:
+    """Detect Litestar v3 ``JSONBody[T]`` or default ``BodyKwarg`` annotations for any parameter name."""
+    if get_origin(ann) is Annotated:
+        args = get_args(ann)
+        if len(args) == 2:
+            meta = args[1]
+            meta_cls = type(meta)
+            meta_name = meta_cls.__name__
+            if meta_name == "JSONBody":
+                return True, args[0]
+            if meta_name == "BodyKwarg":
+                try:
+                    if bool(meta == meta_cls()):
+                        return True, args[0]
+                except Exception:
+                    return False, None
+    origin = get_origin(ann)
+    if origin is not None and getattr(origin, "__name__", "") == "JSONBody":
+        args = get_args(ann)
+        if len(args) == 1:
+            return True, args[0]
+    return False, None
+
+
+def _build_body_decoder(body_type: Any) -> Any:
+    """Compile a cached typed ``msgspec.json.Decoder`` when ``body_type`` is natively supported."""
+    if body_type is Any or body_type is inspect.Parameter.empty:
+        return None
+    try:
+        return msgspec.json.Decoder(body_type)
+    except (TypeError, ValueError):
+        return None
 
 
 def _unwrap_direct_param_annotation(ann: Any, expected_marker_cls: str) -> tuple[bool, Any]:
@@ -701,12 +932,25 @@ def _compile_direct_signature_plan(
                 return None
             path_param_names.append(param.name)
         elif param.name == "data":
-            ok, ann = _unwrap_direct_param_annotation(raw_ann, "BodyKwarg")
-            if not ok:
+            if body_param is not None:
                 return None
+            is_json_body, json_inner = _extract_json_body_annotation(raw_ann)
+            if is_json_body:
+                ann = json_inner
+            else:
+                ok, ann = _unwrap_direct_param_annotation(raw_ann, "BodyKwarg")
+                if not ok:
+                    return None
             body_param = "data"
             body_type = Any if ann is inspect.Parameter.empty else ann
         else:
+            is_json_body, json_inner = _extract_json_body_annotation(raw_ann)
+            if is_json_body:
+                if body_param is not None:
+                    return None
+                body_param = param.name
+                body_type = Any if json_inner is inspect.Parameter.empty else json_inner
+                continue
             ok, ann = _unwrap_direct_param_annotation(raw_ann, "QueryParameter")
             if not ok:
                 return None
@@ -739,6 +983,7 @@ def _compile_direct_signature_plan(
         media_type = "application/json"
 
     media_bytes = media_type.encode("latin-1")
+    body_decoder = _build_body_decoder(body_type) if body_param is not None else None
     return DirectPlan(
         fn=fn,
         is_async=is_coroutine_callable(fn),
@@ -748,19 +993,21 @@ def _compile_direct_signature_plan(
         query_params=tuple(query_specs),
         body_param=body_param,
         body_type=body_type,
-        json_headers=[(b"content-type", b"application/json")],
-        text_headers=[
+        json_headers=((b"content-type", b"application/json"),),
+        text_headers=(
             (
                 b"content-type",
                 (media_bytes + b"; charset=utf-8")
                 if media_type == "text/plain"
                 else (media_bytes if media_type.startswith("text/") else b"text/plain; charset=utf-8"),
-            )
-        ],
-        raw_bytes_headers=[
-            (b"content-type", media_bytes if media_type != "application/json" else b"application/octet-stream")
-        ],
+            ),
+        ),
+        raw_bytes_headers=(
+            (b"content-type", media_bytes if media_type != "application/json" else b"application/octet-stream"),
+        ),
         max_body_size=compiled.max_body_size,
+        body_decoder=body_decoder,
+        sync_to_thread=compiled.sync_to_thread,
     )
 
 
@@ -784,6 +1031,7 @@ async def _resolve_request_body(
     body: bytes | None,
     *,
     method: str = "POST",
+    max_body_size: int | None = None,
 ) -> bytes:
     if body is not None:
         return body
@@ -795,7 +1043,7 @@ async def _resolve_request_body(
             return preseeded
         if isinstance(preseeded, bytearray | memoryview):
             return bytes(preseeded)
-    resolved = await extract_scope_body_fast(scope, receive, body, method=method)
+    resolved = await extract_scope_body_fast(scope, receive, body, method=method, max_body_size=max_body_size)
     preseed_scope_body(scope, resolved)
     return resolved
 
@@ -804,10 +1052,11 @@ async def _execute_direct_signature_plan(
     plan: DirectPlan,
     *,
     scope: Any,
+    method: str = "GET",
     path_params: dict[str, Any],
     receive: Any,
     body: bytes | None,
-) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
+) -> tuple[int, Sequence[tuple[bytes, bytes]], bytes | memoryview] | None:
     kwargs: dict[str, Any] = {}
     for name in plan.path_param_names:
         if name not in path_params:
@@ -838,36 +1087,66 @@ async def _execute_direct_signature_plan(
                 return None
 
     if plan.body_param is not None:
-        raw_body = await _resolve_request_body(scope, receive, body)
+        raw_body = await _resolve_request_body(
+            scope,
+            receive,
+            body,
+            method=method,
+            max_body_size=plan.max_body_size,
+        )
         if plan.max_body_size is not None and len(raw_body) > plan.max_body_size:
             return None
         try:
-            decoded = decode_json(raw_body)
-            kwargs[plan.body_param] = (
-                decoded if plan.body_type is Any else msgspec.convert(decoded, type=plan.body_type)
-            )
+            if plan.body_decoder is not None:
+                kwargs[plan.body_param] = plan.body_decoder.decode(raw_body)
+            else:
+                decoded = decode_json(raw_body)
+                kwargs[plan.body_param] = (
+                    decoded if plan.body_type is Any else msgspec.convert(decoded, type=plan.body_type)
+                )
         except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError):
             return None
 
-    out = plan.fn(**kwargs)
-    if plan.is_async or inspect.isawaitable(out):
-        out = await out
+    if plan.is_async:
+        out = await plan.fn(**kwargs)
+    elif plan.sync_to_thread:
+        out = await anyio.to_thread.run_sync(functools.partial(plan.fn, **kwargs) if kwargs else plan.fn)
+    else:
+        out = plan.fn(**kwargs)
+        if inspect.isawaitable(out):
+            out = await out
 
     if out is None or plan.status_code == 204:
-        return (plan.status_code, [], b"")
+        return (plan.status_code, (), b"")
     special = serialize_fastpath_special_result(out, default_status=plan.status_code)
     if special is not None:
+        if method == "HEAD":
+            s_code, s_headers, s_body = special
+            return (s_code, _ensure_content_length_header(list(s_headers), len(s_body)), b"")
         return special
-    litestar_resp = _serialize_litestar_response(out, default_status=plan.status_code)
-    if litestar_resp is not None:
+    if type(out).__module__.startswith("litestar.response"):
+        litestar_resp = _serialize_litestar_response(out, default_status=plan.status_code)
+        if litestar_resp is None:
+            return None
+        if method == "HEAD":
+            r_code, r_headers, r_body = litestar_resp
+            return (r_code, _ensure_content_length_header(r_headers, len(r_body)), b"")
         return litestar_resp
     if isinstance(out, bytes):
-        return (plan.status_code, list(plan.raw_bytes_headers), out)
-    if isinstance(out, bytearray | memoryview):
-        return (plan.status_code, list(plan.raw_bytes_headers), bytes(out))
-    if isinstance(out, str) and plan.media_type.startswith("text/"):
-        return (plan.status_code, list(plan.text_headers), out.encode("utf-8"))
-    return (plan.status_code, list(plan.json_headers), encode_json_bytes(out))
+        out_headers: Sequence[tuple[bytes, bytes]] = plan.raw_bytes_headers
+        out_body: bytes | memoryview = out
+    elif isinstance(out, bytearray | memoryview):
+        out_headers = plan.raw_bytes_headers
+        out_body = bytes(out)
+    elif isinstance(out, str) and plan.media_type.startswith("text/"):
+        out_headers = plan.text_headers
+        out_body = out.encode("utf-8")
+    else:
+        out_headers = plan.json_headers
+        out_body = encode_json_bytes(out)
+    if method == "HEAD":
+        return (plan.status_code, _ensure_content_length_header(list(out_headers), len(out_body)), b"")
+    return (plan.status_code, out_headers, out_body)
 
 
 def _serialize_litestar_response(
@@ -875,15 +1154,22 @@ def _serialize_litestar_response(
     *,
     default_status: int,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
-    """Serialize a ``litestar.Response`` instance directly for the ASGI fastpath."""
+    """Serialize an exact ``litestar.Response`` instance directly for the ASGI fastpath."""
     out_type = type(out)
-    if not out_type.__module__.startswith("litestar.response"):
+    if out_type.__name__ != "Response" or not out_type.__module__.startswith("litestar.response"):
         return None
     if not (hasattr(out, "content") and hasattr(out, "status_code")):
         return None
-    if getattr(out, "background", None) is not None or getattr(out, "cookies", None):
+    if (
+        getattr(out, "background", None) is not None
+        or getattr(out, "cookies", None)
+        or getattr(out, "etag", None) is not None
+        or getattr(out, "cache_control", None) is not None
+    ):
         return None
-    status_code = int(getattr(out, "status_code", default_status))
+    raw_status = getattr(out, "status_code", None)
+    status_code = default_status if raw_status is None else int(raw_status)
+    encoding = str(getattr(out, "encoding", None) or "utf-8")
     raw_content = out.content
     if raw_content is None:
         body = b""
@@ -892,7 +1178,7 @@ def _serialize_litestar_response(
     elif isinstance(raw_content, bytearray | memoryview):
         body = bytes(raw_content)
     elif isinstance(raw_content, str):
-        body = raw_content.encode("utf-8")
+        body = raw_content.encode(encoding)
     else:
         body = encode_json_bytes(raw_content)
     raw_headers = getattr(out, "headers", None)
@@ -908,7 +1194,10 @@ def _serialize_litestar_response(
         media_type = getattr(out, "media_type", None) or "application/json"
         if isinstance(media_type, enum.Enum):
             media_type = media_type.value
-        headers.append((b"content-type", str(media_type).encode("latin-1")))
+        media_str = str(media_type)
+        if media_str.startswith("text/") and "charset=" not in media_str.lower():
+            media_str = f"{media_str}; charset={encoding}"
+        headers.append((b"content-type", media_str.encode("latin-1")))
     return (status_code, headers, body)
 
 
@@ -950,15 +1239,15 @@ async def _close_scope_upload_files(scope: Any) -> None:
 
 async def _offload_sse_response(asgi_response: Any, send: Any) -> None:
     ping_interval = getattr(asgi_response, "_ping_interval", None)
-    headers = list(asgi_response.encode_headers())
-    if ping_interval is None:
-        for k, v in headers:
-            if k.lower() == b"x-vertebra-sse-ping-interval":
+    raw_headers = asgi_response.encode_headers()
+    headers: list[tuple[bytes, bytes]] = []
+    for k, v in raw_headers:
+        if k.lower() == b"x-vertebra-sse-ping-interval":
+            if ping_interval is None:
                 with contextlib.suppress(ValueError, TypeError):
                     ping_interval = int(v.decode("latin-1"))
-                break
-    if ping_interval is not None and not any(k.lower() == b"x-vertebra-sse-ping-interval" for k, _ in headers):
-        headers.append((b"x-vertebra-sse-ping-interval", str(ping_interval).encode("latin-1")))
+            continue
+        headers.append((k, v))
     status_code = int(getattr(asgi_response, "status_code", 200))
     await send(
         {
@@ -976,12 +1265,29 @@ async def _offload_sse_response(asgi_response: Any, send: Any) -> None:
             }
         )
     iterator = getattr(asgi_response, "iterator", None)
-    if isinstance(iterator, AsyncIterable | AsyncGenerator):
-        async for chunk in iterator:
-            raw = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
-            await send({"type": "http.response.body", "body": raw, "more_body": True})
-    elif isinstance(iterator, Iterable | Generator):
-        for chunk in iterator:
-            raw = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
-            await send({"type": "http.response.body", "body": raw, "more_body": True})
+    try:
+        if isinstance(iterator, AsyncIterable | AsyncGenerator):
+            async for chunk in iterator:
+                raw = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+                await send({"type": "http.response.body", "body": raw, "more_body": True})
+        elif isinstance(iterator, Iterable | Generator):
+            for chunk in iterator:
+                raw = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+                await send({"type": "http.response.body", "body": raw, "more_body": True})
+    finally:
+        aclose: Any = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(Exception):
+                close_res: Any = aclose()
+                await close_res
+        else:
+            close_fn = getattr(iterator, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
     await send({"type": "http.response.body", "body": b"", "more_body": False})
+    background = getattr(asgi_response, "background", None)
+    if background is not None and callable(background):
+        bg_res = background()
+        if inspect.isawaitable(bg_res):
+            await bg_res

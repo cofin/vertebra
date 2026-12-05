@@ -172,7 +172,6 @@ class BrokerPlugin(InitPlugin):
                         provide_broker_metrics,
                         key=self.config.metrics_state_key,
                         scope="handler",
-                        use_cache=False,
                     ),
                 )
             else:

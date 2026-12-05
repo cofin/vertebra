@@ -10,8 +10,8 @@ import contextlib
 import functools
 import inspect
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, cast
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from typing import Any, Literal, cast
 
 import msgspec
 
@@ -31,8 +31,10 @@ from vertebra.framework._plugins import (
 from vertebra.framework._router import (
     Controller,
     DependencyInput,
+    ParametersInput,
     Route,
     Router,
+    TypeEncodersInput,
     _compile_path_template,
     _make_handler_id,
     _normalize_path,
@@ -45,8 +47,10 @@ from vertebra.framework.di import (
     DIContext,
     DIRegistry,
     Provider,
+    check_divergence,
     coerce_dependencies,
 )
+from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server._discovery import DiscoveryDocument
@@ -69,7 +73,7 @@ def _build_app_registry(
     di_plugins: Sequence[Any],
 ) -> DIRegistry:
     """Build and freeze the root application DIRegistry with framework seeds and user overrides."""
-    registry = DIRegistry(scopes=scopes, di_plugins=di_plugins)
+    registry = DIRegistry(scopes=scopes, di_plugins=di_plugins, name="app")
     if "app" in registry.scopes:
         registry.register_seed(Vertebra, scope="app")
         registry.register_seed(State, scope="app")
@@ -131,15 +135,17 @@ class Vertebra:
 
     __slots__ = (
         "_after_exception",
-        "_app_di_context",
         "_before_send",
         "_controllers",
         "_cross_origin_isolation",
         "_databases",
         "_debug",
         "_dependencies",
+        "_dependency_context",
+        "_dependency_registry",
         "_dependency_scopes",
-        "_di_registry",
+        "_di_check_graph_divergence",
+        "_di_check_graph_divergence_ignore",
         "_discovery_documents",
         "_exception_handlers",
         "_guards",
@@ -148,6 +154,8 @@ class Vertebra:
         "_mounts",
         "_openapi_builder",
         "_openapi_config",
+        "_opt",
+        "_parameters",
         "_plugins",
         "_procedure_router",
         "_route_di_registries",
@@ -168,6 +176,8 @@ class Vertebra:
         *,
         dependencies: DependencyInput = None,
         dependency_scopes: Sequence[str] = DEFAULT_SCOPES,
+        di_check_graph_divergence: Literal["warn", "raise", False] = "warn",
+        di_check_graph_divergence_ignore: Collection[DependencyKey] = (),
         guards: Sequence[Callable[..., Any]] | None = None,
         exception_handlers: Mapping[int | type[Exception], Callable[..., Any]] | None = None,
         after_exception: Sequence[Callable[..., Any]] = (),
@@ -178,7 +188,9 @@ class Vertebra:
         state: Mapping[str, Any] | None = None,
         stores: Mapping[str, Any] | None = None,
         openapi_config: Any = None,
-        type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+        type_encoders: TypeEncodersInput = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
         tags: Sequence[str] = (),
         on_app_init: Sequence[Callable[[AppConfig], AppConfig]] = (),
         discovery_documents: Sequence[Any] = (),
@@ -187,10 +199,13 @@ class Vertebra:
         cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off",
     ) -> None:
         """Initialize a Vertebra application via the mutable AppConfig and plugin pipeline."""
+        initial_parameters = list(coerce_layer_parameters(parameters))
         app_config = AppConfig(
             route_handlers=list(route_handlers),
             dependencies=coerce_dependencies(dependencies),
             dependency_scopes=tuple(dependency_scopes),
+            di_check_graph_divergence=di_check_graph_divergence,
+            di_check_graph_divergence_ignore=list(di_check_graph_divergence_ignore),
             guards=list(guards) if guards else [],
             exception_handlers=dict(exception_handlers) if exception_handlers else {},
             after_exception=list(after_exception),
@@ -202,6 +217,8 @@ class Vertebra:
             stores=dict(stores) if stores else {},
             openapi_config=openapi_config,
             type_encoders=dict(type_encoders) if type_encoders else {},
+            opt=dict(opt) if opt else {},
+            parameters=initial_parameters,
             debug=bool(debug),
             cross_origin_isolation=cross_origin_isolation,
             tags=list(tags),
@@ -252,34 +269,49 @@ class Vertebra:
         self._openapi_config: Any = app_config.openapi_config
         self._openapi_builder: Any = None
         self._dependencies: dict[DependencyKey, Provider] = coerce_dependencies(app_config.dependencies)
+        self._di_check_graph_divergence: Literal["warn", "raise", False] = app_config.di_check_graph_divergence
+        self._di_check_graph_divergence_ignore: frozenset[DependencyKey] = frozenset(
+            app_config.di_check_graph_divergence_ignore
+        )
         resolved_scopes = tuple(app_config.dependency_scopes) if app_config.dependency_scopes else DEFAULT_SCOPES
-        self._di_registry: DIRegistry = _build_app_registry(
+        self._dependency_registry: DIRegistry = _build_app_registry(
             self._dependencies,
             scopes=resolved_scopes,
             di_plugins=self._plugins.di,
         )
-        self._dependency_scopes: tuple[str, ...] = self._di_registry.scopes
+        self._dependency_scopes: tuple[str, ...] = self._dependency_registry.scopes
         self._route_di_registries: list[DIRegistry] = []
-        self._app_di_context: DIContext | None = None
+        self._dependency_context: DIContext | None = None
         if "app" in self._dependency_scopes:
             active_app_seeds: dict[DependencyKey, Any] = {}
-            if Vertebra in self._di_registry.providers and self._di_registry.providers[Vertebra].is_seed:
+            if (
+                Vertebra in self._dependency_registry.providers
+                and self._dependency_registry.providers[Vertebra].is_seed
+            ):
                 active_app_seeds[Vertebra] = self
-            if State in self._di_registry.providers and self._di_registry.providers[State].is_seed:
+            if State in self._dependency_registry.providers and self._dependency_registry.providers[State].is_seed:
                 active_app_seeds[State] = self._state
-            self._app_di_context = DIContext(self._di_registry, "app", seeds=active_app_seeds).__enter__()
+            self._dependency_context = DIContext(
+                self._dependency_registry,
+                "app",
+                seeds=active_app_seeds,
+                allow_lazy_seeds=True,
+            ).__enter__()
 
         self._guards: tuple[Callable[..., Any], ...] = tuple(app_config.guards)
         self._exception_handlers: dict[int | type[Exception], Callable[..., Any]] = dict(app_config.exception_handlers)
         self._after_exception: tuple[Callable[..., Any], ...] = tuple(app_config.after_exception)
         self._before_send: tuple[Callable[..., Any], ...] = tuple(app_config.before_send)
         self._type_encoders: dict[Any, Callable[[Any], Any]] = dict(app_config.type_encoders)
+        self._opt: dict[str, Any] = dict(app_config.opt)
+        self._parameters: LayerParameters = coerce_layer_parameters(app_config.parameters)
         self._tags: tuple[str, ...] = tuple(app_config.tags)
 
         self._procedure_router = ProcedureRouter(
             guards=self._guards,
-            di_registry=self._di_registry,
-            app_di_context=self._app_di_context,
+            opt=self._opt,
+            di_registry=self._dependency_registry,
+            app_di_context=self._dependency_context,
         )
 
         for doc in app_config.discovery_documents:
@@ -337,14 +369,34 @@ class Vertebra:
         return self._procedure_router
 
     @property
-    def di_registry(self) -> DIRegistry:
+    def dependency_registry(self) -> DIRegistry:
         """Return the application's frozen root DIRegistry."""
-        return self._di_registry
+        return self._dependency_registry
 
     @property
-    def app_di_context(self) -> DIContext | None:
+    def dependency_context(self) -> DIContext | None:
         """Return the application's root app-scoped DIContext, or None when 'app' scope is omitted."""
-        return self._app_di_context
+        return self._dependency_context
+
+    @property
+    def di_check_graph_divergence(self) -> Literal["warn", "raise", False]:
+        """Return the configured shared-scope DI graph divergence policy."""
+        return self._di_check_graph_divergence
+
+    @property
+    def di_check_graph_divergence_ignore(self) -> frozenset[DependencyKey]:
+        """Return dependency keys excluded from shared-scope DI graph divergence checks."""
+        return self._di_check_graph_divergence_ignore
+
+    @property
+    def opt(self) -> dict[str, Any]:
+        """Return application-level custom metadata dictionary."""
+        return dict(self._opt)
+
+    @property
+    def parameters(self) -> LayerParameters:
+        """Return application-level sequence-only layer parameter declarations."""
+        return self._parameters
 
     @property
     def dependencies(self) -> dict[DependencyKey, Provider]:
@@ -448,18 +500,29 @@ class Vertebra:
         """Return whether debug/development mode is enabled on this Vertebra instance."""
         return self._debug
 
+    def _check_app_divergence(self, left: DIRegistry, right: DIRegistry) -> None:
+        """Check two frozen registries for app-scope divergence according to the configured policy."""
+        if self._di_check_graph_divergence is False:
+            return
+        check_divergence(
+            (left, right),
+            shared_scopes=("app",),
+            on_divergence=self._di_check_graph_divergence,
+            ignore=self._di_check_graph_divergence_ignore,
+        )
+
     def extend_dependencies(self, dependencies: DependencyInput) -> DIRegistry:
         """Merge additional dependencies into the application's frozen DIRegistry after init."""
         coerced = coerce_dependencies(dependencies)
         if not coerced:
-            return self._di_registry
-        new_registry = self._di_registry.merge(coerced, di_plugins=self._plugins.di).freeze()
+            return self._dependency_registry
+        new_registry = self._dependency_registry.merge(coerced, di_plugins=self._plugins.di, name="app").freeze()
         if "app" in self._dependency_scopes:
             for route_reg in self._route_di_registries:
-                new_registry.check_divergence(route_reg, shared_scopes=("app",))
-        if self._app_di_context is not None:
-            self._app_di_context.rebind_registry(new_registry)
-        self._di_registry = new_registry
+                self._check_app_divergence(new_registry, route_reg)
+        if self._dependency_context is not None:
+            self._dependency_context.rebind_registry(new_registry)
+        self._dependency_registry = new_registry
         self._dependencies.update(coerced)
         self._procedure_router._di_registry = new_registry
         return new_registry
@@ -467,20 +530,37 @@ class Vertebra:
     def add_route(self, route: Route) -> None:
         """Append a single Route definition, bind its DI registry, index its handler, and notify plugins."""
         route_exception_handlers: dict[int | type[Exception], ExceptionHandler] = dict(route.exception_handlers)
+        route_opt: dict[str, Any] = dict(route.opt)
+        route_parameters: LayerParameters = route.parameters
+        route_type_encoders: dict[Any, Callable[[Any], Any]] = dict(route.type_encoders)
+        has_app_layer = bool(
+            self._dependencies
+            or self._guards
+            or self._exception_handlers
+            or self._opt
+            or self._parameters
+            or self._type_encoders
+        )
         effective_route = (
             route.with_context(
                 dependencies=self._dependencies,
                 guards=self._guards,
                 exception_handlers=self._exception_handlers,
+                opt=self._opt,
+                parameters=self._parameters,
+                type_encoders=self._type_encoders,
             )
-            if (self._dependencies or self._guards or self._exception_handlers)
+            if has_app_layer
             else route
         )
-        route_registry = self._di_registry.merge(effective_route.dependencies).freeze()
+        route_registry = self._dependency_registry.merge(
+            effective_route.dependencies,
+            name=f"{effective_route.method} {effective_route.path}",
+        ).freeze()
         if "app" in self._dependency_scopes:
-            route_registry.check_divergence(self._di_registry, shared_scopes=("app",))
+            self._check_app_divergence(route_registry, self._dependency_registry)
             for existing_registry in self._route_di_registries:
-                route_registry.check_divergence(existing_registry, shared_scopes=("app",))
+                self._check_app_divergence(route_registry, existing_registry)
 
         req_scope_index: int | None = None
         if "request" in self._dependency_scopes:
@@ -491,7 +571,7 @@ class Vertebra:
             )
             req_scope_index = route_registry.validate_scope(
                 "request",
-                parent_scope="app" if self._app_di_context is not None else None,
+                parent_scope="app" if self._dependency_context is not None else None,
                 seed_keys=active_req_seeds,
             )
 
@@ -500,7 +580,7 @@ class Vertebra:
             handler_parent: str | None = (
                 "request"
                 if "request" in self._dependency_scopes
-                else ("app" if self._app_di_context is not None else None)
+                else ("app" if self._dependency_context is not None else None)
             )
             handler_scope_index = route_registry.validate_scope(
                 "handler",
@@ -529,14 +609,17 @@ class Vertebra:
         wrapped.__vertebra_bound_route__ = effective_route
         wrapped.__vertebra_route_exception_handlers__ = route_exception_handlers
         wrapped.__vertebra_route_guards__ = route.guards
+        wrapped.__vertebra_route_opt__ = route_opt
+        wrapped.__vertebra_route_parameters__ = route_parameters
+        wrapped.__vertebra_route_type_encoders__ = route_type_encoders
         wrapped.__vertebra_app_hooks__ = (
             self._after_exception,
             self._before_send,
             self._debug,
-            dict(self._type_encoders),
+            dict(effective_route.type_encoders),
         )
         wrapped.__vertebra_di_registry__ = route_registry
-        wrapped.__vertebra_app_di_context__ = self._app_di_context
+        wrapped.__vertebra_app_di_context__ = self._dependency_context
         wrapped.__vertebra_request_scope_index__ = req_scope_index
         wrapped.__vertebra_handler_scope_index__ = handler_scope_index
         self._handlers[handler_id] = handler_fn
@@ -621,6 +704,8 @@ class Vertebra:
             route_handlers=[],
             dependencies=dict(self._dependencies),
             dependency_scopes=self._dependency_scopes,
+            di_check_graph_divergence=self._di_check_graph_divergence,
+            di_check_graph_divergence_ignore=list(self._di_check_graph_divergence_ignore),
             guards=list(self._guards),
             exception_handlers=dict(self._exception_handlers),
             after_exception=list(self._after_exception),
@@ -632,6 +717,8 @@ class Vertebra:
             stores=dict(self._stores),
             openapi_config=self._openapi_config,
             type_encoders=dict(self._type_encoders),
+            opt=dict(self._opt),
+            parameters=list(self._parameters),
             debug=self._debug,
             cross_origin_isolation=self._cross_origin_isolation,
             tags=list(self._tags),
@@ -654,13 +741,13 @@ class Vertebra:
             if added_deps:
                 self.extend_dependencies(added_deps)
             elif len(new_plugins.di) != len(prev_plugins.di):
-                new_registry = self._di_registry.merge(di_plugins=new_plugins.di).freeze()
+                new_registry = self._dependency_registry.merge(di_plugins=new_plugins.di, name="app").freeze()
                 if "app" in self._dependency_scopes:
                     for route_reg in self._route_di_registries:
-                        new_registry.check_divergence(route_reg, shared_scopes=("app",))
-                if self._app_di_context is not None:
-                    self._app_di_context.rebind_registry(new_registry)
-                self._di_registry = new_registry
+                        self._check_app_divergence(new_registry, route_reg)
+                if self._dependency_context is not None:
+                    self._dependency_context.rebind_registry(new_registry)
+                self._dependency_registry = new_registry
                 self._procedure_router._di_registry = new_registry
         except Exception:
             self._plugins = prev_plugins
@@ -671,10 +758,14 @@ class Vertebra:
         prev_after_exception = self._after_exception
         prev_before_send = self._before_send
         prev_type_encoders = dict(self._type_encoders)
+        prev_opt = dict(self._opt)
+        prev_parameters = self._parameters
         prev_debug = self._debug
 
         self._state.update(live_config.state)
-        self._dependency_scopes = self._di_registry.scopes
+        self._dependency_scopes = self._dependency_registry.scopes
+        self._di_check_graph_divergence = live_config.di_check_graph_divergence
+        self._di_check_graph_divergence_ignore = frozenset(live_config.di_check_graph_divergence_ignore)
         self._guards = tuple(live_config.guards)
         self._exception_handlers = dict(live_config.exception_handlers)
         self._after_exception = tuple(live_config.after_exception)
@@ -683,6 +774,8 @@ class Vertebra:
         self._shutdown_hooks = list(live_config.on_shutdown)
         self._stores.update(live_config.stores)
         self._type_encoders = dict(live_config.type_encoders)
+        self._opt = dict(live_config.opt)
+        self._parameters = coerce_layer_parameters(live_config.parameters)
         self._tags = tuple(live_config.tags)
         self._openapi_config = live_config.openapi_config
         self._debug = bool(live_config.debug)
@@ -701,6 +794,8 @@ class Vertebra:
             or self._after_exception != prev_after_exception
             or self._before_send != prev_before_send
             or self._type_encoders != prev_type_encoders
+            or self._opt != prev_opt
+            or self._parameters != prev_parameters
             or self._debug != prev_debug
         ):
             self._refresh_bound_route_metadata()
@@ -723,13 +818,7 @@ class Vertebra:
             callback(self)
 
     def _refresh_bound_route_metadata(self) -> None:
-        """Rebind app guards and exception handlers around route-own values and refresh hook metadata on wrappers."""
-        app_hooks = (
-            self._after_exception,
-            self._before_send,
-            self._debug,
-            dict(self._type_encoders),
-        )
+        """Rebind app guards, exception handlers, opt, parameters, and type_encoders around route-own values."""
         updated_routes_by_old_id: dict[int, Route] = {}
         for handler_fn in self._handlers.values():
             wrapped = cast("Any", handler_fn)
@@ -742,13 +831,37 @@ class Vertebra:
                 merged_exc.update(route_exc)
             route_guards = getattr(wrapped, "__vertebra_route_guards__", None)
             merged_guards = (*self._guards, *route_guards) if isinstance(route_guards, tuple) else bound_route.guards
+            route_opt = getattr(wrapped, "__vertebra_route_opt__", None)
+            merged_opt: dict[str, Any] = (
+                {**self._opt, **route_opt} if isinstance(route_opt, Mapping) else dict(bound_route.opt)
+            )
+            route_params = getattr(wrapped, "__vertebra_route_parameters__", None)
+            merged_params = (
+                route_params.over(self._parameters)
+                if isinstance(route_params, LayerParameters)
+                else bound_route.parameters
+            )
+            route_encoders = getattr(wrapped, "__vertebra_route_type_encoders__", None)
+            merged_encoders: dict[Any, Callable[[Any], Any]] = (
+                {**self._type_encoders, **route_encoders}
+                if isinstance(route_encoders, Mapping)
+                else dict(bound_route.type_encoders)
+            )
             updated_route = msgspec.structs.replace(
                 bound_route,
                 guards=merged_guards,
                 exception_handlers=merged_exc,
+                opt=merged_opt,
+                parameters=merged_params,
+                type_encoders=merged_encoders,
             )
             wrapped.__vertebra_bound_route__ = updated_route
-            wrapped.__vertebra_app_hooks__ = app_hooks
+            wrapped.__vertebra_app_hooks__ = (
+                self._after_exception,
+                self._before_send,
+                self._debug,
+                dict(merged_encoders),
+            )
             updated_routes_by_old_id[id(bound_route)] = updated_route
 
         if updated_routes_by_old_id:
@@ -775,9 +888,56 @@ class Vertebra:
             name,
             payload,
             request=request,
-            di_registry=self._di_registry,
-            app_di_context=self._app_di_context,
+            di_registry=self._dependency_registry,
+            app_di_context=self._dependency_context,
         )
+
+    def route(
+        self,
+        path: str,
+        *,
+        http_method: str | Sequence[str],
+        sync_to_thread: bool = False,
+        dependencies: DependencyInput = None,
+        guards: Sequence[Callable[..., Any]] | None = None,
+        tags: Sequence[str] = (),
+        status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Register a handler for one or more HTTP methods."""
+        methods = (http_method,) if isinstance(http_method, str) else tuple(http_method)
+        if not methods:
+            msg = "route() requires at least one HTTP method"
+            raise ValueError(msg)
+        normalized = _normalize_path(path)
+        coerced_params = coerce_layer_parameters(parameters)
+
+        def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
+            segments = _compile_path_template(normalized)
+            for method in methods:
+                self.add_route(
+                    Route(
+                        method=method.upper(),
+                        path=normalized,
+                        handler=handler,
+                        segments=segments,
+                        sync_to_thread=sync_to_thread,
+                        dependencies=coerce_dependencies(dependencies),
+                        guards=tuple(guards) if guards else (),
+                        tags=tuple(tags),
+                        status_code=status_code,
+                        exception_handlers=dict(exception_handlers) if exception_handlers else {},
+                        opt=dict(opt) if opt else {},
+                        parameters=coerced_params,
+                        type_encoders=dict(type_encoders) if type_encoders else {},
+                    )
+                )
+            return handler
+
+        return decorator
 
     def get(
         self,
@@ -789,6 +949,9 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a GET handler."""
         return self._route(
@@ -800,6 +963,9 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
         )
 
     def post(
@@ -812,6 +978,9 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a POST handler."""
         return self._route(
@@ -823,6 +992,9 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
         )
 
     def put(
@@ -835,6 +1007,9 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PUT handler."""
         return self._route(
@@ -846,6 +1021,9 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
         )
 
     def delete(
@@ -858,6 +1036,9 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a DELETE handler."""
         return self._route(
@@ -869,6 +1050,9 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
         )
 
     def patch(
@@ -881,6 +1065,9 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PATCH handler."""
         return self._route(
@@ -892,6 +1079,67 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
+        )
+
+    def head(
+        self,
+        path: str,
+        *,
+        sync_to_thread: bool = False,
+        dependencies: DependencyInput = None,
+        guards: Sequence[Callable[..., Any]] | None = None,
+        tags: Sequence[str] = (),
+        status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Register a HEAD handler."""
+        return self._route(
+            "HEAD",
+            path,
+            sync_to_thread=sync_to_thread,
+            dependencies=dependencies,
+            guards=guards,
+            tags=tags,
+            status_code=status_code,
+            exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
+        )
+
+    def options(
+        self,
+        path: str,
+        *,
+        sync_to_thread: bool = False,
+        dependencies: DependencyInput = None,
+        guards: Sequence[Callable[..., Any]] | None = None,
+        tags: Sequence[str] = (),
+        status_code: int = 200,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Register an OPTIONS handler."""
+        return self._route(
+            "OPTIONS",
+            path,
+            sync_to_thread=sync_to_thread,
+            dependencies=dependencies,
+            guards=guards,
+            tags=tags,
+            status_code=status_code,
+            exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
         )
 
     def mount(
@@ -1055,8 +1303,8 @@ class Vertebra:
                     if inspect.isawaitable(res):
                         await res
         finally:
-            if self._app_di_context is not None:
-                await self._app_di_context.aclose()
+            if self._dependency_context is not None:
+                await self._dependency_context.aclose()
 
     def _register_procedure_and_mount(self, proc: Procedure, *, prefix: str) -> None:
         """Register a Procedure in the app's ProcedureRouter and mount its HTTP and gRPC endpoints."""
@@ -1073,8 +1321,8 @@ class Vertebra:
                 proc_name,
                 payload,
                 request=request,
-                di_registry=self._di_registry,
-                app_di_context=self._app_di_context,
+                di_registry=self._dependency_registry,
+                app_di_context=self._dependency_context,
             )
             headers_obj = getattr(request, "headers", None)
             req_ct = (
@@ -1109,28 +1357,24 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Create and register a Route on this Vertebra instance."""
-        normalized = _normalize_path(path)
-
-        def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
-            segments = _compile_path_template(normalized)
-            route = Route(
-                method=method.upper(),
-                path=normalized,
-                handler=handler,
-                segments=segments,
-                sync_to_thread=sync_to_thread,
-                dependencies=coerce_dependencies(dependencies),
-                guards=tuple(guards) if guards else (),
-                tags=tuple(tags),
-                status_code=status_code,
-                exception_handlers=dict(exception_handlers) if exception_handlers else {},
-            )
-            self.add_route(route)
-            return handler
-
-        return decorator
+        return self.route(
+            path,
+            http_method=method,
+            sync_to_thread=sync_to_thread,
+            dependencies=dependencies,
+            guards=guards,
+            tags=tags,
+            status_code=status_code,
+            exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
+        )
 
     @staticmethod
     async def _run_hooks(hooks: list[LifecycleHook]) -> None:

@@ -86,8 +86,8 @@ def create_app(token: str | None = None) -> Vertebra:
             )
         return SecurityContext(principal=principal)
 
-    version = Router(prefix="/v1", route_handlers=[ItemController])
-    api = Router(prefix="/api", route_handlers=[version], guards=[requires_role("inventory")])
+    version = Router(path="/v1", route_handlers=[ItemController])
+    api = Router(path="/api", route_handlers=[version], guards=[requires_role("inventory")])
     return Vertebra(
         route_handlers=[health, api],
         plugins=[SecurityPlugin(security_context_provider=provide_security_context)],

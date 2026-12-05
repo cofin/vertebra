@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Buffer, Callable
+from collections.abc import Awaitable, Buffer, Callable, Sequence
 from contextlib import suppress
 from typing import Any, Protocol, cast
 
@@ -14,7 +14,7 @@ from vertebra.server._fastpath_core import (
     serialize_fastpath_special_result,
     set_attached_fastpath,
 )
-from vertebra.typing import VertebraError
+from vertebra.typing import Empty, EmptyType, VertebraError
 from vertebra.utils.type_guards import is_coroutine_callable
 
 __all__ = (
@@ -150,7 +150,7 @@ async def extract_scope_body_fast(
 async def send_asgi_direct(
     send: Any,
     status_code: int,
-    encoded_headers: list[tuple[bytes, bytes]],
+    encoded_headers: Sequence[tuple[bytes, bytes]],
     raw_body: bytes | memoryview,
 ) -> None:
     """Emit an HTTP response via single-call send_raw_response when supported, or standard 2-dict ASGI send."""
@@ -182,25 +182,66 @@ async def send_asgi_direct(
     )
 
 
+def _resolve_wrapper_max_body_size(bypass: Any, fallback_app: Any) -> int | None:
+    """Resolve an outer body ceiling from app or route configuration without clamping larger limits."""
+    app_limit: int | None = None
+    has_app_limit = False
+    for candidate in (getattr(bypass, "_app", None), fallback_app):
+        if candidate is None:
+            continue
+        if hasattr(candidate, "request_max_body_size"):
+            raw = getattr(candidate, "request_max_body_size", None)
+            has_app_limit = True
+            if raw is None:
+                return None
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                app_limit = raw
+                break
+    compiled_routes = getattr(bypass, "_compiled_routes", None)
+    if isinstance(compiled_routes, dict) and compiled_routes:
+        route_limits: list[int] = []
+        for route in compiled_routes.values():
+            r_limit = getattr(route, "max_body_size", None)
+            if r_limit is None:
+                return None
+            if isinstance(r_limit, int) and not isinstance(r_limit, bool):
+                route_limits.append(r_limit)
+        if route_limits:
+            if app_limit is not None:
+                route_limits.append(app_limit)
+            return max(route_limits)
+    return app_limit if has_app_limit else None
+
+
 def wrap_asgi_fastpath(
     bypass: Any,
     fallback_app: Callable[..., Any],
     *,
-    max_body_size: int | None = DEFAULT_MAX_BODY_SIZE,
+    max_body_size: int | None | EmptyType = Empty,
 ) -> Callable[..., Any]:
     """Wrap an ASGI 3.0 callable with zero-closure C-API fastpath dispatch and replay fallback."""
     dispatch_fn = getattr(bypass, "dispatch_async", None) or bypass.dispatch
+    resolved_max_body_size: int | None = (
+        _resolve_wrapper_max_body_size(bypass, fallback_app) if max_body_size is Empty else max_body_size
+    )
 
     async def _fastpath_asgi_app(scope: Any, receive: Any, send: Any) -> None:
+        has_get = hasattr(scope, "get")
+        scope_type = scope.get("type", "http") if has_get else scope["type"]
+        if scope_type != "http":
+            await fallback_app(scope, receive, send)
+            return
+
         send_owner = getattr(send, "__self__", None)
         has_native_send_state = hasattr(send, "started") or (send_owner is not None and hasattr(send_owner, "started"))
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else "GET").upper()
+        raw_method = scope.get("method", "GET") if has_get else scope["method"]
+        method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
         try:
             has_prebuffered_body = _probe_and_cache_prebuffered_body(
                 scope,
                 receive,
                 method=method,
-                max_body_size=max_body_size,
+                max_body_size=resolved_max_body_size,
             )
         except PayloadTooLargeError:
             await send_asgi_direct(send, 413, list(_PAYLOAD_TOO_LARGE_HEADERS), _PAYLOAD_TOO_LARGE_BODY)
@@ -227,19 +268,16 @@ def wrap_asgi_fastpath(
         sent_via_callback = False
         buffered_messages: list[Any] = []
         buffered_bytes = 0
-        upstream_exhausted = False
 
         async def _buffering_receive() -> Any:
-            nonlocal buffered_bytes, upstream_exhausted
+            nonlocal buffered_bytes
             msg = await receive()
             if isinstance(msg, dict) and msg.get("type") == "http.request":
                 chunk = msg.get("body", b"")
                 if chunk:
                     buffered_bytes += len(chunk)
-                    if max_body_size is not None and buffered_bytes > max_body_size:
-                        raise PayloadTooLargeError(max_body_size)
-                if not msg.get("more_body", False):
-                    upstream_exhausted = True
+                    if resolved_max_body_size is not None and buffered_bytes > resolved_max_body_size:
+                        raise PayloadTooLargeError(resolved_max_body_size)
             buffered_messages.append(msg)
             return msg
 
@@ -272,8 +310,6 @@ def wrap_asgi_fastpath(
                 item = buffered_messages[replay_idx]
                 replay_idx += 1
                 return item
-            if upstream_exhausted:
-                return {"type": "http.request", "body": b"", "more_body": False}
             return await receive()
 
         await fallback_app(scope, _replay_receive, send)

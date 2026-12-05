@@ -103,12 +103,39 @@ def _join_mount_path(prefix: str, path: str) -> str:
     return f"{clean_prefix}{clean_path}"
 
 
+def _mount_has_middleware(route: Any) -> bool:
+    if getattr(route, "middleware", None):
+        return True
+    if hasattr(route, "_base_app"):
+        return getattr(route, "app", None) is not getattr(route, "_base_app", None)
+    return False
+
+
+def _route_has_middleware(route: Any, endpoint: Any) -> bool:
+    if getattr(route, "middleware", None):
+        return True
+    route_app = getattr(route, "app", None)
+    if route_app is None or route_app is endpoint:
+        return False
+    return not (
+        getattr(route_app, "__module__", "") == "starlette.routing"
+        and getattr(route_app, "__qualname__", "") == "request_response.<locals>.app"
+    )
+
+
 def _walk_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRoute]) -> None:
     for route in routes:
         cls_name = type(route).__name__
         route_path = getattr(route, "path", None)
         sub_routes = getattr(route, "routes", None)
         if sub_routes is not None and isinstance(route_path, str):
+            if _mount_has_middleware(route):
+                continue
+            mounted_app = getattr(route, "_base_app", getattr(route, "app", None))
+            if mounted_app is not None and (
+                getattr(mounted_app, "user_middleware", None) or getattr(mounted_app, "exception_handlers", None)
+            ):
+                continue
             mounted_prefix = _join_mount_path(prefix, route_path)
             _walk_routes(sub_routes, prefix=mounted_prefix, out=out)
             continue
@@ -119,6 +146,8 @@ def _walk_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRoute]) ->
         endpoint = getattr(route, "endpoint", None)
         methods = getattr(route, "methods", None)
         if not isinstance(route_path, str) or endpoint is None:
+            continue
+        if _route_has_middleware(route, endpoint):
             continue
 
         full_path = _join_mount_path(prefix, route_path)

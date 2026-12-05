@@ -40,17 +40,62 @@ class ArrowQuerySetMixin:
         cols = list(fields) if fields else (list(records[0].keys()) if records else [])
         return cols, records
 
+    def _try_native_select_to_arrow(self, fields: Sequence[str] | None = None) -> Any | None:
+        """Route compiled Django QuerySet SQL directly to connection ``select_to_arrow()`` when supported."""
+        target: Any = self
+        if fields:
+            values_fn = getattr(self, "values", None)
+            if callable(values_fn):
+                projected = values_fn(*fields)
+                if getattr(projected, "query", None) is not None:
+                    target = projected
+        query = getattr(target, "query", None)
+        if query is None:
+            return None
+        db_alias = getattr(target, "db", None) or getattr(target, "_db", None) or "default"
+        django_db = import_optional("django.db")
+        connections = getattr(django_db, "connections", None) if django_db is not None else None
+        if connections is None:
+            return None
+        try:
+            conn = connections[db_alias]
+        except Exception:
+            return None
+        select_to_arrow = getattr(conn, "select_to_arrow", None)
+        if not callable(select_to_arrow):
+            return None
+        sql_with_params: Any = getattr(query, "sql_with_params", None)
+        if callable(sql_with_params):
+            compiled_pair: Any = sql_with_params()
+            sql, params = compiled_pair
+            return select_to_arrow(sql, params)
+        get_compiler: Any = getattr(query, "get_compiler", None)
+        if callable(get_compiler):
+            compiler: Any = get_compiler(using=db_alias)
+            sql, params = compiler.as_sql()
+            return select_to_arrow(sql, params)
+        return None
+
     def to_arrow(self, *, fields: Sequence[str] | None = None) -> Any:
-        """Execute this QuerySet and return a ``pyarrow.Table``."""
+        """Execute this QuerySet and return a ``pyarrow.Table`` via native Arrow path when available."""
         pa = import_optional("pyarrow")
         if pa is None:
             msg = "pyarrow is required for QuerySet.to_arrow()"
             raise RuntimeError(msg)
+        native_table = self._try_native_select_to_arrow(fields=fields)
+        if native_table is not None:
+            return native_table
+        values_list_fn = getattr(self, "values_list", None)
+        if callable(values_list_fn) and fields:
+            raw_rows = list(cast("Iterable[tuple[Any, ...]]", values_list_fn(*fields)))
+            if not raw_rows:
+                return pa.Table.from_pydict({col: pa.array([]) for col in fields})
+            return pa.Table.from_pydict({col: [row[idx] for row in raw_rows] for idx, col in enumerate(fields)})
         cols, records = self._extract_records(fields=fields)
         if not records:
             arrays = {col: pa.array([]) for col in cols}
             return pa.Table.from_pydict(arrays)
-        return pa.Table.from_pylist(records)
+        return pa.Table.from_pydict({col: [rec.get(col) for rec in records] for col in cols})
 
     def to_polars(self, *, fields: Sequence[str] | None = None) -> Any:
         """Execute this QuerySet and return a ``polars.DataFrame`` via Arrow zero-copy handoff."""

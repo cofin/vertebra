@@ -1,8 +1,11 @@
 //! Lazy headers proxy for `Request`.
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 pub(crate) use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
@@ -123,25 +126,236 @@ pub(crate) fn compact_pairs_dict<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<B
     Ok(dict)
 }
 
+/// Strip a mount prefix from `path` only on a path segment boundary.
+///
+/// Matches when `path == normalized_root` (returning `"/"`) or when `path` begins with
+/// `normalized_root` followed immediately by `'/'`.
+#[inline]
+pub(crate) fn strip_root_path<'a>(path: &'a str, root_path: &str) -> &'a str {
+    let normalized = root_path.trim_end_matches('/');
+    if normalized.is_empty() {
+        return path;
+    }
+    if let Some(rem) = path.strip_prefix(normalized) {
+        if rem.is_empty() {
+            return "/";
+        }
+        if rem.starts_with('/') {
+            return rem;
+        }
+    }
+    path
+}
+
+#[inline]
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode raw URI bytes, borrowing without allocation when no `%` is present.
+///
+/// Incomplete or non-hex `%` sequences are preserved verbatim.
+#[inline]
+pub(crate) fn percent_decode_bytes(input: &[u8]) -> Cow<'_, [u8]> {
+    let Some(first_pct) = input.iter().position(|&b| b == b'%') else {
+        return Cow::Borrowed(input);
+    };
+    let mut out = Vec::with_capacity(input.len());
+    out.extend_from_slice(&input[..first_pct]);
+    let mut i = first_pct;
+    while i < input.len() {
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(input[i + 1]),
+                decode_hex_nibble(input[i + 2]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    Cow::Owned(out)
+}
+
+/// Percent-decode a UTF-8 path string without allocating when no `%` is present.
+///
+/// Incomplete or non-hex `%` sequences are preserved verbatim; invalid UTF-8 byte runs
+/// are replaced with U+FFFD.
+#[inline]
+pub(crate) fn percent_decode_utf8(input: &str) -> Cow<'_, str> {
+    match percent_decode_bytes(input.as_bytes()) {
+        Cow::Borrowed(_) => Cow::Borrowed(input),
+        Cow::Owned(bytes) => match String::from_utf8(bytes) {
+            Ok(decoded) => Cow::Owned(decoded),
+            Err(err) => Cow::Owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        },
+    }
+}
+
+/// Decode raw HTTP bytes using ISO-8859-1 (latin-1), borrowing without allocation when ASCII.
+#[inline]
+pub(crate) fn decode_latin1(bytes: &[u8]) -> Cow<'_, str> {
+    if bytes.is_ascii() {
+        // SAFETY: Every byte is `<= 0x7F`, so `bytes` is valid UTF-8.
+        return Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(bytes) });
+    }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(b as char);
+    }
+    Cow::Owned(out)
+}
+
+/// Create a compact 1-byte `str` from ISO-8859-1 (latin-1) bytes without UTF-8 transcoding.
+#[inline]
+pub(crate) fn wire_latin1_str<'py>(
+    py: Python<'py>,
+    bytes: &[u8],
+) -> PyResult<Bound<'py, PyString>> {
+    let max_char = if bytes.is_ascii() { 127 } else { 255 };
+    // SAFETY: `py` proves the GIL is held. `PyUnicode_New(len, max_char)` returns a new compact
+    // 1-byte string (`kind = 1BYTE`) for `max_char <= 255`, or NULL with an exception set.
+    // Every byte is `<= max_char` (ASCII `<= 127`, latin-1 `<= 255`).
+    unsafe {
+        let ptr = ffi::PyUnicode_New(bytes.len() as ffi::Py_ssize_t, max_char);
+        let string = Bound::from_owned_ptr_or_err(py, ptr)?;
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                ffi::PyUnicode_1BYTE_DATA(ptr),
+                bytes.len(),
+            );
+        }
+        Ok(string.cast_into_unchecked::<PyString>())
+    }
+}
+
+const COMMON_HEADER_BYTES: [&[u8]; 26] = [
+    b"host",
+    b"accept",
+    b"accept-encoding",
+    b"accept-language",
+    b"user-agent",
+    b"content-type",
+    b"content-length",
+    b"authorization",
+    b"cookie",
+    b"connection",
+    b"origin",
+    b"referer",
+    b"cache-control",
+    b"if-none-match",
+    b"if-modified-since",
+    b"x-forwarded-for",
+    b"x-forwarded-proto",
+    b"x-forwarded-host",
+    b"x-request-id",
+    b"upgrade",
+    b"sec-websocket-key",
+    b"sec-websocket-version",
+    b"range",
+    b"etag",
+    b"pragma",
+    b"te",
+];
+
+static INTERNED_HEADER_BYTES: PyOnceLock<[Py<PyBytes>; COMMON_HEADER_BYTES.len()]> =
+    PyOnceLock::new();
+
+#[inline]
+fn interned_header_bytes_index(name: &[u8]) -> Option<usize> {
+    match name {
+        b"host" => Some(0),
+        b"accept" => Some(1),
+        b"accept-encoding" => Some(2),
+        b"accept-language" => Some(3),
+        b"user-agent" => Some(4),
+        b"content-type" => Some(5),
+        b"content-length" => Some(6),
+        b"authorization" => Some(7),
+        b"cookie" => Some(8),
+        b"connection" => Some(9),
+        b"origin" => Some(10),
+        b"referer" => Some(11),
+        b"cache-control" => Some(12),
+        b"if-none-match" => Some(13),
+        b"if-modified-since" => Some(14),
+        b"x-forwarded-for" => Some(15),
+        b"x-forwarded-proto" => Some(16),
+        b"x-forwarded-host" => Some(17),
+        b"x-request-id" => Some(18),
+        b"upgrade" => Some(19),
+        b"sec-websocket-key" => Some(20),
+        b"sec-websocket-version" => Some(21),
+        b"range" => Some(22),
+        b"etag" => Some(23),
+        b"pragma" => Some(24),
+        b"te" => Some(25),
+        _ => None,
+    }
+}
+
+#[inline]
+fn interned_header_bytes_table(py: Python<'_>) -> &[Py<PyBytes>; COMMON_HEADER_BYTES.len()] {
+    INTERNED_HEADER_BYTES.get_or_init(py, || {
+        std::array::from_fn(|idx| {
+            let b = PyBytes::new(py, COMMON_HEADER_BYTES[idx]);
+            crate::asgi::mark_immortal_if_supported(b.as_any());
+            b.unbind()
+        })
+    })
+}
+
+#[inline]
+fn intern_or_alloc_header_bytes<'py>(
+    py: Python<'py>,
+    table: &[Py<PyBytes>; COMMON_HEADER_BYTES.len()],
+    name: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    if let Some(idx) = interned_header_bytes_index(name) {
+        return Ok(table[idx].bind(py).clone());
+    }
+    if name.iter().any(u8::is_ascii_uppercase) {
+        if name.len() <= 32 {
+            let mut stack = [0u8; 32];
+            for (dst, &src) in stack[..name.len()].iter_mut().zip(name.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let lower = &stack[..name.len()];
+            if let Some(idx) = interned_header_bytes_index(lower) {
+                return Ok(table[idx].bind(py).clone());
+            }
+            return Ok(PyBytes::new(py, lower));
+        }
+        return PyBytes::new_with(py, name.len(), |buf| {
+            for (dst, &src) in buf.iter_mut().zip(name.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            Ok(())
+        });
+    }
+    Ok(PyBytes::new(py, name))
+}
+
 /// Decode raw compact headers directly into an ASGI-compliant list of `(bytes, bytes)` tuples
-/// with lowercased header names, avoiding intermediate `Bytes` or `String` allocations.
+/// with lowercased header names, reusing interned `bytes` objects for common header names.
 pub(crate) fn decode_asgi_headers<'py>(
     py: Python<'py>,
     data: &[u8],
 ) -> PyResult<Bound<'py, PyList>> {
+    let table = interned_header_bytes_table(py);
     let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(8);
     for (name, value) in iter_raw_headers(data) {
-        let name_py = if name.iter().any(|b| b.is_ascii_uppercase()) {
-            PyBytes::new_with(py, name.len(), |buf| {
-                for (dst, &src) in buf.iter_mut().zip(name.iter()) {
-                    *dst = src.to_ascii_lowercase();
-                }
-                Ok(())
-            })?
-        } else {
-            PyBytes::new(py, name)
-        };
-
+        let name_py = intern_or_alloc_header_bytes(py, table, name)?;
         let t = PyTuple::new(py, [name_py.into_any(), PyBytes::new(py, value).into_any()])?;
         tuples.push(t.into_any());
     }
@@ -322,5 +536,43 @@ impl HeadersIterator {
         self.pos += 2 + value_len;
 
         Some(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_root_path_checks_segment_boundaries() {
+        assert_eq!(strip_root_path("/api", "/api"), "/");
+        assert_eq!(strip_root_path("/api/", "/api"), "/");
+        assert_eq!(strip_root_path("/api/foo", "/api"), "/foo");
+        assert_eq!(strip_root_path("/api/foo", "/api/"), "/foo");
+        assert_eq!(strip_root_path("/api2/foo", "/api"), "/api2/foo");
+        assert_eq!(strip_root_path("/other", "/api"), "/other");
+        assert_eq!(strip_root_path("/foo", "/"), "/foo");
+        assert_eq!(strip_root_path("/foo", ""), "/foo");
+    }
+
+    #[test]
+    fn percent_decode_borrows_plain_and_preserves_invalid_escapes() {
+        let plain = percent_decode_utf8("/users/42");
+        assert!(matches!(plain, Cow::Borrowed("/users/42")));
+        assert_eq!(percent_decode_utf8("/hello%20world"), "/hello world");
+        assert_eq!(percent_decode_utf8("/caf%C3%A9"), "/café");
+        assert_eq!(percent_decode_utf8("/bad%2G%2"), "/bad%2G%2");
+        assert_eq!(percent_decode_utf8("/trail%"), "/trail%");
+        assert_eq!(
+            percent_decode_bytes(b"/caf%C3%A9").as_ref(),
+            b"/caf\xc3\xa9"
+        );
+    }
+
+    #[test]
+    fn decode_latin1_borrows_ascii_and_maps_bytes_directly() {
+        assert!(matches!(decode_latin1(b"plain"), Cow::Borrowed("plain")));
+        assert_eq!(decode_latin1(b"caf\xe9").as_ref(), "café");
+        assert_eq!(decode_latin1(b"\xc3\xa9").as_ref(), "\u{00c3}\u{00a9}");
     }
 }

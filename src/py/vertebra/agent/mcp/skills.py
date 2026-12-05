@@ -20,6 +20,7 @@ import anyio
 import anyio.to_thread
 import msgspec
 
+from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import CallableShape, callable_shape
 from vertebra.agent.mcp.models import MCPIcon, ResourceEntry, coerce_mcp_icons
@@ -217,9 +218,12 @@ def parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
 
 @lru_cache(maxsize=1)
 def _json_yaml_loader() -> type[Any]:
-    """Use safe constructors with JSON-compatible scalar resolution."""
-    yaml = import_optional("yaml")
-    assert yaml is not None
+    """Use safe constructors with JSON-compatible scalar resolution and reject YAML aliases."""
+    yaml_mod: Any = import_optional("yaml")
+    assert yaml_mod is not None
+    base_loader: Any = yaml_mod.SafeLoader
+    alias_event: Any = yaml_mod.AliasEvent
+    composer_error: Any = yaml_mod.composer.ComposerError
 
     resolvers = {
         key: [
@@ -227,11 +231,50 @@ def _json_yaml_loader() -> type[Any]:
             for tag, pattern in values
             if tag not in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:timestamp")
         ]
-        for key, values in yaml.SafeLoader.yaml_implicit_resolvers.items()
+        for key, values in base_loader.yaml_implicit_resolvers.items()
     }
-    loader: Any = type("JsonSafeLoader", (yaml.SafeLoader,), {"yaml_implicit_resolvers": resolvers})
-    loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|false)$", re.IGNORECASE), "tTfF")
+
+    def _compose_node(self: Any, parent: Any, index: Any) -> Any:
+        if self.check_event(alias_event):
+            raise composer_error(
+                None,
+                None,
+                "YAML aliases are not allowed",
+                self.peek_event().start_mark,
+            )
+        return base_loader.compose_node(self, parent, index)
+
+    loader: Any = type(
+        "_NoAliasSafeLoader",
+        (base_loader,),
+        {"yaml_implicit_resolvers": resolvers, "compose_node": _compose_node},
+    )
+    loader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool",
+        re.compile(r"^(?:true|false)$", re.IGNORECASE),
+        "tTfF",
+    )
     return cast(type[Any], loader)
+
+
+def _has_invalid_skill_uri_chars(value: str) -> bool:
+    """Return True when a skill name, path, or URI contains control or reserved query/fragment characters."""
+    return any(ord(ch) < 32 or ord(ch) == 127 or ch in "?#\\" for ch in value)
+
+
+def _has_symlink_ancestor(path: Path, root: Path) -> bool:
+    """Return True when ``path`` or any directory between ``root`` and ``path`` is a symlink."""
+    if not path.is_relative_to(root):
+        return True
+    current = path
+    while current != root:
+        if current.is_symlink():
+            return True
+        parent = current.parent
+        if parent == current:
+            return True
+        current = parent
+    return root.is_symlink()
 
 
 def is_json_skill_metadata(value: dict[str, Any]) -> bool:
@@ -273,6 +316,8 @@ def _read_local_file(path: Path, limit: int) -> bytes:
     """Open a regular file below its lexical path without following symlinks."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        if path.is_symlink() or not stat.S_ISREG(os.lstat(path).st_mode):
+            raise SkillAccessError("Skill resource is not a regular file")
         if path.resolve(strict=True) != path:
             raise SkillAccessError("Skill file path has changed")
         with path.open("rb") as stream:
@@ -301,8 +346,8 @@ class FilesystemSkillSource:
         max_bytes_per_skill: int = 2_097_152,
     ) -> None:
         self.base_paths = [_resolve_skill_base_path(p) for p in base_paths]
-        self.max_files_per_skill = max_files_per_skill
-        self.max_bytes_per_skill = max_bytes_per_skill
+        self.max_files_per_skill = require_positive_int(max_files_per_skill, "max_files_per_skill")
+        self.max_bytes_per_skill = require_positive_int(max_bytes_per_skill, "max_bytes_per_skill")
 
     def load_skills(self) -> list[Skill]:
         """Scan directories and load skills with verified digests."""
@@ -321,7 +366,11 @@ class FilesystemSkillSource:
         return skills
 
     def _load_directory(self, skill_dir: Path, root: Path) -> Skill | None:
+        if _has_symlink_ancestor(skill_dir, root):
+            return None
         skill_md = skill_dir / SKILL_FILE_NAME
+        if skill_md.is_symlink():
+            return None
         try:
             raw = _read_local_file(skill_md, self.max_bytes_per_skill)
             if len(raw) > self.max_bytes_per_skill:
@@ -334,7 +383,7 @@ class FilesystemSkillSource:
         total_bytes = len(raw)
         complete = True
         for path in sorted(skill_dir.rglob("*")):
-            if path.is_symlink() or path == skill_md:
+            if path == skill_md or _has_symlink_ancestor(path, root):
                 continue
             rel = path.relative_to(skill_dir).as_posix()
             if path.is_dir():
@@ -391,6 +440,11 @@ class MCPSkillsConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Maximum cumulative byte budget (`2 MiB` default) allowed per skill package."""
     authorize: SkillResourceAuthorizer | None = None
     """Optional per-URI access check for the stateless Skills extension."""
+
+    def __post_init__(self) -> None:
+        """Validate positive integer file and byte budgets."""
+        require_positive_int(self.max_files_per_skill, "MCPSkillsConfig.max_files_per_skill")
+        require_positive_int(self.max_bytes_per_skill, "MCPSkillsConfig.max_bytes_per_skill")
 
     def resolved_paths(self) -> tuple[Path, ...]:
         """Return configured skill search paths resolved against ``VERTEBRA_APP_ROOT`` when active."""
@@ -548,6 +602,8 @@ class SkillCatalog:
 
     def get_skill(self, name_or_uri: str) -> Skill | None:
         """Retrieve a skill by slug name, ``skill://<name>``, or ``skill://<name>/SKILL.md``."""
+        if _has_invalid_skill_uri_chars(name_or_uri):
+            return None
         direct = self._skills.get(name_or_uri)
         if direct is not None:
             return direct
@@ -565,7 +621,7 @@ class SkillCatalog:
 
     def get_file_descriptor(self, uri: str) -> tuple[Skill, SkillFile | None, str] | None:
         """Resolve a ``skill://`` URI to its ``(Skill, SkillFile | None, subpath)`` triple."""
-        if not uri.startswith(SKILL_URI_PREFIX):
+        if not uri.startswith(SKILL_URI_PREFIX) or _has_invalid_skill_uri_chars(uri):
             return None
         raw = uri.removeprefix(SKILL_URI_PREFIX).strip("/")
         if not raw:
@@ -620,6 +676,8 @@ class SkillCatalog:
             raise SkillAccessError("Skill directory listing is disabled by MCPSkillsConfig.directory_read=False")
         if not uri.startswith(SKILL_URI_PREFIX):
             return []
+        if _has_invalid_skill_uri_chars(uri):
+            raise SkillAccessError(f"Invalid character rejected in skill directory URI: {uri}")
         raw = uri.removeprefix(SKILL_URI_PREFIX).strip("/")
         if ".." in Path(raw).parts:
             raise SkillAccessError(f"Path traversal rejected in skill directory URI: {uri}")
@@ -638,6 +696,8 @@ class SkillCatalog:
         """Read and verify the SHA-256 digest of a skill file."""
         if not uri.startswith(SKILL_URI_PREFIX):
             raise KeyError(f"Invalid skill URI: {uri}")
+        if _has_invalid_skill_uri_chars(uri):
+            raise SkillAccessError(f"Invalid character rejected in skill file URI: {uri}")
         raw = uri.removeprefix(SKILL_URI_PREFIX)
         if ".." in Path(raw).parts:
             raise SkillAccessError(f"Path traversal rejected in skill file URI: {uri}")

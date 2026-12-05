@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -40,6 +39,7 @@ from vertebra.agent.core.context import (
     current_agent_context,
     enter_request_task,
     reset_agent_context,
+    sanitize_user_snapshot,
 )
 from vertebra.agent.core.cursor import (
     decode_cursor,
@@ -55,6 +55,7 @@ from vertebra.agent.core.guards import (
     RequireRoles,
     RequireScopes,
     TokenBucketGuard,
+    TurnBudget,
     UnauthorizedError,
 )
 from vertebra.agent.core.identity import (
@@ -65,6 +66,11 @@ from vertebra.agent.core.identity import (
     IdentityRequest,
     JwksIdentitySource,
     MtlsIdentitySource,
+    extract_principal_identifier,
+    is_agent_caller,
+    is_agent_principal,
+    is_spiffe_uri,
+    parse_spiffe_uri,
 )
 from vertebra.agent.core.jsonrpc import (
     FRAME_KIND_BATCH_REQUEST,
@@ -81,6 +87,8 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCRequest,
     JSONRPCRouter,
     callable_shape,
+    parse_request,
+    truncate_method_name,
 )
 from vertebra.agent.core.schema import (
     SchemaBuilder,
@@ -92,6 +100,7 @@ from vertebra.agent.core.schema import (
     ToolSpec,
     execute_tool_calls,
     tool,
+    validate_tool_descriptions,
 )
 from vertebra.agent.core.sse import (
     CacheSseStreamBroker,
@@ -2523,9 +2532,19 @@ def test_mcp_tool_rejects_invalid_ui_visibility(bad_visibility: Any) -> None:
         mcp_tool(ui_visibility=bad_visibility)
 
 
-@pytest.mark.parametrize("bad_audience", ["", "   ", "https://example.com", "/projects/abc/global/backendServices/1"])
+@pytest.mark.parametrize(
+    "bad_audience",
+    [
+        "",
+        "   ",
+        "http://example.com",
+        "https://user:pass@example.com/path",
+        "https://example.com/path?query=1",
+        "/projects/abc/global/backendServices/1",
+    ],
+)
 def test_iap_identity_source_rejects_malformed_audience(bad_audience: str) -> None:
-    """Verify IapIdentitySource validates Google Cloud /projects/<number>/... audience paths eagerly."""
+    """Verify IapIdentitySource validates Google Cloud /projects/<number>/... and https:// audiences eagerly."""
     with pytest.raises(ValueError, match="Invalid IAP audience"):
         IapIdentitySource(bad_audience)
 
@@ -2585,7 +2604,7 @@ def test_iap_identity_source_es256_verification(
         assert resolved.auth_scheme == "iap"
 
 
-def test_iap_identity_source_unreachable_jwk_url_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_iap_identity_source_unreachable_jwk_url_fails_closed() -> None:
     """Verify JWK endpoint transport errors fail closed (None) without leaking exceptions."""
     audience = "/projects/123456789/global/backendServices/987654321"
     key = ec.generate_private_key(ec.SECP256R1())
@@ -2596,30 +2615,13 @@ def test_iap_identity_source_unreachable_jwk_url_fails_closed(monkeypatch: pytes
         algorithm="ES256",
         headers={"kid": "missing-kid"},
     )
-    monkeypatch.setattr(
-        "urllib.request.urlopen",
-        lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.URLError("unreachable")),
+    failing_client = SyncStubRequester(lambda *_args: HttpResponse(503, content=b"unavailable"))
+    source = IapIdentitySource(
+        audience,
+        key_url="https://127.0.0.1:1/unreachable-jwks",
+        sync_client=failing_client,
     )
-    source = IapIdentitySource(audience, key_url="https://127.0.0.1:1/unreachable-jwks")
     assert source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: token})) is None
-
-
-class _JwkSetResponse:
-    """urlopen response double serving one JWK set document."""
-
-    status = 200
-
-    def __init__(self, payload: bytes) -> None:
-        self._payload = payload
-
-    def __enter__(self) -> "_JwkSetResponse":
-        return self
-
-    def __exit__(self, *_exc_info: object) -> None:
-        return None
-
-    def read(self) -> bytes:
-        return self._payload
 
 
 @pytest.mark.parametrize(
@@ -2632,7 +2634,6 @@ class _JwkSetResponse:
 def test_iap_identity_source_limits_key_set_refetches_for_unknown_key_ids(
     min_refresh_interval_seconds: float,
     expected_fetches: int,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unknown key id refetches the key set at most once per interval, and cached keys keep verifying."""
     audience = "/projects/123456789/global/backendServices/987654321"
@@ -2642,13 +2643,17 @@ def test_iap_identity_source_limits_key_set_refetches_for_unknown_key_ids(
     public_jwk["kid"] = "iap-known-kid"
     fetched_urls: list[str] = []
 
-    def serve_jwk_set(request: Any, **_kwargs: Any) -> _JwkSetResponse:
-        fetched_urls.append(request.full_url)
-        return _JwkSetResponse(encode_json_bytes({"keys": [public_jwk]}))
+    def serve_jwk_set(_method: str, url: str, _headers: Any, _body: Any) -> HttpResponse:
+        fetched_urls.append(url)
+        return HttpResponse(200, content=encode_json_bytes({"keys": [public_jwk]}))
 
-    monkeypatch.setattr("urllib.request.urlopen", serve_jwk_set)
     key_url = "https://keys.example.test/iap-jwk"
-    source = IapIdentitySource(audience, key_url=key_url, min_refresh_interval_seconds=min_refresh_interval_seconds)
+    source = IapIdentitySource(
+        audience,
+        key_url=key_url,
+        min_refresh_interval_seconds=min_refresh_interval_seconds,
+        sync_client=SyncStubRequester(serve_jwk_set),
+    )
     now = int(time.time())
     claims = {"iss": IAP_ISSUER, "aud": audience, "sub": "user-1", "iat": now, "exp": now + 60}
     unknown = jwt.encode(claims, rotated_key, algorithm="ES256", headers={"kid": "iap-rotated-kid"})
@@ -3433,3 +3438,368 @@ def test_context_from_headers_without_identity_inputs_shares_frozen_identities()
     assert anonymous.identity == CallerIdentity() and anonymous.metadata == {"k": 1}
     assert bearer.identity == CallerIdentity(auth_scheme="jwt")
     assert AgentContext().identity is anonymous.identity
+
+
+def test_iap_identity_source_custom_header_https_aud_lifetime_and_federated_claims() -> None:
+    """IapIdentitySource supports HTTPS/callable audiences, custom headers, lifetime caps, and federated claims."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    pub_jwk = json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    pub_jwk["kid"] = "fed-1"
+    now = int(time.time())
+
+    source = IapIdentitySource(
+        lambda req: f"https://svc.example.com{req.raw_path}",
+        header_name="X-Proxy-Assertion",
+        issuer="https://proxy.example.com",
+        jwks={"keys": [pub_jwk]},
+        max_lifetime_seconds=300,
+        additional_claim_names=("org_unit", "missing_claim"),
+    )
+    claims = {
+        "iss": "https://proxy.example.com",
+        "aud": "https://svc.example.com/mcp",
+        "sub": "accounts.google.com:555",
+        "email": "dev@example.com",
+        "identity_source": "workforce",
+        "workforce_identity": "pool/user-555",
+        "iam_principal": "principal://agents.global.example/ns/prod/a/1",
+        "hd": "example.com",
+        "azp": "client-xyz",
+        "org_unit": "platform",
+        "iat": now,
+        "exp": now + 180,
+    }
+    tok = jwt.encode(claims, key, algorithm="ES256", headers={"kid": "fed-1"})
+
+    resolved = source.resolve(IdentityRequest(headers={"x-proxy-assertion": tok}, raw_path="/mcp"))
+    assert resolved is not None
+    assert resolved.user_id == "accounts.google.com:555"
+    assert resolved.identity_source == "workforce"
+    assert resolved.workforce_identity == "pool/user-555"
+    assert resolved.iam_principal == "principal://agents.global.example/ns/prod/a/1"
+    assert resolved.hd == "example.com"
+    assert resolved.azp == "client-xyz"
+    assert dict(resolved.additional_claims) == {"org_unit": "platform"}
+    with pytest.raises(TypeError):
+        resolved.additional_claims["extra"] = "blocked"
+
+    dup_headers = LoweredHeaders.from_pairs([("x-proxy-assertion", tok), ("x-proxy-assertion", tok)], lowered=True)
+    assert source.resolve(IdentityRequest(headers=dup_headers, raw_path="/mcp")) is None
+    assert (
+        source.resolve(IdentityRequest(headers={"x-proxy-assertion": tok, "X-Proxy-Assertion": tok}, raw_path="/mcp"))
+        is None
+    )
+
+    too_long = jwt.encode({**claims, "exp": now + 601}, key, algorithm="ES256", headers={"kid": "fed-1"})
+    assert source.resolve(IdentityRequest(headers={"x-proxy-assertion": too_long}, raw_path="/mcp")) is None
+
+    oversized = IapIdentitySource("https://svc.example.com/mcp", jwks={"keys": [pub_jwk]}, max_assertion_bytes=16)
+    assert oversized.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: tok})) is None
+
+    oversized_jwks_source = IapIdentitySource(
+        "https://svc.example.com/mcp",
+        key_url="https://keys.example.test/jwks",
+        max_jwks_bytes=8,
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [pub_jwk]}))),
+    )
+    assert oversized_jwks_source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: tok})) is None
+
+    optional_sub_source = IapIdentitySource(
+        "https://svc.example.com/mcp",
+        issuer="https://proxy.example.com",
+        jwks={"keys": [pub_jwk]},
+        subject_required=False,
+    )
+    no_sub_tok = jwt.encode(
+        {"iss": "https://proxy.example.com", "aud": "https://svc.example.com/mcp", "iat": now, "exp": now + 60},
+        key,
+        algorithm="ES256",
+        headers={"kid": "fed-1"},
+    )
+    no_sub_identity = optional_sub_source.resolve(IdentityRequest(headers={IAP_ASSERTION_HEADER: no_sub_tok}))
+    assert no_sub_identity is not None
+    assert no_sub_identity.is_authenticated is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_spiffe", "expected_agent"),
+    [
+        ("spiffe://example.org/ns/default/sa/worker", True, True),
+        ("spiffe://trust.domain", True, True),
+        ("spiffe://UPPER.example/sa/a", False, False),
+        ("spiffe://example.org/a/../b", False, False),
+        ("spiffe://example.org/a?q=1", False, False),
+        ("spiffe://example.org:8443/a", False, False),
+        ("principal://agents.global.123/locations/global/agents/a1", False, True),
+        ("principalSet://agents.global.123/groups/g1", False, True),
+        ("principal://agents-nonprod.global.123/agents/a1", False, True),
+        ("principalSet://agents-nonprod.global.123/groups/g1", False, True),
+        ("principal://agents.global.", False, False),
+        ("accounts.google.com:12345", False, False),
+    ],
+)
+def test_spiffe_and_agent_principal_helpers(value: str, expected_spiffe: bool, expected_agent: bool) -> None:
+    """Validate SPIFFE URI parsing and federated agent principal prefix classification."""
+    assert is_spiffe_uri(value) is expected_spiffe
+    assert is_agent_principal(value) is expected_agent
+    if expected_spiffe:
+        parsed = parse_spiffe_uri(value)
+        assert parsed is not None
+        assert parsed.uri == value
+
+
+def test_extract_principal_identifier_prefers_iam_principal_over_sub() -> None:
+    """extract_principal_identifier and is_agent_caller read iam_principal before sub/user_id."""
+    claims = {"sub": "user-123", "iam_principal": "principal://agents.global.1/a/1"}
+    assert extract_principal_identifier(claims) == "principal://agents.global.1/a/1"
+    assert is_agent_caller(claims) is True
+
+    identity = CallerIdentity(user_id="user-123", iam_principal="spiffe://example.org/agent")
+    assert extract_principal_identifier(identity) == "spiffe://example.org/agent"
+    assert is_agent_caller(identity) is True
+
+    human = CallerIdentity(user_id="user-123")
+    assert extract_principal_identifier(human) == "user-123"
+    assert is_agent_caller(human) is False
+
+
+def test_tool_annotations_preserve_explicit_false_and_omit_unset_none() -> None:
+    """ToolAnnotations defaults hints to None (omitted) and serializes explicit False values."""
+    default = ToolAnnotations()
+    assert default.read_only is None
+    assert default.destructive is None
+    assert default.idempotent is None
+    assert default.open_world is None
+    assert default.to_mcp_dict() == {}
+
+    explicit = ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
+    assert explicit.to_mcp_dict() == {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+
+    parsed = ToolAnnotations.from_value({"destructiveHint": False, "openWorldHint": False})
+    assert parsed.destructive is False
+    assert parsed.open_world is False
+    assert parsed.read_only is None
+    assert parsed.to_mcp_dict() == {"destructiveHint": False, "openWorldHint": False}
+
+
+def test_validate_tool_descriptions_walks_keywords_unescapes_pointers_and_dedups_cycles() -> None:
+    """validate_tool_descriptions checks nested JSON Schema keywords with RFC 6901 unescaping and cycle dedup."""
+    shared_leaf: dict[str, Any] = {"type": "string", "description": "x" * 301}
+    cyclic_schema: dict[str, Any] = {
+        "type": "object",
+        "description": "s" * 751,
+        "$defs": {
+            "a/b~c": {
+                "type": "object",
+                "description": "d" * 751,
+                "properties": {"loop": {"$ref": "#/$defs/a~1b~0c"}},
+            }
+        },
+        "definitions": {"legacy": {"type": "string", "description": "l" * 751}},
+        "properties": {
+            "first": shared_leaf,
+            "second": shared_leaf,
+            "via_ref": {"$ref": "#/$defs/a~1b~0c"},
+        },
+        "patternProperties": {"^x-": {"type": "string", "description": "p" * 301}},
+        "dependentSchemas": {"first": {"type": "object", "description": "e" * 751}},
+        "items": {"type": "string", "description": "i" * 301},
+        "prefixItems": [{"type": "string", "description": "r" * 301}],
+        "additionalProperties": {"type": "string", "description": "a" * 301},
+        "unevaluatedProperties": {"type": "string", "description": "u" * 301},
+        "unevaluatedItems": {"type": "string", "description": "v" * 301},
+        "contains": {"type": "string", "description": "c" * 301},
+        "propertyNames": {"type": "string", "description": "n" * 301},
+        "not": {"description": "o" * 751},
+        "if": {"description": "f" * 751},
+        "then": {"description": "t" * 751},
+        "else": {"description": "z" * 751},
+        "anyOf": [{"description": "y" * 751}],
+        "oneOf": [{"description": "w" * 751}],
+        "allOf": [{"description": "q" * 751}],
+    }
+    cyclic_schema["properties"]["self"] = cyclic_schema
+    tool_dict = {
+        "name": "oversized",
+        "description": "t" * 1001,
+        "inputSchema": cyclic_schema,
+    }
+    violations = validate_tool_descriptions([tool_dict])
+    assert any("Tool 'oversized': description length 1001 exceeds limit 1000" in v for v in violations)
+    assert any("inputSchema/patternProperties" in v for v in violations)
+    assert any("inputSchema/dependentSchemas" in v for v in violations)
+    assert any("inputSchema/prefixItems/0" in v for v in violations)
+    assert any("inputSchema/unevaluatedItems" in v for v in violations)
+    assert any("inputSchema/propertyNames" in v for v in violations)
+    assert any("inputSchema/not" in v for v in violations)
+    assert any("inputSchema/allOf/0" in v for v in violations)
+    assert sum("inputSchema/properties/first" in v or "inputSchema/properties/second" in v for v in violations) == 1
+
+    with pytest.raises(ValueError, match="exceeds limit"):
+        validate_tool_descriptions([tool_dict], strict=True)
+
+    assert validate_tool_descriptions([{"name": "ok", "description": "short", "inputSchema": {"type": "object"}}]) == []
+
+
+@pytest.mark.parametrize(
+    "bad_cursor",
+    [
+        "",
+        "a" * 65,
+        "b2Zmc2V0OjA=",
+        "b2Zmc2V0OjAx",
+        "b2Zmc2V0Oi0x",
+        "b2Zmc2V0OsK1",
+        "b2Zmc2V0Ojk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5",
+        "bm90b2Zmc2V0",
+    ],
+)
+def test_decode_cursor_rejects_non_canonical_and_oversized_tokens(bad_cursor: str) -> None:
+    """Reject padded, leading-zero, negative, non-ASCII, overflowing, and oversized cursors."""
+    with pytest.raises(JSONRPCException):
+        decode_cursor(bad_cursor)
+
+
+@pytest.mark.parametrize("bad_offset", [True, False, -1, sys.maxsize + 1])
+def test_encode_cursor_rejects_invalid_offsets(bad_offset: Any) -> None:
+    """Reject booleans, negative integers, and offsets above sys.maxsize."""
+    with pytest.raises(ValueError):
+        encode_cursor(bad_offset)
+
+
+@pytest.mark.parametrize("bad_params", [[1, 2], "abc", 42, True])
+def test_parse_request_rejects_non_object_params(bad_params: Any) -> None:
+    """JSON-RPC parse_request requires object params when present."""
+    with pytest.raises(JSONRPCException) as exc_info:
+        parse_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": bad_params})
+    assert exc_info.value.error.code == INVALID_PARAMS
+
+
+def test_parse_request_distinguishes_explicit_null_id_from_notification() -> None:
+    """Explicit null id marks has_id=True so the message is not treated as a notification."""
+    explicit_null = parse_request({"jsonrpc": "2.0", "id": None, "method": "ping"})
+    omitted_id = parse_request({"jsonrpc": "2.0", "method": "ping"})
+    assert explicit_null.has_id is True
+    assert explicit_null.id is None
+    assert explicit_null.is_notification is False
+    assert omitted_id.has_id is False
+    assert omitted_id.is_notification is True
+
+
+def test_truncate_method_name_caps_at_128_chars() -> None:
+    """Method names reflected in METHOD_NOT_FOUND responses are truncated to 128 characters."""
+    long_method = "x" * 200
+    assert len(truncate_method_name(long_method)) == 128
+    assert truncate_method_name("ping") == "ping"
+
+
+@pytest.mark.parametrize(
+    ("identity", "expected_auth", "expected_owner"),
+    [
+        (CallerIdentity(user_id="   ", tenant_id="acme"), False, None),
+        (CallerIdentity(user_id="a:b/c", tenant_id="t:1"), True, "t%3A1:a%3Ab%2Fc"),
+        (CallerIdentity(user_id="alice", tenant_id="  "), True, "default:alice"),
+    ],
+)
+def test_caller_identity_owner_key_ignores_blank_and_percent_encodes(
+    identity: CallerIdentity, expected_auth: bool, expected_owner: str | None
+) -> None:
+    """Blank user identifiers remain unauthenticated and owner keys percent-encode delimiters."""
+    assert identity.is_authenticated is expected_auth
+    assert identity.owner_key() == expected_owner
+
+
+def test_sanitize_user_snapshot_strips_dunder_keys() -> None:
+    """User snapshot sanitization removes private double-underscore keys."""
+    cleaned = sanitize_user_snapshot({"id": "u1", "__class__": "bad", "__dict__": {}, "role": "admin"})
+    assert cleaned == {"id": "u1", "role": "admin"}
+
+
+@pytest.mark.parametrize("bad_roles", [None, "admin", b"admin", 123, {"a": 1}])
+def test_agent_context_from_headers_handles_non_iterable_and_string_roles(bad_roles: Any) -> None:
+    """Non-iterable, string, bytes, and mapping roles/scopes are coerced safely without character splitting."""
+    user = {"id": "u1", "roles": bad_roles, "scopes": bad_roles}
+    ctx = AgentContext.from_headers({}, user=user)
+    if bad_roles == "admin":
+        assert ctx.identity.roles == ("admin",)
+        assert ctx.identity.scopes == ("admin",)
+    else:
+        assert ctx.identity.roles == ()
+        assert ctx.identity.scopes == ()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_steps": True},
+        {"max_steps": 0},
+        {"max_tool_calls": False},
+        {"max_input_tokens": -1},
+        {"max_output_tokens": 0},
+        {"timeout_seconds": float("nan")},
+        {"timeout_seconds": float("inf")},
+        {"timeout_seconds": 0.0},
+        {"timeout_seconds": True},
+    ],
+)
+def test_turn_budget_rejects_bool_non_finite_and_non_positive(kwargs: dict[str, Any]) -> None:
+    """TurnBudget validates positive non-boolean integers and positive finite timeout_seconds."""
+    with pytest.raises(ValueError):
+        TurnBudget(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("rate", "capacity"),
+    [
+        (True, 1.0),
+        (float("nan"), 1.0),
+        (-1.0, 1.0),
+        (1.0, False),
+        (1.0, 0.0),
+        (1.0, float("inf")),
+    ],
+)
+def test_token_bucket_guard_rejects_invalid_limits(rate: Any, capacity: Any) -> None:
+    """TokenBucketGuard rejects booleans, non-finite numbers, negative rate, and non-positive capacity."""
+    with pytest.raises(ValueError):
+        TokenBucketGuard(rate_per_second=rate, capacity=capacity)
+
+
+@pytest.mark.anyio
+async def test_tool_resolved_dependencies_separation_and_collision_rejection() -> None:
+    """Trusted resolved_dependencies bind cleanly while colliding caller arguments fail fast."""
+
+    def greet(name: str, db: Any, context: AgentContext) -> str:
+        return f"{name}:{db}:{context.identity.user_id}"
+
+    tool_obj = schema_mod.Tool(greet, name="greet", description="Greet with DI")
+    ctx = AgentContext(CallerIdentity(user_id="alice"))
+    result = await tool_obj.invoke({"name": "world"}, context=ctx, resolved_dependencies={"db": "pg"})
+    assert result == "world:pg:alice"
+
+    with pytest.raises(schema_mod.ToolArgumentError):
+        await tool_obj.invoke({"name": "world", "db": "spoofed"}, context=ctx, resolved_dependencies={"db": "pg"})
+
+    with pytest.raises(schema_mod.ToolArgumentError):
+        await tool_obj.invoke({"name": "world", "context": ctx}, context=ctx, resolved_dependencies={"db": "pg"})
+
+
+@pytest.mark.anyio
+async def test_execute_tool_calls_sanitizes_unexpected_exceptions() -> None:
+    """Unexpected exceptions from tools return generic text while preserving ToolArgumentError."""
+
+    def boom(x: str) -> str:
+        raise RuntimeError(f"secret internal path /etc/shadow {x}")
+
+    tool_obj = schema_mod.Tool(boom, name="boom", description="Raises RuntimeError")
+    call = schema_mod.ToolCall(id="c1", name="boom", arguments={"x": "tok"})
+    results = await schema_mod.execute_tool_calls({"boom": tool_obj}, [call])
+    assert len(results) == 1
+    assert results[0].is_error is True
+    assert results[0].error == "Tool execution failed"
+    assert "/etc/shadow" not in (results[0].error or "")

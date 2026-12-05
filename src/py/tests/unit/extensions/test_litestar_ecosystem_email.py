@@ -197,3 +197,18 @@ async def test_ses_backend_named_transport_passthrough(monkeypatch: pytest.Monke
     assert await backend.open() is True
     await backend.close()
     assert selected == ["aiohttp"]
+
+
+def test_ses_parse_retry_after_supports_integer_and_http_date() -> None:
+    """_parse_retry_after handles integer seconds, HTTP-date values, and invalid inputs."""
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+
+    from vertebra.extensions.litestar.email.backend import _parse_retry_after
+
+    assert _parse_retry_after("42") == 42
+    assert _parse_retry_after("-5") == 0
+    assert _parse_retry_after("not-a-date") is None
+    future = datetime.now(UTC) + timedelta(seconds=120)
+    parsed = _parse_retry_after(format_datetime(future, usegmt=True))
+    assert parsed is not None and 100 <= parsed <= 125

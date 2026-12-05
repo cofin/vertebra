@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, run_wsgi_callable
 from vertebra.extensions.django.config import VertebraConfig
-from vertebra.extensions.django.fastpath import FastPath, dispatch_django_direct
+from vertebra.extensions.django.drf import apply_drf_acceleration
+from vertebra.extensions.django.fastpath import FastPath, dispatch_django_direct, http_status_line
 from vertebra.extensions.django.mcp import ToolRegistry, WsgiMCPApp, attach_mcp_routes, dispatch_mcp_request
+from vertebra.extensions.django.ninja import apply_ninja_acceleration
 from vertebra.extensions.django.offload import offload_middlewares
 from vertebra.extensions.django.openapi import attach_openapi_docs, extract_openapi_schema
 from vertebra.extensions.django.router import RouteCompiler
@@ -22,6 +25,8 @@ if TYPE_CHECKING:
     from vertebra.extensions.django.router import CompiledRouter
 
 __all__ = ("VertebraPlugin",)
+
+_UNSUPPORTED_VERTEBRA_BACKENDS: tuple[str, ...] = ("bigquery", "duckdb", "mssql")
 
 
 class VertebraPlugin:
@@ -147,6 +152,11 @@ class VertebraPlugin:
             if self._config.enable_fastpath:
                 self._fastpath = FastPath(compiler)
 
+        if self._config.accelerate_drf and active_settings is not None:
+            apply_drf_acceleration(active_settings)
+        if self._config.accelerate_ninja:
+            apply_ninja_acceleration(urlpatterns=self._urlpatterns, settings=active_settings)
+
         if self._config.mcp is not None:
             mcp_reg, mcp_static = attach_mcp_routes(self._compiler or self._urlpatterns, self._config.mcp)
             self._mcp_registry = mcp_reg
@@ -167,25 +177,30 @@ class VertebraPlugin:
         if self._config.offload_middlewares:
             openapi_path = self._config.openapi.schema_path if self._config.openapi is not None else "/openapi.json"
             self._offload_bundle = offload_middlewares(
-                self._settings,
+                active_settings,
                 openapi_schema=self._openapi_schema,
                 openapi_path=openapi_path,
             )
 
+        if active_settings is not None and not isinstance(active_settings, dict):
+            with contextlib.suppress(AttributeError, TypeError):
+                active_settings._vertebra_plugin = self
+
         return self
 
     def _validate_settings(self, settings: Any) -> None:
-        """Validate Django settings for unsupported database backends."""
+        """Reject removed Vertebra Django database backends while allowing third-party backends."""
         databases = getattr(settings, "DATABASES", None)
         if databases is None and isinstance(settings, dict):
             databases = settings.get("DATABASES")
         if isinstance(databases, dict):
-            unsupported = ("bigquery", "duckdb", "mssql")
             for _alias, db_cfg in databases.items():
                 if isinstance(db_cfg, dict):
                     raw_engine = db_cfg.get("ENGINE", "")
-                    engine = str(raw_engine).lower()
-                    for unsup in unsupported:
+                    engine = str(raw_engine).strip().lower()
+                    if not engine.startswith("vertebra."):
+                        continue
+                    for unsup in _UNSUPPORTED_VERTEBRA_BACKENDS:
                         if unsup in engine:
                             msg = f"Django database backend '{raw_engine}' is unsupported by Vertebra"
                             raise ImproperConfigurationError(msg)
@@ -206,7 +221,7 @@ class VertebraPlugin:
             if method == "GET" and path in self._static_responses:
                 resp = self._static_responses[path]
                 headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in resp.headers]
-                start_response(f"{resp.status} OK", headers)
+                start_response(http_status_line(int(resp.status)), headers)
                 return [bytes(resp.body)]
             if self._mcp_app is not None and self._config.mcp is not None and path == self._config.mcp.path:
                 return self._mcp_app(environ, start_response)
@@ -218,20 +233,32 @@ class VertebraPlugin:
             ):
                 if isinstance(environ, WsgiEnviron):
                     req = environ.request()
-                    resp = dispatch_mcp_request(self._mcp_registry, req, self._config.mcp)
+                    mcp_resp: Any = dispatch_mcp_request(self._mcp_registry, req, self._config.mcp)
                 else:
                     wsgi_in = environ.get("wsgi.input")
                     raw = wsgi_in.read() if wsgi_in is not None and hasattr(wsgi_in, "read") else b"{}"
-                    resp = dispatch_mcp_request(self._mcp_registry, raw, self._config.mcp)
-                headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in resp.headers]
-                start_response(f"{resp.status} OK", headers)
-                return [bytes(resp.body)]
+                    mcp_resp = dispatch_mcp_request(self._mcp_registry, raw, self._config.mcp)
+                if hasattr(mcp_resp, "streaming_content"):
+                    status_code = int(getattr(mcp_resp, "status_code", 200))
+                    raw_headers = getattr(mcp_resp, "headers", None)
+                    stream_headers = (
+                        [(str(k), str(v)) for k, v in raw_headers.items()]
+                        if raw_headers is not None and hasattr(raw_headers, "items")
+                        else []
+                    )
+                    start_response(http_status_line(status_code), stream_headers)
+                    return cast("Iterable[bytes]", mcp_resp.streaming_content)
+                headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in mcp_resp.headers]
+                start_response(http_status_line(int(mcp_resp.status)), headers)
+                return [bytes(mcp_resp.body)]
             if self._fastpath is not None:
                 chunks = self._fastpath.dispatch_wsgi(environ, start_response)
                 if chunks is not None:
                     return chunks
             return wsgi_app(environ, start_response)
 
+        dyn_entry = cast("Any", _entry)
+        dyn_entry.__vertebra_django_plugin__ = self
         return _entry
 
     def handle_request(self, request: Request) -> Response:
@@ -248,12 +275,31 @@ class VertebraPlugin:
             and self._config.mcp is not None
             and path == self._config.mcp.path
         ):
-            return cast("Response", dispatch_mcp_request(self._mcp_registry, request, self._config.mcp))
+            mcp_resp: Any = dispatch_mcp_request(self._mcp_registry, request, self._config.mcp)
+            if hasattr(mcp_resp, "streaming_content"):
+                status_code = int(getattr(mcp_resp, "status_code", 200))
+                raw_headers = getattr(mcp_resp, "headers", None)
+                stream_headers = (
+                    [(str(k).lower(), str(v)) for k, v in raw_headers.items()]
+                    if raw_headers is not None and hasattr(raw_headers, "items")
+                    else []
+                )
+                body_chunks = [
+                    chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+                    for chunk in mcp_resp.streaming_content
+                ]
+                return Response(
+                    status=status_code,
+                    headers=stream_headers,
+                    body=b"".join(body_chunks),
+                    request_id=int(request.request_id),
+                )
+            return cast("Response", mcp_resp)
         if self._fastpath is not None:
             matched = self._fastpath.match(method, path)
             if matched is not None:
                 compiled, params = matched
-                if getattr(compiled.callback, "__vertebra_fastpath__", False):
+                if compiled.is_fastpath_eligible and getattr(compiled.callback, "__vertebra_fastpath__", False):
                     fast_resp = dispatch_django_direct(compiled, request, params)
                     if fast_resp is not None:
                         return fast_resp

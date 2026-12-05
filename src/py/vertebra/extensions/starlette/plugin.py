@@ -70,9 +70,12 @@ class StarletteOffloadMiddleware:
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", "/"))
         req_headers = scope.get("headers")
+        python_offload_active = self._plugin.python_middleware_stripped and not is_rust_offload_active()
+        active_cors = plan.cors if (python_offload_active and plan is not None) else None
+        active_compression = plan.compression if (python_offload_active and plan is not None) else None
 
-        if plan is not None and plan.cors is not None and method == "OPTIONS":
-            preflight = evaluate_cors_preflight(plan.cors, headers=req_headers, method=method)
+        if active_cors is not None and method == "OPTIONS":
+            preflight = evaluate_cors_preflight(active_cors, headers=req_headers, method=method)
             if preflight is not None:
                 status, preflight_headers = preflight
                 raw_headers = _encode_asgi_headers(preflight_headers)
@@ -88,8 +91,8 @@ class StarletteOffloadMiddleware:
                     headers=req_headers,
                 )
                 raw_headers = _encode_asgi_headers(cache_headers)
-                if plan is not None and plan.cors is not None:
-                    cors_hdrs = evaluate_cors_response_headers(plan.cors, headers=req_headers)
+                if active_cors is not None:
+                    cors_hdrs = evaluate_cors_response_headers(active_cors, headers=req_headers)
                     _append_missing_headers(raw_headers, _encode_asgi_headers(cors_hdrs))
                 payload = b"" if method == "HEAD" or status == 304 else body
                 if status != 304:
@@ -99,29 +102,42 @@ class StarletteOffloadMiddleware:
 
         fastpath = self._plugin.fastpath
         if fastpath is not None:
-            fast_res = await fastpath.dispatch(scope, receive, send)
+            send_started = False
+
+            async def _tracked_fast_send(message: Any) -> None:
+                nonlocal send_started
+                send_started = True
+                await send(message)
+
+            fast_res = await fastpath.dispatch(scope, receive, _tracked_fast_send)
             if fast_res is not None:
                 status, fast_headers, body_view = fast_res
                 out_headers = list(fast_headers)
-                if plan is not None and plan.cors is not None:
-                    cors_hdrs = evaluate_cors_response_headers(plan.cors, headers=req_headers)
+                if active_cors is not None:
+                    cors_hdrs = evaluate_cors_response_headers(active_cors, headers=req_headers)
                     _append_missing_headers(out_headers, _encode_asgi_headers(cors_hdrs))
-                out_body, out_headers = _maybe_compress_body(
-                    body_view,
-                    out_headers,
-                    plan=plan,
-                    req_headers=req_headers,
-                    path=path,
-                    status=status,
-                )
+                if active_compression is not None:
+                    out_body, out_headers = _maybe_compress_body(
+                        body_view,
+                        out_headers,
+                        plan=plan,
+                        req_headers=req_headers,
+                        path=path,
+                        status=status,
+                    )
+                else:
+                    out_body = body_view
                 if method == "HEAD":
+                    _set_content_length(out_headers, len(out_body))
                     out_body = b""
                 await _send_asgi_response(send, status, out_headers, out_body)
                 return
+            if send_started:
+                return
 
         capture_openapi = method == "GET" and self._plugin.should_cache_openapi(path, plan)
-        needs_cors = plan is not None and plan.cors is not None
-        needs_compression = plan is not None and plan.compression is not None and _accepts_gzip(req_headers)
+        needs_cors = active_cors is not None
+        needs_compression = active_compression is not None and _accepts_gzip(req_headers)
         if not capture_openapi and not needs_cors and not needs_compression:
             await self.app(scope, receive, send)
             return
@@ -135,22 +151,46 @@ class StarletteOffloadMiddleware:
             msg_type = message.get("type")
             if msg_type == "http.response.start":
                 raw_hdrs = [(bytes(k), bytes(v)) for k, v in (message.get("headers") or ())]
-                if needs_cors and plan is not None and plan.cors is not None:
-                    cors_hdrs = evaluate_cors_response_headers(plan.cors, headers=req_headers)
+                if needs_cors and active_cors is not None:
+                    cors_hdrs = evaluate_cors_response_headers(active_cors, headers=req_headers)
                     _append_missing_headers(raw_hdrs, _encode_asgi_headers(cors_hdrs))
                 status_code = int(message.get("status", 200))
-                if status_code == 200 and (capture_openapi or needs_compression):
+                can_buffer = (
+                    status_code == 200
+                    and not _is_streaming_response_headers(raw_hdrs)
+                    and (
+                        capture_openapi
+                        or (needs_compression and _get_header_value(raw_hdrs, b"content-encoding") is None)
+                    )
+                )
+                if can_buffer:
                     start_message = {**message, "headers": raw_hdrs}
                     buffering = True
                     return
                 await send({**message, "headers": raw_hdrs})
                 return
 
+            if msg_type == "http.response.pathsend":
+                if buffering and start_message is not None:
+                    await send(start_message)
+                    start_message = None
+                    buffering = False
+                await send(message)
+                return
+
             if msg_type == "http.response.body" and buffering:
                 chunk = bytes(message.get("body", b""))
+                more_body = bool(message.get("more_body", False))
+                if more_body and not capture_openapi:
+                    assert start_message is not None
+                    await send(start_message)
+                    start_message = None
+                    buffering = False
+                    await send(message)
+                    return
                 if chunk:
                     body_chunks.append(chunk)
-                if message.get("more_body", False):
+                if more_body:
                     return
 
                 assert start_message is not None
@@ -183,16 +223,20 @@ class StarletteOffloadMiddleware:
                             ],
                         )
 
-                out_body, out_headers = _maybe_compress_body(
-                    full_body,
-                    out_headers,
-                    plan=plan,
-                    req_headers=req_headers,
-                    path=path,
-                    status=status_code,
-                )
+                if needs_compression:
+                    out_body, out_headers = _maybe_compress_body(
+                        full_body,
+                        out_headers,
+                        plan=plan,
+                        req_headers=req_headers,
+                        path=path,
+                        status=status_code,
+                    )
+                else:
+                    out_body = full_body
                 await send({**start_message, "headers": out_headers})
                 await send({"type": "http.response.body", "body": out_body, "more_body": False})
+                start_message = None
                 buffering = False
                 return
 
@@ -211,6 +255,7 @@ class VertebraPlugin:
         "_fastpath",
         "_finalized_app",
         "_offload_plan",
+        "_python_middleware_stripped",
         "_router_table",
     )
 
@@ -226,9 +271,15 @@ class VertebraPlugin:
         self._router_table: RouterTable | None = None
         self._fastpath: FastPath | None = None
         self._finalized_app: Any = None
+        self._python_middleware_stripped = False
         self._cached_openapi_specs: dict[str, OpenApiOffloadSpec] = {}
         if app is not None:
             self.init_app(app)
+
+    @property
+    def python_middleware_stripped(self) -> bool:
+        """Return True when Starlette's native CORS/GZip middleware was stripped during offload."""
+        return self._python_middleware_stripped
 
     @property
     def config(self) -> VertebraConfig:
@@ -311,6 +362,7 @@ class VertebraPlugin:
                 self._router_table,
                 app=app,
                 compiled_routes=self._compiled_routes or None,
+                sync_to_thread=self._config.sync_to_thread,
             )
             self._fastpath = bypass
             with contextlib.suppress(TypeError):
@@ -330,6 +382,7 @@ class VertebraPlugin:
             config=self._config,
             strip_python_middleware=rust_active,
         )
+        self._python_middleware_stripped = rust_active
         _set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
 
         self._router_table = extract_routes(app)
@@ -341,6 +394,7 @@ class VertebraPlugin:
                 self._router_table,
                 app=app,
                 compiled_routes=self._compiled_routes or None,
+                sync_to_thread=self._config.sync_to_thread,
             )
             self._fastpath = bypass
             with contextlib.suppress(TypeError):
@@ -389,7 +443,7 @@ class VertebraPlugin:
             self.ensure_finalized(target_app)
             target_state = _ensure_app_state(target_app)
             _set_state_item(target_state, "vertebra_lifespan_active", True)
-            run_legacy_hooks = existing_lifespan is None or type(existing_lifespan).__name__ == "_DefaultLifespan"
+            run_legacy_hooks = existing_lifespan is None
             if run_legacy_hooks:
                 await _run_lifecycle_hooks(target_app, "on_startup")
             try:
@@ -519,15 +573,50 @@ def _encode_asgi_headers(headers: Sequence[tuple[str, str]]) -> list[tuple[bytes
     return [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers]
 
 
+def _merge_vary_header(target: list[tuple[bytes, bytes]], value: bytes) -> None:
+    new_tokens = [tok.strip() for tok in value.decode("latin-1").split(",") if tok.strip()]
+    if not new_tokens:
+        return
+    for idx, (key, existing_val) in enumerate(target):
+        if key.lower() == b"vary":
+            existing_str = existing_val.decode("latin-1").strip()
+            if existing_str == "*":
+                return
+            existing_tokens = [tok.strip() for tok in existing_str.split(",") if tok.strip()]
+            seen_lower = {tok.lower() for tok in existing_tokens}
+            for tok in new_tokens:
+                if tok == "*":
+                    target[idx] = (b"vary", b"*")
+                    return
+                if tok.lower() not in seen_lower:
+                    existing_tokens.append(tok)
+                    seen_lower.add(tok.lower())
+            target[idx] = (b"vary", ", ".join(existing_tokens).encode("latin-1"))
+            return
+    target.append((b"vary", ", ".join(new_tokens).encode("latin-1")))
+
+
 def _append_missing_headers(
     target: list[tuple[bytes, bytes]],
     additions: Sequence[tuple[bytes, bytes]],
 ) -> None:
     existing = {k.lower() for k, _ in target}
     for key, val in additions:
-        if key.lower() not in existing:
+        key_lower = key.lower()
+        if key_lower == b"vary":
+            _merge_vary_header(target, val)
+            existing.add(b"vary")
+        elif key_lower not in existing:
             target.append((key, val))
-            existing.add(key.lower())
+            existing.add(key_lower)
+
+
+def _is_streaming_response_headers(headers: Sequence[tuple[bytes, bytes]]) -> bool:
+    content_type = _get_header_value(headers, b"content-type")
+    if content_type is not None and b"text/event-stream" in content_type.lower():
+        return True
+    transfer_encoding = _get_header_value(headers, b"transfer-encoding")
+    return transfer_encoding is not None and b"chunked" in transfer_encoding.lower()
 
 
 def _get_header_value(headers: Sequence[tuple[bytes, bytes]], name: bytes) -> bytes | None:
@@ -582,7 +671,7 @@ def _maybe_compress_body(
     updated = [(k, v) for k, v in headers if k.lower() != b"content-length"]
     updated.append((b"content-encoding", b"gzip"))
     updated.append((b"content-length", str(len(compressed)).encode("ascii")))
-    _append_missing_headers(updated, [(b"vary", b"Accept-Encoding")])
+    _merge_vary_header(updated, b"Accept-Encoding")
     return compressed, updated
 
 

@@ -44,7 +44,7 @@ from vertebra.framework.di import (
     provide,
 )
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
-from vertebra.framework.params import Body, FromBody, FromHeader, FromQuery, JSONBody
+from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
 from vertebra.framework.procedures import Procedure, ProcedureRouter, query
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
@@ -307,7 +307,7 @@ def test_clean_break_domain_exports_and_absence_of_legacy_defs() -> None:
 async def test_controller_router_procedure_registration_and_openapi_codegen_filtering() -> None:
     """Verify Controller, nested Router, ProcedureRouter, OpenAPI schema, and RouteCollector DI filtering."""
     api_router = Router(
-        prefix="/api/v1",
+        path="/api/v1",
         route_handlers=[_WidgetController, _ConstructorInjectedController],
         dependencies={"repo": Provider.value(_WidgetRepository("API"), key="repo", scope="request")},
         tags=("v1",),
@@ -376,7 +376,7 @@ def test_openapi_and_route_collector_exclude_di_and_framework_seeds(body_mode: s
             item_id: int,
             repo: NamedDependency[_WidgetRepository],
             req: Request,
-            payload: FromBody[_CreateWidgetPayload],
+            payload: RequestBody[_CreateWidgetPayload],
             limit: FromQuery[int] = 10,
             x_trace: FromHeader[str] = "test-token-placeholder",
         ) -> _WidgetDTO:
@@ -450,8 +450,8 @@ def test_autowire_loader_registers_discovered_services_and_controllers(monkeypat
     assert controllers == (OrderController,)
     assert services == (OrderService,)
     assert any(r.path == "/orders" for r in app.routes)
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(OrderService).label() == "orders-ready"
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(OrderService).label() == "orders-ready"
 
 
 def test_app_debug_flag_and_ensure_dev_welcome_route_unclaimed_root(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -883,7 +883,9 @@ async def test_jwks_verifier_fetches_over_native_client() -> None:
             headers=(("Content-Type", "application/json"),), chunks=(encode_json_bytes({"keys": [rsa_jwk]}),)
         )
     ) as server:
-        verifier = JWKSVerifier(JWKSConfig(jwks_url=f"{server.url}/jwks.json", audience="api"))
+        verifier = JWKSVerifier(
+            JWKSConfig(jwks_url=f"{server.url}/jwks.json", audience="api", allow_loopback_http=True)
+        )
         token = pyjwt.encode(
             {"sub": "u", "aud": "api", "exp": int(time.time()) + 60},
             rsa_priv,
@@ -1236,8 +1238,8 @@ def test_imperative_plugin_register_expands_children_and_replays_receive_route()
     assert parent in app.plugins
     assert child_observer in app.plugins
     assert app.state["late_key"] == "late_val"
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("late_dep") == "resolved-late"
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("late_dep") == "resolved-late"
     assert doc in app.discovery_documents
     assert ready_calls == [app]
     assert seen_routes == ["/existing", "/added-by-plugin", "/after"]

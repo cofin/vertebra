@@ -205,16 +205,15 @@ def test_broker_plugin_vertebra_app_config_persists_di_and_state(state_key: str,
 
         assert state_key in app.dependencies
         assert metrics_key in app.dependencies
-        assert state_key in app.di_registry.providers
-        assert metrics_key in app.di_registry.providers
-        assert isinstance(app.di_registry.providers[state_key], Provider)
-        assert app.di_registry.providers[state_key].scope == "app"
-        assert isinstance(app.di_registry.providers[metrics_key], Provider)
-        assert app.di_registry.providers[metrics_key].scope == "handler"
-        assert app.di_registry.providers[metrics_key].use_cache is False
-        assert app.app_di_context is not None
-        assert app.app_di_context.solve_sync(state_key) is plugin.transport
-        with DIContext(app.di_registry, "handler", parent=app.app_di_context) as ctx:
+        assert state_key in app.dependency_registry.providers
+        assert metrics_key in app.dependency_registry.providers
+        assert isinstance(app.dependency_registry.providers[state_key], Provider)
+        assert app.dependency_registry.providers[state_key].scope == "app"
+        assert isinstance(app.dependency_registry.providers[metrics_key], Provider)
+        assert app.dependency_registry.providers[metrics_key].scope == "handler"
+        assert app.dependency_context is not None
+        assert app.dependency_context.solve_sync(state_key) is plugin.transport
+        with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
             assert isinstance(ctx.solve_sync(metrics_key), BrokerMetrics)
     finally:
         plugin.transport.close()
@@ -239,11 +238,11 @@ def test_broker_plugin_preserves_existing_user_dependencies() -> None:
             plugins=[plugin],
         )
 
-        assert app.dependencies["db_broker"].dependency is custom_broker
-        assert app.dependencies["db_broker_metrics"].dependency is custom_metrics
-        assert app.di_registry.providers["db_broker"].dependency is custom_broker
-        assert app.di_registry.providers["db_broker_metrics"].dependency is custom_metrics
-        with DIContext(app.di_registry, "handler", parent=app.app_di_context) as ctx:
+        assert app.dependencies["db_broker"].fn is custom_broker
+        assert app.dependencies["db_broker_metrics"].fn is custom_metrics
+        assert app.dependency_registry.providers["db_broker"].fn is custom_broker
+        assert app.dependency_registry.providers["db_broker_metrics"].fn is custom_metrics
+        with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
             assert ctx.solve_sync("db_broker") == "custom-broker-instance"
             assert ctx.solve_sync("db_broker_metrics") == "custom-metrics-snapshot"
     finally:
@@ -1053,10 +1052,10 @@ async def test_broker_plugin_and_zpages_plugin_order_independent_composition(bro
     plugins = [broker_plugin, zpages_plugin] if broker_first else [zpages_plugin, broker_plugin]
     app = Vertebra(plugins=plugins)
 
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(BrokerConfig) is broker_plugin.config
-    assert app.app_di_context.solve_sync(SyncSHMBrokerTransport) is broker_plugin.transport
-    assert app.app_di_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(BrokerConfig) is broker_plugin.config
+    assert app.dependency_context.solve_sync(SyncSHMBrokerTransport) is broker_plugin.transport
+    assert app.dependency_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
 
     lease = broker_plugin.transport.acquire(worker_id=91001, partition=broker_plugin.partition_id)
     try:

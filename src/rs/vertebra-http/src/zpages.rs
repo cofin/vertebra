@@ -125,6 +125,10 @@ impl ZPagesEndpoint {
                 constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
             });
         }
+        if headers.contains_key("x-forwarded-for") || headers.contains_key(http::header::FORWARDED)
+        {
+            return false;
+        }
         self.bind_is_loopback
     }
 
@@ -462,6 +466,34 @@ mod tests {
         empty_hdr.insert("authorization", HeaderValue::from_static("Bearer "));
         assert!(!empty_ep.is_authorized(&empty_hdr));
         assert!(!empty_ep.is_authorized(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn loopback_without_token_rejects_forwarded_headers() {
+        let ep = ZPagesEndpoint::new(
+            ZPagesConfig {
+                enabled: true,
+                bearer_token: None,
+            },
+            true,
+        );
+        let mut xff = HeaderMap::new();
+        xff.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.10"));
+        assert!(!ep.is_authorized(&xff));
+
+        let mut fwd = HeaderMap::new();
+        fwd.insert("forwarded", HeaderValue::from_static("for=203.0.113.10"));
+        assert!(!ep.is_authorized(&fwd));
+
+        let token_ep = ZPagesEndpoint::new(
+            ZPagesConfig {
+                enabled: true,
+                bearer_token: Some("tok".to_string()),
+            },
+            true,
+        );
+        xff.insert("authorization", HeaderValue::from_static("Bearer tok"));
+        assert!(token_ep.is_authorized(&xff));
     }
 
     #[tokio::test]

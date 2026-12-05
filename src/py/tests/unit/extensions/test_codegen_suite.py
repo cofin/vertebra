@@ -21,10 +21,11 @@ from vertebra.build.codegen import (
     MultipartBody,
     NamedDependency,
     OpenAPIGenerator,
-    Parameter,
+    ParameterKwarg,
     ProcedureClientGenerator,
     ProcedureRegistry,
     ProtobufGenerator,
+    QueryParameter,
     RouteMetadata,
     SkipValidation,
     TypeExtractor,
@@ -74,12 +75,12 @@ def _build_sample_route() -> RouteMetadata:
 
     async def create_order_handler(
         tenant_id: FromPath[str],
-        page: Annotated[int, FromQuery[int], Parameter(query="page", ge=1, le=500)],
+        page: Annotated[int, FromQuery[int], QueryParameter("page", ge=1, le=500)],
         trace_token: FromHeader[str],
         session_key: FromCookie[str],
         payload: JSONBody[CreateOrderInput],
         raw_audit: SkipValidation[str],
-        hidden_token: Annotated[str, Parameter(include_in_schema=False)],
+        hidden_token: Annotated[str, ParameterKwarg(include_in_schema=False)],
         db_service: NamedDependency[InternalService],
     ) -> OrderRecord:
         _ = (tenant_id, page, trace_token, session_key, payload, raw_audit, hidden_token, db_service)
@@ -103,8 +104,8 @@ def _build_msgpack_route() -> RouteMetadata:
 
     async def ingest_binary_handler(
         batch: MsgPackBody[CreateOrderInput],
-        legacy_filter: Annotated[str, Parameter(query="filter", min_length=2, max_length=32, pattern="^[a-z]+$")],
-        legacy_body_fallback: Annotated[str, Parameter(include_in_schema=False)] = "",
+        legacy_filter: Annotated[str, QueryParameter("filter", min_length=2, max_length=32, pattern="^[a-z]+$")],
+        legacy_body_fallback: Annotated[str, ParameterKwarg(include_in_schema=False)] = "",
     ) -> OrderRecord:
         _ = (batch, legacy_filter, legacy_body_fallback)
         return OrderRecord(order_id="ord-2", sku="sku-2", quantity=2)
@@ -253,7 +254,7 @@ def test_procedure_decorator_registry_and_typescript_client_codegen() -> None:
         input_data: JSONBody[CreateOrderInput],
         trace_id: FromHeader[str],
         injected_svc: NamedDependency[InternalService],
-        internal_flag: Annotated[str, Parameter(include_in_schema=False)] = "internal",
+        internal_flag: Annotated[str, ParameterKwarg(include_in_schema=False)] = "internal",
     ) -> OrderRecord:
         _ = (trace_id, injected_svc, internal_flag)
         return OrderRecord(order_id="ord-100", sku=input_data.sku, quantity=input_data.quantity)

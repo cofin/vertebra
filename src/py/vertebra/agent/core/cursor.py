@@ -5,61 +5,83 @@ slicing across MCP tools, resources, prompts, skills, and A2A tasks.
 """
 
 import base64
+import binascii
+import sys
 from collections.abc import Sequence
 
 import msgspec
 
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 
+MAX_CURSOR_LENGTH: int = 64
+
 
 class CursorPage[T](msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Immutable page of items bounded by an opaque cursor."""
 
     items: tuple[T, ...]
+    """Items included in this page slice."""
     next_cursor: str | None = None
+    """Opaque cursor pointing to the next page, or ``None`` on the final page."""
     total_count: int | None = None
+    """Total number of items in the underlying sequence when known."""
 
 
 def encode_cursor(offset: int) -> str:
-    """Encode an integer item offset into an opaque URL-safe cursor string."""
-    if offset < 0:
-        msg = f"Offset must be non-negative: {offset}"
+    """Encode a non-negative integer item offset into a canonical URL-safe cursor string."""
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > sys.maxsize:
+        msg = f"Offset must be an integer between 0 and {sys.maxsize}: {offset!r}"
         raise ValueError(msg)
-    raw = f"offset:{offset}".encode()
+    raw = f"offset:{offset}".encode("ascii")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
 def decode_cursor(cursor: str) -> int:
-    """Decode an opaque cursor string into an integer offset.
+    """Decode a canonical opaque cursor string into a non-negative integer offset.
+
+    Enforces ``len(cursor) <= 64``, strict ASCII URL-safe Base64 without stray characters or
+    padding, canonical ASCII decimal digits, ``0 <= offset <= sys.maxsize``, and exact
+    round-trip equality with :func:`encode_cursor`.
 
     Raises:
-        JSONRPCException: If the cursor is malformed, not valid Base64,
-            or contains a negative offset.
+        JSONRPCException: If the cursor is malformed, non-canonical, oversized,
+            or contains an out-of-range offset.
     """
-    if not cursor or not isinstance(cursor, str):
-        error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor: cursor must be non-empty")
+    if not isinstance(cursor, str) or not cursor or len(cursor) > MAX_CURSOR_LENGTH or not cursor.isascii():
+        error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor")
+        raise JSONRPCException(error)
+
+    if "=" in cursor:
+        error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor encoding")
         raise JSONRPCException(error)
 
     padded = cursor + "=" * (-len(cursor) % 4)
     try:
-        raw = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
-    except Exception as exc:
-        error = JSONRPCError(code=INVALID_PARAMS, message=f"Invalid cursor encoding: {exc}")
+        raw_bytes = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+        raw = raw_bytes.decode("ascii")
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor encoding")
         raise JSONRPCException(error) from exc
 
     if not raw.startswith("offset:"):
         error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor format")
         raise JSONRPCException(error)
 
-    try:
-        offset = int(raw.split(":", 1)[1])
-        if offset < 0:
-            error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor offset: cannot be negative")
-            raise JSONRPCException(error)
-        return offset
-    except (ValueError, IndexError) as exc:
+    digits = raw[7:]
+    if not digits or not digits.isascii() or not digits.isdigit():
         error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor offset value")
-        raise JSONRPCException(error) from exc
+        raise JSONRPCException(error)
+
+    offset = int(digits)
+    if offset < 0 or offset > sys.maxsize:
+        error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor offset range")
+        raise JSONRPCException(error)
+
+    if encode_cursor(offset) != cursor:
+        error = JSONRPCError(code=INVALID_PARAMS, message="Non-canonical cursor encoding")
+        raise JSONRPCException(error)
+
+    return offset
 
 
 def paginate_sequence[T](
@@ -77,8 +99,8 @@ def paginate_sequence[T](
     Returns:
         A CursorPage containing the current slice, next_cursor, and total_count.
     """
-    if page_size < 1:
-        msg = f"Page size must be at least 1: {page_size}"
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+        msg = f"Page size must be at least 1: {page_size!r}"
         raise ValueError(msg)
 
     offset = 0 if cursor is None else decode_cursor(cursor)

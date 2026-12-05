@@ -13,7 +13,7 @@ import msgspec
 import pytest
 
 from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.build.codegen.markers import Parameter
+from vertebra.build.codegen.markers import ParameterKwarg
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.framework._app import Vertebra
 from vertebra.utils.serializers import encode_json
@@ -143,10 +143,10 @@ def test_generate_valibot_v1_formats_picklist_records_constraints_and_optional_p
 
     @app.get("/tickets/{ticket_id}")
     def get_ticket(
-        ticket_id: Annotated[int, Parameter(ge=1, le=1000)],
-        threshold: Annotated[float, Parameter(gt=0.0, lt=1.0)],
-        code: Annotated[str, Parameter(pattern=r"^[a-z]+/\d{4}$")],
-        tag: Annotated[str, Parameter(default="all")] = "all",
+        ticket_id: Annotated[int, ParameterKwarg(ge=1, le=1000)],
+        threshold: Annotated[float, ParameterKwarg(gt=0.0, lt=1.0)],
+        code: Annotated[str, ParameterKwarg(pattern=r"^[a-z]+/\d{4}$")],
+        tag: Annotated[str, ParameterKwarg(default="all")] = "all",
         verbose: bool = False,
     ) -> Ticket:
         raise NotImplementedError
@@ -180,9 +180,9 @@ def test_generated_valibot_typechecks_and_parses_msgspec_payloads(tmp_path: Path
 
     @app.get("/tickets/{ticket_id}")
     def get_ticket(
-        ticket_id: Annotated[int, Parameter(ge=1, le=1000)],
-        ratio: Annotated[float, Parameter(gt=0.0, lt=1.0)] = 0.5,
-        code: Annotated[str, Parameter(pattern=r"^[a-z]+/\d{4}$")] = "eng/2026",
+        ticket_id: Annotated[int, ParameterKwarg(ge=1, le=1000)],
+        ratio: Annotated[float, ParameterKwarg(gt=0.0, lt=1.0)] = 0.5,
+        code: Annotated[str, ParameterKwarg(pattern=r"^[a-z]+/\d{4}$")] = "eng/2026",
         verbose: bool = False,
     ) -> Ticket:
         raise NotImplementedError

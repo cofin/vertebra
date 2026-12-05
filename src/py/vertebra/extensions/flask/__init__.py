@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         dispatch_wsgi_direct,
         vertebra_route,
     )
+    from vertebra.extensions.flask.json_provider import MsgspecJSONProvider
     from vertebra.extensions.flask.mail import MailBackend, MailConfig, MailMessage
     from vertebra.extensions.flask.mcp import (
         MCPConfig,
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
         attach_openapi_docs,
         extract_openapi_schema,
     )
-    from vertebra.extensions.flask.plugin import VertebraPlugin
+    from vertebra.extensions.flask.plugin import FlaskPluginState, VertebraPlugin
     from vertebra.extensions.flask.queues import QueueBackend, TaskEnvelope
     from vertebra.extensions.flask.router import RouteCompiler, RouteEntry, convert_werkzeug_rule
     from vertebra.extensions.flask.security import (
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
         requires_scope,
         requires_tenant,
     )
+    from vertebra.extensions.flask.sessions import CacheSession, CacheSessionInterface
     from vertebra.extensions.flask.storage import (
         AsyncObjectStore,
         AsyncStorageRegistry,
@@ -118,6 +120,7 @@ __all__ = (
     "ElementsDocsConfig",
     "FastPath",
     "FlaskCachingBackend",
+    "FlaskPluginState",
     "GCSConfig",
     "Guard",
     "HTTPConfig",
@@ -157,7 +160,10 @@ __all__ = (
     "SyncStorageRegistry",
     "TaskEnvelope",
     "VertebraConfig",
+    "MsgspecJSONProvider",
     "VertebraPlugin",
+    "CacheSession",
+    "CacheSessionInterface",
     "ViteAssetBridge",
     "ViteBridge",
     "ViteConfig",
@@ -211,6 +217,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ElementsDocsConfig": ("vertebra.extensions.flask.openapi", "ElementsDocsConfig"),
     "FastPath": ("vertebra.extensions.flask.fastpath", "FastPath"),
     "FlaskCachingBackend": ("vertebra.extensions.flask.cache", "FlaskCachingBackend"),
+    "FlaskPluginState": ("vertebra.extensions.flask.plugin", "FlaskPluginState"),
     "GCSConfig": ("vertebra.extensions.flask.storage", "GCSConfig"),
     "Guard": ("vertebra.extensions.flask.security", "Guard"),
     "HTTPConfig": ("vertebra.extensions.flask.storage", "HTTPConfig"),
@@ -250,7 +257,10 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "SyncStorageRegistry": ("vertebra.extensions.flask.storage", "SyncStorageRegistry"),
     "TaskEnvelope": ("vertebra.extensions.flask.queues", "TaskEnvelope"),
     "VertebraConfig": ("vertebra.extensions.flask.config", "VertebraConfig"),
+    "MsgspecJSONProvider": ("vertebra.extensions.flask.json_provider", "MsgspecJSONProvider"),
     "VertebraPlugin": ("vertebra.extensions.flask.plugin", "VertebraPlugin"),
+    "CacheSession": ("vertebra.extensions.flask.sessions", "CacheSession"),
+    "CacheSessionInterface": ("vertebra.extensions.flask.sessions", "CacheSessionInterface"),
     "ViteAssetBridge": ("vertebra.extensions.flask.vite", "ViteAssetBridge"),
     "ViteBridge": ("vertebra.extensions.flask.vite", "ViteBridge"),
     "ViteConfig": ("vertebra.extensions.flask.vite", "ViteConfig"),

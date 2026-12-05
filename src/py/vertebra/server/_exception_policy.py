@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import sys
+import threading
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, Literal
 
@@ -29,6 +32,7 @@ from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with
 __all__ = (
     "ExceptionDispatchContext",
     "ExceptionLogMode",
+    "_collapse_exception_group",
     "apply_before_send_async",
     "apply_before_send_sync",
     "classify_exception_logging",
@@ -43,6 +47,29 @@ type ExceptionLogMode = Literal["none", "summary", "traceback"]
 log = logging.getLogger("vertebra.server.exceptions")
 
 _LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
+_NOTIFIED_LOCK: Final[threading.Lock] = threading.Lock()
+_NOTIFIED_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
+
+
+def _collapse_exception_group(exc: BaseException) -> BaseException:
+    """Unwrap nested single-exception ``BaseExceptionGroup`` and ``ExceptionGroup`` wrappers."""
+    current = exc
+    while isinstance(current, BaseExceptionGroup) and len(current.exceptions) == 1:
+        current = current.exceptions[0]
+    return current
+
+
+def _claim_after_exception_notification(*exceptions: BaseException) -> bool:
+    """Record exception instances once so ``after_exception`` hooks fire at most once per exception."""
+    with _NOTIFIED_LOCK:
+        for item in exceptions:
+            with contextlib.suppress(TypeError):
+                if item in _NOTIFIED_EXCEPTIONS:
+                    return False
+        for item in exceptions:
+            with contextlib.suppress(TypeError):
+                _NOTIFIED_EXCEPTIONS.add(item)
+        return True
 
 
 def _is_async_callable(fn: Any) -> bool:
@@ -294,7 +321,10 @@ def handle_exception_sync(
     """Resolve an exception synchronously, log once per policy, and run after_exception and before_send hooks."""
     resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
     req_id = _extract_request_id(request)
-    effective_exc = _normalize_validation_error(exc, resolved_ctx.exception_handlers)
+    collapsed = _collapse_exception_group(exc)
+    if not isinstance(collapsed, Exception):
+        raise collapsed
+    effective_exc = _normalize_validation_error(collapsed, resolved_ctx.exception_handlers)
     default_status = effective_exc.status_code if isinstance(effective_exc, HTTPException) else 500
     matched_handler = get_exception_handler(resolved_ctx.exception_handlers, effective_exc)
 
@@ -352,13 +382,14 @@ def handle_exception_sync(
         )
         log_exception_event(effective_exc, request, status_code=status_code, mode=mode, logger=logger)
 
-    for hook in resolved_ctx.after_exception:
-        try:
-            hook_result = hook(effective_exc, request)
-            if inspect.isawaitable(hook_result):
-                _resolve_sync_awaitable(hook_result, "after_exception hook")
-        except Exception:
-            logger.exception("after_exception hook failed for request %s", req_id)
+    if resolved_ctx.after_exception and _claim_after_exception_notification(exc, collapsed, effective_exc):
+        for hook in resolved_ctx.after_exception:
+            try:
+                hook_result = hook(effective_exc, request)
+                if inspect.isawaitable(hook_result):
+                    _resolve_sync_awaitable(hook_result, "after_exception hook")
+            except Exception:
+                logger.exception("after_exception hook failed for request %s", req_id)
 
     if run_before_send and resolved_ctx.before_send:
         for before_hook in resolved_ctx.before_send:
@@ -383,7 +414,10 @@ async def handle_exception_async(
     """Resolve an exception asynchronously, log once per policy, and run after_exception and before_send hooks."""
     resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
     req_id = _extract_request_id(request)
-    effective_exc = _normalize_validation_error(exc, resolved_ctx.exception_handlers)
+    collapsed = _collapse_exception_group(exc)
+    if not isinstance(collapsed, Exception):
+        raise collapsed
+    effective_exc = _normalize_validation_error(collapsed, resolved_ctx.exception_handlers)
     default_status = effective_exc.status_code if isinstance(effective_exc, HTTPException) else 500
     matched_handler = get_exception_handler(resolved_ctx.exception_handlers, effective_exc)
 
@@ -441,13 +475,14 @@ async def handle_exception_async(
         )
         log_exception_event(effective_exc, request, status_code=status_code, mode=mode, logger=logger)
 
-    for hook in resolved_ctx.after_exception:
-        try:
-            hook_result = hook(effective_exc, request)
-            if inspect.isawaitable(hook_result):
-                await hook_result
-        except Exception:
-            logger.exception("after_exception hook failed for request %s", req_id)
+    if resolved_ctx.after_exception and _claim_after_exception_notification(exc, collapsed, effective_exc):
+        for hook in resolved_ctx.after_exception:
+            try:
+                hook_result = hook(effective_exc, request)
+                if inspect.isawaitable(hook_result):
+                    await hook_result
+            except Exception:
+                logger.exception("after_exception hook failed for request %s", req_id)
 
     if run_before_send and resolved_ctx.before_send:
         for before_hook in resolved_ctx.before_send:

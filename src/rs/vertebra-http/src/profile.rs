@@ -26,6 +26,9 @@ impl ProfileConfig {
         let Some(ref expected) = self.bearer_token else {
             return false;
         };
+        if expected.is_empty() {
+            return false;
+        }
         let Some(raw_auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
             return false;
         };
@@ -286,6 +289,11 @@ mod tests {
             .try_handle("/debug/pprof/heap", &missing)
             .expect("intercept heap");
         assert_eq!(unauth_heap.status(), StatusCode::UNAUTHORIZED);
+
+        let empty_token = endpoint_with_token("", true);
+        let empty_bearer = auth_headers("");
+        assert!(!empty_token.config.is_authorized(&empty_bearer));
+        assert!(!empty_token.config.is_authorized(&missing));
     }
 
     #[tokio::test]

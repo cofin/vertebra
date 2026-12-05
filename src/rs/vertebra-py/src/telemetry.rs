@@ -318,11 +318,14 @@ pub struct JWTGuard {
 impl JWTGuard {
     #[new]
     #[pyo3(signature = (secret, leeway_secs=60))]
-    pub fn py_new(secret: &[u8], leeway_secs: u64) -> Self {
-        Self {
+    pub fn py_new(secret: &[u8], leeway_secs: u64) -> PyResult<Self> {
+        if secret.is_empty() {
+            return Err(PyValueError::new_err("JWT secret must not be empty"));
+        }
+        Ok(Self {
             secret: secret.to_vec(),
             leeway_secs,
-        }
+        })
     }
 
     /// Verify the signature, `exp`, and `nbf` of `token` and return its claims as JSON.
@@ -346,24 +349,41 @@ impl JWTGuard {
     }
 }
 
-/// Token bucket rate limiter executing in Rust.
+#[cfg(test)]
+const DEFAULT_RATE_LIMITER_MAX_KEYS: usize = 65_536;
+
+/// Token bucket rate limiter executing in Rust with bounded key storage.
 #[pyclass(name = "RateLimiter", immutable_type)]
 pub struct RateLimiter {
     capacity: f64,
     refill_rate_per_sec: f64,
+    max_keys: usize,
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
 }
 
 #[pymethods]
 impl RateLimiter {
     #[new]
-    #[pyo3(signature = (capacity, refill_rate_per_sec))]
-    pub fn py_new(capacity: u64, refill_rate_per_sec: f64) -> Self {
-        Self {
-            capacity: capacity as f64,
-            refill_rate_per_sec,
-            buckets: Mutex::new(HashMap::new()),
+    #[pyo3(signature = (capacity, refill_rate_per_sec, max_keys=65536))]
+    pub fn py_new(capacity: u64, refill_rate_per_sec: f64, max_keys: usize) -> PyResult<Self> {
+        let cap_f = capacity as f64;
+        if capacity == 0 || !cap_f.is_finite() || cap_f <= 0.0 {
+            return Err(PyValueError::new_err("capacity must be finite and > 0"));
         }
+        if !refill_rate_per_sec.is_finite() || refill_rate_per_sec < 0.0 {
+            return Err(PyValueError::new_err(
+                "refill_rate_per_sec must be finite and >= 0.0",
+            ));
+        }
+        if max_keys == 0 {
+            return Err(PyValueError::new_err("max_keys must be > 0"));
+        }
+        Ok(Self {
+            capacity: cap_f,
+            refill_rate_per_sec,
+            max_keys,
+            buckets: Mutex::new(HashMap::new()),
+        })
     }
 
     #[pyo3(signature = (key, tokens=1))]
@@ -373,25 +393,43 @@ impl RateLimiter {
             return false;
         }
         let now = Instant::now();
-        let mut buckets = match self.buckets.lock() {
-            Ok(b) => b,
-            Err(p) => p.into_inner(),
-        };
-        let (current_tokens, last_refill) = buckets
-            .entry(key.to_string())
-            .or_insert((self.capacity, now));
-        let elapsed = now.duration_since(*last_refill).as_secs_f64();
-        if elapsed > 0.0 {
-            let refilled = elapsed * self.refill_rate_per_sec;
-            *current_tokens = (*current_tokens + refilled).min(self.capacity);
-            *last_refill = now;
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((current_tokens, last_refill)) = buckets.get_mut(key) {
+            let elapsed = now.duration_since(*last_refill).as_secs_f64();
+            if elapsed > 0.0 {
+                let refilled = elapsed * self.refill_rate_per_sec;
+                *current_tokens = (*current_tokens + refilled).min(self.capacity);
+                *last_refill = now;
+            }
+            if *current_tokens >= needed {
+                *current_tokens -= needed;
+                return true;
+            }
+            return false;
         }
-        if *current_tokens >= needed {
-            *current_tokens -= needed;
-            true
-        } else {
-            false
+        if buckets.len() >= self.max_keys {
+            if self.refill_rate_per_sec > 0.0 {
+                let cap = self.capacity;
+                let rate = self.refill_rate_per_sec;
+                buckets.retain(|_, (toks, last)| {
+                    let elapsed = now.duration_since(*last).as_secs_f64();
+                    *toks + elapsed * rate < cap
+                });
+            }
+            if buckets.len() >= self.max_keys
+                && let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, (_, last))| *last)
+                    .map(|(k, _)| k.clone())
+            {
+                buckets.remove(&oldest_key);
+            }
         }
+        buckets.insert(key.to_string(), (self.capacity - needed, now));
+        true
     }
 }
 
@@ -577,9 +615,55 @@ mod tests {
 
     #[test]
     fn test_rate_limiter() {
-        let limiter = RateLimiter::py_new(2, 0.0);
+        let limiter = RateLimiter::py_new(2, 0.0, DEFAULT_RATE_LIMITER_MAX_KEYS).unwrap();
         assert!(limiter.acquire("ip", 1));
         assert!(limiter.acquire("ip", 1));
         assert!(!limiter.acquire("ip", 1));
+    }
+
+    #[test]
+    fn test_rate_limiter_validation_and_eviction() {
+        Python::attach(|py| {
+            let err = JWTGuard::py_new(b"", 60)
+                .err()
+                .expect("expected ValueError for empty secret");
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(
+                RateLimiter::py_new(0, 1.0, 10)
+                    .err()
+                    .expect("expected ValueError")
+                    .is_instance_of::<PyValueError>(py)
+            );
+            assert!(
+                RateLimiter::py_new(1, -0.5, 10)
+                    .err()
+                    .expect("expected ValueError")
+                    .is_instance_of::<PyValueError>(py)
+            );
+            assert!(
+                RateLimiter::py_new(1, f64::NAN, 10)
+                    .err()
+                    .expect("expected ValueError")
+                    .is_instance_of::<PyValueError>(py)
+            );
+            assert!(
+                RateLimiter::py_new(1, f64::INFINITY, 10)
+                    .err()
+                    .expect("expected ValueError")
+                    .is_instance_of::<PyValueError>(py)
+            );
+            assert!(
+                RateLimiter::py_new(1, 1.0, 0)
+                    .err()
+                    .expect("expected ValueError")
+                    .is_instance_of::<PyValueError>(py)
+            );
+        });
+
+        let limiter = RateLimiter::py_new(1, 0.0, 2).unwrap();
+        assert!(limiter.acquire("k1", 1));
+        assert!(limiter.acquire("k2", 1));
+        assert!(limiter.acquire("k3", 1));
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 2);
     }
 }

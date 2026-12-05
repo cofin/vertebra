@@ -72,6 +72,7 @@ if TYPE_CHECKING:
         queue_lifespan,
         task,
     )
+    from vertebra.extensions.starlette.responses import MsgspecJSONResponse
     from vertebra.extensions.starlette.router import (
         ExtractedRoute,
         RouteCompiler,
@@ -166,6 +167,7 @@ __all__ = (
     "LocalConfig",
     "ToolRegistry",
     "MemoryConfig",
+    "MsgspecJSONResponse",
     "OffloadPlan",
     "OpenAPIConfig",
     "OpenApiOffloadSpec",
@@ -275,6 +277,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "LocalConfig": ("vertebra.extensions.starlette.storage", "LocalConfig"),
     "ToolRegistry": ("vertebra.extensions.starlette.mcp", "ToolRegistry"),
     "MemoryConfig": ("vertebra.extensions.starlette.storage", "MemoryConfig"),
+    "MsgspecJSONResponse": ("vertebra.extensions.starlette.responses", "MsgspecJSONResponse"),
     "OffloadPlan": ("vertebra.extensions.starlette.offload", "OffloadPlan"),
     "OpenAPIConfig": ("vertebra.extensions.starlette.openapi", "OpenAPIConfig"),
     "OpenApiOffloadSpec": ("vertebra.extensions.starlette.offload", "OpenApiOffloadSpec"),

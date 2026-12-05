@@ -202,10 +202,10 @@ async def test_ssr_plugin_registers_embedded_client_di_and_stops_on_shutdown(tmp
 
     assert app.plugins.get(SSRPlugin) is plugin
     assert app.state["ssr_config"] is cfg
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(SSRConfig) is cfg
-    sync_client = app.app_di_context.solve_sync("ssr_client")
-    assert sync_client is app.app_di_context.solve_sync(SyncSSRClient)
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(SSRConfig) is cfg
+    sync_client = app.dependency_context.solve_sync("ssr_client")
+    assert sync_client is app.dependency_context.solve_sync(SyncSSRClient)
     spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/ssr-check")])
     assert spec.invoker(Request.from_parts("GET", "/ssr-check", b"")) == "<main>Landing</main>"
 
@@ -241,8 +241,8 @@ async def test_ssr_plugin_stops_only_the_client_it_built(
     monkeypatch.setattr(ssr_module, "create_ssr_client", lambda **_options: client)
     plugin = SSRPlugin(SSRConfig(mode="native", entry="bundle.js")) if plugin_built else SSRPlugin(client=client)
     app = Vertebra(plugins=[plugin])
-    assert app.app_di_context is not None
-    resolved = app.app_di_context.solve_sync(SyncSSRClient)
+    assert app.dependency_context is not None
+    resolved = app.dependency_context.solve_sync(SyncSSRClient)
     assert resolved.render({"component": "Landing"}).body == "<main>Landing</main>"
     await app.shutdown()
     assert client.stops == expected_stops

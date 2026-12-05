@@ -409,15 +409,21 @@ class ToolRegistry:
         options = dict(opt or getattr(handler, "opt", {}) or {})
 
         tool_meta = getattr(fn, "_mcp_tool_meta", None)
+        has_opt_tool = "mcp_tool" in options
         opt_tool = options.get("mcp_tool")
-        if tool_meta is not None or opt_tool:
+        tool_opted_out = has_opt_tool and (
+            opt_tool is False or opt_tool is None or (isinstance(opt_tool, str) and not opt_tool.strip())
+        )
+        tool_opted_in = (
+            opt_tool is True or (isinstance(opt_tool, str) and bool(opt_tool.strip())) or isinstance(opt_tool, dict)
+        )
+        if not tool_opted_out and (tool_meta is not None or tool_opted_in):
             meta_dict = tool_meta if isinstance(tool_meta, dict) else {}
             opt_tool_dict = opt_tool if isinstance(opt_tool, dict) else {}
-            resolved_name = (
-                (opt_tool if isinstance(opt_tool, str) else opt_tool_dict.get("name"))
-                or meta_dict.get("name")
-                or getattr(fn, "__name__", "tool")
-            )
+            raw_opt_name = opt_tool.strip() if isinstance(opt_tool, str) else opt_tool_dict.get("name")
+            if isinstance(raw_opt_name, str):
+                raw_opt_name = raw_opt_name.strip() or None
+            resolved_name = raw_opt_name or meta_dict.get("name") or getattr(fn, "__name__", "tool")
             resolved_description = (
                 options.get("mcp_description")
                 or opt_tool_dict.get("description")
@@ -481,10 +487,10 @@ class ToolRegistry:
                     reader=fn,
                 )
             )
-        elif isinstance(opt_res, str):
+        elif isinstance(opt_res, str) and opt_res.strip():
             self.register_resource(
                 ResourceEntry(
-                    uri=opt_res,
+                    uri=opt_res.strip(),
                     name=getattr(fn, "__name__", "resource"),
                     title=options.get("mcp_resource_title"),
                     description=getattr(fn, "__doc__", "") or "",
@@ -514,10 +520,10 @@ class ToolRegistry:
                     reader=fn,
                 )
             )
-        elif isinstance(opt_tmpl, str):
+        elif isinstance(opt_tmpl, str) and opt_tmpl.strip():
             self.register_resource_template(
                 ResourceTemplateEntry(
-                    uriTemplate=opt_tmpl,
+                    uriTemplate=opt_tmpl.strip(),
                     name=getattr(fn, "__name__", "template"),
                     description=getattr(fn, "__doc__", "") or "",
                     mimeType="text/plain",
@@ -536,8 +542,8 @@ class ToolRegistry:
                     getter=fn,
                 )
             )
-        elif opt_prompt:
-            prompt_name = opt_prompt if isinstance(opt_prompt, str) else getattr(fn, "__name__", "prompt")
+        elif opt_prompt is True or (isinstance(opt_prompt, str) and opt_prompt.strip()):
+            prompt_name = opt_prompt.strip() if isinstance(opt_prompt, str) else getattr(fn, "__name__", "prompt")
             self.register_prompt(
                 PromptEntry(
                     name=prompt_name,

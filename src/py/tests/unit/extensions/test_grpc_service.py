@@ -951,8 +951,8 @@ async def test_grpc_plugin_registers_methods_routes_di_and_mount(frame_capture: 
 
     assert app.plugins.get(GrpcPlugin) is plugin
     assert app.state["grpc_registry"] is plugin.registry
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("grpc_registry") is plugin.registry
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("grpc_registry") is plugin.registry
     services_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/grpc-services")])
     assert services_spec.invoker(Request.from_parts("GET", "/grpc-services", b"")) == [
         "/vertebra.echo.EchoService/EchoUnary"

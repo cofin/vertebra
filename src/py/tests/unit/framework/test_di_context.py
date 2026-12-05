@@ -19,13 +19,17 @@ from vertebra.framework.di import (
     Dependency,
     DependencyKey,
     DIContext,
-    DIDivergenceError,
-    DIError,
+    DIContextClosedError,
+    DIException,
     DIRegistrationError,
     DIRegistry,
     DIScopeError,
+    DivergenceError,
+    MissingSeedError,
+    PreparedDIContext,
+    Provider,
+    ScopeMismatchError,
     TypeDependency,
-    provide,
 )
 from vertebra.framework.params import FromHeader, FromQuery, ParamKey
 from vertebra.typing import Empty
@@ -82,30 +86,53 @@ def test_di_package_exports_v3_surface_without_legacy_symbols() -> None:
         "CircularDependencyError",
         "DEFAULT_SCOPES",
         "DIContext",
-        "DIDivergenceError",
-        "DIError",
+        "DIContextClosedError",
+        "DIException",
+        "DIGraphError",
         "DIRegistrationError",
         "DIRegistry",
+        "DIResolutionError",
         "DIScopeError",
         "Dependency",
         "DependencyBinding",
         "DependencyKey",
         "DependencyKind",
+        "DivergenceError",
+        "DivergenceWarning",
+        "InjectionParameter",
+        "InjectionTarget",
         "MissingProviderError",
+        "MissingSeedError",
         "NamedDependency",
+        "PreparedDIContext",
         "Provider",
+        "ProviderKind",
         "ProviderPlan",
+        "RequestParameter",
         "Scope",
+        "ScopeMismatchError",
         "TypeDependency",
+        "ValueGraphDivergence",
+        "check_divergence",
         "coerce_dependencies",
         "extract_dependency_marker",
         "inspect_callable_bindings",
         "provide",
     }
     assert set(di_pkg.__all__) == expected_exports
-    for legacy_name in ("Container", "DependencyGraph", "Inject", "Provide", "RequestScope"):
-        assert not hasattr(di_pkg, legacy_name)
-    assert not hasattr(DIContext, "inject")
+    assert not any(
+        hasattr(di_pkg, name)
+        for name in (
+            "Container",
+            "DependencyGraph",
+            "DIError",
+            "DIDivergenceError",
+            "Inject",
+            "Provide",
+            "RequestScope",
+        )
+    )
+    assert hasattr(DIContext, "inject")
 
 
 def test_three_scope_hierarchy_sync_lifecycle_and_properties() -> None:
@@ -142,9 +169,9 @@ def test_three_scope_hierarchy_sync_lifecycle_and_properties() -> None:
 
     registry = DIRegistry(
         [
-            provide(make_app, scope="app"),
-            provide(make_request, scope="request"),
-            provide(make_handler, scope="handler"),
+            Provider(make_app, scope="app"),
+            Provider(make_request, scope="request"),
+            Provider(make_handler, scope="handler"),
         ]
     ).freeze()
 
@@ -225,9 +252,9 @@ async def test_three_scope_hierarchy_async_and_solve_many() -> None:
 
     registry = DIRegistry(
         [
-            provide(make_app, scope="app"),
-            provide(make_request, scope="request"),
-            provide(make_handler, scope="handler"),
+            Provider(make_app, scope="app"),
+            Provider(make_request, scope="request"),
+            Provider(make_handler, scope="handler"),
         ]
     ).freeze()
 
@@ -236,16 +263,17 @@ async def test_three_scope_hierarchy_async_and_solve_many() -> None:
         DIContext(registry, "request", parent=app_ctx) as req_ctx,
         DIContext(registry, "handler", parent=req_ctx) as hdl_ctx,
     ):
-        cfg, session, unit = await hdl_ctx.solve_many((AppConfig, RequestSession, HandlerUnit))
+        cfg, session, unit = await hdl_ctx.solve_many(AppConfig, RequestSession, HandlerUnit)
         assert unit.session is session
         assert session.config is cfg
+        assert await hdl_ctx.solve_many() == ()
 
     assert events == ["enter:app", "enter:req", "make:hdl", "exit:req", "exit:app"]
 
 
 @pytest.mark.anyio
 async def test_strict_scope_enforcement_prevents_request_leak_into_app() -> None:
-    """Resolving a request generator inside an app-only context raises DIScopeError without leaking."""
+    """Resolving a request generator inside an app-only context raises ScopeMismatchError without leaking."""
     entered = False
     exited = False
 
@@ -257,12 +285,12 @@ async def test_strict_scope_enforcement_prevents_request_leak_into_app() -> None
         finally:
             exited = True
 
-    registry = DIRegistry([provide(make_request, key="req_gen", scope="request")]).freeze()
+    registry = DIRegistry([Provider(make_request, key="req_gen", scope="request")]).freeze()
 
     with DIContext(registry, "app") as app_ctx:
-        with pytest.raises(DIScopeError):
+        with pytest.raises(ScopeMismatchError):
             app_ctx.solve_sync("req_gen")
-        with pytest.raises(DIScopeError):
+        with pytest.raises(ScopeMismatchError):
             await app_ctx.solve("req_gen")
 
     assert entered is False
@@ -270,41 +298,56 @@ async def test_strict_scope_enforcement_prevents_request_leak_into_app() -> None
 
 
 def test_context_init_validation_and_prevalidated_scope_index() -> None:
-    """Verify scope validation errors on init, pre-validated scope_index fast path, and closed-context errors."""
+    """Verify auto-freeze, scope validation errors, lazy seed guard, pre-validated scope_index, and closed errors."""
     unfrozen = DIRegistry()
-    with pytest.raises(DIRegistrationError):
-        DIContext(unfrozen, "app")
+    auto_ctx = DIContext(unfrozen, "app")
+    assert unfrozen.is_frozen is True
+    assert auto_ctx.closed is False
+    auto_ctx.close()
+    assert auto_ctx.closed is True
 
     registry = DIRegistry()
     registry.register_seed(SamplePrincipal, scope="request")
-    registry.register(provide(lambda: "ok", key="req_val", scope="request"))
+    registry.register(Provider(lambda: "ok", key="req_val", scope="request"))
     registry.freeze()
 
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         DIContext(registry, "unknown_scope")
 
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         DIContext(registry, "app", seeds={SamplePrincipal: SamplePrincipal("test-token-placeholder")})
 
     app_ctx = DIContext(registry, "app")
-    req_ctx = DIContext(registry, "request", parent=app_ctx)
-    with pytest.raises(DIScopeError):
-        DIContext(registry, "request", parent=req_ctx)
+    with pytest.raises(MissingSeedError) as missing_err:
+        DIContext(registry, "request", parent=app_ctx)
+    assert SamplePrincipal in missing_err.value.keys
+    assert missing_err.value.scope == "request"
+
+    req_ctx = DIContext(registry, "request", parent=app_ctx, allow_lazy_seeds=True)
+    with pytest.raises(ScopeMismatchError):
+        DIContext(registry, "request", parent=req_ctx, allow_lazy_seeds=True)
 
     skipped_hdl_ctx = DIContext(registry, "handler", parent=app_ctx)
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         skipped_hdl_ctx.solve_sync("req_val")
 
     prevalidated_index = registry.validate_scope("request", parent_scope="app")
-    fast_req_ctx = DIContext(registry, "request", parent=app_ctx, scope_index=prevalidated_index)
+    fast_req_ctx = DIContext(
+        registry,
+        "request",
+        parent=app_ctx,
+        scope_index=prevalidated_index,
+        allow_lazy_seeds=True,
+    )
     assert fast_req_ctx.scope_index == 1
     assert fast_req_ctx.solve_sync("req_val") == "ok"
 
     req_ctx.close()
     req_ctx.close()
-    with pytest.raises(DIScopeError):
+    assert req_ctx.closed is True
+    with pytest.raises(DIContextClosedError):
         req_ctx.solve_sync("req_val")
-    with pytest.raises(DIScopeError):
+    with pytest.raises(DIContextClosedError):
         DIContext(registry, "handler", parent=req_ctx)
     app_ctx.close()
 
@@ -325,14 +368,14 @@ def test_seed_resolution_and_has_seed(supply_seed: bool, seed_value: Any) -> Non
 
     registry = DIRegistry()
     registry.register_seed(SamplePrincipal, scope="request")
-    registry.register(provide(read_principal, key="read_principal", scope="handler"))
+    registry.register(Provider(read_principal, key="read_principal", scope="handler"))
     registry.freeze()
 
     seeds: dict[DependencyKey, Any] | None = {SamplePrincipal: seed_value} if supply_seed else None
     with (
         DIContext(registry, "app") as app_ctx,
-        DIContext(registry, "request", parent=app_ctx, seeds=seeds) as req_ctx,
-        DIContext(registry, "handler", parent=req_ctx) as hdl_ctx,
+        DIContext(registry, "request", parent=app_ctx, seeds=seeds, allow_lazy_seeds=True) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as hdl_ctx,
     ):
         assert app_ctx.has_seed(SamplePrincipal) is False
         assert req_ctx.has_seed(SamplePrincipal) is supply_seed
@@ -341,7 +384,7 @@ def test_seed_resolution_and_has_seed(supply_seed: bool, seed_value: Any) -> Non
         if supply_seed:
             assert hdl_ctx.solve_sync("read_principal") is seed_value
         else:
-            with pytest.raises(DIScopeError):
+            with pytest.raises(MissingSeedError):
                 hdl_ctx.solve_sync("read_principal")
 
 
@@ -370,7 +413,7 @@ async def test_provider_request_param_forwarding_from_parent_and_defaults(
     ) -> tuple[str, int | None]:
         return (x_tenant, limit)
 
-    registry = DIRegistry([provide(read_tenant_and_limit, key="tenant_info", scope="handler")]).freeze()
+    registry = DIRegistry([Provider(read_tenant_and_limit, key="tenant_info", scope="handler")]).freeze()
 
     async with (
         DIContext(registry, "app") as app_ctx,
@@ -416,7 +459,7 @@ def test_solve_sync_fast_pure_sync_chain_and_error_guards() -> None:
     ) -> str:
         return f"{a}+{b}+{principal.token}"
 
-    def make_uncached() -> int:
+    def make_counter() -> int:
         nonlocal uncached_calls
         uncached_calls += 1
         return uncached_calls
@@ -431,14 +474,14 @@ def test_solve_sync_fast_pure_sync_chain_and_error_guards() -> None:
     registry.register_seed(SamplePrincipal, scope="request")
     registry.register_many(
         [
-            provide(make_app, scope="app"),
-            provide(make_leaf, key="leaf", scope="request"),
-            provide(make_branch_a, key="branch_a", scope="request"),
-            provide(make_branch_b, key="branch_b", scope="request"),
-            provide(make_combined, key="combined", scope="request"),
-            provide(make_uncached, key="uncached", scope="request", use_cache=False),
-            provide(make_gen, key="gen_dep", scope="request"),
-            provide(make_async, key="async_dep", scope="request"),
+            Provider(make_app, scope="app"),
+            Provider(make_leaf, key="leaf", scope="request"),
+            Provider(make_branch_a, key="branch_a", scope="request"),
+            Provider(make_branch_b, key="branch_b", scope="request"),
+            Provider(make_combined, key="combined", scope="request"),
+            Provider(make_counter, key="counter", scope="request"),
+            Provider(make_gen, key="gen_dep", scope="request"),
+            Provider(make_async, key="async_dep", scope="request"),
         ]
     )
     registry.freeze()
@@ -475,15 +518,15 @@ def test_solve_sync_fast_pure_sync_chain_and_error_guards() -> None:
         assert app_calls == 1
         assert leaf_calls == 2
 
-        u1 = DIContext.solve_sync_fast(registry, 1, "uncached", parent=app_ctx, local_cache=cache)
-        u2 = DIContext.solve_sync_fast(registry, 1, "uncached", parent=app_ctx, local_cache=cache)
-        assert (u1, u2) == (1, 2)
+        c1 = DIContext.solve_sync_fast(registry, 1, "counter", parent=app_ctx, local_cache=cache)
+        c2 = DIContext.solve_sync_fast(registry, 1, "counter", parent=app_ctx, local_cache=cache)
+        assert (c1, c2) == (1, 1)
 
-        with pytest.raises(DIScopeError):
+        with pytest.raises(ScopeMismatchError):
             DIContext.solve_sync_fast(registry, 0, "leaf")
-        with pytest.raises(DIScopeError):
+        with pytest.raises(ScopeMismatchError):
             DIContext.solve_sync_fast(registry, 1, AppConfig, parent=None)
-        with pytest.raises(DIScopeError):
+        with pytest.raises(MissingSeedError):
             DIContext.solve_sync_fast(
                 registry,
                 1,
@@ -517,10 +560,10 @@ def test_rebind_registry_preserves_cache_and_teardowns_and_rejects_divergence() 
     def make_b(a: TypeDependency[AppConfig]) -> str:
         return f"B({a.label})"
 
-    base_registry = DIRegistry([provide(make_a, scope="app")]).freeze()
-    extended_registry = base_registry.merge([provide(make_b, key="provider_b", scope="app")]).freeze()
-    unfrozen_registry = base_registry.merge([provide(make_b, key="provider_b", scope="app")])
-    divergent_registry = DIRegistry([provide(lambda: AppConfig("other"), key=AppConfig, scope="app")]).freeze()
+    base_registry = DIRegistry([Provider(make_a, scope="app")]).freeze()
+    extended_registry = base_registry.merge([Provider(make_b, key="provider_b", scope="app")]).freeze()
+    unfrozen_registry = base_registry.merge([Provider(make_b, key="provider_b", scope="app")])
+    divergent_registry = DIRegistry([Provider(lambda: AppConfig("other"), key=AppConfig, scope="app")]).freeze()
 
     with DIContext(base_registry, "app") as app_ctx:
         first_a = app_ctx.solve_sync(AppConfig)
@@ -528,7 +571,7 @@ def test_rebind_registry_preserves_cache_and_teardowns_and_rejects_divergence() 
 
         with pytest.raises(DIRegistrationError):
             app_ctx.rebind_registry(unfrozen_registry)
-        with pytest.raises(DIDivergenceError):
+        with pytest.raises(DivergenceError):
             app_ctx.rebind_registry(divergent_registry)
         assert app_ctx.registry is base_registry
 
@@ -541,7 +584,7 @@ def test_rebind_registry_preserves_cache_and_teardowns_and_rejects_divergence() 
         assert app_ctx.solve_sync("provider_b") == "B(A-1)"
 
     assert events == ["enter:A", "exit:A"]
-    with pytest.raises(DIScopeError):
+    with pytest.raises(DIContextClosedError):
         app_ctx.rebind_registry(extended_registry)
 
 
@@ -569,10 +612,10 @@ async def test_solve_sync_rejects_async_subgraph_and_sync_close_rejects_async_ge
 
     registry = DIRegistry(
         [
-            provide(make_async_leaf, key="async_leaf", scope="request"),
-            provide(make_sync_wrapper, key="sync_wrapper", scope="request"),
-            provide(make_async_gen, key="agen", scope="request"),
-            provide(make_sync_gen, key="sgen", scope="request"),
+            Provider(make_async_leaf, key="async_leaf", scope="request"),
+            Provider(make_sync_wrapper, key="sync_wrapper", scope="request"),
+            Provider(make_async_gen, key="agen", scope="request"),
+            Provider(make_sync_gen, key="sgen", scope="request"),
         ]
     ).freeze()
 
@@ -612,8 +655,8 @@ async def test_lifo_exception_propagation_across_sync_and_async_generators() -> 
 
     registry = DIRegistry(
         [
-            provide(gen_a, key="gen_a", scope="request"),
-            provide(gen_b, key="gen_b", scope="request"),
+            Provider(gen_a, key="gen_a", scope="request"),
+            Provider(gen_b, key="gen_b", scope="request"),
         ]
     ).freeze()
 
@@ -655,8 +698,8 @@ async def test_lifo_teardown_swallowed_exception_still_propagates_from_scope_exi
 
     registry = DIRegistry(
         [
-            provide(gen_a, key="gen_a", scope="request"),
-            provide(async_suppressor if use_async else sync_suppressor, key="gen_b", scope="request"),
+            Provider(gen_a, key="gen_a", scope="request"),
+            Provider(async_suppressor if use_async else sync_suppressor, key="gen_b", scope="request"),
         ]
     ).freeze()
 
@@ -674,13 +717,13 @@ async def test_lifo_teardown_swallowed_exception_still_propagates_from_scope_exi
                 raise body_exc
 
     assert raised.value is body_exc
-    assert events == ["B_suppressed", "A_clean"]
+    assert events == ["B_suppressed", "A_err"]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "sync_to_thread"])
 @pytest.mark.anyio
-async def test_double_yield_generator_raises_di_error(mode: str) -> None:
-    """Verify any generator yielding a second time during teardown is closed and raises DIError."""
+async def test_double_yield_generator_raises_di_exception(mode: str) -> None:
+    """Verify any generator yielding a second time during teardown is closed and raises DIException."""
 
     def bad_sync() -> Generator[int, None, None]:
         yield 1
@@ -691,27 +734,27 @@ async def test_double_yield_generator_raises_di_error(mode: str) -> None:
         yield 2
 
     if mode == "async":
-        provider = provide(bad_async, key="bad", scope="request")
+        provider = Provider(bad_async, key="bad", scope="request")
     elif mode == "sync_to_thread":
-        provider = provide(bad_sync, key="bad", scope="request", sync_to_thread=True)
+        provider = Provider(bad_sync, key="bad", scope="request", sync_to_thread=True)
     else:
-        provider = provide(bad_sync, key="bad", scope="request")
+        provider = Provider(bad_sync, key="bad", scope="request")
 
     registry = DIRegistry([provider]).freeze()
 
     if mode == "sync":
-        with pytest.raises(DIError, match="yielded more than once"), DIContext(registry, "request") as ctx:
+        with pytest.raises(DIException, match="yielded more than once"), DIContext(registry, "request") as ctx:
             assert ctx.solve_sync("bad") == 1
     else:
-        with pytest.raises(DIError, match="yielded more than once"):
+        with pytest.raises(DIException, match="yielded more than once"):
             async with DIContext(registry, "request") as ctx:
                 assert await ctx.solve("bad") == 1
 
 
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.anyio
-async def test_empty_generator_without_yield_raises_di_error(is_async: bool) -> None:
-    """Verify a generator provider returning without yielding raises DIError."""
+async def test_empty_generator_without_yield_raises_di_exception(is_async: bool) -> None:
+    """Verify a generator provider returning without yielding raises DIException."""
 
     def empty_sync() -> Generator[int, None, None]:
         if False:
@@ -721,14 +764,14 @@ async def test_empty_generator_without_yield_raises_di_error(is_async: bool) -> 
         if False:
             yield 1
 
-    registry = DIRegistry([provide(empty_async if is_async else empty_sync, key="empty", scope="request")]).freeze()
+    registry = DIRegistry([Provider(empty_async if is_async else empty_sync, key="empty", scope="request")]).freeze()
 
     async with DIContext(registry, "request") as ctx:
         if is_async:
-            with pytest.raises(DIError, match="did not yield"):
+            with pytest.raises(DIException, match="did not yield"):
                 await ctx.solve("empty")
         else:
-            with pytest.raises(DIError, match="did not yield"):
+            with pytest.raises(DIException, match="did not yield"):
                 ctx.solve_sync("empty")
 
 
@@ -755,8 +798,8 @@ async def test_sync_to_thread_runs_off_main_thread_and_preserves_contextvar_toke
 
     registry = DIRegistry(
         [
-            provide(threaded_callable, key="threaded_fn", scope="request", sync_to_thread=True),
-            provide(threaded_generator, key="threaded_gen", scope="request", sync_to_thread=True),
+            Provider(threaded_callable, key="threaded_fn", scope="request", sync_to_thread=True),
+            Provider(threaded_generator, key="threaded_gen", scope="request", sync_to_thread=True),
         ]
     ).freeze()
 
@@ -806,9 +849,9 @@ def test_concurrent_app_scope_init_runs_once_across_eight_threads(mode: str) -> 
         return object()
 
     provider = (
-        provide(make_async_app, key="shared_app", scope="app")
+        Provider(make_async_app, key="shared_app", scope="app")
         if mode == "async_separate_loops"
-        else provide(make_sync_app, key="shared_app", scope="app")
+        else Provider(make_sync_app, key="shared_app", scope="app")
     )
     registry = DIRegistry([provider]).freeze()
     app_ctx = DIContext(registry, "app")
@@ -851,7 +894,7 @@ async def test_concurrent_init_failure_recovers_without_wedging_waiters() -> Non
             raise RuntimeError("transient-startup-error")
         return f"recovered-{attempts}"
 
-    registry = DIRegistry([provide(flaky_app, key="flaky", scope="app")]).freeze()
+    registry = DIRegistry([Provider(flaky_app, key="flaky", scope="app")]).freeze()
 
     async with DIContext(registry, "app") as app_ctx:
         with pytest.raises(RuntimeError, match="transient-startup-error"):
@@ -862,12 +905,12 @@ async def test_concurrent_init_failure_recovers_without_wedging_waiters() -> Non
 
 
 @pytest.mark.anyio
-async def test_use_cache_false_returns_distinct_instances_and_tears_down_in_lifo() -> None:
-    """Verify use_cache=False instantiates fresh per solve and attaches teardowns to owning scope in LIFO order."""
+async def test_handler_scope_caches_within_context_and_isolates_siblings() -> None:
+    """Verify providers always cache within their owning scope and instantiate fresh across sibling scopes."""
     events: list[str] = []
     counter = 0
 
-    def make_ephemeral() -> Generator[str, None, None]:
+    def make_scoped() -> Generator[str, None, None]:
         nonlocal counter
         counter += 1
         label = f"inst-{counter}"
@@ -877,23 +920,21 @@ async def test_use_cache_false_returns_distinct_instances_and_tears_down_in_lifo
         finally:
             events.append(f"exit:{label}")
 
-    registry = DIRegistry([provide(make_ephemeral, key="ephemeral", scope="request", use_cache=False)]).freeze()
+    registry = DIRegistry([Provider(make_scoped, key="scoped", scope="handler")]).freeze()
 
     async with DIContext(registry, "app") as app_ctx, DIContext(registry, "request", parent=app_ctx) as req_ctx:
-        async with DIContext(registry, "handler", parent=req_ctx) as hdl_ctx:
-            first = await hdl_ctx.solve("ephemeral")
-            second = await hdl_ctx.solve("ephemeral")
-            assert first == "inst-1"
-            assert second == "inst-2"
-            assert first != second
-        assert events == ["enter:inst-1", "enter:inst-2"]
+        async with DIContext(registry, "handler", parent=req_ctx) as first_ctx:
+            assert await first_ctx.solve("scoped") == "inst-1"
+            assert await first_ctx.solve("scoped") == "inst-1"
+        async with DIContext(registry, "handler", parent=req_ctx) as second_ctx:
+            assert await second_ctx.solve("scoped") == "inst-2"
 
-    assert events == ["enter:inst-1", "enter:inst-2", "exit:inst-2", "exit:inst-1"]
+    assert events == ["enter:inst-1", "exit:inst-1", "enter:inst-2", "exit:inst-2"]
 
 
 @pytest.mark.anyio
 async def test_teardown_replacement_exception_and_direct_aclose_with_exc() -> None:
-    """Verify replacement exceptions propagate to earlier generators and direct aclose(exc) delivers exc in LIFO."""
+    """Verify independent LIFO teardown passes the original body exception to each generator and direct aclose works."""
     events: list[str] = []
 
     def gen_a() -> Generator[str, None, None]:
@@ -922,28 +963,28 @@ async def test_teardown_replacement_exception_and_direct_aclose_with_exc() -> No
 
     replace_registry = DIRegistry(
         [
-            provide(gen_a, key="gen_a", scope="request"),
-            provide(gen_b_replace, key="gen_b", scope="request"),
+            Provider(gen_a, key="gen_a", scope="request"),
+            Provider(gen_b_replace, key="gen_b", scope="request"),
         ]
     ).freeze()
 
     with pytest.raises(RuntimeError, match="cleanup-failed"):
         async with DIContext(replace_registry, "request") as ctx:
-            await ctx.solve_many(("gen_a", "gen_b"))
+            await ctx.solve_many("gen_a", "gen_b")
             raise ValueError("initial")
 
-    assert events == ["B_replace", "A_runtime"]
+    assert events == ["B_replace", "A_value"]
 
     events.clear()
     passthrough_registry = DIRegistry(
         [
-            provide(gen_a, key="gen_a", scope="request"),
-            provide(gen_b_passthrough, key="gen_b", scope="request"),
+            Provider(gen_a, key="gen_a", scope="request"),
+            Provider(gen_b_passthrough, key="gen_b", scope="request"),
         ]
     ).freeze()
 
     direct_ctx = DIContext(passthrough_registry, "request")
-    await direct_ctx.solve_many(("gen_a", "gen_b"))
+    await direct_ctx.solve_many("gen_a", "gen_b")
     await direct_ctx.aclose(ValueError("direct"))
     await direct_ctx.aclose(ValueError("ignored-second-close"))
     assert events == ["B_value", "A_value"]
@@ -978,11 +1019,11 @@ async def test_optional_and_defaulted_seed_resolution_across_sync_async_and_fast
     registry.register_seed(SamplePrincipal, scope="request")
     registry.register_many(
         [
-            provide(read_optional_default, key="opt_default", scope="handler"),
-            provide(read_optional_no_default, key="opt_union", scope="handler"),
-            provide(read_default_non_none, key="default_fallback", scope="handler"),
-            provide(read_type_dep_optional, key="opt_marker", scope="handler"),
-            provide(OptionalSeedCarrier, key=OptionalSeedCarrier, scope="handler"),
+            Provider(read_optional_default, key="opt_default", scope="handler"),
+            Provider(read_optional_no_default, key="opt_union", scope="handler"),
+            Provider(read_default_non_none, key="default_fallback", scope="handler"),
+            Provider(read_type_dep_optional, key="opt_marker", scope="handler"),
+            Provider(OptionalSeedCarrier, key=OptionalSeedCarrier, scope="handler"),
         ]
     )
     registry.freeze()
@@ -992,8 +1033,8 @@ async def test_optional_and_defaulted_seed_resolution_across_sync_async_and_fast
 
     async with (
         DIContext(registry, "app") as app_ctx,
-        DIContext(registry, "request", parent=app_ctx, seeds=seeds) as req_ctx,
-        DIContext(registry, "handler", parent=req_ctx) as hdl_ctx,
+        DIContext(registry, "request", parent=app_ctx, seeds=seeds, allow_lazy_seeds=True) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as hdl_ctx,
     ):
         expected_opt = "live-token" if supply_seed else "anonymous"
         expected_union = "live-token" if supply_seed else "anonymous-union"
@@ -1040,15 +1081,15 @@ async def test_default_factory_seed_field_runs_factory_only_when_seed_absent(
     """A seed-typed field with default_factory is left out of the call when unseeded, so its factory runs."""
     registry = DIRegistry(di_plugins=(MsgspecDIPlugin(),))
     registry.register_seed(SamplePrincipal, scope="request")
-    registry.register(provide(FactorySeedCarrier, key=FactorySeedCarrier, scope="handler"))
+    registry.register(Provider(FactorySeedCarrier, key=FactorySeedCarrier, scope="handler"))
     registry.freeze()
     seeds: dict[DependencyKey, Any] | None = {SamplePrincipal: SamplePrincipal("live-token")} if supply_seed else None
 
     async with (
         DIContext(registry, "app") as app_ctx,
-        DIContext(registry, "request", parent=app_ctx, seeds=seeds) as req_ctx,
-        DIContext(registry, "handler", parent=req_ctx) as sync_ctx,
-        DIContext(registry, "handler", parent=req_ctx) as async_ctx,
+        DIContext(registry, "request", parent=app_ctx, seeds=seeds, allow_lazy_seeds=True) as req_ctx,
+        DIContext(registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as sync_ctx,
+        DIContext(registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as async_ctx,
     ):
         assert sync_ctx.solve_sync(FactorySeedCarrier).principal.token == expected_token
         assert (await async_ctx.solve(FactorySeedCarrier)).principal.token == expected_token
@@ -1077,6 +1118,205 @@ class _FactoryMarkingPlugin:
 def test_plugin_signature_with_factory_default_and_no_factory_is_rejected() -> None:
     """A plugin signature that marks a parameter factory-defaulted must come with a factory to run."""
     registry = DIRegistry(di_plugins=(_FactoryMarkingPlugin(),))
-    registry.register(provide(_FactoryMarkedInit, key=_FactoryMarkedInit, scope="app"))
+    registry.register(Provider(_FactoryMarkedInit, key=_FactoryMarkedInit, scope="app"))
     with pytest.raises(DIRegistrationError, match="factory-defaulted without a default factory"):
         registry.freeze()
+
+
+def test_prepared_context_and_scope_auto_inference() -> None:
+    """PreparedDIContext freezes registries and creates contexts; DIContext infers outermost and next child scope."""
+    registry = DIRegistry([Provider(lambda: AppConfig("prepared"), key=AppConfig, scope="app")])
+    prepared_app = PreparedDIContext(registry)
+    assert registry.is_frozen is True
+    assert prepared_app.scope == "app"
+    assert prepared_app.scope_index == 0
+
+    with prepared_app.create() as app_ctx:
+        assert app_ctx.scope == "app"
+        assert app_ctx.solve_sync(AppConfig).label == "prepared"
+
+        prepared_req = PreparedDIContext(registry, parent=app_ctx)
+        assert prepared_req.scope == "request"
+        with prepared_req.create() as req_ctx, req_ctx.enter_nested() as hdl_ctx:
+            assert req_ctx.scope == "request"
+            assert hdl_ctx.scope == "handler"
+            with pytest.raises(ScopeMismatchError):
+                hdl_ctx.enter_nested()
+
+
+def test_atomic_seed_and_enter_nested_missing_seed_guard() -> None:
+    """seed() validates all keys before mutating, rejects duplicates/closed contexts, and unlocks enter_nested()."""
+    registry = DIRegistry()
+    registry.register_seed(SamplePrincipal, "request")
+    registry.register_seed("trace_id", "request")
+    registry.freeze()
+
+    with DIContext(registry, "app") as app_ctx:
+        req_ctx = DIContext(registry, "request", parent=app_ctx, allow_lazy_seeds=True)
+        assert req_ctx.missing_seeds == frozenset({SamplePrincipal, "trace_id"})
+
+        with pytest.raises(MissingSeedError):
+            req_ctx.enter_nested()
+
+        with pytest.raises(DIRegistrationError):
+            req_ctx.seed({SamplePrincipal: SamplePrincipal("p1"), "undeclared": "x"})
+        assert req_ctx.has_seed(SamplePrincipal) is False
+        assert req_ctx.missing_seeds == frozenset({SamplePrincipal, "trace_id"})
+
+        principal = SamplePrincipal("p1")
+        req_ctx.seed({SamplePrincipal: principal})
+        assert req_ctx.has_seed(SamplePrincipal) is True
+        assert req_ctx.missing_seeds == frozenset({"trace_id"})
+
+        with pytest.raises(DIRegistrationError):
+            req_ctx.seed({"trace_id": "t1", SamplePrincipal: SamplePrincipal("dup")})
+        assert req_ctx.has_seed("trace_id") is False
+
+        req_ctx.seed({"trace_id": "t1"})
+        assert req_ctx.missing_seeds == frozenset()
+        with req_ctx.enter_nested() as hdl_ctx:
+            assert hdl_ctx.get(SamplePrincipal) is principal
+            assert hdl_ctx.get("trace_id") == "t1"
+
+        req_ctx.close()
+        with pytest.raises(DIContextClosedError):
+            req_ctx.seed({})
+
+
+@pytest.mark.anyio
+async def test_get_has_solved_solve_arguments_and_inject() -> None:
+    """Verify get, has_solved, solve_arguments, and inject including DIContext self-injection and sync_to_thread."""
+    main_tid = threading.get_ident()
+
+    def make_svc(cfg: TypeDependency[AppConfig]) -> str:
+        return f"svc:{cfg.label}"
+
+    registry = DIRegistry(
+        [
+            Provider(lambda: AppConfig("live"), key=AppConfig, scope="app"),
+            Provider(make_svc, key="svc", scope="request"),
+        ]
+    )
+    registry.freeze()
+
+    def target_sync(
+        prefix: str,
+        svc: Annotated[str, Dependency("svc")],
+        ctx: DIContext,
+        x_tag: FromHeader[str],
+    ) -> tuple[str, str, str, int]:
+        return (prefix, svc, f"{ctx.scope}:{x_tag}", threading.get_ident())
+
+    async with (
+        DIContext(registry, "app") as app_ctx,
+        DIContext(registry, "request", parent=app_ctx, request_params={("header", "x-tag"): "v3"}) as req_ctx,
+    ):
+        assert req_ctx.has_solved(AppConfig) is False
+        assert req_ctx.get(AppConfig, "fallback") == "fallback"
+        with pytest.raises(KeyError):
+            req_ctx.get(AppConfig)
+
+        resolved_args = await req_ctx.solve_arguments(target_sync, supplied=("prefix",))
+        assert resolved_args == {"svc": "svc:live", "ctx": req_ctx, "x_tag": "v3"}
+        assert req_ctx.has_solved(AppConfig) is True
+        assert req_ctx.get(AppConfig).label == "live"
+
+        prefix, svc, tag_info, tid = await req_ctx.inject(target_sync, "hello", sync_to_thread=True)
+        assert (prefix, svc, tag_info) == ("hello", "svc:live", "request:v3")
+        assert tid != main_tid
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("include_base_exc", [False, True])
+@pytest.mark.anyio
+async def test_teardown_collects_multiple_errors_into_exception_group(
+    use_async: bool,
+    include_base_exc: bool,
+) -> None:
+    """Independent LIFO teardown runs all generators and groups multiple failures into (Base)ExceptionGroup."""
+    closed: list[str] = []
+
+    class _CustomBaseError(BaseException):
+        pass
+
+    def make_first() -> Generator[str, None, None]:
+        try:
+            yield "first"
+        finally:
+            closed.append("first")
+            if include_base_exc:
+                raise _CustomBaseError("base-fail")
+            raise ValueError("first-fail")
+
+    def make_second() -> Generator[str, None, None]:
+        try:
+            yield "second"
+        finally:
+            closed.append("second")
+            raise RuntimeError("second-fail")
+
+    registry = DIRegistry(
+        [
+            Provider(make_first, key="first", scope="request"),
+            Provider(make_second, key="second", scope="request"),
+        ]
+    ).freeze()
+
+    expected_group = BaseExceptionGroup if include_base_exc else ExceptionGroup
+    with pytest.raises(expected_group) as exc_info:
+        if use_async:
+            async with DIContext(registry, "request") as ctx:
+                await ctx.solve_many("first", "second")
+        else:
+            with DIContext(registry, "request") as ctx:
+                ctx.solve_sync("first")
+                ctx.solve_sync("second")
+
+    assert closed == ["second", "first"]
+    assert len(exc_info.value.exceptions) == 2
+    assert isinstance(exc_info.value.exceptions[0], RuntimeError)
+    assert isinstance(exc_info.value.exceptions[1], _CustomBaseError if include_base_exc else ValueError)
+
+
+@pytest.mark.anyio
+async def test_async_teardown_shields_remaining_generators_from_mid_teardown_cancel() -> None:
+    """Cancelling the task mid-teardown finishes in-flight and earlier generators before propagating cancellation."""
+    events: list[str] = []
+    teardown_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+
+    async def gen_first() -> AsyncGenerator[str, None]:
+        try:
+            yield "first"
+        finally:
+            await asyncio.sleep(0)
+            events.append("exit:first")
+
+    async def gen_second() -> AsyncGenerator[str, None]:
+        try:
+            yield "second"
+        finally:
+            teardown_started.set()
+            await allow_finish.wait()
+            events.append("exit:second")
+
+    registry = DIRegistry(
+        [
+            Provider(gen_first, key="first", scope="request"),
+            Provider(gen_second, key="second", scope="request"),
+        ]
+    ).freeze()
+
+    async def runner() -> None:
+        async with DIContext(registry, "request") as ctx:
+            await ctx.solve_many("first", "second")
+
+    task = asyncio.create_task(runner())
+    await teardown_started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    allow_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events == ["exit:second", "exit:first"]

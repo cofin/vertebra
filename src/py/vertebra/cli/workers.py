@@ -165,7 +165,12 @@ def execute_worker_cli(
                 try:
                     if health_probe is not None:
                         probe_host, probe_port = health_probe
-                        probe_server = HealthProbeServer(zpages, host=probe_host, port=probe_port)
+                        probe_server = HealthProbeServer(
+                            zpages,
+                            host=probe_host,
+                            port=probe_port,
+                            worker_runner=runner,
+                        )
                         await probe_server.start()
                         if isinstance(state, MutableMapping):
                             state["vertebra_health_probe_server"] = probe_server
@@ -234,6 +239,17 @@ def workers() -> None:
     default=None,
     help="Optional JSON payload passed to --oneshot job",
 )
+@click.option(
+    "--health-probe-host",
+    default=None,
+    help="Host address for the worker HTTP health and Prometheus /metrics probe server",
+)
+@click.option(
+    "--health-probe-port",
+    type=click.IntRange(0, 65535),
+    default=None,
+    help="TCP port for the worker HTTP health and Prometheus /metrics probe server",
+)
 def run_workers(
     app: str | None,
     queues: str,
@@ -241,6 +257,8 @@ def run_workers(
     drain_timeout_s: float,
     oneshot_job: str | None,
     payload_json: str | None,
+    health_probe_host: str | None,
+    health_probe_port: int | None,
 ) -> None:
     """Run admission-controlled background worker lanes or a single --oneshot job for APP."""
     resolved_app = resolve_cli_app_path(app)
@@ -252,6 +270,12 @@ def run_workers(
             msg = f"Invalid JSON passed to --payload: {exc}"
             raise click.ClickException(msg) from exc
 
+    health_probe: tuple[str, int] | None = None
+    if health_probe_port is not None:
+        health_probe = (health_probe_host or "127.0.0.1", health_probe_port)
+    elif health_probe_host is not None:
+        health_probe = (health_probe_host, 8000)
+
     exit_code = execute_worker_cli(
         resolved_app,
         queues=queues,
@@ -260,6 +284,7 @@ def run_workers(
         run_until_stopped=oneshot_job is None,
         oneshot_job=oneshot_job,
         payload=parsed_payload,
+        health_probe=health_probe,
     )
     if exit_code != 0:
         sys.exit(exit_code)

@@ -7,6 +7,7 @@ The PEP 249 exception names are the ``vertebra._vertebra`` classes, so ``Interfa
 from __future__ import annotations
 
 import datetime
+import inspect
 import sqlite3
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -759,12 +760,9 @@ class _BaseDBAPIConnection:
         return partial(factory, lazy_begin=True)
 
     def _session_routed_cursor(self) -> Any:
-        """Return a lazy-begin cursor when the driver has a pinned session, else a plain cursor."""
+        """Return a lazy-begin cursor on a pinned session, raising if no session is active."""
         factory = cast("Callable[..., Any]", self._driver_cursor)
-        try:
-            return factory(lazy_begin=True)
-        except InterfaceError:
-            return factory(lazy_begin=False)
+        return factory(lazy_begin=True)
 
     def _engine_key(self) -> str:
         """Return the lowercase engine name from the config or driver."""
@@ -833,6 +831,24 @@ class SyncDBAPIConnection(_BaseDBAPIConnection):
         if value and self._transaction_open():
             self.commit()
         super()._set_autocommit_value(value)
+
+    def _session_routed_cursor(self) -> Any:
+        """Return a transactional cursor, pinning a pooled session via ``begin()`` when unpinned."""
+        factory = cast("Callable[..., Any]", self._driver_cursor)
+        try:
+            return factory(lazy_begin=True)
+        except InterfaceError:
+            begin_fn = getattr(self._driver, "begin", None)
+            if not callable(begin_fn) or inspect.iscoroutinefunction(begin_fn):
+                raise
+            if self._in_transaction:
+                raise
+            self.begin()
+            try:
+                return factory(lazy_begin=True)
+            except BaseException:
+                self.rollback()
+                raise
 
     def execute(
         self,

@@ -16,14 +16,18 @@ from vertebra.framework._router import (
     Router,
     delete,
     get,
+    head,
+    options,
     patch,
     post,
     put,
+    route,
 )
 from vertebra.framework.di import (
     Dependency,
     DIContext,
     DIRegistry,
+    DIScopeError,
     MissingProviderError,
     NamedDependency,
     Provider,
@@ -38,7 +42,7 @@ from vertebra.framework.procedures import (
     query,
     subscription,
 )
-from vertebra.framework.security import PermissionDeniedError
+from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext, requires_role
 
 
 class Repo:
@@ -119,7 +123,7 @@ def test_router_normalizes_dependency_inputs(
     assert all(isinstance(prov, Provider) for prov in router.dependencies.values())
 
 
-@pytest.mark.parametrize("decorator", [get, post, put, delete, patch])
+@pytest.mark.parametrize("decorator", [get, post, put, delete, patch, head, options])
 def test_route_decorators_accept_provider_sequences(
     decorator: Callable[..., Callable[[Callable[..., Any]], Callable[..., Any]]],
 ) -> None:
@@ -164,11 +168,11 @@ def test_route_post_init_normalizes_raw_dependencies() -> None:
 
 def test_layered_dependency_override_precedence() -> None:
     """Inner dependencies (Route > Controller > inner Router > outer Router) override outer ones."""
-    outer_repo = provide(lambda: Repo("outer-router"), key="repo", scope="request")
-    inner_repo = provide(lambda: Repo("inner-router"), key="repo", scope="request")
-    ctrl_repo = provide(lambda: Repo("controller"), key="repo", scope="request")
-    route_repo = provide(lambda: Repo("route"), key="repo", scope="request")
-    ctrl_audit = provide(lambda: AuditService("controller-audit"), key=AuditService, scope="request")
+    outer_repo = Provider(lambda: Repo("outer-router"), key="repo", scope="request")
+    inner_repo = Provider(lambda: Repo("inner-router"), key="repo", scope="request")
+    ctrl_repo = Provider(lambda: Repo("controller"), key="repo", scope="request")
+    route_repo = Provider(lambda: Repo("route"), key="repo", scope="request")
+    ctrl_audit = Provider(lambda: AuditService("controller-audit"), key=AuditService, scope="request")
 
     class ItemController(Controller):
         path = "/items"
@@ -230,7 +234,7 @@ def test_constructor_injected_controller_registers_provider_and_dependency_marke
     assert ctrl_key in route.dependencies
     ctrl_provider = route.dependencies[ctrl_key]
     assert isinstance(ctrl_provider, Provider)
-    assert ctrl_provider.dependency is RepoController
+    assert ctrl_provider.fn is RepoController
     assert ctrl_provider.resolved_key == ctrl_key
     assert ctrl_provider.resolved_kind == "named"
     assert ctrl_provider.scope == "request"
@@ -435,7 +439,7 @@ def test_procedure_router_disables_implicit_name_di_and_reserved_request_kwargs(
     """Procedures never silently inject DI by parameter name or reserved request/req kwargs."""
     router = ProcedureRouter(
         dependencies=[
-            provide(lambda: Repo("should-not-inject"), key="repo", scope="request"),
+            Provider(lambda: Repo("should-not-inject"), key="repo", scope="request"),
         ],
     )
 
@@ -542,7 +546,7 @@ def test_procedure_router_teardown_on_exception_and_optional_request_seed() -> N
 
 def test_procedure_router_per_call_di_registry_and_app_context_overrides() -> None:
     """ProcedureRouter.call honors per-call di_registry and app_di_context overrides without leaking state."""
-    override_repo = provide(lambda: Repo("override-app"), key="repo", scope="app")
+    override_repo = Provider(lambda: Repo("override-app"), key="repo", scope="app")
     override_registry = DIRegistry([override_repo]).freeze()
 
     router = ProcedureRouter()
@@ -586,3 +590,81 @@ def test_procedure_router_call_denies_when_guard_returns_false(async_guard: bool
     with pytest.raises(PermissionDeniedError, match="read_secret"):
         asyncio.run(router.call("read_secret"))
     assert calls == ["guard"]
+
+
+def test_route_multi_method_decorator() -> None:
+    """@route registers one Route entry per declared HTTP method."""
+
+    @route("/ping", http_method=("GET", "HEAD", "OPTIONS"), opt={"public": True})
+    def ping() -> str:
+        return "pong"
+
+    attached: list[Route] = getattr(ping, "__vertebra_routes__", [])
+    assert [entry.method for entry in attached] == ["GET", "HEAD", "OPTIONS"]
+    assert all(entry.opt == {"public": True} for entry in attached)
+
+
+def test_procedure_router_compiled_di_guards_rbac_and_before_payload() -> None:
+    """ProcedureRouter runs compiled DI, RBAC, Procedure, and DIContext guards before payload coercion."""
+    events: list[str] = []
+
+    @provide("request", key="audit_flag")
+    def make_flag() -> str:
+        events.append("dep-resolved")
+        return "allowed"
+
+    @provide("handler", key="handler_only")
+    def make_handler_only() -> str:
+        return "nope"
+
+    def di_guard(
+        audit_flag: NamedDependency[str],
+        proc: Procedure,
+        ctx: DIContext,
+    ) -> bool:
+        events.append(f"guard:{audit_flag}:{proc.name}:{proc.opt.get('tier')}:{ctx.scope}")
+        return audit_flag == "allowed"
+
+    router = ProcedureRouter(dependencies=[make_flag, make_handler_only], opt={"tier": "gold"})
+
+    @router.mutation(guards=[requires_role("admin"), di_guard])
+    async def update_item(payload: CreateItemInput, ctx: DIContext) -> str:
+        events.append(f"body:{payload.title}:{ctx.scope}")
+        return payload.title
+
+    @router.query(guards=[lambda bad: True])
+    async def ok_unmarked() -> str:
+        return "ok"
+
+    def bad_scope_guard(val: NamedDependency[str]) -> bool:
+        return bool(val)
+
+    bad_scope_guard.__annotations__["val"] = NamedDependency[str]
+    bad_router = ProcedureRouter(dependencies=[Provider(lambda: "x", key="val", scope="handler")])
+
+    @bad_router.query(guards=[bad_scope_guard])
+    async def bad_proc() -> str:
+        return "unreachable"
+
+    async def _run() -> None:
+        unauth_req = FakeRequest("unauth")
+        with pytest.raises(PermissionDeniedError):
+            await router.call("update_item", b"{invalid-json", request=unauth_req)
+        assert events == []
+
+        admin_req = FakeRequest("admin")
+        cast("Any", admin_req).security_context = SecurityContext(
+            principal=Principal(subject="alice", roles=frozenset({"admin"}))
+        )
+        result = await router.call("update_item", {"title": "widget"}, request=admin_req)
+        assert result == "widget"
+        assert events == [
+            "dep-resolved",
+            "guard:allowed:update_item:gold:request",
+            "body:widget:handler",
+        ]
+
+        with pytest.raises(DIScopeError):
+            await bad_router.call("bad_proc")
+
+    asyncio.run(_run())

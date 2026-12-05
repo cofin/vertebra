@@ -55,6 +55,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     has_middleware: bool
     has_custom_exception_handlers: bool = False
     sync_to_thread: bool = False
+    is_asgi_endpoint: bool = False
 
     @property
     def is_bypass_eligible(self) -> bool:
@@ -183,7 +184,7 @@ class FastPath:
         scope["endpoint"] = compiled.endpoint
         scope["route"] = compiled.route
 
-        resolved_body = await extract_scope_body_fast(scope, receive, body, method=method)
+        resolved_body = await extract_scope_body_fast(scope, receive, body, method=method, max_body_size=None)
         try:
             return await dispatch_handler_direct(
                 compiled,
@@ -194,6 +195,8 @@ class FastPath:
                 sync_to_thread=self._sync_to_thread,
             )
         except Exception as exc:
+            if self._app is not None and getattr(self._app, "debug", False):
+                raise
             http_exc_resp = serialize_starlette_http_exception(exc)
             if http_exc_resp is not None:
                 return http_exc_resp
@@ -210,6 +213,23 @@ def compile_fastpath_routes(
     return _compile_routes_from_table(table, app)
 
 
+def _strip_head_body(
+    result: tuple[int, list[tuple[bytes, bytes]], bytes | memoryview],
+    method: str,
+) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview]:
+    if method != "HEAD":
+        return result
+    status_code, headers, payload = result
+    out_headers = list(headers)
+    encoded_len = str(len(payload)).encode("ascii")
+    for idx, (key, _) in enumerate(out_headers):
+        if key.lower() == b"content-length":
+            out_headers[idx] = (b"content-length", encoded_len)
+            return status_code, out_headers, b""
+    out_headers.append((b"content-length", encoded_len))
+    return status_code, out_headers, b""
+
+
 async def dispatch_handler_direct(
     compiled: CompiledRoute,
     *,
@@ -220,13 +240,15 @@ async def dispatch_handler_direct(
     sync_to_thread: bool = False,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Execute a middleware-free Starlette endpoint with pre-seeded Request._body."""
+    if compiled.is_asgi_endpoint:
+        await cast("Awaitable[Any]", compiled.endpoint(scope, receive, send))
+        return None
+
+    raw_method = scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]
+    method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
     req_cls = get_starlette_request_cls()
     request = req_cls(scope, receive=receive, send=send)
     preseed_request_body(scope, request, body)
-    req_fn = getattr(scope, "request", None)
-    if callable(req_fn):
-        native_req = req_fn()
-        scope["vertebra_request"] = native_req
 
     if compiled.is_async:
         response = await compiled.endpoint(request)
@@ -240,35 +262,41 @@ async def dispatch_handler_direct(
 
     special = serialize_fastpath_special_result(response, default_status=200)
     if special is not None:
-        return special
+        return _strip_head_body(special, method)
 
     if isinstance(response, (dict, list, msgspec.Struct)):
         payload = encode_json_bytes(response)
-        return (
-            200,
-            [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(payload)).encode("ascii")),
-            ],
-            payload,
+        return _strip_head_body(
+            (
+                200,
+                [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+                payload,
+            ),
+            method,
         )
 
     buffered = serialize_buffered_response(response, default_status=200)
     if buffered is not None:
-        return buffered
+        return _strip_head_body(buffered, method)
 
     if callable(response) and not isinstance(response, type):
         await cast("Awaitable[Any]", response(scope, receive, send))
         return None
 
     payload_bytes = encode_json_bytes(response)
-    return (
-        200,
-        [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(payload_bytes)).encode("ascii")),
-        ],
-        payload_bytes,
+    return _strip_head_body(
+        (
+            200,
+            [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload_bytes)).encode("ascii")),
+            ],
+            payload_bytes,
+        ),
+        method,
     )
 
 
@@ -284,15 +312,18 @@ def _compile_routes_from_table(
     )
     compiled: dict[int, CompiledRoute] = {}
     for handler_id, entry in router_table.routes.items():
+        endpoint = entry.endpoint
+        is_asgi_cls = isinstance(endpoint, type) and hasattr(endpoint, "__await__")
         compiled[handler_id] = CompiledRoute(
             handler_id=handler_id,
             method=entry.method,
             path_template=entry.path_template,
             route=entry.route,
-            endpoint=entry.endpoint,
-            is_async=is_coroutine_callable(entry.endpoint),
+            endpoint=endpoint,
+            is_async=is_coroutine_callable(endpoint),
             has_middleware=has_mw,
             has_custom_exception_handlers=has_exc,
-            sync_to_thread=bool(getattr(entry.endpoint, "__vertebra_sync_to_thread__", False)),
+            sync_to_thread=bool(getattr(endpoint, "__vertebra_sync_to_thread__", False)),
+            is_asgi_endpoint=is_asgi_cls,
         )
     return compiled

@@ -1747,12 +1747,12 @@ async def test_zpages_plugin_and_telemetry_plugin_end_to_end_wiring() -> None:
 
     assert app.plugins.get(ZPagesPlugin) is zpages_plugin
     assert app.plugins.get(TelemetryPlugin) is telemetry_plugin
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
-    assert app.app_di_context.solve_sync(LameDuckController) is zpages_plugin.lame_duck
-    assert app.app_di_context.solve_sync(SpanExporter) is telemetry_plugin.span_exporter
-    assert app.app_di_context.solve_sync(GenAiRecorder) is telemetry_plugin.genai_recorder
-    assert app.app_di_context.solve_sync(DbPoolRecorder) is telemetry_plugin.db_pool_recorder
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(ZPagesRegistry) is zpages_plugin.registry
+    assert app.dependency_context.solve_sync(LameDuckController) is zpages_plugin.lame_duck
+    assert app.dependency_context.solve_sync(SpanExporter) is telemetry_plugin.span_exporter
+    assert app.dependency_context.solve_sync(GenAiRecorder) is telemetry_plugin.genai_recorder
+    assert app.dependency_context.solve_sync(DbPoolRecorder) is telemetry_plugin.db_pool_recorder
 
     inbound_traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
     orders_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/orders")

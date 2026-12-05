@@ -60,6 +60,7 @@ pub struct StaticAssetMount {
     pub path_prefix: String,
     pub managers: Vec<AssetManager>,
     pub send_as_attachment: bool,
+    pub follow_symlinks: bool,
     pub headers: Vec<(HeaderName, HeaderValue)>,
 }
 
@@ -74,6 +75,7 @@ impl StaticAssetMount {
         };
         let serve_cfg = StaticAssetServeConfig {
             spa_fallback: cfg.html_mode,
+            follow_symlinks: cfg.follow_symlinks,
             directory_mode: if dev_mode {
                 AssetDirectoryMode::Live
             } else {
@@ -99,6 +101,7 @@ impl StaticAssetMount {
             path_prefix,
             managers,
             send_as_attachment: cfg.send_as_attachment,
+            follow_symlinks: cfg.follow_symlinks,
             headers,
         }
     }
@@ -927,7 +930,10 @@ async fn serve_plain(
 
     match proto {
         CleartextProtocol::H2cPriorKnowledge => {
-            let io = TokioIo::new(stream);
+            let io = TokioIo::new(IdleTimeoutStream::new(
+                stream,
+                state.config.keepalive_timeout,
+            ));
             let builder = configure_auto_builder(&state.config, false).http2_only();
             let conn = builder.serve_connection(
                 io,
@@ -967,8 +973,14 @@ async fn serve_tls(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     debug!(peer = %peer, "TLS connection");
     let collector_shard = state.next_collector_shard();
-    let tls_stream = acceptor.accept(stream).await?;
-    let io = TokioIo::new(tls_stream);
+    let tls_stream =
+        tokio::time::timeout(state.config.header_read_timeout, acceptor.accept(stream))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"))??;
+    let io = TokioIo::new(IdleTimeoutStream::new(
+        tls_stream,
+        state.config.keepalive_timeout,
+    ));
 
     let builder = configure_auto_builder(&state.config, true);
     let conn = builder.serve_connection_with_upgrades(

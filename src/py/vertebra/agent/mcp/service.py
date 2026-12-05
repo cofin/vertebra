@@ -27,6 +27,7 @@ from typing import Any, Final, NoReturn, cast
 import anyio
 import msgspec
 
+from vertebra.agent.core._validation import match_allowed_host
 from vertebra.agent.core.context import (
     AgentContext,
     LoweredHeaders,
@@ -50,6 +51,8 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCRequest,
     JSONRPCRouter,
     callable_shape,
+    parse_request,
+    truncate_method_name,
 )
 from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolExposure, ToolSpec
 from vertebra.agent.core.sse import (
@@ -116,13 +119,22 @@ from vertebra.agent.mcp.protocol import (
 )
 from vertebra.agent.mcp.registry import RegistryChangeKind, ToolRegistry
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSession, MCPSessionStore, SessionLimitExceededError
-from vertebra.agent.mcp.skills import SKILL_FILE_NAME, Skill, SkillAccessError, SkillCatalog
+from vertebra.agent.mcp.skills import (
+    SKILL_FILE_NAME,
+    SKILL_URI_PREFIX,
+    Skill,
+    SkillAccessError,
+    SkillCatalog,
+    SkillIntegrityError,
+    _has_invalid_skill_uri_chars,
+)
 from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskStore, TaskLookupError, TaskRecord, TaskStateError
 from vertebra.agent.runtime import ConfirmationGate
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
+from vertebra.utils.validation import contains_control_or_whitespace
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +144,30 @@ _MCP_ROUTING_HEADERS: Final = frozenset({"mcp-protocol-version", "mcp-method", "
 def _has_mcp_param_header(headers: Mapping[str, str]) -> bool:
     """Return whether any lower-case header name starts with ``mcp-param-``."""
     return any(key.startswith("mcp-param-") for key in headers)
+
+
+def _validate_base64_blob_size(encoded: str, max_bytes: int) -> None:
+    """Reject an encoded base64 binary payload exceeding ``max_bytes`` before decoding."""
+    max_encoded = 4 * ((max_bytes + 2) // 3)
+    if len(encoded) > max_encoded:
+        raise JSONRPCException(
+            JSONRPCError(
+                code=INVALID_PARAMS,
+                message=f"Binary media payload exceeds max_blob_bytes ({max_bytes})",
+            )
+        )
+    if not encoded:
+        return
+    stripped = encoded.rstrip("=")
+    padding = len(encoded) - len(stripped)
+    estimated = (len(encoded) // 4) * 3 - padding if len(encoded) % 4 == 0 else (len(stripped) * 3) // 4
+    if estimated > max_bytes:
+        raise JSONRPCException(
+            JSONRPCError(
+                code=INVALID_PARAMS,
+                message=f"Binary media payload exceeds max_blob_bytes ({max_bytes})",
+            )
+        )
 
 
 @functools.lru_cache(maxsize=64)
@@ -200,6 +236,7 @@ _CONFIRMATION_INPUT_KEY: Final = "confirm"
 _CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
 _DEFAULT_SERVER_REQUEST_TIMEOUT_S: Final = 60.0
 _MAX_STATEFUL_INPUT_ROUNDS: Final = 8
+_MCP_CONTENT_BLOCK_TYPES: Final[frozenset[str]] = frozenset({"text", "image", "audio", "resource", "resource_link"})
 _EXTENSION_OWNABLE_METHODS = frozenset(
     {
         "skills/list",
@@ -968,7 +1005,7 @@ class MCPCore:
                 "id": req.id,
                 "error": {
                     "code": METHOD_NOT_FOUND,
-                    "message": f"Method not found: {req.method}",
+                    "message": f"Method not found: {truncate_method_name(req.method)}",
                 },
             }
         page_key: Hashable | None = None
@@ -1098,20 +1135,16 @@ class MCPCore:
             batch_results: list[dict[str, Any] | None] = [None] * len(parsed)
 
             async def _process_entry(index: int, item: Any) -> None:
-                if not isinstance(item, dict) or item.get("jsonrpc") != "2.0" or "method" not in item:
+                try:
+                    req = parse_request(item, require_object_params=True)
+                except JSONRPCException as exc:
                     item_id = item.get("id") if isinstance(item, dict) else None
                     batch_results[index] = {
                         "jsonrpc": "2.0",
                         "id": item_id,
-                        "error": {"code": INVALID_REQUEST, "message": "Invalid request envelope"},
+                        "error": exc.error.to_dict(),
                     }
                     return
-                req = JSONRPCRequest(
-                    method=str(item["method"]),
-                    jsonrpc=str(item.get("jsonrpc", "2.0")),
-                    params=item.get("params"),
-                    id=item.get("id"),
-                )
                 batch_results[index] = await self._dispatch_request(req, context, stateless=stateless, in_batch=True)
 
             async with anyio.create_task_group() as tg:
@@ -1124,20 +1157,16 @@ class MCPCore:
             return encode_json_bytes(valid_responses)
 
         if isinstance(parsed, dict):
-            if parsed.get("jsonrpc") != "2.0" or "method" not in parsed:
+            try:
+                req = parse_request(parsed, require_object_params=True)
+            except JSONRPCException as exc:
                 return encode_json_bytes(
                     {
                         "jsonrpc": "2.0",
                         "id": parsed.get("id"),
-                        "error": {"code": INVALID_REQUEST, "message": "Invalid request envelope"},
+                        "error": exc.error.to_dict(),
                     }
                 )
-            req = JSONRPCRequest(
-                method=str(parsed["method"]),
-                jsonrpc=str(parsed.get("jsonrpc", "2.0")),
-                params=parsed.get("params"),
-                id=parsed.get("id"),
-            )
             resp = await self._dispatch_request(req, context, stateless=stateless, in_batch=False)
             if resp is None:
                 return None
@@ -1166,15 +1195,13 @@ class MCPCore:
             The rejection response, or ``None`` when the request needs full handling.
         """
         host = headers.get("host")
-        if self.config.allowed_hosts and (
-            not host or host.lower() not in self.config.allowed_hosts or "host" in headers.duplicates
-        ):
+        if self.config.allowed_hosts and ("host" in headers.duplicates or not self._is_host_allowed(host)):
             return MCPHttpResponse(
                 status=403,
                 headers={"Content-Type": "text/plain"},
-                body=b"Forbidden: Disallowed Host",
+                body=b"Host not allowed",
             )
-        if not self._is_origin_allowed(headers.get("origin"), host):
+        if "origin" in headers.duplicates or not self._is_origin_allowed(headers.get("origin"), host):
             return MCPHttpResponse(
                 status=403,
                 headers={"Content-Type": "text/plain"},
@@ -1204,8 +1231,9 @@ class MCPCore:
 
         method = request.method.upper()
         if method == "OPTIONS":
+            allow_origin = self._cors_allow_origin(origin, lower_headers.get("host"))
             cors_headers = {
-                "Access-Control-Allow-Origin": origin or "*",
+                "Access-Control-Allow-Origin": allow_origin,
                 "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
                 "Access-Control-Allow-Headers": (
                     "Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, "
@@ -1213,6 +1241,8 @@ class MCPCore:
                 ),
                 "Allow": "GET, POST, DELETE, OPTIONS",
             }
+            if allow_origin != "*":
+                cors_headers["Vary"] = "Origin"
             return MCPHttpResponse(status=204, headers=cors_headers, body=b"")
 
         if method == "DELETE":
@@ -1267,6 +1297,7 @@ class MCPCore:
         if body_type is list:
             frame_kind, frame_method, frame_id = 2, None, None
         elif body_type is dict:
+            frame_has_id = "id" in decoded_body
             frame_id = decoded_body.get("id")
             frame_method = decoded_body.get("method")
             if (
@@ -1274,18 +1305,24 @@ class MCPCore:
                 or type(frame_method) is not str
                 or not frame_method
                 or (
-                    "id" in decoded_body
-                    and type(frame_id) is not str
-                    and type(frame_id) is not int
+                    frame_has_id
+                    and frame_id is not None
                     and (isinstance(frame_id, bool) or not isinstance(frame_id, (str, int)))
                 )
             ):
                 return self._jsonrpc_http_error(status=400, code=INVALID_REQUEST, message="Invalid request envelope")
-            frame_kind = 1 if frame_id is not None else 0
+            frame_kind = 1 if frame_has_id else 0
         else:
             return self._jsonrpc_http_error(status=400, code=INVALID_REQUEST, message="Invalid request envelope")
 
         raw_params = decoded_body.get("params") if frame_kind != 2 else None
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return self._jsonrpc_http_error(
+                status=400,
+                code=INVALID_PARAMS,
+                message="Invalid params: expected JSON object",
+                req_id=frame_id,
+            )
         params = raw_params if isinstance(raw_params, dict) else {}
         raw_meta = params.get("_meta")
         request_meta: Mapping[str, Any] | None = (
@@ -1885,11 +1922,11 @@ class MCPCore:
                 if stream_id_holder:
                     broker.close_session(stream_id_holder[0])
                 raise
-            except Exception as exc:
+            except Exception:
                 logger.exception("MCP stateful POST dispatch failed")
                 req_id = decoded_body.get("id") if isinstance(decoded_body, Mapping) else None
                 resp_bytes = encode_json_bytes(
-                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": INTERNAL_ERROR, "message": str(exc)}}
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": INTERNAL_ERROR, "message": "Internal error"}}
                 )
             finally:
                 if prior_sender is None:
@@ -1950,6 +1987,10 @@ class MCPCore:
         return False
 
     async def _authorize_subscription(self, uri: str, context: Any) -> None:
+        if not isinstance(uri, str) or not uri:
+            raise JSONRPCException(
+                JSONRPCError(code=PERMISSION_DENIED, message="Subscription denied for invalid resource URI")
+            )
         if uri.startswith("skill://"):
             caller = context if isinstance(context, AgentContext) else AgentContext()
             binding = self._skills_binding
@@ -1984,11 +2025,12 @@ class MCPCore:
             if inspect.isawaitable(outcome):
                 outcome = await outcome
         except Exception as exc:
+            logger.exception("Subscription authorizer failed for resource '%s'", uri)
             raise JSONRPCException(
                 JSONRPCError(
                     code=PERMISSION_DENIED,
                     message=f"Subscription unauthorized for resource '{uri}'",
-                    data={"uri": uri, "reason": str(exc)},
+                    data={"uri": uri},
                 )
             ) from exc
         if not bool(outcome):
@@ -2005,7 +2047,7 @@ class MCPCore:
         *,
         params: Mapping[str, Any],
         context: AgentContext,
-        frame_id: str | int,
+        frame_id: str | int | None,
     ) -> MCPHttpResponse:
         notifications = params.get("notifications")
         if not isinstance(notifications, Mapping):
@@ -2015,12 +2057,20 @@ class MCPCore:
                 message="Missing subscriptions/listen notifications filter",
                 req_id=frame_id,
             )
+        max_subs = self.config.max_subscriptions_per_session
         task_ids = notifications.get("taskIds")
         if task_ids is not None and (
             not isinstance(task_ids, list) or any(not isinstance(task_id, str) or not task_id for task_id in task_ids)
         ):
             return self._jsonrpc_http_error(
                 status=200, code=INVALID_PARAMS, message="taskIds must be a list of task identifiers", req_id=frame_id
+            )
+        if task_ids is not None and len(task_ids) > max_subs:
+            return self._jsonrpc_http_error(
+                status=400,
+                code=INVALID_PARAMS,
+                message=f"taskIds exceeds max_subscriptions_per_session ({max_subs})",
+                req_id=frame_id,
             )
         if task_ids:
             task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
@@ -2034,16 +2084,52 @@ class MCPCore:
                     req_id=frame_id,
                     data={"requiredCapabilities": {"extensions": {_TASKS_EXTENSION: {}}}},
                 )
+            caller_owner = self.caller_owner(context)
+            for task_id in task_ids:
+                try:
+                    await self.task_store.get(task_id, caller_owner)
+                except TaskLookupError:
+                    return self._jsonrpc_http_error(
+                        status=400,
+                        code=INVALID_PARAMS,
+                        message="Task not found",
+                        req_id=frame_id,
+                    )
         if any(key in notifications and not isinstance(notifications[key], bool) for key in _LISTEN_FILTERS):
             return self._jsonrpc_http_error(
                 status=200, code=INVALID_PARAMS, message="Invalid list change notification filter", req_id=frame_id
             )
+        raw_resource_uris = notifications.get("resourceUris")
+        if raw_resource_uris is not None:
+            if not isinstance(raw_resource_uris, list) or any(
+                not isinstance(uri, str) or not uri for uri in raw_resource_uris
+            ):
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=INVALID_PARAMS,
+                    message="resourceUris must be a list of URI strings",
+                    req_id=frame_id,
+                )
+            if len(raw_resource_uris) > max_subs:
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=INVALID_PARAMS,
+                    message=f"resourceUris exceeds max_subscriptions_per_session ({max_subs})",
+                    req_id=frame_id,
+                )
         raw_uris = notifications.get("resourceSubscriptions", [])
         if not isinstance(raw_uris, list) or any(not isinstance(uri, str) or not uri for uri in raw_uris):
             return self._jsonrpc_http_error(
                 status=200,
                 code=INVALID_PARAMS,
                 message="resourceSubscriptions must be a list of URI strings",
+                req_id=frame_id,
+            )
+        if len(raw_uris) > max_subs:
+            return self._jsonrpc_http_error(
+                status=400,
+                code=INVALID_PARAMS,
+                message=f"resourceSubscriptions exceeds max_subscriptions_per_session ({max_subs})",
                 req_id=frame_id,
             )
         try:
@@ -2219,13 +2305,27 @@ class MCPCore:
             )
         ) from exc
 
+    def _is_host_allowed(self, host: str | None) -> bool:
+        """Return True when ``host`` matches ``MCPConfig.allowed_hosts``."""
+        return match_allowed_host(host, self.config.allowed_hosts)
+
     def _is_origin_allowed(self, origin: str | None, host: str | None) -> bool:
         if not origin:
             return True
+        if not origin.isascii() or contains_control_or_whitespace(origin):
+            return False
         allowed = self.config.allowed_origins
         if "*" in allowed or origin in allowed:
             return True
         return bool(host and (origin == f"http://{host}" or origin == f"https://{host}"))
+
+    def _cors_allow_origin(self, origin: str | None, host: str | None) -> str:
+        if not origin or not origin.isascii() or contains_control_or_whitespace(origin):
+            return "*"
+        allowed = self.config.allowed_origins
+        if origin in allowed or (host and origin in {f"http://{host}", f"https://{host}"}):
+            return origin
+        return "*"
 
     @staticmethod
     def _match_etag(if_none_match: str | None, current_etag: str) -> bool:
@@ -2337,6 +2437,7 @@ class MCPCore:
         self.router.register("prompts/get", self._handle_prompts_get)
         self.router.register("skills/list", self._handle_skills_list)
         self.router.register("skills/get", self._handle_skills_get)
+        self.router.register("skills/read_file", self._handle_skills_read_file)
         self.router.register("resources/directory/read", self._handle_resources_directory_read)
         self.router.register("tasks/get", self._handle_tasks_get)
         self.router.register("tasks/update", self._handle_tasks_update)
@@ -2828,6 +2929,26 @@ class MCPCore:
                         continue
                     return self._issue_continuation("tools/call", params, caller, raw_result)
                 result = self._format_tool_output(raw_result, is_error=False)
+                output_schema = target_tool.output_schema
+                if (
+                    isinstance(output_schema, Mapping)
+                    and output_schema.get("type") == "object"
+                    and not result.get("isError")
+                    and not isinstance(
+                        raw_result,
+                        (ToolCallOutput, TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent),
+                    )
+                    and not isinstance(result.get("structuredContent"), dict)
+                ):
+                    result = {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"Tool '{tool_name}' output does not match declared object outputSchema",
+                            }
+                        ],
+                        "isError": True,
+                    }
                 if caller is not None and active_bindings:
                     result = await self._project_tool_result(active_bindings, tool_name, result, caller)
                 if defer_stateless_meta and stateless:
@@ -2842,12 +2963,12 @@ class MCPCore:
                 ) from exc
             except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
                 self._raise_guard_error(tool_name, exc)
-            except Exception as exc:
+            except Exception:
                 logger.exception("Tool '%s' execution raised exception", tool_name)
                 return self._with_meta(
                     "tools/call",
                     {
-                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "content": [{"type": "text", "text": "Tool execution failed"}],
                         "isError": True,
                     },
                 )
@@ -3250,18 +3371,38 @@ class MCPCore:
         assert manager is not None
         return manager.issue(method, params, context, self._client_capabilities(context), requested)
 
-    @staticmethod
-    def _format_content(content: ContentBlock) -> dict[str, Any]:
+    def _check_raw_content_blob_size(self, block: Mapping[str, Any]) -> None:
+        block_type = block.get("type")
+        if block_type in ("image", "audio"):
+            data = block.get("data")
+            if isinstance(data, str):
+                _validate_base64_blob_size(data, self.config.max_blob_bytes)
+        elif block_type == "resource":
+            resource = block.get("resource")
+            if isinstance(resource, Mapping):
+                blob = resource.get("blob")
+                if isinstance(blob, str):
+                    _validate_base64_blob_size(blob, self.config.max_blob_bytes)
+
+    def _format_content(self, content: ContentBlock) -> dict[str, Any]:
         if isinstance(content, TextContent):
             return {"type": "text", "text": content.text}
         if isinstance(content, BlobContent):
+            _validate_base64_blob_size(content.data, self.config.max_blob_bytes)
             return {"type": content.type, "data": content.data, "mimeType": content.mimeType}
         if isinstance(content, EmbeddedResourceContent):
+            if content.blob is not None:
+                _validate_base64_blob_size(content.blob, self.config.max_blob_bytes)
             return content.to_mcp_dict()
         link = {"type": "resource_link", "uri": content.uri, "name": content.name or content.uri}
         if content.description is not None:
             link["description"] = content.description
         return link
+
+    @staticmethod
+    def _is_raw_content_block(value: Mapping[str, Any]) -> bool:
+        block_type = value.get("type")
+        return isinstance(block_type, str) and block_type in _MCP_CONTENT_BLOCK_TYPES
 
     def _format_tool_output(self, raw_result: Any, is_error: bool = False) -> dict[str, Any]:
         """Format arbitrary Python tool return values into MCP ToolCallOutput dictionaries."""
@@ -3269,20 +3410,32 @@ class MCPCore:
         if result_type is str:
             return {"content": [{"type": "text", "text": raw_result}], "isError": is_error}
         if result_type is dict:
-            return {
+            if self._is_raw_content_block(raw_result):
+                self._check_raw_content_blob_size(raw_result)
+            payload_dict: dict[str, Any] = {
                 "content": [{"type": "text", "text": encode_json_bytes(raw_result).decode("utf-8")}],
                 "isError": is_error,
-                "structuredContent": raw_result,
             }
+            if not is_error and not self._is_raw_content_block(raw_result):
+                payload_dict["structuredContent"] = raw_result
+            return payload_dict
         content: list[dict[str, Any]] = []
         structured: dict[str, Any] | None = None
 
         if isinstance(raw_result, ToolCallOutput):
-            output = {
+            effective_error = bool(raw_result.isError or is_error)
+            output: dict[str, Any] = {
                 "content": [self._format_content(entry) for entry in raw_result.content],
-                "isError": raw_result.isError,
+                "isError": effective_error,
             }
-            if raw_result.structuredContent is not None:
+            if (
+                not effective_error
+                and raw_result.structuredContent is not None
+                and not (
+                    isinstance(raw_result.structuredContent, Mapping)
+                    and self._is_raw_content_block(raw_result.structuredContent)
+                )
+            ):
                 output["structuredContent"] = raw_result.structuredContent
             return output
 
@@ -3307,7 +3460,7 @@ class MCPCore:
             content.append({"type": "text", "text": str(raw_result)})
 
         payload: dict[str, Any] = {"content": content, "isError": is_error}
-        if structured is not None:
+        if not is_error and isinstance(structured, dict) and not self._is_raw_content_block(structured):
             payload["structuredContent"] = structured
         return payload
 
@@ -3388,9 +3541,14 @@ class MCPCore:
                 if content_meta:
                     content_item["_meta"] = content_meta
                 return self._with_meta("resources/read", {"contents": [content_item]}, context=context)
-            except Exception as exc:
+            except (SkillAccessError, SkillIntegrityError, KeyError, FileNotFoundError) as exc:
                 msg = f"Failed to read skill resource '{uri}': {exc}"
                 raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg)) from exc
+            except Exception as exc:
+                logger.exception("Unexpected error reading skill resource '%s'", uri)
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Failed to read skill resource")
+                ) from exc
 
         with self.telemetry.span_resource(uri):
             stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
@@ -3634,31 +3792,46 @@ class MCPCore:
             )
             messages: list[dict[str, Any]] = []
             if prompt_entry.getter is not None:
-                raw_messages = await self._invoke_with_context(prompt_entry.getter, exec_ctx, caller, **arguments)
-                rounds = 0
-                while isinstance(raw_messages, MCPInputRequired):
-                    if not stateless and self._has_stateful_request_channel(caller) and raw_messages.input_requests:
-                        rounds += 1
-                        if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
-                            raise JSONRPCException(
-                                JSONRPCError(
-                                    code=INTERNAL_ERROR,
-                                    message="Exceeded maximum stateful MCP input request rounds",
+                try:
+                    raw_messages = await self._invoke_with_context(prompt_entry.getter, exec_ctx, caller, **arguments)
+                    rounds = 0
+                    while isinstance(raw_messages, MCPInputRequired):
+                        if not stateless and self._has_stateful_request_channel(caller) and raw_messages.input_requests:
+                            rounds += 1
+                            if rounds > _MAX_STATEFUL_INPUT_ROUNDS:
+                                raise JSONRPCException(
+                                    JSONRPCError(
+                                        code=INTERNAL_ERROR,
+                                        message="Exceeded maximum stateful MCP input request rounds",
+                                    )
                                 )
+                            fulfilled = await self._fulfill_stateful_input_requests(
+                                caller, raw_messages, timeout_s=self.config.confirmation_timeout_seconds
                             )
-                        fulfilled = await self._fulfill_stateful_input_requests(
-                            caller, raw_messages, timeout_s=self.config.confirmation_timeout_seconds
-                        )
-                        exec_ctx = self._context_with_continuation(caller, fulfilled)
-                        raw_messages = await self._invoke_with_context(
-                            prompt_entry.getter, exec_ctx, caller, **arguments
-                        )
-                        continue
-                    return self._issue_continuation("prompts/get", params, caller, raw_messages)
+                            exec_ctx = self._context_with_continuation(caller, fulfilled)
+                            raw_messages = await self._invoke_with_context(
+                                prompt_entry.getter, exec_ctx, caller, **arguments
+                            )
+                            continue
+                        return self._issue_continuation("prompts/get", params, caller, raw_messages)
+                except JSONRPCException:
+                    raise
+                except ToolArgumentError as exc:
+                    raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
+                except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
+                    self._raise_guard_error(prompt_name, exc)
+                except Exception as exc:
+                    logger.exception("Unexpected error rendering prompt '%s'", prompt_name)
+                    raise JSONRPCException(
+                        JSONRPCError(code=INTERNAL_ERROR, message="Prompt rendering failed")
+                    ) from exc
                 for m in raw_messages:
                     if isinstance(m, PromptMessage):
                         messages.append({"role": m.role, "content": self._format_content(m.content)})
                     elif isinstance(m, dict):
+                        msg_content = m.get("content")
+                        if isinstance(msg_content, Mapping):
+                            self._check_raw_content_blob_size(msg_content)
                         messages.append(m)
 
             return self._with_meta(
@@ -3782,6 +3955,106 @@ class MCPCore:
         if skill.meta:
             skill_payload["_meta"] = dict(skill.meta)
         return self._with_meta("skills/get", {"skill": skill_payload}, context=context)
+
+    async def _handle_skills_read_file(self, params: Any = None, context: Any = None) -> dict[str, Any]:
+        """Read a verified file inside a configured skill package (SEP-2640 ``skills/read_file``)."""
+        if not isinstance(params, Mapping):
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing parameters in skills/read_file"))
+        if self.skill_catalog is None:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill catalog not configured"))
+
+        raw_uri = params.get("uri")
+        if raw_uri is not None:
+            if (
+                not isinstance(raw_uri, str)
+                or not raw_uri.startswith(SKILL_URI_PREFIX)
+                or _has_invalid_skill_uri_chars(raw_uri)
+            ):
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Invalid 'uri' parameter in skills/read_file")
+                )
+            uri = raw_uri
+        else:
+            raw_name = params.get("name")
+            raw_path = params.get("path", SKILL_FILE_NAME)
+            if (
+                not isinstance(raw_name, str)
+                or not raw_name
+                or "/" in raw_name
+                or _has_invalid_skill_uri_chars(raw_name)
+                or contains_control_or_whitespace(raw_name)
+                or raw_name in {".", ".."}
+            ):
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Missing or invalid 'name' in skills/read_file")
+                )
+            if (
+                not isinstance(raw_path, str)
+                or not raw_path
+                or raw_path.startswith("/")
+                or _has_invalid_skill_uri_chars(raw_path)
+                or any(seg in {"", ".", ".."} for seg in raw_path.split("/"))
+            ):
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Invalid 'path' parameter in skills/read_file")
+                )
+            uri = f"{SKILL_URI_PREFIX}{raw_name}/{raw_path}"
+
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        binding = self._skills_binding
+        if binding is not None and binding.has_authorization:
+            effective_caller = caller or AgentContext()
+            allowed = await binding.can_read_slug_resource(uri, effective_caller) or await binding.can_read_resource(
+                uri, effective_caller
+            )
+            if not allowed:
+                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill file is unavailable"))
+
+        if (
+            caller is not None
+            and caller.metadata.get("mcp_stateless_mode")
+            and binding is not None
+            and raw_uri
+            and await binding.can_read_resource(uri, caller)
+        ):
+            return await binding.read_resource({"uri": uri}, caller)
+
+        try:
+            descriptor = self.skill_catalog.get_file_descriptor(uri)
+            file_bytes = await self.skill_catalog.read_file(uri)
+        except SkillAccessError as exc:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
+        except (KeyError, OSError, FileNotFoundError) as exc:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill file is unavailable")) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error reading skill file '%s'", uri)
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill resource read failed")) from exc
+
+        mime_type = "text/markdown"
+        content_meta: dict[str, Any] | None = None
+        if descriptor is not None:
+            skill_obj, skill_file, subpath = descriptor
+            if skill_file is not None:
+                mime_type = skill_file.mime_type
+            else:
+                guessed, _ = mimetypes.guess_type(uri)
+                mime_type = guessed or "text/markdown"
+            if subpath == SKILL_FILE_NAME and skill_obj.meta:
+                content_meta = dict(skill_obj.meta)
+        else:
+            guessed, _ = mimetypes.guess_type(uri)
+            mime_type = guessed or "text/markdown"
+
+        content_item: dict[str, Any] = {"uri": uri, "mimeType": mime_type}
+        try:
+            if self._is_binary_mime(mime_type):
+                raise UnicodeDecodeError("binary", b"", 0, 1, "binary media type")
+            content_item["text"] = file_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            content_item["blob"] = base64.b64encode(file_bytes).decode("ascii")
+        if content_meta:
+            content_item["_meta"] = content_meta
+        return self._with_meta("skills/read_file", {"contents": [content_item]}, context=context)
 
     async def _handle_resources_directory_read(self, params: Any = None, context: Any = None) -> dict[str, Any]:
         """Read directory listing for a skill package URI."""
@@ -4056,7 +4329,7 @@ class _PendingServerRequest:
 class _ListenRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Active 2026-07-28 stateless subscriptions/listen SSE registration."""
 
-    subscription_id: str | int
+    subscription_id: str | int | None
     stream_id: str
     resource_uris: frozenset[str]
     list_changed_kinds: frozenset[RegistryChangeKind]

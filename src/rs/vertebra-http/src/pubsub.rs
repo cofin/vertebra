@@ -23,6 +23,12 @@ pub const MAX_IDEMPOTENCY_KEYS: usize = 1024;
 /// Default per-topic `tokio::sync::broadcast` channel capacity.
 pub const DEFAULT_BROADCAST_CAPACITY: usize = 1024;
 
+/// Default maximum number of raw/metadata topics retained in `PubSubBroker`.
+pub const DEFAULT_MAX_TOPICS: usize = 100_000;
+
+/// Default maximum number of wildcard pattern channels retained in `PubSubBroker`.
+pub const DEFAULT_MAX_PATTERNS: usize = 4_096;
+
 /// Envelope representing a published topic event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PubSubEnvelope {
@@ -207,10 +213,11 @@ pub struct TopicSubscribers {
     pub history: RwLock<VecDeque<(u64, PubSubEnvelope)>>,
     idempotency: Mutex<IdempotencyWindow>,
     pub max_history: usize,
+    last_access: AtomicU64,
 }
 
 impl TopicSubscribers {
-    fn new(max_history: usize) -> Self {
+    fn new(max_history: usize, access_seq: u64) -> Self {
         let (envelope_tx, _) = broadcast::channel(DEFAULT_BROADCAST_CAPACITY);
         Self {
             next_event_id: AtomicU64::new(1),
@@ -218,6 +225,22 @@ impl TopicSubscribers {
             history: RwLock::new(VecDeque::with_capacity(max_history.max(1))),
             idempotency: Mutex::new(IdempotencyWindow::new()),
             max_history: max_history.max(1),
+            last_access: AtomicU64::new(access_seq),
+        }
+    }
+}
+
+struct ChannelEntry {
+    tx: broadcast::Sender<Bytes>,
+    last_access: AtomicU64,
+}
+
+impl ChannelEntry {
+    fn new(access_seq: u64) -> Self {
+        let (tx, _) = broadcast::channel(DEFAULT_BROADCAST_CAPACITY);
+        Self {
+            tx,
+            last_access: AtomicU64::new(access_seq),
         }
     }
 }
@@ -249,24 +272,49 @@ pub fn topic_matches_pattern(pattern: &str, topic: &str) -> bool {
 pub struct PubSubBroker {
     worker_id: u32,
     max_history: usize,
-    raw_channels: DashMap<String, broadcast::Sender<Bytes>>,
-    pattern_channels: DashMap<String, broadcast::Sender<Bytes>>,
+    max_topics: usize,
+    max_patterns: usize,
+    access_seq: AtomicU64,
+    raw_channels: DashMap<String, ChannelEntry>,
+    pattern_channels: DashMap<String, ChannelEntry>,
     topic_meta: DashMap<String, Arc<TopicSubscribers>>,
     sse_hub: Option<Arc<SseHub>>,
     shm_ring: Option<Arc<ShmBroadcastRing>>,
 }
 
 impl PubSubBroker {
-    /// Create a new `PubSubBroker` for `worker_id`.
+    /// Create a new `PubSubBroker` for `worker_id` using default topic and pattern capacity bounds.
     pub fn new(
         worker_id: u32,
         max_history: usize,
         sse_hub: Option<Arc<SseHub>>,
         shm_ring: Option<Arc<ShmBroadcastRing>>,
     ) -> Self {
+        Self::with_limits(
+            worker_id,
+            max_history,
+            DEFAULT_MAX_TOPICS,
+            DEFAULT_MAX_PATTERNS,
+            sse_hub,
+            shm_ring,
+        )
+    }
+
+    /// Create a new `PubSubBroker` with explicit topic and wildcard pattern limits.
+    pub fn with_limits(
+        worker_id: u32,
+        max_history: usize,
+        max_topics: usize,
+        max_patterns: usize,
+        sse_hub: Option<Arc<SseHub>>,
+        shm_ring: Option<Arc<ShmBroadcastRing>>,
+    ) -> Self {
         Self {
             worker_id,
             max_history: max_history.max(1),
+            max_topics: max_topics.max(1),
+            max_patterns: max_patterns.max(1),
+            access_seq: AtomicU64::new(1),
             raw_channels: DashMap::new(),
             pattern_channels: DashMap::new(),
             topic_meta: DashMap::new(),
@@ -275,63 +323,185 @@ impl PubSubBroker {
         }
     }
 
-    fn get_or_create_raw_tx(&self, topic: &str) -> broadcast::Sender<Bytes> {
-        if let Some(tx) = self.raw_channels.get(topic) {
-            return tx.value().clone();
-        }
+    #[inline]
+    fn next_access(&self) -> u64 {
+        self.access_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn evict_one_idle_raw(&self) -> bool {
+        let victim = self
+            .raw_channels
+            .iter()
+            .filter(|entry| entry.value().tx.receiver_count() == 0)
+            .min_by_key(|entry| entry.value().last_access.load(Ordering::Relaxed))
+            .map(|entry| entry.key().clone());
+        let Some(key) = victim else {
+            return false;
+        };
         self.raw_channels
-            .entry(topic.to_owned())
-            .or_insert_with(|| {
-                let (tx, _) = broadcast::channel(DEFAULT_BROADCAST_CAPACITY);
-                tx
-            })
-            .value()
-            .clone()
+            .remove_if(&key, |_, entry| entry.tx.receiver_count() == 0)
+            .is_some()
     }
 
-    fn get_or_create_pattern_tx(&self, pattern: &str) -> broadcast::Sender<Bytes> {
-        if let Some(tx) = self.pattern_channels.get(pattern) {
-            return tx.value().clone();
-        }
-        self.pattern_channels
-            .entry(pattern.to_owned())
-            .or_insert_with(|| {
-                let (tx, _) = broadcast::channel(DEFAULT_BROADCAST_CAPACITY);
-                tx
+    fn evict_one_idle_meta(&self) -> bool {
+        let victim = self
+            .topic_meta
+            .iter()
+            .filter(|entry| {
+                entry.value().envelope_tx.receiver_count() == 0
+                    && self
+                        .raw_channels
+                        .get(entry.key())
+                        .is_none_or(|raw| raw.value().tx.receiver_count() == 0)
             })
-            .value()
-            .clone()
+            .min_by_key(|entry| entry.value().last_access.load(Ordering::Relaxed))
+            .map(|entry| entry.key().clone());
+        let Some(key) = victim else {
+            return false;
+        };
+        let removed = self
+            .topic_meta
+            .remove_if(&key, |_, meta| meta.envelope_tx.receiver_count() == 0)
+            .is_some();
+        if removed {
+            let _ = self
+                .raw_channels
+                .remove_if(&key, |_, entry| entry.tx.receiver_count() == 0);
+        }
+        removed
     }
 
-    fn get_or_create_meta(&self, topic: &str) -> Arc<TopicSubscribers> {
-        if let Some(meta) = self.topic_meta.get(topic) {
-            return Arc::clone(meta.value());
+    /// Remove wildcard pattern channels that currently have no active subscribers.
+    pub fn prune_empty_patterns(&self) -> usize {
+        let empty: Vec<String> = self
+            .pattern_channels
+            .iter()
+            .filter(|entry| entry.value().tx.receiver_count() == 0)
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut removed = 0;
+        for key in empty {
+            if self
+                .pattern_channels
+                .remove_if(&key, |_, entry| entry.tx.receiver_count() == 0)
+                .is_some()
+            {
+                removed += 1;
+            }
         }
-        Arc::clone(
-            self.topic_meta
+        removed
+    }
+
+    /// Return the number of retained raw topic channels.
+    pub fn raw_topic_count(&self) -> usize {
+        self.raw_channels.len()
+    }
+
+    /// Return the number of retained wildcard pattern channels.
+    pub fn pattern_count(&self) -> usize {
+        self.pattern_channels.len()
+    }
+
+    /// Return the number of retained topic metadata entries.
+    pub fn topic_meta_count(&self) -> usize {
+        self.topic_meta.len()
+    }
+
+    fn get_or_create_raw_tx(&self, topic: &str) -> Option<broadcast::Sender<Bytes>> {
+        let seq = self.next_access();
+        if let Some(entry) = self.raw_channels.get(topic) {
+            entry.value().last_access.store(seq, Ordering::Relaxed);
+            return Some(entry.value().tx.clone());
+        }
+        if self.raw_channels.len() >= self.max_topics && !self.evict_one_idle_raw() {
+            return None;
+        }
+        Some(
+            self.raw_channels
                 .entry(topic.to_owned())
-                .or_insert_with(|| Arc::new(TopicSubscribers::new(self.max_history)))
-                .value(),
+                .or_insert_with(|| ChannelEntry::new(seq))
+                .value()
+                .tx
+                .clone(),
         )
     }
 
+    fn get_or_create_pattern_tx(&self, pattern: &str) -> Option<broadcast::Sender<Bytes>> {
+        let seq = self.next_access();
+        if let Some(entry) = self.pattern_channels.get(pattern) {
+            entry.value().last_access.store(seq, Ordering::Relaxed);
+            return Some(entry.value().tx.clone());
+        }
+        if self.pattern_channels.len() >= self.max_patterns
+            && self.prune_empty_patterns() == 0
+            && self.pattern_channels.len() >= self.max_patterns
+        {
+            return None;
+        }
+        Some(
+            self.pattern_channels
+                .entry(pattern.to_owned())
+                .or_insert_with(|| ChannelEntry::new(seq))
+                .value()
+                .tx
+                .clone(),
+        )
+    }
+
+    fn get_or_create_meta(&self, topic: &str) -> Option<Arc<TopicSubscribers>> {
+        let seq = self.next_access();
+        if let Some(meta) = self.topic_meta.get(topic) {
+            meta.value().last_access.store(seq, Ordering::Relaxed);
+            return Some(Arc::clone(meta.value()));
+        }
+        if self.topic_meta.len() >= self.max_topics && !self.evict_one_idle_meta() {
+            return None;
+        }
+        Some(Arc::clone(
+            self.topic_meta
+                .entry(topic.to_owned())
+                .or_insert_with(|| Arc::new(TopicSubscribers::new(self.max_history, seq)))
+                .value(),
+        ))
+    }
+
+    /// Try subscribing to raw payload `Bytes` published on `topic`, returning `None` if at capacity.
+    pub fn try_subscribe_raw(&self, topic: &str) -> Option<broadcast::Receiver<Bytes>> {
+        self.get_or_create_raw_tx(topic).map(|tx| tx.subscribe())
+    }
+
     /// Subscribe to raw payload `Bytes` published on `topic` (`O(1)` lookup).
+    ///
+    /// When the topic table is full of active channels and no idle topic can be evicted,
+    /// returns a closed detached receiver without inserting a new map entry.
     pub fn subscribe_raw(&self, topic: &str) -> broadcast::Receiver<Bytes> {
-        self.get_or_create_raw_tx(topic).subscribe()
+        self.try_subscribe_raw(topic)
+            .unwrap_or_else(|| broadcast::channel(1).1)
+    }
+
+    /// Try subscribing to raw payload `Bytes` matching a wildcard pattern, returning `None` if at capacity.
+    pub fn try_subscribe_pattern(&self, pattern: &str) -> Option<broadcast::Receiver<Bytes>> {
+        self.get_or_create_pattern_tx(pattern)
+            .map(|tx| tx.subscribe())
     }
 
     /// Subscribe to raw payload `Bytes` matching a wildcard pattern (e.g. `"orders.*"`).
+    ///
+    /// When the pattern table is full of active channels, returns a closed detached receiver
+    /// without inserting a new map entry.
     pub fn subscribe_pattern(&self, pattern: &str) -> broadcast::Receiver<Bytes> {
-        self.get_or_create_pattern_tx(pattern).subscribe()
+        self.try_subscribe_pattern(pattern)
+            .unwrap_or_else(|| broadcast::channel(1).1)
     }
 
-    /// Subscribe to structured `PubSubEnvelope` events with `Last-Event-ID` catch-up replay.
-    pub fn subscribe_with_replay(
+    /// Try subscribing to structured `PubSubEnvelope` events with `Last-Event-ID` catch-up replay,
+    /// returning `None` if the topic table is full of active subscribers.
+    pub fn try_subscribe_with_replay(
         &self,
         topic: &str,
         last_event_id: Option<u64>,
-    ) -> (Vec<PubSubEnvelope>, broadcast::Receiver<PubSubEnvelope>) {
-        let meta = self.get_or_create_meta(topic);
+    ) -> Option<(Vec<PubSubEnvelope>, broadcast::Receiver<PubSubEnvelope>)> {
+        let meta = self.get_or_create_meta(topic)?;
         let rx = meta.envelope_tx.subscribe();
         let replayed = match last_event_id {
             Some(since_id) => {
@@ -344,7 +514,17 @@ impl PubSubBroker {
             }
             None => Vec::new(),
         };
-        (replayed, rx)
+        Some((replayed, rx))
+    }
+
+    /// Subscribe to structured `PubSubEnvelope` events with `Last-Event-ID` catch-up replay.
+    pub fn subscribe_with_replay(
+        &self,
+        topic: &str,
+        last_event_id: Option<u64>,
+    ) -> (Vec<PubSubEnvelope>, broadcast::Receiver<PubSubEnvelope>) {
+        self.try_subscribe_with_replay(topic, last_event_id)
+            .unwrap_or_else(|| (Vec::new(), broadcast::channel(1).1))
     }
 
     /// Publish `payload` to `topic`, returning `Some(event_id)` on delivery or `None` if
@@ -369,7 +549,7 @@ impl PubSubBroker {
         origin_worker_id: u32,
         forward_to_shm: bool,
     ) -> Option<u64> {
-        let meta = self.get_or_create_meta(topic);
+        let meta = self.get_or_create_meta(topic)?;
 
         if let Some(key) = idempotency_key
             && !key.is_empty()
@@ -397,17 +577,26 @@ impl PubSubBroker {
             history.push_back((event_id, envelope.clone()));
         }
 
-        let raw_tx = self.get_or_create_raw_tx(topic);
-        let _ = raw_tx.send(payload.clone());
+        if let Some(raw_tx) = self.get_or_create_raw_tx(topic) {
+            let _ = raw_tx.send(payload.clone());
+        }
         let _ = meta.envelope_tx.send(envelope.clone());
 
         let public = !is_private_topic(topic);
 
         if public && !self.pattern_channels.is_empty() {
+            let mut empty_patterns = Vec::new();
             for entry in self.pattern_channels.iter() {
-                if topic_matches_pattern(entry.key(), topic) {
-                    let _ = entry.value().send(payload.clone());
+                if entry.value().tx.receiver_count() == 0 {
+                    empty_patterns.push(entry.key().clone());
+                } else if topic_matches_pattern(entry.key(), topic) {
+                    let _ = entry.value().tx.send(payload.clone());
                 }
+            }
+            for pattern in empty_patterns {
+                let _ = self
+                    .pattern_channels
+                    .remove_if(&pattern, |_, entry| entry.tx.receiver_count() == 0);
             }
         }
 

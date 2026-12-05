@@ -17,12 +17,14 @@ from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._router import Controller, Router, get
 from vertebra.framework.di import (
     DIContext,
-    DIDivergenceError,
     DIRegistry,
+    DivergenceError,
+    DivergenceWarning,
     Provider,
     TypeDependency,
     provide,
 )
+from vertebra.framework.params import HeaderParameter, QueryParameter
 from vertebra.framework.procedures import query
 from vertebra.framework.security import Principal, SecurityContext
 
@@ -76,30 +78,45 @@ class _FakeRpcRequest:
 
 _EXPECTED_NEW_EXPORTS: tuple[str, ...] = (
     "Body",
+    "BodyKwarg",
+    "CookieParameter",
     "DIContext",
     "DIRegistry",
     "Dependency",
-    "FromBody",
     "FromCookie",
     "FromHeader",
     "FromPath",
     "FromQuery",
+    "HeaderParameter",
     "JSONBody",
+    "KwargDefinition",
+    "LayerParameters",
     "MsgPackBody",
     "NamedDependency",
-    "Parameter",
+    "ParameterKwarg",
+    "PathParameter",
+    "PreparedDIContext",
     "Provider",
+    "ProviderKind",
     "ProviderPlan",
+    "QueryParameter",
+    "RawBody",
+    "RequestBody",
     "SkipValidation",
     "State",
     "TypeDependency",
+    "head",
+    "options",
     "provide",
+    "route",
 )
 
 _REMOVED_LEGACY_EXPORTS: tuple[str, ...] = (
     "Container",
     "DependencyGraph",
+    "FromBody",
     "Inject",
+    "Parameter",
     "Provide",
 )
 
@@ -134,12 +151,12 @@ def test_state_subclass_contract_and_app_seed() -> None:
     assert isinstance(app.state, state_cls)
     assert isinstance(app.state, dict)
     assert app.state["k"] == 1
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(state_cls) is app.state
-    assert app.app_di_context.solve_sync(Vertebra) is app
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(state_cls) is app.state
+    assert app.dependency_context.solve_sync(Vertebra) is app
 
     app.state["k"] = 2
-    assert app.app_di_context.solve_sync(state_cls)["k"] == 2
+    assert app.dependency_context.solve_sync(state_cls)["k"] == 2
 
 
 @pytest.mark.parametrize("is_async_gen", [False, True])
@@ -181,14 +198,14 @@ def test_root_app_singleton_shared_across_routes_and_closed_in_shutdown(is_async
     app = Vertebra(route_handlers=[first, second], dependencies=[make_resource])
 
     async def _run() -> None:
-        assert app.app_di_context is not None
+        assert app.dependency_context is not None
         handlers = list(app._handlers.values())
         assert len(handlers) == 2
 
         resolved: list[_AppResource] = []
         for fn in handlers:
             wrapped = cast("Any", fn)
-            assert wrapped.__vertebra_app_di_context__ is app.app_di_context
+            assert wrapped.__vertebra_app_di_context__ is app.dependency_context
             route_registry: DIRegistry = wrapped.__vertebra_di_registry__
             req_idx: int = wrapped.__vertebra_request_scope_index__
             handler_idx: int = wrapped.__vertebra_handler_scope_index__
@@ -200,14 +217,16 @@ def test_root_app_singleton_shared_across_routes_and_closed_in_shutdown(is_async
                 DIContext(
                     route_registry,
                     "request",
-                    parent=app.app_di_context,
+                    parent=app.dependency_context,
                     scope_index=req_idx,
+                    allow_lazy_seeds=True,
                 ) as req_ctx,
                 DIContext(
                     route_registry,
                     "handler",
                     parent=req_ctx,
                     scope_index=handler_idx,
+                    allow_lazy_seeds=True,
                 ) as handler_ctx,
             ):
                 resolved.append(await handler_ctx.solve(_AppResource))
@@ -261,7 +280,12 @@ def test_sibling_routes_may_override_request_scope_without_divergence() -> None:
         seen: list[str] = []
         for fn in app._handlers.values():
             route_registry: DIRegistry = cast("Any", fn).__vertebra_di_registry__
-            async with DIContext(route_registry, "request", parent=app.app_di_context) as req_ctx:
+            async with DIContext(
+                route_registry,
+                "request",
+                parent=app.dependency_context,
+                allow_lazy_seeds=True,
+            ) as req_ctx:
                 tenant = await req_ctx.solve(_RequestTenant)
                 seen.append(tenant.tenant)
         assert seen == ["alpha", "beta"]
@@ -270,8 +294,8 @@ def test_sibling_routes_may_override_request_scope_without_divergence() -> None:
     asyncio.run(_run())
 
 
-def test_app_scope_override_on_route_raises_divergence_error() -> None:
-    """Overriding an app-scoped dependency consumed by a shared app provider raises DIDivergenceError."""
+def test_app_scope_override_on_route_divergence_policies() -> None:
+    """di_check_graph_divergence warns by default, raises when 'raise', and respects False/ignore."""
 
     @provide(scope="app")
     def base_box() -> _AppConfigBox:
@@ -285,23 +309,107 @@ def test_app_scope_override_on_route_raises_divergence_error() -> None:
     def shared_service(box: TypeDependency[_AppConfigBox]) -> _DerivedAppService:
         return _DerivedAppService(box)
 
-    app = Vertebra(dependencies=[base_box, shared_service])
-
     @get("/ok")
     async def ok_route(svc: TypeDependency[_DerivedAppService]) -> str:
         return svc.box.value
-
-    app.register(ok_route)
-    assert len(app.routes) == 1
 
     @get("/bad", dependencies=[alt_box])
     async def bad_route(svc: TypeDependency[_DerivedAppService]) -> str:
         return svc.box.value
 
-    with pytest.raises(DIDivergenceError):
-        app.register(bad_route)
+    strict_app = Vertebra(dependencies=[base_box, shared_service], di_check_graph_divergence="raise")
+    strict_app.register(ok_route)
+    assert len(strict_app.routes) == 1
+    with pytest.raises(DivergenceError):
+        strict_app.register(bad_route)
+    assert len(strict_app.routes) == 1
 
-    assert len(app.routes) == 1
+    warn_app = Vertebra(dependencies=[base_box, shared_service])
+    assert warn_app.di_check_graph_divergence == "warn"
+    warn_app.register(ok_route)
+    with pytest.warns(DivergenceWarning):
+        warn_app.register(bad_route)
+    assert len(warn_app.routes) == 2
+
+    ignored_app = Vertebra(
+        dependencies=[base_box, shared_service],
+        di_check_graph_divergence="raise",
+        di_check_graph_divergence_ignore=(_AppConfigBox, _DerivedAppService),
+    )
+    ignored_app.register(ok_route)
+    ignored_app.register(bad_route)
+    assert len(ignored_app.routes) == 2
+
+    disabled_app = Vertebra(dependencies=[base_box, shared_service], di_check_graph_divergence=False)
+    disabled_app.register(ok_route)
+    disabled_app.register(bad_route)
+    assert len(disabled_app.routes) == 2
+
+
+def test_layered_opt_parameters_and_type_encoders() -> None:
+    """opt, parameters, and type_encoders merge outer-to-inner across App, Router, Controller, and Route."""
+
+    def enc_app(v: Any) -> str:
+        return f"app:{v}"
+
+    def enc_router(v: Any) -> str:
+        return f"router:{v}"
+
+    def enc_route(v: Any) -> str:
+        return f"route:{v}"
+
+    class CustomA:
+        pass
+
+    class CustomB:
+        pass
+
+    class ItemsController(Controller):
+        path = "/items"
+        opt = {"layer": "controller", "ctrl_only": True}
+        parameters = [QueryParameter("limit", ge=1, le=100)]
+        type_encoders = {CustomB: enc_router}
+
+        @get(
+            "/list",
+            opt={"layer": "route"},
+            parameters=[QueryParameter("limit", le=50)],
+            type_encoders={CustomA: enc_route},
+        )
+        def list_items(self) -> str:
+            return "ok"
+
+    router = Router(
+        "/v1",
+        route_handlers=[ItemsController],
+        opt={"layer": "router", "router_only": 1},
+        parameters=[HeaderParameter("X-Tenant", annotation=str, required=False)],
+        type_encoders={CustomA: enc_router},
+    )
+    assert router.path == "/v1"
+
+    app = Vertebra(
+        route_handlers=[router],
+        opt={"layer": "app", "app_only": "yes"},
+        parameters=[HeaderParameter("X-Trace", annotation=str, required=False)],
+        type_encoders={CustomA: enc_app},
+    )
+    resolved = app.routes[0]
+    assert resolved.path == "/v1/items/list"
+    assert resolved.opt == {
+        "layer": "route",
+        "app_only": "yes",
+        "router_only": 1,
+        "ctrl_only": True,
+    }
+    assert resolved.type_encoders[CustomA] is enc_route
+    assert resolved.type_encoders[CustomB] is enc_router
+    limit_kw = resolved.parameters.get("query", "limit")
+    assert limit_kw is not None
+    assert limit_kw.ge == 1
+    assert limit_kw.le == 50
+    assert resolved.parameters.get("header", "x-tenant") is not None
+    assert resolved.parameters.get("header", "x-trace") is not None
 
 
 def test_extend_dependencies_and_imperative_plugin_preserve_app_singletons() -> None:
@@ -315,21 +423,21 @@ def test_extend_dependencies_and_imperative_plugin_preserve_app_singletons() -> 
         return _AppResource(f"orig-{builds}")
 
     app = Vertebra(dependencies=[make_resource])
-    assert app.app_di_context is not None
-    original = app.app_di_context.solve_sync(_AppResource)
+    assert app.dependency_context is not None
+    original = app.dependency_context.solve_sync(_AppResource)
     assert builds == 1
 
     same_registry = app.extend_dependencies({})
-    assert same_registry is app.di_registry
+    assert same_registry is app.dependency_registry
 
     @provide(scope="app")
     def make_ext_service() -> _PluginService:
         return _PluginService("extended")
 
     updated_registry = app.extend_dependencies([make_ext_service])
-    assert updated_registry is app.di_registry
-    assert app.app_di_context.solve_sync(_PluginService).tag == "extended"
-    assert app.app_di_context.solve_sync(_AppResource) is original
+    assert updated_registry is app.dependency_registry
+    assert app.dependency_context.solve_sync(_PluginService).tag == "extended"
+    assert app.dependency_context.solve_sync(_AppResource) is original
     assert builds == 1
 
     class _DynamicDepPlugin(InitPlugin):
@@ -342,13 +450,13 @@ def test_extend_dependencies_and_imperative_plugin_preserve_app_singletons() -> 
             return app_config
 
     app.register(_DynamicDepPlugin())
-    assert app.app_di_context.solve_sync(_AppConfigBox).value == "from-plugin"
-    assert app.app_di_context.solve_sync(_AppResource) is original
+    assert app.dependency_context.solve_sync(_AppConfigBox).value == "from-plugin"
+    assert app.dependency_context.solve_sync(_AppResource) is original
     assert builds == 1
 
 
 def test_extend_dependencies_rejects_divergent_app_override() -> None:
-    """extend_dependencies raises DIDivergenceError when overriding an app provider on an existing route."""
+    """extend_dependencies raises DivergenceError when overriding an app provider on an existing route."""
 
     @provide(scope="app")
     def box_v1() -> _AppConfigBox:
@@ -362,13 +470,13 @@ def test_extend_dependencies_rejects_divergent_app_override() -> None:
     async def read_box(box: TypeDependency[_AppConfigBox]) -> str:
         return box.value
 
-    app = Vertebra(route_handlers=[read_box], dependencies=[box_v1])
-    before_registry = app.di_registry
+    app = Vertebra(route_handlers=[read_box], dependencies=[box_v1], di_check_graph_divergence="raise")
+    before_registry = app.dependency_registry
 
-    with pytest.raises(DIDivergenceError):
+    with pytest.raises(DivergenceError):
         app.extend_dependencies([box_v2])
 
-    assert app.di_registry is before_registry
+    assert app.dependency_registry is before_registry
 
 
 @pytest.mark.parametrize("override_scope", ["request", "handler"])
@@ -388,11 +496,11 @@ def test_user_provider_overrides_builtin_principal_seed(override_scope: str) -> 
 
     app.register(me)
 
-    provider = app.di_registry.providers[Principal]
+    provider = app.dependency_registry.providers[Principal]
     assert provider.is_seed is False
     assert provider.scope == override_scope
-    assert app.di_registry.providers[Request].is_seed is True
-    assert app.di_registry.providers[SecurityContext].is_seed is True
+    assert app.dependency_registry.providers[Request].is_seed is True
+    assert app.dependency_registry.providers[SecurityContext].is_seed is True
 
     async def _run() -> None:
         fn = cast("Any", next(iter(app._handlers.values())))
@@ -403,14 +511,16 @@ def test_user_provider_overrides_builtin_principal_seed(override_scope: str) -> 
             DIContext(
                 route_registry,
                 "request",
-                parent=app.app_di_context,
+                parent=app.dependency_context,
                 scope_index=req_idx,
+                allow_lazy_seeds=True,
             ) as req_ctx,
             DIContext(
                 route_registry,
                 "handler",
                 parent=req_ctx,
                 scope_index=handler_idx,
+                allow_lazy_seeds=True,
             ) as handler_ctx,
         ):
             resolved = await handler_ctx.solve(Principal)
@@ -437,7 +547,7 @@ def test_custom_dependency_scopes_without_app_scope() -> None:
         dependency_scopes=("request", "handler"),
     )
 
-    assert app.app_di_context is None
+    assert app.dependency_context is None
     assert app.dependency_scopes == ("request", "handler")
     fn = cast("Any", next(iter(app._handlers.values())))
     assert fn.__vertebra_app_di_context__ is None

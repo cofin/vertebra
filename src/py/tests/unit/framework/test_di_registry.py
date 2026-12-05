@@ -14,17 +14,24 @@ from vertebra.framework.di._core import (
     CaptiveDependencyError,
     CircularDependencyError,
     Dependency,
-    DIDivergenceError,
     DIRegistrationError,
-    DIScopeError,
+    DivergenceError,
+    DivergenceWarning,
     MissingProviderError,
     NamedDependency,
     Provider,
+    ScopeMismatchError,
     TypeDependency,
     provide,
 )
-from vertebra.framework.di._registry import DIRegistry, ProviderPlan, coerce_dependencies
-from vertebra.framework.params import Body, FromBody, FromCookie, FromHeader, FromQuery, Parameter
+from vertebra.framework.di._registry import (
+    DIRegistry,
+    ProviderPlan,
+    ValueGraphDivergence,
+    check_divergence,
+    coerce_dependencies,
+)
+from vertebra.framework.params import Body, FromCookie, FromHeader, FromQuery, HeaderParameter, RequestBody
 
 
 class FakeRequest:
@@ -331,8 +338,8 @@ def test_captive_dependency_rejected(outer_scope: str, inner_scope: str) -> None
         (FromHeader[str],),
         (FromQuery[int],),
         (FromCookie[str],),
-        (FromBody[dict[str, Any]],),
-        (Annotated[str, Parameter(header="X-Api-Key")],),
+        (RequestBody[dict[str, Any]],),
+        (Annotated[str, HeaderParameter("X-Api-Key")],),
         (Annotated[bytes, Body(media_type="application/octet-stream")],),
     ],
 )
@@ -374,7 +381,7 @@ def test_provider_request_params_and_transitive_collection() -> None:
 
     def auth_provider(
         tenant: Annotated[str, Dependency("tenant")],
-        token: Annotated[str, Parameter(header="X-Auth-Token")] = "test-token-placeholder",
+        token: Annotated[str, HeaderParameter("X-Auth-Token")] = "test-token-placeholder",
     ) -> str:
         return f"{tenant}:{token}"
 
@@ -484,17 +491,17 @@ def test_validate_scope_ordering_and_seed_ownership() -> None:
     assert reg.validate_scope("handler", parent_scope="request") == 2
     assert reg.validate_scope("handler", parent_scope="app") == 2
 
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         reg.validate_scope("unknown")
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         reg.validate_scope("request", parent_scope="unknown")
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         reg.validate_scope("app", parent_scope="request")
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         reg.validate_scope("request", parent_scope="request")
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         reg.validate_scope("app", seed_keys=[FakeRequest])
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         reg.validate_scope("request", seed_keys=[FakeAppState])
 
 
@@ -526,7 +533,7 @@ def test_subgraph_flags_and_is_pure_sync_no_gen() -> None:
             "gen_consumer": Provider(gen_consumer, scope="handler"),
             "async_gen": Provider(_make_async_gen, scope="request"),
             "async_gen_consumer": Provider(async_gen_consumer, scope="handler"),
-            "threaded": provide(_make_config, key="threaded", scope="request", sync_to_thread=True),
+            "threaded": provide(key="threaded", scope="request", sync_to_thread=True)(_make_config),
             "thread_consumer": Provider(thread_consumer, scope="handler"),
         }
     ).freeze()
@@ -563,13 +570,13 @@ def test_check_divergence_app_vs_request_scopes() -> None:
 
     route_a.check_divergence(route_b, shared_scopes=("app",))
 
-    with pytest.raises(DIDivergenceError) as req_div:
+    with pytest.raises(DivergenceError) as req_div:
         route_a.check_divergence(route_b)
     assert req_div.value.provider_key == "session"
     assert req_div.value.scope == "request"
 
     route_c = base.merge({SampleRepo: Provider(_make_alt_repo, scope="app")}).freeze()
-    with pytest.raises(DIDivergenceError) as app_div:
+    with pytest.raises(DivergenceError) as app_div:
         route_a.check_divergence(route_c, shared_scopes=("app",))
     assert app_div.value.provider_key is SampleRepo
     assert app_div.value.scope == "app"
@@ -578,7 +585,7 @@ def test_check_divergence_app_vs_request_scopes() -> None:
     extended.check_divergence(base, shared_scopes=("app",))
 
     rescoped = base.merge({SampleRepo: Provider(_make_repo, scope="request")}).freeze()
-    with pytest.raises(DIDivergenceError):
+    with pytest.raises(DivergenceError):
         base.check_divergence(rescoped, shared_scopes=("app",))
 
 
@@ -604,7 +611,7 @@ def test_check_divergence_transitive_and_validation_errors() -> None:
         }
     ).freeze()
 
-    with pytest.raises(DIDivergenceError) as exc_info:
+    with pytest.raises(DivergenceError) as exc_info:
         reg_a.check_divergence(reg_b, shared_scopes=("request",))
     assert exc_info.value.provider_key == "req"
     assert exc_info.value.scope == "request"
@@ -615,8 +622,49 @@ def test_check_divergence_transitive_and_validation_errors() -> None:
     bad_shared: Any = "app"
     with pytest.raises(DIRegistrationError):
         reg_a.check_divergence(reg_a, shared_scopes=bad_shared)
-    with pytest.raises(DIScopeError):
+    with pytest.raises(ScopeMismatchError):
         reg_a.check_divergence(reg_a, shared_scopes=("nonexistent",))
+
+
+def test_registry_name_get_provider_register_callable_check_target_and_module_divergence() -> None:
+    """DIRegistry supports name, get_provider, register_callable, check_target, and module-level check_divergence."""
+    reg_a = DIRegistry(name="route_a")
+    assert reg_a.name == "route_a"
+    assert reg_a.get_provider(SampleRepo) is None
+    reg_a.register_callable(_make_repo, scope="app")
+    reg_a.register_callable(_make_session, key="session", scope="request")
+    assert reg_a.get_provider(SampleRepo) is not None
+    reg_a.freeze()
+
+    def good_handler(session: NamedDependency[str], repo: TypeDependency[SampleRepo]) -> str:
+        return f"{session}:{repo}"
+
+    def bad_missing(missing: NamedDependency[str]) -> str:
+        return missing
+
+    def bad_captive(session: NamedDependency[str]) -> str:
+        return session
+
+    checked = reg_a.check_target(good_handler, scope="handler")
+    assert len(checked.parameters) == 2
+    with pytest.raises(MissingProviderError):
+        reg_a.check_target(bad_missing, scope="handler")
+    with pytest.raises(CaptiveDependencyError):
+        reg_a.check_target(bad_captive, scope="app")
+
+    reg_b = DIRegistry({SampleRepo: Provider(_make_alt_repo, scope="app")}, name="route_b").freeze()
+    findings = check_divergence((reg_a, reg_b), shared_scopes=("app",))
+    assert len(findings) == 1
+    assert isinstance(findings[0], ValueGraphDivergence)
+    assert findings[0].left_registry == "route_a"
+    assert findings[0].right_registry == "route_b"
+    assert findings[0].key is SampleRepo
+    assert check_divergence((reg_a, reg_b), shared_scopes=("app",), ignore=(SampleRepo,)) == ()
+
+    with pytest.warns(DivergenceWarning):
+        check_divergence((reg_a, reg_b), shared_scopes=("app",), on_divergence="warn")
+    with pytest.raises(DivergenceError):
+        check_divergence((reg_a, reg_b), shared_scopes=("app",), on_divergence="raise")
 
 
 def test_di_plugin_integration_and_merge_deduplication() -> None:

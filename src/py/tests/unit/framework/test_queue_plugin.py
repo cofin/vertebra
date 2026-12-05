@@ -54,13 +54,13 @@ async def test_queue_plugin_registers_state_dependency_and_registry(
     assert isinstance(service, QueueService)
     assert isinstance(service.backend, MemoryQueueBackend)
     assert dependency_key in app.dependencies
-    assert dependency_key in app.di_registry.providers
+    assert dependency_key in app.dependency_registry.providers
 
-    provider = app.di_registry.providers[dependency_key]
+    provider = app.dependency_registry.providers[dependency_key]
     assert isinstance(provider, Provider)
     assert provider.scope == "app"
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(dependency_key) is service
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(dependency_key) is service
     assert app.plugins.get(QueuePlugin) is plugin
 
     await app.shutdown()
@@ -83,9 +83,9 @@ async def test_queue_plugin_reuses_prebuilt_service_and_respects_existing_depend
 
     assert plugin.service is prebuilt
     assert app.state[QUEUE_SERVICE_STATE_KEY] is prebuilt
-    assert app.dependencies["queue_service"].dependency is _override_queue
-    assert app.di_registry.providers["queue_service"].dependency is _override_queue
-    with DIContext(app.di_registry, "handler", parent=app.app_di_context) as ctx:
+    assert app.dependencies["queue_service"].fn is _override_queue
+    assert app.dependency_registry.providers["queue_service"].fn is _override_queue
+    with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
         assert ctx.solve_sync("queue_service") is override_service
 
     await app.shutdown()
@@ -117,11 +117,11 @@ async def test_queue_and_email_plugin_composition_enqueues_and_drains() -> None:
     assert isinstance(queue_service, QueueService)
     assert isinstance(email_service, EmailService)
     assert email_service.queue_service is queue_service
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("queue_service") is queue_service
-    assert app.app_di_context.solve_sync(QueueService) is queue_service
-    assert app.app_di_context.solve_sync("email_service") is email_service
-    assert app.app_di_context.solve_sync(EmailService) is email_service
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("queue_service") is queue_service
+    assert app.dependency_context.solve_sync(QueueService) is queue_service
+    assert app.dependency_context.solve_sync("email_service") is email_service
+    assert app.dependency_context.solve_sync(EmailService) is email_service
     assert app.plugins.get(QueuePlugin) is queue_plugin
     assert app.plugins.get(EmailPlugin) is email_plugin
 
@@ -177,16 +177,16 @@ def test_queue_plugin_refuses_a_second_application() -> None:
     """A plugin that bound its service to one application's dependencies cannot be registered on another."""
     plugin = QueuePlugin()
     first = Vertebra(plugins=[plugin])
-    assert plugin.service.di_registry is first.di_registry
+    assert plugin.service.di_registry is first.dependency_registry
     with pytest.raises(ImproperConfigurationError, match="one plugin per application"):
         Vertebra(plugins=[plugin])
-    assert plugin.service.di_registry is first.di_registry
+    assert plugin.service.di_registry is first.dependency_registry
 
 
 def test_queue_plugin_keeps_a_caller_bound_service() -> None:
     """A QueueService the caller bound to its own registry keeps that binding."""
     owner = Vertebra()
     service = QueueService(config=QueueConfig())
-    service.bind_di(owner.di_registry, owner.app_di_context)
+    service.bind_di(owner.dependency_registry, owner.dependency_context)
     Vertebra(plugins=[QueuePlugin(queue_service=service)])
-    assert service.di_registry is owner.di_registry
+    assert service.di_registry is owner.dependency_registry

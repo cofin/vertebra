@@ -147,6 +147,7 @@ def _environment(app_dir: Path) -> dict[str, str]:
     env["VERTEBRA_SERVER_BINARY"] = str(binary_path)
     EmbeddedPythonRuntime.detect().apply(env)
     env["VERTEBRA_SHM_PROFILE"] = "compact"
+    env["VERTEBRA_PUBLIC_REALTIME"] = "1"
     env.pop("VERTEBRA_OFFLOAD_CONFIG", None)
     vtb_pkg_root = str(Path(_vtb_cli.__file__).resolve().parents[2])
     env["PYTHONPATH"] = os.pathsep.join(

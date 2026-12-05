@@ -3,18 +3,21 @@
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyTypeError};
+use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyTraceback, PyTuple};
+use pyo3::types::{PyBytes, PyList, PyString, PyTraceback, PyTuple};
 
+use vertebra_core::bridge::BatchBridge;
+use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
 use crate::asgi::{
     AppExceptionContext, BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW,
-    FlushedProtocolResponse, PreparedRawBody, collect_batch_targets, encode_py_headers_into,
-    log_app_exception,
+    FlushedProtocolResponse, PreparedRawBody, collect_batch_targets, log_app_exception,
 };
 use crate::response::{Response, extract_buffer_bytes};
+use crate::transport::{ResponseSubmitter, shm_transport_initialized, with_buffer_slice};
 use crate::wsgi::environ::{WsgiEnviron, WsgiServerConfig};
 use crate::wsgi::input::WsgiFileWrapper;
 use crate::wsgi::pool::{WsgiBatchItems, global_wsgi_executor};
@@ -24,9 +27,109 @@ struct StartResponseState {
     called: bool,
     headers_sent: bool,
     has_content_length: bool,
+    content_length: Option<usize>,
     status: u16,
     headers_raw: Vec<u8>,
     write_buf: Vec<u8>,
+}
+
+#[inline]
+fn extract_wsgi_header_component_bytes<R>(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    f: impl FnOnce(&[u8]) -> PyResult<R>,
+) -> PyResult<R> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return f(b.as_bytes());
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        if let Ok(text) = s.to_str()
+            && text.is_ascii()
+        {
+            return f(text.as_bytes());
+        }
+        // SAFETY: `py` witnesses the attached GIL and `s.as_ptr()` is a valid `PyUnicodeObject*`.
+        // `PyUnicode_AsLatin1String` returns a fresh owned `PyBytes*` or NULL with
+        // `UnicodeEncodeError` set when any code point exceeds `U+00FF`.
+        let encoded = unsafe {
+            let ptr = ffi::PyUnicode_AsLatin1String(s.as_ptr());
+            Bound::from_owned_ptr_or_err(py, ptr)?
+        };
+        let py_bytes = encoded.cast::<PyBytes>()?;
+        return f(py_bytes.as_bytes());
+    }
+    with_buffer_slice(py, obj, f)
+}
+
+#[inline]
+fn encode_wsgi_header_pair(
+    py: Python<'_>,
+    pair: &Bound<'_, PyAny>,
+    out: &mut Vec<u8>,
+    has_content_length: &mut bool,
+    content_length: &mut Option<usize>,
+) -> PyResult<()> {
+    let (k, v) = if let Ok(tup) = pair.cast::<PyTuple>() {
+        if tup.len() != 2 {
+            return Err(PyTypeError::new_err("header pair must have 2 elements"));
+        }
+        (tup.get_item(0)?, tup.get_item(1)?)
+    } else if let Ok(lst) = pair.cast::<PyList>() {
+        if lst.len() != 2 {
+            return Err(PyTypeError::new_err("header pair must have 2 elements"));
+        }
+        (lst.get_item(0)?, lst.get_item(1)?)
+    } else {
+        (pair.get_item(0)?, pair.get_item(1)?)
+    };
+    extract_wsgi_header_component_bytes(py, &k, |kb| {
+        let is_cl = kb.eq_ignore_ascii_case(b"content-length");
+        extract_wsgi_header_component_bytes(py, &v, |vb| {
+            if is_cl {
+                *has_content_length = true;
+                *content_length = std::str::from_utf8(vb)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok());
+            }
+            push_compact_pair(out, kb, vb);
+            Ok(())
+        })
+    })
+}
+
+fn encode_wsgi_headers_into(
+    py: Python<'_>,
+    headers_obj: &Bound<'_, PyAny>,
+    out: &mut Vec<u8>,
+    has_content_length: &mut bool,
+    content_length: &mut Option<usize>,
+) -> PyResult<()> {
+    if headers_obj.is_none() {
+        return Ok(());
+    }
+    if let Ok(list) = headers_obj.cast::<PyList>() {
+        if out.capacity() == 0 && !list.is_empty() {
+            out.reserve(list.len() * 32);
+        }
+        for item in list.iter() {
+            encode_wsgi_header_pair(py, &item, out, has_content_length, content_length)?;
+        }
+        return Ok(());
+    }
+    if let Ok(tup) = headers_obj.cast::<PyTuple>() {
+        if out.capacity() == 0 && !tup.is_empty() {
+            out.reserve(tup.len() * 32);
+        }
+        for item in tup.iter() {
+            encode_wsgi_header_pair(py, &item, out, has_content_length, content_length)?;
+        }
+        return Ok(());
+    }
+    for item in headers_obj.try_iter()? {
+        let item = item?;
+        encode_wsgi_header_pair(py, &item, out, has_content_length, content_length)?;
+    }
+    Ok(())
 }
 
 #[cfg_attr(
@@ -103,7 +206,14 @@ impl WsgiStartResponse {
 
         let mut headers_raw = Vec::new();
         let mut has_content_length = false;
-        encode_py_headers_into(py, headers_obj, &mut headers_raw, &mut has_content_length)?;
+        let mut content_length = None;
+        encode_wsgi_headers_into(
+            py,
+            headers_obj,
+            &mut headers_raw,
+            &mut has_content_length,
+            &mut content_length,
+        )?;
 
         let this = slf.borrow();
         let mut st = this
@@ -114,6 +224,7 @@ impl WsgiStartResponse {
         st.status = status_code;
         st.headers_raw = headers_raw;
         st.has_content_length = has_content_length;
+        st.content_length = content_length;
         drop(st);
         drop(this);
 
@@ -131,9 +242,9 @@ impl WsgiStartResponse {
                     "WSGI write() called before start_response",
                 ));
             }
-            st.headers_sent = true;
             let slice = b.as_bytes();
             if !slice.is_empty() {
+                st.headers_sent = true;
                 st.write_buf.extend_from_slice(slice);
             }
             return Ok(());
@@ -148,8 +259,8 @@ impl WsgiStartResponse {
                 "WSGI write() called before start_response",
             ));
         }
-        st.headers_sent = true;
         if !extracted.is_empty() {
+            st.headers_sent = true;
             st.write_buf.extend_from_slice(&extracted);
         }
         Ok(())
@@ -170,8 +281,15 @@ impl WsgiStartResponse {
         }
         let mut headers_raw = Vec::new();
         let mut has_content_length = false;
+        let mut content_length = None;
         if let Some(hdrs) = headers {
-            encode_py_headers_into(py, hdrs, &mut headers_raw, &mut has_content_length)?;
+            encode_wsgi_headers_into(
+                py,
+                hdrs,
+                &mut headers_raw,
+                &mut has_content_length,
+                &mut content_length,
+            )?;
         }
         let mut st = self
             .state
@@ -186,6 +304,7 @@ impl WsgiStartResponse {
         st.status = status;
         st.headers_raw = headers_raw;
         st.has_content_length = has_content_length;
+        st.content_length = content_length;
         drop(st);
 
         let body_bytes: Bound<'py, PyBytes> = match body {
@@ -204,241 +323,157 @@ impl WsgiStartResponse {
 }
 
 #[inline]
-fn append_chunk_bytes(py: Python<'_>, chunk: &Bound<'_, PyAny>, out: &mut Vec<u8>) -> PyResult<()> {
+fn append_chunk_bytes(
+    py: Python<'_>,
+    chunk: &Bound<'_, PyAny>,
+    out: &mut Vec<u8>,
+) -> PyResult<bool> {
     if let Ok(b) = chunk.cast::<PyBytes>() {
         let slice = b.as_bytes();
         if !slice.is_empty() {
             out.extend_from_slice(slice);
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     let extracted = extract_buffer_bytes(py, chunk)?;
     if !extracted.is_empty() {
         out.extend_from_slice(&extracted);
+        return Ok(true);
     }
+    Ok(false)
+}
+
+#[inline]
+fn can_stream_wsgi() -> bool {
+    shm_transport_initialized() || BatchBridge::get().is_some_and(BatchBridge::has_stream_sink)
+}
+
+#[inline]
+fn close_wsgi_iterable(py: Python<'_>, result_iter: &Bound<'_, PyAny>) {
+    if let Ok(true) = result_iter.hasattr(pyo3::intern!(py, "close")) {
+        let _ = result_iter.call_method0(pyo3::intern!(py, "close"));
+    }
+}
+
+enum CapturedChunk {
+    PyBytes(Py<PyBytes>),
+    Owned(Vec<u8>),
+}
+
+impl CapturedChunk {
+    #[inline]
+    fn from_py(py: Python<'_>, chunk: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        if let Ok(py_b) = chunk.cast_exact::<PyBytes>() {
+            if py_b.as_bytes().is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(Self::PyBytes(py_b.clone().unbind())));
+        }
+        let extracted = extract_buffer_bytes(py, chunk)?;
+        if extracted.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self::Owned(extracted.to_vec())))
+    }
+
+    #[inline]
+    fn as_slice<'a>(&'a self, py: Python<'a>) -> &'a [u8] {
+        match self {
+            Self::PyBytes(b) => b.bind(py).as_bytes(),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn into_prepared(self) -> PreparedRawBody {
+        match self {
+            Self::PyBytes(b) => PreparedRawBody::PyBytes(b),
+            Self::Owned(v) => PreparedRawBody::Owned(v),
+        }
+    }
+}
+
+enum WsgiRunOutcome {
+    Unary(FlushedProtocolResponse),
+    Streamed,
+    StreamFailed(PyErr),
+}
+
+fn mark_headers_sent_on_non_empty(
+    py: Python<'_>,
+    start_resp: &Py<WsgiStartResponse>,
+) -> PyResult<()> {
+    let start_ref = start_resp.borrow(py);
+    let mut st = start_ref
+        .state
+        .lock()
+        .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+    if !st.called {
+        return Err(PyRuntimeError::new_err(
+            "WSGI application yielded body bytes before calling start_response",
+        ));
+    }
+    st.headers_sent = true;
     Ok(())
 }
 
-fn execute_wsgi_into_raw(
+fn take_stream_start_frame(
     py: Python<'_>,
-    app: &Bound<'_, PyAny>,
-    environ: Py<WsgiEnviron>,
+    start_resp: &Py<WsgiStartResponse>,
+    first_slice: &[u8],
+) -> PyResult<(u16, Vec<u8>, Vec<u8>)> {
+    let start_ref = start_resp.borrow(py);
+    let mut st = start_ref
+        .state
+        .lock()
+        .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+    if !st.called {
+        return Err(PyRuntimeError::new_err(
+            "WSGI application yielded body bytes before calling start_response",
+        ));
+    }
+    st.headers_sent = true;
+    let status = st.status;
+    let headers_raw = std::mem::take(&mut st.headers_raw);
+    let body = if st.write_buf.is_empty() {
+        first_slice.to_vec()
+    } else {
+        let mut combined = std::mem::take(&mut st.write_buf);
+        combined.extend_from_slice(first_slice);
+        combined
+    };
+    Ok((status, headers_raw, body))
+}
+
+fn flush_wsgi_stream_chunk(
+    py: Python<'_>,
+    request_id: u64,
+    status: u16,
+    flags: u16,
+    headers_raw: &[u8],
+    body: &[u8],
+) -> PyResult<bool> {
+    match ResponseSubmitter::submit_stream_frame_inner(
+        py,
+        request_id,
+        status,
+        flags,
+        headers_raw,
+        body,
+    ) {
+        Ok(()) => Ok(true),
+        Err(err) if err.is_instance_of::<PyConnectionResetError>(py) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn collect_exact_single_bytes(
+    py: Python<'_>,
     start_resp: &Py<WsgiStartResponse>,
     request_id: u64,
+    py_b: &Bound<'_, PyBytes>,
 ) -> PyResult<FlushedProtocolResponse> {
-    let result_iter = app.call1((environ, start_resp.clone_ref(py)))?;
-
-    if let Ok(list) = result_iter.cast::<PyList>() {
-        if list.len() == 1 {
-            let first = list.get_item(0)?;
-            if let Ok(py_b) = first.cast::<PyBytes>() {
-                let start_ref = start_resp.borrow(py);
-                let mut st = start_ref
-                    .state
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-                if !st.called {
-                    return Err(PyRuntimeError::new_err(
-                        "WSGI application returned without calling start_response",
-                    ));
-                }
-                st.headers_sent = true;
-                if st.write_buf.is_empty() {
-                    return Ok(FlushedProtocolResponse {
-                        request_id,
-                        status: st.status,
-                        headers_raw: std::mem::take(&mut st.headers_raw),
-                        body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
-                    });
-                }
-                let mut body_buf = std::mem::take(&mut st.write_buf);
-                body_buf.extend_from_slice(py_b.as_bytes());
-                return Ok(FlushedProtocolResponse {
-                    request_id,
-                    status: st.status,
-                    headers_raw: std::mem::take(&mut st.headers_raw),
-                    body: PreparedRawBody::Owned(body_buf),
-                });
-            }
-        }
-        let mut body_buf = {
-            let start_ref = start_resp.borrow(py);
-            let mut st = start_ref
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-            if !st.called {
-                return Err(PyRuntimeError::new_err(
-                    "WSGI application returned without calling start_response",
-                ));
-            }
-            st.headers_sent = true;
-            std::mem::take(&mut st.write_buf)
-        };
-        for item in list.iter() {
-            append_chunk_bytes(py, &item, &mut body_buf)?;
-        }
-        let start_ref = start_resp.borrow(py);
-        let mut st = start_ref
-            .state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
-            body: if body_buf.is_empty() {
-                PreparedRawBody::Empty
-            } else {
-                PreparedRawBody::Owned(body_buf)
-            },
-        });
-    }
-
-    if let Ok(tup) = result_iter.cast::<PyTuple>() {
-        if tup.len() == 1 {
-            let first = tup.get_item(0)?;
-            if let Ok(py_b) = first.cast::<PyBytes>() {
-                let start_ref = start_resp.borrow(py);
-                let mut st = start_ref
-                    .state
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-                if !st.called {
-                    return Err(PyRuntimeError::new_err(
-                        "WSGI application returned without calling start_response",
-                    ));
-                }
-                st.headers_sent = true;
-                if st.write_buf.is_empty() {
-                    return Ok(FlushedProtocolResponse {
-                        request_id,
-                        status: st.status,
-                        headers_raw: std::mem::take(&mut st.headers_raw),
-                        body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
-                    });
-                }
-                let mut body_buf = std::mem::take(&mut st.write_buf);
-                body_buf.extend_from_slice(py_b.as_bytes());
-                return Ok(FlushedProtocolResponse {
-                    request_id,
-                    status: st.status,
-                    headers_raw: std::mem::take(&mut st.headers_raw),
-                    body: PreparedRawBody::Owned(body_buf),
-                });
-            }
-        }
-        let mut body_buf = {
-            let start_ref = start_resp.borrow(py);
-            let mut st = start_ref
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-            if !st.called {
-                return Err(PyRuntimeError::new_err(
-                    "WSGI application returned without calling start_response",
-                ));
-            }
-            st.headers_sent = true;
-            std::mem::take(&mut st.write_buf)
-        };
-        for item in tup.iter() {
-            append_chunk_bytes(py, &item, &mut body_buf)?;
-        }
-        let start_ref = start_resp.borrow(py);
-        let mut st = start_ref
-            .state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
-            body: if body_buf.is_empty() {
-                PreparedRawBody::Empty
-            } else {
-                PreparedRawBody::Owned(body_buf)
-            },
-        });
-    }
-
-    if let Ok(wrapper) = result_iter.cast::<WsgiFileWrapper>() {
-        let wrapper_ref = wrapper.borrow();
-        let is_file_path = wrapper_ref.path().is_some();
-        let mut body_buf: Vec<u8> = if let Some(ref file_path) = wrapper_ref.path() {
-            let path_clone = file_path.clone();
-            py.detach(|| std::fs::read(&path_clone)).map_err(|e| {
-                PyRuntimeError::new_err(format!("failed to read file {path_clone}: {e}"))
-            })?
-        } else {
-            let mut chunks = Vec::new();
-            for item in result_iter.try_iter()? {
-                let chunk = item?;
-                append_chunk_bytes(py, &chunk, &mut chunks)?;
-            }
-            chunks
-        };
-        let _ = wrapper_ref.close(py);
-        let start_ref = start_resp.borrow(py);
-        let mut st = start_ref
-            .state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-        if !st.called {
-            return Err(PyRuntimeError::new_err(
-                "WSGI application returned without calling start_response",
-            ));
-        }
-        if !st.write_buf.is_empty() {
-            let mut combined = std::mem::take(&mut st.write_buf);
-            combined.extend_from_slice(&body_buf);
-            body_buf = combined;
-        }
-        if is_file_path && !st.has_content_length {
-            let len_str = body_buf.len().to_string();
-            push_compact_pair(&mut st.headers_raw, b"content-length", len_str.as_bytes());
-            st.has_content_length = true;
-        }
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: st.status,
-            headers_raw: std::mem::take(&mut st.headers_raw),
-            body: PreparedRawBody::Owned(body_buf),
-        });
-    }
-
-    let mut body_buf: Vec<u8> = Vec::new();
-    let iter_res: PyResult<()> = (|| {
-        let py_iter = result_iter.try_iter()?;
-        for item in py_iter {
-            let chunk = item?;
-            {
-                let start_ref = start_resp.borrow(py);
-                let mut st = start_ref
-                    .state
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
-                if !st.called {
-                    return Err(PyRuntimeError::new_err(
-                        "WSGI application yielded body bytes before calling start_response",
-                    ));
-                }
-                st.headers_sent = true;
-                if !st.write_buf.is_empty() {
-                    body_buf.extend_from_slice(&st.write_buf);
-                    st.write_buf.clear();
-                }
-            }
-            append_chunk_bytes(py, &chunk, &mut body_buf)?;
-        }
-        Ok(())
-    })();
-
-    if result_iter.hasattr(pyo3::intern!(py, "close"))? {
-        let _ = result_iter.call_method0(pyo3::intern!(py, "close"));
-    }
-    iter_res?;
-
     let start_ref = start_resp.borrow(py);
     let mut st = start_ref
         .state
@@ -449,12 +484,54 @@ fn execute_wsgi_into_raw(
             "WSGI application returned without calling start_response",
         ));
     }
+    let slice = py_b.as_bytes();
+    if !slice.is_empty() {
+        st.headers_sent = true;
+    }
+    if st.write_buf.is_empty() {
+        return Ok(FlushedProtocolResponse {
+            request_id,
+            status: st.status,
+            headers_raw: std::mem::take(&mut st.headers_raw),
+            body: if slice.is_empty() {
+                PreparedRawBody::Empty
+            } else {
+                PreparedRawBody::PyBytes(py_b.clone().unbind())
+            },
+        });
+    }
+    let mut body_buf = std::mem::take(&mut st.write_buf);
+    if !slice.is_empty() {
+        body_buf.extend_from_slice(slice);
+    }
+    Ok(FlushedProtocolResponse {
+        request_id,
+        status: st.status,
+        headers_raw: std::mem::take(&mut st.headers_raw),
+        body: PreparedRawBody::Owned(body_buf),
+    })
+}
+
+fn finalize_exact_sequence(
+    py: Python<'_>,
+    start_resp: &Py<WsgiStartResponse>,
+    request_id: u64,
+    mut body_buf: Vec<u8>,
+    saw_non_empty: bool,
+) -> PyResult<FlushedProtocolResponse> {
+    let start_ref = start_resp.borrow(py);
+    let mut st = start_ref
+        .state
+        .lock()
+        .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+    if saw_non_empty {
+        st.headers_sent = true;
+    }
     if !st.write_buf.is_empty() {
         let mut combined = std::mem::take(&mut st.write_buf);
         combined.extend_from_slice(&body_buf);
         body_buf = combined;
     }
-
     Ok(FlushedProtocolResponse {
         request_id,
         status: st.status,
@@ -467,6 +544,383 @@ fn execute_wsgi_into_raw(
     })
 }
 
+fn execute_wsgi_into_raw(
+    py: Python<'_>,
+    app: &Bound<'_, PyAny>,
+    environ: Py<WsgiEnviron>,
+    start_resp: &Py<WsgiStartResponse>,
+    request_id: u64,
+    allow_stream: bool,
+) -> PyResult<WsgiRunOutcome> {
+    let result_iter = app.call1((environ, start_resp.clone_ref(py)))?;
+
+    if let Ok(list) = result_iter.cast_exact::<PyList>() {
+        if list.len() == 1 {
+            let first = list.get_item(0)?;
+            if let Ok(py_b) = first.cast_exact::<PyBytes>() {
+                return Ok(WsgiRunOutcome::Unary(collect_exact_single_bytes(
+                    py, start_resp, request_id, py_b,
+                )?));
+            }
+        }
+        let mut body_buf = {
+            let start_ref = start_resp.borrow(py);
+            let mut st = start_ref
+                .state
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+            if !st.called {
+                return Err(PyRuntimeError::new_err(
+                    "WSGI application returned without calling start_response",
+                ));
+            }
+            std::mem::take(&mut st.write_buf)
+        };
+        let mut saw_non_empty = false;
+        for item in list.iter() {
+            if append_chunk_bytes(py, &item, &mut body_buf)? {
+                saw_non_empty = true;
+            }
+        }
+        return Ok(WsgiRunOutcome::Unary(finalize_exact_sequence(
+            py,
+            start_resp,
+            request_id,
+            body_buf,
+            saw_non_empty,
+        )?));
+    }
+
+    if let Ok(tup) = result_iter.cast_exact::<PyTuple>() {
+        if tup.len() == 1 {
+            let first = tup.get_item(0)?;
+            if let Ok(py_b) = first.cast_exact::<PyBytes>() {
+                return Ok(WsgiRunOutcome::Unary(collect_exact_single_bytes(
+                    py, start_resp, request_id, py_b,
+                )?));
+            }
+        }
+        let mut body_buf = {
+            let start_ref = start_resp.borrow(py);
+            let mut st = start_ref
+                .state
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+            if !st.called {
+                return Err(PyRuntimeError::new_err(
+                    "WSGI application returned without calling start_response",
+                ));
+            }
+            std::mem::take(&mut st.write_buf)
+        };
+        let mut saw_non_empty = false;
+        for item in tup.iter() {
+            if append_chunk_bytes(py, &item, &mut body_buf)? {
+                saw_non_empty = true;
+            }
+        }
+        return Ok(WsgiRunOutcome::Unary(finalize_exact_sequence(
+            py,
+            start_resp,
+            request_id,
+            body_buf,
+            saw_non_empty,
+        )?));
+    }
+
+    if let Ok(wrapper) = result_iter.cast::<WsgiFileWrapper>() {
+        let wrapper_ref = wrapper.borrow();
+        let is_file_path = wrapper_ref.path().is_some();
+        let content_length = {
+            let start_ref = start_resp.borrow(py);
+            let st = start_ref
+                .state
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+            if !st.called {
+                drop(st);
+                drop(start_ref);
+                let _ = wrapper_ref.close(py);
+                return Err(PyRuntimeError::new_err(
+                    "WSGI application returned without calling start_response",
+                ));
+            }
+            st.content_length
+        };
+        let read_res = wrapper_ref.read_remaining_bytes(py, content_length);
+        let _ = wrapper_ref.close(py);
+        let mut body_buf = read_res?;
+        let start_ref = start_resp.borrow(py);
+        let mut st = start_ref
+            .state
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+        if !body_buf.is_empty() {
+            st.headers_sent = true;
+        }
+        if !st.write_buf.is_empty() {
+            let mut combined = std::mem::take(&mut st.write_buf);
+            combined.extend_from_slice(&body_buf);
+            body_buf = combined;
+        }
+        if is_file_path && !st.has_content_length {
+            let len_str = body_buf.len().to_string();
+            push_compact_pair(&mut st.headers_raw, b"content-length", len_str.as_bytes());
+            st.has_content_length = true;
+        }
+        return Ok(WsgiRunOutcome::Unary(FlushedProtocolResponse {
+            request_id,
+            status: st.status,
+            headers_raw: std::mem::take(&mut st.headers_raw),
+            body: if body_buf.is_empty() {
+                PreparedRawBody::Empty
+            } else {
+                PreparedRawBody::Owned(body_buf)
+            },
+        }));
+    }
+
+    let stream_enabled = allow_stream && can_stream_wsgi();
+    let mut stream_started = false;
+    let mut stream_status = 200u16;
+    let mut peer_closed = false;
+    let mut single_chunk: Option<CapturedChunk> = None;
+    let mut body_buf: Vec<u8> = Vec::new();
+
+    let iter_res: PyResult<()> = (|| {
+        let mut py_iter = result_iter.try_iter()?;
+        // SAFETY: `py` witnesses the attached GIL and `py_iter.as_ptr()` is a live `PyObject*`.
+        let is_generator = unsafe { ffi::PyGen_Check(py_iter.as_ptr()) != 0 };
+
+        if stream_enabled && is_generator {
+            for item in py_iter {
+                let chunk_obj = item?;
+                let Some(captured) = CapturedChunk::from_py(py, &chunk_obj)? else {
+                    continue;
+                };
+                if !stream_started {
+                    let (status, headers_raw, first_body) =
+                        take_stream_start_frame(py, start_resp, captured.as_slice(py))?;
+                    stream_status = status;
+                    stream_started = true;
+                    if !flush_wsgi_stream_chunk(
+                        py,
+                        request_id,
+                        status,
+                        FLAG_STREAMING | FLAG_HEADERS_SENT,
+                        &headers_raw,
+                        &first_body,
+                    )? {
+                        peer_closed = true;
+                        break;
+                    }
+                } else {
+                    let extra_write = {
+                        let start_ref = start_resp.borrow(py);
+                        let mut st = start_ref
+                            .state
+                            .lock()
+                            .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+                        if st.write_buf.is_empty() {
+                            None
+                        } else {
+                            let mut combined = std::mem::take(&mut st.write_buf);
+                            combined.extend_from_slice(captured.as_slice(py));
+                            Some(combined)
+                        }
+                    };
+                    let slice = extra_write
+                        .as_deref()
+                        .unwrap_or_else(|| captured.as_slice(py));
+                    if !flush_wsgi_stream_chunk(
+                        py,
+                        request_id,
+                        stream_status,
+                        FLAG_STREAMING,
+                        b"",
+                        slice,
+                    )? {
+                        peer_closed = true;
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let first = loop {
+            match py_iter.next() {
+                Some(item) => {
+                    let chunk_obj = item?;
+                    if let Some(captured) = CapturedChunk::from_py(py, &chunk_obj)? {
+                        mark_headers_sent_on_non_empty(py, start_resp)?;
+                        break captured;
+                    }
+                }
+                None => return Ok(()),
+            }
+        };
+
+        let second = loop {
+            match py_iter.next() {
+                Some(item) => {
+                    let chunk_obj = item?;
+                    if let Some(captured) = CapturedChunk::from_py(py, &chunk_obj)? {
+                        break Some(captured);
+                    }
+                }
+                None => break None,
+            }
+        };
+
+        let Some(second_chunk) = second else {
+            single_chunk = Some(first);
+            return Ok(());
+        };
+
+        if stream_enabled {
+            let (status, headers_raw, first_body) =
+                take_stream_start_frame(py, start_resp, first.as_slice(py))?;
+            stream_status = status;
+            stream_started = true;
+            if !flush_wsgi_stream_chunk(
+                py,
+                request_id,
+                status,
+                FLAG_STREAMING | FLAG_HEADERS_SENT,
+                &headers_raw,
+                &first_body,
+            )? {
+                peer_closed = true;
+                return Ok(());
+            }
+            if !flush_wsgi_stream_chunk(
+                py,
+                request_id,
+                stream_status,
+                FLAG_STREAMING,
+                b"",
+                second_chunk.as_slice(py),
+            )? {
+                peer_closed = true;
+                return Ok(());
+            }
+            for item in py_iter {
+                let chunk_obj = item?;
+                let Some(captured) = CapturedChunk::from_py(py, &chunk_obj)? else {
+                    continue;
+                };
+                if !flush_wsgi_stream_chunk(
+                    py,
+                    request_id,
+                    stream_status,
+                    FLAG_STREAMING,
+                    b"",
+                    captured.as_slice(py),
+                )? {
+                    peer_closed = true;
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        {
+            let start_ref = start_resp.borrow(py);
+            let mut st = start_ref
+                .state
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+            if !st.write_buf.is_empty() {
+                body_buf.extend_from_slice(&st.write_buf);
+                st.write_buf.clear();
+            }
+        }
+        body_buf.extend_from_slice(first.as_slice(py));
+        body_buf.extend_from_slice(second_chunk.as_slice(py));
+        for item in py_iter {
+            let chunk_obj = item?;
+            append_chunk_bytes(py, &chunk_obj, &mut body_buf)?;
+        }
+        Ok(())
+    })();
+
+    close_wsgi_iterable(py, &result_iter);
+
+    if let Err(err) = iter_res {
+        if stream_started && !peer_closed {
+            let _ = ResponseSubmitter::submit_stream_frame_inner(
+                py,
+                request_id,
+                stream_status,
+                FLAG_STREAMING | FLAG_ERROR,
+                b"",
+                b"",
+            );
+            return Ok(WsgiRunOutcome::StreamFailed(err));
+        }
+        return Err(err);
+    }
+
+    if stream_started {
+        if !peer_closed {
+            let _ = flush_wsgi_stream_chunk(
+                py,
+                request_id,
+                stream_status,
+                FLAG_STREAMING | FLAG_FINAL,
+                b"",
+                b"",
+            )?;
+        }
+        return Ok(WsgiRunOutcome::Streamed);
+    }
+
+    let start_ref = start_resp.borrow(py);
+    let mut st = start_ref
+        .state
+        .lock()
+        .map_err(|_| PyRuntimeError::new_err("start_response lock poisoned"))?;
+    if !st.called {
+        return Err(PyRuntimeError::new_err(
+            "WSGI application returned without calling start_response",
+        ));
+    }
+
+    if let Some(only) = single_chunk {
+        let body = if st.write_buf.is_empty() {
+            only.into_prepared()
+        } else {
+            let mut combined = std::mem::take(&mut st.write_buf);
+            combined.extend_from_slice(only.as_slice(py));
+            PreparedRawBody::Owned(combined)
+        };
+        return Ok(WsgiRunOutcome::Unary(FlushedProtocolResponse {
+            request_id,
+            status: st.status,
+            headers_raw: std::mem::take(&mut st.headers_raw),
+            body,
+        }));
+    }
+
+    if !st.write_buf.is_empty() {
+        let mut combined = std::mem::take(&mut st.write_buf);
+        combined.extend_from_slice(&body_buf);
+        body_buf = combined;
+    }
+
+    Ok(WsgiRunOutcome::Unary(FlushedProtocolResponse {
+        request_id,
+        status: st.status,
+        headers_raw: std::mem::take(&mut st.headers_raw),
+        body: if body_buf.is_empty() {
+            PreparedRawBody::Empty
+        } else {
+            PreparedRawBody::Owned(body_buf)
+        },
+    }))
+}
+
 /// Invoke a PEP 3333 WSGI application callable in Rust and construct a native `Response`.
 #[pyfunction]
 #[pyo3(name = "run_wsgi_callable", signature = (app, environ, request_id=0))]
@@ -477,7 +931,12 @@ pub fn run_wsgi_callable(
     request_id: u64,
 ) -> PyResult<Response> {
     let start_resp = Py::new(py, WsgiStartResponse::default())?;
-    let flushed = execute_wsgi_into_raw(py, app, environ, &start_resp, request_id)?;
+    let flushed = match execute_wsgi_into_raw(py, app, environ, &start_resp, request_id, false)? {
+        WsgiRunOutcome::Unary(resp) => resp,
+        WsgiRunOutcome::Streamed | WsgiRunOutcome::StreamFailed(_) => {
+            unreachable!("run_wsgi_callable disables streaming")
+        }
+    };
     let body = match flushed.body {
         PreparedRawBody::Empty => Bytes::new(),
         PreparedRawBody::PyBytes(py_b) => Bytes::copy_from_slice(py_b.bind(py).as_bytes()),
@@ -499,15 +958,29 @@ pub(super) fn execute_single_wsgi_item(
     index: usize,
     config: Arc<WsgiServerConfig>,
     request_id: u64,
-) -> FlushedProtocolResponse {
+) -> Option<FlushedProtocolResponse> {
     let error_snapshot = Arc::clone(&snapshot);
-    let result = (|| -> PyResult<FlushedProtocolResponse> {
+    let result = (|| -> PyResult<WsgiRunOutcome> {
         let environ = Py::new(py, WsgiEnviron::with_config(snapshot, index, config))?;
         let start_resp = Py::new(py, WsgiStartResponse::default())?;
-        execute_wsgi_into_raw(py, app, environ, &start_resp, request_id)
+        execute_wsgi_into_raw(py, app, environ, &start_resp, request_id, true)
     })();
     match result {
-        Ok(flushed) => flushed,
+        Ok(WsgiRunOutcome::Unary(flushed)) => Some(flushed),
+        Ok(WsgiRunOutcome::Streamed) => None,
+        Ok(WsgiRunOutcome::StreamFailed(err)) => {
+            log_app_exception(
+                py,
+                "WSGI",
+                &err,
+                AppExceptionContext {
+                    method: Some(error_snapshot.node(index).method_name()),
+                    path: Some(error_snapshot.path(index)),
+                    request_id: Some(request_id),
+                },
+            );
+            None
+        }
         Err(err) => {
             log_app_exception(
                 py,
@@ -519,12 +992,12 @@ pub(super) fn execute_single_wsgi_item(
                     request_id: Some(request_id),
                 },
             );
-            FlushedProtocolResponse {
+            Some(FlushedProtocolResponse {
                 request_id,
                 status: 500,
                 headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
                 body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
-            }
+            })
         }
     }
 }

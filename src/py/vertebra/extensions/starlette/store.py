@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import OrderedDict
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Self
 
@@ -27,7 +28,7 @@ __all__ = (
 class CacheStore:
     """TTL cache store delegating local entries to neutral vertebra.cache with optional Valkey/Redis drivers."""
 
-    __slots__ = ("_async_driver", "_entries", "_key_prefix", "_sync_cache", "_sync_driver")
+    __slots__ = ("_async_driver", "_entries", "_key_prefix", "_max_entries", "_sync_cache", "_sync_driver")
 
     def __init__(
         self,
@@ -36,14 +37,19 @@ class CacheStore:
         sync_driver: SyncValkeyDriver | SyncRedisDriver | None = None,
         key_prefix: str = "vertebra",
         url: str | None = None,
+        max_entries: int = 4096,
     ) -> None:
         """Initialize store with optional Valkey/Redis backing drivers or neutral cache URL."""
+        if max_entries < 1:
+            msg = "max_entries must be at least 1"
+            raise ValueError(msg)
         self._key_prefix = validate_identifier(key_prefix, "key_prefix", allow_hyphens=True)
-        self._entries: dict[str, tuple[bytes, float | None]] = {}
+        self._max_entries = max_entries
+        self._entries: OrderedDict[str, tuple[bytes, float | None]] = OrderedDict()
         self._async_driver = async_driver
         self._sync_driver = sync_driver
         self._sync_cache: SyncCacheStore | None = (
-            SyncCacheStore(url or "memory://", key_prefix=f"{self._key_prefix}:")
+            SyncCacheStore(url or "memory://", capacity=max_entries, key_prefix=f"{self._key_prefix}:")
             if async_driver is None and sync_driver is None
             else None
         )
@@ -55,8 +61,9 @@ class CacheStore:
         cls,
         config_or_url: ValkeyConfig | str,
         *,
-        include_sync: bool = True,
+        include_sync: bool = False,
         key_prefix: str = "vertebra",
+        max_entries: int = 4096,
     ) -> Self:
         """Create a CacheStore backed by Valkey with RESP3 client-side invalidation tracking."""
         cfg = ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
@@ -64,6 +71,7 @@ class CacheStore:
             async_driver=AsyncValkeyDriver(cfg),
             sync_driver=SyncValkeyDriver(cfg) if include_sync else None,
             key_prefix=key_prefix,
+            max_entries=max_entries,
         )
 
     @classmethod
@@ -71,8 +79,9 @@ class CacheStore:
         cls,
         config_or_url: RedisConfig | str,
         *,
-        include_sync: bool = True,
+        include_sync: bool = False,
         key_prefix: str = "vertebra",
+        max_entries: int = 4096,
     ) -> Self:
         """Create a CacheStore backed by Redis."""
         cfg = RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
@@ -80,6 +89,7 @@ class CacheStore:
             async_driver=AsyncRedisDriver(cfg),
             sync_driver=SyncRedisDriver(cfg) if include_sync else None,
             key_prefix=key_prefix,
+            max_entries=max_entries,
         )
 
     @property
@@ -95,7 +105,18 @@ class CacheStore:
         entry = self._entries.get(full_key)
         if entry is None:
             if self._sync_driver is not None:
-                return self._sync_driver.get(full_key)
+                remote = self._sync_driver.get(full_key)
+                if remote is not None and renew_for is not None:
+                    ttl_ms = self._ttl_milliseconds(renew_for)
+                    ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+                    self._put_local(full_key, remote, None if ttl_s is None else time.monotonic() + ttl_s)
+                    if ttl_ms is not None:
+                        pexpire = getattr(self._sync_driver, "pexpire", None)
+                        if callable(pexpire):
+                            pexpire(full_key, ttl_ms)
+                        else:
+                            self._sync_driver.set(full_key, remote, px=ttl_ms)
+                return remote
             return None
         value, expires_at = entry
         now = time.monotonic()
@@ -104,11 +125,19 @@ class CacheStore:
             if self._sync_cache is not None:
                 self._sync_cache.delete(key)
             return None
+        self._entries.move_to_end(full_key)
         if renew_for is not None:
-            ttl_s = renew_for.total_seconds() if isinstance(renew_for, timedelta) else float(renew_for)
-            self._entries[full_key] = (value, now + ttl_s)
+            ttl_ms = self._ttl_milliseconds(renew_for)
+            ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+            self._put_local(full_key, value, None if ttl_s is None else now + ttl_s)
             if self._sync_cache is not None:
                 self._sync_cache.set(key, value, ttl=ttl_s)
+            if self._sync_driver is not None and ttl_ms is not None:
+                pexpire = getattr(self._sync_driver, "pexpire", None)
+                if callable(pexpire):
+                    pexpire(full_key, ttl_ms)
+                else:
+                    self._sync_driver.set(full_key, value, px=ttl_ms)
         return value
 
     def set_sync(
@@ -123,7 +152,7 @@ class CacheStore:
         ttl_ms = self._ttl_milliseconds(expires_in)
         ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
         expires_at = None if ttl_s is None else time.monotonic() + ttl_s
-        self._entries[full_key] = (raw, expires_at)
+        self._put_local(full_key, raw, expires_at)
         if self._sync_cache is not None:
             self._sync_cache.set(key, raw, ttl=ttl_s)
         if self._sync_driver is not None:
@@ -146,7 +175,19 @@ class CacheStore:
         entry = self._entries.get(full_key)
         if entry is None:
             if self._async_driver is not None:
-                return await self._async_driver.get(full_key)
+                remote = await self._async_driver.get(full_key)
+                if remote is not None and renew_for is not None:
+                    ttl_ms = self._ttl_milliseconds(renew_for)
+                    ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+                    self._put_local(full_key, remote, None if ttl_s is None else time.monotonic() + ttl_s)
+                    if ttl_ms is not None:
+                        pexpire: Any = getattr(self._async_driver, "pexpire", None)
+                        if callable(pexpire):
+                            pexpire_res: Any = pexpire(full_key, ttl_ms)
+                            await pexpire_res
+                        else:
+                            await self._async_driver.set(full_key, remote, px=ttl_ms)
+                return remote
             return None
         value, expires_at = entry
         now = time.monotonic()
@@ -155,11 +196,20 @@ class CacheStore:
             if self._sync_cache is not None:
                 self._sync_cache.delete(key)
             return None
+        self._entries.move_to_end(full_key)
         if renew_for is not None:
-            ttl_s = renew_for.total_seconds() if isinstance(renew_for, timedelta) else float(renew_for)
-            self._entries[full_key] = (value, now + ttl_s)
+            ttl_ms = self._ttl_milliseconds(renew_for)
+            ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+            self._put_local(full_key, value, None if ttl_s is None else now + ttl_s)
             if self._sync_cache is not None:
                 self._sync_cache.set(key, value, ttl=ttl_s)
+            if self._async_driver is not None and ttl_ms is not None:
+                pexpire_local: Any = getattr(self._async_driver, "pexpire", None)
+                if callable(pexpire_local):
+                    pexpire_local_res: Any = pexpire_local(full_key, ttl_ms)
+                    await pexpire_local_res
+                else:
+                    await self._async_driver.set(full_key, value, px=ttl_ms)
         return value
 
     async def set(
@@ -174,7 +224,7 @@ class CacheStore:
         ttl_ms = self._ttl_milliseconds(expires_in)
         ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
         expires_at = None if ttl_s is None else time.monotonic() + ttl_s
-        self._entries[full_key] = (raw, expires_at)
+        self._put_local(full_key, raw, expires_at)
         if self._sync_cache is not None:
             self._sync_cache.set(key, raw, ttl=ttl_s)
         if self._async_driver is not None:
@@ -226,6 +276,13 @@ class CacheStore:
             await self._async_driver.close()
         if self._sync_driver is not None:
             self._sync_driver.close()
+
+    def _put_local(self, full_key: str, value: bytes, expires_at: float | None) -> None:
+        """Insert or update ``full_key`` in the bounded LRU local cache."""
+        self._entries[full_key] = (value, expires_at)
+        self._entries.move_to_end(full_key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
 
     def _make_key(self, key: str) -> str:
         """Return the driver key ``<key_prefix>:<key>``."""

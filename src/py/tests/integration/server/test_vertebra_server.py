@@ -374,7 +374,12 @@ def hub_detached() -> bytes:
 @pytest.fixture(scope="module", params=["embedded", "shm"])
 def hub_server(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveServerHandle]:
     """Run the hub fixture app on vertebra-server in each topology."""
-    with launch_vertebra_server(_HUB_FIXTURE_MODULE, str(request.param), tmp_path_factory) as handle:
+    with launch_vertebra_server(
+        _HUB_FIXTURE_MODULE,
+        str(request.param),
+        tmp_path_factory,
+        extra_env={"VERTEBRA_PUBLIC_REALTIME": "1"},
+    ) as handle:
         yield handle
 
 

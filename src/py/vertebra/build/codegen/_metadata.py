@@ -141,7 +141,7 @@ class RouteCollector:
             collected.append(
                 self._from_route(
                     route,
-                    di_registry=app.di_registry,
+                    di_registry=app.dependency_registry,
                     di_plugins=app.plugins.di,
                     allocator=allocator,
                 )

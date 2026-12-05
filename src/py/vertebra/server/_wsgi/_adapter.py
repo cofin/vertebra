@@ -166,12 +166,17 @@ class WsgiAdapter:
         return self._run_callable(environ, request_id)
 
     def _apply_mount_prefix(self, environ: WsgiEnviron) -> None:
-        """Adjust SCRIPT_NAME and PATH_INFO on a WsgiEnviron for mounted apps."""
+        """Adjust SCRIPT_NAME and PATH_INFO on a WsgiEnviron for mounted apps at segment boundaries."""
+        prefix = self._mount_prefix
+        if not prefix:
+            return
         path_info = str(environ.get("PATH_INFO", "/"))
-        if path_info.startswith(self._mount_prefix):
-            stripped = path_info[len(self._mount_prefix) :] or "/"
-            environ["SCRIPT_NAME"] = self._mount_prefix
-            environ["PATH_INFO"] = stripped
+        if path_info == prefix:
+            environ["SCRIPT_NAME"] = prefix
+            environ["PATH_INFO"] = "/"
+        elif path_info.startswith(f"{prefix}/"):
+            environ["SCRIPT_NAME"] = prefix
+            environ["PATH_INFO"] = path_info[len(prefix) :]
 
     def _build_environ(
         self,
@@ -252,8 +257,8 @@ class WsgiAdapter:
 
             def write(data: bytes) -> None:
                 nonlocal headers_sent
-                headers_sent = True
                 if data:
+                    headers_sent = True
                     write_chunks.append(bytes(data))
 
             return write
@@ -286,8 +291,8 @@ class WsgiAdapter:
                 if status_code is None:
                     msg = "WSGI application yielded body bytes before calling start_response"
                     raise WsgiError(msg)
-                headers_sent = True
                 if chunk:
+                    headers_sent = True
                     body_parts.append(bytes(chunk))
         finally:
             close = getattr(result_iter, "close", None)

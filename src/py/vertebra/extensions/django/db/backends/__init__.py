@@ -245,20 +245,35 @@ class DatabaseWrapperMixin:
         *,
         rows: Sequence[dict[str, Any]] | None = None,
     ) -> Any:
-        """Execute `sql` via `self.cursor()` when `rows` is `None` and return a `pyarrow.Table`."""
+        """Execute ``sql`` via native ``select_to_arrow()`` when available, else columnar cursor fetch."""
         pa = import_optional("pyarrow")
         if pa is None:
             msg = "pyarrow is required for select_to_arrow()"
             raise RuntimeError(msg)
         if rows is not None:
             return pa.Table.from_pylist(list(rows))
+        active_conn = getattr(self, "connection", None)
+        driver = getattr(active_conn, "driver", None) if active_conn is not None else self._native_driver
+        native_arrow = getattr(driver, "select_to_arrow", None)
+        if callable(native_arrow):
+            arrow_result: Any = native_arrow(sql, params) if params is not None else native_arrow(sql)
+            if isinstance(arrow_result, pa.Table):
+                return arrow_result
+            to_table = getattr(arrow_result, "to_table", None)
+            if callable(to_table):
+                return to_table()
+            to_arrow = getattr(arrow_result, "to_arrow", None)
+            if callable(to_arrow):
+                return to_arrow()
+            if hasattr(arrow_result, "__arrow_c_stream__") or hasattr(arrow_result, "__arrow_c_array__"):
+                return pa.table(arrow_result)
         tuple_rows, columns = self._execute_select_cursor(sql, params)
         if not tuple_rows:
             if columns:
                 return pa.table({col: [] for col in columns})
             return pa.Table.from_pylist([])
-        dict_rows = [dict(zip(columns, row, strict=False)) for row in tuple_rows]
-        return pa.Table.from_pylist(dict_rows)
+        column_data = {col: [row[idx] for row in tuple_rows] for idx, col in enumerate(columns)}
+        return pa.table(column_data)
 
     def select_to_schema[T](
         self,

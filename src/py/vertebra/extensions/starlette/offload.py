@@ -53,6 +53,10 @@ def offload_middlewares(
     )
 
 
-def has_non_offloadable_middleware(app: Any) -> bool:
+def has_non_offloadable_middleware(app: Any, *, config: Any = None) -> bool:
     """Return True if the application registers custom Python middleware beyond offloaded GZip/CORS."""
-    return has_non_offloadable_asgi_middleware(app, internal_middleware_names=_INTERNAL_MIDDLEWARE_NAMES)
+    return has_non_offloadable_asgi_middleware(
+        app,
+        internal_middleware_names=_INTERNAL_MIDDLEWARE_NAMES,
+        config=config,
+    )

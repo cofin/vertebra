@@ -14,6 +14,7 @@ from vertebra.agent.core.context import (
     bind_agent_context,
     current_agent_context,
     reset_agent_context,
+    sanitize_user_snapshot,
 )
 from vertebra.agent.core.cursor import (
     CursorPage,
@@ -51,6 +52,8 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCRequest,
     JSONRPCResponse,
     JSONRPCRouter,
+    parse_request,
+    truncate_method_name,
 )
 from vertebra.agent.core.schema import (
     DEFAULT_TOOL_EXPOSURE,
@@ -66,6 +69,7 @@ from vertebra.agent.core.schema import (
     ToolSpec,
     execute_tool_calls,
     tool,
+    validate_tool_descriptions,
 )
 from vertebra.agent.core.sse import (
     SSE_RESYNC_EVENT,
@@ -144,8 +148,12 @@ __all__ = [
     "encode_cursor",
     "execute_tool_calls",
     "paginate_sequence",
+    "parse_request",
     "reset_agent_context",
     "resolve_stream_broker",
+    "sanitize_user_snapshot",
     "scoped_topic",
     "tool",
+    "truncate_method_name",
+    "validate_tool_descriptions",
 ]

@@ -6,12 +6,11 @@ from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports
 
-default_app_config = "vertebra.extensions.django.apps.VertebraAppConfig"
-
 if TYPE_CHECKING:
     from vertebra.extensions.django.apps import VertebraAppConfig
     from vertebra.extensions.django.cache import CacheBackend
-    from vertebra.extensions.django.channels import ChannelLayer
+    from vertebra.extensions.django.channels import ChannelFull, ChannelLayer
+    from vertebra.extensions.django.checks import check_vertebra_settings, register_django_checks
     from vertebra.extensions.django.config import VertebraConfig
     from vertebra.extensions.django.db import (
         ArrowManager,
@@ -21,6 +20,7 @@ if TYPE_CHECKING:
         BackendPoolerConfig,
         DatabaseWrapperMixin,
     )
+    from vertebra.extensions.django.drf import MsgspecJSONParser, MsgspecJSONRenderer, apply_drf_acceleration
     from vertebra.extensions.django.fastpath import (
         CompiledRoute,
         FastPath,
@@ -45,6 +45,11 @@ if TYPE_CHECKING:
         mcp_resource,
         mcp_tool,
         render_webmcp_manifest_json,
+    )
+    from vertebra.extensions.django.ninja import (
+        NinjaMsgspecParser,
+        NinjaMsgspecRenderer,
+        apply_ninja_acceleration,
     )
     from vertebra.extensions.django.offload import offload_middlewares
     from vertebra.extensions.django.openapi import (
@@ -91,6 +96,7 @@ __all__ = (
     "AuthenticatedPrincipal",
     "BackendPoolerConfig",
     "CacheBackend",
+    "ChannelFull",
     "ChannelLayer",
     "CompiledRoute",
     "DatabaseWrapperMixin",
@@ -102,7 +108,11 @@ __all__ = (
     "JWTAuthGuard",
     "MCPConfig",
     "ToolRegistry",
+    "MsgspecJSONParser",
+    "MsgspecJSONRenderer",
     "MsgspecView",
+    "NinjaMsgspecParser",
+    "NinjaMsgspecRenderer",
     "ORMBridge",
     "OpenAPIConfig",
     "PromptController",
@@ -125,13 +135,15 @@ __all__ = (
     "WebMCPConfig",
     "WebMCPManifest",
     "WebMCPToolDescriptor",
+    "apply_drf_acceleration",
+    "apply_ninja_acceleration",
     "attach_mcp_routes",
     "attach_openapi_docs",
     "attach_vite",
     "build_webmcp_manifest",
+    "check_vertebra_settings",
     "compile_fastpath_routes",
     "convert_django_pattern",
-    "default_app_config",
     "dispatch_django_direct",
     "dispatch_mcp_request",
     "extract_openapi_schema",
@@ -141,6 +153,7 @@ __all__ = (
     "model_to_struct",
     "models_to_structs",
     "offload_middlewares",
+    "register_django_checks",
     "render_webmcp_manifest_json",
     "rows_to_structs",
     "vertebra_view",
@@ -156,6 +169,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AuthenticatedPrincipal": ("vertebra.extensions.django.security", "AuthenticatedPrincipal"),
     "BackendPoolerConfig": ("vertebra.extensions.django.db", "BackendPoolerConfig"),
     "CacheBackend": ("vertebra.extensions.django.cache", "CacheBackend"),
+    "ChannelFull": ("vertebra.extensions.django.channels", "ChannelFull"),
     "ChannelLayer": ("vertebra.extensions.django.channels", "ChannelLayer"),
     "CompiledRoute": ("vertebra.extensions.django.fastpath", "CompiledRoute"),
     "DatabaseWrapperMixin": ("vertebra.extensions.django.db", "DatabaseWrapperMixin"),
@@ -167,7 +181,11 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "JWTAuthGuard": ("vertebra.extensions.django.security", "JWTAuthGuard"),
     "MCPConfig": ("vertebra.extensions.django.mcp", "MCPConfig"),
     "ToolRegistry": ("vertebra.extensions.django.mcp", "ToolRegistry"),
+    "MsgspecJSONParser": ("vertebra.extensions.django.drf", "MsgspecJSONParser"),
+    "MsgspecJSONRenderer": ("vertebra.extensions.django.drf", "MsgspecJSONRenderer"),
     "MsgspecView": ("vertebra.extensions.django.fastpath", "MsgspecView"),
+    "NinjaMsgspecParser": ("vertebra.extensions.django.ninja", "NinjaMsgspecParser"),
+    "NinjaMsgspecRenderer": ("vertebra.extensions.django.ninja", "NinjaMsgspecRenderer"),
     "ORMBridge": ("vertebra.extensions.django.orm", "ORMBridge"),
     "OpenAPIConfig": ("vertebra.extensions.django.openapi", "OpenAPIConfig"),
     "PromptController": ("vertebra.extensions.django.mcp", "PromptController"),
@@ -190,10 +208,13 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "WebMCPConfig": ("vertebra.extensions.django.mcp", "WebMCPConfig"),
     "WebMCPManifest": ("vertebra.extensions.django.mcp", "WebMCPManifest"),
     "WebMCPToolDescriptor": ("vertebra.extensions.django.mcp", "WebMCPToolDescriptor"),
+    "apply_drf_acceleration": ("vertebra.extensions.django.drf", "apply_drf_acceleration"),
+    "apply_ninja_acceleration": ("vertebra.extensions.django.ninja", "apply_ninja_acceleration"),
     "attach_mcp_routes": ("vertebra.extensions.django.mcp", "attach_mcp_routes"),
     "attach_openapi_docs": ("vertebra.extensions.django.openapi", "attach_openapi_docs"),
     "attach_vite": ("vertebra.extensions.django.vite", "attach_vite"),
     "build_webmcp_manifest": ("vertebra.extensions.django.mcp", "build_webmcp_manifest"),
+    "check_vertebra_settings": ("vertebra.extensions.django.checks", "check_vertebra_settings"),
     "compile_fastpath_routes": ("vertebra.extensions.django.fastpath", "compile_fastpath_routes"),
     "convert_django_pattern": ("vertebra.extensions.django.router", "convert_django_pattern"),
     "dispatch_django_direct": ("vertebra.extensions.django.fastpath", "dispatch_django_direct"),
@@ -205,6 +226,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "model_to_struct": ("vertebra.extensions.django.orm", "model_to_struct"),
     "models_to_structs": ("vertebra.extensions.django.orm", "models_to_structs"),
     "offload_middlewares": ("vertebra.extensions.django.offload", "offload_middlewares"),
+    "register_django_checks": ("vertebra.extensions.django.checks", "register_django_checks"),
     "render_webmcp_manifest_json": ("vertebra.extensions.django.mcp", "render_webmcp_manifest_json"),
     "rows_to_structs": ("vertebra.extensions.django.orm", "rows_to_structs"),
     "vertebra_view": ("vertebra.extensions.django.fastpath", "vertebra_view"),

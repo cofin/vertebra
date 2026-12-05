@@ -3,8 +3,9 @@
 import io
 import logging
 import os
+import sys
 import traceback
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Protocol, cast
 
 from vertebra._vertebra import WsgiFileWrapper, WsgiInput
@@ -114,38 +115,77 @@ class LargeBodyBypass:
         """Exit the context manager without suppressing exceptions."""
 
 
+class _ErrorHandlingStream:
+    """Streaming WSGI iterable wrapper that defers iteration, handles pre-body errors, and closes cleanly."""
+
+    __slots__ = ("_app_iter", "_closed", "_iterator", "_on_chunk", "_on_error")
+
+    def __init__(
+        self,
+        app_iter: Iterable[bytes],
+        on_chunk: Callable[[bytes], None],
+        on_error: Callable[[Exception], bytes],
+    ) -> None:
+        self._app_iter = app_iter
+        self._iterator: Iterator[bytes] | None = None
+        self._on_chunk = on_chunk
+        self._on_error = on_error
+        self._closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self
+
+    def __next__(self) -> bytes:
+        if self._closed:
+            raise StopIteration
+        try:
+            if self._iterator is None:
+                self._iterator = iter(self._app_iter)
+            chunk = next(self._iterator)
+        except StopIteration:
+            self.close()
+            raise
+        except Exception as exc:
+            try:
+                error_body = self._on_error(exc)
+            finally:
+                self.close()
+            return error_body
+        if chunk:
+            self._on_chunk(chunk)
+        return chunk
+
+    def close(self) -> None:
+        """Close the underlying WSGI iterable if it exposes a ``close()`` method."""
+        if self._closed:
+            return
+        self._closed = True
+        close_fn = getattr(self._app_iter, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
 def wrap_with_error_handler(
     app: Callable[..., Iterable[bytes]],
     *,
     debug: bool = False,
 ) -> Callable[..., Iterable[bytes]]:
-    """Wrap a WSGI callable with an unhandled-exception safety net."""
+    """Wrap a WSGI callable with a streaming-safe unhandled-exception safety net."""
 
     def _wrapped(
         environ: dict[str, Any],
         start_response: Callable[..., Any],
     ) -> Iterable[bytes]:
         headers_sent = False
+        start_response_called = False
         real_start_response = start_response
 
-        def _tracking_start_response(
-            status: str,
-            headers: list[tuple[str, str]],
-            exc_info: Any = None,
-        ) -> Any:
+        def _mark_sent(data: bytes) -> None:
             nonlocal headers_sent
-            result = real_start_response(status, headers, exc_info)
-            headers_sent = True
-            return result
+            if data:
+                headers_sent = True
 
-        try:
-            app_iter = app(environ, _tracking_start_response)
-            chunks = list(app_iter)
-            close = getattr(app_iter, "close", None)
-            if callable(close):
-                close()
-            return chunks
-        except Exception:
+        def _handle_exception(exc: Exception) -> bytes:
             tb_text = traceback.format_exc()
             err_stream = environ.get("wsgi.errors")
             if isinstance(err_stream, io.TextIOBase):
@@ -154,17 +194,43 @@ def wrap_with_error_handler(
                 _logger.error("Unhandled WSGI exception:\n%s", tb_text)
 
             if headers_sent:
-                raise
+                raise exc
 
             body = tb_text.encode("utf-8") if debug else b"Internal Server Error"
-            real_start_response(
-                "500 Internal Server Error",
-                [
-                    ("Content-Type", "text/plain; charset=utf-8"),
-                    ("Content-Length", str(len(body))),
-                ],
-            )
-            return [body]
+            error_headers = [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+            ]
+            if start_response_called:
+                real_start_response("500 Internal Server Error", error_headers, sys.exc_info())
+            else:
+                real_start_response("500 Internal Server Error", error_headers)
+            return body
+
+        def _tracking_start_response(
+            status: str,
+            headers: list[tuple[str, str]],
+            exc_info: Any = None,
+        ) -> Any:
+            nonlocal start_response_called
+            real_write = real_start_response(status, headers, exc_info)
+            start_response_called = True
+
+            def _tracking_write(data: bytes) -> Any:
+                _mark_sent(data)
+                return real_write(data)
+
+            return _tracking_write
+
+        try:
+            app_iter = app(environ, _tracking_start_response)
+        except Exception as exc:
+            return [_handle_exception(exc)]
+
+        if isinstance(app_iter, WsgiFileWrapper):
+            return app_iter
+
+        return _ErrorHandlingStream(app_iter, _mark_sent, _handle_exception)
 
     return _wrapped
 

@@ -160,3 +160,17 @@ def test_frontend_and_mcp_modules_import_with_host_packages_blocked(module_name:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_vite_static_before_request_hook_enforces_prefix_boundary() -> None:
+    """_StaticBeforeRequestHook only strips asset_url on a slash segment boundary."""
+    from types import SimpleNamespace
+
+    from vertebra.extensions.litestar.vite.plugin import _StaticBeforeRequestHook
+
+    hook = _StaticBeforeRequestHook(asset_url="/static/")
+    req_sibling = SimpleNamespace(path="/static2/app.js", url=SimpleNamespace(path="/static2/app.js"))
+    assert hook(req_sibling) is None
+    req_meta = SimpleNamespace(path="/static/manifest.json", url=SimpleNamespace(path="/static/manifest.json"))
+    blocked = hook(req_meta)
+    assert blocked is not None and blocked.status_code == 404

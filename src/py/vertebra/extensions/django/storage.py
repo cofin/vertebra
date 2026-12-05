@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import posixpath
 from collections.abc import AsyncIterable, Buffer, Iterator
 from datetime import UTC, datetime
@@ -69,6 +70,7 @@ class DjangoStorage(_StorageBase):
         location: str = "",
         file_overwrite: bool = False,
         expires_in: int = 3600,
+        querystring_auth: bool = True,
     ) -> None:
         if _storage_module is None:
             ensure_module("django.core.files.storage", package="django")
@@ -92,6 +94,7 @@ class DjangoStorage(_StorageBase):
         self._location = self._validate_name(location.rstrip("/"), allow_empty=True)
         self._file_overwrite = file_overwrite
         self._expires_in = expires_in
+        self._querystring_auth = querystring_auth
 
     @property
     def store(self) -> SyncObjectStore:
@@ -191,14 +194,14 @@ class DjangoStorage(_StorageBase):
     def url(self, name: str | None, *, expire: int | None = None) -> str:
         """Sign a qualified key or join it to the configured public base URL."""
         key = self._qualified_name(name)
-        if self._store.supports_signing:
+        if self._querystring_auth and self._store.supports_signing:
             return self._store.sign(key, expires_in=self._expires_in if expire is None else expire)
         return self._public_url(key)
 
     async def aurl(self, name: str | None, *, expire: int | None = None) -> str:
         """Sign through the asynchronous store or return a public URL."""
         key = self._qualified_name(name)
-        if self._async_store.supports_signing:
+        if self._querystring_auth and self._async_store.supports_signing:
             return await self._async_store.sign(key, expires_in=self._expires_in if expire is None else expire)
         return self._public_url(key)
 
@@ -310,7 +313,9 @@ class DjangoStorage(_StorageBase):
         normalized = str(name).replace("\\", "/")
         if not normalized and allow_empty:
             return ""
-        assert _validate_file_name is not None
+        if _validate_file_name is None:
+            msg = "django.core.files.utils.validate_file_name is unavailable"
+            raise RuntimeError(msg)
         _validate_file_name(normalized, allow_relative_path=True)
         return str(PurePosixPath(normalized))
 
@@ -335,18 +340,36 @@ class _StoredFile(_ReadableFile):
     ) -> None:
         self._store = store
         self._key = key
+        self._byte_size = size
         self.mode = mode
-        super().__init__(cast("BinaryIO", store.open_reader(key, size=size)), name=name)
+        handle = self._open_handle(store, key, size=size, mode=mode)
+        super().__init__(handle, name=name)
+
+    @staticmethod
+    def _open_handle(
+        store: SyncObjectStore,
+        key: str,
+        *,
+        size: int | None = None,
+        mode: str = "rb",
+    ) -> BinaryIO:
+        """Open a binary native reader or wrap it in UTF-8 ``io.TextIOWrapper`` for text mode."""
+        reader = store.open_reader(key, size=size)
+        if mode == "r":
+            return cast("BinaryIO", io.TextIOWrapper(cast("Any", reader), encoding="utf-8"))
+        return cast("BinaryIO", reader)
 
     def open(self, mode: str | None = None, *args: Any, **kwargs: Any) -> Self:
-        """Reset the reader or reopen the native key after the handle closes."""
+        """Reset the reader or reopen the native key after the handle closes or mode changes."""
         resolved_mode = mode or self.mode
         DjangoStorage._validate_mode(resolved_mode)
         if args or kwargs:
             msg = "Native storage files do not accept local filesystem open options"
             raise TypeError(msg)
-        if self.closed:
-            self.file = cast("BinaryIO", self._store.open_reader(self._key))
+        if self.closed or resolved_mode != self.mode:
+            if not self.closed:
+                self.close()
+            self.file = self._open_handle(self._store, self._key, mode=resolved_mode)
             self.__dict__.pop("size", None)
         else:
             self.seek(0)
@@ -358,9 +381,11 @@ class _StorageConfigSerializer(_SerializerBase):
     """Serialize Vertebra storage configs through public Django migration hooks."""
 
     def serialize(self) -> tuple[str, set[str]]:
+        if _writer_module is None:
+            msg = "django.db.migrations.writer is unavailable"
+            raise RuntimeError(msg)
         imports = {"import vertebra.storage"}
         arguments = []
-        assert _writer_module is not None
         for field in fields(self.value):
             value, value_imports = _writer_module.MigrationWriter.serialize(getattr(self.value, field.name))
             imports.update(value_imports)

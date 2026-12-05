@@ -571,3 +571,97 @@ def test_wsgi_spawn_batch_exception_logs_exc_info_and_request_context(
     assert extra["method"] == method
     assert extra["path"] == path
     assert extra["request_id"] == request_id
+
+
+@pytest.mark.parametrize(
+    ("request_path", "expected_script", "expected_path_info"),
+    [
+        ("/api", "/api", "/"),
+        ("/api/orders", "/api", "/orders"),
+        ("/apiv2", "", "/apiv2"),
+        ("/apiv2/orders", "", "/apiv2/orders"),
+    ],
+)
+def test_wsgi_mount_prefix_respects_segment_boundary(
+    request_path: str,
+    expected_script: str,
+    expected_path_info: str,
+) -> None:
+    """WsgiAdapter only strips mount_prefix on exact match or '/' segment boundary."""
+    seen: dict[str, str] = {}
+
+    def sub_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        seen["SCRIPT_NAME"] = environ["SCRIPT_NAME"]
+        seen["PATH_INFO"] = environ["PATH_INFO"]
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    adapter = WsgiAdapter(sub_app, mount_prefix="/api")
+    resp = adapter.handle_request(MockRequest(path=request_path))
+    assert resp.status == 200
+    assert seen["SCRIPT_NAME"] == expected_script
+    assert seen["PATH_INFO"] == expected_path_info
+
+
+def test_wrap_with_error_handler_streams_lazily_closes_and_recovers_before_first_byte(tmp_path: Path) -> None:
+    """wrap_with_error_handler preserves lazy streaming, WsgiFileWrapper, close(), and pre-body 500 recovery."""
+    yielded: list[bytes] = []
+    closed_flags: list[bool] = []
+
+    class _LazyIter:
+        def __init__(self) -> None:
+            self._items = iter([b"one", b"two"])
+
+        def __iter__(self) -> Any:
+            return self
+
+        def __next__(self) -> bytes:
+            chunk = next(self._items)
+            yielded.append(chunk)
+            return chunk
+
+        def close(self) -> None:
+            closed_flags.append(True)
+
+    def streaming_app(_environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return _LazyIter()
+
+    wrapped_stream = wrap_with_error_handler(streaming_app)
+    stream_iter = wrapped_stream({}, lambda _s, _h, _e=None: lambda _b: None)
+    assert yielded == []
+    it = iter(stream_iter)
+    assert next(it) == b"one"
+    assert yielded == [b"one"]
+    cast("Any", stream_iter).close()
+    assert closed_flags == [True]
+
+    asset = tmp_path / "f.bin"
+    asset.write_bytes(b"abc")
+
+    def file_app(_environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        start_response("200 OK", [])
+        return cast("Iterable[bytes]", resolve_wsgi_file_wrapper(asset.open("rb")))
+
+    file_result = wrap_with_error_handler(file_app)({}, lambda _s, _h, _e=None: lambda _b: None)
+    assert resolve_wsgi_file_wrapper(file_result) == str(asset)
+    cast("Any", file_result).close()
+
+    def empty_then_fail(_environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        start_response("200 OK", [])
+        yield b""
+        raise RuntimeError("pre-byte failure")
+
+    adapter_recover = WsgiAdapter(wrap_with_error_handler(empty_then_fail, debug=False))
+    recovered = adapter_recover.handle_request(MockRequest())
+    assert recovered.status == 500
+    assert recovered.body == b"Internal Server Error"
+
+    def data_then_fail(_environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        start_response("200 OK", [])
+        yield b"started"
+        raise RuntimeError("mid-stream failure")
+
+    adapter_reraise = WsgiAdapter(wrap_with_error_handler(data_then_fail, debug=False))
+    with pytest.raises(RuntimeError, match="mid-stream failure"):
+        adapter_reraise.handle_request(MockRequest())

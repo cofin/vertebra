@@ -6,6 +6,8 @@ managing model generation, parallel tool execution, retry backoff, and human-in-
 
 import asyncio
 import dataclasses
+import logging
+import math
 import os
 import random
 import secrets
@@ -31,6 +33,11 @@ from vertebra.agent.agents import (
     AgentMessage,
     ProviderReplay,
 )
+from vertebra.agent.core._validation import (
+    require_non_negative_finite,
+    require_positive_finite,
+    require_positive_int,
+)
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.guards import TurnBudget
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult, execute_tool_calls
@@ -55,6 +62,8 @@ __all__ = [
     "TurnRequest",
     "TurnResponse",
 ]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class ModelDelta(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
@@ -481,14 +490,8 @@ class ConfirmationGate:
         max_tickets: int = 10_000,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        if ttl_seconds <= 0:
-            msg = "ttl_seconds must be positive"
-            raise ValueError(msg)
-        if max_tickets < 1:
-            msg = "max_tickets must be at least 1"
-            raise ValueError(msg)
-        self.ttl_seconds = float(ttl_seconds)
-        self.max_tickets = int(max_tickets)
+        self.ttl_seconds = require_positive_finite(ttl_seconds, "ttl_seconds")
+        self.max_tickets = require_positive_int(max_tickets, "max_tickets")
         self._clock = clock
         self._lock = threading.Lock()
         self._tickets: dict[str, ConfirmationTicket] = {}
@@ -820,6 +823,19 @@ class RetryPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     jitter_ratio: float = 0.1
     """Proportional uniform random jitter (`0.0` to `1.0`) applied to each backoff delay."""
 
+    def __post_init__(self) -> None:
+        """Validate positive attempt count, non-negative finite delays, and jitter ratio."""
+        require_positive_int(self.max_attempts, "RetryPolicy.max_attempts")
+        require_non_negative_finite(self.base_delay_seconds, "RetryPolicy.base_delay_seconds")
+        require_non_negative_finite(self.max_delay_seconds, "RetryPolicy.max_delay_seconds")
+        if (
+            isinstance(self.jitter_ratio, bool)
+            or not isinstance(self.jitter_ratio, (int, float))
+            or not math.isfinite(self.jitter_ratio)
+            or not (0.0 <= self.jitter_ratio <= 1.0)
+        ):
+            raise ValueError("RetryPolicy.jitter_ratio must be a finite number between 0.0 and 1.0")
+
     def compute_delay(self, attempt: int) -> float:
         """Compute delay in seconds for the given zero-indexed retry attempt."""
         delay = min(self.max_delay_seconds, self.base_delay_seconds * (2**attempt))
@@ -850,6 +866,8 @@ class TurnRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Per-turn step, token, cost, and wall-clock budget override."""
     metadata: dict[str, Any] = msgspec.field(default_factory=dict)
     """Arbitrary caller metadata attached to the turn request."""
+    dynamic_context: dict[str, Any] | None = None
+    """Optional dynamic context mapping forwarded only when explicitly enabled."""
 
     @property
     def effective_prompt(self) -> str:
@@ -1153,6 +1171,7 @@ class AgentRuntime:
                             replay = None
                             status = "cancelled"
                         except Exception:
+                            _LOGGER.exception("Model provider step failed during turn %s", turn_id)
                             replay = None
                             status = "budget_exceeded" if anyio.current_time() >= deadline else "error"
                         usage = self._add_usage(usage, observation.get("usage"))
@@ -1289,9 +1308,14 @@ class AgentRuntime:
                         )
                     if relay.congested:
                         await relay.wait_drained()
-                if isinstance(self.agent, AgentGroup):
+                if isinstance(self.agent, AgentGroup) and active_agent.name == self.agent.default_agent:
                     for result in step_results:
-                        if result.name == TRANSFER_TOOL_NAME and isinstance(result.output, dict):
+                        if (
+                            result.name == TRANSFER_TOOL_NAME
+                            and not result.is_error
+                            and isinstance(result.output, dict)
+                            and result.output.get("transferred") is True
+                        ):
                             target_name = result.output.get("target_agent")
                             target = self.agent.get_agent(target_name) if isinstance(target_name, str) else None
                             if target is not None:

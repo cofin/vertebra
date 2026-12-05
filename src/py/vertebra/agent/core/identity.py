@@ -1,64 +1,115 @@
-"""Explicit trusted proxy policies for agent caller identity."""
+"""Explicit trusted proxy policies and SPIFFE/agent principal helpers for caller identity."""
+
+from __future__ import annotations
 
 import ipaddress
 import logging
+import math
+import re
 import threading
 import time
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard
 
 import msgspec
 
 import vertebra.agent.core.context as context_module
+from vertebra._vertebra import HttpClientError, SyncHttpClient
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSConfig, JWKSVerifier
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
+from vertebra.utils.validation import (
+    FrozenDict,
+    contains_control_or_whitespace,
+    validate_https_url,
+    validate_strict_audiences,
+)
 
 if TYPE_CHECKING:
     from vertebra.agent.core.context import CallerIdentity
-
-logger = logging.getLogger(__name__)
-
-IAP_PUBLIC_KEY_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
-IAP_ISSUER = "https://cloud.google.com/iap"
-IAP_ASSERTION_HEADER = "x-goog-iap-jwt-assertion"
+    from vertebra.utils.http_client import SyncHttpRequester
 
 __all__ = [
+    "AGENT_PRINCIPAL_PREFIXES",
     "IAP_ASSERTION_HEADER",
     "IAP_ISSUER",
     "IAP_PUBLIC_KEY_URL",
+    "SPIFFE_URI_PREFIX",
     "CallableIdentitySource",
     "IapIdentitySource",
     "IdentityRequest",
     "IdentitySource",
     "JwksIdentitySource",
     "MtlsIdentitySource",
+    "ParsedSpiffeId",
     "caller_identity_from_principal",
     "extract_bearer_token",
+    "extract_principal_identifier",
+    "is_agent_caller",
+    "is_agent_principal",
+    "is_spiffe_uri",
+    "parse_spiffe_uri",
 ]
+
+logger = logging.getLogger(__name__)
+
+IAP_PUBLIC_KEY_URL: Final[str] = "https://www.gstatic.com/iap/verify/public_key-jwk"
+IAP_ISSUER: Final[str] = "https://cloud.google.com/iap"
+IAP_ASSERTION_HEADER: Final[str] = "x-goog-iap-jwt-assertion"
+SPIFFE_URI_PREFIX: Final[str] = "spiffe://"
+AGENT_PRINCIPAL_PREFIXES: Final[tuple[str, ...]] = (
+    "principal://agents.global.",
+    "principalSet://agents.global.",
+    "principal://agents-nonprod.global.",
+    "principalSet://agents-nonprod.global.",
+)
+
+_DEFAULT_MAX_ASSERTION_BYTES: Final[int] = 16_384
+_DEFAULT_MAX_JWKS_BYTES: Final[int] = 1_048_576
+_DEFAULT_MAX_LIFETIME_SECONDS: Final[int] = 600
+_SPIFFE_TRUST_DOMAIN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9._-]{1,255}$")
+_SPIFFE_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]+$")
+
+type _AudienceResolver = Callable[["IdentityRequest"], str | Sequence[str]]
 
 
 class IdentityRequest(msgspec.Struct, frozen=True, kw_only=True):
-    """Normalized request headers and immediate peer for an identity policy."""
+    """Normalized request headers, immediate peer, and raw path for an identity policy."""
 
     headers: Mapping[str, str]
+    """Request header mapping; ``LoweredHeaders`` preserves duplicate header detection."""
     peer: str | None = None
+    """Immediate network peer IP address when available."""
+    raw_path: str | None = None
+    """Raw ASCII request target path without consulting Host or forwarded headers."""
 
 
 class IdentitySource(Protocol):
     """Application policy resolving a caller from trusted request metadata."""
 
-    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
+    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
         """Resolve identity, or return None when the request establishes none."""
         ...
+
+
+class ParsedSpiffeId(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Validated components of a ``spiffe://`` workload identity URI."""
+
+    trust_domain: str
+    """Lowercase SPIFFE trust domain component."""
+    path: str
+    """Normalized workload path beginning with ``/``, or empty string when omitted."""
+    uri: str
+    """Original validated SPIFFE URI."""
 
 
 class MtlsIdentitySource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Trust a certificate subject header only from explicitly configured proxies."""
 
     trusted_proxies: tuple[str, ...]
+    """CIDR blocks identifying immediate proxy peers permitted to assert client certificates."""
     header: str = "x-vertebra-mtls-subject"
+    """Lowercased header name carrying the client certificate subject."""
 
     def __post_init__(self) -> None:
         if not self.trusted_proxies:
@@ -70,7 +121,7 @@ class MtlsIdentitySource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 raise ValueError(f"Invalid trusted proxy CIDR: {value!r}") from exc
         msgspec.structs.force_setattr(self, "header", self.header.lower())
 
-    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
+    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
         """Resolve the certificate subject only for peers inside trusted networks."""
         if not request.peer or not (subject := request.headers.get(self.header)):
             return None
@@ -86,51 +137,101 @@ class MtlsIdentitySource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 class CallableIdentitySource(msgspec.Struct, frozen=True, kw_only=True):
     """Delegate caller resolution to an application-owned synchronous policy."""
 
-    resolver: Callable[[IdentityRequest], "CallerIdentity | None"]
+    resolver: Callable[[IdentityRequest], CallerIdentity | None]
+    """Synchronous callback returning a ``CallerIdentity`` or ``None``."""
 
     def __post_init__(self) -> None:
         if not callable(self.resolver):
             raise TypeError("CallableIdentitySource.resolver must be callable")
 
-    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
+    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
         """Resolve identity with the configured application policy."""
         return self.resolver(request)
 
 
 class IapIdentitySource:
-    """Verify Google Cloud Identity-Aware Proxy ES256 JWT assertion headers."""
+    """Verify reverse-proxy or Identity-Aware Proxy asymmetric JWT assertion headers."""
 
     def __init__(
         self,
-        audience: str,
+        audience: str | Sequence[str] | _AudienceResolver,
         *,
+        header_name: str = IAP_ASSERTION_HEADER,
+        issuer: str = IAP_ISSUER,
         key_url: str = IAP_PUBLIC_KEY_URL,
         key_cache_seconds: float = 3600.0,
         jwks: Mapping[str, Any] | None = None,
         min_refresh_interval_seconds: float = 5.0,
+        max_assertion_bytes: int = _DEFAULT_MAX_ASSERTION_BYTES,
+        max_jwks_bytes: int = _DEFAULT_MAX_JWKS_BYTES,
+        max_lifetime_seconds: int | None = _DEFAULT_MAX_LIFETIME_SECONDS,
+        subject_required: bool = True,
+        additional_claim_names: tuple[str, ...] = (),
+        algorithms: tuple[str, ...] = ("ES256",),
+        allow_loopback_http: bool = False,
+        sync_client: SyncHttpRequester | None = None,
     ) -> None:
-        """Configure IAP audience, JWK endpoint, cache TTL, static JWK set, and unknown-key refetch interval."""
-        normalized_aud = audience.strip() if isinstance(audience, str) else ""
-        parts = [segment for segment in normalized_aud.split("/") if segment]
-        if (
-            not normalized_aud
-            or not normalized_aud.startswith("/projects/")
-            or len(parts) < 4
-            or not parts[1].isdigit()
-        ):
-            msg = f"Invalid IAP audience {audience!r}; expected '/projects/<number>/...'"
+        """Configure IAP audience, header, issuer, JWK endpoint, limits, and federated claim options."""
+        if callable(audience):
+            self.audience: str | tuple[str, ...] | _AudienceResolver = audience
+        elif isinstance(audience, str):
+            self.audience = _validate_iap_audience(audience)
+        elif isinstance(audience, Sequence) and not isinstance(audience, (bytes, bytearray)):
+            validated_list = tuple(dict.fromkeys(_validate_iap_audience(item) for item in audience))
+            if not validated_list:
+                msg = f"Invalid IAP audience {audience!r}; expected at least one entry"
+                raise ValueError(msg)
+            self.audience = validated_list
+        else:
+            msg = f"Invalid IAP audience {audience!r}; expected '/projects/<number>/...', 'https://...', or callable"
             raise ValueError(msg)
+
+        if (
+            not isinstance(header_name, str)
+            or not header_name
+            or not header_name.isascii()
+            or contains_control_or_whitespace(header_name)
+        ):
+            msg = "header_name must be a non-empty ASCII token without whitespace or control characters"
+            raise ValueError(msg)
+
+        validate_https_url(issuer, allow_loopback_http=allow_loopback_http, label="issuer")
+        validate_https_url(key_url, allow_loopback_http=allow_loopback_http, label="key_url")
+
         if key_cache_seconds < 0:
             msg = "key_cache_seconds must be non-negative"
             raise ValueError(msg)
         if min_refresh_interval_seconds < 0:
             msg = "min_refresh_interval_seconds must be non-negative"
             raise ValueError(msg)
-        self.audience = normalized_aud
+        if max_assertion_bytes < 1:
+            msg = "max_assertion_bytes must be positive"
+            raise ValueError(msg)
+        if max_jwks_bytes < 1:
+            msg = "max_jwks_bytes must be positive"
+            raise ValueError(msg)
+        if max_lifetime_seconds is not None and max_lifetime_seconds <= 0:
+            msg = "max_lifetime_seconds must be positive when configured"
+            raise ValueError(msg)
+        allowed_algs = tuple(alg for alg in algorithms if isinstance(alg, str) and alg.strip().lower() != "none")
+        if not allowed_algs:
+            msg = "algorithms must include at least one non-'none' signing algorithm"
+            raise ValueError(msg)
+
+        self.header_name = header_name.lower()
+        self.issuer = issuer
         self.key_url = key_url
         self.key_cache_seconds = float(key_cache_seconds)
         self.min_refresh_interval_seconds = float(min_refresh_interval_seconds)
+        self.max_assertion_bytes = int(max_assertion_bytes)
+        self.max_jwks_bytes = int(max_jwks_bytes)
+        self.max_lifetime_seconds = int(max_lifetime_seconds) if max_lifetime_seconds is not None else None
+        self.subject_required = bool(subject_required)
+        self.additional_claim_names = tuple(dict.fromkeys(additional_claim_names))
+        self.algorithms = allowed_algs
         self.jwks: dict[str, Any] | None = dict(jwks) if jwks is not None else None
+        self._sync_client: SyncHttpRequester | None = sync_client
+        self._owns_sync_client = sync_client is None
         self._lock = threading.Lock()
         self._cached_jwks: dict[str, dict[str, Any]] = {}
         self._cached_at: float = 0.0
@@ -138,25 +239,54 @@ class IapIdentitySource:
         if self.jwks is not None:
             self._cached_jwks = self._index_jwks(self.jwks)
 
-    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
-        """Verify x-goog-iap-jwt-assertion using ES256 and return a verified CallerIdentity."""
+    def close(self) -> None:
+        """Close the internally managed synchronous HTTP client if present."""
+        if self._owns_sync_client and self._sync_client is not None:
+            client, self._sync_client = self._sync_client, None
+            if isinstance(client, SyncHttpClient):
+                client.close()
+
+    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+        """Verify the configured assertion header and return a verified CallerIdentity."""
         jwt_mod = ensure_module(
             "jwt",
             package="pyjwt",
             install_package="pyjwt[crypto]",
             extra="iap",
         )
+        duplicates = getattr(request.headers, "duplicates", ())
+        if self.header_name in duplicates:
+            return None
+
         assertion: str | None = None
+        matches = 0
         for key, value in request.headers.items():
-            if key.lower() == IAP_ASSERTION_HEADER:
+            if key.lower() == self.header_name:
+                matches += 1
+                if matches > 1:
+                    return None
                 assertion = value.strip()
-                break
         if not assertion:
             return None
+        if len(assertion.encode("utf-8")) > self.max_assertion_bytes:
+            return None
+
+        expected_audiences = self._resolve_expected_audiences(request)
+        if not expected_audiences:
+            return None
+
+        required_claims = ["exp", "aud", "iss"]
+        if self.subject_required:
+            required_claims.append("sub")
+        if self.max_lifetime_seconds is not None:
+            required_claims.append("iat")
 
         try:
             unverified_header = jwt_mod.get_unverified_header(assertion)
-            if not isinstance(unverified_header, Mapping) or unverified_header.get("alg") != "ES256":
+            if not isinstance(unverified_header, Mapping):
+                return None
+            alg = unverified_header.get("alg")
+            if not isinstance(alg, str) or alg not in self.algorithms:
                 return None
             kid = unverified_header.get("kid")
             if not isinstance(kid, str) or not kid:
@@ -168,10 +298,10 @@ class IapIdentitySource:
             claims = jwt_mod.decode(
                 assertion,
                 signing_key,
-                algorithms=["ES256"],
-                audience=self.audience,
-                issuer=IAP_ISSUER,
-                options={"require": ["exp", "aud", "iss", "sub"]},
+                algorithms=[alg],
+                audience=list(expected_audiences),
+                issuer=self.issuer,
+                options={"require": required_claims},
             )
         except Exception as exc:
             logger.warning("IAP assertion verification failed (%s)", type(exc).__name__)
@@ -179,17 +309,66 @@ class IapIdentitySource:
 
         if not isinstance(claims, Mapping):
             return None
-        subject = claims.get("sub")
-        email = claims.get("email")
-        user_id = str(subject) if isinstance(subject, str) and subject else None
-        email_str = str(email) if isinstance(email, str) and email else None
-        if user_id is None and email_str is None:
+
+        if self.max_lifetime_seconds is not None:
+            iat = claims.get("iat")
+            exp = claims.get("exp")
+            if not _is_finite_numeric(iat) or not _is_finite_numeric(exp):
+                return None
+            lifetime = float(exp) - float(iat)
+            if lifetime < 0 or lifetime > self.max_lifetime_seconds:
+                return None
+
+        user_id = _optional_nonempty_str(claims.get("sub"))
+        email_str = _optional_nonempty_str(claims.get("email"))
+        if self.subject_required and user_id is None:
             return None
+
+        google_claim = claims.get("google") if isinstance(claims.get("google"), Mapping) else None
+        gcip_claim = claims.get("gcip") if isinstance(claims.get("gcip"), Mapping) else None
+        firebase_claim = (
+            gcip_claim.get("firebase")
+            if gcip_claim is not None and isinstance(gcip_claim.get("firebase"), Mapping)
+            else None
+        )
+
+        identity_source = (
+            _optional_nonempty_str(claims.get("identity_source"))
+            or _optional_nonempty_str(google_claim.get("identity_source") if google_claim else None)
+            or _optional_nonempty_str(firebase_claim.get("sign_in_provider") if firebase_claim else None)
+        )
+        workforce_identity = _optional_nonempty_str(claims.get("workforce_identity")) or _optional_nonempty_str(
+            google_claim.get("workforce_identity") if google_claim else None
+        )
+        iam_principal = _optional_nonempty_str(claims.get("iam_principal")) or _optional_nonempty_str(
+            google_claim.get("iam_principal") if google_claim else None
+        )
+        hd = _optional_nonempty_str(claims.get("hd"))
+        azp = _optional_nonempty_str(claims.get("azp"))
+        additional_claims = FrozenDict({name: claims[name] for name in self.additional_claim_names if name in claims})
+
         return context_module.CallerIdentity(
             user_id=user_id,
             email=email_str,
             auth_scheme="iap",
+            identity_source=identity_source,
+            workforce_identity=workforce_identity,
+            iam_principal=iam_principal,
+            hd=hd,
+            azp=azp,
+            additional_claims=additional_claims,
         )
+
+    def _resolve_expected_audiences(self, request: IdentityRequest) -> tuple[str, ...] | None:
+        if callable(self.audience):
+            try:
+                resolved = self.audience(request)
+                return validate_strict_audiences(resolved, label="IAP audience")
+            except Exception:
+                return None
+        if isinstance(self.audience, str):
+            return (self.audience,)
+        return self.audience
 
     def _resolve_jwk(self, kid: str) -> dict[str, Any] | None:
         """Return the signing key for kid, refetching the key set when it is stale or lacks the key.
@@ -224,12 +403,24 @@ class IapIdentitySource:
         return (now - self._last_refresh_attempt) >= self.min_refresh_interval_seconds
 
     def _fetch_jwks(self) -> dict[str, Any]:
-        req = urllib.request.Request(self.key_url, headers={"Accept": "application/json"}, method="GET")
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            if getattr(resp, "status", 200) != 200:
-                msg = f"Unexpected status {getattr(resp, 'status', 0)}"
-                raise RuntimeError(msg)
-            payload = decode_json(resp.read())
+        if self._sync_client is None:
+            self._sync_client = SyncHttpClient(
+                timeout_s=5.0,
+                follow_redirects=False,
+                trust_env=False,
+                max_response_bytes=self.max_jwks_bytes,
+            )
+        try:
+            resp = self._sync_client.request("GET", self.key_url, headers={"Accept": "application/json"})
+            resp.raise_for_status()
+        except HttpClientError as exc:
+            msg = f"Failed to fetch IAP JWK set: {exc}"
+            raise RuntimeError(msg) from exc
+        raw = resp.content
+        if len(raw) > self.max_jwks_bytes:
+            msg = f"IAP JWK response exceeded maximum size of {self.max_jwks_bytes} bytes"
+            raise ValueError(msg)
+        payload = decode_json(raw)
         if not isinstance(payload, Mapping):
             msg = "IAP JWK response must be a JSON object"
             raise ValueError(msg)
@@ -247,6 +438,60 @@ class IapIdentitySource:
                 if isinstance(kid, str) and kid:
                     indexed[kid] = dict(entry)
         return indexed
+
+
+def parse_spiffe_uri(uri: str | None) -> ParsedSpiffeId | None:
+    """Parse and validate a ``spiffe://`` URI according to the SPIFFE ID specification."""
+    if not isinstance(uri, str) or not uri.startswith(SPIFFE_URI_PREFIX) or not uri.isascii():
+        return None
+    rest = uri.removeprefix(SPIFFE_URI_PREFIX)
+    if not rest or contains_control_or_whitespace(rest) or any(ch in rest for ch in ("?", "#", "\\", "@", ":")):
+        return None
+    trust_domain, sep, raw_path = rest.partition("/")
+    if not _SPIFFE_TRUST_DOMAIN_RE.fullmatch(trust_domain):
+        return None
+    if not sep:
+        return ParsedSpiffeId(trust_domain=trust_domain, path="", uri=uri)
+    if not raw_path or raw_path.endswith("/"):
+        return None
+    segments = raw_path.split("/")
+    for segment in segments:
+        if not segment or segment in {".", ".."} or not _SPIFFE_SEGMENT_RE.fullmatch(segment):
+            return None
+    return ParsedSpiffeId(trust_domain=trust_domain, path=f"/{raw_path}", uri=uri)
+
+
+def is_spiffe_uri(value: str | None) -> bool:
+    """Return True when ``value`` is a syntactically valid ``spiffe://`` workload identity URI."""
+    return parse_spiffe_uri(value) is not None
+
+
+def is_agent_principal(value: str | None) -> bool:
+    """Return True when ``value`` names a federated agent principal or valid SPIFFE URI."""
+    if not isinstance(value, str) or not value or not value.isascii() or contains_control_or_whitespace(value):
+        return False
+    for prefix in AGENT_PRINCIPAL_PREFIXES:
+        if value.startswith(prefix) and len(value) > len(prefix):
+            return True
+    return is_spiffe_uri(value)
+
+
+def extract_principal_identifier(identity_or_claims: CallerIdentity | Mapping[str, Any]) -> str | None:
+    """Return the preferred principal identifier, reading ``iam_principal`` before ``sub``/``user_id``."""
+    if isinstance(identity_or_claims, Mapping):
+        iam_principal = _optional_nonempty_str(identity_or_claims.get("iam_principal"))
+        if iam_principal is not None:
+            return iam_principal
+        return _optional_nonempty_str(identity_or_claims.get("sub"))
+    iam_principal = _optional_nonempty_str(getattr(identity_or_claims, "iam_principal", None))
+    if iam_principal is not None:
+        return iam_principal
+    return _optional_nonempty_str(getattr(identity_or_claims, "user_id", None))
+
+
+def is_agent_caller(identity_or_claims: CallerIdentity | Mapping[str, Any]) -> bool:
+    """Return True when the caller identity or claims map represents an agent or SPIFFE principal."""
+    return is_agent_principal(extract_principal_identifier(identity_or_claims))
 
 
 def extract_bearer_token(
@@ -280,7 +525,7 @@ def caller_identity_from_principal(
     *,
     tenant_claim: str = "tenant_id",
     roles_claim: str = "roles",
-) -> "CallerIdentity":
+) -> CallerIdentity:
     """Convert a verified ``AuthenticatedPrincipal`` into a ``CallerIdentity``."""
     claims = principal.claims
     user_id = principal.sub if principal.sub else None
@@ -338,7 +583,7 @@ class JwksIdentitySource:
         self.tenant_claim = tenant_claim
         self.roles_claim = roles_claim
 
-    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
+    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
         """Synchronously verify an Authorization Bearer JWT and return a CallerIdentity or None."""
         token = extract_bearer_token(request.headers)
         if not token:
@@ -354,7 +599,7 @@ class JwksIdentitySource:
             roles_claim=self.roles_claim,
         )
 
-    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
+    async def resolve_async(self, request: IdentityRequest) -> CallerIdentity | None:
         """Asynchronously verify an Authorization Bearer JWT and return a CallerIdentity or None."""
         token = extract_bearer_token(request.headers)
         if not token:
@@ -369,3 +614,38 @@ class JwksIdentitySource:
             tenant_claim=self.tenant_claim,
             roles_claim=self.roles_claim,
         )
+
+
+def _validate_iap_audience(value: Any) -> str:
+    """Validate an IAP audience string as either ``/projects/<digits>/...`` or an HTTPS URL."""
+    if not isinstance(value, str):
+        msg = f"Invalid IAP audience {value!r}; expected '/projects/<number>/...' or 'https://...'"
+        raise ValueError(msg)
+    normalized = value.strip()
+    if not normalized or contains_control_or_whitespace(normalized):
+        msg = f"Invalid IAP audience {value!r}; expected '/projects/<number>/...' or 'https://...'"
+        raise ValueError(msg)
+    if normalized.startswith("/projects/"):
+        parts = [segment for segment in normalized.split("/") if segment]
+        if len(parts) >= 4 and parts[1].isdigit() and "?" not in normalized and "#" not in normalized:
+            return normalized
+        msg = f"Invalid IAP audience {value!r}; expected '/projects/<number>/...' or 'https://...'"
+        raise ValueError(msg)
+    if normalized.startswith("https://"):
+        try:
+            return validate_https_url(normalized, label="IAP audience")
+        except ValueError as exc:
+            msg = f"Invalid IAP audience {value!r}: {exc}"
+            raise ValueError(msg) from exc
+    msg = f"Invalid IAP audience {value!r}; expected '/projects/<number>/...' or 'https://...'"
+    raise ValueError(msg)
+
+
+def _optional_nonempty_str(value: Any) -> str | None:
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _is_finite_numeric(value: Any) -> TypeGuard[int | float]:
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))

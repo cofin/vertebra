@@ -8,9 +8,10 @@ import logging
 import math
 import os
 import signal
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra._vertebra import (
@@ -116,6 +117,67 @@ _DEFAULT_LOOP_TELEMETRY_INTERVAL_SECONDS = 1.0
 _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS = 5.0
 _RESERVED_HANDLER_IDS = frozenset({_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID})
 _REALTIME_TASK_NAME = "vertebra.realtime.operation"
+
+
+class _SharedLifespanEntry:
+    """Reference-counted holder ensuring a shared ASGI app enters lifespan once across threads."""
+
+    __slots__ = ("lock", "refcount", "stack", "state")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.refcount = 0
+        self.stack: ExitStack | None = None
+        self.state: dict[str, Any] = {}
+
+
+_SHARED_LIFESPANS_LOCK = threading.Lock()
+_SHARED_LIFESPANS: dict[int, _SharedLifespanEntry] = {}
+
+
+@contextmanager
+def _enter_shared_asgi_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> Iterator[dict[str, Any]]:
+    """Enter Litestar, FastAPI, and ASGI lifespans once per shared ``app_obj`` identity."""
+    app_key = id(app_obj)
+    with _SHARED_LIFESPANS_LOCK:
+        entry = _SHARED_LIFESPANS.get(app_key)
+        if entry is None:
+            entry = _SharedLifespanEntry()
+            _SHARED_LIFESPANS[app_key] = entry
+        entry.refcount += 1
+
+    acquired = False
+    try:
+        with entry.lock:
+            if entry.stack is None:
+                stack = ExitStack()
+                try:
+                    stack.enter_context(enter_litestar_server_lifespan(app_obj))
+                    fastapi_plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
+                    enter_fastapi: Any = getattr(fastapi_plugin_mod, "enter_fastapi_server_lifespan", None)
+                    if callable(enter_fastapi):
+                        fastapi_cm: Any = enter_fastapi(app_obj)
+                        stack.enter_context(fastapi_cm)
+                    state = stack.enter_context(AsgiLifespan(app_obj, loop=loop))
+                except BaseException:
+                    stack.close()
+                    raise
+                entry.stack = stack
+                entry.state = state
+            shared_state = entry.state
+            acquired = True
+        yield shared_state
+    finally:
+        stack_to_close: ExitStack | None = None
+        with _SHARED_LIFESPANS_LOCK:
+            entry.refcount -= 1
+            if entry.refcount <= 0:
+                _SHARED_LIFESPANS.pop(app_key, None)
+                if acquired:
+                    stack_to_close = entry.stack
+                    entry.stack = None
+        if stack_to_close is not None:
+            stack_to_close.close()
 
 
 class WorkerStartupError(VertebraError, RuntimeError):
@@ -636,8 +698,9 @@ class Worker:
             for (_prefix, app_obj, _protocol), resolved in zip(resolved_mounts, resolved_mount_protocols, strict=True):
                 if resolved == "asgi":
                     try:
-                        lifespan_stack.enter_context(enter_litestar_server_lifespan(app_obj))
-                        state = lifespan_stack.enter_context(AsgiLifespan(app_obj, loop=loop_pool.primary_loop))
+                        state = lifespan_stack.enter_context(
+                            _enter_shared_asgi_lifespan(app_obj, loop=loop_pool.primary_loop)
+                        )
                         lifespan_states[_prefix] = state
                     except Exception as exc:
                         raise WorkerStartupError(_prefix, "lifespan") from exc

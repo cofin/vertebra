@@ -9,6 +9,30 @@ import msgspec
 
 from vertebra.typing import FrozenCamelizedStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.validation import contains_control_or_whitespace
+
+_EXPLICIT_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_HTTP_SCHEMES = frozenset({"http", "https"})
+
+
+def _validate_http_url(url: str, *, field_name: str, allow_relative: bool = False) -> None:
+    """Validate that an explicit URL uses ``http`` or ``https`` with a non-empty host."""
+    if not url:
+        return
+    if contains_control_or_whitespace(url):
+        msg = f"{field_name} must not contain control or whitespace characters"
+        raise ValueError(msg)
+    has_scheme = "://" in url or (_EXPLICIT_SCHEME.match(url) is not None and not url.split(":", 1)[1][:1].isdigit())
+    if not has_scheme:
+        if allow_relative:
+            return
+        msg = f"{field_name} must use an http or https URL scheme"
+        raise ValueError(msg)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in _HTTP_SCHEMES or not parsed.netloc:
+        msg = f"{field_name} must use an http or https URL scheme with a valid host"
+        raise ValueError(msg)
+
 
 TaskState = Literal[
     "submitted",
@@ -225,6 +249,13 @@ class AgentInterface(FrozenCamelizedStruct, frozen=True, kw_only=True, omit_defa
     tenant: str | None = None
     """Optional tenant selector advertised with this binding."""
 
+    def __post_init__(self) -> None:
+        """Reject non-HTTP(S) URL schemes on HTTP-based transport interfaces."""
+        if self.url and self.protocol_binding != "GRPC":
+            _validate_http_url(self.url, field_name="AgentInterface.url", allow_relative=True)
+        elif self.url and "://" in self.url:
+            _validate_http_url(self.url, field_name="AgentInterface.url", allow_relative=False)
+
 
 class AgentCapabilities(FrozenCamelizedStruct, frozen=True, kw_only=True):
     """Capabilities advertised by an A2A 1.0 agent."""
@@ -244,6 +275,11 @@ class AgentProvider(FrozenCamelizedStruct, frozen=True, kw_only=True):
     """Name of the organization operating the agent."""
     url: str | None = None
     """Homepage or documentation URL for the provider organization."""
+
+    def __post_init__(self) -> None:
+        """Validate provider URL scheme when specified."""
+        if self.url is not None and self.url:
+            _validate_http_url(self.url, field_name="AgentProvider.url", allow_relative=False)
 
 
 class AgentSkill(FrozenCamelizedStruct, frozen=True, kw_only=True):
@@ -383,7 +419,13 @@ class AgentCard(FrozenCamelizedStruct, frozen=True, kw_only=True):
         """Resolve scheme and authority from base_url or HTTP request headers."""
         if base_url and base_url.strip():
             cleaned = base_url.strip().rstrip("/")
-            if cleaned.startswith(("http://", "https://")):
+            if contains_control_or_whitespace(cleaned):
+                raise ValueError("AgentCard base_url must not contain control or whitespace characters")
+            has_scheme = "://" in cleaned or (
+                _EXPLICIT_SCHEME.match(cleaned) is not None and not cleaned.split(":", 1)[1][:1].isdigit()
+            )
+            if has_scheme:
+                _validate_http_url(cleaned, field_name="AgentCard base_url", allow_relative=False)
                 return cleaned
             return f"https://{cleaned}"
 

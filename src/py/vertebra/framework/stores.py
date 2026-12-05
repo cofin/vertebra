@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -36,9 +37,9 @@ __all__ = (
 
 
 class BaseKeyValueStore(_StoreBase):
-    """Lock-free monotonic TTL store foundation with driver backing and RESP3 invalidation."""
+    """Thread-safe monotonic TTL store foundation with driver backing and RESP3 invalidation."""
 
-    __slots__ = ("_client_tracking", "_driver", "_key_prefix", "_l1_cache", "_max_l1_entries")
+    __slots__ = ("_client_tracking", "_driver", "_key_prefix", "_l1_cache", "_lock", "_max_l1_entries")
 
     def __init__(
         self,
@@ -55,6 +56,7 @@ class BaseKeyValueStore(_StoreBase):
         self._client_tracking = client_tracking
         self._max_l1_entries = max_l1_entries
         self._l1_cache: OrderedDict[str, tuple[bytes, float | None]] = OrderedDict()
+        self._lock = threading.Lock()
         self._driver = driver
         if self._client_tracking and driver is not None and hasattr(driver, "add_invalidation_listener"):
             driver.add_invalidation_listener(self._on_driver_invalidate)
@@ -133,15 +135,16 @@ class BaseKeyValueStore(_StoreBase):
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Retrieve bytes for key if present and unexpired, optionally renewing TTL."""
         full_key = self._make_key(key)
-        entry = self._l1_cache.get(full_key)
         now = time.monotonic()
-        if entry is not None:
-            value, expires_at = entry
-            if expires_at is not None and now >= expires_at:
-                self._l1_cache.pop(full_key, None)
-                entry = None
-            else:
-                self._l1_cache.move_to_end(full_key)
+        with self._lock:
+            entry = self._l1_cache.get(full_key)
+            if entry is not None:
+                value, expires_at = entry
+                if expires_at is not None and now >= expires_at:
+                    self._l1_cache.pop(full_key, None)
+                    entry = None
+                else:
+                    self._l1_cache.move_to_end(full_key)
         if entry is None:
             if self._driver is None:
                 return None
@@ -191,13 +194,15 @@ class BaseKeyValueStore(_StoreBase):
     async def delete(self, key: str) -> None:
         """Delete key from the store if present."""
         full_key = self._make_key(key)
-        self._l1_cache.pop(full_key, None)
+        with self._lock:
+            self._l1_cache.pop(full_key, None)
         if self._driver is not None:
             await self._driver.delete(full_key)
 
     async def delete_all(self) -> None:
         """Delete every key under this store's key_prefix with prefix-scoped SCAN and UNLINK."""
-        self._l1_cache.clear()
+        with self._lock:
+            self._l1_cache.clear()
         if self._driver is None:
             return
         pattern = f"{self._key_prefix}:*"
@@ -216,16 +221,17 @@ class BaseKeyValueStore(_StoreBase):
     async def expires_in(self, key: str) -> int | None:
         """Return remaining TTL in seconds, or None when missing or expired."""
         full_key = self._make_key(key)
-        entry = self._l1_cache.get(full_key)
-        if entry is not None:
-            _value, expires_at = entry
-            if expires_at is None:
-                return None
-            remaining = expires_at - time.monotonic()
-            if remaining <= 0:
-                self._l1_cache.pop(full_key, None)
-                return None
-            return int(remaining)
+        with self._lock:
+            entry = self._l1_cache.get(full_key)
+            if entry is not None:
+                _value, expires_at = entry
+                if expires_at is None:
+                    return None
+                remaining = expires_at - time.monotonic()
+                if remaining <= 0:
+                    self._l1_cache.pop(full_key, None)
+                    return None
+                return int(remaining)
         if self._driver is not None and hasattr(self._driver, "pttl"):
             pttl_ms = await self._driver.pttl(full_key)
             if pttl_ms in (-2, -1):
@@ -276,16 +282,18 @@ class BaseKeyValueStore(_StoreBase):
         """Insert or update an L1 cache entry and evict oldest entries past max_l1_entries."""
         if self._max_l1_entries == 0:
             return
-        self._l1_cache[full_key] = (value, expires_at)
-        self._l1_cache.move_to_end(full_key)
-        while len(self._l1_cache) > self._max_l1_entries:
-            self._l1_cache.popitem(last=False)
+        with self._lock:
+            self._l1_cache[full_key] = (value, expires_at)
+            self._l1_cache.move_to_end(full_key)
+            while len(self._l1_cache) > self._max_l1_entries:
+                self._l1_cache.popitem(last=False)
 
     def _on_driver_invalidate(self, keys: Any) -> None:
         """Evict local cache entries matching invalidated keys."""
-        for key in keys:
-            str_key = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            self._l1_cache.pop(str_key, None)
+        with self._lock:
+            for key in keys:
+                str_key = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+                self._l1_cache.pop(str_key, None)
 
 
 class ValkeyStore(BaseKeyValueStore):

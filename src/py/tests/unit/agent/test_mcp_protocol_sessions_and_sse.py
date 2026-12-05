@@ -48,6 +48,7 @@ from vertebra.agent.mcp import (
     SUPPORTED_PROTOCOL_VERSIONS,
     UI_EXTENSION,
     UNSUPPORTED_PROTOCOL_VERSION,
+    BlobContent,
     MCPConfig,
     MCPCore,
     MCPHttpRequest,
@@ -64,7 +65,12 @@ from vertebra.agent.mcp import (
 )
 from vertebra.agent.mcp._cache_index import CLAIM_LEASE_S, CacheSlotIndex, SlotPosition, claim_revision
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
-from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
+from vertebra.agent.mcp.protocol import (
+    MCP_HTTP_ACCEPT,
+    compile_mcp_parameter_headers,
+    decode_mcp_header_value,
+    stateless_request_meta,
+)
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSession
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore
@@ -2523,4 +2529,279 @@ async def test_task_status_frame_carries_payload_bytes_framed_once() -> None:
     )
     assert frame.data == expected
     assert frame.encode() == b"event: notifications/tasks/status\ndata: " + expected + b"\n\n"
+    await core.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["POST", "GET", "DELETE"])
+@pytest.mark.parametrize(
+    ("allowed_hosts", "host", "expect_allowed"),
+    [
+        (("example.com",), "EXAMPLE.COM", True),
+        (("example.com",), "evil.com", False),
+        (("localhost:*",), "localhost", True),
+        (("localhost:*",), "localhost:8080", True),
+        (("localhost:*",), "localhost:99999", False),
+        (("[::1]:*",), "[::1]:3000", True),
+        (("[::1]:*",), "[::1]", True),
+        (("[::1]:*",), "[::2]:3000", False),
+        (("api.example.com:8443",), "api.example.com:8443", True),
+        (("api.example.com:8443",), "api.example.com:443", False),
+    ],
+)
+async def test_mcp_allowed_hosts_enforced_across_http_methods(
+    method: str,
+    allowed_hosts: tuple[str, ...],
+    host: str,
+    expect_allowed: bool,
+) -> None:
+    """MCPConfig.allowed_hosts matches exact, case-insensitive, and wildcard-port patterns and returns 403."""
+    core = MCPCore(config=MCPConfig(allowed_hosts=allowed_hosts))
+    body = b'{"jsonrpc":"2.0","id":1,"method":"ping"}' if method == "POST" else b""
+    resp = await core.handle(MCPHttpRequest(method=method, path="/mcp", headers={"Host": host}, body=body))
+    if expect_allowed:
+        assert resp.status != 403
+    else:
+        assert resp.status == 403
+        assert resp.body == b"Host not allowed"
+    await core.aclose()
+
+
+def test_mcp_config_defaults_and_strict_limit_validation() -> None:
+    """MCPConfig defaults max_subscriptions_per_session to 1024 and rejects bool/non-finite limits."""
+    assert MCPConfig().max_subscriptions_per_session == 1024
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_subscriptions_per_session": 0},
+        {"max_subscriptions_per_session": True},
+        {"max_blob_bytes": 0},
+        {"max_blob_bytes": False},
+        {"max_sessions": -1},
+        {"max_sessions": True},
+        {"session_ttl_seconds": float("nan")},
+        {"sse_heartbeat_seconds": float("inf")},
+        {"confirmation_timeout_seconds": 0.0},
+        {"allowed_hosts": ("*.example.com",)},
+    ],
+)
+def test_mcp_config_rejects_invalid_limits_and_host_patterns(kwargs: dict[str, Any]) -> None:
+    """MCPConfig rejects invalid timing, limit, boolean, and wildcard-hostname values."""
+    with pytest.raises(ValueError):
+        MCPConfig(**kwargs)
+
+
+@pytest.mark.parametrize("opt_val", [False, None, "", "   "])
+def test_register_route_handler_opts_out_false_none_and_blank_mcp_tool(opt_val: Any) -> None:
+    """Passing mcp_tool=False, None, or blank strings opts routes out cleanly without registering literals."""
+
+    def handler() -> str:
+        return "ok"
+
+    registry = ToolRegistry()
+    registry.register_route_handler(handler, opt={"mcp_tool": opt_val})
+    assert registry.list_tools() == []
+
+
+@pytest.mark.anyio
+async def test_mcp_session_store_uses_urlsafe_32_byte_tokens() -> None:
+    """MCPSessionStore mints session IDs with the mcp_ prefix and >= 43 token_urlsafe(32) characters."""
+    store = MCPSessionStore()
+    session = await store.create(owner_id="alice", protocol_version="2025-11-25")
+    assert session.session_id.startswith("mcp_")
+    assert len(session.session_id.removeprefix("mcp_")) >= 43
+
+
+def test_mcp_header_value_whitespace_encoding_and_overlapping_sentinel_rejection() -> None:
+    """Leading/trailing whitespace values base64-encode cleanly and overlapping sentinels are rejected."""
+    encoded = encode_mcp_header_value(" padded ")
+    assert encoded.startswith("=?base64?")
+    assert decode_mcp_header_value(encoded) == " padded "
+    with pytest.raises(ValueError):
+        decode_mcp_header_value("=?base64?=")
+
+
+def test_compile_mcp_parameter_headers_supports_refs_rfc6901_and_list_types() -> None:
+    """Header compilation resolves local $defs with RFC 6901 unescaping, 2020-12 list types, and memoization."""
+    schema = {
+        "$defs": {
+            "a/b~c": {"type": ["string", "null"], "x-mcp-header": "x-tenant"},
+            "plain": {"type": "object", "properties": {"id": {"type": "integer"}}},
+        },
+        "type": "object",
+        "properties": {
+            "tenant": {"$ref": "#/$defs/a~1b~0c"},
+            "first": {"$ref": "#/$defs/plain"},
+            "second": {"$ref": "#/$defs/plain"},
+        },
+    }
+    compiled = compile_mcp_parameter_headers(schema)
+    assert compiled == (("Mcp-Param-x-tenant", ("tenant",), str),)
+
+
+@pytest.mark.anyio
+async def test_mcp_blob_precheck_rejects_oversized_base64() -> None:
+    """Binary media payloads exceeding max_blob_bytes fail before base64 decoding."""
+    core = MCPCore(config=MCPConfig(max_blob_bytes=4))
+
+    def big_image() -> BlobContent:
+        return BlobContent(type="image", data="QUJDREVGRw==", mimeType="image/png")
+
+    core.registry.register_tool(Tool(big_image, name="big_image", description="Returns oversized blob"))
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={
+                "MCP-Protocol-Version": "2026-07-28",
+                "Mcp-Method": "tools/call",
+                "Mcp-Name": "big_image",
+                "Accept": MCP_HTTP_ACCEPT,
+            },
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "big_image", "arguments": {}, "_meta": stateless_request_meta()},
+                }
+            ),
+        )
+    )
+    assert resp.status == 200
+    assert b"max_blob_bytes" in resp.body
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_prompts_get_sanitizes_unexpected_exceptions() -> None:
+    """Unexpected prompt getter exceptions are logged and surfaced as a generic error message."""
+    core = MCPCore()
+
+    def broken_prompt() -> list[PromptMessage]:
+        raise RuntimeError("secret-db-password-leak")
+
+    core.registry.register_prompt(PromptEntry(name="broken", description="Broken", getter=broken_prompt))
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={
+                "MCP-Protocol-Version": "2026-07-28",
+                "Mcp-Method": "prompts/get",
+                "Mcp-Name": "broken",
+                "Accept": MCP_HTTP_ACCEPT,
+            },
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "prompts/get",
+                    "params": {"name": "broken", "arguments": {}, "_meta": stateless_request_meta()},
+                }
+            ),
+        )
+    )
+    assert b"Prompt rendering failed" in resp.body
+    assert b"secret-db-password-leak" not in resp.body
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_subscriptions_listen_identical_error_for_missing_and_cross_owner_tasks_and_filter_cap() -> None:
+    """subscriptions/listen returns identical 400/-32602 for missing and cross-owner taskIds and enforces caps."""
+    core = MCPCore(config=MCPConfig(max_subscriptions_per_session=2))
+    alice = AgentContext(CallerIdentity(user_id="alice"))
+    bob = AgentContext(CallerIdentity(user_id="bob"))
+    task = await core.task_store.create("job", owner_id=alice.identity.owner_key())
+
+    listen_headers = {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "subscriptions/listen",
+        "Accept": MCP_HTTP_ACCEPT,
+    }
+    missing_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=bob,
+            headers=listen_headers,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "subscriptions/listen",
+                    "params": {"notifications": {"taskIds": ["task_missing"]}, "_meta": stateless_request_meta()},
+                }
+            ),
+        )
+    )
+    cross_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=bob,
+            headers=listen_headers,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "subscriptions/listen",
+                    "params": {"notifications": {"taskIds": [task.task_id]}, "_meta": stateless_request_meta()},
+                }
+            ),
+        )
+    )
+    assert missing_resp.status == 400
+    assert cross_resp.status == 400
+    assert missing_resp.body == cross_resp.body
+
+    over_cap = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=alice,
+            headers=listen_headers,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "subscriptions/listen",
+                    "params": {
+                        "notifications": {"resourceUris": ["file:///1", "file:///2", "file:///3"]},
+                        "_meta": stateless_request_meta(),
+                    },
+                }
+            ),
+        )
+    )
+    assert over_cap.status == 400
+    assert b"max_subscriptions_per_session" in over_cap.body
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_method_not_found_truncates_method_and_null_id_returns_response() -> None:
+    """Explicit null id produces a JSON-RPC response and unknown methods are truncated to 128 chars."""
+    core = MCPCore()
+    long_method = "m" * 200
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={
+                "MCP-Protocol-Version": "2026-07-28",
+                "Mcp-Method": long_method,
+                "Accept": MCP_HTTP_ACCEPT,
+            },
+            body=encode_json_bytes(
+                {"jsonrpc": "2.0", "id": None, "method": long_method, "params": {"_meta": stateless_request_meta()}}
+            ),
+        )
+    )
+    assert resp.status == 404
+    assert ("m" * 128).encode() in resp.body
+    assert ("m" * 129).encode() not in resp.body
     await core.aclose()

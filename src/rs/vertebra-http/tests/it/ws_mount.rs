@@ -167,6 +167,7 @@ async fn ws_mount_upgrades_forwards_pubsub_and_closes_on_server_shutdown() {
         let config = Arc::new(ServerConfig {
             bind: addr,
             enable_h2c_prior_knowledge,
+            enable_public_realtime: true,
             drain_timeout: Duration::from_millis(200),
             ..ServerConfig::default()
         });

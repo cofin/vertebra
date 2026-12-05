@@ -651,7 +651,7 @@ async def test_direct_dispatch_file_pathsend_and_sse_ping_offload(tmp_path: Path
     assert sse_res is None
     assert sent_messages[0]["type"] == "http.response.start"
     assert sent_messages[0]["status"] == 200
-    assert (b"x-vertebra-sse-ping-interval", b"15") in sent_messages[0]["headers"]
+    assert (b"x-vertebra-sse-ping-interval", b"15") not in [(k.lower(), v) for k, v in sent_messages[0]["headers"]]
     assert any(m["type"] == "http.response.sse" and m.get("ping_interval_s") == 15 for m in sent_messages)
     assert sent_messages[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
 
@@ -696,7 +696,7 @@ async def test_direct_dispatch_file_pathsend_and_sse_ping_offload(tmp_path: Path
     assert sse_proto.complete is True
     assert sse_proto.status == 200
     sse_proto_resp = sse_proto.take_response()
-    assert (b"x-vertebra-sse-ping-interval", b"15") in [(k.lower(), v) for k, v in sse_proto_resp.headers]
+    assert (b"x-vertebra-sse-ping-interval", b"15") not in [(k.lower(), v) for k, v in sse_proto_resp.headers]
     assert b"tick-1" in sse_proto_resp.body and b"tick-2" in sse_proto_resp.body
 
 
@@ -1294,3 +1294,197 @@ async def test_fastpath_core_provider_registry_and_shared_primitives() -> None:
 def test_litestar_compiled_route_inherits_compiled_route_base() -> None:
     """Litestar CompiledRoute inherits CompiledRouteBase."""
     assert issubclass(CompiledRoute, CompiledRouteBase)
+
+
+@pytest.mark.parametrize(
+    "export_name",
+    [
+        "RedisStore",
+        "ValkeyStore",
+        "StoreQueueBackend",
+        "StoreQueueBackendConfig",
+        "SHMQueueBackendConfig",
+        "DITaskDependencyProvider",
+        "create_store_queue_config",
+        "openapi",
+    ],
+)
+def test_litestar_package_reexports_stores_queues_and_openapi(export_name: str) -> None:
+    """Verify public Litestar extension package exports stores, queue configs, and openapi module."""
+    import vertebra.extensions.litestar as ls_ext
+
+    assert export_name in ls_ext.__all__
+    assert getattr(ls_ext, export_name) is not None
+
+
+@pytest.mark.anyio
+async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_exports(tmp_path: Path) -> None:
+    """Verify typed Decoder cache, HEAD body stripping, sync_to_thread, v3 DI hook, Response exact check, and store namespace."""
+    import contextlib
+    import threading
+
+    from litestar import route
+    from litestar.background_tasks import BackgroundTask
+    from litestar.params import JSONBody as LitestarJSONBody
+    from litestar.response import Redirect, Response
+
+    import vertebra.extensions.litestar as ls_ext
+    from vertebra.extensions.litestar.fastpath import _serialize_litestar_response
+
+    class _Item(msgspec.Struct):
+        name: str
+
+    caller_tid = threading.get_ident()
+    worker_tids: list[int] = []
+
+    @get("/threaded", sync_to_thread=True)
+    def threaded_route() -> dict[str, str]:
+        worker_tids.append(threading.get_ident())
+        return {"ok": "threaded"}
+
+    @post("/typed-body")
+    async def typed_body(data: LitestarJSONBody[_Item]) -> dict[str, str]:
+        return {"name": data.name}
+
+    @route("/head-check", http_method=["GET", "HEAD"], sync_to_thread=False)
+    def head_check() -> str:
+        return "hello-world"
+
+    @post("/v3-body")
+    async def v3_body(payload: LitestarJSONBody[_Item]) -> dict[str, str]:
+        return {"name": payload.name}
+
+    app = Litestar(route_handlers=[threaded_route, typed_body, head_check, v3_body])
+    fp = FastPath.from_app(app)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    typed_plan = next(p for p in fp._direct_plans.values() if p.body_param == "data")
+    assert isinstance(typed_plan.body_decoder, msgspec.json.Decoder)
+    v3_plan = next(p for p in fp._direct_plans.values() if p.body_param == "payload")
+    assert isinstance(v3_plan.body_decoder, msgspec.json.Decoder)
+    res_v3_body = await fp.dispatch(
+        AsgiScope.from_parts(method="POST", path="/v3-body", body=b'{"name":"gear"}'),
+        noop_receive,
+        noop_send,
+    )
+    assert res_v3_body is not None and decode_json(bytes(res_v3_body[2])) == {"name": "gear"}
+
+    res_threaded = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/threaded"), noop_receive, noop_send)
+    assert res_threaded is not None and res_threaded[0] == 200
+    assert worker_tids and worker_tids[0] != caller_tid
+
+    res_head = await fp.dispatch(AsgiScope.from_parts(method="HEAD", path="/head-check"), noop_receive, noop_send)
+    assert res_head is not None
+    assert res_head[2] == b""
+    assert dict((k.lower(), v) for k, v in res_head[1])[b"content-length"] == b"11"
+
+    assert _serialize_litestar_response(Redirect("/next"), default_status=302) is None
+    etag_resp_cls = type("Response", (), {"__module__": "litestar.response.base"})
+    resp_with_etag = etag_resp_cls()
+    resp_with_etag.content = "hi"
+    resp_with_etag.status_code = 200
+    resp_with_etag.etag = SimpleNamespace(value="1")
+    assert _serialize_litestar_response(resp_with_etag, default_status=200) is None
+    assert _serialize_litestar_response(Response("hi", encoding="latin-1"), default_status=200) is not None
+
+    di_events: list[str] = []
+    bg_ran: list[bool] = []
+
+    class _V3Handler:
+        _injection_setup = object()
+
+        @contextlib.asynccontextmanager
+        async def _create_di_request_context(self, dep_ctx: Any, scope: Any) -> Any:
+            di_events.append(f"enter:{dep_ctx}")
+            try:
+                yield
+            finally:
+                di_events.append("exit")
+
+        async def _call_handler_function(self, *, request: Any) -> Any:
+            _ = request
+            from litestar.response.base import ASGIResponse as RealASGIResponse
+
+            return RealASGIResponse(
+                status_code=200,
+                body=b"v3-ok",
+                media_type="text/plain",
+                background=BackgroundTask(lambda: bg_ran.append(True)),
+            )
+
+    class _DummyReq:
+        def __init__(self, scope: Any, receive: Any, send: Any) -> None:
+            _ = (scope, receive, send)
+
+    v3_compiled = CompiledRoute(
+        handler_id=999,
+        method="GET",
+        path_template="/v3",
+        route=None,
+        route_handler=_V3Handler(),
+        kwargs_model=None,
+        request_class=_DummyReq,
+        has_guards=False,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+        handler_owns_call_handler=True,
+        has_injection_setup=True,
+    )
+    v3_scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v3",
+        "headers": [],
+        "state": {},
+        "app": SimpleNamespace(dependency_context="ctx1"),
+    }
+    v3_res = await dispatch_handler_direct(v3_compiled, scope=v3_scope, body=b"", receive=noop_receive, send=noop_send)
+    assert v3_res is not None and v3_res[2] == b"v3-ok"
+    assert di_events == ["enter:ctx1", "exit"]
+    assert bg_ran == [True]
+
+    sample_file = tmp_path / "ranged.txt"
+    sample_file.write_text("0123456789", encoding="utf-8")
+
+    @get("/ranged", sync_to_thread=False)
+    def ranged_file() -> Any:
+        return File(path=sample_file)
+
+    ranged_app = Litestar(route_handlers=[ranged_file])
+    ranged_compiled = next(iter(compile_fastpath_routes(ranged_app).values()))
+    sent_ranged: list[dict[str, Any]] = []
+
+    async def capture_ranged(msg: dict[str, Any]) -> None:
+        sent_ranged.append(msg)
+
+    ranged_scope = _make_scope(
+        ranged_app,
+        method="GET",
+        path="/ranged",
+        route_handler=ranged_compiled.route_handler,
+        headers=[(b"if-none-match", b'"abc"')],
+    )
+    await dispatch_handler_direct(
+        ranged_compiled, scope=ranged_scope, body=b"", receive=noop_receive, send=capture_ranged
+    )
+    assert all(m["type"] != "http.response.pathsend" for m in sent_ranged)
+
+    mem_store = ls_ext.MemoryStore(key_prefix="root")
+    ns_a = mem_store.with_namespace("alpha")
+    ns_b = mem_store.with_namespace("beta")
+    await ns_a.set_many({"k": b"1", "k2": b"2"})
+    await ns_b.set("k", b"9")
+    assert await ns_a.get_many(["k", "k2", "missing"]) == {"k": b"1", "k2": b"2", "missing": None}
+    assert await ns_b.get("k") == b"9"
+    assert await mem_store.get("k") is None
+    await ns_a.delete_all()
+    assert await ns_b.get("k") == b"9"
+
+    _ = v3_body

@@ -17,20 +17,30 @@ from vertebra.framework.di import (
     Dependency,
     DependencyBinding,
     DIContext,
-    DIDivergenceError,
-    DIError,
+    DIContextClosedError,
+    DIException,
+    DIGraphError,
     DIRegistrationError,
     DIRegistry,
+    DIResolutionError,
     DIScopeError,
+    DivergenceError,
+    DivergenceWarning,
+    InjectionParameter,
+    InjectionTarget,
     MissingProviderError,
+    MissingSeedError,
     NamedDependency,
     Provider,
+    ProviderKind,
+    RequestParameter,
+    ScopeMismatchError,
     TypeDependency,
     extract_dependency_marker,
     inspect_callable_bindings,
     provide,
 )
-from vertebra.framework.params import FromQuery, SkipValidation, SkipValidationMarker
+from vertebra.framework.params import FromQuery, SkipValidation, _SkipValidation
 from vertebra.typing import VertebraError
 
 
@@ -47,10 +57,10 @@ class CustomState(dict[str, Any]):
 
 
 class SkipValidationLookalike(msgspec.Struct, frozen=True, gc=False):
-    """Unrelated marker that must not be mistaken for the framework SkipValidationMarker."""
+    """Unrelated metadata that must not be mistaken for the framework _SkipValidation metadata."""
 
 
-SkipValidationLookalike.__name__ = "SkipValidationMarker"
+SkipValidationLookalike.__name__ = "_SkipValidation"
 
 
 type AliasNamedService = Annotated[SampleService, Dependency("aliased_svc")]
@@ -206,55 +216,66 @@ def test_default_scopes_constant() -> None:
 
 
 def test_di_exception_hierarchy_and_attributes() -> None:
-    """All seven DI exception classes inherit from DIError and expose structured metadata."""
-    assert issubclass(DIError, VertebraError)
-    assert issubclass(DIRegistrationError, DIError)
-    assert issubclass(DIScopeError, DIError)
+    """All DI v3 exception classes inherit from DIException with graph and resolution subtrees."""
+    assert issubclass(DIException, VertebraError)
+    assert issubclass(DIGraphError, DIException)
+    assert issubclass(DIResolutionError, DIException)
+    assert issubclass(DIRegistrationError, DIGraphError)
+    assert issubclass(ScopeMismatchError, DIResolutionError)
+    assert issubclass(MissingSeedError, DIResolutionError)
+    assert issubclass(DIScopeError, DIResolutionError)
+    assert issubclass(DIContextClosedError, DIResolutionError)
+    assert issubclass(DivergenceWarning, UserWarning)
 
     cycle_err = CircularDependencyError(("a", SampleService, "a"))
-    assert isinstance(cycle_err, DIError)
+    assert isinstance(cycle_err, DIGraphError)
     assert cycle_err.cycle == ("a", SampleService, "a")
 
     missing_err = MissingProviderError("db", "get_user")
-    assert isinstance(missing_err, DIError)
+    assert isinstance(missing_err, DIGraphError)
     assert missing_err.key == "db"
     assert missing_err.consumer == "get_user"
 
     captive_err = CaptiveDependencyError(SampleService, "app", "session", "request")
-    assert isinstance(captive_err, DIError)
+    assert isinstance(captive_err, DIGraphError)
     assert captive_err.provider_key is SampleService
     assert captive_err.provider_scope == "app"
     assert captive_err.dependency_key == "session"
     assert captive_err.dependency_scope == "request"
 
-    div_err = DIDivergenceError(SampleService, "app")
-    assert isinstance(div_err, DIError)
+    div_err = DivergenceError(SampleService, "app")
+    assert isinstance(div_err, DIGraphError)
     assert div_err.provider_key is SampleService
     assert div_err.scope == "app"
 
+    seed_err = MissingSeedError("token", scope="request")
+    assert isinstance(seed_err, DIResolutionError)
+    assert seed_err.keys == ("token",)
+    assert seed_err.scope == "request"
+
 
 @pytest.mark.parametrize(
-    ("kwargs", "expected_key", "expected_kind", "expected_skip"),
+    ("kwargs", "expected_key", "expected_kind"),
     [
-        ({}, None, None, False),
-        ({"key": "db"}, "db", "named", False),
-        ({"key": SampleService}, SampleService, "type", False),
-        ({"key": "db", "kind": "named", "skip_validation": True}, "db", "named", True),
-        ({"kind": "type"}, None, "type", False),
+        ({}, None, ProviderKind.NAMED),
+        ({"key": "db"}, "db", ProviderKind.NAMED),
+        ({"key": SampleService}, SampleService, ProviderKind.TYPE),
+        ({"key": "db", "kind": "named"}, "db", ProviderKind.NAMED),
+        ({"kind": "type"}, None, ProviderKind.TYPE),
+        ({"kind": ProviderKind.TYPE}, None, ProviderKind.TYPE),
     ],
 )
 def test_dependency_marker_valid(
     kwargs: dict[str, Any],
     expected_key: Any,
-    expected_kind: Any,
-    expected_skip: bool,
+    expected_kind: ProviderKind,
 ) -> None:
-    """Valid Dependency markers populate key, inferred kind, and skip_validation cleanly."""
+    """Valid Dependency markers populate key and normalize kind to ProviderKind."""
     marker = Dependency(**kwargs)
     assert marker.key == expected_key
-    assert marker.kind == expected_kind
-    assert marker.skip_validation is expected_skip
+    assert marker.kind is expected_kind
     assert isinstance(hash(marker), int)
+    assert not hasattr(marker, "skip_validation")
 
 
 @pytest.mark.parametrize(
@@ -279,9 +300,9 @@ def test_dependency_marker_invalid_raises(kwargs: dict[str, Any]) -> None:
         (NamedDependency[int], int, Dependency(kind="named"), False),
         (TypeDependency[SampleService], SampleService, Dependency(kind="type"), False),
         (
-            Annotated[SampleService, Dependency("k", skip_validation=True)],
+            SkipValidation[Annotated[SampleService, Dependency("k")]],
             SampleService,
-            Dependency("k", kind="named", skip_validation=True),
+            Dependency("k", kind="named"),
             True,
         ),
         (
@@ -308,7 +329,7 @@ def test_dependency_marker_invalid_raises(kwargs: dict[str, Any]) -> None:
             Dependency(kind="type"),
             False,
         ),
-        (Annotated[SampleService, SkipValidationMarker], SampleService, None, True),
+        (Annotated[SampleService, _SkipValidation], SampleService, None, True),
         (Annotated[SampleService, SkipValidationLookalike()], SampleService, None, False),
         (Annotated[SampleService, SkipValidationLookalike], SampleService, None, False),
         (SampleService, SampleService, None, False),
@@ -331,37 +352,44 @@ def test_extract_dependency_marker(
     assert skip_validation is expected_skip
 
 
-def test_provide_bare_and_parameterized() -> None:
-    """@provide works bare and parameterized, producing frozen Providers with accurate metadata."""
-    bare_type = provide(_sync_service_fn)
+def test_provide_parenthesized_and_provider_call() -> None:
+    """@provide() uses parenthesized Litestar v3 decorator form and Provider delegates __call__."""
+    bare_type = provide()(_sync_service_fn)
     assert isinstance(bare_type, Provider)
     assert bare_type.resolved_key is SampleService
-    assert bare_type.resolved_kind == "type"
+    assert bare_type.resolved_kind is ProviderKind.TYPE
     assert bare_type.scope == "handler"
     assert bare_type.return_type is SampleService
     assert bare_type.is_async is False
     assert bare_type.is_generator is False
     assert bare_type.is_async_generator is False
+    assert isinstance(bare_type(), SampleService)
 
-    bare_named = provide(_sync_scalar_fn)
-    assert bare_named.resolved_key == "_sync_scalar_fn"
-    assert bare_named.resolved_kind == "named"
-    assert bare_named.return_type is str
+    positional_scope = provide("app")(_sync_scalar_fn)
+    assert positional_scope.resolved_key == "_sync_scalar_fn"
+    assert positional_scope.resolved_kind is ProviderKind.NAMED
+    assert positional_scope.scope == "app"
+    assert positional_scope.return_type is str
+    assert positional_scope() == "test-token-placeholder"
 
-    param_async = provide(scope="request", key="db", use_cache=False, sync_to_thread=False)(_async_db_fn)
+    param_async = provide(scope="request", key="db", sync_to_thread=False)(_async_db_fn)
     assert param_async.resolved_key == "db"
-    assert param_async.resolved_kind == "named"
+    assert param_async.resolved_kind is ProviderKind.NAMED
     assert param_async.scope == "request"
     assert param_async.is_async is True
     assert param_async.is_generator is False
     assert param_async.is_async_generator is False
-    assert param_async.use_cache is False
     assert param_async.sync_to_thread is False
+    assert not hasattr(param_async, "use_cache")
 
-    class_provider = provide(SampleService)
+    class_provider = provide()(SampleService)
     assert class_provider.resolved_key is SampleService
-    assert class_provider.resolved_kind == "type"
+    assert class_provider.resolved_kind is ProviderKind.TYPE
     assert class_provider.return_type is SampleService
+
+    with pytest.raises(DIRegistrationError):
+        provide(cast_any := _sync_service_fn)
+    assert cast_any is _sync_service_fn
 
     mutable_ref: Any = bare_type
     with pytest.raises(AttributeError):
@@ -396,14 +424,15 @@ def test_provider_generator_return_unwrapping(
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"dependency": _unannotated_fn, "kind": "type"},
-        {"dependency": _any_return_fn, "kind": "type"},
-        {"dependency": _none_return_fn, "kind": "type"},
-        {"dependency": None, "is_seed": False},
-        {"dependency": _sync_service_fn, "key": "db", "kind": "type"},
-        {"dependency": _sync_service_fn, "key": SampleService, "kind": "named"},
-        {"dependency": _sync_service_fn, "scope": ""},
-        {"dependency": lambda: 1},
+        {"fn": _unannotated_fn, "kind": "type"},
+        {"fn": _any_return_fn, "kind": "type"},
+        {"fn": _none_return_fn, "kind": "type"},
+        {"fn": None},
+        {"fn": _sync_service_fn, "is_seed": True},
+        {"fn": _sync_service_fn, "key": "db", "kind": "type"},
+        {"fn": _sync_service_fn, "key": SampleService, "kind": "named"},
+        {"fn": _sync_service_fn, "scope": ""},
+        {"fn": lambda: 1},
     ],
 )
 def test_provider_validation_errors(kwargs: dict[str, Any]) -> None:
@@ -415,19 +444,29 @@ def test_provider_validation_errors(kwargs: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     ("key", "scope", "expected_kind"),
     [
-        (SampleRequest, "request", "type"),
-        ("task_id", "request", "named"),
-        (CustomState, "app", "type"),
+        (SampleRequest, "request", ProviderKind.TYPE),
+        ("task_id", "request", ProviderKind.NAMED),
+        (CustomState, "app", ProviderKind.TYPE),
     ],
 )
-def test_provider_seed(key: Any, scope: str, expected_kind: str) -> None:
-    """Provider.seed constructs seed providers with dependency=None and resolved key/kind."""
-    seed = Provider.seed(key, scope=scope)
+def test_provider_seed(key: Any, scope: str, expected_kind: ProviderKind) -> None:
+    """Provider.seed and Provider(fn=None, key=...) build seed providers that reject __call__."""
+    seed = Provider.seed(key, scope)
     assert seed.is_seed is True
-    assert seed.dependency is None
+    assert seed.fn is None
     assert seed.scope == scope
     assert seed.resolved_key == key
-    assert seed.resolved_kind == expected_kind
+    assert seed.resolved_kind is expected_kind
+
+    implicit_seed = Provider(key=key, scope=scope)
+    assert implicit_seed.is_seed is True
+    assert implicit_seed.resolved_key == key
+
+    default_scope_seed = Provider.seed(key)
+    assert default_scope_seed.scope == "handler"
+
+    with pytest.raises(DIResolutionError):
+        seed()
 
 
 def test_provider_value_and_scalar_guard() -> None:
@@ -436,23 +475,47 @@ def test_provider_value_and_scalar_guard() -> None:
     svc_provider = Provider.value(svc)
     assert svc_provider.scope == "app"
     assert svc_provider.resolved_key is SampleService
-    assert svc_provider.resolved_kind == "type"
+    assert svc_provider.resolved_kind is ProviderKind.TYPE
     assert svc_provider.return_type is SampleService
-    assert svc_provider.dependency is not None
-    assert svc_provider.dependency() is svc
-    assert inspect_callable_bindings(svc_provider.dependency) == ()
+    assert svc_provider.fn is not None
+    assert svc_provider() is svc
+    assert inspect_callable_bindings(svc_provider.fn) == ()
 
     state = CustomState(env="test")
     state_provider = Provider.value(state)
     assert state_provider.resolved_key is CustomState
-    assert state_provider.resolved_kind == "type"
+    assert state_provider.resolved_kind is ProviderKind.TYPE
 
     token_provider = Provider.value("test-token-placeholder", key="api_token", scope="request")
     assert token_provider.scope == "request"
     assert token_provider.resolved_key == "api_token"
-    assert token_provider.resolved_kind == "named"
-    assert token_provider.dependency is not None
-    assert token_provider.dependency() == "test-token-placeholder"
+    assert token_provider.resolved_kind is ProviderKind.NAMED
+    assert token_provider.fn is not None
+    assert token_provider() == "test-token-placeholder"
+
+
+def test_injection_target_from_callable() -> None:
+    """InjectionTarget.from_callable builds public InjectionParameter and RequestParameter entries."""
+
+    def handler(
+        svc: TypeDependency[SampleService],
+        tag: NamedDependency[str] = "default",
+        page: FromQuery[int] = 1,
+    ) -> str:
+        return f"{svc}:{tag}:{page}"
+
+    target = InjectionTarget.from_callable(handler, scope="handler")
+    assert target.scope == "handler"
+    assert len(target.parameters) == 2
+    assert isinstance(target.parameters[0], InjectionParameter)
+    assert target.parameters[0].key is SampleService
+    assert target.parameters[0].kind is ProviderKind.TYPE
+    assert target.parameters[1].key == "tag"
+    assert target.parameters[1].is_optional is True
+    assert len(target.request_parameters) == 1
+    assert isinstance(target.request_parameters[0], RequestParameter)
+    assert target.request_parameters[0].location == "query"
+    assert target.request_parameters[0].wire_name == "page"
 
 
 @pytest.mark.parametrize(
@@ -520,17 +583,17 @@ def _solve_twice_fast(registry: DIRegistry, key: Any) -> tuple[Any, Any]:
 
 
 def _solve_twice_in_context(registry: DIRegistry, key: Any) -> tuple[Any, Any]:
-    """Resolve ``key`` twice through an entered ``DIContext``."""
-    with DIContext(registry, "handler") as ctx:
-        return ctx.solve_sync(key), ctx.solve_sync(key)
+    """Resolve ``key`` across two distinct handler-scoped ``DIContext`` instances."""
+    with DIContext(registry, "handler") as first_ctx, DIContext(registry, "handler") as second_ctx:
+        return first_ctx.solve_sync(key), second_ctx.solve_sync(key)
 
 
 def _solve_twice_async(registry: DIRegistry, key: Any) -> tuple[Any, Any]:
-    """Resolve ``key`` twice through the asynchronous ``DIContext`` path."""
+    """Resolve ``key`` across two distinct asynchronous ``DIContext`` instances."""
 
     async def _run() -> tuple[Any, Any]:
-        async with DIContext(registry, "handler") as ctx:
-            return await ctx.solve(key), await ctx.solve(key)
+        async with DIContext(registry, "handler") as first_ctx, DIContext(registry, "handler") as second_ctx:
+            return await first_ctx.solve(key), await second_ctx.solve(key)
 
     return asyncio.run(_run())
 
@@ -542,7 +605,7 @@ def _solve_twice_async(registry: DIRegistry, key: Any) -> tuple[Any, Any]:
 )
 def test_request_param_default_factory_is_fresh_per_resolution(solve_twice: Any) -> None:
     """An absent factory-backed request parameter is left to the struct, so each instance gets its own default."""
-    registry = DIRegistry([Provider(FactoryQueryStruct, key="filters", scope="handler", use_cache=False)]).freeze()
+    registry = DIRegistry([Provider(FactoryQueryStruct, key="filters", scope="handler")]).freeze()
     (declaration,) = registry.get_plan("filters").request_params
     assert declaration.has_default is True
     assert declaration.default is None
@@ -557,7 +620,7 @@ def test_request_param_default_factory_is_fresh_per_resolution(solve_twice: Any)
 
 def test_request_param_default_factory_yields_to_supplied_value() -> None:
     """A supplied request parameter still wins over the struct field factory."""
-    registry = DIRegistry([Provider(FactoryQueryStruct, key="filters", scope="handler", use_cache=False)]).freeze()
+    registry = DIRegistry([Provider(FactoryQueryStruct, key="filters", scope="handler")]).freeze()
     resolved = DIContext.solve_sync_fast(
         registry,
         registry.validate_scope("handler"),
@@ -585,7 +648,7 @@ def test_struct_default_factory_is_fresh_per_resolution(
     assert items_binding.default_factory is list
     assert isinstance(hash(items_binding), int)
 
-    registry = DIRegistry([Provider(struct_cls, key="cfg", scope="handler", use_cache=False)]).freeze()
+    registry = DIRegistry([Provider(struct_cls, key="cfg", scope="handler")]).freeze()
     assert all(name != "items" for name, _ in registry.get_plan("cfg").default_params)
 
     first, second = solve_twice(registry, "cfg")
@@ -616,9 +679,9 @@ def test_inspect_callable_bindings_receiver_handling(target: Any, expected: list
         lambda: Provider.seed(""),
         lambda: Provider.value(SampleService(), key=""),
         lambda: Provider.value(SampleService(), key=_INVALID_KEY),
-        lambda: provide(_sync_service_fn, key="db", kind="type"),
+        lambda: provide(key="db", kind="type")(_sync_service_fn),
         lambda: provide(key=SampleService, kind="named")(_sync_service_fn),
-        lambda: provide(_sync_service_fn, kind=_INVALID_KIND),
+        lambda: provide(kind=_INVALID_KIND)(_sync_service_fn),
     ],
 )
 def test_provider_factories_reject_invalid_key_and_kind(build: Any) -> None:

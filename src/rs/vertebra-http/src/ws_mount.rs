@@ -38,7 +38,7 @@ impl Default for WsConfig {
             max_message_size: 64 * 1024 * 1024,
             ping_interval: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(60),
-            enable_permessage_deflate: true,
+            enable_permessage_deflate: false,
             fast_connect: false,
         }
     }
@@ -182,12 +182,22 @@ fn has_header_token(headers: &HeaderMap, name: HeaderName, expected: &str) -> bo
         .any(|token| token.trim().eq_ignore_ascii_case(expected))
 }
 
-/// Validate the `Origin` header against an allowlist of origins (empty allowlist allows all).
+/// Validate the `Origin` header against an allowlist of origins.
+///
+/// Requests without an `Origin` header are allowed when `allowed_origins` is empty so
+/// non-browser clients continue to connect; browser requests carrying an `Origin` header
+/// are rejected when `allowed_origins` is empty unless `"*"` is explicitly configured.
 pub fn validate_origin(headers: &HeaderMap, allowed_origins: &[&str]) -> bool {
-    if allowed_origins.is_empty() || allowed_origins.contains(&"*") {
+    if allowed_origins.contains(&"*") {
         return true;
     }
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return allowed_origins.is_empty();
+    };
+    if allowed_origins.is_empty() {
+        return false;
+    }
+    let Ok(origin) = origin_val.to_str() else {
         return false;
     };
     allowed_origins

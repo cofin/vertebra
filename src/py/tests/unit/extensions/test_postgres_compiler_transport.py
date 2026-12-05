@@ -988,7 +988,10 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
                 await adapter_async.execute("INSERT INTO items (id) VALUES (7) /* DUPLICATE_TRIGGER */")
 
             dbapi_async = AsyncDBAPIConnection(
-                "postgres+vtb_async://localhost/app", driver=native_async, share_pool=False
+                "postgres+vtb_async://localhost/app",
+                driver=native_async,
+                share_pool=False,
+                autocommit=True,
             )
             try:
                 cur = dbapi_async.cursor()
@@ -1034,7 +1037,12 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
         with pytest.raises(UniqueViolationError):
             adapter_sync.execute("INSERT INTO items (id) VALUES (7) /* DUPLICATE_TRIGGER */")
 
-        dbapi_sync = SyncDBAPIConnection("postgres+vtb://localhost/app", driver=native_sync, share_pool=False)
+        dbapi_sync = SyncDBAPIConnection(
+            "postgres+vtb://localhost/app",
+            driver=native_sync,
+            share_pool=False,
+            autocommit=True,
+        )
         try:
             cur = dbapi_sync.cursor()
             assert isinstance(cur, _SyncCountingCursor)

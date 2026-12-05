@@ -66,7 +66,7 @@ class RsgiAdapter:
             protocol = request.rsgi_protocol()
         else:
             raw_path: str = getattr(request, "path", "/")
-            if self._mount_prefix and raw_path.startswith(self._mount_prefix):
+            if self._mount_prefix and (raw_path == self._mount_prefix or raw_path.startswith(f"{self._mount_prefix}/")):
                 path = raw_path[len(self._mount_prefix) :] or "/"
             else:
                 path = raw_path

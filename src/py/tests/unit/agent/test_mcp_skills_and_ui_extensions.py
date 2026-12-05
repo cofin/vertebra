@@ -56,6 +56,8 @@ from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, stateless_request_meta
 from vertebra.agent.mcp.routes import build_well_known_mcp_document
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore
+from vertebra.agent.mcp.skills import FilesystemSkillSource, parse_skill_frontmatter
+from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.task_binding import MCP_TASKS_EXTENSION, TasksBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
@@ -1465,3 +1467,58 @@ async def test_cache_wrappers_store_single_prefixed_keys_and_isolate_shared_stor
     assert resolve_relative_key_prefix(public_prefix_store, "svc:mcp:task:", owns_store=False) == "task:"
     assert resolve_relative_key_prefix(public_prefix_store, "svc:mcp:", owns_store=False) == ""
     assert resolve_relative_key_prefix(public_prefix_store, "other:task:", owns_store=False) == "other:task:"
+
+
+def test_parse_skill_frontmatter_rejects_yaml_aliases() -> None:
+    """YAML anchor aliases in SKILL.md frontmatter are rejected without expansion."""
+    doc = "---\nbase: &a\n  - x\n  - y\nexpanded: [*a, *a]\n---\nBody text\n"
+    meta, body = parse_skill_frontmatter(doc)
+    assert meta == {}
+    assert body == "Body text\n"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "skill://demo/SKILL.md?query=1",
+        "skill://demo/SKILL.md#frag",
+        "skill://demo/bad\x00name.md",
+        "skill://demo/bad\nname.md",
+        "skill://demo/sub\\file.md",
+    ],
+)
+async def test_skill_catalog_rejects_reserved_and_control_uri_chars(bad_uri: str) -> None:
+    """SkillCatalog rejects control characters, query strings, fragments, and backslashes in URIs."""
+    catalog = SkillCatalog([Skill.build("demo", "Demo skill", body="Hello")])
+    assert catalog.get_skill(bad_uri) is None
+    assert catalog.get_file_descriptor(bad_uri) is None
+    with pytest.raises(SkillAccessError):
+        catalog.read_directory(bad_uri)
+    with pytest.raises(SkillAccessError):
+        await catalog.read_file(bad_uri)
+
+
+def test_filesystem_skill_source_ignores_symlinked_files_and_dirs(tmp_path: Path) -> None:
+    """FilesystemSkillSource skips symlinked files and directories outside the skill root."""
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret", encoding="utf-8")
+    root = tmp_path / "skills"
+    skill_dir = root / "safe"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: safe\ndescription: ok\n---\nBody", encoding="utf-8")
+    (skill_dir / "leak.txt").symlink_to(outside)
+
+    skills = FilesystemSkillSource([root]).load_skills()
+    assert len(skills) == 1
+    assert "leak.txt" not in skills[0].files
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_uri", [None, 123, ["skill://demo/SKILL.md"]])
+async def test_skills_binding_authorizers_fail_closed_on_non_string_uri(bad_uri: Any) -> None:
+    """SkillsBinding resource authorization helpers return False for non-string URI values."""
+    binding = SkillsBinding(SkillCatalog([Skill.build("demo", "Demo", body="Body")]))
+    ctx = AgentContext()
+    assert await binding.can_read_resource(bad_uri, ctx) is False
+    assert await binding.can_read_slug_resource(bad_uri, ctx) is False

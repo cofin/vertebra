@@ -10,7 +10,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -24,6 +24,7 @@ from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPHttpResponse
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.utils.serializers import decode_json
+from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
 
 if TYPE_CHECKING:
     from vertebra.agent.core.context import CallerIdentity
@@ -79,20 +80,29 @@ class MCPAuthError(ValueError):
 
 def _https_url(value: str) -> None:
     try:
-        parsed = urlsplit(value)
-        if parsed.port == 0:
-            raise ValueError
+        validate_https_url(value, label="OAuth URL")
     except ValueError:
         raise MCPAuthError("Invalid OAuth HTTPS identifier or endpoint") from None
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or any(ord(char) <= 32 or ord(char) >= 127 or char in {'"', "\\"} for char in value)
-        or "?" in value
-        or "#" in value
-    ):
-        raise MCPAuthError("Invalid OAuth HTTPS identifier or endpoint")
+
+
+def _is_safe_cors_origin(origin: str) -> bool:
+    if not origin or not origin.isascii() or contains_control_or_whitespace(origin):
+        return False
+    try:
+        parsed = urlsplit(origin)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in {"http", "https"}
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and port != 0
+        and parsed.path == ""
+        and "?" not in origin
+        and "#" not in origin
+    )
 
 
 def _well_known(uri: str, basename: str) -> str:
@@ -255,6 +265,7 @@ class MCPAuthPolicy:
         metadata: OAuthServerMetadata,
         verify_access: _VerifyToken,
         scopes: tuple[str, ...] = (),
+        allowed_origins: Sequence[str] | None = None,
         client_credentials: bool = False,
         enterprise_managed: bool = False,
         publish_authorization_metadata: bool = False,
@@ -273,6 +284,9 @@ class MCPAuthPolicy:
         self.resource = resource
         self.metadata = metadata
         self.scopes = _scopes(scopes)
+        self._allowed_origins: frozenset[str] | None = (
+            frozenset(allowed_origins) if allowed_origins is not None else None
+        )
         self._resource_metadata = _well_known(resource, _METADATA_RESOURCE)
         self._verify_access = verify_access
         self._clock = clock
@@ -318,14 +332,21 @@ class MCPAuthPolicy:
             for slug in (identifier.split("/", 1)[1],)
         )
 
-    async def authorize(self, headers: Mapping[str, str]) -> CallerIdentity | MCPHttpResponse:
+    async def authorize(
+        self,
+        headers: Mapping[str, str],
+        *,
+        validated_origin: str | None = None,
+    ) -> CallerIdentity | MCPHttpResponse:
         """Return a verified connection identity or a redacted bearer challenge."""
         raw_token = extract_bearer_token(headers)
-        origin = headers.get("origin")
+        duplicates = getattr(headers, "duplicates", ())
+        origin = None if "origin" in duplicates else headers.get("origin")
+        resolved_origin = self._resolve_challenge_origin(origin, validated_origin)
         if raw_token is None:
-            return self._challenge(401, origin)
+            return self._challenge(401, resolved_origin)
         if not _BEARER_TOKEN.fullmatch(raw_token):
-            return self._challenge(401, origin, "invalid_token")
+            return self._challenge(401, resolved_origin, "invalid_token")
         ttl = self._verification_ttl
         digest = b""
         if ttl:
@@ -338,9 +359,9 @@ class MCPAuthPolicy:
                 self._verify_access, raw_token, issuer=self.metadata.issuer, audience=self.resource, clock=self._clock
             )
         except MCPAuthError:
-            return self._challenge(401, origin, "invalid_token")
+            return self._challenge(401, resolved_origin, "invalid_token")
         if not set(self.scopes).issubset(principal.scopes):
-            return self._challenge(403, origin, "insufficient_scope")
+            return self._challenge(403, resolved_origin, "insufficient_scope")
         identity = caller_identity_from_principal(principal)
         if ttl:
             now = self._clock()
@@ -369,6 +390,19 @@ class MCPAuthPolicy:
                 del verifications[next(iter(verifications))]
             verifications[digest] = (deadline, identity)
 
+    def _resolve_challenge_origin(self, raw_origin: str | None, validated_origin: str | None) -> str | None:
+        if validated_origin is not None:
+            return validated_origin if _is_safe_cors_origin(validated_origin) else None
+        if raw_origin is None or not _is_safe_cors_origin(raw_origin):
+            return None
+        if self._allowed_origins is not None:
+            if raw_origin in self._allowed_origins:
+                return raw_origin
+            if "*" in self._allowed_origins:
+                return "*"
+            return None
+        return "*"
+
     def _challenge(self, status: int, origin: str | None, error: str | None = None) -> MCPHttpResponse:
         fields = [f'resource_metadata="{self._resource_metadata}"']
         if self.scopes:
@@ -376,7 +410,14 @@ class MCPAuthPolicy:
         if error is not None:
             fields.append(f'error="{error}"')
         headers = {"WWW-Authenticate": "Bearer " + ", ".join(fields), "Cache-Control": "no-store"}
-        if origin:
+        if origin == "*":
+            headers.update(
+                {
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Expose-Headers": "WWW-Authenticate",
+                }
+            )
+        elif origin and _is_safe_cors_origin(origin):
             headers.update(
                 {
                     "Access-Control-Allow-Origin": origin,

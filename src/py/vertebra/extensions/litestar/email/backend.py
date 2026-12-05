@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import email.utils
+import threading
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import msgspec
 
-from vertebra._storage import py_sign_aws_sigv4_headers
 from vertebra._vertebra import AsyncHttpClient, HttpConnectError, HttpResponse, HttpTimeoutError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
@@ -23,7 +25,28 @@ __all__ = (
     "SESEmailConfig",
 )
 
+_CACHED_SES_BACKEND_LOCK = threading.Lock()
 _CACHED_SES_BACKEND_CLS: type[Any] | None = None
+
+
+def _parse_retry_after(value: str | None) -> int | None:
+    """Parse an HTTP ``Retry-After`` header as non-negative integer seconds."""
+    if not value:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        return max(0, int(stripped))
+    except ValueError:
+        pass
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(stripped)
+    except (TypeError, ValueError):
+        return None
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+    return max(0, int((parsed_dt - datetime.now(UTC)).total_seconds()))
 
 
 class SESEmailConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -262,7 +285,7 @@ class _SESEmailBackendImpl:
 
         if response.status_code == 429:
             retry_after = response.get_header("Retry-After")
-            retry_seconds = int(retry_after) if retry_after else None
+            retry_seconds = _parse_retry_after(retry_after)
             msg = "Amazon SES API rate limit exceeded"
             raise exc_mod.EmailRateLimitError(msg, retry_after=retry_seconds)
 
@@ -282,7 +305,8 @@ class _SESEmailBackendImpl:
 
     def _sign_request(self, url: str, body: bytes) -> dict[str, str]:
         """Sign the request using native Rust SigV4 signer without botocore."""
-        headers = py_sign_aws_sigv4_headers(
+        storage_mod = ensure_module("vertebra._storage", package="vertebra-storage", extra="storage")
+        headers = storage_mod.py_sign_aws_sigv4_headers(
             "ses",
             self._config.region,
             self._config.aws_access_key_id or "",
@@ -306,19 +330,23 @@ def __getattr__(name: str) -> Any:
     """Lazily bind ``SESEmailBackend`` to ``litestar_email.backends.base.BaseEmailBackend``."""
     global _CACHED_SES_BACKEND_CLS
     if name == "SESEmailBackend":
-        if _CACHED_SES_BACKEND_CLS is None:
-            base_mod = ensure_module("litestar_email.backends.base", package="litestar-email")
-            base_cls = base_mod.BaseEmailBackend
-            _CACHED_SES_BACKEND_CLS = type(
-                "SESEmailBackend",
-                (_SESEmailBackendImpl, base_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": _SESEmailBackendImpl.__doc__,
-                    "__slots__": (),
-                },
-            )
-        return _CACHED_SES_BACKEND_CLS
+        cached = _CACHED_SES_BACKEND_CLS
+        if cached is not None:
+            return cached
+        with _CACHED_SES_BACKEND_LOCK:
+            if _CACHED_SES_BACKEND_CLS is None:
+                base_mod = ensure_module("litestar_email.backends.base", package="litestar-email")
+                base_cls = base_mod.BaseEmailBackend
+                _CACHED_SES_BACKEND_CLS = type(
+                    "SESEmailBackend",
+                    (_SESEmailBackendImpl, base_cls),
+                    {
+                        "__module__": __name__,
+                        "__doc__": _SESEmailBackendImpl.__doc__,
+                        "__slots__": (),
+                    },
+                )
+            return _CACHED_SES_BACKEND_CLS
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 

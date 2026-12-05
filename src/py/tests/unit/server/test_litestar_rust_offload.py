@@ -268,7 +268,7 @@ def test_offload_cors_preflight_and_response_headers() -> None:
         access_control_request_method="DELETE",
     )
     assert bad_method_status == 400
-    assert bad_method_headers == []
+    assert dict(bad_method_headers)["vary"] == "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
 
     regex_spec = CorsOffloadSpec(
         allow_origins=(),
@@ -286,7 +286,7 @@ def test_offload_cors_preflight_and_response_headers() -> None:
     )
     assert regex_status == 204
     assert dict(regex_preflight_headers)["access-control-allow-origin"] == "https://tenant-1.example.com"
-    assert evaluate_cors_response_headers(regex_spec, origin="https://evil.other.org") == []
+    assert evaluate_cors_response_headers(regex_spec, origin="https://evil.other.org") == [("vary", "Origin")]
 
 
 def test_offload_static_files_from_create_static_files_router(tmp_path: Path) -> None:
@@ -528,3 +528,76 @@ def test_v2_inplace_resolve_opts_and_v3_zstd_compress_level_extraction() -> None
     legacy_plan = offload_middlewares(legacy_zstd_app)
     assert legacy_plan.compression is not None
     assert legacy_plan.compression.zstd_level == 4
+
+
+def test_is_default_local_filesystem_rejects_non_local_adapters() -> None:
+    """FileSystemAdapter wrapping non-local filesystems must never be treated as a default local filesystem."""
+    from litestar.file_system import BaseLocalFileSystem, FileSystemAdapter
+
+    from vertebra.extensions.litestar.offload import _is_default_local_filesystem
+    from vertebra.extensions.litestar.store import ObjectStoreFileSystemAdapter
+
+    assert _is_default_local_filesystem(None) is True
+    assert _is_default_local_filesystem(BaseLocalFileSystem()) is True
+    assert _is_default_local_filesystem(FileSystemAdapter(BaseLocalFileSystem())) is True
+
+    obj_fs = ObjectStoreFileSystemAdapter("memory://")
+    assert _is_default_local_filesystem(obj_fs) is False
+    assert _is_default_local_filesystem(FileSystemAdapter(obj_fs)) is False
+
+    class _CustomSubFS(BaseLocalFileSystem):
+        pass
+
+    assert _is_default_local_filesystem(_CustomSubFS()) is False
+    assert _is_default_local_filesystem(FileSystemAdapter(_CustomSubFS())) is False
+
+
+def test_static_and_openapi_offload_skip_hooks_disabled_endpoints_and_guards(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Static offload skips app hooks; OpenAPI offload checks enabled_endpoints and guards; CORS strips when active."""
+    from litestar.openapi.config import OpenAPIConfig
+
+    from vertebra.extensions.litestar.plugin import VertebraPlugin
+
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "a.txt").write_text("ok", encoding="utf-8")
+    static_router = create_static_files_router(path="/static", directories=[assets_dir])
+
+    app_with_hook = Litestar(route_handlers=[static_router], before_request=lambda _req: None)
+    assert offload_middlewares(app_with_hook).static_mounts == ()
+
+    @get("/ping", sync_to_thread=False)
+    def ping() -> str:
+        return "pong"
+
+    app_no_json = Litestar(
+        route_handlers=[ping],
+        openapi_config=OpenAPIConfig(title="T", version="1", enabled_endpoints={"swagger"}),
+    )
+    assert offload_middlewares(app_no_json).openapi is None
+
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
+
+    class AutowirePlugin:
+        __slots__ = ("called",)
+
+        def __init__(self) -> None:
+            self.called = 0
+
+        def on_app_init(self, app_config: Any) -> Any:
+            self.called += 1
+            return app_config
+
+    slotted_aw = AutowirePlugin()
+    vtb_plugin = VertebraPlugin()
+    app_cors = Litestar(
+        route_handlers=[ping],
+        cors_config=CORSConfig(allow_origins=["https://app.example.com"], allow_credentials=True),
+        plugins=[vtb_plugin, slotted_aw],
+    )
+    assert app_cors.cors_config is None
+    assert vtb_plugin.offload_plan is not None and vtb_plugin.offload_plan.cors is not None
+    assert slotted_aw.called >= 1

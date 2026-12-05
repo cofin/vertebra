@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
+from http import HTTPStatus
 from typing import Any, ClassVar, Self, cast, get_type_hints
+
+import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
 from vertebra.extensions.django.router import RouteCompiler
@@ -20,6 +23,7 @@ from vertebra.server._fastpath_core import (
     resolve_wsgi_relative_path,
     step_coro_sync,
 )
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.type_guards import (
     is_coroutine_callable,
@@ -33,19 +37,61 @@ __all__ = (
     "MsgspecView",
     "compile_fastpath_routes",
     "dispatch_django_direct",
+    "http_status_line",
     "vertebra_view",
 )
 
+_DEFAULT_MAX_BODY_BYTES: int = 10 * 1024 * 1024
+
+
+class _PayloadTooLargeError(Exception):
+    """Internal marker raised when a non-native WSGI body exceeds the configured limit."""
+
+
+class _InvalidRequestBodyError(Exception):
+    """Internal marker raised when JSON request body decoding fails."""
+
+
+def http_status_line(status: int) -> str:
+    """Format an HTTP status line using ``http.HTTPStatus`` reason phrases with safe fallbacks."""
+    try:
+        phrase = HTTPStatus(status).phrase
+    except ValueError:
+        phrase = "OK" if status < 400 else "ERROR"
+    return f"{status} {phrase}"
+
+
+def _resolve_max_body_bytes() -> int:
+    """Resolve the maximum buffered WSGI body length from Django settings when configured."""
+    django_conf = import_optional("django.conf")
+    settings_obj = getattr(django_conf, "settings", None) if django_conf is not None else None
+    if settings_obj is not None and getattr(settings_obj, "configured", False):
+        configured = getattr(settings_obj, "DATA_UPLOAD_MAX_MEMORY_SIZE", None)
+        if isinstance(configured, int) and configured > 0:
+            return configured
+    return _DEFAULT_MAX_BODY_BYTES
+
+
+def _is_fastpath_enabled(compiled: CompiledRoute) -> bool:
+    """Return True only when a compiled route explicitly opted into direct fastpath dispatch."""
+    return compiled.is_fastpath_eligible and bool(getattr(compiled.callback, "__vertebra_fastpath__", False))
+
 
 class MsgspecView:
-    """Base class for high-throughput Django class-based views using zero-copy msgspec/Pydantic DTOs."""
+    """Base class for high-throughput Django class-based views using zero-copy msgspec/Pydantic DTOs.
 
-    http_method_names: ClassVar[tuple[str, ...]] = ("get", "post", "put", "patch", "delete")
+    By default a fresh instance is created per request for thread safety. Set
+    ``stateless = True`` on a subclass to opt into reusing a single instance when
+    ``as_view()`` is called without ``initkwargs``.
+    """
+
+    http_method_names: ClassVar[tuple[str, ...]] = ("get", "head", "post", "put", "patch", "delete", "options")
+    stateless: ClassVar[bool] = False
 
     @classmethod
     def as_view(cls, **initkwargs: Any) -> Callable[..., Any]:
         """Return a fastpath-enabled view callable dispatching by HTTP method."""
-        cached_instance = cls() if not initkwargs else None
+        cached_instance = cls() if (cls.stateless and not initkwargs) else None
 
         def _view(request: Request, *args: Any, **kwargs: Any) -> Any:
             self = cached_instance if cached_instance is not None else cls(**initkwargs)
@@ -94,6 +140,9 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     accepts_request: bool = True
     """Whether the view expects ``Request`` as its first positional argument."""
 
+    is_fastpath_eligible: bool = False
+    """Whether this route explicitly opted into direct fastpath dispatch."""
+
 
 class FastPath:
     """Fastpath route table and dispatcher for Django applications."""
@@ -111,11 +160,22 @@ class FastPath:
         return self._routes
 
     @classmethod
-    def from_app(cls, app: Any, *, mount_prefix: str = "") -> Self:
-        """Construct a bound ``FastPath`` directly from a Django handler or URL configuration."""
+    def from_app(cls, app: Any, *, mount_prefix: str = "") -> Self | None:
+        """Construct a bound ``FastPath`` from a Django handler or return ``None`` when no opt-in routes exist."""
         urlconf = getattr(app, "urlconf", None)
         urlpatterns = getattr(app, "urlpatterns", None)
+        if urlconf is None and urlpatterns is None:
+            django_conf = import_optional("django.conf")
+            django_settings = getattr(django_conf, "settings", None) if django_conf is not None else None
+            if django_settings is not None and getattr(django_settings, "configured", False):
+                candidate = getattr(django_settings, "ROOT_URLCONF", None)
+                if candidate:
+                    urlconf = candidate
+        if urlconf is None and urlpatterns is None:
+            return None
         compiler = RouteCompiler(urlpatterns=urlpatterns, urlconf=urlconf)
+        if not any(entry.is_fastpath_eligible for entry in compiler.entries):
+            return None
         return cls(compiler, mount_prefix=mount_prefix)
 
     def match(self, method: str, path: str) -> tuple[CompiledRoute, dict[str, str]] | None:
@@ -130,12 +190,12 @@ class FastPath:
         return route, params
 
     def dispatch(self, request: Request) -> Response | None:
-        """Dispatch ``request`` directly if it matches a compiled fastpath route."""
+        """Dispatch ``request`` directly if it matches an opt-in fastpath route."""
         matched = self.match(request.method, request.path)
         if matched is None:
             return None
         compiled, params = matched
-        if not getattr(compiled.callback, "__vertebra_fastpath__", True):
+        if not _is_fastpath_enabled(compiled):
             return None
         return dispatch_django_direct(compiled, request, params)
 
@@ -147,7 +207,7 @@ class FastPath:
         *,
         body: bytes | None = None,
     ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
-        """Dispatch an ASGI request directly through a compiled sync or async Django view."""
+        """Dispatch an ASGI request directly through an opt-in sync or async Django view."""
         _ = send
         scope_type = scope.get("type", "http") if hasattr(scope, "get") else scope["type"]
         if scope_type != "http":
@@ -158,11 +218,37 @@ class FastPath:
         if matched is None:
             return None
         compiled, params = matched
-        if not getattr(compiled.callback, "__vertebra_fastpath__", True):
+        if not _is_fastpath_enabled(compiled):
             return None
         raw_body = await extract_scope_body_fast(scope, receive, body, method=method)
-        req_obj = Request.from_parts(method=method, path=path, body=raw_body)
+        raw_qs = scope.get("query_string", b"") if hasattr(scope, "get") else b""
+        if raw_qs:
+            qs_text = (
+                bytes(raw_qs).decode("latin-1") if isinstance(raw_qs, (bytes, bytearray, memoryview)) else str(raw_qs)
+            )
+            full_path = f"{path}?{qs_text}"
+        else:
+            full_path = path
+        raw_headers = scope.get("headers", ()) if hasattr(scope, "get") else ()
+        req_headers = [
+            (
+                bytes(k) if isinstance(k, (bytes, bytearray, memoryview)) else str(k).encode("latin-1"),
+                bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else str(v).encode("latin-1"),
+            )
+            for k, v in (raw_headers or ())
+        ]
+        scheme = str(scope.get("scheme", "http") if hasattr(scope, "get") else "http").lower()
+        req_obj = Request.from_parts(
+            method=method,
+            path=full_path,
+            body=raw_body,
+            headers=req_headers,
+            tls=scheme == "https",
+            path_params=params,
+        )
         resp = await _dispatch_django_async(compiled, req_obj, params)
+        if resp is None:
+            return None
         encoded_headers = [
             (
                 k if isinstance(k, bytes) else str(k).encode("latin-1"),
@@ -184,7 +270,7 @@ class FastPath:
         if matched is None:
             return None
         compiled, params = matched
-        if not getattr(compiled.callback, "__vertebra_fastpath__", True):
+        if not _is_fastpath_enabled(compiled):
             return None
         resp = dispatch_django_direct(compiled, environ, params)
         if resp is None:
@@ -192,7 +278,7 @@ class FastPath:
         raw_send = getattr(start_response, "send_raw_response", None)
         if callable(raw_send):
             return cast("list[bytes]", raw_send(int(resp.status), resp.headers, bytes(resp.body)))
-        status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
+        status_line = http_status_line(int(resp.status))
         hdrs = [
             (
                 k.decode("latin-1") if isinstance(k, bytes) else str(k),
@@ -233,7 +319,7 @@ class FastPath:
 def vertebra_view(
     fn: Callable[..., Any] | None = None,
     *,
-    methods: tuple[str, ...] | list[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
+    methods: tuple[str, ...] | list[str] = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"),
     status_code: int = 200,
 ) -> Any:
     """Mark a Django view function as eligible for the zero-copy Vertebra fastpath."""
@@ -261,6 +347,7 @@ def compile_fastpath_routes(compiler: RouteCompiler) -> dict[int, CompiledRoute]
             callback=entry.callback,
             param_converters=entry.param_converters,
             http_method=entry.methods[0] if entry.methods else "GET",
+            is_fastpath_eligible=entry.is_fastpath_eligible,
         )
     return compiled
 
@@ -271,7 +358,25 @@ def dispatch_django_direct(
     path_params: dict[str, str],
 ) -> Response | None:
     """Execute a synchronous or non-suspending async Django view directly using zero-copy body decoding."""
-    request_id, req_obj, kwargs = _prepare_django_kwargs(compiled, request_or_environ, path_params)
+    request_id = int(getattr(request_or_environ, "request_id", 0))
+    try:
+        request_id, req_obj, kwargs = _prepare_django_kwargs(compiled, request_or_environ, path_params)
+    except _PayloadTooLargeError:
+        return Response(
+            status=413,
+            headers=[("content-type", "application/json")],
+            body=encode_json_bytes({"detail": "Request body too large"}),
+            request_id=request_id,
+        )
+    except _InvalidRequestBodyError:
+        return Response(
+            status=400,
+            headers=[("content-type", "application/json")],
+            body=encode_json_bytes({"detail": "Invalid request body"}),
+            request_id=request_id,
+        )
+    except ValueError:
+        return None
     if compiled.accepts_request and req_obj is not None:
         result = compiled.callback(req_obj, **kwargs)
     else:
@@ -292,6 +397,7 @@ def _compile_single_callback(
     param_converters: tuple[tuple[str, str], ...],
     *,
     http_method: str = "GET",
+    is_fastpath_eligible: bool = False,
 ) -> CompiledRoute:
     """Inspect a Django view callable and type annotations to build a ``CompiledRoute``."""
     view_cls = getattr(callback, "__vertebra_view_class__", None)
@@ -363,13 +469,17 @@ def _compile_single_callback(
         body_is_msgspec=body_is_msgspec,
         body_is_pydantic=body_is_pydantic,
         accepts_request=accepts_request,
+        is_fastpath_eligible=is_fastpath_eligible or bool(getattr(callback, "__vertebra_fastpath__", False)),
     )
 
 
-def _serialize_django_result(result: Any, default_status: int, request_id: int) -> Response:
-    """Convert a Django view return value into a Rust ``Response``."""
+def _serialize_django_result(result: Any, default_status: int, request_id: int) -> Response | None:
+    """Convert a Django view return value into a Rust ``Response``, or ``None`` for streaming responses."""
     if isinstance(result, Response):
         return result
+
+    if hasattr(result, "streaming_content") and not hasattr(result, "content"):
+        return None
 
     special = serialize_fastpath_special_result(result, default_status=default_status)
     if special is not None:
@@ -384,6 +494,12 @@ def _serialize_django_result(result: Any, default_status: int, request_id: int) 
         headers: list[tuple[str, str]] = []
         if hasattr(result, "headers") and hasattr(result.headers, "items"):
             headers = [(str(k).lower(), str(v)) for k, v in result.headers.items()]
+        cookies = getattr(result, "cookies", None)
+        if cookies is not None and hasattr(cookies, "values"):
+            for morsel in cookies.values():
+                output_fn = getattr(morsel, "OutputString", None)
+                if callable(output_fn):
+                    headers.append(("set-cookie", str(output_fn())))
         return Response(status=status, body=body_bytes, headers=headers, request_id=request_id)
 
     if isinstance(result, bytes):
@@ -420,6 +536,53 @@ def _serialize_django_result(result: Any, default_status: int, request_id: int) 
     )
 
 
+def _read_bounded_wsgi_input(wsgi_inp: Any, environ: dict[str, Any]) -> bytes:
+    """Read a non-native ``wsgi.input`` stream bounded by ``CONTENT_LENGTH`` and maximum upload size."""
+    max_bytes = _resolve_max_body_bytes()
+    raw_len = environ.get("CONTENT_LENGTH")
+    if raw_len not in (None, ""):
+        try:
+            content_length = int(str(raw_len).strip())
+        except ValueError as exc:
+            raise _InvalidRequestBodyError from exc
+        if content_length < 0:
+            raise _InvalidRequestBodyError
+        if content_length > max_bytes:
+            raise _PayloadTooLargeError
+        return bytes(wsgi_inp.read(content_length))
+    data = bytes(wsgi_inp.read(max_bytes + 1))
+    if len(data) > max_bytes:
+        raise _PayloadTooLargeError
+    return data
+
+
+def _request_from_wsgi_dict(environ: dict[str, Any], path_params: dict[str, str], *, body: bytes = b"") -> Request:
+    """Build a ``Request`` handle from a plain PEP 3333 WSGI environ dictionary."""
+    method = str(environ.get("REQUEST_METHOD", "GET") or "GET").upper()
+    path = str(environ.get("PATH_INFO", "/") or "/")
+    query = str(environ.get("QUERY_STRING", "") or "")
+    full_path = f"{path}?{query}" if query else path
+    headers: list[tuple[str, str]] = []
+    content_type = environ.get("CONTENT_TYPE")
+    if content_type:
+        headers.append(("content-type", str(content_type)))
+    content_length = environ.get("CONTENT_LENGTH")
+    if content_length not in (None, ""):
+        headers.append(("content-length", str(content_length)))
+    for key, val in environ.items():
+        if key.startswith("HTTP_") and val is not None:
+            headers.append((key[5:].replace("_", "-").lower(), str(val)))
+    scheme = str(environ.get("wsgi.url_scheme", "http") or "http").lower()
+    return Request.from_parts(
+        method=method,
+        path=full_path,
+        body=body,
+        headers=headers,
+        tls=scheme == "https",
+        path_params=path_params,
+    )
+
+
 def _prepare_django_kwargs(
     compiled: CompiledRoute,
     request_or_environ: Request | WsgiEnviron | dict[str, Any],
@@ -439,24 +602,32 @@ def _prepare_django_kwargs(
         req_obj = request_or_environ.request()
 
     if compiled.body_param_name is not None:
-        if req_obj is not None:
-            if compiled.body_is_pydantic and compiled.body_type is not None:
-                kwargs[compiled.body_param_name] = req_obj.decode_pydantic_json(compiled.body_type)
-            else:
-                kwargs[compiled.body_param_name] = req_obj.decode_msgspec(compiled.body_type)
-        elif isinstance(request_or_environ, dict):
-            wsgi_inp = request_or_environ.get("wsgi.input")
-            if isinstance(wsgi_inp, WsgiInput):
+        raw_body = b""
+        try:
+            if req_obj is not None:
                 if compiled.body_is_pydantic and compiled.body_type is not None:
-                    kwargs[compiled.body_param_name] = wsgi_inp.decode_pydantic_json(compiled.body_type)
+                    kwargs[compiled.body_param_name] = req_obj.decode_pydantic_json(compiled.body_type)
                 else:
-                    kwargs[compiled.body_param_name] = wsgi_inp.decode_msgspec(compiled.body_type)
-            elif wsgi_inp is not None and hasattr(wsgi_inp, "read"):
-                raw = wsgi_inp.read()
-                if compiled.body_type is not None:
-                    kwargs[compiled.body_param_name] = decode_json(raw, type=compiled.body_type)
-                else:
-                    kwargs[compiled.body_param_name] = decode_json(raw)
+                    kwargs[compiled.body_param_name] = req_obj.decode_msgspec(compiled.body_type)
+            elif isinstance(request_or_environ, dict):
+                wsgi_inp = request_or_environ.get("wsgi.input")
+                if isinstance(wsgi_inp, WsgiInput):
+                    if compiled.body_is_pydantic and compiled.body_type is not None:
+                        kwargs[compiled.body_param_name] = wsgi_inp.decode_pydantic_json(compiled.body_type)
+                    else:
+                        kwargs[compiled.body_param_name] = wsgi_inp.decode_msgspec(compiled.body_type)
+                elif wsgi_inp is not None and hasattr(wsgi_inp, "read"):
+                    raw_body = _read_bounded_wsgi_input(wsgi_inp, request_or_environ)
+                    if compiled.body_type is not None:
+                        kwargs[compiled.body_param_name] = decode_json(raw_body, type=compiled.body_type)
+                    else:
+                        kwargs[compiled.body_param_name] = decode_json(raw_body)
+        except msgspec.DecodeError as exc:
+            raise _InvalidRequestBodyError from exc
+        if req_obj is None and compiled.accepts_request and isinstance(request_or_environ, dict):
+            req_obj = _request_from_wsgi_dict(request_or_environ, path_params, body=raw_body)
+    elif req_obj is None and compiled.accepts_request and isinstance(request_or_environ, dict):
+        req_obj = _request_from_wsgi_dict(request_or_environ, path_params)
     return request_id, req_obj, kwargs
 
 
@@ -464,9 +635,27 @@ async def _dispatch_django_async(
     compiled: CompiledRoute,
     request_obj: Request,
     path_params: dict[str, str],
-) -> Response:
+) -> Response | None:
     """Execute a synchronous or async Django view within an ASGI event loop."""
-    request_id, req_obj, kwargs = _prepare_django_kwargs(compiled, request_obj, path_params)
+    request_id = int(request_obj.request_id)
+    try:
+        request_id, req_obj, kwargs = _prepare_django_kwargs(compiled, request_obj, path_params)
+    except _PayloadTooLargeError:
+        return Response(
+            status=413,
+            headers=[("content-type", "application/json")],
+            body=encode_json_bytes({"detail": "Request body too large"}),
+            request_id=request_id,
+        )
+    except _InvalidRequestBodyError:
+        return Response(
+            status=400,
+            headers=[("content-type", "application/json")],
+            body=encode_json_bytes({"detail": "Invalid request body"}),
+            request_id=request_id,
+        )
+    except ValueError:
+        return None
     if compiled.accepts_request and req_obj is not None:
         result = compiled.callback(req_obj, **kwargs)
     else:

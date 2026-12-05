@@ -928,9 +928,10 @@ async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
             assert cmd[0].upper() != b"FLUSHDB"
 
         await store2.set("user:1", b"alice", expires_in=60)
-        assert "tenant2:user:1" in store2._l1_cache
+        assert store2._cache._l1 is not None
+        assert await store2._cache._l1.has("user:1")
         store2.driver.handle_invalidation_push(["tenant2:user:1"])
-        assert "tenant2:user:1" not in store2._l1_cache
+        assert not await store2._cache._l1.has("user:1")
     finally:
         await store1.close()
         await store2.close()

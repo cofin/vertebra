@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import weakref
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, run_wsgi_callable
 from vertebra.extensions.flask.config import VertebraConfig
 from vertebra.extensions.flask.fastpath import FastPath
+from vertebra.extensions.flask.json_provider import MsgspecJSONProvider
 from vertebra.extensions.flask.mcp import ToolRegistry, WsgiMCPApp, attach_mcp_routes
 from vertebra.extensions.flask.offload import offload_middlewares
-from vertebra.extensions.flask.openapi import attach_openapi_docs, extract_openapi_schema
+from vertebra.extensions.flask.openapi import attach_openapi_docs
 from vertebra.extensions.flask.router import RouteCompiler
+from vertebra.extensions.flask.sessions import CacheSessionInterface
 from vertebra.extensions.flask.vite import ViteAssetBridge, attach_vite
 from vertebra.server._fastpath_core import set_attached_fastpath
 from vertebra.utils.module_loader import ensure_module
@@ -24,7 +27,39 @@ if TYPE_CHECKING:
     from vertebra.extensions.flask.offload import OffloadPlan
     from vertebra.extensions.flask.router import CompiledRouter
 
-__all__ = ("VertebraPlugin",)
+__all__ = (
+    "FlaskPluginState",
+    "VertebraPlugin",
+)
+
+
+class FlaskPluginState:
+    """Per-application runtime state stored under ``app.extensions['vertebra']``."""
+
+    __slots__ = (
+        "compiler",
+        "fastpath",
+        "mcp_app",
+        "mcp_registry",
+        "offload_bundle",
+        "openapi_schema",
+        "original_wsgi_app",
+        "plugin",
+        "vite_bridge",
+        "wrapped_wsgi_app",
+    )
+
+    def __init__(self, plugin: VertebraPlugin) -> None:
+        self.plugin = plugin
+        self.compiler: RouteCompiler | None = None
+        self.fastpath: FastPath | None = None
+        self.offload_bundle: OffloadPlan | None = None
+        self.openapi_schema: dict[str, Any] | None = None
+        self.mcp_registry: ToolRegistry | None = None
+        self.mcp_app: WsgiMCPApp | None = None
+        self.vite_bridge: ViteAssetBridge | None = None
+        self.original_wsgi_app: Callable[..., Iterable[bytes]] | None = None
+        self.wrapped_wsgi_app: Callable[..., Iterable[bytes]] | None = None
 
 
 class VertebraPlugin:
@@ -32,6 +67,7 @@ class VertebraPlugin:
 
     __slots__ = (
         "_app",
+        "_app_states",
         "_compiler",
         "_config",
         "_fastpath",
@@ -50,6 +86,7 @@ class VertebraPlugin:
     ) -> None:
         self._config = config or VertebraConfig()
         self._app: Any = None
+        self._app_states: weakref.WeakKeyDictionary[Any, FlaskPluginState] = weakref.WeakKeyDictionary()
         self._compiler: RouteCompiler | None = None
         self._fastpath: FastPath | None = None
         self._offload_bundle: OffloadPlan | None = None
@@ -68,7 +105,7 @@ class VertebraPlugin:
 
     @property
     def compiler(self) -> RouteCompiler | None:
-        """Return the ``RouteCompiler`` instance."""
+        """Return the ``RouteCompiler`` instance for the most recently bound application."""
         return self._compiler
 
     @property
@@ -78,17 +115,17 @@ class VertebraPlugin:
 
     @property
     def fastpath(self) -> FastPath | None:
-        """Return the ``FastPath`` dispatcher."""
+        """Return the ``FastPath`` dispatcher for the most recently bound application."""
         return self._fastpath
 
     @property
     def offload_bundle(self) -> OffloadPlan | None:
-        """Return the ``OffloadPlan``."""
+        """Return the ``OffloadPlan`` for the most recently bound application."""
         return self._offload_bundle
 
     @property
     def openapi_schema(self) -> dict[str, Any] | None:
-        """Return the generated OpenAPI 3.1.0 schema dictionary."""
+        """Return the generated OpenAPI 3.1.0 schema dictionary when configured."""
         return self._openapi_schema
 
     @property
@@ -101,79 +138,154 @@ class VertebraPlugin:
         """Return the ``ViteAssetBridge`` if Vite is configured."""
         return self._vite_bridge
 
+    def get_app_state(self, app: Flask | Any) -> FlaskPluginState | None:
+        """Return the per-application ``FlaskPluginState`` for ``app`` when registered."""
+        extensions = getattr(app, "extensions", None)
+        if isinstance(extensions, dict):
+            existing = extensions.get("vertebra")
+            if isinstance(existing, FlaskPluginState):
+                return existing
+        with contextlib.suppress(TypeError):
+            return self._app_states.get(app)
+        return None
+
     def init_app(self, app: Flask | Any) -> VertebraPlugin:
-        """Bind this ``VertebraPlugin`` to a Flask application and compile routes and fastpaths."""
+        """Idempotently bind this ``VertebraPlugin`` to a Flask application with isolated per-app state."""
         ensure_module("flask", package="flask")
-        self._app = app
-        if self._config.vite is not None:
-            self._vite_bridge = attach_vite(app, self._config.vite)
-        if self._config.mcp is not None:
-            self._mcp_registry = attach_mcp_routes(app, self._config.mcp)
-            self._mcp_app = getattr(self._mcp_registry, "_mcp_app", None)
-        if self._config.openapi is not None:
-            self._openapi_schema = attach_openapi_docs(app, self._config.openapi)
+        state = self.get_app_state(app)
+        if state is None:
+            state = FlaskPluginState(self)
         else:
-            self._openapi_schema = extract_openapi_schema(app)
+            state.plugin = self
+
+        if self._config.use_msgspec_json and hasattr(app, "json") and not isinstance(app.json, MsgspecJSONProvider):
+            with contextlib.suppress(AttributeError, TypeError):
+                app.json = MsgspecJSONProvider(app)
+
+        if self._config.session_store is not None and hasattr(app, "session_interface"):
+            with contextlib.suppress(AttributeError, TypeError):
+                app.session_interface = CacheSessionInterface(store=self._config.session_store)
+
+        if self._config.vite is not None:
+            state.vite_bridge = attach_vite(app, self._config.vite)
+        if self._config.mcp is not None:
+            state.mcp_registry = attach_mcp_routes(app, self._config.mcp)
+            state.mcp_app = getattr(state.mcp_registry, "_mcp_app", None)
+        if self._config.openapi is not None:
+            state.openapi_schema = attach_openapi_docs(app, self._config.openapi)
+        else:
+            state.openapi_schema = None
 
         if self._config.compile_routes:
             compiler = RouteCompiler()
             compiler.compile_app(app)
-            self._compiler = compiler
+            state.compiler = compiler
             if self._config.enable_fastpath:
-                self._fastpath = FastPath(compiler)
+                prev_prefix = state.fastpath._mount_prefix if state.fastpath is not None else ""
+                state.fastpath = FastPath(compiler, mount_prefix=prev_prefix)
                 with contextlib.suppress(TypeError):
-                    set_attached_fastpath(app, self._fastpath)
+                    set_attached_fastpath(app, state.fastpath)
+            else:
+                state.fastpath = None
+        else:
+            state.compiler = None
+            state.fastpath = None
 
         if self._config.offload_middlewares:
             openapi_path = self._config.openapi.schema_path if self._config.openapi is not None else "/openapi.json"
-            self._offload_bundle = offload_middlewares(
+            state.offload_bundle = offload_middlewares(
                 app,
-                openapi_schema=self._openapi_schema,
+                openapi_schema=state.openapi_schema,
                 openapi_path=openapi_path,
+                static_folder=self._config.static_folder,
+                static_url_path=self._config.static_url_path,
             )
+        else:
+            state.offload_bundle = None
 
-        orig_wsgi = getattr(app, "wsgi_app", None)
-        if callable(orig_wsgi):
-            typed_wsgi = cast("Callable[..., Iterable[bytes]]", orig_wsgi)
-            self._original_wsgi_app = typed_wsgi
-            cast("Any", app).wsgi_app = self._wrap_wsgi_app(typed_wsgi)
+        current_wsgi = getattr(app, "wsgi_app", None)
+        if callable(current_wsgi):
+            if state.wrapped_wsgi_app is not None and current_wsgi is state.wrapped_wsgi_app:
+                self._sync_wsgi_fastpath_attrs(app, state.wrapped_wsgi_app, state.fastpath)
+            else:
+                base_wsgi = (
+                    state.original_wsgi_app
+                    if state.original_wsgi_app is not None
+                    else cast("Callable[..., Iterable[bytes]]", current_wsgi)
+                )
+                state.original_wsgi_app = base_wsgi
+                wrapped = self._wrap_wsgi_app(base_wsgi, state)
+                self._sync_wsgi_fastpath_attrs(app, wrapped, state.fastpath)
+                state.wrapped_wsgi_app = wrapped
+                cast("Any", app).wsgi_app = wrapped
 
         setattr(app, self._config.app_attribute, self)
         extensions = getattr(app, "extensions", None)
         if isinstance(extensions, dict):
-            extensions["vertebra"] = self
+            extensions["vertebra"] = state
+        with contextlib.suppress(TypeError):
+            self._app_states[app] = state
+
+        self._app = app
+        self._compiler = state.compiler
+        self._fastpath = state.fastpath
+        self._offload_bundle = state.offload_bundle
+        self._openapi_schema = state.openapi_schema
+        self._mcp_registry = state.mcp_registry
+        self._mcp_app = state.mcp_app
+        self._vite_bridge = state.vite_bridge
+        self._original_wsgi_app = state.original_wsgi_app
         return self
 
-    def handle_request(self, request: Request) -> Response:
+    def handle_request(self, request: Request, *, app: Flask | Any = None) -> Response:
         """Dispatch a Vertebra ``Request`` via fastpath or fallback to ``run_wsgi_callable``."""
-        if self._mcp_app is not None and self._config.mcp is not None and request.path == self._config.mcp.path:
-            return self._mcp_app.handle_vertebra_request(request)
-        if self._fastpath is not None:
-            fast_resp = self._fastpath.dispatch(request)
+        target_app = app if app is not None else self._app
+        state = self.get_app_state(target_app) if target_app is not None else None
+        mcp_app = state.mcp_app if state is not None else self._mcp_app
+        fastpath = state.fastpath if state is not None else self._fastpath
+        if mcp_app is not None and self._config.mcp is not None and request.path == self._config.mcp.path:
+            return mcp_app.handle_vertebra_request(request)
+        if fastpath is not None:
+            fast_resp = fastpath.dispatch(request)
             if fast_resp is not None:
                 return fast_resp
         environ = request.wsgi_environ()
-        wsgi_target = getattr(self._app, "wsgi_app", self._app)
+        wsgi_target = getattr(target_app, "wsgi_app", target_app)
         return run_wsgi_callable(wsgi_target, environ, int(request.request_id))
+
+    @staticmethod
+    def _sync_wsgi_fastpath_attrs(
+        app: Any,
+        wrapped_wsgi: Callable[..., Iterable[bytes]],
+        fastpath: FastPath | None,
+    ) -> None:
+        dyn_wsgi = cast("Any", wrapped_wsgi)
+        dyn_wsgi.__vertebra_fastpath_attached__ = True
+        if fastpath is not None:
+            set_attached_fastpath(dyn_wsgi, fastpath)
+        with contextlib.suppress(AttributeError, TypeError):
+            cast("Any", app).__vertebra_fastpath_attached__ = True
 
     def _wrap_wsgi_app(
         self,
         inner_wsgi: Callable[..., Iterable[bytes]],
+        state: FlaskPluginState,
     ) -> Callable[..., Iterable[bytes]]:
-        """Wrap ``app.wsgi_app`` so eligible routes execute via the zero-copy C-API fastpath."""
+        """Wrap ``app.wsgi_app`` using per-app ``FlaskPluginState`` for multi-app safety."""
+        mcp_path = self._config.mcp.path if self._config.mcp is not None else None
 
         def _wsgi_entry(
             environ: WsgiEnviron | dict[str, Any],
             start_response: Callable[..., Any],
         ) -> Iterable[bytes]:
             if (
-                self._mcp_app is not None
-                and self._config.mcp is not None
-                and str(environ.get("PATH_INFO", "/") or "/") == self._config.mcp.path
+                state.mcp_app is not None
+                and mcp_path is not None
+                and str(environ.get("PATH_INFO", "/") or "/") == mcp_path
             ):
-                return self._mcp_app(environ, start_response)
-            if self._fastpath is not None:
-                fast_chunks = self._fastpath.dispatch_wsgi(environ, start_response)
+                return state.mcp_app(environ, start_response)
+            if state.fastpath is not None:
+                fast_chunks = state.fastpath.dispatch_wsgi(environ, start_response)
                 if fast_chunks is not None:
                     return fast_chunks
             return inner_wsgi(environ, start_response)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -31,6 +31,7 @@ from vertebra.framework.security import PermissionDeniedError
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
     ExceptionLogMode,
+    _collapse_exception_group,
     apply_before_send_async,
     apply_before_send_sync,
     classify_exception_logging,
@@ -743,3 +744,65 @@ def test_async_callable_object_detected_in_context_flags() -> None:
     assert ctx.has_async_before_send is True
     assert ctx.has_async_exception_hooks is True
     assert ctx.has_custom_pipeline is True
+
+
+def test_collapse_exception_group_unwraps_single_and_preserves_multi() -> None:
+    """Nested single-exception groups unwrap to the leaf; multi-exception groups remain intact."""
+    leaf = ValueError("leaf")
+    nested = BaseExceptionGroup("outer", [ExceptionGroup("inner", [leaf])])
+    assert _collapse_exception_group(nested) is leaf
+
+    multi = ExceptionGroup("multi", [ValueError("a"), RuntimeError("b")])
+    assert _collapse_exception_group(multi) is multi
+
+    class _RawBase(BaseException):
+        pass
+
+    base_leaf = _RawBase("stop")
+    assert _collapse_exception_group(BaseExceptionGroup("base", [base_leaf])) is base_leaf
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.anyio
+async def test_after_exception_deduplicates_same_instance_across_layers(use_async: bool) -> None:
+    """after_exception fires once per exception instance even across re-raises and single-exception groups."""
+    req = _make_request(path="/dedup", request_id=99)
+    seen: list[Exception] = []
+
+    def _record(exc: Exception, request: Any) -> None:
+        seen.append(exc)
+
+    no_hook_ctx = ExceptionDispatchContext()
+    hook_ctx = ExceptionDispatchContext(after_exception=(_record,))
+    exc = NotFoundException("once")
+    wrapped = ExceptionGroup("teardown", [exc])
+
+    if use_async:
+        await handle_exception_async(exc, req, no_hook_ctx)
+        await handle_exception_async(exc, req, hook_ctx)
+        await handle_exception_async(exc, req, hook_ctx)
+        await handle_exception_async(wrapped, req, hook_ctx)
+    else:
+        handle_exception_sync(exc, req, no_hook_ctx)
+        handle_exception_sync(exc, req, hook_ctx)
+        handle_exception_sync(exc, req, hook_ctx)
+        handle_exception_sync(wrapped, req, hook_ctx)
+
+    assert seen == [exc]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.anyio
+async def test_single_base_exception_group_reraises_non_exception(use_async: bool) -> None:
+    """Unwrapping a single-leaf BaseExceptionGroup containing a non-Exception BaseException re-raises it."""
+
+    class _FatalSignal(BaseException):
+        pass
+
+    req = _make_request(path="/fatal", request_id=100)
+    fatal: Any = cast("Any", BaseExceptionGroup("fatal", [_FatalSignal("abort")]))
+    with pytest.raises(_FatalSignal, match="abort"):
+        if use_async:
+            await handle_exception_async(fatal, req, ExceptionDispatchContext())
+        else:
+            handle_exception_sync(fatal, req, ExceptionDispatchContext())

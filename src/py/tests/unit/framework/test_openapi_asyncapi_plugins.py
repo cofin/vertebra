@@ -26,9 +26,13 @@ from vertebra.framework.asyncapi import (
 from vertebra.framework.channels import ChannelBus
 from vertebra.framework.di import NamedDependency, TypeDependency
 from vertebra.framework.openapi import (
+    ElementsDocsConfig,
     OpenAPIConfig,
     OpenAPIPlugin,
     OpenAPISpecBuilder,
+    RapiDocDocsConfig,
+    render_elements_html,
+    render_rapidoc_html,
 )
 
 
@@ -402,3 +406,30 @@ def test_asyncapi_plugin_preserves_explicit_channel_and_imports_channel_bus() ->
     direct_doc = explicit_bus_plugin.builder.build()
     assert direct_doc["channels"]["events"]["address"] == "/custom/events"
     assert direct_doc["channels"]["metrics"]["address"] == "/channels/metrics"
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_elements_and_rapidoc_html_honor_offline_flag(offline: bool) -> None:
+    """render_elements_html and render_rapidoc_html switch to local bundle paths when offline=True."""
+    elements_html = render_elements_html(
+        ElementsDocsConfig(
+            offline=offline,
+            bundle_js_path="/static/elements.js",
+            bundle_css_path="/static/elements.css",
+        )
+    )
+    rapidoc_html = render_rapidoc_html(
+        RapiDocDocsConfig(
+            offline=offline,
+            bundle_js_path="/static/rapidoc.js",
+        )
+    )
+    if offline:
+        assert "/static/elements.js" in elements_html
+        assert "/static/elements.css" in elements_html
+        assert "unpkg.com" not in elements_html
+        assert "/static/rapidoc.js" in rapidoc_html
+        assert "unpkg.com" not in rapidoc_html
+    else:
+        assert "unpkg.com/@stoplight/elements" in elements_html
+        assert "unpkg.com/rapidoc" in rapidoc_html

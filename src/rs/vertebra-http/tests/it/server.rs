@@ -147,6 +147,7 @@ async fn spawn_test_server_with(bp: Option<BackpressureConfig>) -> TestServer {
 
     let config = Arc::new(ServerConfig {
         bind: addr,
+        enable_public_realtime: true,
         ..ServerConfig::default()
     });
 
@@ -508,6 +509,7 @@ async fn test_server_executes_rust_cors_compression_and_static_mounts() {
             directories: vec![static_dir.path().to_str().unwrap().to_string()],
             html_mode: false,
             send_as_attachment: false,
+            follow_symlinks: false,
             headers: extra_headers,
         }],
         ..ServerConfig::default()

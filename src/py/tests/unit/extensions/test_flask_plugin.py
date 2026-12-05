@@ -24,7 +24,9 @@ from advanced_alchemy.extensions.flask import (
 from advanced_alchemy.extensions.flask import (
     SQLAlchemySyncConfig as FlaskSQLAlchemySyncConfig,
 )
-from flask import Flask
+from flask import Blueprint, Flask, jsonify, make_response, request, session
+from flask.json.provider import JSONProvider
+from flask.sessions import SessionInterface
 from flask_caching import Cache as FlaskCache
 from flask_caching.backends.base import BaseCache
 from sqlalchemy import create_engine
@@ -50,15 +52,18 @@ from vertebra.extensions.flask import (
     AsyncStorageRegistry,
     AuthenticatedPrincipal,
     CacheBackend,
+    CacheSessionInterface,
     ChannelsBackend,
     FastPath,
     FlaskCachingBackend,
+    FlaskPluginState,
     JWTAuthGuard,
     MailBackend,
     MailConfig,
     MailMessage,
     MCPConfig,
     MemoryConfig,
+    MsgspecJSONProvider,
     OpenAPIConfig,
     QueueBackend,
     RateLimitGuard,
@@ -78,6 +83,7 @@ from vertebra.extensions.flask import (
     get_vertebra_client_path,
     get_vertebra_client_vite_aliases,
     mcp_tool,
+    offload_middlewares,
     send_storage_file,
     vertebra_route,
     vite_asset,
@@ -289,9 +295,9 @@ async def test_flask_ecosystem_bridges() -> None:
     reg = attach_storage(app, store)
     assert isinstance(reg, SyncStorageRegistry)
     file_resp = send_storage_file(reg.get("default"), "reports/q1.txt", as_attachment=True, download_name="q1.txt")
-    assert file_resp.status == 200
-    assert bytes(file_resp.body) == b"quarter-1"
-    assert any(k == b"content-disposition" and b'filename="q1.txt"' in v for k, v in file_resp.headers)
+    assert file_resp.status_code == 200
+    assert file_resp.get_data() == b"quarter-1"
+    assert 'filename="q1.txt"' in (file_resp.headers.get("Content-Disposition") or "")
 
     async_store = AsyncObjectStore.from_config(MemoryConfig())
     await async_store.put("reports/q2.txt", b"quarter-2")
@@ -334,24 +340,26 @@ async def test_flask_ecosystem_bridges() -> None:
 
 @pytest.mark.anyio
 async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response() -> None:
-    """Verify Flask FastPath executes async def views, wrap_asgi, and start_response.send_raw_response."""
+    """Verify Flask FastPath skips async views on WSGI without double-execution, runs sync via send_raw_response, and runs async via wrap_asgi."""
     app = _MockFlaskApp()
+    async_calls = {"count": 0}
 
-    async def create_async_order(order_id: int, body: CreateOrderPayload) -> dict[str, Any]:
-        return {"order_id": order_id, "sku": body.sku, "qty": body.qty, "mode": "immediate"}
+    def create_sync_order(order_id: int, body: CreateOrderPayload) -> dict[str, Any]:
+        return {"order_id": order_id, "sku": body.sku, "qty": body.qty, "mode": "sync"}
 
-    vertebra_route(create_async_order, status_code=201)
+    vertebra_route(create_sync_order, status_code=201)
 
     async def suspended_async_order(order_id: int, body: CreateOrderPayload) -> dict[str, Any]:
+        async_calls["count"] += 1
         await asyncio.sleep(0)
         return {"order_id": order_id, "sku": body.sku, "qty": body.qty, "mode": "suspended"}
 
     vertebra_route(suspended_async_order, status_code=200)
 
     app.add_url_rule(
-        "/async-orders/<int:order_id>",
-        endpoint="create_async_order",
-        view_func=create_async_order,
+        "/sync-orders/<int:order_id>",
+        endpoint="create_sync_order",
+        view_func=create_sync_order,
         methods=["POST"],
     )
     app.add_url_rule(
@@ -368,21 +376,23 @@ async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response()
     assert not hasattr(wrapped_wsgi, "_vertebra_fastpath")
     assert len(compiler.entries) == len(fastpath.routes)
 
-    req = Request.from_parts(
+    req_async = Request.from_parts(
         method="POST",
-        path="/async-orders/11",
+        path="/suspended-orders/11",
         headers=[(b"content-type", b"application/json")],
         body=b'{"sku":"A-11","qty":2}',
     )
-    sync_resp = fastpath.dispatch(req)
-    assert sync_resp is not None
-    assert sync_resp.status == 201
-    assert decode_json(bytes(sync_resp.body)) == {
-        "order_id": 11,
-        "sku": "A-11",
-        "qty": 2,
-        "mode": "immediate",
-    }
+    assert fastpath.dispatch(req_async) is None
+    assert async_calls["count"] == 0
+
+    wsgi_async_env = WsgiEnviron.from_parts(
+        method="POST",
+        path="/suspended-orders/11",
+        headers=[(b"content-type", b"application/json")],
+        body=b'{"sku":"A-11","qty":2}',
+    )
+    assert fastpath.dispatch_wsgi(wsgi_async_env, lambda _s, _h: None) is None
+    assert async_calls["count"] == 0
 
     raw_wsgi_calls: list[tuple[int, Any, bytes]] = []
 
@@ -396,7 +406,7 @@ async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response()
 
     wsgi_env = WsgiEnviron.from_parts(
         method="POST",
-        path="/async-orders/12",
+        path="/sync-orders/12",
         headers=[(b"content-type", b"application/json")],
         body=b'{"sku":"A-12","qty":5}',
     )
@@ -408,7 +418,7 @@ async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response()
         "order_id": 12,
         "sku": "A-12",
         "qty": 5,
-        "mode": "immediate",
+        "mode": "sync",
     }
 
     asgi_app = fastpath.wrap_asgi()
@@ -423,6 +433,7 @@ async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response()
     await asgi_app(scope, proto.receive, proto.send)
     assert proto.complete is True
     assert proto.status == 200
+    assert async_calls["count"] == 1
     assert decode_json(proto.take_response().body) == {
         "order_id": 99,
         "sku": "S-99",
@@ -948,8 +959,8 @@ def test_flask_subprocess_import_isolation_and_missing_dependencies(blocked_modu
         "    sys.modules[mod] = None\n"
         "pkg = importlib.import_module('vertebra.extensions.flask')\n"
         "for sub in (\n"
-        "    'cache', 'channels', 'config', 'fastpath', 'mail', 'mcp',\n"
-        "    'offload', 'openapi', 'plugin', 'queues', 'router', 'security', 'storage', 'vite'\n"
+        "    'cache', 'channels', 'config', 'fastpath', 'json_provider', 'mail', 'mcp',\n"
+        "    'offload', 'openapi', 'plugin', 'queues', 'router', 'security', 'sessions', 'storage', 'vite'\n"
         "):\n"
         "    importlib.import_module(f'vertebra.extensions.flask.{sub}')\n"
         "cross = [m for m in sys.modules if m.startswith('vertebra.extensions.litestar') and sys.modules[m] is not None]\n"
@@ -1032,8 +1043,8 @@ def test_flask_feature_adapters_neutral_roundtrips(tmp_path: Path) -> None:
     sync_reg.get().put("docs/readme.txt", b"flask-storage-body")
     attach_storage(app, sync_reg)
     resp = send_storage_file(sync_reg.get(), "docs/readme.txt", as_attachment=True, download_name="readme.txt")
-    assert resp.status == 200
-    assert bytes(resp.body) == b"flask-storage-body"
+    assert resp.status_code == 200
+    assert resp.get_data() == b"flask-storage-body"
 
     channels = attach_channels(app)
     channels.subscribe(["flask-neutral"])
@@ -1042,3 +1053,342 @@ def test_flask_feature_adapters_neutral_roundtrips(tmp_path: Path) -> None:
     assert item.channel == "flask-neutral"
     assert b"ready" in item.data
     channels.close()
+
+
+def test_flask_fastpath_opt_in_default_and_multi_app_isolation() -> None:
+    """Standard Flask views stay on Flask WSGI by default, init_app is idempotent, and multi-app state is isolated."""
+    hooks: list[str] = []
+    app_one = Flask("app_one")
+
+    @app_one.before_request
+    def _before() -> None:
+        hooks.append("before")
+
+    @app_one.route("/standard")
+    def standard_view() -> dict[str, str]:
+        return {"path": request.path}
+
+    @app_one.route("/fast")
+    @vertebra_route
+    def fast_one() -> dict[str, str]:
+        return {"app": "one"}
+
+    app_two = Flask("app_two")
+
+    @app_two.route("/fast")
+    @vertebra_route
+    def fast_two() -> dict[str, str]:
+        return {"app": "two"}
+
+    plugin = VertebraPlugin()
+    plugin.init_app(app_one)
+    wrapped_once = app_one.wsgi_app
+    plugin.init_app(app_one)
+    assert app_one.wsgi_app is wrapped_once
+    assert getattr(app_one.wsgi_app, "__vertebra_fastpath_attached__", False) is True
+    assert plugin.openapi_schema is None
+
+    plugin.init_app(app_two)
+    assert isinstance(app_one.extensions["vertebra"], FlaskPluginState)
+    assert isinstance(app_two.extensions["vertebra"], FlaskPluginState)
+    assert app_one.extensions["vertebra"] is not app_two.extensions["vertebra"]
+
+    resp_std = app_one.test_client().get("/standard")
+    assert resp_std.status_code == 200
+    assert resp_std.get_json() == {"path": "/standard"}
+    assert hooks == ["before"]
+
+    assert app_one.test_client().get("/fast").get_json() == {"app": "one"}
+    assert app_two.test_client().get("/fast").get_json() == {"app": "two"}
+
+
+def test_flask_json_provider_and_session_interface() -> None:
+    """MsgspecJSONProvider uses msgspec for Flask JSON and CacheSessionInterface manages signed cache sessions."""
+    store = SyncCacheStore("memory://", key_prefix="sess:")
+    app = Flask("json_sess_app")
+    app.secret_key = "top-secret-signing-key"
+    VertebraPlugin(app, config=VertebraConfig(session_store=store))
+
+    assert isinstance(app.json, MsgspecJSONProvider)
+    assert isinstance(app.json, JSONProvider)
+    assert isinstance(app.session_interface, CacheSessionInterface)
+    assert isinstance(app.session_interface, SessionInterface)
+
+    @app.post("/echo")
+    def echo() -> Any:
+        data = request.get_json()
+        return jsonify({"received": data, "order": CreateOrderPayload(sku="X1", qty=2)})
+
+    @app.post("/login")
+    def login() -> dict[str, str]:
+        session["user"] = "alice"
+        return {"status": "ok"}
+
+    @app.get("/me")
+    def me() -> dict[str, str | None]:
+        return {"user": session.get("user")}
+
+    @app.post("/logout")
+    def logout() -> dict[str, str]:
+        session.clear()
+        return {"status": "bye"}
+
+    client = app.test_client()
+    echo_resp = client.post("/echo", json={"hello": "world"})
+    assert echo_resp.status_code == 200
+    assert echo_resp.get_json() == {"received": {"hello": "world"}, "order": {"sku": "X1", "qty": 2}}
+    assert app.json.dumps({"b": 1, "a": 2}, sort_keys=True) == '{"a":2,"b":1}'
+
+    login_resp = client.post("/login")
+    set_cookie = login_resp.headers.get("Set-Cookie") or ""
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=Lax" in set_cookie
+    assert client.get("/me").get_json() == {"user": "alice"}
+
+    tampered = app.test_client()
+    tampered.set_cookie("session", "forged-sid.deadbeef")
+    assert tampered.get("/me").get_json() == {"user": None}
+
+    logout_resp = client.post("/logout")
+    assert "Max-Age=0" in (logout_resp.headers.get("Set-Cookie") or "") or "Expires=" in (
+        logout_resp.headers.get("Set-Cookie") or ""
+    )
+    assert client.get("/me").get_json() == {"user": None}
+
+    mem_backend = CacheBackend(key_prefix="cb_sess:")
+    app_cb = Flask("cb_sess_app")
+    app_cb.secret_key = "another-secret"
+    app_cb.session_interface = CacheSessionInterface(store=mem_backend)
+
+    @app_cb.post("/set")
+    def cb_set() -> dict[str, bool]:
+        session["k"] = "v"
+        return {"ok": True}
+
+    @app_cb.get("/get")
+    def cb_get() -> dict[str, str | None]:
+        return {"k": session.get("k")}
+
+    cb_client = app_cb.test_client()
+    cb_client.post("/set")
+    assert cb_client.get("/get").get_json() == {"k": "v"}
+
+
+def test_flask_offload_static_root_blueprints_config_and_hook_stripping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offload preserves static_url_path='', extracts Blueprint statics, reads Compress/CORS config, and strips hooks only under Rust."""
+    root_static = tmp_path / "root_static"
+    root_static.mkdir()
+    bp_static = tmp_path / "bp_static"
+    bp_static.mkdir()
+
+    app = Flask("offload_app", static_folder=str(root_static), static_url_path="")
+    bp = Blueprint("admin", __name__, static_folder=str(bp_static), static_url_path="/assets", url_prefix="/admin")
+    app.register_blueprint(bp)
+    app.config.update(
+        {
+            "COMPRESS_REGISTER": True,
+            "COMPRESS_ALGORITHM": ["zstd", "gzip"],
+            "COMPRESS_MIN_SIZE": 1024,
+            "COMPRESS_LEVEL": 5,
+            "COMPRESS_BR_LEVEL": 7,
+            "COMPRESS_ZSTD_LEVEL": 9,
+            "CORS_ORIGINS": ["https://a.example.com", "https://b.example.com"],
+            "CORS_METHODS": ["get", "post"],
+            "CORS_ALLOW_HEADERS": ["Authorization"],
+            "CORS_EXPOSE_HEADERS": ["X-Request-Id"],
+            "CORS_MAX_AGE": 120,
+            "CORS_SUPPORTS_CREDENTIALS": True,
+        }
+    )
+
+    def fake_compress_hook(resp: Any) -> Any:
+        return resp
+
+    fake_compress_hook.__module__ = "flask_compress.flask_compress"
+
+    def fake_cors_hook(resp: Any) -> Any:
+        return resp
+
+    fake_cors_hook.__module__ = "flask_cors.extension"
+
+    def user_hook(resp: Any) -> Any:
+        return resp
+
+    app.after_request_funcs.setdefault(None, []).extend([fake_compress_hook, fake_cors_hook, user_hook])
+
+    monkeypatch.setattr("vertebra.extensions.flask.offload.is_rust_offload_active", lambda: False)
+    plan = offload_middlewares(app)
+    prefixes = {m.path_prefix: m.directories for m in plan.static_mounts}
+    assert "/" in prefixes
+    assert "/admin/assets" in prefixes
+    assert plan.compression is not None
+    assert plan.compression.backend == "zstd"
+    assert plan.compression.minimum_size == 1024
+    assert plan.compression.gzip_compress_level == 5
+    assert plan.compression.brotli_quality == 7
+    assert plan.compression.zstd_level == 9
+    assert plan.cors is not None
+    assert plan.cors.allow_methods == ("GET", "POST")
+    assert plan.cors.allow_headers == ("Authorization",)
+    assert plan.cors.expose_headers == ("X-Request-Id",)
+    assert plan.cors.max_age == 120
+    assert len(app.after_request_funcs[None]) == 3
+
+    monkeypatch.setattr("vertebra.extensions.flask.offload.is_rust_offload_active", lambda: True)
+    offload_middlewares(app)
+    assert app.after_request_funcs[None] == [user_hook]
+
+
+def test_flask_router_converter_args_specificity_and_blueprint_static_skip(tmp_path: Path) -> None:
+    """Flask RouteCompiler parses converter arguments, orders typed rules before generic, and skips blueprint static."""
+    bp_static = tmp_path / "bp_static"
+    bp_static.mkdir()
+    app = Flask("router_app")
+    bp = Blueprint("portal", __name__, static_folder=str(bp_static), url_prefix="/portal")
+
+    @bp.route("/items/<int(min=10):item_id>")
+    @vertebra_route
+    def item_by_id(item_id: int) -> dict[str, Any]:
+        return {"kind": "int", "item_id": item_id}
+
+    @bp.route("/items/<string:slug>")
+    @vertebra_route
+    def item_by_slug(slug: str) -> dict[str, Any]:
+        return {"kind": "slug", "slug": slug}
+
+    @bp.route("/env/<any(dev,prod):env_name>")
+    @vertebra_route
+    def by_env(env_name: str) -> dict[str, str]:
+        return {"env": env_name}
+
+    @bp.route("/code/<string(length=2):code>")
+    @vertebra_route
+    def by_code(code: str) -> dict[str, str]:
+        return {"code": code}
+
+    app.register_blueprint(bp)
+    compiler = RouteCompiler(app)
+    assert all(not e.endpoint.endswith(".static") for e in compiler.entries.values())
+
+    VertebraPlugin(app)
+    client = app.test_client()
+    assert client.get("/portal/items/42").get_json() == {"kind": "int", "item_id": 42}
+    assert client.get("/portal/items/5").get_json() == {"kind": "slug", "slug": "5"}
+    assert client.get("/portal/items/alice").get_json() == {"kind": "slug", "slug": "alice"}
+    assert client.get("/portal/env/prod").get_json() == {"env": "prod"}
+    assert client.get("/portal/env/staging").status_code == 404
+    assert client.get("/portal/code/US").get_json() == {"code": "US"}
+    assert client.get("/portal/code/USA").status_code == 404
+
+
+def test_flask_mail_cache_storage_and_channels_hardening(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Mail outbox/bcc, CacheBackend remote memory/batch/serializer, Storage filename sanitization, and Channels fan-out."""
+    sent_records: list[tuple[Any, Any]] = []
+
+    class _FakeSMTP:
+        def __init__(self, _host: str, _port: int) -> None:
+            pass
+
+        def __enter__(self) -> _FakeSMTP:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            pass
+
+        def send_message(self, mime: Any, *, to_addrs: Any = None) -> None:
+            sent_records.append((mime, to_addrs))
+
+    monkeypatch.setattr("vertebra.extensions.flask.mail.smtplib.SMTP", _FakeSMTP)
+    live_mail = MailBackend(MailConfig(suppress_send=False))
+    live_mail.send(
+        MailMessage(
+            subject="Alert",
+            recipients=("a@example.com",),
+            cc=("b@example.com",),
+            bcc=("secret@example.com",),
+            body="hi",
+        )
+    )
+    assert live_mail.outbox == []
+    assert len(sent_records) == 1
+    assert "Bcc" not in sent_records[0][0]
+    assert sent_records[0][1] == ["a@example.com", "b@example.com", "secret@example.com"]
+
+    batch_calls: list[str] = []
+
+    class _BatchRemote:
+        def __init__(self) -> None:
+            self.data: dict[str, bytes] = {}
+
+        def get(self, key: str) -> bytes | None:
+            return self.data.get(key)
+
+        def set(self, key: str, value: bytes, *, ex: int | None = None) -> None:
+            _ = ex
+            self.data[key] = bytes(value)
+
+        def mget(self, keys: list[str]) -> list[bytes | None]:
+            batch_calls.append("mget")
+            return [self.data.get(k) for k in keys]
+
+        def mset(self, mapping: dict[str, bytes]) -> None:
+            batch_calls.append("mset")
+            self.data.update(mapping)
+
+        def unlink(self, *keys: str) -> int:
+            batch_calls.append("unlink")
+            return sum(1 for k in keys if self.data.pop(k, None) is not None)
+
+    remote = _BatchRemote()
+    cb = CacheBackend(default_timeout=0, key_prefix="ns:", remote_client=remote, serializer="msgpack")
+    cb.set("k1", {"v": 1})
+    assert cb._store == {}
+    cb.set_many({"k2": {"v": 2}, "k3": {"v": 3}})
+    assert cb.get_many("k1", "k2", "k3") == [{"v": 1}, {"v": 2}, {"v": 3}]
+    cb.delete_many("k1", "k2")
+    assert batch_calls == ["mset", "mget", "unlink"]
+
+    app = Flask("cache_resp_app")
+    fc_msgpack = FlaskCachingBackend(key_prefix="resp:", serializer="msgpack")
+    with app.app_context():
+        flask_resp = make_response("hello", 201)
+        flask_resp.headers["X-Cached"] = "yes"
+        fc_msgpack.set("r1", flask_resp)
+        loaded_resp = fc_msgpack.get("r1")
+        assert loaded_resp.status_code == 201
+        assert loaded_resp.get_data() == b"hello"
+        assert loaded_resp.headers.get("X-Cached") == "yes"
+
+    fc_pickle = FlaskCachingBackend(key_prefix="pkl:", serializer="pickle")
+    fc_pickle.set("obj", {"nums": {1, 2, 3}})
+    assert fc_pickle.get("obj") == {"nums": {1, 2, 3}}
+
+    store = SyncObjectStore.from_config(MemoryConfig())
+    store.put("f.txt", b"payload")
+    safe_resp = send_storage_file(
+        store,
+        "f.txt",
+        as_attachment=True,
+        download_name='../../evil\r\nX-Injected: 1"résumé.txt',
+    )
+    cd = safe_resp.headers.get("Content-Disposition") or ""
+    assert "\r" not in cd and "\n" not in cd
+    assert ".." not in cd
+    assert "filename*=UTF-8''" in cd
+    assert "X-Injected" not in safe_resp.headers
+
+    channels = ChannelsBackend()
+    try:
+        sub_a = channels.listen(["news"])
+        sub_b = channels.listen(["news"])
+        sub_other = channels.listen(["other"])
+        channels.publish("news", b"headline-1")
+        channels.publish("other", b"side-1")
+        assert next(sub_a).data == b"headline-1"
+        assert next(sub_b).data == b"headline-1"
+        assert next(sub_other).data == b"side-1"
+    finally:
+        channels.close()

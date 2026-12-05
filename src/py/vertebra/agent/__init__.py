@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         SessionHistory,
         SessionNotFoundError,
         TurnResult,
+        agent_turn_channel,
     )
     from vertebra.agent.core import (
         AgentContext,
@@ -278,6 +279,7 @@ __all__ = (
     "WorkflowStepResult",
     "a2a",
     "a2a_card_to_mcp_tools",
+    "agent_turn_channel",
     "authorize",
     "bind_agent_context",
     "bridges",
@@ -454,6 +456,7 @@ _CONTROLLER_EXPORTS = frozenset(
         "SessionHistory",
         "SessionNotFoundError",
         "TurnResult",
+        "agent_turn_channel",
     }
 )
 

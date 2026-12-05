@@ -177,7 +177,7 @@ async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None
             Provider.value(DbConfig(dsn="postgres://replica"), key="replica_cfg", scope="app"),
             Provider(provide_sync_session, key=SyncSession, kind="type", scope="request"),
             Provider(provide_async_session, key=AsyncSession, kind="type", scope="request"),
-            Provider(provide_uncached_id, key="uncached_id", scope="request", use_cache=False),
+            Provider(provide_uncached_id, key="uncached_id", scope="handler"),
         ]
     ).freeze()
 
@@ -189,8 +189,11 @@ async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None
         s2 = sync_scope.solve_sync(SyncSession)
         assert s1 is s2
         assert s1.dsn == "postgres://replica"
-        t1 = sync_scope.solve_sync("uncached_id")
-        t2 = sync_scope.solve_sync("uncached_id")
+        with DIContext(registry, "handler", parent=sync_scope) as h1:
+            t1 = h1.solve_sync("uncached_id")
+            assert h1.solve_sync("uncached_id") == t1
+        with DIContext(registry, "handler", parent=sync_scope) as h2:
+            t2 = h2.solve_sync("uncached_id")
         assert (t1, t2) == (1, 2)
         assert "sync_exit" not in events
     assert events == ["sync_enter", "sync_exit"]
@@ -661,9 +664,9 @@ async def test_autowire_plugin_discovers_controllers_and_services(
         sample_service_cls = plugin.loader.services[0]
         assert sample_service_cls in app.dependencies
         assert app.dependencies[sample_service_cls].scope == "app"
-        assert app.app_di_context is not None
+        assert app.dependency_context is not None
 
-        resolved_service = await app.app_di_context.solve(sample_service_cls)
+        resolved_service = await app.dependency_context.solve(sample_service_cls)
         assert resolved_service.label() == "sample-ok"
 
         custom_sentinel = object()
@@ -671,8 +674,8 @@ async def test_autowire_plugin_discovers_controllers_and_services(
             dependencies={sample_service_cls: Provider.value(custom_sentinel, key=sample_service_cls, scope="app")},
             plugins=[AutowirePlugin(AutowireConfig(domain_packages=(pkg_name,)))],
         )
-        assert preserved_app.app_di_context is not None
-        assert await preserved_app.app_di_context.solve(sample_service_cls) is custom_sentinel
+        assert preserved_app.dependency_context is not None
+        assert await preserved_app.dependency_context.solve(sample_service_cls) is custom_sentinel
     finally:
         for mod_name in [name for name in sys.modules if name == pkg_name or name.startswith(f"{pkg_name}.")]:
             sys.modules.pop(mod_name, None)
@@ -716,8 +719,8 @@ async def test_channels_plugin_setup_and_shutdown(state_key: str, dependency_key
     assert app.state[state_key] is plugin.backend
     assert dependency_key in app.dependencies
     assert app.dependencies[dependency_key].scope == "app"
-    assert app.app_di_context is not None
-    assert await app.app_di_context.solve(dependency_key) is plugin.backend
+    assert app.dependency_context is not None
+    assert await app.dependency_context.solve(dependency_key) is plugin.backend
 
     await plugin.backend.on_startup()
     await plugin.backend.publish(b"hello", ["orders"])
@@ -737,8 +740,8 @@ async def test_channels_plugin_preserves_existing_dependency() -> None:
         plugins=[plugin],
     )
 
-    assert app.app_di_context is not None
-    assert await app.app_di_context.solve("channels") is custom_bus
+    assert app.dependency_context is not None
+    assert await app.dependency_context.solve("channels") is custom_bus
     assert app.state["channels"] is plugin.backend
     await app.shutdown()
 
@@ -775,7 +778,12 @@ async def test_security_plugin_guards_csrf_and_rate_limit(
     assert "security_context" in app.dependencies
     assert app.dependencies["security_context"].scope == "request"
 
-    async with DIContext(app.di_registry, "request", parent=app.app_di_context) as req_ctx:
+    async with DIContext(
+        app.dependency_registry,
+        "request",
+        parent=app.dependency_context,
+        allow_lazy_seeds=True,
+    ) as req_ctx:
         resolved_ctx = await req_ctx.solve("security_context")
         resolved_ctx_again = await req_ctx.solve("security_context")
         assert isinstance(resolved_ctx, SecurityContext)
@@ -803,7 +811,12 @@ async def test_security_plugin_custom_and_preserved_context_provider() -> None:
     custom_ctx = SecurityContext(principal=Principal(subject="svc-user", roles=frozenset({"admin"})))
     plugin_with_provider = SecurityPlugin(security_context_provider=lambda: custom_ctx)
     app = Vertebra(plugins=[plugin_with_provider])
-    async with DIContext(app.di_registry, "request", parent=app.app_di_context) as req_ctx:
+    async with DIContext(
+        app.dependency_registry,
+        "request",
+        parent=app.dependency_context,
+        allow_lazy_seeds=True,
+    ) as req_ctx:
         assert await req_ctx.solve("security_context") is custom_ctx
 
     override_ctx = SecurityContext(principal=Principal(subject="override-user"))
@@ -811,7 +824,12 @@ async def test_security_plugin_custom_and_preserved_context_provider() -> None:
         dependencies={"security_context": Provider(lambda: override_ctx, key="security_context", scope="request")},
         plugins=[SecurityPlugin()],
     )
-    async with DIContext(preserved_app.di_registry, "request", parent=preserved_app.app_di_context) as req_ctx:
+    async with DIContext(
+        preserved_app.dependency_registry,
+        "request",
+        parent=preserved_app.dependency_context,
+        allow_lazy_seeds=True,
+    ) as req_ctx:
         assert await req_ctx.solve("security_context") is override_ctx
 
 
@@ -1816,8 +1834,8 @@ def test_htmx_plugin_injects_request_and_materializes_response() -> None:
 def test_storage_plugin_registers_registries_and_named_object_stores() -> None:
     """StoragePlugin exposes both registries, the default object stores, and one named key per alias."""
     app = Vertebra(plugins=[StoragePlugin({"uploads": MemoryConfig(), "avatars": "memory://"}, default_name="uploads")])
-    assert app.app_di_context is not None
-    solve = app.app_di_context.solve_sync
+    assert app.dependency_context is not None
+    solve = app.dependency_context.solve_sync
     async_registry = solve(AsyncStorageRegistry)
     sync_registry = solve(SyncStorageRegistry)
     assert async_registry is app.state["storage_registry"]
@@ -1854,8 +1872,8 @@ async def test_stores_plugin_injected_store_writes_through_driver_and_closes_onc
     driver = _RecordingDriver()
     mem_store = MemoryStore(driver=driver, key_prefix="t")
     app = Vertebra(plugins=[StoresPlugin({"cache": mem_store})])
-    assert app.app_di_context is not None
-    solve = app.app_di_context.solve_sync
+    assert app.dependency_context is not None
+    solve = app.dependency_context.solve_sync
     assert solve(BaseKeyValueStore) is mem_store
     assert solve(MemoryStore) is mem_store
     assert solve("store") is mem_store
@@ -1877,18 +1895,18 @@ def test_storage_and_stores_plugins_keep_separate_keys_for_one_alias(storage_fir
     stores_plugin = StoresPlugin({"cache": mem_store})
     plugins = [storage_plugin, stores_plugin] if storage_first else [stores_plugin, storage_plugin]
     app = Vertebra(plugins=plugins)
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync("cache_store") is mem_store
-    assert app.app_di_context.solve_sync("cache_storage") is storage_plugin.async_registry["cache"]
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("cache_store") is mem_store
+    assert app.dependency_context.solve_sync("cache_storage") is storage_plugin.async_registry["cache"]
 
 
 @pytest.mark.anyio
 async def test_channels_plugin_registers_typed_backend_and_bus() -> None:
     """ChannelsPlugin exposes its backend and bus by type."""
     app = Vertebra(plugins=[ChannelsPlugin(backend="memory", history=4)])
-    assert app.app_di_context is not None
-    assert isinstance(app.app_di_context.solve_sync(ChannelsBackend), ChannelsBackend)
-    assert isinstance(app.app_di_context.solve_sync(ChannelBus), ChannelBus)
+    assert app.dependency_context is not None
+    assert isinstance(app.dependency_context.solve_sync(ChannelsBackend), ChannelsBackend)
+    assert isinstance(app.dependency_context.solve_sync(ChannelBus), ChannelBus)
     await app.shutdown()
 
 

@@ -328,7 +328,7 @@ async def test_anthropic_keeps_signed_blocks_and_replays_tool_errors() -> None:
         "role": "user",
         "content": [
             {"type": "tool_result", "tool_use_id": "tool_one", "content": encode_json({"id": "x"})},
-            {"type": "tool_result", "tool_use_id": "tool_two", "content": "Missing", "is_error": True},
+            {"type": "tool_result", "tool_use_id": "tool_two", "content": "Tool execution failed", "is_error": True},
         ],
     }
 

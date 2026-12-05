@@ -17,6 +17,7 @@ from typing import Any
 import anyio
 import msgspec
 
+from vertebra.agent.core._validation import require_non_negative_int, require_positive_finite
 from vertebra.agent.mcp._cache_index import (
     CLAIM_LEASE_S,
     CLAIM_WRITE_WINDOW_S,
@@ -97,12 +98,8 @@ class MCPSessionStore:
         Raises:
             ValueError: When ``ttl_seconds`` is not positive or ``max_sessions`` is negative.
         """
-        if ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be positive")
-        if max_sessions < 0:
-            raise ValueError("max_sessions must be non-negative")
-        self.ttl_seconds = float(ttl_seconds)
-        self.max_sessions = max_sessions
+        self.ttl_seconds = require_positive_finite(ttl_seconds, "ttl_seconds")
+        self.max_sessions = require_non_negative_int(max_sessions, "max_sessions")
         self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
         self._lock = threading.Lock()
         self._sessions: OrderedDict[str, tuple[MCPSession, float]] = OrderedDict()
@@ -124,7 +121,7 @@ class MCPSessionStore:
         """
         now_unix_ms = int(time.time() * 1000)
         session = MCPSession(
-            session_id=f"mcp_{secrets.token_hex(16)}",
+            session_id=f"mcp_{secrets.token_urlsafe(32)}",
             owner_id=owner_id,
             protocol_version=protocol_version,
             client_capabilities=dict(client_capabilities) if client_capabilities is not None else {},
@@ -310,13 +307,9 @@ class CacheMCPSessionStore:
             ValueError: When ``default_ttl`` is not positive, ``max_sessions`` is negative, or
                 ``key_prefix`` contains ``*``, ``?``, or ``[``.
         """
-        if default_ttl <= 0:
-            raise ValueError("default_ttl must be positive")
-        if max_sessions < 0:
-            raise ValueError("max_sessions must be non-negative")
-        self.default_ttl = float(default_ttl)
+        self.default_ttl = require_positive_finite(default_ttl, "default_ttl")
         self.ttl_seconds = self.default_ttl
-        self.max_sessions = max_sessions
+        self.max_sessions = require_non_negative_int(max_sessions, "max_sessions")
         self.key_prefix = key_prefix
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._lease_clock: Callable[[], float] = clock if clock is not None else time.monotonic
@@ -356,7 +349,7 @@ class CacheMCPSessionStore:
         limit_message = f"Maximum active MCP sessions ({self.max_sessions}) exceeded"
         if await self._active.count() >= self.max_sessions:
             raise SessionLimitExceededError(limit_message)
-        session_id = f"mcp_{secrets.token_hex(16)}"
+        session_id = f"mcp_{secrets.token_urlsafe(32)}"
         now_unix_ms = int(self._clock() * 1000)
         place = await self._active.append(session_id, at=now_unix_ms / 1000.0)
         if await self._active.count() > self.max_sessions:

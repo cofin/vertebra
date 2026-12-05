@@ -25,6 +25,7 @@ from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json
 from vertebra.utils.sync_tools import AsyncLoopShardedResource
+from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -435,9 +436,9 @@ class MemoryOAuthTransactionStore:
 
     __slots__ = ("_transactions",)
 
-    def __init__(self) -> None:
-        """Create a store scoped to one application."""
-        self._transactions: ExpiringStore[str, OAuthTransaction] = ExpiringStore()
+    def __init__(self, *, max_entries: int = 4096) -> None:
+        """Create a bounded store scoped to one application."""
+        self._transactions: ExpiringStore[str, OAuthTransaction] = ExpiringStore(max_entries=max_entries)
 
     async def put(self, key: str, transaction: OAuthTransaction, *, now: float) -> bool:
         """Insert a fresh record and reclaim expired entries."""
@@ -978,7 +979,12 @@ class OAuthPlugin(InitPlugin):
 
 
 def _split_uri(uri: str) -> SplitResult:
-    if not uri.isascii() or not uri.isprintable() or any(character in uri for character in (" ", "\\", "#")):
+    if (
+        not uri.isascii()
+        or not uri.isprintable()
+        or contains_control_or_whitespace(uri)
+        or any(character in uri for character in ("\\", "#"))
+    ):
         msg = "OAuth URLs must be ASCII absolute URIs without fragments"
         raise ValueError(msg)
     parsed = urlsplit(uri)
@@ -989,11 +995,12 @@ def _split_uri(uri: str) -> SplitResult:
 
 
 def _https_uri(uri: str) -> SplitResult:
-    parsed = _split_uri(uri)
-    if parsed.scheme != "https" or not uri.startswith("https://") or not parsed.hostname or "?" in uri:
+    try:
+        validate_https_url(uri, label="OAuth URL")
+    except ValueError as exc:
         msg = "OAuth issuer and endpoint URLs must use HTTPS without query parameters"
-        raise ValueError(msg)
-    return parsed
+        raise ValueError(msg) from exc
+    return urlsplit(uri)
 
 
 def _redirect_uri(uri: str) -> SplitResult:

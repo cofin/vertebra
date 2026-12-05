@@ -223,12 +223,14 @@ impl StreamingResponse {
 /// Shared pooled client. Holds no event-loop state.
 pub struct OutboundClient {
     http: reqwest::Client,
+    default_headers: HeaderMap,
     permits: Arc<Semaphore>,
     pool_timeout: Duration,
     timeout: Option<Duration>,
     max_response_bytes: usize,
     address_policy: AddressPolicy,
     follow_redirects: bool,
+    max_redirects: usize,
     closed: AtomicBool,
 }
 
@@ -323,6 +325,7 @@ fn describe(err: &reqwest::Error) -> String {
 impl OutboundClient {
     /// Build a client from `config`.
     pub fn new(config: OutboundClientConfig) -> Result<Arc<Self>, OutboundError> {
+        let default_headers = header_map(&config.default_headers)?;
         let mut builder =
             reqwest::Client::builder()
                 .tcp_nodelay(true)
@@ -330,7 +333,7 @@ impl OutboundClient {
                 .pool_max_idle_per_host(config.pool_max_idle_per_host)
                 .connect_timeout(config.connect_timeout)
                 .read_timeout(config.read_timeout)
-                .default_headers(header_map(&config.default_headers)?)
+                .redirect(reqwest::redirect::Policy::none())
                 .user_agent(config.user_agent.clone().unwrap_or_else(|| {
                     concat!("vertebra/", env!("CARGO_PKG_VERSION")).to_string()
                 }));
@@ -339,7 +342,6 @@ impl OutboundClient {
                 .http2_keep_alive_interval(interval)
                 .http2_keep_alive_while_idle(true);
         }
-        builder = builder.redirect(redirect_policy(&config));
         if !config.trust_env || config.address_policy != AddressPolicy::Any {
             builder = builder.no_proxy();
         }
@@ -371,12 +373,14 @@ impl OutboundClient {
             .map_err(|e| OutboundError::InvalidRequest(describe(&e)))?;
         Ok(Arc::new(Self {
             http,
+            default_headers,
             permits: Arc::new(Semaphore::new(config.max_connections.max(1))),
             pool_timeout: config.pool_timeout,
             timeout: config.timeout,
             max_response_bytes: config.max_response_bytes,
             address_policy: config.address_policy,
             follow_redirects: config.follow_redirects,
+            max_redirects: config.max_redirects,
             closed: AtomicBool::new(false),
         }))
     }
@@ -469,8 +473,13 @@ impl OutboundClient {
         if let Some(denied) = literal_host_denied(self.address_policy, &url) {
             return Err(OutboundError::AddressDenied(denied));
         }
-        let mut headers = header_map(&request.headers)?;
-        let body = request.body.unwrap_or_default();
+        let mut headers = self.default_headers.clone();
+        for (name, value) in header_map(&request.headers)? {
+            if let Some(name) = name {
+                headers.insert(name, value);
+            }
+        }
+        let mut body = request.body.unwrap_or_default();
         if let Some(credentials) = &request.sigv4 {
             let content_type = headers
                 .get(reqwest::header::CONTENT_TYPE)
@@ -509,18 +518,79 @@ impl OutboundClient {
             Err(_) => return Err(OutboundError::PoolTimeout),
         };
         let timeout = request.timeout.or(self.timeout);
-        let mut builder = self.http.request(request.method, url).headers(headers);
-        if !body.is_empty() {
-            builder = builder.body(body);
-        }
-        if let Some(limit) = timeout {
-            builder = builder.timeout(limit);
-        }
         let started = Instant::now();
-        let response = builder
-            .send()
-            .await
-            .map_err(|err| classify(err, started, timeout))?;
+        let mut current_method = request.method;
+        let mut current_url = url;
+        let mut hops = 0usize;
+        let response = loop {
+            let mut builder = self
+                .http
+                .request(current_method.clone(), current_url.clone())
+                .headers(headers.clone());
+            if !body.is_empty() {
+                builder = builder.body(body.clone());
+            }
+            if let Some(limit) = timeout {
+                let Some(remaining) = limit.checked_sub(started.elapsed()) else {
+                    return Err(OutboundError::Timeout(TimeoutPhase::Total));
+                };
+                if remaining.is_zero() {
+                    return Err(OutboundError::Timeout(TimeoutPhase::Total));
+                }
+                builder = builder.timeout(remaining);
+            }
+            let response = builder
+                .send()
+                .await
+                .map_err(|err| classify(err, started, timeout))?;
+
+            if !self.follow_redirects || !is_redirect_status(response.status().as_u16()) {
+                break response;
+            }
+            let Some(raw_location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                break response;
+            };
+            if hops >= self.max_redirects {
+                return Err(OutboundError::Protocol("too many redirects".into()));
+            }
+            let next_url = current_url
+                .join(raw_location.trim())
+                .map_err(|e| OutboundError::Protocol(format!("invalid redirect location: {e}")))?;
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(OutboundError::Protocol(format!(
+                    "unsupported redirect scheme {:?}",
+                    next_url.scheme()
+                )));
+            }
+            if current_url.scheme() == "https" && next_url.scheme() == "http" {
+                return Err(OutboundError::Protocol(
+                    "refusing https to http redirect downgrade".into(),
+                ));
+            }
+            if let Some(denied) = literal_host_denied(self.address_policy, &next_url) {
+                return Err(OutboundError::AddressDenied(denied));
+            }
+            if current_url.origin() != next_url.origin() {
+                strip_cross_origin_headers(&mut headers);
+            }
+            let status_code = response.status().as_u16();
+            if status_code == 303
+                && !matches!(current_method, http::Method::GET | http::Method::HEAD)
+                || matches!(status_code, 301 | 302) && current_method == http::Method::POST
+            {
+                current_method = http::Method::GET;
+                body = Bytes::new();
+                headers.remove(reqwest::header::CONTENT_LENGTH);
+                headers.remove(reqwest::header::CONTENT_TYPE);
+                headers.remove(reqwest::header::TRANSFER_ENCODING);
+            }
+            current_url = next_url;
+            hops += 1;
+        };
         let headers = response
             .headers()
             .iter()
@@ -543,21 +613,17 @@ impl OutboundClient {
     }
 }
 
-fn redirect_policy(config: &OutboundClientConfig) -> reqwest::redirect::Policy {
-    if !config.follow_redirects {
-        return reqwest::redirect::Policy::none();
-    }
-    let max = config.max_redirects;
-    let policy = config.address_policy;
-    reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > max {
-            return attempt.error("too many redirects");
-        }
-        if let Some(denied) = literal_host_denied(policy, attempt.url()) {
-            return attempt.error(AddressDenied(denied));
-        }
-        attempt.follow()
-    })
+#[inline]
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn strip_cross_origin_headers(headers: &mut HeaderMap) {
+    headers.remove(reqwest::header::AUTHORIZATION);
+    headers.remove(reqwest::header::COOKIE);
+    headers.remove(reqwest::header::PROXY_AUTHORIZATION);
+    headers.remove("x-api-key");
+    headers.remove(reqwest::header::HOST);
 }
 
 struct PumpState {
@@ -980,5 +1046,73 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OutboundError::Connect(_)), "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_origin_redirect_strips_auth_headers_and_preserves_same_origin() {
+        let target = serve(vec![Step::Respond(ok(b"final"))]).await;
+        let redirect_body = format!(
+            "HTTP/1.1 302 Found\r\nlocation: {}\r\ncontent-length: 0\r\n\r\n",
+            target.url("/landed")
+        );
+        let origin = serve(vec![
+            Step::Respond(
+                b"HTTP/1.1 302 Found\r\nlocation: /same\r\ncontent-length: 0\r\n\r\n".to_vec(),
+            ),
+            Step::Respond(redirect_body.as_bytes().to_vec()),
+            Step::Respond(redirect_body.into_bytes()),
+        ])
+        .await;
+        let client = OutboundClient::new(OutboundClientConfig {
+            follow_redirects: true,
+            default_headers: vec![("X-Api-Key".into(), "default-secret".into())],
+            ..config()
+        })
+        .expect("client");
+
+        let mut req = OutboundRequest::get(origin.url("/start"));
+        req.headers
+            .push(("Authorization".into(), "Bearer tok".into()));
+        req.headers.push(("Cookie".into(), "sid=abc".into()));
+        req.headers
+            .push(("Proxy-Authorization".into(), "Basic xyz".into()));
+        req.headers.push(("X-Trace".into(), "keep-me".into()));
+
+        let resp = client.request(req).await.expect("redirect chain");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.as_ref(), b"final");
+
+        let same_req = String::from_utf8(origin.requests.lock().unwrap()[1].clone())
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(same_req.contains("authorization: bearer tok"));
+        assert!(same_req.contains("x-api-key: default-secret"));
+        assert!(same_req.contains("cookie: sid=abc"));
+        assert!(same_req.contains("proxy-authorization: basic xyz"));
+
+        let cross_req = String::from_utf8(target.requests.lock().unwrap()[0].clone())
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(!cross_req.contains("authorization:"));
+        assert!(!cross_req.contains("x-api-key:"));
+        assert!(!cross_req.contains("cookie:"));
+        assert!(!cross_req.contains("proxy-authorization:"));
+        assert!(cross_req.contains("x-trace: keep-me"));
+    }
+
+    #[test]
+    fn strip_cross_origin_headers_removes_auth_entries() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("authorization", HeaderValue::from_static("Bearer x"));
+        hdrs.insert("cookie", HeaderValue::from_static("a=b"));
+        hdrs.insert("proxy-authorization", HeaderValue::from_static("Basic y"));
+        hdrs.insert("x-api-key", HeaderValue::from_static("k"));
+        hdrs.insert("x-custom", HeaderValue::from_static("v"));
+        strip_cross_origin_headers(&mut hdrs);
+        assert!(!hdrs.contains_key("authorization"));
+        assert!(!hdrs.contains_key("cookie"));
+        assert!(!hdrs.contains_key("proxy-authorization"));
+        assert!(!hdrs.contains_key("x-api-key"));
+        assert_eq!(hdrs.get("x-custom").unwrap(), "v");
     }
 }

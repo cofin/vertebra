@@ -1,12 +1,13 @@
-"""Frozen DI v3 dependency registry, graph compilation, and startup validation."""
+"""Frozen DI v3 dependency registry, graph compilation, divergence checking, and startup validation."""
 
 from __future__ import annotations
 
 import graphlib
 import inspect
+import warnings
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
@@ -18,11 +19,14 @@ from vertebra.framework.di._core import (
     DependencyBinding,
     DependencyKey,
     DependencyKind,
-    DIDivergenceError,
     DIRegistrationError,
-    DIScopeError,
+    DivergenceError,
+    DivergenceWarning,
+    InjectionTarget,
     MissingProviderError,
     Provider,
+    ProviderKind,
+    ScopeMismatchError,
     format_dependency_key,
     inspect_callable_bindings,
     unwrap_optional_type,
@@ -34,8 +38,29 @@ if TYPE_CHECKING:
 __all__ = (
     "DIRegistry",
     "ProviderPlan",
+    "ValueGraphDivergence",
+    "check_divergence",
     "coerce_dependencies",
 )
+
+_EMPTY_SEED_SET: frozenset[DependencyKey] = frozenset()
+
+
+class ValueGraphDivergence(msgspec.Struct, frozen=True, gc=False):
+    """Structured record describing a provider graph mismatch across two registries in a shared scope."""
+
+    key: DependencyKey
+    """Root provider key whose shared-scope subgraph diverged."""
+    scope: str
+    """Shared scope name where the divergence was detected."""
+    left_registry: str | None = None
+    """Optional name of the first compared registry."""
+    right_registry: str | None = None
+    """Optional name of the second compared registry."""
+    divergent_key: DependencyKey | None = None
+    """Specific dependency key inside the subgraph where the mismatch occurred."""
+    reason: str = ""
+    """Human-readable explanation of the mismatch."""
 
 
 class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
@@ -50,17 +75,29 @@ class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
     """
 
     key: DependencyKey
+    """Canonical registry key for this provider."""
     provider: Provider
+    """Immutable ``Provider`` descriptor bound to ``key``."""
     scope_index: int
+    """Numeric position of ``provider.scope`` in the owning registry's scope chain."""
     bindings: tuple[DependencyBinding, ...]
+    """Precomputed parameter bindings inspected from ``provider.fn``."""
     dep_params: tuple[tuple[str, DependencyKey], ...]
+    """Non-seed dependency parameters as ``(param_name, dependency_key)`` pairs."""
     seed_params: tuple[tuple[str, DependencyKey], ...]
+    """Seed parameters as ``(param_name, seed_key)`` pairs."""
     request_params: tuple[ParamDeclaration, ...]
+    """Explicit request parameters extracted from the provider signature."""
     default_params: tuple[tuple[str, Any], ...]
+    """Static default parameter values as ``(param_name, default_value)`` pairs."""
     is_subgraph_async: bool
+    """True when this provider or any transitive dependency requires async resolution."""
     is_subgraph_generator: bool
+    """True when this provider or any transitive dependency registers a generator teardown."""
     requires_thread: bool
+    """True when this provider or any transitive dependency opts into ``sync_to_thread``."""
     seed_specs: tuple[tuple[str, DependencyKey, int, Any], ...] = ()
+    """Absence fallback policies for each entry in ``seed_params``."""
 
 
 class DIRegistry:
@@ -69,11 +106,13 @@ class DIRegistry:
     __slots__ = (
         "_di_plugins",
         "_frozen",
+        "_name",
         "_plans",
         "_plans_view",
         "_providers",
         "_providers_view",
         "_scope_indices",
+        "_scope_seeds",
         "_scopes",
         "_topological_order",
     )
@@ -85,13 +124,16 @@ class DIRegistry:
         scopes: Sequence[str] = DEFAULT_SCOPES,
         di_plugins: Sequence[Any] = (),
         parent: DIRegistry | None = None,
+        name: str | None = None,
     ) -> None:
         """Initialize a mutable dependency registry, optionally inheriting from a parent registry."""
         resolved_scopes = (
             parent._scopes if (parent is not None and scopes is DEFAULT_SCOPES) else _validate_scopes(scopes)
         )
+        self._name: str | None = name
         self._scopes: tuple[str, ...] = resolved_scopes
-        self._scope_indices: dict[str, int] = {name: idx for idx, name in enumerate(resolved_scopes)}
+        self._scope_indices: dict[str, int] = {scope_name: idx for idx, scope_name in enumerate(resolved_scopes)}
+        self._scope_seeds: dict[int, frozenset[DependencyKey]] = {}
         self._di_plugins: tuple[Any, ...] = _dedupe_plugins(
             parent._di_plugins if parent is not None else (), di_plugins
         )
@@ -109,6 +151,11 @@ class DIRegistry:
 
         if dependencies is not None:
             self.register_many(dependencies)
+
+    @property
+    def name(self) -> str | None:
+        """Return the optional diagnostic name assigned to this registry."""
+        return self._name
 
     @property
     def scopes(self) -> tuple[str, ...]:
@@ -140,6 +187,15 @@ class DIRegistry:
         """Return the deduplicated sequence of DI plugins registered on this registry."""
         return self._di_plugins
 
+    def get_provider(self, key: DependencyKey) -> Provider | None:
+        """Return the registered ``Provider`` for ``key``, or ``None`` if absent."""
+        return self._providers.get(key)
+
+    def scope_seeds(self, scope_index: int) -> frozenset[DependencyKey]:
+        """Return the frozen set of seed keys declared for ``scope_index``."""
+        self._require_frozen()
+        return self._scope_seeds.get(scope_index, _EMPTY_SEED_SET)
+
     def register(
         self,
         key_or_provider: DependencyKey | Provider,
@@ -154,7 +210,31 @@ class DIRegistry:
         self._providers[resolved.resolved_key] = resolved
         return resolved
 
-    def register_seed(self, key: DependencyKey, *, scope: str = "request") -> Provider:
+    def register_callable(
+        self,
+        fn: Callable[..., Any],
+        *,
+        key: DependencyKey | None = None,
+        kind: DependencyKind | None = None,
+        scope: str = "handler",
+        sync_to_thread: bool | None = None,
+        signature: inspect.Signature | None = None,
+    ) -> Provider:
+        """Wrap ``fn`` in a ``Provider`` and register it on this registry."""
+        self._require_mutable()
+        resolved = Provider(
+            fn=fn,
+            kind=kind,
+            scope=scope,
+            key=key,
+            sync_to_thread=sync_to_thread,
+            signature=signature,
+        )
+        self._validate_provider_scope(resolved.resolved_key, resolved)
+        self._providers[resolved.resolved_key] = resolved
+        return resolved
+
+    def register_seed(self, key: DependencyKey, scope: str = "request") -> Provider:
         """Register an externally supplied framework seed for ``scope``."""
         self._require_mutable()
         seed_provider = Provider.seed(key, scope=scope)
@@ -178,6 +258,7 @@ class DIRegistry:
         overrides: Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None = None,
         *,
         di_plugins: Sequence[Any] = (),
+        name: str | None = None,
     ) -> DIRegistry:
         """Create a new mutable child registry inheriting this registry's providers and plugins."""
         return DIRegistry(
@@ -185,6 +266,7 @@ class DIRegistry:
             scopes=self._scopes,
             di_plugins=di_plugins,
             parent=self,
+            name=name,
         )
 
     def freeze(self) -> DIRegistry:
@@ -199,11 +281,12 @@ class DIRegistry:
         request_params_by_key: dict[DependencyKey, tuple[ParamDeclaration, ...]] = {}
         default_params_by_key: dict[DependencyKey, tuple[tuple[str, Any], ...]] = {}
         graph_deps_by_key: dict[DependencyKey, list[DependencyKey]] = {}
+        seeds_by_scope: dict[int, set[DependencyKey]] = {}
         request_scope_index = self._scope_indices.get("request")
 
         for key, provider in self._providers.items():
             scope_index = self._scope_indices[provider.scope]
-            if provider.is_seed or provider.dependency is None:
+            if provider.is_seed or provider.fn is None:
                 bindings_by_key[key] = ()
                 dep_params_by_key[key] = ()
                 seed_params_by_key[key] = ()
@@ -211,9 +294,10 @@ class DIRegistry:
                 request_params_by_key[key] = ()
                 default_params_by_key[key] = ()
                 graph_deps_by_key[key] = []
+                seeds_by_scope.setdefault(scope_index, set()).add(key)
                 continue
 
-            bindings = self.resolve_callable_bindings(provider.dependency)
+            bindings = self.resolve_callable_bindings(provider.fn, signature=provider.signature)
             dep_params: list[tuple[str, DependencyKey]] = []
             seed_params: list[tuple[str, DependencyKey]] = []
             seed_specs: list[tuple[str, DependencyKey, int, Any]] = []
@@ -364,6 +448,7 @@ class DIRegistry:
 
         self._plans.clear()
         self._plans.update(compiled_plans)
+        self._scope_seeds = {idx: frozenset(keys) for idx, keys in seeds_by_scope.items()}
         self._topological_order = topo_order
         self._frozen = True
         return self
@@ -376,6 +461,60 @@ class DIRegistry:
             raise MissingProviderError(key)
         return plan
 
+    def check_target(
+        self,
+        target: InjectionTarget | Callable[..., Any],
+        *,
+        scope: str | None = None,
+    ) -> InjectionTarget:
+        """Validate that every required dependency on ``target`` is registered and reachable from its scope."""
+        self._require_frozen()
+        if isinstance(target, InjectionTarget):
+            resolved_target = target
+        else:
+            seed_keys = [key for key, prov in self._providers.items() if prov.is_seed]
+            resolved_target = InjectionTarget.from_callable(
+                target,
+                scope=scope if scope is not None else self._scopes[-1],
+                di_plugins=self._di_plugins,
+                seed_keys=seed_keys,
+            )
+
+        target_scope = scope if scope is not None else resolved_target.scope
+        target_scope_index = self._scope_indices.get(target_scope)
+        if target_scope_index is None:
+            msg = f"Unknown scope {target_scope!r}; valid scopes: {self._scopes!r}"
+            raise ScopeMismatchError(msg)
+
+        request_scope_index = self._scope_indices.get("request")
+        for param in resolved_target.parameters:
+            provider = self._providers.get(param.key)
+            if provider is None:
+                if param.has_default or param.is_optional:
+                    continue
+                raise MissingProviderError(
+                    param.key,
+                    consumer=f"{resolved_target.name} parameter {param.name!r}",
+                )
+            provider_scope_index = self._scope_indices[provider.scope]
+            if target_scope_index < provider_scope_index:
+                raise CaptiveDependencyError(resolved_target.name, target_scope, param.key, provider.scope)
+
+        if (
+            resolved_target.request_parameters
+            and request_scope_index is not None
+            and target_scope_index < request_scope_index
+        ):
+            first_req = resolved_target.request_parameters[0]
+            raise CaptiveDependencyError(
+                resolved_target.name,
+                target_scope,
+                f"{first_req.location}:{first_req.wire_name}",
+                "request",
+            )
+
+        return resolved_target
+
     def validate_scope(
         self,
         scope: str,
@@ -387,19 +526,19 @@ class DIRegistry:
         scope_index = self._scope_indices.get(scope)
         if scope_index is None:
             msg = f"Unknown scope {scope!r}; valid scopes: {self._scopes!r}"
-            raise DIScopeError(msg)
+            raise ScopeMismatchError(msg)
 
         if parent_scope is not None:
             parent_index = self._scope_indices.get(parent_scope)
             if parent_index is None:
                 msg = f"Unknown parent scope {parent_scope!r}; valid scopes: {self._scopes!r}"
-                raise DIScopeError(msg)
+                raise ScopeMismatchError(msg)
             if scope_index <= parent_index:
                 msg = (
                     f"Scope {scope!r} (index {scope_index}) must be narrower than "
                     f"parent scope {parent_scope!r} (index {parent_index})"
                 )
-                raise DIScopeError(msg)
+                raise ScopeMismatchError(msg)
 
         for seed_key in seed_keys:
             provider = self._providers.get(seed_key)
@@ -408,7 +547,7 @@ class DIRegistry:
                     f"Seed {format_dependency_key(seed_key)} belongs to scope {provider.scope!r} "
                     f"and cannot be seeded in scope {scope!r}"
                 )
-                raise DIScopeError(msg)
+                raise ScopeMismatchError(msg)
 
         return scope_index
 
@@ -424,9 +563,11 @@ class DIRegistry:
     def resolve_callable_bindings(
         self,
         fn: Callable[..., Any],
+        *,
+        signature: inspect.Signature | None = None,
     ) -> tuple[DependencyBinding, ...]:
-        """Inspect a callable or class using this registry's DI plugins."""
-        return inspect_callable_bindings(fn, di_plugins=self._di_plugins)
+        """Inspect a callable or class using this registry's DI plugins and optional signature override."""
+        return inspect_callable_bindings(fn, di_plugins=self._di_plugins, signature=signature)
 
     def collect_request_param_declarations(
         self,
@@ -456,44 +597,15 @@ class DIRegistry:
         other: DIRegistry,
         *,
         shared_scopes: Sequence[str] | None = None,
+        ignore: Collection[DependencyKey] = (),
     ) -> None:
-        """Raise ``DIDivergenceError`` if two frozen registries disagree on providers in ``shared_scopes``."""
-        self._require_frozen()
-        other._require_frozen()
-
-        if shared_scopes is None:
-            target_scopes = self._scopes[:-1]
-        else:
-            if isinstance(shared_scopes, (str, bytes, bytearray)):
-                msg = "shared_scopes must be a sequence of scope names, not a string"
-                raise DIRegistrationError(msg)
-            target_scopes = tuple(shared_scopes)
-            for scope_name in target_scopes:
-                if scope_name not in self._scope_indices or scope_name not in other._scope_indices:
-                    msg = f"Shared scope {scope_name!r} is not defined in both registries"
-                    raise DIScopeError(msg)
-
-        shared_scope_set = frozenset(target_scopes)
-        if not shared_scope_set:
-            return
-
-        for key in self._topological_order:
-            other_plan = other._plans.get(key)
-            if other_plan is None:
-                continue
-            self_plan = self._plans[key]
-            self_in_shared = self_plan.provider.scope in shared_scope_set
-            other_in_shared = other_plan.provider.scope in shared_scope_set
-            if not (self_in_shared or other_in_shared):
-                continue
-
-            report_scope = self_plan.provider.scope if self_in_shared else other_plan.provider.scope
-            _assert_subgraph_equivalent(
-                root_key=key,
-                report_scope=report_scope,
-                left_plans=self._plans,
-                right_plans=other._plans,
-            )
+        """Raise ``DivergenceError`` if two frozen registries disagree on providers in ``shared_scopes``."""
+        check_divergence(
+            (self, other),
+            shared_scopes=shared_scopes,
+            on_divergence="raise",
+            ignore=ignore,
+        )
 
     def _require_mutable(self) -> None:
         """Raise ``DIRegistrationError`` if the registry has already been frozen."""
@@ -510,8 +622,84 @@ class DIRegistry:
     def _validate_provider_scope(self, key: DependencyKey, provider: Provider) -> None:
         """Verify that ``provider.scope`` exists in this registry's scope chain."""
         if provider.scope not in self._scope_indices:
-            msg = f"Unknown scope {provider.scope!r} for provider {format_dependency_key(key)}; valid scopes: {self._scopes!r}"
+            msg = (
+                f"Unknown scope {provider.scope!r} for provider {format_dependency_key(key)}; "
+                f"valid scopes: {self._scopes!r}"
+            )
             raise DIRegistrationError(msg)
+
+
+def check_divergence(
+    registries: Sequence[DIRegistry],
+    *,
+    shared_scopes: Sequence[str] | None = None,
+    on_divergence: Literal["raise", "warn", "return"] = "return",
+    ignore: Collection[DependencyKey] = (),
+) -> tuple[ValueGraphDivergence, ...]:
+    """Compare frozen ``DIRegistry`` instances for shared-scope provider graph divergence."""
+    if len(registries) < 2:
+        for reg in registries:
+            reg._require_frozen()
+        return ()
+
+    if shared_scopes is not None and isinstance(shared_scopes, (str, bytes, bytearray)):
+        msg = "shared_scopes must be a sequence of scope names, not a string"
+        raise DIRegistrationError(msg)
+
+    for reg in registries:
+        reg._require_frozen()
+
+    ignore_set = frozenset(ignore)
+    findings: list[ValueGraphDivergence] = []
+
+    for left_idx in range(len(registries)):
+        left = registries[left_idx]
+        for right_idx in range(left_idx + 1, len(registries)):
+            right = registries[right_idx]
+            if shared_scopes is None:
+                target_scopes = left._scopes[:-1]
+            else:
+                target_scopes = tuple(shared_scopes)
+                for scope_name in target_scopes:
+                    if scope_name not in left._scope_indices or scope_name not in right._scope_indices:
+                        msg = f"Shared scope {scope_name!r} is not defined in both registries"
+                        raise ScopeMismatchError(msg)
+
+            shared_scope_set = frozenset(target_scopes)
+            if not shared_scope_set:
+                continue
+
+            for key in left._topological_order:
+                if key in ignore_set:
+                    continue
+                right_plan = right._plans.get(key)
+                if right_plan is None:
+                    continue
+                left_plan = left._plans[key]
+                left_in_shared = left_plan.provider.scope in shared_scope_set
+                right_in_shared = right_plan.provider.scope in shared_scope_set
+                if not (left_in_shared or right_in_shared):
+                    continue
+
+                report_scope = left_plan.provider.scope if left_in_shared else right_plan.provider.scope
+                mismatch = _find_subgraph_divergence(
+                    root_key=key,
+                    report_scope=report_scope,
+                    left=left,
+                    right=right,
+                )
+                if mismatch is not None:
+                    findings.append(mismatch)
+
+    result = tuple(findings)
+    if result:
+        summary = _format_divergences(result)
+        if on_divergence == "raise":
+            first = result[0]
+            raise DivergenceError(first.key, first.scope, message=summary, divergences=result)
+        if on_divergence == "warn":
+            warnings.warn(summary, DivergenceWarning, stacklevel=2)
+    return result
 
 
 def coerce_dependencies(
@@ -528,7 +716,7 @@ def coerce_dependencies(
             if isinstance(value, Provider):
                 resolved = _rekey_provider(key, value)
             elif callable(value):
-                resolved = Provider(dependency=value, key=key)
+                resolved = Provider(fn=value, key=key)
             else:
                 msg = f"Provider for key {format_dependency_key(key)} must be a Provider or callable, got {value!r}"
                 raise DIRegistrationError(msg)
@@ -603,14 +791,14 @@ def _rekey_provider(
         return provider
     if provider.is_seed:
         return Provider.seed(key, scope=target_scope)
-    target_kind: DependencyKind = "type" if isinstance(key, type) else "named"
+    target_kind = ProviderKind.TYPE if isinstance(key, type) else ProviderKind.NAMED
     return Provider(
-        dependency=provider.dependency,
-        key=key,
+        fn=provider.fn,
         kind=target_kind,
         scope=target_scope,
+        key=key,
         sync_to_thread=provider.sync_to_thread,
-        use_cache=provider.use_cache,
+        signature=provider.signature,
         return_type=provider.return_type,
     )
 
@@ -632,7 +820,7 @@ def _coerce_single_registration(
 
     if provider is None:
         if callable(key_or_provider):
-            return Provider(dependency=key_or_provider, scope=scope if scope is not None else "handler")
+            return Provider(fn=key_or_provider, scope=scope if scope is not None else "handler")
         msg = f"register() requires a provider callable or Provider instance for key {key_or_provider!r}"
         raise DIRegistrationError(msg)
 
@@ -641,7 +829,7 @@ def _coerce_single_registration(
         return _rekey_provider(key_or_provider, provider, scope=scope)
     if callable(provider):
         return Provider(
-            dependency=provider,
+            fn=provider,
             key=key_or_provider,
             scope=scope if scope is not None else "handler",
         )
@@ -679,17 +867,13 @@ def _providers_equivalent(left: Provider, right: Provider) -> bool:
         left.resolved_key != right.resolved_key
         or left.scope != right.scope
         or left.is_seed != right.is_seed
-        or left.use_cache != right.use_cache
         or left.sync_to_thread != right.sync_to_thread
     ):
         return False
-    if left.dependency is right.dependency:
+    if left.fn is right.fn:
         return True
-    if inspect.ismethod(left.dependency) and inspect.ismethod(right.dependency):
-        return (
-            left.dependency.__self__ is right.dependency.__self__
-            and left.dependency.__func__ is right.dependency.__func__
-        )
+    if inspect.ismethod(left.fn) and inspect.ismethod(right.fn):
+        return left.fn.__self__ is right.fn.__self__ and left.fn.__func__ is right.fn.__func__
     return False
 
 
@@ -705,14 +889,16 @@ def _defaults_equal(left: Any, right: Any) -> bool:
         return False
 
 
-def _assert_subgraph_equivalent(
+def _find_subgraph_divergence(
     *,
     root_key: DependencyKey,
     report_scope: str,
-    left_plans: Mapping[DependencyKey, ProviderPlan],
-    right_plans: Mapping[DependencyKey, ProviderPlan],
-) -> None:
-    """Verify that the transitive dependency subgraph of ``root_key`` matches across two registries."""
+    left: DIRegistry,
+    right: DIRegistry,
+) -> ValueGraphDivergence | None:
+    """Return a ``ValueGraphDivergence`` if the transitive subgraph of ``root_key`` differs."""
+    left_plans = left._plans
+    right_plans = right._plans
     stack: list[DependencyKey] = [root_key]
     visited: set[DependencyKey] = set()
 
@@ -725,9 +911,23 @@ def _assert_subgraph_equivalent(
         left_plan = left_plans.get(current)
         right_plan = right_plans.get(current)
         if left_plan is None or right_plan is None:
-            raise DIDivergenceError(root_key, report_scope)
+            return ValueGraphDivergence(
+                key=root_key,
+                scope=report_scope,
+                left_registry=left._name,
+                right_registry=right._name,
+                divergent_key=current,
+                reason=f"missing provider for {format_dependency_key(current)}",
+            )
         if not _providers_equivalent(left_plan.provider, right_plan.provider):
-            raise DIDivergenceError(root_key, report_scope)
+            return ValueGraphDivergence(
+                key=root_key,
+                scope=report_scope,
+                left_registry=left._name,
+                right_registry=right._name,
+                divergent_key=current,
+                reason=f"provider definition differs for {format_dependency_key(current)}",
+            )
         if (
             left_plan.dep_params != right_plan.dep_params
             or left_plan.seed_params != right_plan.seed_params
@@ -735,23 +935,65 @@ def _assert_subgraph_equivalent(
             or left_plan.request_params != right_plan.request_params
             or len(left_plan.default_params) != len(right_plan.default_params)
         ):
-            raise DIDivergenceError(root_key, report_scope)
+            return ValueGraphDivergence(
+                key=root_key,
+                scope=report_scope,
+                left_registry=left._name,
+                right_registry=right._name,
+                divergent_key=current,
+                reason=f"dependency bindings differ for {format_dependency_key(current)}",
+            )
         for (l_name, l_key, l_mode, l_val), (r_name, r_key, r_mode, r_val) in zip(
             left_plan.seed_specs,
             right_plan.seed_specs,
             strict=True,
         ):
             if l_name != r_name or l_key != r_key or l_mode != r_mode or not _defaults_equal(l_val, r_val):
-                raise DIDivergenceError(root_key, report_scope)
+                return ValueGraphDivergence(
+                    key=root_key,
+                    scope=report_scope,
+                    left_registry=left._name,
+                    right_registry=right._name,
+                    divergent_key=current,
+                    reason=f"seed parameter {l_name!r} differs for {format_dependency_key(current)}",
+                )
         for (l_name, l_val), (r_name, r_val) in zip(
             left_plan.default_params,
             right_plan.default_params,
             strict=True,
         ):
             if l_name != r_name or not _defaults_equal(l_val, r_val):
-                raise DIDivergenceError(root_key, report_scope)
+                return ValueGraphDivergence(
+                    key=root_key,
+                    scope=report_scope,
+                    left_registry=left._name,
+                    right_registry=right._name,
+                    divergent_key=current,
+                    reason=f"default value for {l_name!r} differs for {format_dependency_key(current)}",
+                )
 
         for _, dep_key in left_plan.dep_params:
             stack.append(dep_key)
         for _, seed_key in left_plan.seed_params:
             stack.append(seed_key)
+
+    return None
+
+
+def _format_divergences(divergences: Sequence[ValueGraphDivergence]) -> str:
+    """Format one or more ``ValueGraphDivergence`` entries into a readable message."""
+    if len(divergences) == 1:
+        item = divergences[0]
+        reg_pair = ""
+        if item.left_registry or item.right_registry:
+            reg_pair = f" between {item.left_registry or '<unnamed>'!r} and {item.right_registry or '<unnamed>'!r}"
+        detail = f" ({item.reason})" if item.reason else ""
+        return (
+            f"Registry divergence{reg_pair} for shared scope {item.scope!r} "
+            f"on provider {format_dependency_key(item.key)}{detail}"
+        )
+    parts = [
+        f"{format_dependency_key(item.key)} in scope {item.scope!r}: {item.reason or 'subgraph differs'}"
+        for item in divergences
+    ]
+    return "Registry divergences detected: " + "; ".join(parts)

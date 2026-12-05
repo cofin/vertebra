@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use pyo3::exceptions::{
     PyConnectionResetError, PyIOError, PyIndexError, PyKeyError, PyRuntimeError, PyStopIteration,
-    PyTypeError,
+    PyTypeError, PyValueError,
 };
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -25,7 +25,7 @@ use vertebra_core::transport::{
 };
 
 use crate::file_io::read_file_range_sync;
-use crate::headers::decode_asgi_headers;
+use crate::headers::{decode_asgi_headers, percent_decode_utf8, strip_root_path};
 use crate::request::{Request, RequestBatch};
 use crate::response::Response;
 use crate::synthetic::SyntheticRequest;
@@ -63,7 +63,6 @@ pub const KNOWN_KEYS: [&str; 24] = [
 ];
 
 const IDX_STATE: usize = 12;
-const IDX_EXTENSIONS: usize = 13;
 /// Slots `14..24` begin unset until populated by framework routing or middleware.
 const INITIAL_UNSET_MASK: u32 = 0b11_1111_1111 << 14;
 
@@ -130,7 +129,9 @@ fn intern_known_key<'py>(py: Python<'py>, idx: usize) -> &'py Bound<'py, PyStrin
 }
 
 static ASGI_VERSION_DICT: pyo3::sync::PyOnceLock<Py<PyDict>> = pyo3::sync::PyOnceLock::new();
+#[cfg(Py_3_15)]
 static PLAINTEXT_EXTENSIONS: pyo3::sync::PyOnceLock<Py<PyDict>> = pyo3::sync::PyOnceLock::new();
+#[cfg(Py_3_15)]
 static TLS_EXTENSIONS: pyo3::sync::PyOnceLock<Py<PyDict>> = pyo3::sync::PyOnceLock::new();
 
 #[inline]
@@ -170,24 +171,52 @@ fn build_empty_capability_entry<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyA
 }
 
 fn build_extensions_dict<'py>(py: Python<'py>, is_tls: bool) -> PyResult<Bound<'py, PyDict>> {
-    let cell = if is_tls {
-        &TLS_EXTENSIONS
-    } else {
-        &PLAINTEXT_EXTENSIONS
-    };
-    let dict_ref = cell.get_or_try_init(py, || -> PyResult<Py<PyDict>> {
+    #[cfg(Py_3_15)]
+    {
+        let cell = if is_tls {
+            &TLS_EXTENSIONS
+        } else {
+            &PLAINTEXT_EXTENSIONS
+        };
+        let dict_ref = cell.get_or_try_init(py, || -> PyResult<Py<PyDict>> {
+            let ext = PyDict::new(py);
+            let empty = build_empty_capability_entry(py)?;
+            ext.set_item(pyo3::intern!(py, "http.response.pathsend"), &empty)?;
+            ext.set_item(pyo3::intern!(py, "http.response.zerocopysend"), &empty)?;
+            ext.set_item(pyo3::intern!(py, "http.response.trailers"), &empty)?;
+            ext.set_item(pyo3::intern!(py, "http.response.sse"), &empty)?;
+            if is_tls {
+                ext.set_item(pyo3::intern!(py, "tls"), &empty)?;
+            }
+            mark_immortal_if_supported(ext.as_any());
+            Ok(ext.unbind())
+        })?;
+        dict_ref.bind(py).copy()
+    }
+    #[cfg(not(Py_3_15))]
+    {
         let ext = PyDict::new(py);
-        let empty = build_empty_capability_entry(py)?;
-        ext.set_item(pyo3::intern!(py, "http.response.pathsend"), &empty)?;
-        ext.set_item(pyo3::intern!(py, "http.response.zerocopysend"), &empty)?;
-        ext.set_item(pyo3::intern!(py, "http.response.trailers"), &empty)?;
+        ext.set_item(
+            pyo3::intern!(py, "http.response.pathsend"),
+            build_empty_capability_entry(py)?,
+        )?;
+        ext.set_item(
+            pyo3::intern!(py, "http.response.zerocopysend"),
+            build_empty_capability_entry(py)?,
+        )?;
+        ext.set_item(
+            pyo3::intern!(py, "http.response.trailers"),
+            build_empty_capability_entry(py)?,
+        )?;
+        ext.set_item(
+            pyo3::intern!(py, "http.response.sse"),
+            build_empty_capability_entry(py)?,
+        )?;
         if is_tls {
-            ext.set_item(pyo3::intern!(py, "tls"), &empty)?;
+            ext.set_item(pyo3::intern!(py, "tls"), build_empty_capability_entry(py)?)?;
         }
-        mark_immortal_if_supported(ext.as_any());
-        Ok(ext.unbind())
-    })?;
-    dict_ref.bind(py).copy()
+        Ok(ext)
+    }
 }
 
 /// Lazy ASGI 3.0 scope with a 24-slot bitmask-tracked inline cache and freelist pooling.
@@ -203,6 +232,7 @@ pub struct AsgiScope {
     cached: [MaybeUninit<Py<PyAny>>; KNOWN_KEYS.len()],
     populated_mask: u32,
     state_cache: Option<Py<PyDict>>,
+    lifespan_state: Option<Py<PyDict>>,
     deleted_known: u32,
     extras: Option<HashMap<String, Py<PyAny>>>,
 }
@@ -244,6 +274,7 @@ impl AsgiScope {
             cached: [const { MaybeUninit::uninit() }; KNOWN_KEYS.len()],
             populated_mask: 0,
             state_cache: None,
+            lifespan_state: None,
             deleted_known: INITIAL_UNSET_MASK,
             extras: None,
         }
@@ -291,10 +322,8 @@ impl AsgiScope {
     }
 
     #[inline]
-    pub(crate) fn set_initial_state(&mut self, py: Python<'_>, state_dict: Bound<'_, PyDict>) {
-        let stored = state_dict.unbind();
-        self.set_cached(IDX_STATE, stored.clone_ref(py).into_any());
-        self.state_cache = Some(stored);
+    pub(crate) fn set_lifespan_state(&mut self, state_dict: Py<PyDict>) {
+        self.lifespan_state = Some(state_dict);
     }
 
     #[inline]
@@ -338,26 +367,13 @@ impl AsgiScope {
             }
             5 => {
                 let full_path = self.batch.path(self.index);
-                let stripped = if !self.root_path.is_empty()
-                    && full_path.starts_with(self.root_path.as_ref())
-                {
-                    let rem = &full_path[self.root_path.len()..];
-                    if rem.is_empty() { "/" } else { rem }
-                } else {
-                    full_path
-                };
-                PyString::new(py, stripped).into_any().unbind()
+                let stripped = strip_root_path(full_path, self.root_path.as_ref());
+                let decoded = percent_decode_utf8(stripped);
+                PyString::new(py, decoded.as_ref()).into_any().unbind()
             }
             6 => {
                 let full_path = self.batch.path(self.index);
-                let stripped = if !self.root_path.is_empty()
-                    && full_path.starts_with(self.root_path.as_ref())
-                {
-                    let rem = &full_path[self.root_path.len()..];
-                    if rem.is_empty() { "/" } else { rem }
-                } else {
-                    full_path
-                };
+                let stripped = strip_root_path(full_path, self.root_path.as_ref());
                 PyBytes::new(py, stripped.as_bytes()).into_any().unbind()
             }
             7 => {
@@ -391,7 +407,10 @@ impl AsgiScope {
                 )?;
                 t.into_any().unbind()
             }
-            12 => PyDict::new(py).into_any().unbind(),
+            12 => match self.lifespan_state {
+                Some(ref shared) => shared.bind(py).copy()?.into_any().unbind(),
+                None => PyDict::new(py).into_any().unbind(),
+            },
             13 => {
                 let is_tls = if let Some(c) = self.get_cached(4) {
                     c.bind(py)
@@ -451,8 +470,12 @@ impl AsgiScope {
             http_version,
         );
         let mut scope = Self::new(snapshot, 0, root_path.to_string());
+        let decoded_path = percent_decode_utf8(path);
         scope.set_cached(4, PyString::new(py, scheme).into_any().unbind());
-        scope.set_cached(5, PyString::new(py, path).into_any().unbind());
+        scope.set_cached(
+            5,
+            PyString::new(py, decoded_path.as_ref()).into_any().unbind(),
+        );
         scope.set_cached(6, PyBytes::new(py, path.as_bytes()).into_any().unbind());
         Ok(scope)
     }
@@ -511,6 +534,7 @@ impl AsgiScope {
                     return Ok(c.clone_ref(py));
                 }
                 let val = self.build_known(py, idx)?;
+                self.lifespan_state = None;
                 if let Ok(d) = val.bind(py).clone().cast_into::<PyDict>() {
                     self.state_cache = Some(d.unbind());
                 }
@@ -536,6 +560,7 @@ impl AsgiScope {
         if let Some(idx) = known_key_index(&key) {
             self.deleted_known &= !(1u32 << idx);
             if idx == IDX_STATE {
+                self.lifespan_state = None;
                 let bound = value.bind(py);
                 if let Ok(dict) = bound.cast::<PyDict>() {
                     self.state_cache = Some(dict.clone().unbind());
@@ -559,6 +584,7 @@ impl AsgiScope {
             self.clear_cached(idx);
             if idx == IDX_STATE {
                 self.state_cache = None;
+                self.lifespan_state = None;
             }
             return Ok(());
         }
@@ -616,7 +642,10 @@ impl AsgiScope {
     ) -> PyResult<Py<PyAny>> {
         match self.__getitem__(py, key) {
             Ok(v) => Ok(v),
-            Err(_) => Ok(default.unwrap_or_else(|| py.None())),
+            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
+                Ok(default.unwrap_or_else(|| py.None()))
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -630,13 +659,14 @@ impl AsgiScope {
     ) -> PyResult<Py<PyAny>> {
         match self.__getitem__(py, key) {
             Ok(v) => {
-                let _ = self.__delitem__(py, key);
+                self.__delitem__(py, key)?;
                 Ok(v)
             }
-            Err(_) => match default {
+            Err(err) if err.is_instance_of::<PyKeyError>(py) => match default {
                 Some(d) => Ok(d),
-                None => Err(PyKeyError::new_err(key.to_string())),
+                None => Err(err),
             },
+            Err(err) => Err(err),
         }
     }
 
@@ -655,6 +685,9 @@ impl AsgiScope {
                 if let Some(existing) = self.get_cached(IDX_STATE) {
                     return Ok(existing.clone_ref(py));
                 }
+                if self.lifespan_state.is_some() {
+                    return self.__getitem__(py, "state");
+                }
             }
             if let Some(def_val) = default {
                 let bound = def_val.bind(py);
@@ -663,6 +696,7 @@ impl AsgiScope {
                     let any_ref = stored_dict.clone_ref(py).into_any();
                     let ret_ref = stored_dict.clone_ref(py).into_any();
                     self.deleted_known &= !(1u32 << IDX_STATE);
+                    self.lifespan_state = None;
                     self.state_cache = Some(stored_dict);
                     self.set_cached(IDX_STATE, any_ref);
                     return Ok(ret_ref);
@@ -672,27 +706,15 @@ impl AsgiScope {
                 return Ok(clone);
             }
         }
-        if key == "extensions" {
-            if !self.is_known_deleted(IDX_EXTENSIONS)
-                && let Some(existing) = self.get_cached(IDX_EXTENSIONS)
-            {
-                return Ok(existing.clone_ref(py));
-            }
-            if let Some(def_val) = default {
-                let clone = def_val.clone_ref(py);
-                self.deleted_known &= !(1u32 << IDX_EXTENSIONS);
-                self.set_cached(IDX_EXTENSIONS, def_val);
-                return Ok(clone);
-            }
-        }
         match self.__getitem__(py, &key) {
             Ok(v) => Ok(v),
-            Err(_) => {
+            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
                 let val = default.unwrap_or_else(|| py.None());
                 let clone = val.clone_ref(py);
                 self.__setitem__(py, key, val);
                 Ok(clone)
             }
+            Err(err) => Err(err),
         }
     }
 
@@ -738,22 +760,45 @@ impl AsgiScope {
         PyList::new(py, &tuples)
     }
 
-    fn update(&mut self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<()> {
-        if let Ok(dict) = other.cast::<PyDict>() {
-            for (k, v) in dict.iter() {
+    #[pyo3(signature = (other=None, /, **kwargs))]
+    fn update(
+        &mut self,
+        py: Python<'_>,
+        other: Option<&Bound<'_, PyAny>>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        if let Some(src) = other {
+            if let Ok(dict) = src.cast::<PyDict>() {
+                for (k, v) in dict.iter() {
+                    let key: String = k.extract()?;
+                    self.__setitem__(py, key, v.unbind());
+                }
+            } else if src.hasattr(pyo3::intern!(py, "keys"))? {
+                let keys = src.call_method0(pyo3::intern!(py, "keys"))?;
+                for k in keys.try_iter()? {
+                    let k = k?;
+                    let v = src.get_item(&k)?;
+                    let key: String = k.extract()?;
+                    self.__setitem__(py, key, v.unbind());
+                }
+            } else if src.hasattr(pyo3::intern!(py, "items"))? {
+                let items = src.call_method0(pyo3::intern!(py, "items"))?;
+                for item in items.try_iter()? {
+                    let (key, val) = unpack_update_pair(&item?)?;
+                    self.__setitem__(py, key, val);
+                }
+            } else {
+                for item in src.try_iter()? {
+                    let (key, val) = unpack_update_pair(&item?)?;
+                    self.__setitem__(py, key, val);
+                }
+            }
+        }
+        if let Some(kw) = kwargs {
+            for (k, v) in kw.iter() {
                 let key: String = k.extract()?;
                 self.__setitem__(py, key, v.unbind());
             }
-            return Ok(());
-        }
-        let items = other.call_method0("items")?;
-        let iter = items.try_iter()?;
-        for item in iter {
-            let item = item?;
-            let t = item.cast::<PyTuple>()?;
-            let key: String = t.get_item(0)?.extract()?;
-            let val: Py<PyAny> = t.get_item(1)?.unbind();
-            self.__setitem__(py, key, val);
         }
         Ok(())
     }
@@ -817,8 +862,43 @@ impl AsgiScopeIterator {
     }
 }
 
+fn unpack_update_pair(item: &Bound<'_, PyAny>) -> PyResult<(String, Py<PyAny>)> {
+    if let Ok(t) = item.cast::<PyTuple>() {
+        if t.len() != 2 {
+            return Err(PyValueError::new_err(format!(
+                "dictionary update sequence element has length {}; 2 is required",
+                t.len()
+            )));
+        }
+        return Ok((t.get_item(0)?.extract()?, t.get_item(1)?.unbind()));
+    }
+    let mut iter = item.try_iter()?;
+    let first = iter.next().ok_or_else(|| {
+        PyValueError::new_err("dictionary update sequence element has length 0; 2 is required")
+    })??;
+    let second = iter.next().ok_or_else(|| {
+        PyValueError::new_err("dictionary update sequence element has length 1; 2 is required")
+    })??;
+    if iter.next().is_some() {
+        return Err(PyValueError::new_err(
+            "dictionary update sequence element has length > 2; 2 is required",
+        ));
+    }
+    Ok((first.extract()?, second.unbind()))
+}
+
 pub(crate) const ERROR_500_HEADERS_RAW: &[u8] = b"\x0ccontent-type\x0a\x00text/plain";
 pub(crate) const ERROR_500_BODY: &[u8] = b"Internal Server Error";
+const ERROR_413_HEADERS_RAW: &[u8] =
+    b"\x0ccontent-type\x19\x00text/plain; charset=utf-8\x0econtent-length\x02\x0017";
+const ERROR_413_BODY: &[u8] = b"Payload Too Large";
+
+#[inline]
+fn is_payload_too_large(py: Python<'_>, err: &PyErr) -> bool {
+    err.get_type(py)
+        .name()
+        .is_ok_and(|n| n == "PayloadTooLargeError")
+}
 
 /// Immediately completed zero-suspension awaitable resolving to `None`.
 #[cfg_attr(
@@ -1068,6 +1148,35 @@ pub(crate) fn encode_py_headers_into(
     Ok(())
 }
 
+/// Split an SSE field value on CRLF, LF, or standalone CR, preserving trailing empty lines.
+fn for_each_sse_line(text: &str, mut emit: impl FnMut(&str)) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                emit(&text[start..i]);
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            b'\n' => {
+                emit(&text[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    emit(&text[start..]);
+}
+
 fn encode_sse_message_into(message: &Bound<'_, PyDict>, out: &mut Vec<u8>) -> PyResult<()> {
     let data_opt = message.get_item("data")?;
     let event_opt = message.get_item("event")?;
@@ -1076,15 +1185,20 @@ fn encode_sse_message_into(message: &Bound<'_, PyDict>, out: &mut Vec<u8>) -> Py
     let comment_opt = message.get_item("comment")?;
 
     let data_str = match data_opt {
-        Some(ref v) if !v.is_none() => v.str()?.to_str()?.to_owned(),
-        _ => String::new(),
+        Some(ref v) if !v.is_none() => Some(v.str()?.to_str()?.to_owned()),
+        _ => None,
     };
     let has_event = event_opt.as_ref().is_some_and(|v| !v.is_none());
     let has_id = id_opt.as_ref().is_some_and(|v| !v.is_none());
     let has_retry = retry_opt.as_ref().is_some_and(|v| !v.is_none());
     let has_comment = comment_opt.as_ref().is_some_and(|v| !v.is_none());
 
-    if data_str.is_empty() && !has_event && !has_id && !has_retry && !has_comment {
+    if data_str.as_deref().unwrap_or("").is_empty()
+        && !has_event
+        && !has_id
+        && !has_retry
+        && !has_comment
+    {
         return Ok(());
     }
 
@@ -1093,15 +1207,11 @@ fn encode_sse_message_into(message: &Bound<'_, PyDict>, out: &mut Vec<u8>) -> Py
     {
         let c_str = c.str()?;
         let s = c_str.to_str()?;
-        if s.is_empty() {
-            out.extend_from_slice(b": \r\n");
-        } else {
-            for line in s.lines() {
-                out.extend_from_slice(b": ");
-                out.extend_from_slice(line.as_bytes());
-                out.extend_from_slice(b"\r\n");
-            }
-        }
+        for_each_sse_line(s, |line| {
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        });
     }
     if let Some(ref id_v) = id_opt
         && !id_v.is_none()
@@ -1141,14 +1251,12 @@ fn encode_sse_message_into(message: &Bound<'_, PyDict>, out: &mut Vec<u8>) -> Py
         out.extend_from_slice(retry_num.to_string().as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if data_str.is_empty() {
-        out.extend_from_slice(b"data: \r\n");
-    } else {
-        for line in data_str.lines() {
+    if let Some(ref d) = data_str {
+        for_each_sse_line(d, |line| {
             out.extend_from_slice(b"data: ");
             out.extend_from_slice(line.as_bytes());
             out.extend_from_slice(b"\r\n");
-        }
+        });
     }
     out.extend_from_slice(b"\r\n");
     Ok(())
@@ -1408,7 +1516,19 @@ impl AsgiProtocol {
         Ok(maybe_unary)
     }
 
-    pub(crate) fn take_error_for_batch(&self, py: Python<'_>) -> Option<FlushedProtocolResponse> {
+    #[inline]
+    pub(crate) fn is_streaming_open(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|st| st.streaming && !st.stream_closed)
+    }
+
+    pub(crate) fn take_error_for_batch(
+        &self,
+        py: Python<'_>,
+        err: &PyErr,
+    ) -> Option<FlushedProtocolResponse> {
+        let payload_too_large = is_payload_too_large(py, err);
         let mut error_stream_status: Option<u16> = None;
         let maybe_unary = {
             let mut st = self.state.lock().ok()?;
@@ -1420,6 +1540,18 @@ impl AsgiProtocol {
                 None
             } else if st.submitted {
                 None
+            } else if payload_too_large {
+                if st.started {
+                    Some(Self::extract_prepared_from_guard(self.request_id, &mut st))
+                } else {
+                    st.submitted = true;
+                    Some(FlushedProtocolResponse {
+                        request_id: self.request_id,
+                        status: 413,
+                        headers_raw: ERROR_413_HEADERS_RAW.to_vec(),
+                        body: PreparedRawBody::Owned(ERROR_413_BODY.to_vec()),
+                    })
+                }
             } else {
                 st.submitted = true;
                 Some(FlushedProtocolResponse {
@@ -1503,25 +1635,50 @@ impl AsgiProtocol {
     }
 
     pub(crate) fn finalize_async_error(&self, py: Python<'_>) -> PyResult<()> {
+        self.finalize_async_error_status(py, false)
+    }
+
+    pub(crate) fn finalize_async_error_status(
+        &self,
+        py: Python<'_>,
+        payload_too_large: bool,
+    ) -> PyResult<()> {
         let mut error_stream_status: Option<u16> = None;
-        let should_send_500 = {
+        let maybe_resp = {
             let mut st = self
                 .state
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
             if !self.direct_submit {
-                false
+                None
             } else if st.streaming {
                 if !st.stream_closed {
                     st.stream_closed = true;
                     error_stream_status = Some(st.status);
                 }
-                false
+                None
             } else if st.submitted {
-                false
+                None
+            } else if payload_too_large {
+                if st.started {
+                    Some(Self::extract_prepared_from_guard(self.request_id, &mut st))
+                } else {
+                    st.submitted = true;
+                    Some(FlushedProtocolResponse {
+                        request_id: self.request_id,
+                        status: 413,
+                        headers_raw: ERROR_413_HEADERS_RAW.to_vec(),
+                        body: PreparedRawBody::Owned(ERROR_413_BODY.to_vec()),
+                    })
+                }
             } else {
                 st.submitted = true;
-                true
+                Some(FlushedProtocolResponse {
+                    request_id: self.request_id,
+                    status: 500,
+                    headers_raw: ERROR_500_HEADERS_RAW.to_vec(),
+                    body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
+                })
             }
         };
         if let Some(status) = error_stream_status {
@@ -1535,13 +1692,13 @@ impl AsgiProtocol {
             );
             return Ok(());
         }
-        if should_send_500 {
+        if let Some(flushed) = maybe_resp {
             ResponseSubmitter::submit_raw_inner(
                 py,
-                self.request_id,
-                500,
-                ERROR_500_HEADERS_RAW,
-                ERROR_500_BODY,
+                flushed.request_id,
+                flushed.status,
+                &flushed.headers_raw,
+                flushed.body.as_slice(py),
             )?;
         }
         Ok(())
@@ -1869,6 +2026,11 @@ impl AsgiProtocol {
                         .state
                         .lock()
                         .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+                    if st_after.complete {
+                        return Err(PyRuntimeError::new_err(
+                            "Received 'http.response.pathsend' after response was already complete",
+                        ));
+                    }
                     if self.direct_submit && (st_after.streaming || st_after.expects_trailers) {
                         stream_flushes[0] =
                             Self::prepare_stream_chunk_locked(&mut st_after, &file_bytes, false)?;
@@ -2295,6 +2457,9 @@ impl ProtocolFinalizer {
     }
 
     fn log_error(&self, py: Python<'_>, protocol_label: &str, err: &PyErr) {
+        if matches!(self, Self::Asgi(_)) && is_payload_too_large(py, err) {
+            return;
+        }
         let ctx = match self {
             Self::Asgi(proto) => {
                 let (method, path, request_id) = proto.bind(py).get().error_context();
@@ -2323,7 +2488,10 @@ impl ProtocolFinalizer {
 
     fn on_error(&self, py: Python<'_>, err: &PyErr) -> PyResult<()> {
         match self {
-            Self::Asgi(proto) => proto.bind(py).get().finalize_async_error(py),
+            Self::Asgi(proto) => proto
+                .bind(py)
+                .get()
+                .finalize_async_error_status(py, is_payload_too_large(py, err)),
             Self::Rsgi(proto) => proto.bind(py).get().finalize_async_error(py),
             Self::StreamDone => Ok(()),
             Self::Native { request_id, .. } => {
@@ -2565,7 +2733,12 @@ impl SteppedCoroutine {
                     && let Ok(cancelled_cls) = asyncio.getattr(pyo3::intern!(py, "CancelledError"))
                     && err.value(py).is_instance(&cancelled_cls).unwrap_or(false)
                 {
-                    self.finalizer = None;
+                    if let Some(ProtocolFinalizer::Asgi(proto)) = self.finalizer.take() {
+                        let proto_ref = proto.bind(py).get();
+                        if proto_ref.is_streaming_open() {
+                            let _ = proto_ref.finalize_async_error(py);
+                        }
+                    }
                     return Err(err);
                 }
                 match self.finalizer.as_ref() {
@@ -2886,7 +3059,9 @@ fn drive_asgi_targets_inline(
 
     let normalized_root = root_path.trim_end_matches('/');
     let shared_root: Arc<str> = Arc::from(normalized_root);
-    let has_lifespan = lifespan_state.is_some_and(|d| !d.is_empty());
+    let shared_lifespan: Option<Py<PyDict>> = lifespan_state
+        .filter(|d| !d.is_empty())
+        .map(|d| d.clone().unbind());
     let loop_py_opt = active_loop.map(|l| l.clone().unbind());
     let mut ready_responses: Vec<FlushedProtocolResponse> = Vec::with_capacity(targets.len());
     let mut spawned_tasks: Vec<Bound<'_, PyAny>> = Vec::new();
@@ -2895,8 +3070,8 @@ fn drive_asgi_targets_inline(
     targets.for_each(|snap, idx| {
         let mut scope =
             AsgiScope::new_with_shared_root(Arc::clone(snap), idx, Arc::clone(&shared_root));
-        if has_lifespan && let Some(ls) = lifespan_state {
-            scope.set_initial_state(py, ls.copy()?);
+        if let Some(ref ls) = shared_lifespan {
+            scope.set_lifespan_state(ls.clone_ref(py));
         }
         let scope_py = Py::new(py, scope)?;
         let proto = AsgiProtocol::from_batch(
@@ -2911,17 +3086,19 @@ fn drive_asgi_targets_inline(
         let coro = match app.call1((scope_py.bind(py), receive_fn, proto_bound)) {
             Ok(c) => c,
             Err(err) => {
-                log_app_exception(
-                    py,
-                    "ASGI",
-                    &err,
-                    AppExceptionContext {
-                        method: Some(snap.node(idx).method_name()),
-                        path: Some(snap.path(idx)),
-                        request_id: Some(snap.node(idx).correlation_id),
-                    },
-                );
-                if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
+                if !is_payload_too_large(py, &err) {
+                    log_app_exception(
+                        py,
+                        "ASGI",
+                        &err,
+                        AppExceptionContext {
+                            method: Some(snap.node(idx).method_name()),
+                            path: Some(snap.path(idx)),
+                            request_id: Some(snap.node(idx).correlation_id),
+                        },
+                    );
+                }
+                if let Some(err_resp) = proto_bound.get().take_error_for_batch(py, &err) {
                     ready_responses.push(err_resp);
                 }
                 completed_inline += 1;
@@ -2937,17 +3114,19 @@ fn drive_asgi_targets_inline(
                 completed_inline += 1;
             }
             CoroStep::Error(err) => {
-                log_app_exception(
-                    py,
-                    "ASGI",
-                    &err,
-                    AppExceptionContext {
-                        method: Some(snap.node(idx).method_name()),
-                        path: Some(snap.path(idx)),
-                        request_id: Some(snap.node(idx).correlation_id),
-                    },
-                );
-                if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
+                if !is_payload_too_large(py, &err) {
+                    log_app_exception(
+                        py,
+                        "ASGI",
+                        &err,
+                        AppExceptionContext {
+                            method: Some(snap.node(idx).method_name()),
+                            path: Some(snap.path(idx)),
+                            request_id: Some(snap.node(idx).correlation_id),
+                        },
+                    );
+                }
+                if let Some(err_resp) = proto_bound.get().take_error_for_batch(py, &err) {
                     ready_responses.push(err_resp);
                 }
                 completed_inline += 1;

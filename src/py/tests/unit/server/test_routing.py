@@ -268,8 +268,8 @@ def test_base_route_compiler_and_router_table_static_before_typed_lookup() -> No
             [("Origin", "https://app.example.com"), ("Access-Control-Request-Method", "POST")],
             ("*",),
             True,
-            204,
-            "https://app.example.com",
+            None,
+            None,
         ),
         (
             "OPTIONS",
@@ -286,7 +286,7 @@ def test_base_route_compiler_and_router_table_static_before_typed_lookup() -> No
         "missing-origin-returns-none",
         "disallowed-origin-403",
         "wildcard-no-credentials",
-        "wildcard-with-credentials-echoes-origin",
+        "wildcard-with-credentials-fails-closed",
         "disallowed-method-400",
     ],
 )
@@ -325,8 +325,10 @@ def test_evaluate_cors_preflight_and_response_headers(
     assert headers == snapshot
     if expected_status == 204 and expected_origin is not None:
         assert dict(resp_cors)["access-control-allow-origin"] == expected_origin
-    elif expected_status == 403:
+    elif allow_credentials and "*" in allow_origins:
         assert resp_cors == []
+    elif expected_status == 403:
+        assert resp_cors == [("vary", "Origin")]
 
 
 @pytest.mark.parametrize(
@@ -511,3 +513,153 @@ def test_router_path_params_raise_the_same_conversion_error() -> None:
             invoker(Request.from_parts("GET", "/items/abc", None, 1, route_id, path_params=params))
         errors.append(str(caught.value))
     assert errors[0] == errors[1]
+
+
+@pytest.mark.parametrize(
+    ("converter_type", "raw_value"),
+    [
+        ("int", "-1"),
+        ("int", "1_000"),
+        ("int", "+5"),
+        ("float", "-1.5"),
+        ("float", "1_0.5"),
+        ("float", "nan"),
+        ("float", "inf"),
+        ("float", "-inf"),
+    ],
+)
+def test_router_table_rejects_invalid_int_and_float_path_params(converter_type: str, raw_value: str) -> None:
+    """Strict int and float converters reject negative, underscored, and non-finite segments."""
+    compiler = BaseRouteCompiler()
+    route = compiler.compile_route("GET", f"/values/{{val:{converter_type}}}")
+    table = compiler.build_table([route])
+    assert table.match_with_params("GET", f"/values/{raw_value}") is None
+
+
+@pytest.mark.parametrize(
+    ("template", "path", "expected_params"),
+    [
+        ("/files/{name}.{ext}", "/files/report.pdf", {"name": "report", "ext": "pdf"}),
+        ("/items/v{version:int}-{slug}", "/items/v3-alpha", {"version": 3, "slug": "alpha"}),
+        ("/items/v{version:int}-{slug}", "/items/v-1-alpha", None),
+    ],
+)
+def test_router_table_supports_partial_segment_parameters(
+    template: str,
+    path: str,
+    expected_params: dict[str, Any] | None,
+) -> None:
+    """RouterTable extracts and converts partial-segment path parameters via fallback regex."""
+    compiler = BaseRouteCompiler()
+    route = compiler.compile_route("GET", template)
+    table = compiler.build_table([route])
+    matched = table.match_with_params("GET", path)
+    if expected_params is None:
+        assert matched is None
+    else:
+        assert matched == (route, expected_params)
+
+
+def test_cors_preflight_validates_requested_headers_and_static_follow_symlinks() -> None:
+    """Preflight rejects disallowed request headers with full Vary, and StaticMountOffloadSpec exports follow_symlinks."""
+    spec = CorsOffloadSpec(
+        allow_origins=("https://app.example.com",),
+        allow_methods=("GET", "POST"),
+        allow_headers=("Authorization", "Content-Type"),
+        allow_credentials=True,
+        expose_headers=(),
+        max_age=600,
+    )
+    bad = evaluate_cors_preflight(
+        spec,
+        [
+            ("Origin", "https://app.example.com"),
+            ("Access-Control-Request-Method", "POST"),
+            ("Access-Control-Request-Headers", "Authorization, X-Forbidden"),
+        ],
+    )
+    assert bad is not None
+    assert bad[0] == 400
+    assert dict(bad[1])["vary"] == "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+    assert evaluate_cors_response_headers(spec, []) == [("vary", "Origin")]
+
+    plan = OffloadPlan(
+        compression=None,
+        cors=None,
+        static_mounts=(
+            StaticMountOffloadSpec(
+                path_prefix="/assets",
+                directories=("/tmp/assets",),
+                html_mode=False,
+                send_as_attachment=False,
+                headers={},
+                follow_symlinks=True,
+            ),
+        ),
+        openapi=None,
+    )
+    assert plan.to_server_config()["static_mounts"][0]["follow_symlinks"] is True
+
+
+def test_fastpath_core_delete_body_quart_exclusion_converters_and_http_exception() -> None:
+    """DELETE allows bodies, Quart is excluded from Flask detection, query converters expand, and HTTPException is exact."""
+    import enum
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from vertebra.server._fastpath_core import (
+        BODYLESS_HTTP_METHODS,
+        resolve_fastpath_provider,
+        resolve_scalar_query_converter,
+        serialize_starlette_http_exception,
+    )
+
+    assert "DELETE" not in BODYLESS_HTTP_METHODS
+
+    quart_stub_cls = type("Quart", (), {"__module__": "quart.app"})
+    quart_app = quart_stub_cls()
+    quart_app.url_map = {}
+    quart_app.view_functions = {}
+    assert resolve_fastpath_provider(quart_app) is None
+
+    class _Mode(enum.Enum):
+        FAST = "fast"
+
+    class _Level(enum.IntEnum):
+        HIGH = 2
+
+    opt_int = resolve_scalar_query_converter(int | None)
+    assert opt_int is not None and opt_int("42") == 42
+    uuid_conv = resolve_scalar_query_converter(UUID)
+    assert uuid_conv is not None and uuid_conv("550e8400-e29b-41d4-a716-446655440000") == UUID(
+        "550e8400-e29b-41d4-a716-446655440000"
+    )
+    dec_conv = resolve_scalar_query_converter(Decimal)
+    assert dec_conv is not None and dec_conv("12.34") == Decimal("12.34")
+    with pytest.raises(ValueError, match="decimal"):
+        dec_conv("not-a-decimal")
+    date_conv = resolve_scalar_query_converter(date)
+    assert date_conv is not None and date_conv("2026-01-15") == date(2026, 1, 15)
+    dt_conv = resolve_scalar_query_converter(datetime)
+    assert dt_conv is not None and dt_conv("2026-01-15T10:30:00") == datetime(2026, 1, 15, 10, 30, 0)
+    mode_conv = resolve_scalar_query_converter(_Mode)
+    assert mode_conv is not None and mode_conv("fast") is _Mode.FAST
+    level_conv = resolve_scalar_query_converter(_Level)
+    assert level_conv is not None and level_conv("2") is _Level.HIGH
+
+    class _DomainError(Exception):
+        status_code = 422
+        detail = "not an http exception"
+
+    assert serialize_starlette_http_exception(_DomainError()) is None
+
+    exc_204 = StarletteHTTPException(status_code=204, headers={"X-Custom": "1"})
+    status_204, hdrs_204, body_204 = serialize_starlette_http_exception(exc_204) or (0, [], b"x")
+    assert (status_204, body_204) == (204, b"")
+    assert all(k not in {b"content-type", b"content-length"} for k, _ in hdrs_204)
+
+    exc_ct = StarletteHTTPException(status_code=400, detail="bad", headers={"Content-Type": "application/problem+json"})
+    _, hdrs_ct, _ = serialize_starlette_http_exception(exc_ct) or (0, [], b"")
+    assert [v for k, v in hdrs_ct if k == b"content-type"] == [b"application/problem+json"]

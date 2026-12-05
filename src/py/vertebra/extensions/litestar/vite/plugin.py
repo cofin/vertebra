@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -19,7 +20,7 @@ from vertebra.framework.vite import (
     is_fingerprinted_asset,
     is_protected_build_metadata_path,
 )
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from litestar_vite import ViteConfig as LitestarViteConfig
@@ -59,35 +60,40 @@ __all__ = (
     "is_protected_build_metadata_path",
 )
 
+_CACHED_VITE_PLUGIN_LOCK = threading.Lock()
 _CACHED_VITE_PLUGIN_CLS: type[Any] | None = None
 
 
 def _get_bundler_vite_plugin_cls() -> type[BundlerVitePlugin]:
     global _CACHED_VITE_PLUGIN_CLS
-    if _CACHED_VITE_PLUGIN_CLS is None:
-        vite_mod = ensure_module("litestar_vite", package="litestar-vite")
-        base_cls: Any = vite_mod.VitePlugin
+    cached = _CACHED_VITE_PLUGIN_CLS
+    if cached is not None:
+        return cast("type[BundlerVitePlugin]", cached)
+    with _CACHED_VITE_PLUGIN_LOCK:
+        if _CACHED_VITE_PLUGIN_CLS is None:
+            vite_mod = ensure_module("litestar_vite", package="litestar-vite")
+            base_cls: Any = vite_mod.VitePlugin
 
-        def __init__(
-            self: Any,
-            config: LitestarViteConfig | None = None,
-            *,
-            client_aliases: dict[str, str] | None = None,
-        ) -> None:
-            base_cls.__init__(self, config)
-            self.client_aliases = dict(client_aliases) if client_aliases is not None else {}
+            def __init__(
+                self: Any,
+                config: LitestarViteConfig | None = None,
+                *,
+                client_aliases: dict[str, str] | None = None,
+            ) -> None:
+                base_cls.__init__(self, config)
+                self.client_aliases = dict(client_aliases) if client_aliases is not None else {}
 
-        _CACHED_VITE_PLUGIN_CLS = type(
-            "BundlerVitePlugin",
-            (base_cls,),
-            {
-                "__module__": __name__,
-                "__doc__": "Slotted VitePlugin subclass exposing resolved @vertebra/client aliases.",
-                "__slots__": ("client_aliases",),
-                "__init__": __init__,
-            },
-        )
-    return cast("type[BundlerVitePlugin]", _CACHED_VITE_PLUGIN_CLS)
+            _CACHED_VITE_PLUGIN_CLS = type(
+                "BundlerVitePlugin",
+                (base_cls,),
+                {
+                    "__module__": __name__,
+                    "__doc__": "Slotted VitePlugin subclass exposing resolved @vertebra/client aliases.",
+                    "__slots__": ("client_aliases",),
+                    "__init__": __init__,
+                },
+            )
+        return cast("type[BundlerVitePlugin]", _CACHED_VITE_PLUGIN_CLS)
 
 
 def __getattr__(name: str) -> Any:
@@ -111,7 +117,7 @@ class _StaticBeforeRequestHook:
         path = str(getattr(url_obj, "path", getattr(request, "path", "")))
         rel_path = (
             path[len(self.asset_url) :].lstrip("/")
-            if self.asset_url and path.startswith(self.asset_url)
+            if self.asset_url and (path == self.asset_url or path.startswith(f"{self.asset_url}/"))
             else path.lstrip("/")
         )
         if is_protected_build_metadata_path(rel_path) or is_protected_build_metadata_path(path):
@@ -153,9 +159,13 @@ def create_vite_plugin(
         return plugin_cls(config, client_aliases=aliases)
 
     vite_mod = ensure_module("litestar_vite", package="litestar-vite")
-    paths_mod = ensure_module("litestar_vite.config._paths", package="litestar-vite")
+    config_mod = import_optional("litestar_vite.config")
+    path_config_cls = getattr(config_mod, "PathConfig", None) if config_mod is not None else None
+    if path_config_cls is None:
+        paths_mod = ensure_module("litestar_vite.config._paths", package="litestar-vite")
+        path_config_cls = paths_mod.PathConfig
     resolved_config = vite_mod.ViteConfig(
-        paths=paths_mod.PathConfig(
+        paths=path_config_cls(
             bundle_dir=Path(bundle_dir),
             resource_dir=Path(resource_dir),
         ),

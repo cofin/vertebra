@@ -26,6 +26,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 from starlette.applications import Starlette
+from starlette.authentication import AuthCredentials, AuthenticationBackend, AuthenticationError
 from starlette.background import BackgroundTask
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -660,7 +661,7 @@ def test_starlette_plugin_testclient_lifespan_cors_openapi_and_idempotency() -> 
                 "Access-Control-Request-Headers": "Authorization",
             },
         )
-        assert preflight.status_code == 204
+        assert preflight.status_code == 200
         assert preflight.headers["access-control-allow-origin"] == "https://app.example.com"
         assert preflight.headers["access-control-allow-credentials"] == "true"
         assert "GET" in preflight.headers["access-control-allow-methods"]
@@ -807,13 +808,16 @@ async def test_starlette_jwt_auth_backend_and_vite_extension_delegation() -> Non
         algorithm="HS256",
     )
     backend = JWTAuthBackend(secret)
+    assert isinstance(backend, AuthenticationBackend)
     auth_res = await backend.authenticate(SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
     assert auth_res is not None
-    scopes, principal = auth_res
-    assert scopes == ("read:items", "write:items")
+    creds, principal = auth_res
+    assert isinstance(creds, AuthCredentials)
+    assert creds.scopes == ["read:items", "write:items"]
     assert principal.sub == "user-42"
     assert principal.is_authenticated is True
-    assert await backend.authenticate(SimpleNamespace(headers={"authorization": "Bearer invalid-token"})) is None
+    with pytest.raises(AuthenticationError):
+        await backend.authenticate(SimpleNamespace(headers={"authorization": "Bearer invalid-token"}))
 
     from vertebra.extensions.starlette.vite import (
         ViteConfig,
@@ -861,8 +865,13 @@ async def test_starlette_jwt_auth_backend_checks_issuer_and_audience(
     secret = "test-token-placeholder-secret-32b"
     token = jwt.encode({"sub": "user-42", "exp": int(time.time()) + 300, **claims}, secret, algorithm="HS256")
     backend = JWTAuthBackend(secret, **backend_kwargs)
-    result = await backend.authenticate(SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
-    assert (result[1].sub if result is not None else None) == expected_subject
+    if expected_subject is None:
+        with pytest.raises(AuthenticationError):
+            await backend.authenticate(SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
+    else:
+        result = await backend.authenticate(SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
+        assert result is not None
+        assert result[1].sub == expected_subject
 
 
 @pytest.mark.parametrize("backend_kwargs", [{"issuer": "https://auth.example.test"}, {"audience": "orders-api"}])
@@ -873,3 +882,184 @@ def test_starlette_jwt_auth_backend_rejects_issuer_or_audience_with_jwks_verifie
     verifier = JWKSVerifier(JWKSConfig(jwks_url="https://idp.example.test/.well-known/jwks.json"))
     with pytest.raises(ValueError, match="set them on JWKSConfig"):
         JWTAuthBackend(jwks_verifier=verifier, **backend_kwargs)
+
+
+@pytest.mark.anyio
+async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify MsgspecJSONResponse, static offload middleware guards, nested mounts, and CacheStore LRU/TTL."""
+    from starlette.endpoints import HTTPEndpoint
+    from starlette.exceptions import HTTPException
+    from starlette.middleware.gzip import GZipMiddleware
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+    from starlette.routing import Mount
+    from starlette.staticfiles import StaticFiles
+
+    from vertebra.extensions._web.asgi_starlette import extract_asgi_static_mounts
+    from vertebra.extensions.starlette import MsgspecJSONResponse, StarletteOffloadMiddleware
+    from vertebra.extensions.starlette.offload import has_non_offloadable_middleware
+    from vertebra.extensions.starlette.plugin import _maybe_compress_body
+    from vertebra.extensions.starlette.router import extract_routes
+
+    resp = MsgspecJSONResponse({"msg": "fast"})
+    assert isinstance(resp, JSONResponse)
+    assert serialize_buffered_response(resp) is not None
+
+    static_dir = tmp_path / "pub"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text("<h1>ok</h1>", encoding="utf-8")
+
+    nested_app = Starlette(
+        routes=[Mount("/v1", routes=[Mount("/assets", app=StaticFiles(directory=static_dir, html=True))])]
+    )
+    mounts = extract_asgi_static_mounts(nested_app)
+    assert len(mounts) == 1
+    assert mounts[0].path_prefix == "/v1/assets"
+    assert mounts[0].directories == (str(static_dir.resolve()),)
+    assert mounts[0].follow_symlinks is False
+
+    guarded_app = Starlette(
+        routes=[Mount("/assets", app=StaticFiles(directory=static_dir))],
+        middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["example.com"])],
+    )
+    assert extract_asgi_static_mounts(guarded_app) == ()
+
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
+    gzip_app = Starlette(middleware=[Middleware(GZipMiddleware, minimum_size=100)])
+    assert has_non_offloadable_middleware(gzip_app, config=VertebraConfig(offload_compression=False)) is True
+    assert has_non_offloadable_middleware(gzip_app, config=VertebraConfig(offload_compression=True)) is False
+
+    class _ItemEndpoint(HTTPEndpoint):
+        async def get(self, _request: Any) -> JSONResponse:
+            return JSONResponse({"kind": "class"})
+
+    async def head_ok(_request: Any) -> Response:
+        return Response(b"abcdef", media_type="text/plain")
+
+    async def debug_err(_request: Any) -> Response:
+        raise HTTPException(status_code=400, detail="boom")
+
+    class _DummyMW:
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            await self.app(scope, receive, send)
+
+    mw_mount = Mount("/admin", routes=[Route("/panel", head_ok)], middleware=[Middleware(_DummyMW)])
+    mw_route = Route("/guarded", head_ok, middleware=[Middleware(_DummyMW)])
+    ep_app = Starlette(
+        debug=True,
+        routes=[
+            Route("/ep", _ItemEndpoint),
+            Route("/head", head_ok, methods=["GET", "HEAD"]),
+            Route("/err", debug_err),
+            mw_mount,
+            mw_route,
+        ],
+    )
+    table = extract_routes(ep_app)
+    assert table.match("GET", "/admin/panel") is None
+    assert table.match("GET", "/guarded") is None
+    assert table.match("GET", "/ep") is not None
+
+    fp = FastPath.from_app(ep_app)
+    sent_ep: list[dict[str, Any]] = []
+
+    async def cap_send(msg: dict[str, Any]) -> None:
+        sent_ep.append(msg)
+
+    async def empty_recv() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    ep_res = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/ep"), empty_recv, cap_send)
+    assert ep_res is None
+    assert sent_ep[0]["status"] == 200
+
+    head_res = await fp.dispatch(AsgiScope.from_parts(method="HEAD", path="/head"), empty_recv, cap_send)
+    assert head_res is not None and head_res[2] == b""
+    assert dict((k.lower(), v) for k, v in head_res[1])[b"content-length"] == b"6"
+
+    with pytest.raises(HTTPException):
+        await fp.dispatch(AsgiScope.from_parts(method="GET", path="/err"), empty_recv, cap_send)
+
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE", raising=False)
+    inner_calls = 0
+
+    async def inner_sse(scope: Any, receive: Any, send: Any) -> None:
+        nonlocal inner_calls
+        del scope, receive
+        inner_calls += 1
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    plugin_stub = VertebraPlugin()
+    plugin_stub._python_middleware_stripped = True
+    plugin_stub._offload_plan = offload_middlewares(gzip_app)
+    mw = StarletteOffloadMiddleware(inner_sse, plugin=plugin_stub)
+    sse_events: list[dict[str, Any]] = []
+    await mw(
+        {"type": "http", "method": "GET", "path": "/sse", "headers": [(b"accept-encoding", b"gzip")]},
+        empty_recv,
+        lambda m: sse_events.append(m) or cast("Any", _async_noop()),
+    )
+    assert len(sse_events) == 3
+    assert sse_events[1]["body"] == b"data: 1\n\n"
+
+    _, merged_hdrs = _maybe_compress_body(
+        b"a" * 512,
+        [(b"vary", b"Origin"), (b"content-type", b"text/plain")],
+        plan=plugin_stub._offload_plan,
+        req_headers=[(b"accept-encoding", b"gzip")],
+        path="/big",
+        status=200,
+    )
+    assert dict((k.lower(), v) for k, v in merged_hdrs)[b"vary"] == b"Origin, Accept-Encoding"
+
+    lru = CacheStore(max_entries=2)
+    await lru.set("a", b"1")
+    await lru.set("b", b"2")
+    await lru.set("c", b"3")
+    assert len(lru._entries) == 2
+    assert "vertebra:a" not in lru._entries
+
+    set_calls: list[tuple[str, bytes, int | None]] = []
+
+    class _FakeAsyncDriver:
+        async def get(self, _key: str) -> bytes:
+            return b"val"
+
+        async def set(self, key: str, value: bytes, *, px: int | None = None) -> None:
+            set_calls.append((key, value, px))
+
+    driver_store = CacheStore(async_driver=cast("Any", _FakeAsyncDriver()))
+    assert await driver_store.get("k", renew_for=5) == b"val"
+    assert set_calls == [("vertebra:k", b"val", 5000)]
+
+    redis_store = CacheStore.from_redis("redis://127.0.0.1:6379/0")
+    assert redis_store._sync_driver is None
+
+
+async def _async_noop() -> None:
+    return None
+
+
+def test_alchemy_plugin_imports_without_litestar() -> None:
+    """vertebra.extensions.alchemy.plugin imports cleanly when litestar is absent."""
+    script = (
+        "import sys; sys.modules['litestar'] = None; "
+        "sys.modules['advanced_alchemy.extensions.litestar'] = None; "
+        "import vertebra.extensions.alchemy.plugin as p; "
+        "assert hasattr(p, 'create_starlette_alchemy')"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr or proc.stdout

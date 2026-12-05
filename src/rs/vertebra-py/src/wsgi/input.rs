@@ -10,6 +10,7 @@ use pyo3::types::{PyBytes, PyList};
 
 use vertebra_core::transport::BatchSnapshot;
 
+#[derive(Clone)]
 enum WsgiInputSource {
     Snapshot {
         batch: Arc<BatchSnapshot>,
@@ -168,20 +169,15 @@ impl WsgiInput {
         validator_or_type: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
-        let mut borrow = slf.borrow_mut();
-        let slice_vec = {
-            let data = borrow.source.as_slice();
-            let rem = &data[borrow.pos.min(data.len())..];
-            rem.to_vec()
+        let (source_clone, start) = {
+            let mut borrow = slf.borrow_mut();
+            let len = borrow.source.as_slice().len();
+            let start = borrow.pos.min(len);
+            borrow.pos = len;
+            (borrow.source.clone(), start)
         };
-        borrow.pos = borrow.source.as_slice().len();
-        drop(borrow);
-        crate::msgspec_bridge::decode_pydantic_from_buffer(
-            py,
-            slf.as_ptr(),
-            validator_or_type,
-            &slice_vec,
-        )
+        let rem = &source_clone.as_slice()[start..];
+        crate::msgspec_bridge::decode_pydantic_from_buffer(py, slf.as_ptr(), validator_or_type, rem)
     }
 
     /// Decode a unary 5-byte LPM gRPC body from `WsgiInput` in zero copy.
@@ -266,6 +262,68 @@ pub struct WsgiFileWrapper {
     path: Option<String>,
 }
 
+impl WsgiFileWrapper {
+    /// Read from the current file cursor up to `limit` bytes (or EOF when `limit` is `None`).
+    ///
+    /// Releases the GIL when backed by a seekable filesystem file whose current offset can be
+    /// obtained from `tell()`. Never rewinds to byte 0.
+    pub(crate) fn read_remaining_bytes(
+        &self,
+        py: Python<'_>,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<u8>> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let file = self.filelike.bind(py);
+        if let Some(ref path) = self.path
+            && let Ok(tell_obj) = file.call_method0(pyo3::intern!(py, "tell"))
+            && let Ok(pos) = tell_obj.extract::<i64>()
+            && pos >= 0
+        {
+            let offset = pos as u64;
+            let end = limit.and_then(|l| offset.checked_add(l as u64));
+            let path_clone = path.clone();
+            let bytes = py
+                .detach(|| crate::file_io::read_file_range_sync(&path_clone, Some(offset), end))
+                .map_err(|e| PyIOError::new_err(format!("failed to read {path}: {e}")))?;
+            return Ok(bytes.to_vec());
+        }
+
+        let mut chunks: Vec<u8> = match limit {
+            Some(l) => Vec::with_capacity(l.min(self.block_size)),
+            None => Vec::new(),
+        };
+        let mut remaining = limit;
+        loop {
+            let to_read = match remaining {
+                Some(0) => break,
+                Some(rem) => self.block_size.min(rem),
+                None => self.block_size,
+            };
+            let chunk_obj = file.call_method1(pyo3::intern!(py, "read"), (to_read,))?;
+            let chunk_bytes = if let Ok(b) = chunk_obj.cast::<PyBytes>() {
+                b.as_bytes()
+            } else if let Ok(s) = chunk_obj.extract::<&[u8]>() {
+                s
+            } else {
+                break;
+            };
+            if chunk_bytes.is_empty() {
+                break;
+            }
+            if let Some(rem) = remaining.as_mut() {
+                let take = chunk_bytes.len().min(*rem);
+                chunks.extend_from_slice(&chunk_bytes[..take]);
+                *rem -= take;
+            } else {
+                chunks.extend_from_slice(chunk_bytes);
+            }
+        }
+        Ok(chunks)
+    }
+}
+
 #[pymethods]
 impl WsgiFileWrapper {
     #[new]
@@ -298,36 +356,10 @@ impl WsgiFileWrapper {
         self.filelike.clone_ref(py)
     }
 
-    /// Read the entire wrapped file in Rust releasing the GIL when backed by a filesystem path.
+    /// Read the remaining wrapped file bytes from the current cursor position.
     pub fn read_all_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        if let Some(ref path) = self.path {
-            let path_clone = path.clone();
-            let bytes = py
-                .detach(|| std::fs::read(&path_clone))
-                .map_err(|e| PyIOError::new_err(format!("failed to read {path}: {e}")))?;
-            return Ok(PyBytes::new(py, &bytes));
-        }
-
-        let file = self.filelike.bind(py);
-        if file.hasattr("seek")? {
-            let _ = file.call_method1("seek", (0i64,))?;
-        }
-        let mut chunks: Vec<u8> = Vec::new();
-        loop {
-            let chunk_obj = file.call_method1("read", (self.block_size,))?;
-            let chunk_bytes = if let Ok(b) = chunk_obj.cast::<PyBytes>() {
-                b.as_bytes()
-            } else if let Ok(s) = chunk_obj.extract::<&[u8]>() {
-                s
-            } else {
-                break;
-            };
-            if chunk_bytes.is_empty() {
-                break;
-            }
-            chunks.extend_from_slice(chunk_bytes);
-        }
-        Ok(PyBytes::new(py, &chunks))
+        let bytes = self.read_remaining_bytes(py, None)?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     pub fn close(&self, py: Python<'_>) -> PyResult<()> {

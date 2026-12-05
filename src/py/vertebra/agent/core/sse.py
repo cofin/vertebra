@@ -24,6 +24,7 @@ import anyio
 import msgspec
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
+from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.cache import SyncCacheStore
 from vertebra.cache._prefix import resolve_relative_key_prefix
 
@@ -191,9 +192,9 @@ class SseReplayBuffer:
     __slots__ = ("_buffer", "capacity", "last_seq")
 
     def __init__(self, capacity: int = 1024) -> None:
-        self.capacity = capacity
+        self.capacity = require_positive_int(capacity, "SseReplayBuffer.capacity")
         self.last_seq = 0
-        self._buffer: deque[SseFrame] = deque(maxlen=capacity)
+        self._buffer: deque[SseFrame] = deque(maxlen=self.capacity)
 
     @property
     def first_seq(self) -> int:
@@ -354,7 +355,7 @@ class SseStreamBroker:
     """
 
     def __init__(self, replay_capacity: int = 1024) -> None:
-        self.replay_capacity = replay_capacity
+        self.replay_capacity = require_positive_int(replay_capacity, "SseStreamBroker.replay_capacity")
         self._lock = threading.Lock()
         self._buffers: dict[str, SseReplayBuffer] = {}
         self._subscribers: dict[str, list[_QueueSubscriber]] = {}
@@ -1298,8 +1299,11 @@ class CacheSseStreamBroker(SseStreamBroker):
         Raises:
             ValueError: If ``max_pending_writes`` is less than ``1``.
         """
-        if max_pending_writes < 1:
-            raise ValueError("max_pending_writes must be at least 1")
+        require_positive_int(max_pending_writes, "CacheSseStreamBroker.max_pending_writes")
+        if ttl_seconds is not None:
+            require_positive_finite(ttl_seconds, "CacheSseStreamBroker.ttl_seconds")
+        if store_capacity is not None:
+            require_positive_int(store_capacity, "CacheSseStreamBroker.store_capacity")
         super().__init__(replay_capacity=replay_capacity)
         self.key_prefix = key_prefix
         self.ttl_seconds = ttl_seconds

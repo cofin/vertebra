@@ -30,6 +30,7 @@ pub struct StaticMountConfig {
     pub directories: Vec<String>,
     pub html_mode: bool,
     pub send_as_attachment: bool,
+    pub follow_symlinks: bool,
     pub headers: HashMap<String, String>,
 }
 
@@ -231,6 +232,8 @@ pub struct ServerConfig {
     pub discovery: Vec<DiscoveryDocumentConfig>,
     /// Authorized realtime WebSocket mounts served by the ingress.
     pub realtime_mounts: Vec<RealtimeMountConfig>,
+    /// Enable unauthenticated public `/__vertebra/sse/{topic}` and `/__vertebra/ws/{topic}` routes.
+    pub enable_public_realtime: bool,
 }
 
 /// Runtime topology for Vertebra.
@@ -341,6 +344,7 @@ impl Default for ServerConfig {
             access_log: None,
             discovery: Vec::new(),
             realtime_mounts: Vec::new(),
+            enable_public_realtime: false,
         }
     }
 }
@@ -509,6 +513,10 @@ impl ServerConfig {
         );
         config.enable_h2c_prior_knowledge = matches!(
             std::env::var("VERTEBRA_H2C").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
+        );
+        config.enable_public_realtime = matches!(
+            std::env::var("VERTEBRA_PUBLIC_REALTIME").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
         );
         if let Ok(raw_offload) = std::env::var("VERTEBRA_OFFLOAD_CONFIG")
@@ -685,6 +693,7 @@ impl ServerConfig {
         config.apply_http3_env(|key| std::env::var(key).ok());
         config.apply_limits_env(|key| std::env::var(key).ok());
         config.apply_zpages_env(|key| std::env::var(key).ok());
+        config.apply_trusted_proxies_env(|key| std::env::var(key).ok());
         Ok(config)
     }
 
@@ -751,13 +760,31 @@ impl ServerConfig {
             self.zpages.enabled = matches!(normalized.as_str(), "1" | "true");
         }
         if let Some(raw) = get_env("VERTEBRA_ZPAGES_TOKEN") {
-            let trimmed = raw.trim();
+            self.zpages.bearer_token = Some(raw.trim().to_string());
+        }
+    }
+
+    fn apply_trusted_proxies_env<F>(&mut self, get_env: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let Some(raw) = get_env("VERTEBRA_TRUSTED_PROXIES") else {
+            return;
+        };
+        let mut cidrs = Vec::new();
+        for token in raw.split(',') {
+            let trimmed = token.trim();
             if trimmed.is_empty() {
-                self.zpages.bearer_token = None;
-            } else {
-                self.zpages.bearer_token = Some(trimmed.to_string());
+                continue;
+            }
+            match crate::tls::IpCidr::parse(trimmed) {
+                Some(cidr) => cidrs.push(cidr),
+                None => eprintln!(
+                    "[vertebra] warning: ignoring invalid VERTEBRA_TRUSTED_PROXIES entry {trimmed:?}"
+                ),
             }
         }
+        self.trusted_proxies.trusted_cidrs = cidrs;
     }
 
     fn apply_limits_env<F>(&mut self, get_env: F)
@@ -1283,13 +1310,48 @@ mod tests {
             _ => None,
         });
         assert!(cfg.zpages.enabled);
-        assert_eq!(cfg.zpages.bearer_token, None);
+        assert_eq!(cfg.zpages.bearer_token, Some(String::new()));
 
         cfg.apply_zpages_env(|key| match key {
             "VERTEBRA_ZPAGES_ENABLED" => Some("0".to_string()),
             _ => None,
         });
         assert!(!cfg.zpages.enabled);
+    }
+
+    #[test]
+    fn trusted_proxies_env_parses_cidrs_and_bare_ips() {
+        let mut cfg = ServerConfig::default();
+        assert!(cfg.trusted_proxies.trusted_cidrs.is_empty());
+        assert!(!cfg.enable_public_realtime);
+
+        cfg.apply_trusted_proxies_env(|key| match key {
+            "VERTEBRA_TRUSTED_PROXIES" => {
+                Some("10.0.0.0/8, 127.0.0.1, ::1/128, invalid/99, ".to_string())
+            }
+            _ => None,
+        });
+        assert_eq!(cfg.trusted_proxies.trusted_cidrs.len(), 3);
+        assert!(
+            cfg.trusted_proxies
+                .is_trusted("10.5.6.7:1234".parse().unwrap())
+        );
+        assert!(
+            cfg.trusted_proxies
+                .is_trusted("[::ffff:10.5.6.7]:1234".parse().unwrap())
+        );
+        assert!(
+            cfg.trusted_proxies
+                .is_trusted("127.0.0.1:8080".parse().unwrap())
+        );
+        assert!(
+            cfg.trusted_proxies
+                .is_trusted("[::1]:8080".parse().unwrap())
+        );
+        assert!(
+            !cfg.trusted_proxies
+                .is_trusted("203.0.113.1:443".parse().unwrap())
+        );
     }
 
     fn resolve_access_log_env(

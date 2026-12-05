@@ -786,10 +786,10 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
         return inertia("Pages/AsyncDashboard", {"ready": True})
 
     assert app.plugins.get(InertiaPlugin) is plugin
-    assert app.app_di_context is not None
-    assert app.app_di_context.solve_sync(InertiaConfig).version == "v2"
-    assert app.app_di_context.solve_sync(SyncInertiaMiddleware) is plugin.sync_middleware
-    assert app.app_di_context.solve_sync(AsyncInertiaMiddleware) is plugin.async_middleware
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(InertiaConfig).version == "v2"
+    assert app.dependency_context.solve_sync(SyncInertiaMiddleware) is plugin.sync_middleware
+    assert app.dependency_context.solve_sync(AsyncInertiaMiddleware) is plugin.async_middleware
 
     dash_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/dashboard")
     dash_spec = compile_handler_spec(app._handlers[dash_id])
