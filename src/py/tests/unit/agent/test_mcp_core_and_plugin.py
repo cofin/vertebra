@@ -43,6 +43,7 @@ from vertebra.agent.core.jsonrpc import (
 )
 from vertebra.agent.core.schema import SchemaDigestCache, Tool, tool
 from vertebra.agent.mcp import (
+    CONFIRMATION_CONTEXT_KEY,
     CONFIRMATION_REQUIRED,
     CONFIRMATION_TOKEN_META_KEY,
     HEADER_MISMATCH,
@@ -2038,6 +2039,88 @@ async def test_conditional_requires_confirmation_predicates_and_serialization(
     else:
         assert run_result.status == "completed"
         assert run_result.text == "done"
+
+
+class _ArgumentApprovalGate(ConfirmationGate):
+    """Confirmation gate that also accepts a pre-shared approval value carried in the tool arguments."""
+
+    def consume_call_approval(
+        self,
+        token: str | None,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        owner_id: str | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> bool:
+        if arguments.get("approval") == "pre-approved":
+            return True
+        return super().consume_call_approval(
+            token, tool_name=tool_name, arguments=arguments, owner_id=owner_id, scope=scope
+        )
+
+
+@pytest.mark.anyio
+async def test_mcp_gate_approval_precedes_elicitation_and_marks_the_execution_context() -> None:
+    """A gate approval runs the tool without an elicitation round, and every confirmed call carries the context marker."""
+    markers: dict[str, Any] = {}
+
+    def _record(label: str) -> str:
+        ctx = current_agent_context()
+        markers[label] = None if ctx is None else ctx.metadata.get(CONFIRMATION_CONTEXT_KEY)
+        return label
+
+    @tool(name="deploy_release", description="Deploy a release", requires_confirmation=True)
+    def deploy_release(version: str, approval: str = "") -> str:
+        _ = approval
+        return _record(version)
+
+    @tool(name="list_releases", description="List releases")
+    def list_releases() -> str:
+        return _record("list")
+
+    registry = ToolRegistry()
+    registry.register_tool(deploy_release)
+    registry.register_tool(list_releases)
+    core = MCPCore(registry=registry, config=MCPConfig(continuation=None), confirmation_gate=_ArgumentApprovalGate())
+    alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", auth_scheme="jwt"))
+    elicit_meta = stateless_request_meta(capabilities={"elicitation": {"form": {}}})
+
+    async def _call(request_id: int, name: str, arguments: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        response = await _post_mcp(
+            core,
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments, "_meta": elicit_meta, **extra},
+            },
+            headers={
+                "Accept": MCP_HTTP_ACCEPT,
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                "Mcp-Method": "tools/call",
+                "Mcp-Name": name,
+            },
+            context=alice,
+        )
+        result: dict[str, Any] = decode_json(response.body)["result"]
+        return result
+
+    pre_approved = await _call(1, "deploy_release", {"version": "1.0", "approval": "pre-approved"})
+    challenge = await _call(2, "deploy_release", {"version": "2.0"})
+    accepted = await _call(
+        3,
+        "deploy_release",
+        {"version": "2.0"},
+        requestState=challenge["requestState"],
+        inputResponses={"confirm": {"action": "accept", "content": {"confirm": True}}},
+    )
+    unconfirmed = await _call(4, "list_releases", {})
+
+    assert challenge["resultType"] == "input_required"
+    assert [result["content"][0]["text"] for result in (pre_approved, accepted, unconfirmed)] == ["1.0", "2.0", "list"]
+    assert markers == {"1.0": True, "2.0": True, "list": None}
+    assert CONFIRMATION_CONTEXT_KEY not in alice.metadata
 
 
 @pytest.mark.anyio

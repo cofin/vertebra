@@ -19,7 +19,7 @@ use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_core::id::uuid4_str;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::gcp::{install_rustls_ring_provider, official_credentials};
+use vertebra_db::gcp::{install_rustls_provider, official_credentials};
 
 use crate::arrow_ipc::{build_arrow_record_batch, write_read_rows_batches_to_shm};
 use crate::codec::{
@@ -329,7 +329,7 @@ impl BigQueryClient {
         if let Some(read) = guard.as_ref() {
             return Ok(Arc::clone(read));
         }
-        install_rustls_ring_provider();
+        install_rustls_provider();
         let read = Arc::new(
             Read::builder()
                 .with_endpoint(self.storage_endpoint.clone())
@@ -355,7 +355,7 @@ impl BigQueryClient {
         if let Some(write) = guard.as_ref() {
             return Ok(Arc::clone(write));
         }
-        install_rustls_ring_provider();
+        install_rustls_provider();
         let write = Arc::new(
             Write::builder()
                 .with_endpoint(self.storage_endpoint.clone())

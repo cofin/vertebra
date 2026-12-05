@@ -677,6 +677,11 @@ class _BaseCacheStore:
         return scheme, validated_prefix
 
     @property
+    def key_prefix(self) -> str:
+        """Return the validated prefix this store prepends to every logical key."""
+        return self._key_prefix
+
+    @property
     def scheme(self) -> str:
         """Return the URL scheme of the backing tier, such as ``memory`` or ``redis``."""
         return self._scheme

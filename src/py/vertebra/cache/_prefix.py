@@ -21,9 +21,7 @@ def resolve_relative_key_prefix(store: Any, key_prefix: str, *, owns_store: bool
     """
     if owns_store:
         return ""
-    raw_store_prefix = getattr(store, "key_prefix", None)
-    if not isinstance(raw_store_prefix, str):
-        raw_store_prefix = getattr(store, "_key_prefix", "")
+    raw_store_prefix = getattr(store, "key_prefix", "")
     store_prefix = raw_store_prefix if isinstance(raw_store_prefix, str) else ""
     if store_prefix == key_prefix:
         return ""

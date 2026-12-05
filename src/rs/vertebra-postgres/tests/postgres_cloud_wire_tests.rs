@@ -1444,7 +1444,7 @@ async fn cloudsql_mtls_and_alloydb_end_to_end_dial_keepalive_and_token_expiry_gu
     let csql_srv_key = KeyPair::generate().unwrap();
     let csql_srv_cert = csql_srv_params.signed_by(&csql_srv_key, &issuer).unwrap();
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut std::io::BufReader::new(ca.ca_pem.as_bytes()))
@@ -1866,7 +1866,7 @@ async fn alloydb_metadata_exchange_error_surfaces_structured_code_and_diagnostic
     let alloy_srv_key = KeyPair::generate().unwrap();
     let alloy_srv_cert = alloy_srv_params.signed_by(&alloy_srv_key, &issuer).unwrap();
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut std::io::BufReader::new(ca.ca_pem.as_bytes()))

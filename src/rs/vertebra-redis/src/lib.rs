@@ -62,7 +62,7 @@ pub fn parse_cluster_redirect(
 
 #[pymodule(gil_used = false)]
 fn _redis(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    vertebra_db::install_rustls_ring_provider();
+    vertebra_db::install_rustls_provider();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;

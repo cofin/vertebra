@@ -594,7 +594,7 @@ impl SpannerReadWriteTx {
 impl SpannerClient {
     /// Lazily connect and cache the `tonic::transport::Channel` targeting `effective_endpoint`.
     pub(crate) async fn grpc_channel(&self) -> Result<Channel, SpannerError> {
-        vertebra_db::gcp::install_rustls_ring_provider();
+        vertebra_db::gcp::install_rustls_provider();
         self.grpc_channel
             .get_or_try_init(|| async {
                 let endpoint_str = self.effective_endpoint();

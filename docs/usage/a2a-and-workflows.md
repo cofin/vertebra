@@ -273,7 +273,7 @@ Buffered turns, SSE chat, and background turns use the same tool execution loop.
 
 For an agent turn paused at a confirmation gate, approve the ticket through `/agent/confirmations/{token}`. Submit another turn with the same `session_id`, the approved `confirmation_token`, and an empty `message` to resume the stored call.
 
-When an MCP tool sets `requires_confirmation=True`, unconfirmed calls fail and return a confirmation token. Approve the token once (for example through `/agent/confirmations/{token}` with `AgentPlugin`) and repeat the exact call with `_meta["vertebra/confirmationToken"]`. Confirmations are single-use, expire after `ttl_seconds`, and reject mismatched callers or modified arguments.
+When an MCP tool sets `requires_confirmation=True`, unconfirmed calls fail and return a confirmation token. Approve the token once (for example through `/agent/confirmations/{token}` with `AgentPlugin`) and repeat the exact call with `_meta["vertebra/confirmationToken"]`. Confirmations are single-use, expire after `ttl_seconds`, and reject mismatched callers or modified arguments. `MCPCore` asks the gate (`ConfirmationGate.consume_call_approval`) before it starts an elicitation round, so a gate subclass can approve a call from its arguments. Once a call is confirmed, the tool runs with `context.metadata[CONFIRMATION_CONTEXT_KEY]` set to `True`; a handler that also confirms direct calls can read it to skip a second round.
 
 ### Gemini and Vertex AI
 

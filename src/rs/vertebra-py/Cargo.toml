@@ -18,7 +18,7 @@ vertebra-db = { path = "../vertebra-db", default-features = false, features = [
     "codecs-pg",
     "dialer",
     "pyo3",
-    "rustls-ring",
+    "rustls-provider",
     "transport",
 ] }
 arrow-array = { workspace = true, features = ["ffi"] }

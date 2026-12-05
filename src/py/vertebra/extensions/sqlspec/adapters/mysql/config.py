@@ -12,7 +12,12 @@ from sqlspec.core import StatementConfig
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import AsyncAdapterConfig, LazyStoreAttr, SyncAdapterConfig
+from vertebra.extensions.sqlspec._driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+)
 from vertebra.extensions.sqlspec.adapters.mysql._typing import (
     MySQLAsyncConnectionContext,
     MySQLAsyncSessionContext,
@@ -340,7 +345,7 @@ def _derive_mysql_adapter(adapter: Any, overrides: Mapping[str, Any]) -> Any:
 class MySQLSyncConfig(SyncAdapterConfig[MySQLConfig, SyncMySQLDriver, SyncMySQLDriver, MySQLSyncDriver]):
     """Synchronous SQLSpec adapter configuration backed by Vertebra `SyncMySQLDriver`."""
 
-    __slots__ = ("_initialized_conn_ids", "_user_connection_hook")
+    __slots__ = ("_initialized_conns", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_mysql"
     dialect: ClassVar[str] = "mysql"
@@ -411,7 +416,7 @@ class MySQLSyncConfig(SyncAdapterConfig[MySQLConfig, SyncMySQLDriver, SyncMySQLD
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
         )
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = features.pop("on_connection_create", None)
         super().__init__(
             resolved_cfg,
@@ -463,7 +468,7 @@ class MySQLSyncConfig(SyncAdapterConfig[MySQLConfig, SyncMySQLDriver, SyncMySQLD
 
     def _close_pool(self) -> None:
         """Close the synchronous MySQL pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         super()._close_pool()
 
     def get_signature_namespace(self) -> dict[str, Any]:
@@ -487,7 +492,7 @@ class MySQLSyncConfig(SyncAdapterConfig[MySQLConfig, SyncMySQLDriver, SyncMySQLD
 class MySQLAsyncConfig(AsyncAdapterConfig[MySQLConfig, AsyncMySQLDriver, AsyncMySQLDriver, MySQLAsyncDriver]):
     """Asynchronous SQLSpec adapter configuration backed by Vertebra `AsyncMySQLDriver`."""
 
-    __slots__ = ("_initialized_conn_ids", "_user_connection_hook")
+    __slots__ = ("_initialized_conns", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_mysql"
     dialect: ClassVar[str] = "mysql"
@@ -558,7 +563,7 @@ class MySQLAsyncConfig(AsyncAdapterConfig[MySQLConfig, AsyncMySQLDriver, AsyncMy
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
         )
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = features.pop("on_connection_create", None)
         super().__init__(
             resolved_cfg,
@@ -610,7 +615,7 @@ class MySQLAsyncConfig(AsyncAdapterConfig[MySQLConfig, AsyncMySQLDriver, AsyncMy
 
     async def _close_pool(self) -> None:
         """Close the asynchronous MySQL pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         await super()._close_pool()
 
     def get_signature_namespace(self) -> dict[str, Any]:

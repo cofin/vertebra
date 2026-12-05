@@ -11,7 +11,12 @@ from sqlspec.core import StatementConfig
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import AsyncAdapterConfig, LazyStoreAttr, SyncAdapterConfig
+from vertebra.extensions.sqlspec._driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+)
 from vertebra.extensions.sqlspec.adapters.mssql._typing import (
     MSSQLAsyncConnectionContext,
     MSSQLAsyncSessionContext,
@@ -361,7 +366,7 @@ def _derive_mssql_adapter(adapter: Any, overrides: Mapping[str, Any]) -> Any:
 class MSSQLSyncConfig(SyncAdapterConfig[MSSQLConfig, SyncMSSQLDriver, SyncMSSQLDriver, MSSQLSyncDriver]):
     """Synchronous SQLSpec adapter configuration backed by Vertebra `SyncMSSQLDriver`."""
 
-    __slots__ = ("_initialized_conn_ids", "_user_connection_hook")
+    __slots__ = ("_initialized_conns", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_mssql"
     dialect: ClassVar[str] = "tsql"
@@ -426,7 +431,7 @@ class MSSQLSyncConfig(SyncAdapterConfig[MSSQLConfig, SyncMSSQLDriver, SyncMSSQLD
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
         )
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = features.pop("on_connection_create", None)
         super().__init__(
             resolved_cfg,
@@ -478,7 +483,7 @@ class MSSQLSyncConfig(SyncAdapterConfig[MSSQLConfig, SyncMSSQLDriver, SyncMSSQLD
 
     def _close_pool(self) -> None:
         """Close the synchronous SQL Server pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         super()._close_pool()
 
     def get_signature_namespace(self) -> dict[str, Any]:
@@ -502,7 +507,7 @@ class MSSQLSyncConfig(SyncAdapterConfig[MSSQLConfig, SyncMSSQLDriver, SyncMSSQLD
 class MSSQLAsyncConfig(AsyncAdapterConfig[MSSQLConfig, AsyncMSSQLDriver, AsyncMSSQLDriver, MSSQLAsyncDriver]):
     """Asynchronous SQLSpec adapter configuration backed by Vertebra `AsyncMSSQLDriver`."""
 
-    __slots__ = ("_initialized_conn_ids", "_user_connection_hook")
+    __slots__ = ("_initialized_conns", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_mssql"
     dialect: ClassVar[str] = "tsql"
@@ -567,7 +572,7 @@ class MSSQLAsyncConfig(AsyncAdapterConfig[MSSQLConfig, AsyncMSSQLDriver, AsyncMS
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
         )
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = features.pop("on_connection_create", None)
         super().__init__(
             resolved_cfg,
@@ -619,7 +624,7 @@ class MSSQLAsyncConfig(AsyncAdapterConfig[MSSQLConfig, AsyncMSSQLDriver, AsyncMS
 
     async def _close_pool(self) -> None:
         """Close the asynchronous SQL Server pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         await super()._close_pool()
 
     def get_signature_namespace(self) -> dict[str, Any]:

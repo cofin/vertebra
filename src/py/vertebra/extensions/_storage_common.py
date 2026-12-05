@@ -121,13 +121,14 @@ def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:
     if scheme in {"gs", "gcs"}:
         return f"gs://{parsed.netloc}", decoded_path.strip("/"), extracted_options
 
-    if scheme in {"az", "azure", "abfs", "abfss"}:
+    if scheme in {"az", "azure", "abfs", "abfss", "wasb", "wasbs"}:
         if parsed.username:
             host = parsed.hostname or ""
             account = host.split(".", 1)[0] if host else ""
             if account:
                 extracted_options["account"] = account
-        return f"{scheme}://{parsed.netloc}", decoded_path.strip("/"), extracted_options
+        canonical = {"wasb": "abfs", "wasbs": "abfss"}.get(scheme, scheme)
+        return f"{canonical}://{parsed.netloc}", decoded_path.strip("/"), extracted_options
 
     if scheme == "adl":
         host = parsed.hostname or ""

@@ -1344,6 +1344,7 @@ def test_resolve_relative_key_prefix_rules(
     """Verify resolve_relative_key_prefix avoids double prefixing while isolating unrelated shared stores."""
     store = SyncCacheStore("memory://", key_prefix=store_prefix)
     try:
+        assert store.key_prefix == store_prefix
         assert resolve_relative_key_prefix(store, requested_prefix, owns_store=owns_store) == expected
     finally:
         store.close()

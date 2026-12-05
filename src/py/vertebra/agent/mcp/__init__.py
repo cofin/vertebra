@@ -63,6 +63,7 @@ from vertebra.agent.mcp.routes import (
     render_well_known_mcp_json,
 )
 from vertebra.agent.mcp.service import (
+    CONFIRMATION_CONTEXT_KEY,
     CONFIRMATION_REQUIRED,
     CONFIRMATION_TOKEN_META_KEY,
     PERMISSION_DENIED,
@@ -109,6 +110,7 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.mrtr import MCPInputRequest, MCPInputRequired, MCPStepContinuation, MRTRManager
 
 __all__ = [
+    "CONFIRMATION_CONTEXT_KEY",
     "CONFIRMATION_REQUIRED",
     "CONFIRMATION_TOKEN_META_KEY",
     "HEADER_MISMATCH",

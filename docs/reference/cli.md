@@ -28,6 +28,8 @@ Python-first architecture with Rust IPC primitives.
 
 Run the Vertebra server.
 
+Auto-reload on source changes is provided by `vtb dev`; `vtb run` starts a fixed set of processes.
+
 ```bash
 vtb run [OPTIONS] [APP]
 ```
@@ -57,10 +59,13 @@ vtb run [OPTIONS] [APP]
 | `--tls-cert` | `path` | - | Path to PEM certificate for HTTPS |
 | `--tls-key` | `path` | - | Path to PEM private key for HTTPS |
 | `--worker-only` | `flag` | `False` | Run background worker lanes with health probes only |
+| `--health-host` | `text` | - | Host for the --worker-only health probe (default: --host) |
+| `--health-port` | `integer range` | - | Port for the --worker-only health probe (default: --port) |
 | `--oneshot-job` | `text` | - | Execute a single registered job inside the app lifespan and exit |
 | `--with-workers`, `--no-workers` | `flag` | `False` | Co-locate background WorkerRunner lanes inside the server process |
 | `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
 | `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
+| `--concurrency` | `integer range` | - | Concurrency limit for every worker lane without a --lane-concurrency entry |
 | `--zpages` | `flag` | `False` | Enable HTTP diagnostic Z-Pages (/taskz, /statusz, /varz, /rpcz, /brokerz) |
 | `--zpages-token` | `text` | - | Bearer token required for HTTP diagnostic Z-Pages |
 | `--mount` | `text` | - | Mount a sub-application as PREFIX=MODULE:ATTR[@PROTOCOL] (repeatable) |

@@ -51,7 +51,7 @@ class LocalConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     root: str | Path
     """Root directory on the local filesystem under which object keys are resolved."""
     create_dirs: bool = True
-    """When True, automatically create `root` and parent directories on initialization and writes."""
+    """When True, create `root` and its parents when the store is built; when False, a missing `root` is an error."""
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
         """Convert configuration into a canonical URL and options dictionary."""

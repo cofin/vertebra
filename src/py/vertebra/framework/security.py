@@ -277,7 +277,17 @@ class JWKSConfig(msgspec.Struct, frozen=True, gc=False):
     jwks_url: str
     issuer: str | None = None
     audience: str | tuple[str, ...] | None = None
-    algorithms: tuple[str, ...] = ("RS256", "ES256", "EdDSA")
+    algorithms: tuple[str, ...] = (
+        "ES384",
+        "ES512",
+        "RS384",
+        "RS512",
+        "PS384",
+        "PS512",
+        "RS256",
+        "ES256",
+        "EdDSA",
+    )
     cache_ttl_seconds: float = 300.0
     min_refresh_interval_seconds: float = 5.0
     request_timeout_seconds: float = 5.0

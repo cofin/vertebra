@@ -13,7 +13,12 @@ from sqlspec.core import StatementConfig
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import AsyncAdapterConfig, LazyStoreAttr, SyncAdapterConfig
+from vertebra.extensions.sqlspec._driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+)
 from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
     DuckDBAsyncConnectionContext,
     DuckDBAsyncSessionContext,
@@ -377,7 +382,7 @@ def _derive_duckdb_adapter(adapter: Any, overrides: Mapping[str, Any]) -> Any:
 class DuckDBSyncConfig(SyncAdapterConfig[DuckDBConfig, SyncDuckDBDriver, SyncDuckDBDriver, DuckDBSyncDriver]):
     """Synchronous SQLSpec adapter configuration backed by Vertebra `SyncDuckDBDriver`."""
 
-    __slots__ = ("_baseline_databases", "_initialized_conn_ids", "_user_connection_hook")
+    __slots__ = ("_baseline_databases", "_initialized_conns", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_duckdb"
     dialect: ClassVar[str] = "duckdb"
@@ -446,7 +451,7 @@ class DuckDBSyncConfig(SyncAdapterConfig[DuckDBConfig, SyncDuckDBDriver, SyncDuc
             )
         )
         self._baseline_databases: dict[int, tuple[frozenset[str], str]] = {}
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = features.pop("on_connection_create", None)
         super().__init__(
             resolved_cfg,
@@ -498,7 +503,7 @@ class DuckDBSyncConfig(SyncAdapterConfig[DuckDBConfig, SyncDuckDBDriver, SyncDuc
 
     def _close_pool(self) -> None:
         """Close the synchronous DuckDB pool and clear tracked connection initialization state."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         self._baseline_databases.clear()
         super()._close_pool()
 
@@ -523,7 +528,7 @@ class DuckDBSyncConfig(SyncAdapterConfig[DuckDBConfig, SyncDuckDBDriver, SyncDuc
 class DuckDBAsyncConfig(AsyncAdapterConfig[DuckDBConfig, AsyncDuckDBDriver, AsyncDuckDBDriver, DuckDBAsyncDriver]):
     """Asynchronous SQLSpec adapter configuration backed by Vertebra `AsyncDuckDBDriver`."""
 
-    __slots__ = ("_baseline_databases", "_initialized_conn_ids", "_user_connection_hook")
+    __slots__ = ("_baseline_databases", "_initialized_conns", "_user_connection_hook")
 
     adapter_name: ClassVar[str | None] = "vertebra_duckdb"
     dialect: ClassVar[str] = "duckdb"
@@ -592,7 +597,7 @@ class DuckDBAsyncConfig(AsyncAdapterConfig[DuckDBConfig, AsyncDuckDBDriver, Asyn
             )
         )
         self._baseline_databases: dict[int, tuple[frozenset[str], str]] = {}
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = features.pop("on_connection_create", None)
         super().__init__(
             resolved_cfg,
@@ -644,7 +649,7 @@ class DuckDBAsyncConfig(AsyncAdapterConfig[DuckDBConfig, AsyncDuckDBDriver, Asyn
 
     async def _close_pool(self) -> None:
         """Close the asynchronous DuckDB pool and clear tracked connection initialization state."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         self._baseline_databases.clear()
         await super()._close_pool()
 

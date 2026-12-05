@@ -164,6 +164,7 @@ def _parse_accept_header(accept_header: str | None) -> tuple[str, ...]:
 
 __all__ = [
     "CACHEABLE_METHODS",
+    "CONFIRMATION_CONTEXT_KEY",
     "CONFIRMATION_REQUIRED",
     "CONFIRMATION_TOKEN_META_KEY",
     "MCPCore",
@@ -175,6 +176,8 @@ CONFIRMATION_REQUIRED: int = -32003
 PERMISSION_DENIED: int = -32004
 RATE_LIMITED: int = -32005
 CONFIRMATION_TOKEN_META_KEY: str = "vertebra/confirmationToken"
+CONFIRMATION_CONTEXT_KEY: str = "mcp.confirmation_approved"
+"""`AgentContext.metadata` key set to True on the tool's execution context once `MCPCore` has confirmed the call."""
 CACHEABLE_METHODS: frozenset[str] = frozenset(
     {
         "server/discover",
@@ -2743,15 +2746,16 @@ class MCPCore:
                 else:
                     resumed_continuation = continuation_outcome
 
+        confirmed = confirmed_via_continuation
         if not confirmed_via_continuation and resumed_continuation is None:
-            needs_confirmation = await target_tool.should_confirm(arguments, caller)
-            if needs_confirmation:
+            confirmed = await target_tool.should_confirm(arguments, caller)
+            if confirmed and not self._consume_confirmation(tool_name, arguments, meta, caller):
                 has_explicit_token = isinstance(meta, Mapping) and CONFIRMATION_TOKEN_META_KEY in meta
                 if has_explicit_token or not self._client_supports_form_elicitation(caller):
-                    self._require_confirmation(tool_name, call_id, arguments, meta, caller)
+                    self._raise_confirmation_required(tool_name, call_id, arguments, caller)
                 elif stateless or not self._has_stateful_request_channel(caller):
                     if not allow_continuation:
-                        self._require_confirmation(tool_name, call_id, arguments, meta, caller)
+                        self._raise_confirmation_required(tool_name, call_id, arguments, caller)
                     else:
                         return self._issue_confirmation_continuation("tools/call", params, caller, tool_name, arguments)
                 else:
@@ -2762,13 +2766,14 @@ class MCPCore:
                         timeout_s=self.config.confirmation_timeout_seconds,
                     )
 
+        task_caller = self._context_with_continuation(caller, None, confirmed=confirmed)
         if stateless and caller is not None and allow_background and self.config.task_promoter is not None:
             task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
             if task_binding is not None and task_binding.format_task is not None:
                 promote = self.config.task_promoter(spec, arguments, caller)
                 selected = await promote if inspect.isawaitable(promote) else promote
                 if selected and task_binding in active_bindings:
-                    task = await self.start_tool_task(target_tool, arguments, caller)
+                    task = await self.start_tool_task(target_tool, arguments, task_caller)
                     return task_binding.format_task(task)
                 if selected == "required":
                     raise JSONRPCException(
@@ -2784,13 +2789,13 @@ class MCPCore:
             and isinstance(meta, dict)
             and meta.get("io.modelcontextprotocol/task")
         ):
-            task = await self.start_tool_task(target_tool, arguments, caller)
+            task = await self.start_tool_task(target_tool, arguments, task_caller)
             return self._with_meta(
                 "tools/call",
                 {"task": {"taskId": task.task_id, "status": task.status, "pollInterval": task.poll_interval_ms}},
             )
 
-        exec_ctx = self._context_with_continuation(caller, resumed_continuation)
+        exec_ctx = self._context_with_continuation(caller, resumed_continuation, confirmed=confirmed)
         with self.telemetry.span_tool(tool_name, call_id):
             try:
                 raw_result = await self._invoke_with_context(
@@ -2816,7 +2821,7 @@ class MCPCore:
                             raw_result,
                             timeout_s=self.config.confirmation_timeout_seconds,
                         )
-                        exec_ctx = self._context_with_continuation(caller, fulfilled)
+                        exec_ctx = self._context_with_continuation(caller, fulfilled, confirmed=confirmed)
                         raw_result = await self._invoke_with_context(
                             target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
                         )
@@ -2933,12 +2938,22 @@ class MCPCore:
     def _context_with_continuation(
         context: AgentContext | None,
         continuation: MCPStepContinuation | None,
+        *,
+        confirmed: bool = False,
     ) -> AgentContext | None:
-        """Return a request-local context copy carrying ``continuation`` without mutating ``context``."""
-        if continuation is None or context is None:
+        """Return a request-local context copy carrying call state without mutating ``context``.
+
+        The copy holds ``continuation`` under ``CONTINUATION_CONTEXT_KEY`` when one is resumed and
+        ``CONFIRMATION_CONTEXT_KEY`` when ``confirmed`` is True, so a handler can tell that the
+        call was already confirmed and skip a second confirmation round.
+        """
+        if context is None or (continuation is None and not confirmed):
             return context
         forked = context.fork()
-        forked.metadata[CONTINUATION_CONTEXT_KEY] = continuation
+        if continuation is not None:
+            forked.metadata[CONTINUATION_CONTEXT_KEY] = continuation
+        if confirmed:
+            forked.metadata[CONFIRMATION_CONTEXT_KEY] = True
         return forked
 
     async def _invoke_with_context(
@@ -3796,24 +3811,36 @@ class MCPCore:
             return str(key) if key is not None else None
         return None
 
-    def _require_confirmation(
+    def _consume_confirmation(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        meta: Any,
+        context: Any,
+    ) -> bool:
+        """Return True when the confirmation gate holds an approval for this tool, caller, and arguments.
+
+        The gate is consulted on every call that needs confirmation, with the ``_meta`` ticket token
+        when one is present and ``None`` otherwise, so a ``ConfirmationGate`` subclass that reads
+        approvals from the tool arguments is honored before any elicitation round starts.
+        """
+        token = meta.get(CONFIRMATION_TOKEN_META_KEY) if isinstance(meta, Mapping) else None
+        return self.confirmation_gate.consume_call_approval(
+            token if isinstance(token, str) else None,
+            tool_name=tool_name,
+            arguments=arguments,
+            owner_id=self.caller_owner(context),
+        )
+
+    def _raise_confirmation_required(
         self,
         tool_name: str,
         call_id: str,
         arguments: dict[str, Any],
-        meta: Any,
         context: Any,
-    ) -> None:
-        """Raise unless the call carries a ticket approved for this tool, caller, and arguments."""
+    ) -> NoReturn:
+        """Issue a pending confirmation ticket and raise ``CONFIRMATION_REQUIRED`` carrying its token."""
         owner_id = self.caller_owner(context)
-        token = meta.get(CONFIRMATION_TOKEN_META_KEY) if isinstance(meta, Mapping) else None
-        if self.confirmation_gate.consume_call_approval(
-            token if isinstance(token, str) else None,
-            tool_name=tool_name,
-            arguments=arguments,
-            owner_id=owner_id,
-        ):
-            return
         issued = self.confirmation_gate.request_confirmation(
             tool_name,
             call_id,

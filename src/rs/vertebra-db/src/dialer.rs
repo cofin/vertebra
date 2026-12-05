@@ -398,15 +398,15 @@ fn decode_alloydb_metadata_response_body_struct(
     })
 }
 
-/// Generate an ephemeral X.509 client certificate and private key PEM pair using `rcgen`.
+/// Generate an ephemeral ECDSA P-384 X.509 client certificate and private key PEM pair using `rcgen`.
 pub fn generate_ephemeral_keypair_pem() -> Result<(String, String), String> {
     let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
         .map_err(|e| format!("failed to initialize certificate params: {e}"))?;
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "vertebra-ephemeral-client");
-    let key_pair =
-        rcgen::KeyPair::generate().map_err(|e| format!("failed to generate keypair: {e}"))?;
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| format!("failed to generate P-384 keypair: {e}"))?;
     let cert = params
         .self_signed(&key_pair)
         .map_err(|e| format!("failed to self-sign ephemeral certificate: {e}"))?;
@@ -1419,6 +1419,8 @@ mod tests {
         let (cert_pem, key_pem) = dialer.generate_ephemeral_keypair().unwrap();
         assert!(cert_pem.contains("BEGIN CERTIFICATE"));
         assert!(key_pem.contains("BEGIN PRIVATE KEY"));
+        let parsed = rcgen::KeyPair::from_pem(&key_pem).unwrap();
+        assert_eq!(parsed.algorithm(), &rcgen::PKCS_ECDSA_P384_SHA384);
     }
 
     #[tokio::test]

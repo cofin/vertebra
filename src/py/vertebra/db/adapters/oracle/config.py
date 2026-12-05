@@ -416,6 +416,8 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
                 )
         if self.externalauth and self.auth_mode.strip().lower() == "token":
             raise ImproperConfigurationError("Oracle externalauth=True cannot be combined with auth_mode='token'.")
+        if self.externalauth and self.auth_mode != "external":
+            msgspec.structs.force_setattr(self, "auth_mode", "external")
         if self.session_callback is not None:
             if isinstance(self.session_callback, str):
                 try:

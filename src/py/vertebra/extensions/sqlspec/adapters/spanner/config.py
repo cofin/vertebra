@@ -22,6 +22,7 @@ from vertebra.db.driver import NotSupportedError
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlspec._driver import (
     AsyncAdapterConfig,
+    InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
 )
@@ -694,7 +695,7 @@ class SpannerSyncConfig(SyncAdapterConfig[SpannerConfig, SpannerConnectionShim, 
     __slots__ = (
         "_cached_core",
         "_dialect_value",
-        "_initialized_conn_ids",
+        "_initialized_conns",
         "_resolved_config",
         "_spanner_dialect",
         "_user_connection_hook",
@@ -841,7 +842,7 @@ class SpannerSyncConfig(SyncAdapterConfig[SpannerConfig, SpannerConnectionShim, 
         self.tenant_predicate: Any = tenant_predicate
         self.tenant_id: Any = tenant_id
         self._cached_core: SyncSpannerDriver | None = None
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = user_hook
         effective_stmt_cfg = statement_config or default_statement_config(self._spanner_dialect)
         super().__init__(
@@ -950,7 +951,7 @@ class SpannerSyncConfig(SyncAdapterConfig[SpannerConfig, SpannerConnectionShim, 
 
     def _close_pool(self) -> None:
         """Close the synchronous Spanner pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         super()._close_pool()
 
     def close(self) -> None:
@@ -990,7 +991,7 @@ class SpannerAsyncConfig(
         "_cached_core",
         "_cached_sync_core",
         "_dialect_value",
-        "_initialized_conn_ids",
+        "_initialized_conns",
         "_resolved_config",
         "_spanner_dialect",
         "_user_connection_hook",
@@ -1138,7 +1139,7 @@ class SpannerAsyncConfig(
         self.tenant_id: Any = tenant_id
         self._cached_core: AsyncSpannerDriver | None = None
         self._cached_sync_core: SyncSpannerDriver | None = None
-        self._initialized_conn_ids: set[int] = set()
+        self._initialized_conns = InitializedConnections()
         self._user_connection_hook: Any = user_hook
         effective_stmt_cfg = statement_config or default_statement_config(self._spanner_dialect)
         super().__init__(
@@ -1261,7 +1262,7 @@ class SpannerAsyncConfig(
 
     async def _close_pool(self) -> None:
         """Close the asynchronous Spanner pool and clear tracked connection initialization IDs."""
-        self._initialized_conn_ids.clear()
+        self._initialized_conns.clear()
         await super()._close_pool()
 
     async def close(self) -> None:

@@ -21,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 authors = ["Vertebra Contributors"]
 license = "MIT"
@@ -68,7 +68,7 @@ prost = "0.14"
 prost-types = "0.14"
 rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2"] }
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
 rustls-pemfile = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
@@ -78,7 +78,7 @@ tiberius = { version = "=0.13.0", default-features = false, features = ["tds73",
 tokio = { version = "1.54", features = ["full"] }
 tokio-rustls = "0.26"
 tokio-util = { version = "0.7", features = ["compat"] }
-tonic = { version = "0.14", default-features = false, features = ["tls-ring", "tls-webpki-roots"] }
+tonic = { version = "0.14", default-features = false, features = ["tls-aws-lc", "tls-webpki-roots"] }
 url = "2.5"
 uuid = { version = "1.23", features = ["v4"] }
 webpki-root-certs = "1"
@@ -89,7 +89,7 @@ lz4_flex = "0.14"
 zstd = "0.14"
 pyo3 = { version = "0.30.1" }
 pyo3-build-config = { version = "0.30.1", features = ["resolve-config"] }
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }

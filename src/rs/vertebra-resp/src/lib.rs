@@ -38,7 +38,7 @@ const CRC16_XMODEM_TABLE: [u16; 256] = [
 
 /// Ensure the `rustls` ring crypto provider is installed idempotently.
 pub fn ensure_rustls_provider() {
-    vertebra_db::install_rustls_ring_provider();
+    vertebra_db::install_rustls_provider();
 }
 
 /// Compute CRC-16/XMODEM checksum matching Redis/Valkey Cluster slot hashing.

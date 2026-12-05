@@ -97,7 +97,7 @@ fn test_alt_svc_and_hop_by_hop_header_helpers() {
 
 #[tokio::test]
 async fn test_http3_quic_unary_and_streaming_roundtrip() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     let key_pair = rcgen::KeyPair::generate().unwrap();
@@ -261,7 +261,7 @@ async fn test_http3_quic_unary_and_streaming_roundtrip() {
 }
 
 fn generate_test_tls_files() -> (NamedTempFile, NamedTempFile, Vec<u8>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     let key_pair = rcgen::KeyPair::generate().unwrap();
     let cert = cert_params.self_signed(&key_pair).unwrap();
@@ -488,7 +488,7 @@ async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
 #[allow(clippy::await_holding_lock)]
 async fn test_http3_shutdown_drains_inflight_request() {
     let _guard = crate::lock_bridge();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (cert_file, key_file, cert_der) = generate_test_tls_files();
 
     let mut table = RouteTable::new();
@@ -686,7 +686,7 @@ fn build_test_tls_server_config() -> (
     rustls::ServerConfig,
     rustls::pki_types::CertificateDer<'static>,
 ) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     let key_pair = rcgen::KeyPair::generate().unwrap();
     let cert = cert_params.self_signed(&key_pair).unwrap();
