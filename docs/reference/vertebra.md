@@ -10,7 +10,9 @@ Top-level application and routing primitives in `vertebra`, base `msgspec.Struct
 
 ::: vertebra.framework._app.HandlerInfo
     options:
-      heading_level: 3
+      heading_level: 4
+      members: false
+      summary: false
 
 ::: vertebra.framework._router.Controller
     options:
@@ -99,8 +101,12 @@ through the `vertebra.cli` entry-point group. Built-in plugins include
 
 ::: vertebra.utils.serializers._json.JSONSerializer
     options:
-      heading_level: 3
+      heading_level: 4
+      members: false
+      summary: false
 
 ::: vertebra.utils.serializers._msgpack.MsgPackSerializer
     options:
-      heading_level: 3
+      heading_level: 4
+      members: false
+      summary: false
